@@ -3050,9 +3050,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.used_colors.push(color);
         }
         if replay {
-            // End taper depends on final stroke length, and a retouch
-            // source missed during contact can wait now. Replay after
-            // pen-up so the stored stroke and visible result agree.
+            // End taper depends on final stroke length, a retouch source
+            // missed during contact can wait now, and sensor corrections
+            // may have changed committed ink. Replay after pen-up so the
+            // stored stroke and visible result agree.
             self.rebuild_all |= !self.backend.supports_raster_damage();
             self.rebuild_completed = true;
         }
@@ -6496,10 +6497,7 @@ mod tests {
             input.push(correction).unwrap();
             engine.render_frame().unwrap();
             assert_eq!(engine.builder.real_points()[0].pressure, 0.2);
-            assert!(
-                engine.backend().saw_reset,
-                "rebuild corrected persistent ink"
-            );
+            assert!(!engine.backend().saw_reset, "corrected committed ink replays after pen-up");
 
             input
                 .push(PenEvent {
@@ -6527,6 +6525,62 @@ mod tests {
             );
             assert!(engine.redo().unwrap());
             assert_eq!(active_paint(engine.document()).raster.identity(), raster);
+        }
+    }
+
+    #[test]
+    fn streamed_sensor_corrections_keep_contact_work_bounded_and_replay_once_after_pen_up() {
+        for (feedback, latency) in [(false, 5), (false, 19), (true, 5), (true, 19)] {
+            let (mut input, mut engine) = engine("streamed corrections", 2048, 256);
+            engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+            engine
+                .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() })
+                .unwrap();
+            let down = event(1, PenPhase::Down, 16.);
+            let samples: Vec<PenEvent> = (0..600u64)
+                .map(|index| PenEvent {
+                    sequence: index + 1,
+                    timestamp_ns: down.timestamp_ns + index * 4_166_667,
+                    phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 16. + index as f32 * 3., y: 128. },
+                    pressure: 0.3,
+                    flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+                    ..down
+                })
+                .collect();
+            let corrected = |sample: &PenEvent| PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.6, ..*sample };
+            engine.render_frame().unwrap();
+            let mut resets = 0;
+            for (index, sample) in samples.iter().enumerate() {
+                input.push(*sample).unwrap();
+                if let Some(late) = index.checked_sub(latency) {
+                    input.push(corrected(&samples[late])).unwrap();
+                }
+                if index % 2 == 1 {
+                    engine.backend_mut().saw_reset = false;
+                    engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_333_333).unwrap();
+                    resets += usize::from(engine.backend().saw_reset);
+                }
+            }
+            for sample in &samples[samples.len() - latency..] {
+                input.push(corrected(sample)).unwrap();
+            }
+            let last = *samples.last().unwrap();
+            input
+                .push(PenEvent { sequence: last.sequence + 1, timestamp_ns: last.timestamp_ns + 4_166_667, phase: PenPhase::Up,
+                    pressure: 0.6, flags: SampleFlags::PRIMARY, ..last })
+                .unwrap();
+            for frame in 0..8 {
+                engine.render_frame_for(last.timestamp_ns + frame * 16_000_000, last.timestamp_ns + (frame + 1) * 16_000_000).unwrap();
+            }
+            let label = format!("feedback={feedback} latency={latency}");
+            assert_eq!(resets, 0, "{label}: contact frames never repaint the whole stroke");
+            let stroke = engine.completed_stroke.as_ref().unwrap();
+            assert!(stroke.points.iter().all(|point| point.pressure == stroke.points[0].pressure), "{label}");
+            let mut replay = Vec::new();
+            DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
+            assert_eq!(engine.backend().persistent, replay, "{label}");
+            assert!(engine.backend().persistent_dabs <= 2 * replay.len(), "{label}: {} dabs for {}", engine.backend().persistent_dabs, replay.len());
         }
     }
 

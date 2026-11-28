@@ -569,10 +569,6 @@ impl HeldStroke {
         self.released
     }
 
-    pub(crate) fn restart(&mut self) {
-        *self = Self::with_cuts(&self.cuts);
-    }
-
     pub(crate) fn stage(&mut self, generator: &mut DabGenerator, dabs: impl IntoIterator<Item = Dab>, end: u32) {
         let first = self.records.len();
         self.open.records += generator.records.len();
