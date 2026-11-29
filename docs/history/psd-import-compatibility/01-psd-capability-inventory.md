@@ -7,7 +7,7 @@ Research for the [PSD import compatibility record](../psd-import-compatibility-r
 **Sources.** The base is Adobe's *Photoshop File Formats Specification*, November 2019 web edition ([spec]). I cross-checked it against the current source of three open-source parsers:
 - **psd-tools** ([pt-const] and siblings), main branch, 2026-10-16.
 - **ag-psd** ([ag-doc]), master branch, 2026-10-07.
-- **PhotoCraft's clean-room `photocraft-psd` and `photocraft-io`** ([pc-psd]), main branch, 2026-10-16. They record behaviour measured against Photoshop 27.11.
+- **PhotoCraft's clean-room `photocraft-psd` and `photocraft-io`** ([pc-psd]), at commit `5f65579ec` of 2026-10-16. They record behaviour measured against Photoshop 27.11. The parser has since moved to `storytold/craft-libs` as `craft-psd`.
 
 Adobe and press pages cover the features added in 2020–2026.
 
@@ -328,13 +328,13 @@ Resource 1065 is a descriptor. Each comp has a name, ID and comment, and capture
 [ag-ir]: https://github.com/Agamnentzar/ag-psd/blob/master/src/imageResources.ts
 [ag-text]: https://github.com/Agamnentzar/ag-psd/blob/master/src/text.ts
 [ag-ed2]: https://github.com/Agamnentzar/ag-psd/blob/master/src/engineData2.ts
-[pc-psd]: https://github.com/storytold/photocraft/blob/main/crates/psd/README.md
-[pc-tagged]: https://github.com/storytold/photocraft/blob/main/crates/psd/src/tagged.rs
-[pc-parity]: https://github.com/storytold/photocraft/blob/main/docs/file-format-parity.md
-[pc-import]: https://github.com/storytold/photocraft/blob/main/crates/io/src/psd_import.rs
-[pc-blocks]: https://github.com/storytold/photocraft/blob/main/crates/io/src/blocks.rs
-[pc-text]: https://github.com/storytold/photocraft/blob/main/crates/io/src/text_import.rs
-[pc-textpsd]: https://github.com/storytold/photocraft/blob/main/crates/text/src/psd.rs
+[pc-psd]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/psd/README.md
+[pc-tagged]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/psd/src/tagged.rs
+[pc-parity]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/docs/file-format-parity.md
+[pc-import]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/io/src/psd_import.rs
+[pc-blocks]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/io/src/blocks.rs
+[pc-text]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/io/src/text_import.rs
+[pc-textpsd]: https://github.com/storytold/photocraft/blob/5f65579ecb44047c2a619036c18ff273202e1389/crates/text/src/psd.rs
 [krita]: https://docs.krita.org/en/general_concepts/file_formats/file_psd.html
 [ppea]: https://www.photopea.com/learn/opening-saving
 [pse-modes]: https://helpx.adobe.com/ca/photoshop-elements/desktop/working-with-colors/using-image-modes-color-tables.html
