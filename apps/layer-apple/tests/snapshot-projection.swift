@@ -1,19 +1,7 @@
 import Foundation
 import Observation
 
-private final class Changes: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-    func record() { lock.lock(); count += 1; lock.unlock() }
-    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
-}
-
 @main struct SnapshotProjectionChecks {
-    @MainActor private static func watch(_ read: () -> Void) -> Changes {
-        let changes = Changes()
-        withObservationTracking(read, onChange: { changes.record() })
-        return changes
-    }
     @MainActor static func main() throws {
         checkInitialActionsPublication()
         checkCanvasBarPublication()

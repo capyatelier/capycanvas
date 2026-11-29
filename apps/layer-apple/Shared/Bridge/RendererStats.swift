@@ -16,7 +16,7 @@ import SwiftUI
                     store.query(["type": "renderer_stats"]) { continuation.resume(returning: $0) }
                 }
                 if Task.isCancelled { return }
-                if let self, self.view.stableKey != next.stableKey { self.view = next }
+                if let self, !SnapshotProjection.equal(self.view.raw, next.raw) { self.view = next }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             }
         }

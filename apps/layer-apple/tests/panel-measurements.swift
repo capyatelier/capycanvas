@@ -336,10 +336,34 @@ import Darwin
         guard let allocations = Mirror(reflecting: store.glass).descendant("panelAllocations") as? [String: PanelBridgeAllocation] else {
             throw HostFailure(message: "Mounted panel allocations must remain available")
         }
-        store.glass.panelMeasurements(allocations, layout: store.snapshot["layout"].replacing("glass_query_probe", with: JSON(1)))
+        let column = store.snapshot["layout"]["collapsed"].array.first?["id"].uint ?? 0
+        var editorChanges = 0
+        let editorObservation = store.objectWillChange.sink { editorChanges += 1 }
+        func bridgeQuery(_ measured: [String: PanelBridgeAllocation], probe: Int) -> Changes {
+            let readers = watch { _ = store.glass.panelColumnRadii(column) }
+            store.glass.panelMeasurements(measured, layout: store.snapshot["layout"].replacing("glass_query_probe", with: JSON(probe)))
+            return readers
+        }
+        func bridgeReply(_ probe: Int) async throws {
+            await withCheckedContinuation { done in store.query(["type": "catalog"]) { _ in done.resume() } }
+            try require((Mirror(reflecting: store.glass).descendant("panelLayout") as? JSON)?["glass_query_probe"].uint == UInt64(probe),
+                "Panel bridge reply \(probe) must be accepted")
+        }
+        let unchanged = bridgeQuery(allocations, probe: 1)
         let pendingGlass = glass()
         precondition(!pendingGlass["panels"].array.isEmpty && pendingGlass["panel_revision"].uint == retainedGlass["panel_revision"].uint,
             "A pending panel bridge query must retain the published glass")
+        try await bridgeReply(1)
+        try require(editorChanges == 0 && unchanged.value == 0,
+            "An unchanged panel bridge reply must notify neither the editor nor glass readers: editor=\(editorChanges), readers=\(unchanged.value)")
+        let removed = bridgeQuery(allocations.filter { !$0.key.hasPrefix("column-content:") }, probe: 2)
+        try await bridgeReply(2)
+        try require(removed.value == 1 && glass()["panels"].array.isEmpty, "A changed panel bridge frame must notify its glass readers")
+        let restored = bridgeQuery(allocations, probe: 3)
+        try await bridgeReply(3)
+        try require(restored.value == 1 && !glass()["panels"].array.isEmpty, "Restored panel bridges must notify their glass readers")
+        editorObservation.cancel()
+        try require(editorChanges == 0, "Panel bridge replies must not rebuild the editor: \(editorChanges)")
         try await store.apply(["type": "customize", "action": ["type": "toggle_column_drawer", "group": 16, "panel": "layers"]])
         try await store.apply(["type": "customize", "action": ["type": "set_column_collapsed", "group": 16, "collapsed": false]])
 
@@ -427,18 +451,18 @@ import Darwin
             attributes: [.posixPermissions: 0o700])
         FileHandle.standardError.write(Data("SCOPE_PRIVATE_ROOT platform=\(platform) path=\(photoRoot.path) preserved=true\n".utf8))
         store = EditorStore(platform: platform, persistence: EditorPersistence(root: photoRoot))
+        try await wait("Photo private workspace editor is ready") {
+            store.workspaces?.ready == true && !store.state.isNull && !store.catalog.isNull
+        }
         host.rootView = WorkspacePanels(store: store, workspace: store.workspace)
             .frame(width: 1200, height: 900).coordinateSpace(name: "editor-workspace")
             .font(.system(size: 44 / 3))
             .onPreferenceChange(NavigatorPlacements.self) { geometry.navigators = $0 }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        try await wait("Photo private workspace editor is ready") {
-            window.isVisible && store.workspaces?.ready == true && !store.state.isNull && !store.catalog.isNull
-        }
         store.native?.resize(width: 1200, height: 900, scale: 1)
         try await wait("Photo private workspace has the owned fixture viewport") {
-            store.snapshot["layout"]["viewport"].array.map(\.number) == [1200, 900]
+            window.isVisible && store.snapshot["layout"]["viewport"].array.map(\.number) == [1200, 900]
                 && window.contentView === host
         }
         let native = store.native!
@@ -447,6 +471,23 @@ import Darwin
         advanceFrames = { await frame(native) }
         try await prepare(native, "Photo scope analysis")
         try await store.workspaces!.started()
+        try await store.workspaces!.perform(["type": "switch", "id": "builtin:workspace:illustrator"])
+        let paint = store.state["workspace"], layersGroup = group("layers")["id"].raw
+        try await store.apply(["type": "customize", "action": ["type": "set_column_collapsed", "group": layersGroup, "collapsed": true]])
+        let bridgedColumn = store.snapshot["layout"]["collapsed"].array.first { column in
+            column["groups"].array.contains { $0["icons"].array.contains { $0["panel"].string == "layers" } }
+        }?["id"].uint ?? 0
+        try await store.apply(["type": "customize", "action": ["type": "set_column_drawers", "column": bridgedColumn, "drawers": false]])
+        try await store.apply(["type": "customize", "action": ["type": "toggle_column_drawer", "group": layersGroup, "panel": "layers"]])
+        var connected = false, stale = false
+        var readers = watch { connected = store.glass.panelColumnConnected(bridgedColumn) }
+        try await wait("Presented column bridges connect their glass readers") {
+            if readers.value > 0 { readers = watch { connected = store.glass.panelColumnConnected(bridgedColumn) } }
+            else if store.glass.panelColumnConnected(bridgedColumn) != connected { stale = true }
+            return connected || stale
+        }
+        try require(!stale && !glass()["panels"].array.isEmpty, "Every glass readiness change must notify its readers")
+        try await store.apply(["type": "restore_workspace", "workspace": paint.raw])
         try await store.workspaces!.perform(["type": "switch", "id": "builtin:workspace:photographer"])
         try await wait("Photo scope group is mounted") { !group("histogram").isNull && !group("waveform").isNull }
         func nativeElement(_ root: NSObject, _ identifier: String, depth: Int = 0) -> NSObject? {

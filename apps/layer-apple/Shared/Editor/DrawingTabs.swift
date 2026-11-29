@@ -36,7 +36,7 @@ private func titleBarTabDragMovesWindow(_ translation: CGPoint) -> Bool {
             selectedDescription = tab.isNull ? "" : NativeTextContext.caption(["type": "drawing_title", "title": tab["title"].string,
                 "width": tab["width"].uint, "height": tab["height"].uint], language: store.interfaceLanguage)
         }
-        let next = store.snapshot["document_tabs"]
+        let next = store.snapshot["document_tabs"].replacing("session_stamps", with: JSON())
         if captionLanguage != store.interfaceLanguage || !SnapshotProjection.equal(view.raw, next.raw) {
             if captionLanguage != store.interfaceLanguage { closeTitles = [:]; captionLanguage = store.interfaceLanguage }
             view = next

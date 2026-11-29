@@ -4,22 +4,23 @@ struct RecoveryPresentation: ViewModifier {
     @ObservedObject var store: EditorStore
     @ObservedObject var recovery: ArtworkRecovery
     private var phone: Bool { !store.snapshot["layout"]["phone"].isNull }
+    private var working: Bool { recovery.restoring || recovery.visibleError != nil && recovery.saving }
     private var responses: [EditorAlertResponse] {
         [EditorAlertResponse(label: recovery.copy["retry"].string, identifier: "recovery-retry", accent: true,
-            enabled: !recovery.restoring && !recovery.saving, action: { recovery.retry() }),
+            enabled: !working, action: { recovery.retry() }),
          EditorAlertResponse(label: recovery.copy["later"].string, identifier: "recovery-later", cancel: true,
             action: { recovery.later() })]
     }
     private var recoveryBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(recovery.copy["explanation"].string)
-            if recovery.restoring || recovery.saving { ProgressView().controlSize(.small) }
+            if working { ProgressView().controlSize(.small) }
             if recovery.error == nil && !recovery.failedDrawings.isEmpty {
                 ForEach(recovery.failedDrawings, id: \.failedDrawingID) { drawing in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(drawing["error"].string).textSelection(.enabled)
                         Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["id"].uint) }
-                            .disabled(recovery.restoring || recovery.saving)
+                            .disabled(working)
                             .accessibilityIdentifier("recovery-discard-\(drawing["id"].uint)")
                     }
                 }
@@ -61,15 +62,15 @@ struct RecoveryPresentation: ViewModifier {
                             if !phone, let error = recovery.visibleError {
                                 if recovery.error == nil && !recovery.failedDrawings.isEmpty {
                                     ForEach(recovery.failedDrawings, id: \.failedDrawingID) { drawing in
-                                        EditorNotice(message: drawing["error"].string, minTextWidth: minTextWidth, working: recovery.restoring || recovery.saving) {
+                                        EditorNotice(message: drawing["error"].string, minTextWidth: minTextWidth, working: working) {
                                             recoveryActions
                                             Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["id"].uint) }
-                                                .disabled(recovery.restoring || recovery.saving)
+                                                .disabled(working)
                                                 .accessibilityIdentifier("recovery-discard-\(drawing["id"].uint)")
                                         }
                                     }
                                 } else {
-                                    EditorNotice(message: error, minTextWidth: minTextWidth, working: recovery.restoring || recovery.saving) { recoveryActions }
+                                    EditorNotice(message: error, minTextWidth: minTextWidth, working: working) { recoveryActions }
                                 }
                             }
                         }

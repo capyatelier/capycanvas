@@ -437,6 +437,7 @@ import UIKit
                 "viewport": self.snapshot["layout"]["viewport"].raw])
         }
     }
+    func canvasContactBegan() { layerSwipe.close(); palettes.focused = false; workspace.dismissTransients(at: nil); notice.hide() }
     func input(_ value: [String: Any]) {
         guard !launchVisible || value["type"] as? String == "blur" else { return }
         if value["type"] as? String == "blur" { bubbles.input.cancel(); bubbles.closeMenu(); interruptInput?(); workspace.headerHeld = false; workspace.dismissTransients(at: nil) }

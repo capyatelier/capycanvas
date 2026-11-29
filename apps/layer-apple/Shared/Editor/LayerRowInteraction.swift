@@ -60,11 +60,12 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
         return min(1, abs(offset) / (offset > 0 ? max(1, revealWidth) : PanelControlMetrics(view: ToolbarUI.metrics["panel"]).layerSwipeActionWidth))
     }
     func close() {
-        let row = owner.flatMap { owner in layer.map { Row(owner: owner, layer: $0) } }
+        guard let owner else { return }
+        let row = layer.map { Row(owner: owner, layer: $0) }
         let token = UUID()
         if let row, offset != 0 { returning[row] = token }
         withAnimation(.easeOut(duration: 0.15), completionCriteria: .removed) {
-            owner = nil; layer = nil; offset = 0; tracking = false
+            self.owner = nil; layer = nil; offset = 0; tracking = false
         } completion: {
             if let row, self.returning[row] == token { self.returning.removeValue(forKey: row) }
         }

@@ -4,7 +4,9 @@ import UIKit
 #endif
 
 @MainActor final class ArtworkRecovery: ObservableObject {
-    @Published private(set) var saving = false
+    private let savingSignal = SnapshotSignal()
+    private var checkpointing = false { didSet { if checkpointing != oldValue { savingSignal.publish() } } }
+    var saving: Bool { savingSignal.read(); return checkpointing }
     @Published private(set) var restoring = true
     @Published private(set) var error: String?
     @Published private(set) var restoreError: String?
@@ -69,9 +71,8 @@ import UIKit
         }
     }
     private func finish(_ failure: String?, accepted: Bool = false, exclusion: UInt64 = 0) {
-        saving = false
-        if error != failure { dismissedError = nil }
-        error = failure
+        checkpointing = false
+        if error != failure { dismissedError = nil; error = failure }
         let pending = exclusion == 0 && store?.native?.sessions != nil && (observed != durable || finalCheckpoint)
         if (failure == nil || accepted) && !waiters.isEmpty && pending {
             if Date() < (flushDeadline ?? .distantFuture) { write(); return }
@@ -86,7 +87,7 @@ import UIKit
         guard !saving else { return }
         guard let native = store?.native, native.sessions != nil else { finish(nil); return }
         guard !restoring else { finish(copy["restoring"].string); return }
-        saving = true
+        checkpointing = true
         let cleanExit = cleanExit || finalCheckpoint
         finalCheckpoint = false
         let captured = observed

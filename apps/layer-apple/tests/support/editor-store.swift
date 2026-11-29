@@ -1,6 +1,7 @@
 import Foundation
 import QuartzCore
 import ImageIO
+import Observation
 #if os(macOS)
 import AppKit
 
@@ -51,9 +52,20 @@ func storedTestFiles(_ root: URL) throws -> [String: Data] {
     return result
 }
 
-
 func require(_ value: Bool, _ message: String) throws {
     if !value { throw HostFailure(message: message) }
+}
+
+final class Changes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func record() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+@MainActor func watch(_ read: () -> Void) -> Changes {
+    let changes = Changes()
+    withObservationTracking(read, onChange: { changes.record() })
+    return changes
 }
 
 @MainActor func wait(_ label: @autoclosure () -> String, seconds: TimeInterval = 45, failure: () -> String? = { nil },

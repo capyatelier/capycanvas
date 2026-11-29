@@ -46,9 +46,10 @@ private final class ChromeContacts: UIGestureRecognizer {
     var action: (CGPoint?, Bool) -> Bool = { _, _ in false }
     weak var coordinates: UIView?
     private var held = [ObjectIdentifier:UUID]()
+    private static func chrome(_ touch: UITouch) -> Bool { !(touch.view is CanvasView) }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let coordinates else { return }
-        for touch in touches where !(touch.view is CanvasView) {
+        for touch in touches where Self.chrome(touch) {
             let point = touch.location(in: coordinates)
             guard touch.window === coordinates.window, coordinates.bounds.contains(point) else { continue }
             if action(point, true) { held[ObjectIdentifier(touch)] = UUID() }
@@ -56,19 +57,21 @@ private final class ChromeContacts: UIGestureRecognizer {
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         let retired = held.filter { key, _ in touches.contains { ObjectIdentifier($0) == key } }
+        let chrome = touches.contains(where: Self.chrome)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             for (key, owner) in retired where self.held[key] == owner { self.held.removeValue(forKey: key) }
-            _ = self.action(nil, !self.held.isEmpty)
+            if chrome { _ = self.action(nil, !self.held.isEmpty) }
             if self.held.isEmpty && self.numberOfTouches == 0 { self.state = .failed }
         }
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        for touch in touches { held.removeValue(forKey: ObjectIdentifier(touch)) }; _ = action(nil, !held.isEmpty)
+        for touch in touches { held.removeValue(forKey: ObjectIdentifier(touch)) }
+        if touches.contains(where: Self.chrome) { _ = action(nil, !held.isEmpty) }
         if event.allTouches?.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) == true { state = .failed }
     }
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
-    func cancel() { held.removeAll(); _ = action(nil, false) }
+    func cancel() { guard !held.isEmpty else { return }; held.removeAll(); _ = action(nil, false) }
     override func reset() { super.reset(); cancel() }
 }

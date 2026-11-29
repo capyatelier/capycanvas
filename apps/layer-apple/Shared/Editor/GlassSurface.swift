@@ -13,6 +13,7 @@ import SwiftUI
     private var panelRevision: UInt64 = 0
     private var panelSurfaceColumns = Set<UInt64>()
     private var panelSurfaceGroups = Set<UInt64>()
+    private let panelReaders = SnapshotSignal()
     private var scheduled = false
     private var sent = ""
     init(store: EditorStore) { self.store = store }
@@ -61,19 +62,15 @@ import SwiftUI
             self.panelLayout = layout
             self.setPanelFrame(frame)
             self.flush()
-            self.store?.objectWillChange.send()
         }
     }
-    func panelTabsChanged() {
-        flush()
-        DispatchQueue.main.async { [weak store = store] in store?.objectWillChange.send() }
-    }
+    func panelTabsChanged() { flush() }
     func panelSlideChanged() { flush() }
     func panelGroupConnected(_ id: UInt64) -> Bool {
-        panelBridgesReady && panelSurfaceGroups.contains(id)
+        panelReaders.read(); return panelBridgesReady && panelSurfaceGroups.contains(id)
     }
     func panelColumnConnected(_ id: UInt64) -> Bool {
-        panelBridgesReady && panelSurfaceColumns.contains(id)
+        panelReaders.read(); return panelBridgesReady && panelSurfaceColumns.contains(id)
     }
     func panelGroupRadii(_ id: UInt64) -> [CGFloat]? {
         guard panelGroupConnected(id) else { return nil }
@@ -89,9 +86,10 @@ import SwiftUI
             && store.snapshot["display_status"]["panel_revision"].optionalUInt == panelRevision
     }
     private func setPanelFrame(_ frame: JSON) {
-        guard frame.stableKey != panelFrame.stableKey else { return }
+        guard !SnapshotProjection.equal(frame.raw, panelFrame.raw) else { return }
         panelFrame = frame
         panelRevision &+= 1
+        panelReaders.publish()
     }
     private func schedule() {
         guard !scheduled else { return }
@@ -100,7 +98,9 @@ import SwiftUI
     }
     func flush(presented: (@Sendable () -> Void)? = nil) {
         scheduled = false
+        let surfaces = (panelSurfaceGroups, panelSurfaceColumns)
         let panels = panelSurfaces()
+        if surfaces != (panelSurfaceGroups, panelSurfaceColumns) { panelReaders.publish() }
         let payload = JSON(["regions": boxes.sorted { $0.key.uuidString < $1.key.uuidString }.map { $0.value.map(Double.init) },
             "connections": connections.keys.sorted().compactMap { connections[$0]?.raw },
             "arcs": arcs.sorted { $0.key.uuidString < $1.key.uuidString }.map { $0.value.map(Double.init) },

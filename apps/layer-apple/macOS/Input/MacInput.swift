@@ -105,8 +105,7 @@ extension NSEvent {
         }
         updateModifiers(event.modifierFlags, force: phase == 1)
         if phase == 1 {
-            store.layerSwipe.close(); store.palettes.focused = false; store.workspace.dismissTransients(at: nil)
-            store.notice.hide()
+            store.canvasContactBegan()
             guard contact == nil else { return }
             view?.window?.makeFirstResponder(view)
             nextContact &+= 1

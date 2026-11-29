@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 
 @main struct DrawingTabChecks {
@@ -78,13 +79,31 @@ import QuartzCore
                 try await wait("activation startup") { store.snapshot["shaders_ready"].bool }
                 precondition(store.drawingTabs.selected == id)
             }
-            try await wait("startup") { store.snapshot["shaders_ready"].bool }
+            try await wait("startup") { store.snapshot["shaders_ready"].bool && !store.recovery.restoring }
             let a = root.appendingPathComponent("First-\(platform).capy"), b = root.appendingPathComponent("Second-\(platform).capy")
             var save = a
             store.projectFiles = ProjectFiles(store: store, dialogs: .init(open: { _, done in done([]) }, save: { _, _, done in done(save) }, create: { _, done in
                 done(newSheet([96, 64], space: "DisplayP3", depth: "F32"))
             }))
+            var publications: [String] = []
+            let observed: [(String, ObservableObjectPublisher)] = [("editor", store.objectWillChange),
+                ("recovery", store.recovery.objectWillChange), ("drawing tabs", store.drawingTabs.objectWillChange)]
+            let observations = observed.map { name, publisher in publisher.sink { publications.append(name) } }
             try await invoke("add_layer")
+            try await wait("modified drawing tab") { store.drawingTabs.rows.first?["modified"].bool == true }
+            try require(publications.contains("drawing tabs"), "Marking the drawing modified must publish its tab")
+            let checkpointed = await withCheckedContinuation { done in store.recovery.flush { done.resume(returning: $0) } }
+            try require(checkpointed, store.recovery.error ?? "The modified drawing must checkpoint")
+            publications.removeAll()
+            let stamps = store.snapshot["document_tabs"]["session_stamps"], saving = watch { _ = store.recovery.saving }
+            try await invoke("add_layer")
+            try await wait("stamped commit") { !SnapshotProjection.equal(stamps.raw, store.snapshot["document_tabs"]["session_stamps"].raw) }
+            store.recovery.checkpoint()
+            try require(store.recovery.saving, "The commit must start a recovery checkpoint")
+            try await wait("recovery checkpoint") { !store.recovery.saving }
+            withExtendedLifetime(observations) {}
+            try require(publications.isEmpty && saving.value == 1,
+                "A commit that changes only session stamps and its checkpoint must publish nothing to the editor, recovery or tabs: \(publications), saving readers=\(saving.value)")
             let firstLayers = store.state["layers"].stableKey
             try await invoke("save_document_as")
             let firstBytes = try Data(contentsOf: a)
