@@ -59,10 +59,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.settings.brush = brush;
         self.dab_generator.set_space(target.space);
         self.dab_generator.reset();
-        self.completed_stroke = None;
-        self.completed_before = None;
-        self.completed_at = None;
-        self.estimates.clear();
+        self.release_completed_stroke();
         self.restore_rasters.clear();
         self.rebuild_all = true;
         self.composite_all = true;

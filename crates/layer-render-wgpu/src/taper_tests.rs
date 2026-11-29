@@ -81,7 +81,7 @@ fn draw(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<Pen
     settle(engine);
 }
 
-fn corrected(events: &[PenEvent], index: usize) -> (Vec<PenEvent>, PenEvent) {
+fn estimated(events: &[PenEvent], index: usize) -> (Vec<PenEvent>, PenEvent) {
     let mut estimated = events.to_vec();
     estimated[index].flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
     estimated[index].pressure = 0.15;
@@ -89,7 +89,7 @@ fn corrected(events: &[PenEvent], index: usize) -> (Vec<PenEvent>, PenEvent) {
 }
 
 #[test]
-fn tapered_strokes_publish_what_their_replay_from_the_accepted_cuts_paints() {
+fn tapered_strokes_keep_their_published_slices_when_updates_arrive_late() {
     let figure = |t: f32| {
         let angle = t * std::f32::consts::TAU * 1.1;
         ([384. + 250. * angle.sin(), 384. + 150. * (2. * angle).sin()], 0.5 + 0.4 * (3. * angle).sin())
@@ -116,7 +116,7 @@ fn tapered_strokes_publish_what_their_replay_from_the_accepted_cuts_paints() {
         brush.color_rgba_linear = [0.08, 0.015, 0.25, 1.];
         let underlay = stroke(1, 60, |t| ([60. + 640. * t, 384.], 0.9));
         let mut results = Vec::new();
-        for replayed in [false, true] {
+        for late in [false, true] {
             let (mut input, mut engine) = engine(doc.clone(), BrushSnapshot { taper: BrushTaper::default(), ..brush.clone() }, EXTENT, false);
             if base {
                 draw(&mut engine, &mut input, &underlay, 4);
@@ -125,24 +125,22 @@ fn tapered_strokes_publish_what_their_replay_from_the_accepted_cuts_paints() {
             let mut tapered = brush.clone();
             tapered.taper = taper;
             engine.set_brush(tapered).unwrap();
-            if replayed {
-                let (estimated, correction) = corrected(&events, events.len() / 2);
-                draw(&mut engine, &mut input, &estimated, cadence);
+            let (estimated, correction) = estimated(&events, events.len() / 2);
+            draw(&mut engine, &mut input, &estimated, cadence);
+            if late {
                 input.push(correction).unwrap();
                 settle(&mut engine);
-            } else {
-                draw(&mut engine, &mut input, &events, cadence);
             }
             let painted = tiles(&engine);
             assert_ne!(painted, before, "{name}: the stroke paints");
             results.push(painted);
-            if !replayed {
+            if !late {
                 engine.undo().unwrap();
                 settle(&mut engine);
                 assert_eq!(tiles(&engine), before, "{name}: undo restores the layer");
             }
         }
-        assert!(results[0] == results[1], "{name}: live slices and the replay from accepted cuts differ");
+        assert!(results[0] == results[1], "{name}: a late update changes the published slices");
     }
 }
 
@@ -155,7 +153,7 @@ fn a_wide_taper_over_its_last_stroke_keeps_that_stroke_on_the_gpu() {
             ([1998.6 + 759.5 * angle.cos(), 1294.8 + 759.5 * angle.sin()], 0.7 + 0.3 * (t * 30.).sin())
         })
     };
-    let run = |replayed: bool| {
+    let run = |late: bool| {
         let mut doc = paint_document(extent, "wide taper");
         let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
         doc.apply(select).unwrap();
@@ -166,18 +164,16 @@ fn a_wide_taper_over_its_last_stroke_keeps_that_stroke_on_the_gpu() {
         let (mut input, mut engine) = engine(doc, brush, extent, true);
         draw(&mut engine, &mut input, &arc(1000), 4);
         let before = engine.backend().source_sample_cache().stats();
-        if replayed {
-            let (estimated, correction) = corrected(&arc(3000), 500);
-            draw(&mut engine, &mut input, &estimated, 4);
+        let (estimated, correction) = estimated(&arc(3000), 500);
+        draw(&mut engine, &mut input, &estimated, 4);
+        if late {
             input.push(correction).unwrap();
             settle(&mut engine);
-        } else {
-            draw(&mut engine, &mut input, &arc(3000), 4);
         }
         let after = engine.backend().source_sample_cache().stats();
         ((after.hits + after.misses) - (before.hits + before.misses), tiles(&engine))
     };
     let (lookups, live) = run(false);
     assert_eq!(lookups, 0, "the second stroke reads its pages from the GPU, not from decoded tiles");
-    assert!(live == run(true).1, "the live stroke paints what its replay paints");
+    assert!(live == run(true).1, "a late update leaves the live stroke as painted");
 }

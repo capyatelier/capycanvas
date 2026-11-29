@@ -137,9 +137,9 @@ share unchanged tiles, and history charges each tile once.
 - **The session and its steps keep the starting image.** The live session and
   every step with map tiles keep $I_0$ alive; it is released with the last of
   them.
-- **Pen corrections replay one stroke.** A late correction replays the corrected
-  stroke from the previous step's map, as `CanvasEngine::replay_completed` does
-  for other brushes, and amends that step's pixel and map tiles.
+- **Pen corrections never replay a stroke.** A sensor update reaches a sample only
+  before it enters a chunk; once the tail is installed, momentum runs from that
+  committed end and later updates are ignored.
 - **Cancelling restores pixels and map together.** Cancelling a contact returns
   both to the stroke's start, including chunks it already committed; the stroke
   keeps its starting tiles until pen-up.

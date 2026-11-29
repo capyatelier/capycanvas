@@ -159,9 +159,9 @@ pages. Once the newest contacts no longer fit it, the zones stop growing there: 
 line keeps the start and end lengths it had, its start is final, a Fixed taper
 has faded in, and an end shrinks to the contacts that fit. The point depends only
 on the contacts, so live drawing, the preview, rebuilds, corrections and replays
-all reach it, and nothing is saved early or replayed at lift. Replays and
-late corrections regenerate the stroke from its real samples and recorded release
-batch ends (`Stroke::taper_cuts`), so every path produces the same pixels. Masks
+all reach it, and nothing is saved early or replayed at lift. Replays
+regenerate the stroke from its real samples and recorded release batch ends
+(`Stroke::taper_cuts`), so every path produces the same pixels. Masks
 taper once, at release. Vector lines fit the shaped widths.
 
 When changing taper, keep:
@@ -384,8 +384,10 @@ renderers that track raster damage; untouched composition pages remain valid.
 Object layers among the references are read through their canonical pixels,
 whatever the view's zoom. When a replay finds such a page still being evaluated,
 the renderer keeps the pages it needs, captures them on later frames, and reports
-the stroke again once they are cached; until then the stroke stays correctable
-past the usual correction window (`retouch_waiting`).
+the stroke again once they are cached. The engine keeps the latest completed
+retouching stroke, its starting raster and source mapping until the next
+contact, an accepted edit or history step, parking or teardown, so that report
+can still repair it.
 
 ## Clone Stamp
 
@@ -445,15 +447,14 @@ Tools remain selectable; dependent painting waits in input order, retaining each
 contact's settings and camera. GTK forwards presentation changes independently
 of its artwork mailbox.
 
-The raster revision stays pending until all batches finish. Capture, one undo
-step and late corrections therefore include the healed pixels. Replays use the
-same kernels and ordering. Abandoning the job resolves its pending revisions as
+The raster revision stays pending until all batches finish. Capture and the one
+undo step therefore include the healed pixels. Replays use the same kernels and
+ordering. Abandoning the job resolves its pending revisions as
 failures so history and save cannot wait forever.
 
-The two-second sensor-correction window begins once the completed stroke's own
-raster revision has published its backing. A corrected replay starts a new
-window when its replacement revision publishes. Other GPU work never restarts
-that window; the next stroke or a history step closes it.
+An ordinary stroke releases its close data and stroke sources at the first frame
+or preparation poll after its own raster revision is backed. Other GPU work never
+delays that; sensor corrections never reopen a completed stroke.
 
 - **Healing Brush** (`BrushExecution::Heal`) paints the Clone Stamp's copy while
   the pen is down, with the same source, disc and options. At pen-up each page

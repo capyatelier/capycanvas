@@ -285,7 +285,7 @@ pass converts its ticks to normalized coverage. Ordinary Dither needs no total
 exposure: zero donor weights already select the original. State pages match by
 coordinate and exact slab count, including prediction and queued brush changes.
 
-Original pages survive native-cache pressure until correction and replay end;
+Original pages survive native-cache pressure until the completed stroke retires its sources;
 their color companions remain resident during that period. Alpha lock converts
 candidates to the destination alpha before ordering and replaces transparent
 candidates with the original. The final donor load repeats that conversion.
@@ -293,8 +293,7 @@ Layer color-mode enforcement and explicitly requested post-stroke edges retain
 their usual policies. Ordinary Dither can choose transparency and therefore
 lower alpha.
 
-Dither state pages retire with the stroke originals after correction and replay
-end. Their two ping-pong surfaces require 4 MiB per touched 256×256 page, or
+Dither state pages retire with the stroke originals. Their two ping-pong surfaces require 4 MiB per touched 256×256 page, or
 6 MiB with post-stroke edges. A narrow tip or large Spread can leave no eligible
 neighbor among the seven fixed candidates; those pixels retain original paint.
 

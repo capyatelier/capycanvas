@@ -4224,9 +4224,6 @@ impl CanvasRenderer for WgpuRasterizer {
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         self.retouch.as_mut()?.take_miss()
     }
-    fn retouch_waiting(&self) -> Option<StrokeId> {
-        self.retouch.as_ref()?.waiting()
-    }
     fn retire_stroke_sources(&mut self) {
         if let Some(retouch) = &mut self.retouch {
             retouch.retire_stroke();

@@ -6,16 +6,14 @@ use std::sync::Arc;
 const LINE_TOLERANCE: f64 = 0.5;
 
 struct Line { layer: OccurrenceHandle, stroke: VectorStroke, paint: Paint, shown: Vec<VectorSample>, continues: Option<(PathItem, bool)> }
-struct Drawn { line: Line, id: ItemId, checkpoint: u64 }
 struct Erasing { layer: OccurrenceHandle, original: VectorObject, current: VectorObject, shown: VectorObject, last: [f64; 2], pending: Vec<[f64; 2]>, radius: f64, mode: layer_core::authored::vector::EraseMode }
 
 #[derive(Default)]
-pub(super) struct VectorLines { line: Option<Line>, drawn: Option<Drawn>, erasing: Option<Erasing>, revision: u64, pen: Option<u32>, restore: Option<(u32, u32)>, on_vector: bool }
+pub(super) struct VectorLines { line: Option<Line>, erasing: Option<Erasing>, revision: u64, pen: Option<u32>, restore: Option<(u32, u32)>, on_vector: bool }
 impl VectorLines {
     pub fn active(&self) -> bool { self.line.is_some() }
     pub fn erasing(&self) -> bool { self.erasing.is_some() }
     pub fn erase_waiting(&self) -> bool { self.erasing.as_ref().is_some_and(|erasing| !erasing.pending.is_empty()) }
-    pub fn corrects(&self, event: &PenEvent) -> bool { self.drawn.as_ref().is_some_and(|drawn| drawn.line.stroke.corrects(event)) }
 }
 
 fn path(id: ItemId, paint: &Paint, line: (layer_core::authored::vector::PathGeometry, Option<layer_core::authored::vector::WidthProfile>, f64)) -> PathItem {
@@ -201,7 +199,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.changed = true;
     }
     pub(super) fn vector_line_pen(&mut self, event: PenEvent) -> Result<(), String> {
-        if event.flags.contains(SampleFlags::CORRECTION) { return self.correct_vector_line(event); }
         if event.flags.contains(SampleFlags::PREDICTED) {
             if event.phase == PenPhase::Move { self.push_vector_sample(event); }
             return Ok(());
@@ -209,7 +206,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         match event.phase {
             PenPhase::Down => {
                 self.cancel_vector_line();
-                self.vector_lines.drawn = None;
                 let Some(layer) = self.vector_drawing_layer() else { return Ok(()) };
                 if self.engine.document().is_locked(layer) { return Err(self.localization().text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED).to_string()); }
                 let brush = self.engine.configured_brush();
@@ -262,43 +258,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             let Some(fitted) = line.stroke.fitted() else { return Ok(()) };
             let document = self.engine.document();
             let object = document.scene().vector_layer(line.layer).ok_or("The vector layer was removed")?;
-            let (id, edit) = match &line.continues {
-                Some((original, at_end)) => (original.id, self.continue_path(line.layer, original, &path(original.id, &line.paint, fitted), *at_end, false)?),
-                None => {
-                    let id = object.allocate_id();
-                    (id, document.vector_object_edit(line.layer, object.insert_front(vec![Record::Path(path(id, &line.paint, fitted))])).map_err(|e| e.to_string())?)
-                }
+            let edit = match &line.continues {
+                Some((original, at_end)) => self.continue_path(line.layer, original, &path(original.id, &line.paint, fitted), *at_end, false)?,
+                None => document.vector_object_edit(line.layer, object.insert_front(vec![Record::Path(path(object.allocate_id(), &line.paint, fitted))])).map_err(|e| e.to_string())?,
             };
             self.layer_edit(edit)?;
             self.layer_interaction.changed = true;
-            if line.stroke.awaits_corrections() { self.vector_lines.drawn = Some(Drawn { line, id, checkpoint: self.engine.checkpoint() }); }
             Ok(())
         })();
         self.engine.backend_mut().set_vector_preview(None);
         result
     }
-    fn correct_vector_line(&mut self, event: PenEvent) -> Result<(), String> {
-        if let Some(line) = &mut self.vector_lines.line {
-            self.engine.push_vector_stroke(&mut line.stroke, event);
-            return Ok(());
-        }
-        let Some(mut drawn) = self.vector_lines.drawn.take() else { return Ok(()) };
-        if drawn.checkpoint != self.engine.checkpoint() || !self.engine.push_vector_stroke(&mut drawn.line.stroke, event) {
-            if drawn.checkpoint == self.engine.checkpoint() && drawn.line.stroke.awaits_corrections() { self.vector_lines.drawn = Some(drawn); }
-            return Ok(());
-        }
-        let Some(fitted) = drawn.line.stroke.fitted() else { return Ok(()) };
-        let document = self.engine.document();
-        let object = document.scene().vector_layer(drawn.line.layer).ok_or("The vector layer was removed")?;
-        let Some(position) = object.find(drawn.id) else { return Ok(()) };
-        let edit = match &drawn.line.continues {
-            Some((original, at_end)) => self.continue_path(drawn.line.layer, original, &path(drawn.id, &drawn.line.paint, fitted), *at_end, false)?,
-            None => document.vector_object_edit(drawn.line.layer, object.replace([(position, Some(Record::Path(path(drawn.id, &drawn.line.paint, fitted))))])).map_err(|e| e.to_string())?,
-        };
-        self.engine.amend_edit(edit).map_err(|e| e.to_string())?;
-        self.layer_interaction.changed = true;
-        drawn.checkpoint = self.engine.checkpoint();
-        if drawn.line.stroke.awaits_corrections() { self.vector_lines.drawn = Some(drawn); }
-        Ok(())
+    pub(super) fn correct_vector_line(&mut self, event: PenEvent) -> bool {
+        let Some(line) = self.vector_lines.line.as_mut().filter(|line| line.stroke.corrects(&event)) else { return false };
+        self.engine.push_vector_stroke(&mut line.stroke, event);
+        true
     }
 }

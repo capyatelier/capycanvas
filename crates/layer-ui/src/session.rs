@@ -2496,8 +2496,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn engine(&self) -> &CanvasEngine<R> {
         &self.engine
     }
-    pub fn poll_corrections(&mut self) {
-        self.engine.poll_corrections();
+    pub fn poll_completed_stroke(&mut self) {
+        self.engine.poll_completed_stroke();
     }
     /// Surface lifecycle/presentation only; UI document edits use dispatch.
     pub fn renderer_mut(&mut self) -> &mut R {
@@ -4714,16 +4714,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.hold_switch_pen(event) { return; }
         if event.tool == layer_engine::ToolKind::Finger && self.finger.withdrawn { return; }
         let Some(event)=self.filter_pen(event) else {return;};
+        if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
         if event.phase==PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED){self.finish_fill_reveal();self.finish_launch_reveal();}
         if event.tool == layer_engine::ToolKind::Finger {
             self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
         }
         self.prepare_tilt_input(event);
-        if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) && !event.flags.contains(layer_engine::SampleFlags::CORRECTION) {
+        if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.bubble_stroke(event.phase, [event.surface_position.x, event.surface_position.y]);
         }
         if event.phase == PenPhase::Down
-            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && self.liquify_preview_active()
             && let Err(error) = self.liquify_contact(ContactPhase::Up) { self.notify(error); }
         self.admit_pen(event)
@@ -4741,12 +4742,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn take_pen_cancel(&mut self, id:u64,tool:layer_engine::ToolKind) -> Option<PenEvent> {self.pen_input.cancel(id,tool)}
 
     fn pen_ready(&mut self, mut event: PenEvent) -> Result<(), PenEvent> {
+        if event.flags.contains(layer_engine::SampleFlags::CORRECTION) {
+            self.correction_ready(event)?;
+            if self.engine.recording.is_active() {
+                self.engine.record_raw_input(event, self.state.camera.input_transform());
+            }
+            return Ok(());
+        }
         self.eraser_end(&mut event);
         self.capture_finger_draft(&event);
-        if event.phase == PenPhase::Down
-            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
-            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
-        {
+        if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             self.engine.set_instant_feedback(self.state.settings.feedback_config_for_input(
                 self.state.platform, self.platform_prediction_available(), event,
             )).expect("stored feedback settings are valid");
@@ -4781,6 +4786,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .record_raw_input(event, self.state.camera.input_transform());
         }
         result
+    }
+
+    fn correction_ready(&mut self, event: PenEvent) -> Result<(), PenEvent> {
+        if self.rendering_suspended || self.content_bounds.baking() || self.workspace_transition {
+            return Ok(());
+        }
+        if !self.correct_vector_line(event) {
+            self.pen.push(event)?;
+        }
+        self.input_pending = true;
+        Ok(())
     }
 
     fn paints_selection(&self) -> bool {
@@ -4845,7 +4861,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let layer_tool = self.layer_interaction.tool != LayerCanvasTool::Paint;
         let erasing = !layer_tool && (self.vector_lines.erasing()
             || (event.phase == PenPhase::Down && self.vector_erasing_layer(self.erasing_event(&event)).is_some()));
-        let drawing = !layer_tool && !erasing && (self.vector_lines.active() || self.vector_lines.corrects(&event)
+        let drawing = !layer_tool && !erasing && (self.vector_lines.active()
             || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some()));
         if layer_tool || erasing || drawing {
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
@@ -4862,7 +4878,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.pen.push(event)?;
         self.engine.capture_queued_contact(event);
-        if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) && !event.flags.contains(layer_engine::SampleFlags::CORRECTION) {
+        if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
             match event.phase { PenPhase::Down => self.pen_contact = true, PenPhase::Up | PenPhase::Cancel => self.pen_contact = false, _ => {} }
         }
         self.initial_fit = false;

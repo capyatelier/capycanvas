@@ -34,7 +34,6 @@ impl VectorStroke {
             tip: PreviewTip::default(), feedback, surface, dabs: Vec::new(), fit, id }
     }
     pub fn brush(&self) -> &BrushSnapshot { &self.brush }
-    pub fn awaits_corrections(&self) -> bool { !self.estimates.is_empty() }
     pub fn corrects(&self, event: &PenEvent) -> bool {
         event.flags.contains(SampleFlags::CORRECTION) && self.estimates.contains_key(&(event.device_id, event.sequence))
     }
@@ -956,13 +955,13 @@ mod tests {
         let mut corrections: Vec<PenEvent> = events.iter().map(|e| PenEvent { flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*e }).collect();
         let half = corrections.len() / 2;
         let mut stroke = drawn(&estimated, 0.06);
-        assert!(stroke.awaits_corrections());
+        assert!(!stroke.estimates.is_empty());
         let unknown = PenEvent { sequence: 10_000, ..corrections[0] };
         assert!(!stroke.corrects(&unknown) && !stroke.correct(unknown));
         for event in corrections.drain(..half) { assert!(stroke.corrects(&event)); stroke.correct(event); }
-        assert!(stroke.awaits_corrections());
+        assert!(!stroke.estimates.is_empty());
         for event in corrections { stroke.correct(event); }
-        assert!(!stroke.awaits_corrections());
+        assert!(stroke.estimates.is_empty());
         assert_eq!(stroke.samples(), drawn(&events, 0.06).samples());
         assert_ne!(drawn(&estimated, 0.06).samples(), drawn(&events, 0.06).samples());
     }

@@ -129,8 +129,19 @@ paint state.
 
 An estimated-sample correction is different: it updates an earlier observation,
 such as Apple Pencil pressure or position that UIKit initially estimated. The
-[correction model](../../crates/layer-engine/src/corrections.rs) preserves sample
-identity and allows the affected stroke data to be revised and replayed.
+[correction model](../../crates/layer-engine/src/corrections.rs) applies it only
+to occurrences the persistent brush has not consumed yet: the raster stroke's
+uncommitted suffix, or a vector line before its path is committed. Each occurrence
+keeps the original observation's camera, layer offset, ruler, pressure and tilt
+calibration and its own elapsed time. An unresolved estimate holds back
+persistent ink for at most 50 ms of sample time; there is no wall-clock deadline.
+Once an occurrence's ink is committed, a later update for it is ignored: committed
+ink, its raster root and its Undo step never change, and no correction restores or
+replays a stroke. Corrections are routed by their flag before any phase handling,
+keep their place in the input queues and never wait for an original pen-up's
+capture or backing. `a_quick_hatch_keeps_each_stroke_as_it_was_first_committed`
+and `estimate_copies_change_only_where_still_uncommitted` in
+[`canvas.rs`](../../crates/layer-engine/src/canvas.rs) cover the boundary.
 
 The [detailed feedback reference](../reference/instant-stroke-feedback.md) records
 input mappings and acceptance criteria. Physical pen testing remains necessary:

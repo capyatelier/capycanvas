@@ -433,8 +433,8 @@ not release a source still held by a bake, contact-start read, history or save.
 Capture can retain pending promises; workers await them off UI/input/render
 submission paths. Errors remain visible to every owner. A consumer's cancellation
 releases its ownership but cannot cancel a producer needed by another consumer.
-Prediction and late correction publish a later root and cannot mutate a root
-already captured for save.
+Prediction never publishes a root, and a sensor correction never changes
+committed ink or a root already captured for save.
 
 ## Scene and query boundary
 

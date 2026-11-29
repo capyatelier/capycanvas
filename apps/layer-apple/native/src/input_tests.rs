@@ -815,7 +815,16 @@ fn assert_sensor_pixels(actual: &[u8], expected: &[u8], context: &str) {
 }
 
 #[test]
-fn estimated_input_abi_matches_final_sensor_oracle_pixels_and_history_on_both_platforms() {
+fn timely_estimated_input_abi_matches_the_corrected_values_on_both_platforms() {
+    estimated_input_abi_matches_its_accepted_values(true);
+}
+
+#[test]
+fn late_estimated_input_abi_keeps_the_committed_values_on_both_platforms() {
+    estimated_input_abi_matches_its_accepted_values(false);
+}
+
+fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
     use layer_core::DefaultBrushPreset as Brush;
     for platform in [0, 1] {
         for brush in [
@@ -842,7 +851,7 @@ fn estimated_input_abi_matches_final_sensor_oracle_pixels_and_history_on_both_pl
                 let revision = unsafe { capy_apple_camera_revision(app.0) };
                 let mut final_sample = [540., 440., 0.85, 0.4, -0.25, 1.6, 0., 2_000_000_000., 1.];
                 let mut initial = final_sample;
-                if estimated == 1 {
+                if estimated == 1 || !timely {
                     initial[2] = 0.15;
                     initial[3] = 0.;
                     initial[5] = 0.;
@@ -866,21 +875,26 @@ fn estimated_input_abi_matches_final_sensor_oracle_pixels_and_history_on_both_pl
                         0
                     );
                 };
-                send(&initial, &[1, estimated as u64], 0);
+                send(&initial, &[1, u64::from(estimated == 1 || !timely)], 0);
+                if estimated == 1 && timely {
+                    send(&final_sample, &[1, 0], 1);
+                }
                 app.draw_frame();
                 let mut moved = final_sample;
                 moved[0] += 45.;
                 moved[1] += 20.;
-                // Cross the bounded sensor wait before correcting the down
-                // sample, so even stateful brushes must rebuild persistent ink.
                 moved[7] += 80_000_000.;
                 moved[8] = 2.;
                 send(&moved, &[0, 0], 0);
                 app.draw_frame();
-                if estimated == 1 {
-                    let mut partial = final_sample;
-                    partial[2] = 0.65;
-                    send(&partial, &[1, 1], 1);
+                fixtures::until(app, &format!("the moved sample is consumed: {platform}/{brush:?}"),
+                    || !app.borrow().host.session.engine().has_pending_input());
+                if !timely {
+                    if estimated == 1 {
+                        let mut partial = final_sample;
+                        partial[2] = 0.65;
+                        send(&partial, &[1, 1], 1);
+                    }
                     app.draw_frame();
                 }
                 let mut up = moved;
@@ -889,9 +903,11 @@ fn estimated_input_abi_matches_final_sensor_oracle_pixels_and_history_on_both_pl
                 up[8] = 3.;
                 send(&up, &[0, 0], 0);
                 app.draw_frame();
-                if estimated == 1 {
-                    // The old down phase is metadata, never a new contact.
-                    send(&final_sample, &[1, 0], 1);
+                if !timely {
+                    if estimated == 1 {
+                        // The old down phase is metadata, never a new contact.
+                        send(&final_sample, &[1, 0], 1);
+                    }
                     app.draw_frame();
                 }
                 app.draw_until_idle();
@@ -902,8 +918,8 @@ fn estimated_input_abi_matches_final_sensor_oracle_pixels_and_history_on_both_pl
                 );
                 assert_eq!(app.borrow().host.session.engine().metrics().committed_strokes,2);
                 // Completed contacts are stored as immutable raster revisions.
-                // Compare backing as well as composited pixels against
-                // the contact delivered with final pressure, tilt and twist.
+                // Compare backing as well as composited pixels against the
+                // contact delivered with the values its ink accepted.
                 let document = app.document();
                 let samples =
                     raster_samples(document.target_raster(document.active_target().unwrap()).unwrap());

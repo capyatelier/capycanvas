@@ -322,7 +322,7 @@ fitted anchors, widths and corrections, check recorded Movink strokes against
 the drawn line between samples, and check that fitting while drawing gives the
 same path as fitting at pen-up.
 `vector_lines_land_under_the_pen_on_moved_layers`,
-`late_pressure_corrections_reshape_the_drawn_line_in_its_undo_step`,
+`sensor_corrections_reshape_only_the_live_vector_line`,
 `move_tool_selects_drags_and_deletes_vector_paths`,
 `arrange_commands_restack_selected_paths_one_step_at_a_time`,
 `figure_shapes_on_vector_layers_become_selected_editable_paths`,

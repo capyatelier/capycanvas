@@ -266,11 +266,11 @@ fn a_stroke_frame_held_on_its_lane_reclaim_asks_for_its_turn_once_the_reclaim_se
     assert!(r.admit_raster_working(1 << 20, crate::frame_demand::Allowance::Fresh).is_err() && r.lane_waits(), "the stroke's reclaim waits on its victim");
     r.memory.claim(claimant);
     pen(&mut canvas, PenPhase::Move, 0.8);
-    for _ in 0..SETTLE_FRAMES { if canvas.engine.canvas_demand() != layer_render::FrameDemand::Work { break; } canvas.frame(canvas.clock + FRAME_NS); }
-    assert!(canvas.engine.has_active_stroke() && canvas.engine.backend().lane_waits() && canvas.engine.canvas_demand() != layer_render::FrameDemand::Work,
+    for _ in 0..SETTLE_FRAMES { if canvas.engine.frame_demand() != layer_render::FrameDemand::Work { break; } canvas.frame(canvas.clock + FRAME_NS); }
+    assert!(canvas.engine.has_active_stroke() && canvas.engine.backend().lane_waits() && canvas.engine.frame_demand() != layer_render::FrameDemand::Work,
         "the held frame sleeps while its reclaim waits: {:?}", canvas.engine.backend().outstanding_terms());
     drop(victim);
-    assert_eq!(canvas.engine.canvas_demand(), layer_render::FrameDemand::Work, "the settled reclaim asks for the held frame's turn: {:?}", canvas.engine.backend().outstanding_terms());
+    assert_eq!(canvas.engine.frame_demand(), layer_render::FrameDemand::Work, "the settled reclaim asks for the held frame's turn: {:?}", canvas.engine.backend().outstanding_terms());
     canvas.frame(canvas.clock + FRAME_NS);
     drop(pinned);
     if canvas.engine.has_active_stroke() { pen(&mut canvas, PenPhase::Up, 0.85); }

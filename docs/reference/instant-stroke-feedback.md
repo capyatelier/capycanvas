@@ -231,9 +231,9 @@ absent, no placeholder records are synthesized by the adapter.
 | Web/Wasm | the active pen's coalesced samples from `pointerrawupdate`, falling back to `pointermove` where raw updates don't arrive; frame time from `performance.now()` after admission | `getPredictedEvents()` from the matching `pointermove` | shared predictor when the list is empty |
 
 UIKit estimated force/altitude/azimuth updates are a separate sensor-correction
-concern. Adapters must preserve their stable sample identity; support for
-amending an unfinalized sample can be added without changing prediction flags
-or committed document semantics.
+concern. Adapters must preserve their stable sample identity. The engine amends
+only samples it has not finalized, without changing prediction flags or committed
+document semantics; see the [input correction contract](../internals/input.md).
 
 ## Latency gate and lower bound
 

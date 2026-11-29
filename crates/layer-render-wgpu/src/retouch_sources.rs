@@ -450,10 +450,6 @@ impl RetouchSources {
         }
     }
 
-    pub fn waiting(&self) -> Option<StrokeId> {
-        self.waiting.as_ref().map(|(stroke, _)| *stroke)
-    }
-
     pub fn take_miss(&mut self) -> Option<StrokeId> {
         let stroke = self.missed.take()?;
         self.reported = Some(stroke);

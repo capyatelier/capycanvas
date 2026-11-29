@@ -224,8 +224,7 @@ locked group.
 
 A `Stroke` stores real pen samples and a `BrushSnapshot`, which captures the brush
 settings used for that stroke. Committed sample storage is shared rather than
-copied whenever history changes. Later sensor corrections replace the affected
-storage while existing snapshots remain stable.
+copied whenever history changes, and later sensor corrections never change it.
 
 `Editor` applies `Edit` values and retains the reverse operations for undo/redo.
 Fills, figures, transforms and mask operations preserve their ordering and source

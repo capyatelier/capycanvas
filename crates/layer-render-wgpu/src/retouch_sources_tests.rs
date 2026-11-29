@@ -192,8 +192,8 @@ fn stroke(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<P
     flush(engine);
 }
 
-fn corrected_replay(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<PenEvent>,
-    path: &[[f32; 2]], up: [f32; 2], late: bool) {
+fn estimated_stroke(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut InputProducer<PenEvent>,
+    path: &[[f32; 2]], up: [f32; 2], updated: bool) {
     let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
     let corrected = |mut event: PenEvent| {
         event.pressure = 0.4;
@@ -201,24 +201,20 @@ fn corrected_replay(engine: &mut CanvasEngine<WgpuRasterizer>, input: &mut Input
         event
     };
     let events: Vec<_> = path.iter().enumerate().map(|(i, &at)| {
-        let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
-        pen(1 + i as u64, phase, at, if late { estimated } else { SampleFlags::PRIMARY })
+        pen(1 + i as u64, if i == 0 { PenPhase::Down } else { PenPhase::Move }, at, estimated)
     }).collect();
     for (i, event) in events.iter().enumerate() {
-        draw(engine, input, if late { *event } else { corrected(*event) });
-        if late && i == 1 {
-            let mut fix = corrected(events[0]);
-            fix.flags = SampleFlags(SampleFlags::CORRECTION.0 | SampleFlags::ESTIMATED.0);
-            draw(engine, input, fix);
+        draw(engine, input, if !updated && i == 0 { corrected(*event) } else { *event });
+        if updated && i == 1 {
+            input.push(PenEvent { flags: SampleFlags(SampleFlags::CORRECTION.0 | SampleFlags::ESTIMATED.0), ..corrected(events[0]) }).unwrap();
+            engine.render_frame().unwrap();
         }
     }
     draw(engine, input, pen(9, PenPhase::Up, up, SampleFlags::PRIMARY));
     flush(engine);
-    if late {
+    if updated {
         for event in &events {
-            let mut fix = corrected(*event);
-            fix.flags = SampleFlags::CORRECTION;
-            draw(engine, input, fix);
+            input.push(PenEvent { flags: SampleFlags::CORRECTION, ..corrected(*event) }).unwrap();
         }
         flush(engine);
     }
@@ -625,17 +621,17 @@ fn contacts_neither_upload_nor_wait_and_a_miss_replays_after_pen_up() {
 fn stroke_start_pages_survive_estimated_samples_and_corrections() {
     let path = [[80., 90.], [130., 110.], [190., 100.], [250., 140.]];
     let mut results = Vec::new();
-    for late in [false, true] {
+    for updated in [false, true] {
         let (mut input, mut engine) = engine(document(SIZE), true);
         engine.set_retouch(Some(RetouchSource::Editing));
         flush(&mut engine);
-        corrected_replay(&mut engine, &mut input, &path, [260., 140.], late);
+        estimated_stroke(&mut engine, &mut input, &path, [260., 140.], updated);
         let (source, complete) = sample(engine.backend_mut(), [0, 0], [0.; 2]);
         assert!(complete);
-        assert!(source.iter().all(|p| close(*p, premultiplied(FILL))), "late={late}: replays copy the restored start");
+        assert!(source.iter().all(|p| close(*p, premultiplied(FILL))), "updated={updated}: the stroke keeps its start pages");
         results.push(target_pages(engine.backend_mut()));
     }
-    assert_eq!(results[0], results[1], "corrections replay to the direct stroke");
+    assert_eq!(results[0], results[1], "the stroke paints the values its ink accepted");
 }
 
 #[test]

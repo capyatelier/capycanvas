@@ -626,7 +626,6 @@ struct FrameReport {
     final_context: Arc<std::sync::OnceLock<Result<EvaluationContext, String>>>,
     pending_work: AtomicBool,
     retouch_miss: std::sync::atomic::AtomicU64,
-    retouch_waiting: std::sync::atomic::AtomicU64,
     memory_refusals: std::sync::atomic::AtomicU64,
     refusals: std::sync::Mutex<Vec<Refusal>>,
     filter_skips: std::sync::atomic::AtomicU64,
@@ -1415,10 +1414,6 @@ impl CanvasRenderer for RenderWorker {
     }
     fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
         let stroke = self.report.retouch_miss.swap(0, Ordering::AcqRel);
-        (stroke != 0).then_some(layer_core::StrokeId(stroke))
-    }
-    fn retouch_waiting(&self) -> Option<layer_core::StrokeId> {
-        let stroke = self.report.retouch_waiting.load(Ordering::Acquire);
         (stroke != 0).then_some(layer_core::StrokeId(stroke))
     }
     fn retire_stroke_sources(&mut self) {
@@ -2547,7 +2542,6 @@ impl Worker {
         if let Some(stroke) = self.renderer.take_retouch_miss() {
             report.retouch_miss.store(stroke.0, Ordering::Release);
         }
-        report.retouch_waiting.store(self.renderer.retouch_waiting().map_or(0, |stroke| stroke.0), Ordering::Release);
         if let Some(state) = &self.overlays && let Some(overlay) = &state.paper
             && self.renderer.paper_overlay_ready(&overlay.paper) {
             report.paper_drawn.store(state.paper_generation, Ordering::Release);

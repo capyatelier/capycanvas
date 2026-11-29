@@ -79,20 +79,24 @@ roll, as Apple documents in
   Partial updates never overwrite resolved fields.
 - The C ABI carries optional token and expecting-update pairs beside the samples.
   Corrections bypass pointer and chrome routing, cursor movement and contact
-  changes, and amend only a previously admitted painting sample. The engine keeps
-  the sample's resolved transform, ruler projection, layer offset and pressure
-  curve, so later camera or brush changes do not reinterpret it.
+  changes, and update only a painting sample the brush has not committed yet. The
+  engine keeps the sample's resolved transform, ruler projection, layer offset and
+  pressure curve, so later camera or brush changes do not reinterpret it.
 - Unresolved estimates stay in the replaceable brush tail only for the shared
-  maximum feedback window; they never hold the whole stroke in preview. Tokens
-  outlive that window for later corrections.
-- Correcting persistent ink rebuilds the original stroke, including stateful
-  pigment and smudge work, and amends the original history point without adding
-  an Undo step or discarding Redo. Saved checkpoints that contain corrected data
-  get new identities. A correction never overwrites an explicit later edit of the
-  same point.
-- Retention is bounded (4096 UIKit observations, 8192 engine tokens). On
-  overflow the oldest token is released with its last known values. Blur and
-  cancellation release the contact's tokens.
+  maximum feedback window; they never hold the whole stroke in preview.
+- Committed ink is never rebuilt: an update that arrives after its sample's ink
+  was committed is ignored. A lift that is still settling takes updates until its
+  last samples are drawn. The stroke keeps its raster root and Undo step, and Redo
+  is kept. Swift still forwards these updates, because only the shared engine
+  knows which samples are committed.
+- Retention is bounded (4096 UIKit observations; 8192 engine tokens, counting
+  committed observations whose capture facts are kept for repeated deliveries,
+  all released when the contact closes). On overflow the oldest committed
+  observation is dropped first, then the oldest token, which keeps its last known
+  values. Blur and cancellation release the contact's tokens.
+  Behind a full input ring, updates wait in the shared deferred queue in arrival
+  order, like other pen samples; that queue discards a held contact past 4096
+  samples but has no separate limit for updates.
 
 ## Keyboard and system gestures
 
@@ -140,7 +144,9 @@ bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/canva
 ```
 
 The Metal check compares final pixels and stored strokes for G-Pen, Pencil,
-watercolor and smudge against input that had final sensor values from the start.
+watercolor and smudge against direct input with the values the brush accepted:
+the final sensor values for timely updates, and the original estimates for
+updates that arrive after their samples are committed.
 `canvas-native-input.swift` drives the assembled AppKit editor with local mouse,
 key, wheel, pinch and rotation events, application suspend and resume, and a
 Metal restart. The UIKit fixtures `canvas-hover.swift`, `pencil-estimates.swift`

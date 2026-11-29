@@ -285,7 +285,7 @@ impl NativeHost {
         else {self.preparation.retire();}
     }
     pub fn poll_preparation(&mut self)->layer_render::FrameDemand {
-        self.session.poll_corrections();
+        self.session.poll_completed_stroke();
         if self.preparation.take() {
             self.warm.retain(|_, gpu| gpu.keeps_warm());
             if !self.startup.complete && let Some(Ok(progress)) = self.session.renderer_mut().0.as_mut().map(|gpu| gpu.poll_startup()) {
@@ -1617,6 +1617,72 @@ mod tests {
         let again = host.toolbar_stamp(None, Some(stamp.request_id)).unwrap().unwrap();
         assert!(!again.pending && again.alpha.is_empty() && again.request_id == stamp.request_id, "the open preview receives the stamp's pixels once");
         assert_eq!(presented.serve(&mut host, &clock, deadline, std::time::Duration::from_millis(300)), 0);
+    }
+
+    #[test]
+    fn a_quick_hatch_keeps_each_stroke_as_it_was_first_drawn() {
+        type Sample = (u64, [f64; 2], f64, f64, [u64; 2], bool);
+        let root = |host: &NativeHost| crate::test_support::active_source(host.session.engine().document()).raster.identity();
+        let draw = |samples: &[Sample], intervening: bool, frames_while_down: usize| -> (Vec<u8>, Vec<u8>, [u64; 2]) {
+            let (_reference, mut stored) = gpu_host(layer_ui::Platform::Ios, [512, 384]);
+            let host: &mut NativeHost = &mut stored;
+            host.session.renderer_mut().0.as_mut().unwrap().finish_startup_catalog();
+            let clock = std::cell::Cell::new(0u64);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while !host.startup.complete || host.frame_demand() != layer_render::FrameDemand::Wait { frame_step(host, &clock, deadline); }
+            host.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::Feedback, value: layer_ui::PreferenceValue::Bool(false) } }).unwrap();
+            let revision = host.session.state().camera.revision;
+            let settle = |host: &mut NativeHost| {
+                let mut frames = 0;
+                while host.session.engine().has_pending_input() || host.session.engine().has_active_stroke()
+                    || host.session.engine().has_pending_document_edits() || host.session.engine().raster_backing_pending() {
+                    frame_step(host, &clock, deadline);
+                    frames += 1;
+                    assert!(frames < 200, "queued strokes never finished: {}", host.session.rendering_diagnostics());
+                }
+            };
+            let mut first = 0;
+            for (index, &(id, [x, y], pressure, phase, updates, correction)) in samples.iter().enumerate() {
+                host.pointer_batch_updates(PointerBatch { id, tool: 0, button: 0, predicted: false, view_revision: revision,
+                    device_flags: SampleFlags::NONE, records: &[x, y, pressure, 0.1, 0.1, 0., 0., 10_000_000. * (index + 1) as f64, phase] },
+                    if updates[0] == 0 { &[] } else { &updates }, correction).unwrap();
+                if phase == 3. && id == 1 && !correction {
+                    settle(host);
+                    first = root(host);
+                }
+                if correction && id == 1 && intervening { frame_step(host, &clock, deadline); }
+                if id == 2 && phase == 2. && !correction { for _ in 0..frames_while_down { frame_step(host, &clock, deadline); } }
+            }
+            settle(host);
+            let both = host.session.renderer_mut().0.as_mut().unwrap().readback_srgb_rgba8().unwrap();
+            host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo }).unwrap();
+            settle(host);
+            let undone = root(host);
+            let pixels = host.session.renderer_mut().0.as_mut().unwrap().readback_srgb_rgba8().unwrap();
+            host.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Undo }).unwrap();
+            settle(host);
+            assert!(!host.session.engine().can_undo(), "each stroke is one undo step");
+            (pixels, both, [first, undone])
+        };
+        let drawn: [Sample; 6] = [
+            (1, [40., 60.], 0.8, 1., [0; 2], false), (1, [140., 60.], 0.8, 2., [0; 2], false), (1, [240., 60.], 0.8, 3., [0; 2], false),
+            (2, [40., 200.], 0.8, 1., [0; 2], false), (2, [140., 200.], 0.8, 2., [0; 2], false), (2, [240., 200.], 0.8, 3., [0; 2], false),
+        ];
+        let (first, both, _) = draw(&drawn, false, 0);
+        let estimated: [Sample; 9] = [
+            (1, [40., 60.], 0.8, 1., [101, 0], false), (1, [140., 60.], 0.8, 2., [102, 1], false), (1, [240., 60.], 0.8, 3., [103, 1], false),
+            (1, [140., 60.], 0.2, 2., [102, 0], true), (1, [240., 60.], 0.2, 3., [103, 0], true),
+            (2, [40., 200.], 0.8, 1., [201, 0], false), (2, [140., 200.], 0.8, 2., [202, 1], false),
+            (2, [140., 200.], 0.2, 2., [202, 0], true), (2, [240., 200.], 0.8, 3., [203, 0], false),
+        ];
+        for (intervening, frames_while_down) in [(false, 0), (false, 4), (true, 0)] {
+            let (undone, painted, [original, revealed]) = draw(&estimated, intervening, frames_while_down);
+            let label = format!("intervening={intervening} frames_while_down={frames_while_down}");
+            assert!(painted == both, "{label}: both strokes keep the values they committed");
+            assert!(undone == first, "{label}: undoing the second stroke shows the first exactly as drawn");
+            assert_eq!(original, revealed, "{label}: the first stroke keeps its original root");
+        }
     }
 
     #[test]
@@ -4486,7 +4552,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires an explicitly selected hardware GPU"]
-    fn estimated_input_tokens_reach_committed_stroke_corrections() {
+    fn estimated_input_tokens_leave_committed_strokes_unchanged() {
         let _shutdown = GpuReference(None);
         let gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         assert_ne!(gpu.adapter().get_info().device_type, wgpu::DeviceType::Cpu);
@@ -4555,7 +4621,7 @@ mod tests {
             .unwrap();
         let camera = json!(host.session.state().camera);
         let paint_start = host.paint_start_sequence();
-        let correction_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let correction_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         host.pointer_batch_updates(
             PointerBatch {
                 id: 7,
@@ -4579,11 +4645,8 @@ mod tests {
             frame_step(&mut host, &clock, correction_deadline);
         }
         let after = &crate::test_support::active_source(host.session.engine().document()).raster;
-        assert_ne!(
-            after, &before,
-            "late correction publishes a replacement raster root"
-        );
-        assert_ne!(host.session.engine().checkpoint(), checkpoint, "a prior save remains dirty after correction");
+        assert_eq!(after.identity(), before.identity(), "a committed stroke keeps its raster root");
+        assert_eq!(host.session.engine().checkpoint(), checkpoint, "a late update leaves the saved state clean");
         assert_eq!(host.session.engine().metrics().committed_strokes, 1);
         let after_pixels = host.session
             .renderer_mut()
@@ -4592,10 +4655,7 @@ mod tests {
             .unwrap()
             .readback_srgb_rgba8()
             .unwrap();
-        assert_ne!(
-            after_pixels, before_pixels,
-            "corrected pressure/position changes pixels"
-        );
+        assert!(after_pixels == before_pixels, "a late update changes no pixels");
         assert!(host.last_pen.is_none());
         assert!(!host.session.holding_input());
         assert_eq!(json!(host.session.state().camera), camera);
@@ -4606,7 +4666,7 @@ mod tests {
             frame_step(&mut host, &clock, publication_deadline);
         }
         assert!(crate::test_support::active_source(host.session.engine().document()).raster.is_empty());
-        assert!(!host.session.engine().can_undo(), "correction adds no undo entry");
+        assert!(!host.session.engine().can_undo(), "the update adds no undo entry");
     }
 
     #[test]

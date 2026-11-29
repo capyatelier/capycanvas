@@ -388,8 +388,8 @@ save. [`reconcile_rasters`](../../crates/layer-render-wgpu/src/raster.rs) and
 publish once, preserve errors, reserve pending bytes and prioritize presentation.
 Cancellation of one consumer cannot abandon a source another consumer owns.
 Saved checkpoints identify the captured edit, not whichever scene is current
-when asynchronous encoding completes. Prediction and the late-correction window
-remain transient; a correction cannot mutate an older saved snapshot.
+when asynchronous encoding completes. Prediction remains transient; a sensor
+correction never changes committed ink or a saved snapshot.
 
 These consumers must adopt the same scene/source contracts at the baseline
 cutover, rather than flatten arbitrary graphs into temporary layer documents:

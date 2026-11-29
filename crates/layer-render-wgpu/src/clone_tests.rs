@@ -229,17 +229,17 @@ fn aligned_strokes_keep_one_offset_and_others_restart_at_the_source() {
 }
 
 #[test]
-fn clone_replays_from_estimates_and_corrections_match_a_direct_stroke() {
+fn clone_strokes_from_estimates_paint_the_values_their_ink_accepted() {
     let path = [[80., 90.], [350., 90.], [650., 140.], [650., 380.], [80., 380.], [80., 90.]];
     let mut results = Vec::new();
-    for late in [false, true] {
+    for updated in [false, true] {
         let (mut input, mut engine) = cloner(document(EXTENT), TARGET, RetouchSource::References, true);
         source_at(&mut engine, 400., 300., |_| {});
-        corrected_replay(&mut engine, &mut input, &path, [80., 96.], late);
+        estimated_stroke(&mut engine, &mut input, &path, [80., 96.], updated);
         results.push(target_pages(engine.backend_mut()));
     }
     assert!(results[0].iter().any(|(_, page)| page.iter().any(|p| p[3] > 0.)), "the clone painted");
-    assert_eq!(results[0], results[1], "corrections replay to the direct stroke");
+    assert_eq!(results[0], results[1], "a timely update of the first point realigns the source and later updates change nothing");
 }
 
 /// The ink layer over an image layer that is a reference: one rotated,

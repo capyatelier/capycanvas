@@ -469,20 +469,20 @@ fn healing_matches_tone_on_the_documents_values() {
 }
 
 #[test]
-fn healing_replays_from_estimates_and_corrections_match_a_direct_stroke() {
+fn healing_strokes_from_estimates_paint_the_values_their_ink_accepted() {
     let path = [[580., 190.], [630., 210.], [690., 200.], [750., 240.]];
     for preset in [DefaultBrushPreset::HealingBrush, DefaultBrushPreset::SpotHealingBrush] {
         let mut results = Vec::new();
-        for late in [false, true] {
+        for updated in [false, true] {
             let doc = photo(|x, y| grey(texture_and_gradient(x, y)));
             let (mut input, mut engine) = healer(doc, preset, 40., true);
             source_at(&mut engine, 200., 300.);
-            corrected_replay(&mut engine, &mut input, &path, [760., 246.], late);
-            if late { assert!(counts(&engine).heals >= 2, "{preset:?}: the correction heals again"); }
-            results.push(target_pages(engine.backend_mut()));
+            estimated_stroke(&mut engine, &mut input, &path, [760., 246.], updated);
+            results.push((counts(&engine).heals, target_pages(engine.backend_mut())));
         }
-        assert!(results[0].iter().any(|(_, page)| page.iter().any(|p| p[3] > 0.)), "{preset:?} painted");
-        assert_eq!(results[0], results[1], "{preset:?}: corrections replay to the direct stroke");
+        assert!(results[0].1.iter().any(|(_, page)| page.iter().any(|p| p[3] > 0.)), "{preset:?} painted");
+        assert_eq!(results[0].0, results[1].0, "{preset:?}: a late update heals nothing again");
+        assert_eq!(results[0].1, results[1].1, "{preset:?}: the stroke paints the values its ink accepted");
     }
 }
 

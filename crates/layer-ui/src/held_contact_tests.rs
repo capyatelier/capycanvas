@@ -94,7 +94,7 @@ fn a_held_contact_asks_for_no_frame_until_painting_is_ready() {
     assert_ne!(s.frame_demand(), layer_render::FrameDemand::Wait, "painting becoming ready resumes the held contact");
     settle(&mut s);
     assert!(!s.holding_input() && s.deferred_edits.is_empty());
-    assert!(matches!(s.frame_demand(), layer_render::FrameDemand::WaitUntil(_)), "the painted stroke only waits for its correction window to end");
+    assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait, "the painted stroke leaves no deadline");
 }
 
 #[test]
@@ -650,4 +650,111 @@ fn a_predicted_sample_of_a_held_contact_after_a_live_touch_stays_out_of_the_outg
     assert!(!s.engine.has_pending_input() && s.can_park_document(), "a predicted sample of a held pen contact reached the outgoing drawing");
     s.input(pointer_input(9, ContactPhase::Up, PointerKind::Touch, PointerButton::Primary, [700., 500.], 26_000_000)).unwrap();
     drop(switch);
+}
+
+#[test]
+fn a_deferred_sensor_update_reaches_the_parked_lift_once_the_ring_drains() {
+    use layer_engine::recording::{self, Event, Record, StopReason};
+    for saturated in [false, true] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 1. }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: 8. }).unwrap();
+        s.frame(1, 1).unwrap();
+        s.stroke_recording().start("deferred sensor update").unwrap();
+        let mut last = event(&s, 1, PenPhase::Down, 0.5);
+        let mut estimated = Vec::new();
+        for index in 0..2248u64 {
+            let x = if index < 2048 { 100. + (index % 100) as f32 * 4. } else { 100. + (index - 2048) as f32 * 4. };
+            last = PenEvent {
+                sequence: index + 1,
+                timestamp_ns: 1_000_000_000 + index * 4_000_000,
+                phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                surface_position: layer_core::Point { x, y: 300. },
+                flags: if index < 2048 { SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0) } else { SampleFlags::PRIMARY },
+                ..last
+            };
+            if index < 2048 { estimated.push(last); }
+            s.pen(last);
+            s.frame(last.timestamp_ns, last.timestamp_ns + 8_000_000).unwrap();
+        }
+        let up = PenEvent {
+            phase: PenPhase::Up,
+            sequence: last.sequence + 1,
+            timestamp_ns: last.timestamp_ns + 1_000_000,
+            surface_position: layer_core::Point { x: last.surface_position.x, y: last.surface_position.y + 30. },
+            flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+            ..last
+        };
+        s.pen(up);
+        s.frame(up.timestamp_ns, up.timestamp_ns + 8_000_000).unwrap();
+        assert!(s.engine.has_active_stroke() && s.engine.raster_backing_pending(), "the lift is parked");
+        for index in 0..(8191 + usize::from(saturated)) {
+            let partial = index % 4 != 3;
+            s.pen(PenEvent {
+                flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0 | if partial { SampleFlags::ESTIMATED.0 } else { 0 }),
+                pressure: 0.5 + 0.05 * (index % 4 + 1) as f32,
+                ..estimated[index / 4]
+            });
+        }
+        assert!(!s.holding_input(), "saturated={saturated}");
+        s.pen(PenEvent { pressure: 0.85, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..up });
+        assert_eq!(s.holding_input(), saturated, "only the wanted update waits outside the full ring");
+        let mut frames = 0;
+        while s.holding_input() || s.engine.has_pending_input() {
+            frames += 1;
+            assert!(frames <= 4, "saturated={saturated}: the deferred update drains while the lift settles");
+            let now = up.timestamp_ns + frames * 1_000_000;
+            s.frame(now, now + 8_000_000).unwrap();
+        }
+        assert!(s.engine.has_active_stroke() && s.engine.metrics().committed_strokes == 0, "saturated={saturated}: the update arrives before the lift commits");
+        for ms in [32, 34, 36, 60, 64] {
+            let now = up.timestamp_ns + ms * 1_000_000;
+            s.frame(now, now + 8_000_000).unwrap();
+        }
+        assert!(!s.holding_input() && !s.engine.has_active_stroke(), "saturated={saturated}");
+        assert_eq!(s.engine.metrics().committed_strokes, 1);
+        let mut recording = s.stroke_recording();
+        recording.stop(StopReason::Manual);
+        let records = recording::read(recording.bytes().unwrap().as_slice()).unwrap();
+        let replaced = records.iter().filter(|record| matches!(record, Record::Predictor(Event::Replace(..)))).count();
+        let raw = records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.flags.contains(SampleFlags::CORRECTION))).count();
+        assert_eq!(raw, 8192 + usize::from(saturated), "saturated={saturated}: every update is received");
+        assert_eq!(replaced, 1, "saturated={saturated}: only the update to the parked lift changes a sample");
+    }
+}
+
+#[test]
+fn an_update_queued_behind_its_held_original_applies_and_stale_ones_have_no_side_effects() {
+    use layer_engine::recording::{self, Event, Record, StopReason};
+    let mut s = held_session();
+    s.stroke_recording().start("routing").unwrap();
+    let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+    let a = [PenEvent { flags: estimated, ..event(&s, 1, PenPhase::Down, 0.3) }, PenEvent { flags: estimated, ..event(&s, 2, PenPhase::Move, 0.3) },
+        event(&s, 3, PenPhase::Up, 0.3)];
+    let update = |sample: PenEvent, pressure: f32| PenEvent { pressure, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..sample };
+    s.pen(a[0]);
+    s.pen(update(a[0], 0.9));
+    assert!(s.holding_input() && !s.engine.has_active_stroke(), "the update waits behind its held original");
+    s.renderer_mut().painting_unready = false;
+    s.pen(a[1]);
+    s.pen(a[2]);
+    settle(&mut s);
+    assert!(!s.holding_input() && s.engine.metrics().committed_strokes == 1);
+    s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    settle(&mut s);
+    assert!(s.engine.can_redo());
+    invoke(&mut s, CommandId::Lasso);
+    s.pen(update(a[0], 0.5));
+    assert!(s.selection_tools.gesture_mode.is_none() && s.layer_interaction.path.is_empty(), "a stale Down-phase update starts no selection");
+    s.pen(update(a[2], 0.5));
+    settle(&mut s);
+    assert!(s.engine.can_redo(), "stale updates keep Redo");
+    assert!(!s.engine.has_pending_input() && !s.holding_input());
+    let mut recording = s.stroke_recording();
+    recording.stop(StopReason::Manual);
+    let records = recording::read(recording.bytes().unwrap().as_slice()).unwrap();
+    let replaced: Vec<_> = records.iter().filter_map(|record| match record { Record::Predictor(Event::Replace(index, _)) => Some(*index), _ => None }).collect();
+    assert_eq!(replaced, [0], "only the update queued behind its original reaches the ink");
+    let raw = records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.flags.contains(SampleFlags::CORRECTION))).count();
+    assert_eq!(raw, 3, "every delivered update is recorded once");
 }

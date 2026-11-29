@@ -1070,12 +1070,7 @@ pub trait CanvasRenderer {
     fn take_retouch_miss(&mut self) -> Option<StrokeId> {
         None
     }
-    /// A finished retouching stroke whose replay waits for source pixels
-    /// still being evaluated; it stays correctable until it is reported.
-    fn retouch_waiting(&self) -> Option<StrokeId> {
-        None
-    }
-    /// The latest stroke can no longer be corrected, so its stroke-start
+    /// The latest stroke can no longer be replayed, so its stroke-start
     /// pixels may be released.
     fn retire_stroke_sources(&mut self) {}
     fn take_refused_stroke(&mut self) -> Option<Refusal> { None }

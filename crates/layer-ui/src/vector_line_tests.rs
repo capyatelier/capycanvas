@@ -254,35 +254,76 @@ fn vector_lines_land_under_the_pen_on_moved_layers() {
 }
 
 #[test]
-fn late_pressure_corrections_reshape_the_drawn_line_in_its_undo_step() {
-    let (mut s, layer) = vector_session();
+fn sensor_corrections_reshape_only_the_live_vector_line() {
     let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
-    let events: Vec<PenEvent> = (0..40u64).map(|i| {
-        let phase = if i == 0 { PenPhase::Down } else if i == 39 { PenPhase::Up } else { PenPhase::Move };
-        let mut e = event(&s, i + 1, phase, 0.15);
-        e.surface_position.x = 150. + i as f32 * 6.;
-        e.flags = estimated;
-        e
-    }).collect();
-    for (i, e) in events.iter().enumerate() {
-        s.pen(*e);
-        s.frame((i as u64 + 1) * 10_000_000, (i as u64 + 1) * 10_000_000).unwrap();
-    }
-    let widest = |s: &UiSession<Recorder>| {
-        let object = s.engine.document().scene().vector_layer(layer).unwrap().clone();
-        assert_eq!(object.path_count(), 1);
-        let (_, path) = object.paths().next().unwrap();
-        path.style.strokes().next().unwrap().width
+    let update = |sample: &PenEvent, pressure: f32| PenEvent { pressure, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*sample };
+    let line = |s: &UiSession<Recorder>, first: u64, from: [f64; 2]| -> Vec<PenEvent> {
+        (0..40u64).map(|i| {
+            let phase = if i == 0 { PenPhase::Down } else if i == 39 { PenPhase::Up } else { PenPhase::Move };
+            PenEvent { surface_position: surface_at(s, [from[0] + i as f64 * 6., from[1]]), flags: estimated, ..event(s, first + i, phase, 0.15) }
+        }).collect()
     };
-    let before = widest(&s);
-    for (i, e) in events.iter().enumerate() {
-        s.pen(PenEvent { pressure: 0.9, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*e });
-        s.frame((50 + i as u64) * 10_000_000, (50 + i as u64) * 10_000_000).unwrap();
-    }
-    assert!(widest(&s) > before * 2., "{} vs {before}", widest(&s));
+    let draw = |s: &mut UiSession<Recorder>, events: &[PenEvent], live: bool, clock: &mut u64| {
+        for (i, e) in events.iter().enumerate() {
+            s.pen(*e);
+            if live && i > 0 { s.pen(update(&events[i - 1], 0.9)); }
+            *clock += 10_000_000;
+            s.frame(*clock, *clock).unwrap();
+        }
+    };
+    let late = |s: &mut UiSession<Recorder>, events: &[PenEvent], clock: &mut u64| {
+        for e in events {
+            s.pen(update(e, 0.5));
+            *clock += 10_000_000;
+            s.frame(*clock, *clock).unwrap();
+        }
+    };
+    let width = |s: &UiSession<Recorder>, layer| {
+        let object = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+        object.paths().next().map(|(_, path)| path.style.strokes().next().unwrap().width)
+    };
+    let mut clock = 0;
+    let (mut reference, reference_layer) = vector_session();
+    let events = line(&reference, 1, [150., 300.]);
+    draw(&mut reference, &events, false, &mut clock);
+    let (mut s, layer) = vector_session();
+    let events = line(&s, 1, [150., 300.]);
+    clock = 0;
+    draw(&mut s, &events, true, &mut clock);
+    assert!(width(&s, layer).unwrap() > width(&reference, reference_layer).unwrap() * 2., "live updates reshape the line before it commits");
+    let committed = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    let checkpoint = s.engine.checkpoint();
+    late(&mut s, &events, &mut clock);
+    invoke(&mut s, CommandId::Move);
+    late(&mut s, &events, &mut clock);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &committed, "a committed path ignores later updates");
+    assert_eq!(s.engine.checkpoint(), checkpoint);
     s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
-    s.frame(2_000_000_000, 2_000_000_000).unwrap();
-    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 0, "the line and its corrections are one step");
+    s.frame(clock + 10_000_000, clock + 10_000_000).unwrap();
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().path_count(), 0, "the line is one undo step");
+    late(&mut s, &events, &mut clock);
+    assert!(s.engine.can_redo(), "a stale update keeps Redo");
+    s.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+    s.frame(clock + 20_000_000, clock + 20_000_000).unwrap();
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &committed);
+
+    let first = committed.paths().next().unwrap().1.clone();
+    let [_, end] = first.open_ends().unwrap();
+    let on = surface_at(&s, first.geometry.subpaths()[0].anchor(0).point());
+    press(&mut s, 200, &[on, on]);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    let continuation = line(&s, 300, end);
+    clock = clock.max(3_000_000_000);
+    draw(&mut s, &continuation, false, &mut clock);
+    let continued = s.engine.document().scene().vector_layer(layer).unwrap().clone();
+    assert_eq!(continued.path_count(), 1, "the line continues the selected path");
+    let checkpoint = s.engine.checkpoint();
+    late(&mut s, &continuation, &mut clock);
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap(), &continued, "a continued path ignores later updates");
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+    s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    s.frame(clock + 10_000_000, clock + 10_000_000).unwrap();
+    assert_eq!(s.engine.document().scene().vector_layer(layer).unwrap().paths().next().unwrap().1, &first, "one undo step restores the line");
 }
 
 #[test]

@@ -181,8 +181,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_pen(event);
     }
     pub(super) fn contact_waits_for_raster_backing(&self, event: &PenEvent) -> bool {
-        matches!(event.phase, PenPhase::Down | PenPhase::Up) && self.engine.raster_backing_pending()
-            || event.phase==PenPhase::Down && self.fill_waits_for_commit()
+        !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && (matches!(event.phase, PenPhase::Down | PenPhase::Up) && self.engine.raster_backing_pending()
+                || event.phase==PenPhase::Down && self.fill_waits_for_commit())
     }
     pub(super) fn apply_loaded_paper(&mut self) -> u32 {
         if self.rendering_suspended || !self.deferred_edits.is_empty() || !self.canvas_idle() || self.engine.raster_backing_pending() { return 0; }
@@ -310,7 +311,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn deferred_edit_waits(&self, edit: &DeferredEdit) -> bool {
         self.applying_mode() || (self.engine.raster_backing_pending()
-            && !matches!(&edit.input, EditInput::Action(action) if configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action))) || self.files.pending.is_some()
+            && !matches!(&edit.input, EditInput::Action(action) if configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action))
+            && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
             || matches!(&edit.input,EditInput::Action(_)) && self.fill_waits_for_commit()
             || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && !self.paint_ready() || self.contact_waits_for_raster_backing(event))
             || (matches!(&edit.input, EditInput::Action(action) if !configures_brush(action))

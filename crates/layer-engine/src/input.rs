@@ -332,6 +332,11 @@ impl<T> InputConsumer<T> {
         let slots = inner.slots();
         inner.read_chunk(slots).is_ok_and(|chunk| { let (first, second) = chunk.as_slices(); first.iter().chain(second).any(found) })
     }
+    pub fn find(&self, found: impl Fn(&T) -> bool) -> Option<T> where T: Copy {
+        let mut inner = self.inner.borrow_mut();
+        let slots = inner.slots();
+        inner.read_chunk(slots).ok().and_then(|chunk| { let (first, second) = chunk.as_slices(); first.iter().chain(second).find(|item| found(item)).copied() })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -339,7 +344,6 @@ pub struct StrokeBuilder {
     real: Vec<StrokePoint>,
     predicted: Vec<StrokePoint>,
     start_ns: Option<u64>,
-    last_real_source: usize,
     last_event: Option<PenEvent>,
     tilt: TiltCurve,
 }
@@ -350,7 +354,6 @@ impl StrokeBuilder {
             real: Vec::with_capacity(samples),
             predicted: Vec::with_capacity(32),
             start_ns: None,
-            last_real_source: 0,
             last_event: None,
             tilt: TiltCurve::default(),
         }
@@ -380,7 +383,6 @@ impl StrokeBuilder {
             self.predicted.push(point);
         } else {
             self.predicted.clear();
-            self.last_real_source = self.real.len();
             self.last_event = Some(event);
             self.real.push(point);
         }
@@ -413,10 +415,6 @@ impl StrokeBuilder {
         if moved { self.predicted.clear(); }
         self.real[index] = point;
         moved
-    }
-
-    pub(crate) fn last_real_source(&self) -> usize {
-        self.last_real_source
     }
 
     pub fn elapsed_micros_at(&self, timestamp_ns: u64) -> Option<u32> {

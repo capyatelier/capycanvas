@@ -21,9 +21,13 @@ fn dry_finish(
     pen.phase = PenPhase::Up;
     pen.timestamp_ns += 16_000_000;
     input.push(pen).unwrap();
-    for frame in 0..8 { dry_tap_frame(engine, pen.timestamp_ns + frame * 16_000_000); }
+    let mut closed = None;
+    for frame in 0..8 {
+        dry_tap_frame(engine, pen.timestamp_ns + frame * 16_000_000);
+        closed = engine.completed_stroke.clone().or(closed);
+    }
     let mut replay = Vec::new();
-    DabGenerator::generate(engine.completed_stroke.as_ref().unwrap(), engine.document().composition().color.space, &mut replay);
+    DabGenerator::generate(closed.as_ref().unwrap(), engine.document().composition().color.space, &mut replay);
     assert_eq!(engine.backend().persistent, replay);
     assert!(engine.backend().preview.is_empty());
 }
@@ -113,12 +117,14 @@ fn queued_correction_updates_the_unrendered_pen_up_lift() {
             .unwrap()
     };
     assert_eq!(end(&engine.backend.preview), end(&expected));
+    let mut closed = None;
     for milliseconds in [52, 84, 116] {
         dry_tap_frame(&mut engine, up.timestamp_ns + milliseconds * 1_000_000);
+        closed = engine.completed_stroke.clone().or(closed);
     }
     let mut replay = Vec::new();
     DabGenerator::generate(
-        engine.completed_stroke.as_ref().unwrap(),
+        closed.as_ref().unwrap(),
         engine.document().composition().color.space,
         &mut replay,
     );
@@ -427,8 +433,10 @@ fn dry_sample_gap_freezes_preview_and_ignores_the_late_up_pose() {
             pen.tilt_radians = [1.1, 0.7];
             pen.twist_radians = 1.3;
             input.push(pen).unwrap();
+            let mut closed = None;
             for i in 0..8 {
                 dry_tap_frame(&mut engine, pen.timestamp_ns + i * 16_000_000);
+                closed = engine.completed_stroke.clone().or(closed);
             }
             assert_eq!(
                 engine.backend().persistent[before..],
@@ -437,7 +445,7 @@ fn dry_sample_gap_freezes_preview_and_ignores_the_late_up_pose() {
             );
             let mut replay = Vec::new();
             DabGenerator::generate(
-                engine.completed_stroke.as_ref().unwrap(),
+                closed.as_ref().unwrap(),
                 engine.document().composition().color.space,
                 &mut replay,
             );
@@ -491,12 +499,14 @@ fn dry_gap_commit_depends_on_event_times_and_not_preview_or_settlement_frames() 
                     pen.pressure = 0.;
                     input.push(pen).unwrap();
                     let rendered_at = pen.timestamp_ns + if dense { 0 } else { 3_000_000_000 };
+                    let mut closed = None;
                     for i in 0..8 {
                         dry_tap_frame(&mut engine, rendered_at + i * 16_000_000);
+                        closed = engine.completed_stroke.clone().or(closed);
                     }
                     let mut replay = Vec::new();
                     DabGenerator::generate(
-                        engine.completed_stroke.as_ref().unwrap(),
+                        closed.as_ref().unwrap(),
                         engine.document().composition().color.space,
                         &mut replay,
                     );
@@ -585,13 +595,14 @@ fn dry_contact_budget_keeps_the_last_real_move_after_a_sample_gap() {
                 .builder
                 .push(pen, ViewTransform::IDENTITY, PressureCurve::default());
             if !feedback {
-                let point = *engine.builder.real_points().last().unwrap();
-                engine.append_real_dab(Some((point, engine.builder.real_points().len() - 1)), false);
+                engine.append_real_point(engine.builder.real_points().len() - 1, false);
             }
         }
         assert_eq!(engine.builder.real_points().len(), MAX_CONTACT_POINTS);
+        let mut closed = None;
         for i in 0..8 {
             dry_tap_frame(&mut engine, pen.timestamp_ns + 200_000_000 + i * 16_000_000);
+            closed = engine.completed_stroke.clone().or(closed);
         }
         assert_eq!(engine.metrics().input_budget_completions, 1);
         assert!(!engine.has_active_stroke());
@@ -605,7 +616,7 @@ fn dry_contact_budget_keeps_the_last_real_move_after_a_sample_gap() {
         );
         let mut replay = Vec::new();
         DabGenerator::generate(
-            engine.completed_stroke.as_ref().unwrap(),
+            closed.as_ref().unwrap(),
             engine.document().composition().color.space,
             &mut replay,
         );

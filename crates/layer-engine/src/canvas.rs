@@ -46,7 +46,6 @@ const BATCH_CAPACITY: usize = 64;
 // keeping exchange far below the eight-sample display-frame cadence that made
 // carried color advance in visible bands.
 pub(crate) const MAX_CONTACT_POINTS: usize = 131_072;
-const CORRECTION_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 const MEMORY_REFUSAL: &str = "Not enough memory to submit the raster edit";
 const MAX_WET_DABS_PER_BATCH: u32 = 3;
 // Smudge contacts compose into one bounded semi-Lagrangian backtrace. Live
@@ -112,7 +111,7 @@ struct ActiveStroke {
     ruler: Option<layer_core::RulerConstraint>,
     /// The renderer could not sample this retouching stroke's whole source
     /// while the pen was down.
-    replay_after_contact: bool,
+    retouch_missed: bool,
     /// The Clone source as this stroke found it, before anchoring it.
     clone_start: Option<CloneSource>,
     barrel_twist: bool,
@@ -210,7 +209,6 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     pending_up: Option<(PenEvent, u64)>,
     frame_clock_ns: Option<u64>,
     completed_stroke: Option<Stroke>,
-    completed_at: Option<web_time::Instant>,
     completed_publication: Option<layer_core::raster::RasterRevision>,
     completed_before: Option<layer_core::raster::RasterRevision>,
     completed_clone_start: Option<CloneSource>,
@@ -220,7 +218,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     admitted_samples: Vec<(u64, usize)>,
     pending_frame: Option<PreparedFrame>,
     rebuild_completed: bool,
-    estimates: std::collections::BTreeMap<(u64, u64), corrections::EstimatedPoint>,
+    estimates: corrections::Estimates,
     pending_chunk_dabs: Vec<Dab>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
@@ -299,7 +297,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             pending_up: None,
             frame_clock_ns: None,
             completed_stroke: None,
-            completed_at: None,
             completed_publication: None,
             completed_before: None,
             completed_clone_start: None,
@@ -355,7 +352,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
-            finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_at:_,completed_publication:_,completed_before:_,
+            finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_before:_,
             completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
@@ -373,6 +370,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return Err(DocumentError::InvalidLayerOperation("The restored session does not match the prepared drawing"));
         }
         self.editor = editor;
+        self.release_completed_stroke();
         Ok(())
     }
 
@@ -427,11 +425,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.dabs = Vec::new();
         self.batches = Vec::new();
         self.pending_chunk_dabs = Vec::new();
-        self.completed_stroke = None;
-        self.completed_publication = None;
-        self.completed_at = None;
-        self.completed_before = None;
-        self.estimates.clear();
+        self.release_completed_stroke();
     }
 
     /// Replace GPU state while retaining committed raster roots and history.
@@ -839,7 +833,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     ) -> Result<(), DocumentError> {
         if amend.is_some_and(|checkpoint|checkpoint!=self.checkpoint()) {return Err(DocumentError::InvalidLayerOperation("The fill changed"));}
         self.flush_pending_edits()?;
-        self.end_corrections();
         if self.has_active_stroke() {
             return Err(DocumentError::InvalidLayerOperation("Finish the stroke first"));
         }
@@ -924,6 +917,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if amend.is_some() {self.editor.amend(Edit::Batch(edits))?;}
         else if let Some(reservation) = reservation { self.editor.perform_reserved(Edit::Batch(edits), reservation)?; }
         else {self.editor.perform(Edit::Batch(edits))?;}
+        self.release_completed_stroke();
         self.transform_preview = None;
         self.composite_all |= removes;
         self.batches.extend(batches);
@@ -1025,10 +1019,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .any(raster_edit_batch)
     }
     pub fn frame_demand(&self) -> layer_render::FrameDemand {
-        let canvas = self.canvas_demand();
-        if self.waits_on_backend() { canvas } else { canvas.sooner(self.correction_demand()) }
-    }
-    pub fn canvas_demand(&self) -> layer_render::FrameDemand {
         use layer_render::FrameDemand;
         if self.waits_on_backend() { return self.backend.next_frame(); }
         let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() {
@@ -1042,15 +1032,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     fn waits_on_backend(&self) -> bool {
         self.backend.waits_for_frame_slot() || self.pending_frame.as_ref().is_some_and(|frame| frame.held)
-            && !self.input.contains(|event| event.phase == PenPhase::Cancel)
+            && !self.cancels_held_contact()
     }
-    fn correction_demand(&self) -> layer_render::FrameDemand {
-        use layer_render::FrameDemand;
-        match self.completed_at.map(|at| at + CORRECTION_WINDOW) {
-            Some(deadline) if deadline > web_time::Instant::now() => FrameDemand::WaitUntil(deadline),
-            Some(_) if self.corrections_expired() => FrameDemand::Work,
-            _ => FrameDemand::Wait,
-        }
+    fn completed_replay_pending(&self) -> bool {
+        self.rebuild_completed && self.completed_stroke.is_some()
+    }
+    fn cancels_held_contact(&self) -> bool {
+        self.active_stroke.is_some() && self.input.find(|event| !event.flags.contains(SampleFlags::CORRECTION)
+            && matches!(event.phase, PenPhase::Down | PenPhase::Up | PenPhase::Cancel)).is_some_and(|event| event.phase == PenPhase::Cancel)
     }
     pub fn has_pending_input(&self) -> bool {
         !self.input.is_empty()
@@ -1164,45 +1153,37 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn begin_completed_correction_window(&mut self) {
+    fn capture_pending(&self) -> bool {
+        !self.backend.can_capture_raster()
+            && (self.input.peek().is_some_and(|event| original_up(&event))
+                || self.document().artwork.paint.iter().any(|(_, _, source)| source.raster.try_data().is_none())
+                || self.document().artwork.coverage.iter().any(|(_, _, source)| source.raster.try_data().is_none()))
+    }
+    pub fn poll_completed_stroke(&mut self) {
+        if self.backend.can_submit() && self.pending_frame.is_none() && !self.capture_pending() {
+            self.retire_completed_stroke();
+        }
+    }
+    fn retire_completed_stroke(&mut self) {
         let Some(publication) = self.completed_publication.as_ref() else { return; };
         let owned = self.completed_stroke.as_ref()
             .and_then(|stroke| self.document().target_raster(stroke.target))
             .is_some_and(|revision| revision.identity() == publication.identity());
         if !owned || publication.failed() {
-            self.end_corrections();
+            self.release_completed_stroke();
         } else if publication.host_backed() {
-            self.completed_publication = None;
-            self.completed_at = Some(web_time::Instant::now());
+            if self.completed_stroke.as_ref().is_some_and(|stroke| stroke.retouch.is_some()) {
+                self.completed_publication = None;
+            } else {
+                self.release_completed_stroke();
+            }
         }
     }
-
-    fn capture_pending(&self) -> bool {
-        !self.backend.can_capture_raster()
-            && (self.input.peek().is_some_and(|e| e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION))
-                || self.document().artwork.paint.iter().any(|(_, _, source)| source.raster.try_data().is_none())
-                || self.document().artwork.coverage.iter().any(|(_, _, source)| source.raster.try_data().is_none()))
-    }
-    fn corrections_expired(&self) -> bool {
-        self.completed_at.is_some_and(|at| at.elapsed() >= CORRECTION_WINDOW) && !self.corrections_held_by_retouch()
-    }
-    pub fn poll_corrections(&mut self) {
-        if self.settings.retouch.is_none() && self.corrections_expired() && self.backend.can_submit()
-            && self.pending_frame.is_none() && !self.capture_pending() {
-            self.end_corrections();
-        }
-    }
-    fn corrections_held_by_retouch(&self) -> bool {
-        self.completed_stroke.as_ref().map(|stroke| stroke.id) == self.backend.retouch_waiting()
-    }
-    /// The completed stroke can no longer be corrected or replayed.
-    fn end_corrections(&mut self) {
+    fn release_completed_stroke(&mut self) {
         self.completed_stroke = None;
         self.completed_publication = None;
         self.completed_before = None;
         self.completed_clone_start = None;
-        self.completed_at = None;
-        self.estimates.clear();
         if self.active_stroke.is_none() && self.pending_up.is_none() {
             self.backend.retire_stroke_sources();
         }
@@ -1213,7 +1194,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn replay_retouch_misses(&mut self) -> Result<(), DocumentError> {
         while let Some(stroke) = self.backend.take_retouch_miss() {
             if let Some(active) = self.active_stroke.as_mut().filter(|a| a.id == stroke) {
-                active.replay_after_contact = true;
+                active.retouch_missed = true;
             } else if self.completed_stroke.as_ref().is_some_and(|s| s.id == stroke) {
                 self.replay_completed()?;
             }
@@ -1221,19 +1202,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Ok(())
     }
 
-    /// Restore the completed stroke's layer and paint the stroke again, as a
-    /// late correction does, amending its history entry. A Clone stroke maps
-    /// its possibly corrected first point from the source it found.
+    /// Restore the completed retouching stroke's layer and paint the stroke
+    /// again with the source mapping it captured, amending its history entry.
     fn replay_completed(&mut self) -> Result<(), DocumentError> {
-        if let (Some(mut start), Some(stroke)) = (self.completed_clone_start, self.completed_stroke.as_mut())
-            && let (Some(retouch), Some(first)) = (stroke.retouch.take(), stroke.points.first())
-        {
-            let shift = layer_core::offsets::point(self.editor.document().target_offset(stroke.target));
-            let first = layer_core::Point { x: first.position.x + shift.x, y: first.position.y + shift.y };
-            let offset = start.begin_stroke(first).unwrap_or(retouch.offset);
-            stroke.retouch = Some(clone_mapping(self.editor.document(), stroke.target, retouch, offset, start.flip));
-        }
-        let Some((stroke, _)) = self.completed_stroke.as_ref().zip(self.completed_before.as_ref()) else {
+        let Some((stroke, _)) = self.completed_stroke.as_ref().zip(self.completed_before.as_ref()).filter(|_| !self.rebuild_completed) else {
             return Ok(());
         };
         let layer = stroke.target;
@@ -1242,7 +1214,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.editor.amend(Edit::SetRaster { target: layer, revision: publication.clone() })?;
         self.completed_publication = Some(publication);
         self.rebuild_completed = true;
-        self.completed_at = None;
         self.rebuild_all |= !self.backend.supports_raster_damage();
         Ok(())
     }
@@ -1320,7 +1291,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     fn pressure_for_event(&self, event: PenEvent) -> &PressureCurve {
         if event.flags.contains(SampleFlags::CORRECTION) {
-            self.estimates.get(&(event.device_id, event.sequence)).map(|e| &e.curve)
+            self.estimates.capture(&(event.device_id, event.sequence)).map(|e| &e.curve)
         } else if event.phase != PenPhase::Hover {
             self.queued_contacts.iter().rev().find(|((device, _), _)| *device == event.device_id).map(|(_, s)| &s.pressure)
                 .or_else(|| self.active_stroke.as_ref().and(self.contact_settings.as_ref()).map(|s| &s.pressure))
@@ -1332,7 +1303,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn set_tilt_curve(&mut self, tilt: crate::TiltCurve) { self.settings.tilt = tilt; }
     fn tilt_for_event(&self, event: PenEvent) -> &crate::TiltCurve {
         if event.flags.contains(SampleFlags::CORRECTION) {
-            self.estimates.get(&(event.device_id,event.sequence)).map(|e| &e.tilt)
+            self.estimates.capture(&(event.device_id,event.sequence)).map(|e| &e.tilt)
         } else if event.phase != PenPhase::Hover {
             self.queued_contacts.iter().rev().find(|((device,_),_)| *device == event.device_id).map(|(_,s)| &s.tilt)
                 .or_else(|| self.active_stroke.as_ref().and(self.contact_settings.as_ref()).map(|s| &s.tilt))
@@ -1394,10 +1365,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.clear_liquify_preview();
         self.require_renderer_color(self.history_color(redo))?;
         self.flush_pending_edits()?;
-        self.completed_stroke = None;
-        self.completed_publication = None;
-        self.completed_before = None;
-        self.estimates.clear();
         let next = self.editor.next_history_edit(redo);
         let image = next.is_some_and(|edit| edit.changes_image(self.editor.document()));
         let raster_only = self.backend.supports_raster_damage() && next.is_some_and(|edit| edit.only_raster_updates());
@@ -1408,6 +1375,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.document().target_raster(target).map(|raster| (target, raster.clone()))).collect();
         let changed = if redo { self.editor.redo()? } else { self.editor.undo()? };
         if changed {
+            self.release_completed_stroke();
             let changed: Vec<_> = self.document().scene().targets().filter_map(|target| {
                 let raster = self.document().target_raster(target)?;
                 (rasters.get(&target) != Some(raster)).then(|| (target, raster.clone()))
@@ -1520,7 +1488,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if amend != Some(self.checkpoint()) || self.pending_up.is_some() || self.pending_frame.is_some() {
             self.flush_pending_edits()?;
         }
-        self.end_corrections();
         let batch = self.liquify_batch(target, context, alpha_locked, amount, expected, DabBatchKind::Persistent)?;
         let revision = layer_core::raster::RasterRevision::pending();
         let edit = Edit::SetRaster { target, revision: revision.clone() };
@@ -1529,6 +1496,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.batches.retain(|batch| batch.target != target
                 || batch.style.liquify.as_ref().is_none_or(|context| context.amount.is_none()));
         } else { self.editor.perform(edit)?; }
+        self.release_completed_stroke();
         self.batches.push(batch);
         self.raster_dirty = true;
         Ok(revision)
@@ -1581,7 +1549,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut replacements = Vec::new();
         source_operations(&mut edit, self.document(), &mut operation_batches, &mut replacements);
         self.flush_pending_edits()?;
-        self.end_corrections();
         fn rebuild_needed(document: &Document, edit: &Edit) -> bool {
             match edit {
                 Edit::Composition(change) => change.value.as_ref().is_none_or(|next| document.artwork.compositions.get(change.handle)
@@ -1598,6 +1565,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let changes_composite = edit.changes_image(self.editor.document());
         if let Some(reservation) = reservation { self.editor.perform_reserved(edit, reservation)?; }
         else { self.editor.perform(edit)?; }
+        self.release_completed_stroke();
         for (target, raster) in &mut self.restore_rasters {
             if replacements.contains(target)
                 && let Some(current) = self.editor.document().target_raster(*target)
@@ -1681,31 +1649,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if !self.backend.can_submit() {
             return Ok(());
         }
-        self.begin_completed_correction_window();
         if let Some(frame) = self.pending_frame.take() {
-            if !frame.held || !self.input.contains(|event| event.phase == PenPhase::Cancel) { return self.submit_prepared_frame(frame); }
+            if !frame.held || !self.cancels_held_contact() { return self.submit_prepared_frame(frame); }
             self.rebuild_all |= frame.reset;
         }
         if self.capture_pending() {
             return Ok(());
         }
+        self.retire_completed_stroke();
         self.replay_retouch_misses().map_err(EngineError::Document)?;
-        if self.corrections_expired() {
-            self.end_corrections();
-            if self.canvas_demand() == layer_render::FrameDemand::Wait { return Ok(()); }
-        }
         if self.settings.retouch.is_some() {
             self.refresh_retouch();
         }
         let input_limit_finished=self.finish_over_budget_contact()?;
         let mut rebuilt = false;
+        let replaying_completed = self.completed_replay_pending();
         if self.rebuild_all || self.rebuild_completed {
             rebuilt |= self.rebuild_all;
             self.build_full_scene();
             self.rebuild_all = false;
         }
         // Complete queued raster operations before starting another contact.
-        if !input_limit_finished && !self
+        if !input_limit_finished && !replaying_completed && !self
             .batches
             .iter()
             .any(|b| matches!(b.kind, DabBatchKind::RasterOperation(_)) || b.stroke_end)
@@ -1795,8 +1760,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) { self.admitted_samples.clear(); }
             let dabs: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.dab_count)).sum();
             let (total, samples) = self.admitted_samples.last().copied().unwrap_or_default();
-            let consumed = if active.feedback.enabled { self.finalized_real_points } else { self.builder.real_points().len() };
-            if dabs != 0 { self.admitted_samples.push((total + dabs, if commit_rasters { consumed } else { samples })); }
+            if dabs != 0 { self.admitted_samples.push((total + dabs, if commit_rasters { self.finalized_real_points } else { samples })); }
         }
 
         self.metrics.frames = self.metrics.frames.saturating_add(1);
@@ -1819,7 +1783,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let handed = Some((self.document().owner, self.document().revision));
             if self.handed_rasters.0 != handed { self.handed_rasters = (handed, pending_rasters(self.document()).cloned().collect()); }
         }
-        self.begin_completed_correction_window();
         result
     }
 
@@ -1828,25 +1791,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(active) = self.active_stroke.as_ref() else {
             return;
         };
-        if active.brush.path.continuous_rate_hz <= 0.0 {
+        if active.brush.path.continuous_rate_hz <= 0.0 || self.builder.real_points().len() >= MAX_CONTACT_POINTS {
             return;
         }
         let feedback = active.feedback.enabled;
-        let id = active.id;
         if let Some(point) = self.builder.append_stationary(timestamp_ns) {
             self.recording
                 .event(crate::recording::Event::Stationary(point.into()));
-            let source = self.builder.last_real_source();
-            for estimate in self.estimates.values_mut().filter(|e| {
-                e.stroke == id
-                    && (e.index == source || e.copies.iter().any(|(index, _)| *index == source))
-            }) {
-                estimate
-                    .copies
-                    .push((self.builder.real_points().len() - 1, point));
-            }
-            if !feedback {
-                self.append_real_dab(Some((point, self.builder.real_points().len() - 1)), false);
+            if feedback {
+                self.track_stationary_copy();
+            } else {
+                self.append_real_point(self.builder.real_points().len() - 1, false);
             }
         }
     }
@@ -1879,31 +1834,22 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         let real = self.builder.real_points();
-        // A driver may never resolve its estimated sensor values. Give updates
-        // the maximum feedback window, but never keep replaying the whole stroke
-        // while waiting. Retain the tokens: late corrections rebuild persistent
-        // ink through the existing correction path.
-        let estimate_cutoff = real.last().map_or(0, |point| {
-            point
-                .elapsed_micros
-                .saturating_sub(MAX_FINALIZATION_LAG_MICROS)
-        });
-        let before_estimate_window =
-            real.partition_point(|point| point.elapsed_micros < estimate_cutoff);
-        let count = finalized_count(real, self.finalized_real_points).min(
-            self.estimates
-                .values()
-                .filter(|e| e.stroke == active.id)
-                .map(|e| e.index)
-                .min()
-                .unwrap_or(usize::MAX)
-                .max(before_estimate_window),
-        );
-        while self.finalized_real_points < count {
-            let point = self.builder.real_points()[self.finalized_real_points];
-            self.append_real_dab(Some((point, self.finalized_real_points)), false);
-            self.finalized_real_points += 1;
+        let geometry = finalized_count(real, self.finalized_real_points);
+        let count = if self.estimates.live.is_empty() {
+            geometry
+        } else {
+            // A driver may never resolve its estimated sensor values. Give updates
+            // the maximum feedback window.
+            let cutoff = real.last().map_or(0, |point| point.elapsed_micros.saturating_sub(MAX_FINALIZATION_LAG_MICROS));
+            self.estimates.frontier(geometry, cutoff)
+        };
+        if self.finalized_real_points >= count {
+            return;
         }
+        while self.finalized_real_points < count {
+            self.append_real_point(self.finalized_real_points, false);
+        }
+        self.estimates.seal(self.finalized_real_points);
     }
 
     fn finalize_active_tail(&mut self) {
@@ -1912,11 +1858,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.append_real_dab(None, true);
         }
         while self.finalized_real_points < count {
-            let point = self.builder.real_points()[self.finalized_real_points];
-            let terminal = self.finalized_real_points + 1 == count;
-            self.append_real_dab(Some((point, self.finalized_real_points)), terminal);
-            self.finalized_real_points += 1;
+            self.append_real_point(self.finalized_real_points, self.finalized_real_points + 1 == count);
         }
+    }
+
+    fn append_real_point(&mut self, index: usize, terminal: bool) {
+        let point = self.builder.real_points()[index];
+        self.append_real_dab(Some((point, index)), terminal);
+        self.finalized_real_points = index + 1;
     }
 
     /// Retire queued and active input after a renderer stops. Only already
@@ -1961,7 +1910,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, stroke, false) || active { self.pending_frame = None; }
         if stroke.0 == 0 { self.restore_rasters.clear(); return; }
         self.rebuild_completed &= !completed;
-        if active || completed { self.end_corrections(); }
+        if active || completed { self.release_completed_stroke(); }
     }
 
     fn late_clone(&self) -> Option<LateClone> {
@@ -1990,14 +1939,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.pending_chunk_dabs.clear();
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
             if let Some(stroke) = self.active_stroke.as_mut().filter(|_| active) {
-                (stroke.taper, stroke.replay_after_contact) = (None, false);
+                (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
                 self.builder.truncate_real(samples);
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
             }
             self.rebuild_completed = false;
         }
-        self.end_corrections();
+        self.release_completed_stroke();
         Ok(true)
     }
 
@@ -2015,7 +1964,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.pending_up = None;
         self.liquify_preview = None;
         self.rebuild_completed = false;
-        self.end_corrections();
+        self.release_completed_stroke();
     }
 
     /// Retired asynchronous frame producers have published their failures.
@@ -2061,7 +2010,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some((up, _)) = self.pending_up {
             for _ in 0..INPUT_BATCH {
                 if !self.input.peek().is_some_and(|event| event.phase == PenPhase::Hover || event.flags.contains(SampleFlags::CORRECTION)) { break; }
-                if self.input.peek().is_some_and(|event| event.flags.contains(SampleFlags::CORRECTION)) && !self.backend.can_capture_raster() { break; }
                 let event = self.input.pop().unwrap();
                 self.process_captured_event(event)?;
             }
@@ -2083,11 +2031,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         for _ in 0..INPUT_BATCH {
             if self.finish_over_budget_contact()? {break;}
             if self.active_stroke.is_some() && self.builder.real_points().len()>=MAX_CONTACT_POINTS {break;}
-            if self.input.peek().is_some_and(|e| {
-                e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION)
-            }) && !self.backend.can_capture_raster()
-            {
+            if self.input.peek().is_some_and(|event| original_up(&event)) && !self.backend.can_capture_raster() {
                 break;
+            }
+            if self.active_stroke.is_none() && self.input.peek().is_some_and(|event| event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)) {
+                self.replay_retouch_misses().map_err(EngineError::Document)?;
+                if self.completed_replay_pending() {
+                    break;
+                }
             }
             let Some(event) = self.input.pop() else {
                 break;
@@ -2095,7 +2046,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.process_captured_event(event)?;
             // Publish one contact boundary before consuming the next contact.
             // This keeps each undo revision tied to its exact GPU queue point.
-            if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
+            if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
                 break;
             }
             if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
@@ -2151,18 +2102,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if event.phase != PenPhase::Up || self.pending_up.is_none() || event.flags.contains(SampleFlags::CORRECTION) {
             self.metrics.input_events = self.metrics.input_events.saturating_add(1);
         }
-        if matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(SampleFlags::PREDICTED) {
-            self.metrics.last_consumed_paint_ns = self.metrics.last_consumed_paint_ns.max(event.timestamp_ns);
-        }
         if event.flags.contains(SampleFlags::CORRECTION) {
-            let changed = self.correct_input(event)?;
-            if changed && let Some((_, parked)) = &mut self.pending_up {
+            if self.correct_input(event) && let Some((_, parked)) = &mut self.pending_up {
                 *parked = self.frame_clock_ns.unwrap_or(event.timestamp_ns);
                 if let Some(active) = self.active_stroke.as_mut() {
                     active.landing = None;
                 }
             }
             return Ok(());
+        }
+        if matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(SampleFlags::PREDICTED) {
+            self.metrics.last_consumed_paint_ns = self.metrics.last_consumed_paint_ns.max(event.timestamp_ns);
         }
         let mut transform = self.event_transform(&event);
         let ruler = self.snap_to_ruler(&event, &mut transform, self.active_ruler_constraint());
@@ -2178,10 +2128,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         transform.surface_to_document[5] -= offset.y;
         match event.phase {
             PenPhase::Down => {
-                self.late_clone = self.late_clone();
-                self.completed_stroke = None;
-                self.completed_publication = None;
-                self.admitted_samples.clear();
                 self.estimates.clear();
                 self.transform_preview = None;
                 let mut tool = self.stroke_tool(&event);
@@ -2232,6 +2178,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     style.liquify = Some(std::sync::Arc::new(layer_core::liquify::Context::for_source(source, alpha_locked)));
                     if brush.deform.mode == layer_core::LiquifyMode::Reconstruct && style.liquify.as_ref().is_some_and(|c| c.field.is_none()) { return Ok(()); }
                 }
+                self.late_clone = self.late_clone();
+                (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_clone_start) = (None, None, None, None);
+                self.admitted_samples.clear();
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
                 style.paper = style.grain.is_some().then(|| self.document().paper_binding(target));
                 style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
@@ -2271,7 +2220,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     committed_chunk_dabs: 0,
                     material_updates: Vec::new(),
                     ruler,
-                    replay_after_contact: false,
+                    retouch_missed: false,
                     clone_start: None,
                     barrel_twist: event.flags.contains(SampleFlags::BARREL_TWIST),
                     momentum: None,
@@ -2301,7 +2250,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.finalized_real_points = 0;
                 self.builder.begin_calibrated(event, transform, self.settings.pressure.clone(), self.settings.tilt.clone());
                 self.record_builder_sample(event);
-                self.track_estimate(event, transform);
                 let active = self.active_stroke.as_mut().expect("set above");
                 self.dab_generator.reset_for_stroke(id, &active.brush);
                 self.dab_generator.set_barrel_twist(active.barrel_twist);
@@ -2312,13 +2260,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .last()
                     .expect("begin adds a point");
                 self.begin_clone_stroke(point.position, offset);
-                if !self
-                    .active_stroke
-                    .as_ref()
-                    .expect("set above")
-                    .feedback.enabled
-                {
-                    self.append_real_dab(Some((point, self.builder.real_points().len() - 1)), false);
+                if feedback.enabled {
+                    self.track_estimate(event, transform);
+                } else {
+                    self.append_real_point(0, false);
                 }
             }
             PenPhase::Move => {
@@ -2331,21 +2276,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if active.feedback.enabled {
                     self.recording.observe(event);
                     active.tip.prediction.observe(event);
-                }
-                self.track_estimate(event, transform);
-                if !event.flags.contains(SampleFlags::PREDICTED)
-                    && !self
-                        .active_stroke
-                        .as_ref()
-                        .expect("checked above")
-                        .feedback.enabled
-                {
-                    let point = *self
-                        .builder
-                        .real_points()
-                        .last()
-                        .expect("real move adds a point");
-                    self.append_real_dab(Some((point, self.builder.real_points().len() - 1)), false);
+                    self.track_estimate(event, transform);
+                } else if !event.flags.contains(SampleFlags::PREDICTED) {
+                    self.append_real_point(self.builder.real_points().len() - 1, false);
                 }
             }
             PenPhase::Up => {
@@ -2356,7 +2289,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if self.pending_up.take().is_none() && !momentum && self.builder.real_points().len()<MAX_CONTACT_POINTS {
                     self.builder.push(event, transform, self.settings.pressure.clone());
                     self.record_builder_sample(event);
-                    self.track_estimate(event, transform);
                     let active = self.active_stroke.as_ref().unwrap();
                     if self.frame_clock_ns.is_some() && pen_up_settlement_micros(&active.brush.stabilization) > 0 && active.tip.curve_preview.is_present() {
                         let frozen = if crate::brush::has_completions(&active.brush) {
@@ -2377,6 +2309,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             self.dab_generator.frozen()
                         };
                         if !frozen {
+                            self.track_estimate(event, transform);
                             self.pending_up = Some((event, self.frame_clock_ns.unwrap()));
                             return Ok(());
                         }
@@ -2387,6 +2320,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         Some(landing) => self.install_landing(landing),
                         None => self.finish_contact_dabs(),
                     }
+                    self.estimates.clear();
                     let tail = self.dab_generator.momentum(&self.active_stroke.as_ref().unwrap().brush);
                     if !tail.is_empty() {
                         self.active_stroke.as_mut().unwrap().momentum = Some((tail, 0));
@@ -2489,8 +2423,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.active_stroke.as_ref().expect("stroke is active").feedback.enabled {
             self.finalize_active_tail();
         } else if self.builder.ending() {
-            let point = *self.builder.real_points().last().expect("up adds a point");
-            self.append_real_dab(Some((point, self.builder.real_points().len() - 1)), true);
+            self.append_real_point(self.builder.real_points().len() - 1, true);
         } else {
             self.append_real_dab(None, true);
         }
@@ -2868,11 +2801,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let mut generator = DabGenerator::new(self.document().composition().color.space);
             generator.reset_for_stroke(active.id, &active.brush);
             generator.set_barrel_twist(active.barrel_twist);
-            let point_count = if active.feedback.enabled {
-                self.finalized_real_points
-            } else {
-                self.builder.real_points().len()
-            };
+            let point_count = self.finalized_real_points;
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
                 let mut replay_dabs = Vec::new();
                 let ending = self.builder.ending() && point_count == self.builder.real_points().len();
@@ -2977,8 +2906,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.recording.end(true);
         if let Some(active) = &self.active_stroke {
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
-            self.estimates.retain(|_, e| e.stroke != active.id);
         }
+        self.estimates.clear();
         self.builder.cancel();
         self.active_stroke = None;
         self.clone_stroke = None;
@@ -2994,6 +2923,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.record_material_update();
         self.replay_retouch_misses().map_err(EngineError::Document)?;
         let active = self.active_stroke.take().expect("stroke is active");
+        self.estimates.clear();
         self.recording.end(false);
         let pen_up = self.builder.ending();
         let points = self.builder.finish().unwrap_or_default();
@@ -3008,7 +2938,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.finalized_real_points = 0;
             return Ok(());
         }
-        let replay = active.replay_after_contact;
+        let replay = active.retouch_missed;
         let alpha_locked = active.style.alpha_locked;
         let mut stroke = Stroke::new(
             active.id,
@@ -3030,7 +2960,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_stroke = Some(stroke);
         let publication = layer_core::raster::RasterRevision::pending();
         publication.bound_pending_tiles(active.room.bound(&active.before));
-        self.completed_at = None;
         self.completed_before = Some(active.before);
         self.completed_clone_start = active.clone_start;
         self.editor
@@ -3050,10 +2979,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.used_colors.push(color);
         }
         if replay {
-            // End taper depends on final stroke length, a retouch source
-            // missed during contact can wait now, and sensor corrections
-            // may have changed committed ink. Replay after pen-up so the
-            // stored stroke and visible result agree.
             self.rebuild_all |= !self.backend.supports_raster_damage();
             self.rebuild_completed = true;
         }
@@ -3082,6 +3007,10 @@ fn clone_mapping(document: &Document, layer: SourceTarget, retouch: Retouch, off
 }
 
 struct LateClone { stroke: StrokeId, ends: Vec<(u64, layer_core::Point)>, shown: Option<layer_core::Point>, before: Option<layer_core::Point> }
+
+fn original_up(event: &PenEvent) -> bool {
+    event.phase == PenPhase::Up && !event.flags.contains(SampleFlags::CORRECTION)
+}
 
 fn raster_edit_batch(batch: &DabBatch) -> bool {
     matches!(batch.kind, DabBatchKind::RasterOperation(_))
@@ -3653,7 +3582,7 @@ mod tests {
     }
 
     #[test]
-    fn liquify_momentum_cancellation_and_sensor_correction_rebuild_the_tail() {
+    fn liquify_momentum_cancellation_and_late_sensor_updates_keep_the_tail() {
         for cancel in [false, true] {
             let (mut input, mut engine) = engine("momentum correction", 256, 128);
             let mut brush = default_brush(DefaultBrushPreset::LiquifyPush);
@@ -3674,14 +3603,23 @@ mod tests {
                 assert!(!engine.has_active_stroke());
                 assert_eq!(engine.metrics.committed_strokes, 1);
             } else {
+                assert!(engine.active_stroke.as_ref().unwrap().momentum.is_some() && no_tokens(&engine), "the installed tail seals its tokens");
+                let lifted = engine.builder.real_points().to_vec();
                 sample.flags = SampleFlags::CORRECTION;
                 sample.pressure = 0.4;
+                sample.surface_position.x = 60.;
                 input.push(sample).unwrap();
+                engine.backend_mut().saw_reset = false;
                 engine.render_frame_at(140_000_000).unwrap();
+                assert_eq!(engine.builder.real_points(), lifted, "neither pressure nor position changes the momentum source");
+                let mut closed = engine.completed_stroke.clone();
                 engine.render_frame().unwrap();
+                closed = engine.completed_stroke.clone().or(closed);
+                let stroke = closed.unwrap();
+                assert_eq!(stroke.points[..], lifted[..]);
+                assert!(!engine.backend().saw_reset);
                 let mut replay = Vec::new();
-                DabGenerator::generate(engine.completed_stroke.as_ref().unwrap(),
-                    engine.document().composition().color.space, &mut replay);
+                DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
                 assert_eq!(engine.backend().persistent, replay);
             }
         }
@@ -3919,6 +3857,7 @@ mod tests {
             input.push(event(1, PenPhase::Down, 20.)).unwrap();
             input.push(event(2, PenPhase::Up, 80.)).unwrap();
             canvas.render_frame().unwrap();
+            canvas.poll_completed_stroke();
             let document = canvas.document().clone();
             let checkpoint = canvas.checkpoint();
             let queued = |input: &mut InputProducer<PenEvent>, lifted: bool| {
@@ -4115,7 +4054,7 @@ mod tests {
         bake_members: Vec<Vec<layer_core::authored::OccurrenceHandle>>,
         retouch: Vec<Option<RetouchPreparation>>,
         retouch_misses: Vec<StrokeId>,
-        retouch_waiting: Option<StrokeId>,
+        arriving_misses: Vec<StrokeId>,
         retired_sources: usize,
         drawn: layer_render::DrawnInk,
         operation: StrokeId,
@@ -4170,10 +4109,10 @@ mod tests {
             self.retouch.push(retouch.cloned());
         }
         fn take_retouch_miss(&mut self) -> Option<StrokeId> {
-            self.retouch_misses.pop()
-        }
-        fn retouch_waiting(&self) -> Option<StrokeId> {
-            self.retouch_waiting
+            self.retouch_misses.pop().or_else(|| {
+                self.retouch_misses.append(&mut self.arriving_misses);
+                None
+            })
         }
         fn retire_stroke_sources(&mut self) {
             self.retired_sources += 1;
@@ -4241,12 +4180,7 @@ mod tests {
                 .filter(|_| packet.commit_rasters && !self.hold_captures)
             {
                 if revision.try_data().is_none() {
-                    use layer_core::raster::*;
-                    let descriptor = plane.descriptor(self.color);
-                    let blob = TileBlob::encode(descriptor, &vec![1; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap();
-                    let mut data = RasterData::default();
-                    data.tiles.insert(TileKey { plane, coordinate: [0, 0] }, RasterTile::backed(blob));
-                    revision.publish(Ok(data)).unwrap();
+                    publish_backed(revision, plane, self.color);
                 }
             }
             self.preview.clear();
@@ -4286,6 +4220,19 @@ mod tests {
             self.operation = packet.operation();
             Ok(())
         }
+    }
+
+    fn no_tokens(engine: &CanvasEngine<RecordingRenderer>) -> bool {
+        engine.estimates.live.is_empty() && engine.estimates.by_index.is_empty() && engine.estimates.sealed.is_empty()
+    }
+
+    fn publish_backed(revision: &layer_core::raster::RasterRevision, plane: layer_core::raster::RasterPlane, color: layer_core::color::DocumentColor) {
+        use layer_core::raster::*;
+        let descriptor = plane.descriptor(color);
+        let blob = TileBlob::encode(descriptor, &vec![1; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap();
+        let mut data = RasterData::default();
+        data.tiles.insert(TileKey { plane, coordinate: [0, 0] }, RasterTile::backed(blob));
+        revision.publish(Ok(data)).unwrap();
     }
 
     fn retouch_document() -> Document {
@@ -4328,10 +4275,13 @@ mod tests {
             "a replay samples what its stroke captured"
         );
         let retired = engine.backend().retired_sources;
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW);
         engine.render_frame().unwrap();
-        assert_eq!(engine.backend().retired_sources, retired + 1);
+        engine.poll_completed_stroke();
+        assert!(engine.completed_stroke.is_some(), "a backed retouching stroke stays until its next boundary");
+        assert_eq!(engine.backend().retired_sources, retired);
         engine.apply_edit(references(engine.document(), Default::default())).unwrap();
+        assert!(engine.completed_stroke.is_none());
+        assert_eq!(engine.backend().retired_sources, retired + 1, "an accepted edit releases it");
         engine.render_frame().unwrap();
         assert!(engine.backend().retouch.last().cloned().flatten().unwrap().retouch.references.is_empty());
         engine.set_retouch(None);
@@ -4357,7 +4307,7 @@ mod tests {
         engine.render_frame().unwrap();
         engine.flush_pending_edits().unwrap();
         assert!(!engine.has_active_stroke());
-        engine.end_corrections();
+        engine.poll_completed_stroke();
         assert_eq!(engine.backend().retired_sources, retired + 1, "completed originals can be released");
     }
 
@@ -4410,50 +4360,67 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_canvas_wakes_when_corrections_end_and_retires_stroke_sources() {
-        let (mut input, mut engine) =
-            engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+    fn a_backed_stroke_releases_its_sources_without_a_deadline() {
+        let (mut input, mut engine) = engine("backed release", 64, 64);
         engine.render_frame().unwrap();
+        engine.backend_mut().hold_captures = true;
         for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Up, 30.)] {
             input.push(event(sequence, phase, x)).unwrap();
             engine.render_frame().unwrap();
         }
-        engine.render_frame().unwrap();
-        let opened = engine.completed_at.expect("a published stroke opens its correction window");
-        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::WaitUntil(opened + CORRECTION_WINDOW),
-            "with no other work, the canvas sleeps until the correction window ends");
+        let root = active_paint(engine.document()).raster.clone();
+        assert!(root.try_data().is_none() && engine.completed_stroke.is_some());
         let retired = engine.backend().retired_sources;
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW);
-        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Work, "an expired window asks for the frame that ends it");
-        engine.backend_mut().fail_submit = true;
-        engine.render_frame().expect("ending the window submits no canvas frame");
-        engine.backend_mut().fail_submit = false;
-        assert_eq!(engine.backend().retired_sources, retired + 1, "the woken frame retires the stroke's sources");
-        assert!(engine.completed_at.is_none());
+        engine.render_frame().unwrap();
+        engine.poll_completed_stroke();
+        assert!(engine.completed_stroke.is_some(), "a pending root keeps its close for refusal");
+        assert_eq!(engine.backend().retired_sources, retired);
+        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait);
+        publish_backed(&root, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+        engine.poll_completed_stroke();
+        assert_eq!(engine.backend().retired_sources, retired + 1, "the worker's backing releases the stroke without a frame");
+        assert!(engine.completed_stroke.is_none() && engine.completed_before.is_none());
+        engine.poll_completed_stroke();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend().retired_sources, retired + 1, "idle polls retire once");
         assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait);
     }
 
     #[test]
-    fn a_host_poll_ends_an_expired_window_without_a_frame() {
+    fn a_completed_retouch_stroke_waits_for_its_source_notification() {
         let (mut input, mut engine) =
             engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+        engine.apply_edit(references(engine.document(), [photo_handle()].into())).unwrap();
+        engine.set_retouch(Some(RetouchSource::References));
         engine.render_frame().unwrap();
+        let target = engine.document().working.target.unwrap();
+        let before = active_paint(engine.document()).raster.identity();
         for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Up, 30.)] {
             input.push(event(sequence, phase, x)).unwrap();
             engine.render_frame().unwrap();
         }
-        engine.render_frame().unwrap();
+        let stroke = engine.completed_stroke.as_ref().unwrap().id;
         let retired = engine.backend().retired_sources;
-        engine.poll_corrections();
-        assert_eq!(engine.backend().retired_sources, retired, "an open window keeps its sources");
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW);
-        engine.poll_corrections();
-        assert_eq!(engine.backend().retired_sources, retired + 1, "the poll retires the stroke's sources");
-        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "the host need not draw to end the window");
+        for _ in 0..3 {
+            engine.render_frame().unwrap();
+            engine.poll_completed_stroke();
+        }
+        assert!(engine.completed_stroke.is_some(), "a backed retouching stroke stays replayable");
+        assert_eq!(engine.backend().retired_sources, retired);
+        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "it waits for the renderer's notification, not a deadline");
+        engine.backend_mut().saw_reset = false;
+        engine.backend_mut().retouch_misses.push(stroke);
+        engine.render_frame().unwrap();
+        assert!(engine.backend().saw_reset, "the reported stroke replays");
+        assert_eq!(engine.backend().restored_rasters, [(target, before)]);
+        engine.render_frame().unwrap();
+        assert!(engine.completed_stroke.is_some());
+        input.push(event(4, PenPhase::Down, 40.)).unwrap();
+        engine.render_frame().unwrap();
+        assert!(engine.completed_stroke.is_none(), "the next contact takes ownership");
     }
 
-    #[test]
-    fn a_stroke_waiting_for_source_pixels_stays_correctable_until_it_replays() {
+    fn retained_retouch_stroke() -> (InputProducer<PenEvent>, CanvasEngine<RecordingRenderer>, StrokeId) {
         let (mut input, mut engine) =
             engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
         engine.apply_edit(references(engine.document(), [photo_handle()].into())).unwrap();
@@ -4463,20 +4430,97 @@ mod tests {
             input.push(event(sequence, phase, x)).unwrap();
             engine.render_frame().unwrap();
         }
+        engine.render_frame().unwrap();
+        engine.poll_completed_stroke();
         let stroke = engine.completed_stroke.as_ref().unwrap().id;
-        engine.backend_mut().retouch_waiting = Some(stroke);
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW * 2);
+        (input, engine, stroke)
+    }
+
+    #[test]
+    fn only_an_accepted_supersession_releases_a_retained_retouch_stroke() {
+        for case in 0..6 {
+            let (mut input, mut engine, stroke) = retained_retouch_stroke();
+            let retired = engine.backend().retired_sources;
+            match case {
+                0 => {
+                    let target = engine.document().working.target.unwrap();
+                    let coverage = layer_core::CoverageSnapshot::reveal_all(engine.document().artwork.coverage.next_handle(), [64, 64], [0; 2]);
+                    let operation = layer_core::RasterOperation { placement: layer_core::Affine::IDENTITY, coverage, kind: layer_core::RasterOperationKind::Coverage };
+                    assert!(engine.append_raster_operation(target, operation).is_err());
+                }
+                1 => assert!(!engine.redo().unwrap()),
+                2 => {
+                    engine.set_brush(default_brush(DefaultBrushPreset::CloneStamp)).unwrap();
+                    input.push(event(10, PenPhase::Down, 20.)).unwrap();
+                    engine.render_frame().unwrap();
+                    assert!(!engine.has_active_stroke(), "a Clone without a source is refused");
+                }
+                3 => engine.discard_unsubmitted_input(),
+                4 => assert!(engine.undo().unwrap()),
+                _ => engine.release_idle_buffers(),
+            }
+            let retained = case < 3;
+            assert_eq!(engine.completed_stroke.is_some(), retained, "case {case}");
+            assert_eq!(engine.backend().retired_sources, retired + usize::from(!retained), "case {case}");
+            if retained {
+                engine.backend_mut().saw_reset = false;
+                engine.backend_mut().retouch_misses.push(stroke);
+                engine.render_frame().unwrap();
+                assert!(engine.backend().saw_reset, "case {case}: the miss still repairs the stroke");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_contact_takes_over_the_completed_stroke_only_when_accepted() {
+        for accepted in [false, true] {
+            let (mut input, mut engine) =
+                engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+            engine.apply_edit(references(engine.document(), [photo_handle()].into())).unwrap();
+            engine.set_brush(default_brush(DefaultBrushPreset::CloneStamp)).unwrap();
+            engine.set_retouch(Some(RetouchSource::References));
+            let source = CloneSource { point: Some(Point { x: 40., y: 30. }), ..CloneSource::default() };
+            engine.set_clone_source(source);
+            let first = clone_stroke(&mut engine, &mut input, 1, 8.);
+            engine.render_frame().unwrap();
+            assert!(engine.completed_before.is_some() && engine.completed_clone_start == Some(source));
+            let retired = engine.backend().retired_sources;
+            if !accepted {
+                engine.set_clone_source(CloneSource::default());
+            }
+            input.push(event(10, PenPhase::Down, 20.)).unwrap();
+            engine.render_frame().unwrap();
+            assert_eq!(engine.has_active_stroke(), accepted);
+            assert_eq!(engine.backend().retired_sources, retired, "accepted={accepted}: a new contact retires no shared sources");
+            if accepted {
+                assert!(engine.completed_stroke.is_none() && engine.completed_before.is_none() && engine.completed_clone_start.is_none(),
+                    "B releases A's references");
+            } else {
+                assert_eq!(engine.completed_stroke.as_ref().map(|stroke| stroke.id), Some(first.id), "a refused contact keeps A's repair");
+                assert!(engine.completed_before.is_some() && engine.completed_clone_start == Some(source));
+                engine.backend_mut().saw_reset = false;
+                engine.backend_mut().retouch_misses.push(first.id);
+                engine.render_frame().unwrap();
+                assert!(engine.backend().saw_reset, "A's miss still repairs it");
+            }
+        }
+    }
+
+    #[test]
+    fn a_retouch_miss_arriving_during_the_drain_is_repaired_before_the_next_contact() {
+        let (mut input, mut engine, stroke) = retained_retouch_stroke();
+        let target = engine.document().working.target.unwrap();
+        let before = engine.completed_before.as_ref().unwrap().identity();
+        engine.backend_mut().arriving_misses.push(stroke);
+        input.push(event(10, PenPhase::Down, 20.)).unwrap();
+        let consumed = engine.metrics().input_events;
         engine.render_frame().unwrap();
-        assert!(engine.completed_stroke.is_some(), "a stroke waiting for its source stays replayable");
-        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "an expired window waiting on its source does not keep waking");
-        engine.backend_mut().saw_reset = false;
-        engine.backend_mut().retouch_waiting = None;
-        engine.backend_mut().retouch_misses.push(stroke);
+        assert_eq!(engine.metrics().input_events, consumed, "B waits for A's repair turn");
+        assert_eq!(engine.backend().restored_rasters, [(target, before)]);
+        let repaired = active_paint(engine.document()).raster.identity();
         engine.render_frame().unwrap();
-        assert!(engine.backend().saw_reset, "the reported stroke replays");
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW * 2);
-        engine.render_frame().unwrap();
-        assert!(engine.completed_stroke.is_none(), "corrections end once nothing waits");
+        assert!(engine.has_active_stroke());
+        assert_eq!(engine.active_stroke.as_ref().unwrap().before.identity(), repaired, "B starts on A's repair");
     }
 
     #[test]
@@ -6065,6 +6109,7 @@ mod tests {
                         }
                         engine.render_frame().unwrap();
                         let stroke = engine.completed_stroke.as_ref().unwrap();
+                        assert_eq!(stroke.points[0].pressure, stroke.points[1].pressure, "the update reaches the uncommitted sample");
                         let mut expected = Vec::new();
                         DabGenerator::generate(stroke, space, &mut expected);
                         assert_eq!(
@@ -6441,7 +6486,7 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_estimates_bound_the_preview_and_preserve_late_corrections() {
+    fn unresolved_estimates_bound_the_preview_and_commit_their_values() {
         for platform_prediction in [false, true] {
             let (mut input, mut engine) = engine("unresolved estimates", 128, 128);
             engine
@@ -6485,19 +6530,18 @@ mod tests {
                     engine.builder.real_points().len() - engine.finalized_real_points <= 13,
                     "unresolved estimates must not make preview work grow with stroke length"
                 );
+                let estimates = &engine.estimates;
+                assert!(estimates.live.len() <= 13 && estimates.live.len() == estimates.by_index.len(), "only uncommitted samples keep live tokens");
+                assert!(estimates.live.values().all(|estimate| estimate.indices.iter().all(|index| *index >= engine.finalized_real_points)));
+                assert_eq!(estimates.live.len() + estimates.sealed.len(), index as usize + 1, "committed observations keep only their capture facts");
             }
-            assert_eq!(engine.estimates.len(), 481, "keep late correction tokens");
             assert!(!engine.backend().persistent.is_empty());
-            let correction = PenEvent {
-                flags: SampleFlags::CORRECTION,
-                pressure: 0.2,
-                ..down
-            };
+            let committed = engine.builder.real_points()[0];
             engine.backend_mut().saw_reset = false;
-            input.push(correction).unwrap();
+            input.push(PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.2, ..down }).unwrap();
             engine.render_frame().unwrap();
-            assert_eq!(engine.builder.real_points()[0].pressure, 0.2);
-            assert!(!engine.backend().saw_reset, "corrected committed ink replays after pen-up");
+            assert_eq!(engine.builder.real_points()[0], committed, "committed ink keeps its values");
+            assert!(!engine.backend().saw_reset);
 
             input
                 .push(PenEvent {
@@ -6511,31 +6555,25 @@ mod tests {
             engine.render_frame().unwrap();
             let stroke = engine.completed_stroke.as_ref().unwrap();
             assert_eq!(stroke.points.len(), 482);
-            assert_eq!(stroke.points[0].pressure, 0.2);
+            assert_eq!(stroke.points[0], committed);
             let mut replay = Vec::new();
             DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
             assert_eq!(engine.backend().persistent, replay);
+            assert_eq!(engine.backend().persistent_dabs, replay.len(), "every dab is submitted once");
             assert!(engine.backend().preview.is_empty());
             let raster = active_paint(engine.document()).raster.identity();
             assert!(engine.undo().unwrap());
             assert!(active_paint(engine.document()).raster.is_empty());
-            assert!(
-                !engine.undo().unwrap(),
-                "corrections must not add history steps"
-            );
+            assert!(!engine.undo().unwrap());
             assert!(engine.redo().unwrap());
             assert_eq!(active_paint(engine.document()).raster.identity(), raster);
         }
     }
 
     #[test]
-    fn streamed_sensor_corrections_keep_contact_work_bounded_and_replay_once_after_pen_up() {
+    fn streamed_sensor_corrections_never_repaint_committed_ink() {
         for (feedback, latency) in [(false, 5), (false, 19), (true, 5), (true, 19)] {
-            let (mut input, mut engine) = engine("streamed corrections", 2048, 256);
-            engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
-            engine
-                .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() })
-                .unwrap();
+            let label = format!("feedback={feedback} latency={latency}");
             let down = event(1, PenPhase::Down, 16.);
             let samples: Vec<PenEvent> = (0..600u64)
                 .map(|index| PenEvent {
@@ -6549,38 +6587,57 @@ mod tests {
                 })
                 .collect();
             let corrected = |sample: &PenEvent| PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.6, ..*sample };
-            engine.render_frame().unwrap();
-            let mut resets = 0;
-            for (index, sample) in samples.iter().enumerate() {
-                input.push(*sample).unwrap();
-                if let Some(late) = index.checked_sub(latency) {
-                    input.push(corrected(&samples[late])).unwrap();
+            let draw = |stream: &[PenEvent], late: bool| {
+                let (mut input, mut engine) = engine("streamed corrections", 2048, 256);
+                engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+                engine
+                    .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() })
+                    .unwrap();
+                engine.render_frame().unwrap();
+                let mut resets = 0;
+                for (index, sample) in stream.iter().enumerate() {
+                    input.push(*sample).unwrap();
+                    if late && let Some(late) = index.checked_sub(latency) {
+                        input.push(corrected(&stream[late])).unwrap();
+                    }
+                    if index % 2 == 1 {
+                        engine.backend_mut().saw_reset = false;
+                        engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_333_333).unwrap();
+                        resets += usize::from(engine.backend().saw_reset);
+                    }
                 }
-                if index % 2 == 1 {
-                    engine.backend_mut().saw_reset = false;
-                    engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_333_333).unwrap();
-                    resets += usize::from(engine.backend().saw_reset);
+                if late {
+                    for sample in &stream[stream.len() - latency..] {
+                        input.push(corrected(sample)).unwrap();
+                    }
                 }
+                let last = *stream.last().unwrap();
+                input
+                    .push(PenEvent { sequence: last.sequence + 1, timestamp_ns: last.timestamp_ns + 4_166_667, phase: PenPhase::Up,
+                        pressure: 0.6, flags: SampleFlags::PRIMARY, ..last })
+                    .unwrap();
+                let mut closed = None;
+                for frame in 0..8 {
+                    engine.render_frame_for(last.timestamp_ns + frame * 16_000_000, last.timestamp_ns + (frame + 1) * 16_000_000).unwrap();
+                    closed = engine.completed_stroke.clone().or(closed);
+                }
+                (resets, closed.unwrap(), engine.backend().persistent.clone(), engine.backend().persistent_dabs)
+            };
+            let (resets, stroke, persistent, submitted) = draw(&samples, true);
+            assert_eq!(resets, 0, "{label}: no frame repaints the stroke");
+            assert_eq!(submitted, persistent.len(), "{label}: every committed dab is submitted once");
+            let high = PressureCurve::default().map(0.6);
+            let accepted = stroke.points[..samples.len()].iter().filter(|point| point.pressure == high).count();
+            match (feedback, latency) {
+                (false, _) => assert_eq!(accepted, 0, "{label}: eager ink seals every sample"),
+                (true, 5) => assert_eq!(accepted, samples.len(), "{label}: timely updates reach the uncommitted suffix"),
+                _ => assert!(accepted > 0 && accepted < samples.len(), "{label}: {accepted} updates beat the sensor wait"),
             }
-            for sample in &samples[samples.len() - latency..] {
-                input.push(corrected(sample)).unwrap();
-            }
-            let last = *samples.last().unwrap();
-            input
-                .push(PenEvent { sequence: last.sequence + 1, timestamp_ns: last.timestamp_ns + 4_166_667, phase: PenPhase::Up,
-                    pressure: 0.6, flags: SampleFlags::PRIMARY, ..last })
-                .unwrap();
-            for frame in 0..8 {
-                engine.render_frame_for(last.timestamp_ns + frame * 16_000_000, last.timestamp_ns + (frame + 1) * 16_000_000).unwrap();
-            }
-            let label = format!("feedback={feedback} latency={latency}");
-            assert_eq!(resets, 0, "{label}: contact frames never repaint the whole stroke");
-            let stroke = engine.completed_stroke.as_ref().unwrap();
-            assert!(stroke.points.iter().all(|point| point.pressure == stroke.points[0].pressure), "{label}");
-            let mut replay = Vec::new();
-            DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
-            assert_eq!(engine.backend().persistent, replay, "{label}");
-            assert!(engine.backend().persistent_dabs <= 2 * replay.len(), "{label}: {} dabs for {}", engine.backend().persistent_dabs, replay.len());
+            let direct: Vec<PenEvent> = samples.iter().zip(stroke.points.iter()).map(|(sample, point)| PenEvent {
+                pressure: if point.pressure == high { 0.6 } else { 0.3 }, flags: SampleFlags::PRIMARY, ..*sample }).collect();
+            let (_, reference, expected, _) = draw(&direct, false);
+            assert!(stroke.points == reference.points, "{label}: the stroke keeps the values its commit boundary accepted");
+            assert!(persistent == expected, "{label}: committed ink matches the same values drawn directly");
         }
     }
 
@@ -6643,7 +6700,6 @@ mod tests {
     fn tilt_calibration_is_captured_for_queued_cursor_predicted_and_corrected_input() {
         use layer_core::{TiltAxes,TiltCalibration,TiltResponse};
         let (mut input,mut engine)=engine("tilt calibration",512,512);
-        engine.settings.instant_feedback.enabled=false;
         let source=TiltCalibration{response:TiltResponse::try_from(vec![[0.,0.],[0.5,1.]]).unwrap(),axes:TiltAxes{reverse_horizontal:true,..Default::default()}};
         let curve=crate::TiltCurve::new(&source,TiltAxes::default());engine.set_tilt_curve(curve.clone());
         let mut down=event(1,PenPhase::Down,20.);down.tilt_radians=[0.3,0.];down.flags=SampleFlags::ESTIMATED;
@@ -6711,8 +6767,174 @@ mod tests {
         assert!(!engine.undo().unwrap());
     }
 
+    fn assert_next_stroke_restores(canvas: &mut CanvasEngine<RecordingRenderer>, amended: &layer_core::raster::RasterRevision) {
+        assert!(amended.try_data().unwrap().is_ok());
+        canvas.render_frame().unwrap();
+        assert_eq!(canvas.metrics().committed_strokes, 2);
+        assert!(canvas.backend().restored_rasters.is_empty());
+        assert_eq!(canvas.completed_before.as_ref().unwrap().identity(), amended.identity(), "the next contact starts on the repair");
+        let second = &active_paint(canvas.document()).raster;
+        assert_ne!(second.identity(), amended.identity());
+        assert!(second.try_data().unwrap().is_ok());
+    }
+
     #[test]
-    fn delayed_stroke_publication_preserves_corrections_then_expires_and_keeps_one_undo_step() {
+    fn a_held_empty_retouch_repair_publishes_before_the_next_contact() {
+        let (mut input, mut canvas) = engine_with(RecordingRenderer::default(), retouch_document(), view(64, 64), TRANSFORM);
+        canvas.apply_edit(references(canvas.document(), [photo_handle()].into())).unwrap();
+        canvas.set_retouch(Some(RetouchSource::References));
+        canvas.render_frame().unwrap();
+        let target = canvas.document().working.target.unwrap();
+        let before = active_paint(canvas.document()).raster.identity();
+        let mut brush = default_brush(DefaultBrushPreset::SpotHealingBrush);
+        brush.opacity = 0.;
+        canvas.set_brush(brush).unwrap();
+        canvas.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        for pen in [event(1, PenPhase::Down, 6.), event(2, PenPhase::Move, 12.), event(3, PenPhase::Up, 50.)] {
+            input.push(pen).unwrap();
+        }
+        canvas.render_frame().unwrap();
+        let original = active_paint(canvas.document()).raster.clone();
+        assert!(original.host_backed());
+        canvas.render_frame().unwrap();
+        let stroke = canvas.completed_stroke.as_ref().unwrap().id;
+        canvas.backend_mut().retouch_misses.push(stroke);
+        canvas.backend_mut().pending_preparation = true;
+        canvas.render_frame().unwrap();
+        let amended = active_paint(canvas.document()).raster.clone();
+        assert_ne!(amended.identity(), original.identity());
+        assert!(amended.try_data().is_none() && canvas.pending_frame.as_ref().is_some_and(|frame| frame.held));
+
+        canvas.set_retouch(None);
+        canvas.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+        for pen in [event(11, PenPhase::Down, 20.), event(12, PenPhase::Move, 32.), event(13, PenPhase::Up, 60.),
+            event(14, PenPhase::Down, 24.), event(15, PenPhase::Cancel, 24.)] {
+            input.push(pen).unwrap();
+        }
+        let consumed = canvas.metrics().input_events;
+        assert_eq!(canvas.frame_demand(), layer_render::FrameDemand::Wait, "a later contact's Cancel cannot wake the held repair");
+        canvas.render_frame().unwrap();
+        assert_eq!(canvas.metrics().input_events, consumed, "the next contact waits for the repair's submission");
+        assert_eq!(canvas.backend().restored_rasters, [(target, before)]);
+        assert_eq!(canvas.backend().persistent_dabs, 0);
+        assert_next_stroke_restores(&mut canvas, &amended);
+        canvas.render_frame().unwrap();
+        assert!(!canvas.has_pending_input() && !canvas.has_active_stroke() && !canvas.has_pending_document_edits());
+        assert_eq!(canvas.metrics().committed_strokes, 2);
+        assert!(canvas.undo().unwrap());
+        assert_eq!(active_paint(canvas.document()).raster.identity(), amended.identity());
+        assert!(canvas.undo().unwrap());
+        assert_eq!(active_paint(canvas.document()).raster.identity(), before, "the repair amends the stroke's own undo step");
+    }
+
+    fn hatch_frame(canvas: &mut CanvasEngine<RecordingRenderer>) -> bool {
+        canvas.backend_mut().saw_reset = false;
+        canvas.render_frame().unwrap();
+        canvas.backend().saw_reset || !canvas.backend().restored_rasters.is_empty()
+    }
+
+    #[test]
+    fn a_quick_hatch_keeps_each_stroke_as_it_was_first_committed() {
+        let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let a = [PenEvent { flags: estimated, ..event(1, PenPhase::Down, 6.) }, PenEvent { flags: estimated, ..event(2, PenPhase::Move, 20.) },
+            PenEvent { flags: estimated, ..event(3, PenPhase::Up, 40.) }];
+        let b = [event(4, PenPhase::Down, 10.), event(5, PenPhase::Move, 30.), event(6, PenPhase::Up, 50.)];
+        let partial = |sample: PenEvent| PenEvent { pressure: 0.3, flags: SampleFlags(SampleFlags::CORRECTION.0 | SampleFlags::ESTIMATED.0), ..sample };
+        let last = |sample: PenEvent| PenEvent { pressure: 0.3, flags: SampleFlags::CORRECTION, ..sample };
+        for feedback in [false, true] {
+            for backed in [false, true] {
+                let label = format!("feedback={feedback} backed={backed}");
+                let hatch = |corrected: bool| {
+                    let (mut input, mut canvas) = engine("quick hatch", 64, 64);
+                    canvas.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+                    canvas.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() }).unwrap();
+                    canvas.render_frame().unwrap();
+                    let empty = active_paint(canvas.document()).raster.identity();
+                    let mut repaired = false;
+                    for sample in &a[..2] {
+                        input.push(*sample).unwrap();
+                        repaired |= hatch_frame(&mut canvas);
+                    }
+                    canvas.backend_mut().hold_captures = !backed;
+                    let mut queued = vec![a[2]];
+                    if corrected { queued.extend([partial(a[1]), last(a[2])]); }
+                    queued.push(b[0]);
+                    if corrected { queued.extend([last(a[0]), partial(a[1])]); }
+                    queued.push(b[1]);
+                    for sample in queued { input.push(sample).unwrap(); }
+                    repaired |= hatch_frame(&mut canvas);
+                    assert_eq!(canvas.metrics().committed_strokes, 1, "{label}");
+                    assert!(no_tokens(&canvas), "{label}: closing retires A's tokens");
+                    let first = active_paint(canvas.document()).raster.clone();
+                    assert_eq!(first.try_data().is_some(), backed, "{label}");
+                    repaired |= hatch_frame(&mut canvas);
+                    assert_eq!(canvas.active_stroke.as_ref().unwrap().before.identity(), first.identity(), "{label}: B starts on A's original root");
+                    if !backed {
+                        canvas.backend_mut().hold_captures = false;
+                        publish_backed(&first, layer_core::raster::RasterPlane::Color, canvas.document().composition().color);
+                    }
+                    if corrected { input.push(last(a[1])).unwrap(); }
+                    input.push(b[2]).unwrap();
+                    while canvas.has_pending_input() || canvas.has_active_stroke() || canvas.has_pending_document_edits() {
+                        repaired |= hatch_frame(&mut canvas);
+                    }
+                    assert_eq!(canvas.metrics().committed_strokes, 2, "{label}");
+                    let second = active_paint(canvas.document()).raster.identity();
+                    let persistent = canvas.backend().persistent.clone();
+                    assert!(canvas.undo().unwrap());
+                    canvas.render_frame().unwrap();
+                    assert_eq!(active_paint(canvas.document()).raster.identity(), first.identity(), "{label}: undoing B reveals A");
+                    assert!(canvas.undo().unwrap());
+                    canvas.render_frame().unwrap();
+                    assert_eq!(active_paint(canvas.document()).raster.identity(), empty, "{label}: A is one undo step");
+                    assert!(!canvas.can_undo(), "{label}");
+                    if corrected {
+                        input.push(last(a[0])).unwrap();
+                        canvas.render_frame().unwrap();
+                    }
+                    assert!(canvas.can_redo(), "{label}: a stale update keeps Redo");
+                    assert!(canvas.redo().unwrap() && canvas.redo().unwrap());
+                    canvas.render_frame().unwrap();
+                    assert_eq!(active_paint(canvas.document()).raster.identity(), second, "{label}");
+                    (repaired, persistent)
+                };
+                let (reference, corrected) = (hatch(false), hatch(true));
+                assert!(!reference.0 && !corrected.0, "{label}: no stroke is restored or repainted");
+                assert!(corrected.1 == reference.1, "{label}: each stroke keeps the values it committed");
+            }
+        }
+    }
+
+    #[test]
+    fn correction_records_never_wait_for_capture_capacity() {
+        let (mut input, mut engine, up) = settling_stroke();
+        engine.backend_mut().capture_blocked = true;
+        let consumed = engine.metrics().input_events;
+        let moved = Point { y: up.surface_position.y + 30., ..up.surface_position };
+        input.push(PenEvent { sequence: 900, flags: SampleFlags::CORRECTION, ..up }).unwrap();
+        input.push(PenEvent { surface_position: moved, flags: SampleFlags::CORRECTION, ..up }).unwrap();
+        engine.render_frame_at(up.timestamp_ns + 4_000_000).unwrap();
+        assert_eq!(engine.metrics().input_events, consumed + 2, "stale and live Up-phase updates are consumed without capture");
+        assert_eq!(engine.pending_up.unwrap().1, up.timestamp_ns + 4_000_000, "the live update restarts settlement");
+        assert_eq!(engine.builder.real_points().last().unwrap().position.y, moved.y);
+        engine.render_frame_at(up.timestamp_ns + 400_000_000).unwrap();
+        assert!(engine.pending_up.is_some() && engine.metrics().committed_strokes == 0, "the real lift still waits for capture");
+        engine.backend_mut().capture_blocked = false;
+        engine.render_frame_at(up.timestamp_ns + 404_000_000).unwrap();
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        engine.backend_mut().capture_blocked = true;
+        let next = PenEvent { sequence: up.sequence + 10, phase: PenPhase::Down, flags: SampleFlags::PRIMARY, timestamp_ns: up.timestamp_ns + 410_000_000, ..up };
+        input.push(next).unwrap();
+        input.push(PenEvent { sequence: next.sequence + 1, phase: PenPhase::Up, timestamp_ns: next.timestamp_ns + 4_000_000, ..next }).unwrap();
+        engine.render_frame().unwrap();
+        assert!(engine.has_active_stroke() && engine.has_pending_input(), "an ordinary Up waits for capture");
+        engine.backend_mut().capture_blocked = false;
+        engine.render_frame().unwrap();
+        assert_eq!(engine.metrics().committed_strokes, 2);
+    }
+
+    #[test]
+    fn a_held_stroke_publication_keeps_its_original_values_and_one_undo_step() {
         let (mut input, mut engine) = engine("delayed stroke publication", 64, 64);
         engine.render_frame().unwrap();
         let before = active_paint(engine.document()).raster.identity();
@@ -6724,91 +6946,50 @@ mod tests {
         engine.render_frame().unwrap();
         let pending = active_paint(engine.document()).raster.clone();
         assert!(pending.try_data().is_none());
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW * 2);
-        down.flags = SampleFlags::CORRECTION;
-        down.pressure = 0.1;
-        let corrected = engine.settings.pressure.map(down.pressure);
-        input.push(down).unwrap();
+        input.push(PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.1, ..down }).unwrap();
         engine.render_frame().unwrap();
-        assert_eq!(engine.metrics().input_events, 2);
-        assert!(engine.completed_stroke.is_some());
-        assert!(pending.try_data().is_none());
+        assert_eq!(engine.metrics().input_events, 2, "the held close keeps the update queued");
         engine.backend_mut().restore_blocked = false;
         engine.render_frame().unwrap();
-        assert_eq!(engine.metrics().input_events, 2);
         assert!(pending.try_data().is_some_and(|data| data.is_ok()));
         engine.backend_mut().saw_reset = false;
         engine.render_frame().unwrap();
         assert_eq!(engine.metrics().input_events, 3);
-        assert_eq!(engine.completed_stroke.as_ref().map(|stroke| stroke.points[0].pressure), Some(corrected));
-        assert!(engine.backend().saw_reset);
+        assert!(!engine.backend().saw_reset && engine.backend().restored_rasters.is_empty());
         assert_eq!(engine.metrics().committed_strokes, 1);
-        let repaired = active_paint(engine.document()).raster.identity();
-        assert_ne!(repaired, pending.identity());
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW * 2);
-        engine.render_frame().unwrap();
-        assert!(engine.completed_stroke.is_none());
-        assert!(engine.estimates.is_empty());
-        assert_eq!(active_paint(engine.document()).raster.identity(), repaired);
+        assert_eq!(active_paint(engine.document()).raster.identity(), pending.identity(), "the update after the close is ignored");
+        assert!(engine.completed_stroke.is_none() && no_tokens(&engine));
         assert!(engine.undo().unwrap());
         engine.render_frame().unwrap();
         assert_eq!(active_paint(engine.document()).raster.identity(), before);
         assert!(!engine.can_undo());
         assert!(engine.redo().unwrap());
         engine.render_frame().unwrap();
-        assert_eq!(active_paint(engine.document()).raster.identity(), repaired);
-        assert!(engine.completed_stroke.is_none());
-        assert!(engine.estimates.is_empty());
+        assert_eq!(active_paint(engine.document()).raster.identity(), pending.identity());
     }
 
     #[test]
-    fn unrelated_submission_completion_does_not_extend_the_correction_window() {
-        let (mut input, mut engine) = engine("unrelated submission", 64, 64);
+    fn a_closed_stroke_retires_its_tokens_and_ignores_late_updates() {
+        let (mut input, mut engine) = engine("retired tokens", 64, 64);
         let mut down = event(1, PenPhase::Down, 8.);
         down.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
         input.push(down).unwrap();
         input.push(event(2, PenPhase::Up, 12.)).unwrap();
         engine.render_frame().unwrap();
+        assert!(no_tokens(&engine), "closing retires the stroke's tokens");
         let root = active_paint(engine.document()).raster.identity();
-        engine.completed_at = Some(web_time::Instant::now() - CORRECTION_WINDOW * 2);
-        engine.backend_mut().unrelated_submission = true;
-        down.flags = SampleFlags::CORRECTION;
-        down.pressure = 0.1;
-        input.push(down).unwrap();
+        let (checkpoint, dabs) = (engine.checkpoint(), engine.backend().persistent_dabs);
+        engine.backend_mut().saw_reset = false;
+        input.push(PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.1, ..down }).unwrap();
         engine.render_frame().unwrap();
-        assert!(!engine.backend().unrelated_submission);
         assert_eq!(engine.metrics().input_events, 3);
-        assert!(engine.completed_stroke.is_none());
-        assert!(engine.completed_before.is_none());
-        assert!(engine.estimates.is_empty());
-        assert_eq!(active_paint(engine.document()).raster.identity(), root);
+        assert!(engine.completed_stroke.is_none() && engine.completed_before.is_none());
+        assert_eq!((active_paint(engine.document()).raster.identity(), engine.checkpoint(), engine.backend().persistent_dabs), (root, checkpoint, dabs));
+        assert!(!engine.backend().saw_reset);
     }
 
     #[test]
-    fn completed_contact_estimates_expire_without_retaining_historical_input() {
-        let (mut input, mut engine) = engine("expiry", 64, 64);
-        let mut down = event(1, PenPhase::Down, 8.);
-        down.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
-        input.push(down).unwrap();
-        input.push(event(2, PenPhase::Up, 12.)).unwrap();
-        engine.render_frame().unwrap();
-        assert!(engine.completed_stroke.is_some());
-        let root = active_paint(engine.document()).raster.identity();
-        engine.completed_at = Some(
-            web_time::Instant::now() - CORRECTION_WINDOW - std::time::Duration::from_millis(1),
-        );
-        down.flags = SampleFlags(SampleFlags::CORRECTION.0);
-        down.pressure = 0.1;
-        input.push(down).unwrap();
-        engine.render_frame().unwrap();
-        assert!(engine.completed_stroke.is_none());
-        assert!(engine.completed_before.is_none());
-        assert!(engine.estimates.is_empty());
-        assert_eq!(active_paint(engine.document()).raster.identity(), root);
-    }
-
-    #[test]
-    fn estimated_samples_use_original_transforms_and_close_the_window_on_undo() {
+    fn estimated_samples_use_original_transforms_until_their_ink_is_committed() {
         for feedback in [false, true] {
             let (mut input, mut engine) = engine("estimates", 64, 64);
             engine.settings.instant_feedback.enabled = feedback;
@@ -6817,6 +6998,7 @@ mod tests {
             down.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
             input.push(down).unwrap();
             engine.render_frame().unwrap();
+            let original = engine.builder.real_points()[0];
             // Evict the original camera from the ordinary input history. Its
             // captured transform must remain attached to the estimated point.
             for revision in 2..32 {
@@ -6838,93 +7020,272 @@ mod tests {
             input.push(correction).unwrap();
             engine.render_frame().unwrap();
             let corrected = engine.builder.real_points()[0];
-            assert_eq!(corrected.position, Point { x: 12., y: 16. });
-            assert_eq!(corrected.pressure, 0.9);
-            let axis = 2f32.sqrt().atan() / 2f32.sqrt();
-            assert!((corrected.tilt[0] - axis).abs() < 1e-6);
-            assert!((corrected.tilt[1] + axis).abs() < 1e-6);
-            assert_eq!(corrected.twist, 1.7);
+            if feedback {
+                assert_eq!(corrected.position, Point { x: 12., y: 16. });
+                assert_eq!(corrected.pressure, 0.9);
+                let axis = 2f32.sqrt().atan() / 2f32.sqrt();
+                assert!((corrected.tilt[0] - axis).abs() < 1e-6);
+                assert!((corrected.tilt[1] + axis).abs() < 1e-6);
+                assert_eq!(corrected.twist, 1.7);
+            } else {
+                assert_eq!(corrected, original, "eager ink commits its sample at once");
+            }
             let mut up = event(3, PenPhase::Up, -480.);
             up.surface_position.y = -284.;
             up.view_revision = 31;
             input.push(up).unwrap();
             engine.render_frame().unwrap();
-            let original = engine
-                .document()
-                .target_raster(engine.document().active_target().unwrap())
-                .unwrap()
-                .identity();
+            let stroke = engine.completed_stroke.as_ref().unwrap();
+            assert_eq!(stroke.points.len(), 2);
+            assert_eq!(stroke.points[0], corrected);
+            assert!(no_tokens(&engine));
+            let target = engine.document().active_target().unwrap();
+            let committed = engine.document().target_raster(target).unwrap().identity();
             let saved = engine.checkpoint();
             correction.pressure = 0.7;
             correction.twist_radians = 2.1;
             correction.flags = SampleFlags::CORRECTION;
+            engine.backend_mut().saw_reset = false;
             input.push(correction).unwrap();
             engine.render_frame().unwrap();
-            let stroke = engine.completed_stroke.as_ref().unwrap();
-            assert_eq!(stroke.points.len(), 2);
-            assert_eq!(stroke.points[0].pressure, 0.7);
-            assert_eq!(stroke.points[0].twist, 2.1);
-            let corrected = engine
-                .document()
-                .target_raster(stroke.target)
-                .unwrap()
-                .identity();
-            assert_ne!(corrected, original);
-            assert_ne!(engine.checkpoint(), saved);
+            assert_eq!(engine.document().target_raster(target).unwrap().identity(), committed, "committed ink ignores later updates");
+            assert_eq!(engine.checkpoint(), saved);
+            assert!(!engine.backend().saw_reset);
             assert_eq!(engine.metrics.committed_strokes, 1);
-            assert!(engine.estimates.is_empty());
             engine.undo().unwrap();
             engine.render_frame().unwrap();
-            assert!(
-                engine
-                    .document()
-                    .target_raster(engine.document().active_target().unwrap())
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(engine.document().target_raster(target).unwrap().is_empty());
             correction.pressure = 0.1;
             input.push(correction).unwrap();
             engine.render_frame().unwrap();
+            assert!(engine.can_redo(), "a stale update keeps Redo");
             engine.redo().unwrap();
             engine.render_frame().unwrap();
-            assert_eq!(
-                engine
-                    .document()
-                    .target_raster(engine.document().active_target().unwrap())
-                    .unwrap()
-                    .identity(),
-                corrected
-            );
-            assert!(engine.completed_stroke.is_none());
+            assert_eq!(engine.document().target_raster(target).unwrap().identity(), committed);
             engine.undo().unwrap();
-            assert!(
-                !engine.undo().unwrap(),
-                "sensor updates must not add undo steps"
-            );
+            assert!(!engine.undo().unwrap(), "sensor updates must not add undo steps");
         }
     }
 
     #[test]
-    fn repeated_terminal_estimates_correct_each_copy_without_adding_samples() {
-        let (mut input, mut engine) = engine("duplicate-estimate", 64, 64);
-        let mut down = event(1, PenPhase::Down, 8.);
-        down.flags = SampleFlags::ESTIMATED;
+    fn estimate_copies_change_only_where_still_uncommitted() {
+        let start = 1_000_000_000;
+        let (mut input, mut engine) = engine("estimate copies", 512, 128);
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.diameter = 8.;
+        brush.stabilization.strength = 1.;
+        brush.path.continuous_rate_hz = 60.;
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        let frame = |engine: &mut CanvasEngine<RecordingRenderer>, ms: u64| {
+            engine.render_frame_for(start + ms * 1_000_000, start + (ms + 8) * 1_000_000).unwrap();
+        };
+        let [low, mid] = [0.3, 0.5].map(|pressure| engine.settings.pressure.map(pressure));
+        let moved = PenEvent { timestamp_ns: start + 4_000_000, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+            ..event(2, PenPhase::Move, 120.) };
+        let update = |pressure: f32, estimated: bool| PenEvent { pressure,
+            flags: SampleFlags(SampleFlags::CORRECTION.0 | if estimated { SampleFlags::ESTIMATED.0 } else { 0 }), ..moved };
+        input.push(PenEvent { timestamp_ns: start, ..event(1, PenPhase::Down, 100.) }).unwrap();
+        frame(&mut engine, 0);
+        input.push(moved).unwrap();
+        for ms in (4..=80).step_by(4) {
+            frame(&mut engine, ms);
+        }
+        let before = engine.builder.real_points().to_vec();
+        let sealed = engine.finalized_real_points;
+        assert!(sealed > 1 && sealed + 1 < before.len(), "the aged Move is committed with its oldest copies: {sealed} of {}", before.len());
+        input.push(update(0.3, true)).unwrap();
+        frame(&mut engine, 80);
+        let after = engine.builder.real_points().to_vec();
+        assert_eq!(after[..sealed], before[..sealed], "committed occurrences keep their values");
+        assert!(after[sealed..].iter().zip(&before[sealed..]).all(|(after, before)| *after == layer_core::StrokePoint { pressure: low, ..*before }),
+            "each uncommitted copy takes the update at its own time");
+
+        input.push(PenEvent { phase: PenPhase::Up, timestamp_ns: start + 84_000_000, pressure: 0.3, ..moved }).unwrap();
+        frame(&mut engine, 84);
+        assert!(engine.pending_up.is_some(), "the lift settles");
+        let lift = engine.builder.real_points().len() - 1;
+        frame(&mut engine, 88);
+        assert!(engine.active_stroke.as_ref().unwrap().landing.is_some(), "the landing is prepared ahead of time");
+        input.push(update(0.5, true)).unwrap();
+        frame(&mut engine, 92);
+        assert_eq!(engine.builder.real_points()[lift].pressure, mid, "the prepared landing keeps the lift's token");
+        assert_eq!(engine.pending_up.unwrap().1, start + 92_000_000, "a changed update restarts settlement");
+        input.push(update(0.5, false)).unwrap();
+        frame(&mut engine, 96);
+        assert_eq!(engine.pending_up.unwrap().1, start + 92_000_000, "an identical final keeps settlement running");
+        assert!(no_tokens(&engine), "the final releases the token");
+        input.push(update(0.9, false)).unwrap();
+        frame(&mut engine, 100);
+        assert_eq!(engine.builder.real_points()[lift].pressure, mid);
+        let lifted = engine.builder.real_points().to_vec();
+        let mut closed = None;
+        for ms in (104..=600).step_by(8) {
+            frame(&mut engine, ms);
+            closed = engine.completed_stroke.clone().or(closed);
+            if closed.is_some() { break; }
+        }
+        assert_eq!(closed.expect("the lift commits").points[..], lifted[..]);
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        let root = active_paint(engine.document()).raster.identity();
+        engine.backend_mut().saw_reset = false;
+        input.push(PenEvent { surface_position: Point { x: 200., y: 50. }, ..update(0.1, false) }).unwrap();
+        frame(&mut engine, 610);
+        assert_eq!(active_paint(engine.document()).raster.identity(), root);
+        assert!(!engine.backend().saw_reset);
+    }
+
+    #[test]
+    fn the_token_table_sheds_committed_capture_facts_before_live_tokens() {
+        let (mut input, mut engine) = engine("token bound", 4096, 64);
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let count = 8300u64;
+        for index in 0..count {
+            input.push(PenEvent { timestamp_ns: 1_000_000_000 + index * 4_000_000, flags: estimated,
+                ..event(index + 1, if index == 0 { PenPhase::Down } else { PenPhase::Move }, 8. + (index % 1000) as f32) }).unwrap();
+            if index % 64 == 63 {
+                engine.render_frame().unwrap();
+            }
+        }
+        engine.render_frame().unwrap();
+        let estimates = &engine.estimates;
+        assert_eq!(estimates.live.len() + estimates.sealed.len(), 8192, "one bound covers live tokens and kept capture facts");
+        assert_eq!(estimates.live.len(), estimates.by_index.len());
+        assert!(!estimates.sealed.contains_key(&(1, 1)), "the oldest committed observation is shed first");
+        let mutable = engine.builder.real_points().len() - engine.finalized_real_points;
+        assert!(!estimates.live.is_empty() && estimates.live.len() <= mutable, "uncommitted observations keep their tokens");
+        assert!(estimates.live.contains_key(&(1, count)), "the newest observation is live");
+    }
+
+    #[test]
+    fn cancelled_refused_and_limit_closed_contacts_leave_no_reusable_token() {
+        for close in 0..3 {
+            let (mut input, mut engine) = engine("closed tokens", 64, 64);
+            let down = PenEvent { flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0), ..event(1, PenPhase::Down, 8.) };
+            input.push(down).unwrap();
+            engine.render_frame_at(1_000_000).unwrap();
+            assert!(!no_tokens(&engine));
+            match close {
+                0 => {
+                    input.push(event(2, PenPhase::Cancel, 8.)).unwrap();
+                    engine.render_frame().unwrap();
+                }
+                1 => {
+                    input.push(event(2, PenPhase::Move, 20.)).unwrap();
+                    engine.backend_mut().refuse_memory = true;
+                    engine.render_frame_at(2_000_000).unwrap();
+                    engine.backend_mut().refuse_memory = false;
+                }
+                _ => {
+                    for sequence in 2..=MAX_CONTACT_POINTS as u64 {
+                        engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default());
+                    }
+                    engine.render_frame().unwrap();
+                    assert_eq!(engine.metrics().input_budget_completions, 1);
+                }
+            }
+            assert!(!engine.has_active_stroke() && no_tokens(&engine), "close {close}");
+            input.push(event(10, PenPhase::Down, 30.)).unwrap();
+            input.push(PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.1, surface_position: Point { x: 40., y: 16. }, ..down }).unwrap();
+            engine.render_frame_at(20_000_000).unwrap();
+            let point = engine.builder.real_points()[0];
+            assert_eq!((point.position, point.pressure), (Point { x: 30., y: 16. }, engine.settings.pressure.map(0.8)), "close {close}");
+        }
+    }
+
+    #[test]
+    fn a_resting_estimated_pen_waits_in_sample_time_without_a_deadline() {
+        let (mut input, mut engine) = engine("resting pen", 64, 64);
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        let down = PenEvent { timestamp_ns: 1_000_000_000, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+            ..event(1, PenPhase::Down, 8.) };
         input.push(down).unwrap();
+        for frame in 0..150u64 {
+            let now = down.timestamp_ns + frame * 16_666_667;
+            engine.render_frame_for(now, now + 8_000_000).unwrap();
+        }
+        assert_eq!(engine.finalized_real_points, 0, "a resting pen keeps its only sample correctable");
+        assert_eq!(engine.builder.real_points().len(), 1);
+        input.push(PenEvent { pressure: 0.3, flags: SampleFlags::CORRECTION, ..down }).unwrap();
+        engine.render_frame_for(down.timestamp_ns + 2_600_000_000, down.timestamp_ns + 2_608_000_000).unwrap();
+        let pressure = engine.settings.pressure.map(0.3);
+        assert_eq!(engine.builder.real_points()[0].pressure, pressure, "the update still applies after any wall-clock delay");
+        assert!(no_tokens(&engine) && engine.finalized_real_points == 1, "the equal final releases the frontier on its turn");
+        input.push(PenEvent { phase: PenPhase::Up, flags: SampleFlags::PRIMARY, ..event(2, PenPhase::Up, 8.) }).unwrap();
         engine.render_frame().unwrap();
-        let mut up = down;
-        up.phase = PenPhase::Up;
-        up.pressure = 0.1;
-        input.push(up).unwrap();
+        assert_eq!(engine.completed_stroke.as_ref().unwrap().points[0].pressure, pressure);
+    }
+
+    #[test]
+    fn stationary_synthesis_stops_at_the_contact_limit_while_the_close_waits_for_capture() {
+        let (mut input, mut engine) = engine("synthesis limit", 64, 64);
+        engine.settings.brush.path.continuous_rate_hz = 60.;
+        input.push(event(1, PenPhase::Down, 8.)).unwrap();
+        engine.render_frame_at(1_000_000).unwrap();
+        for sequence in 2..=MAX_CONTACT_POINTS as u64 {
+            engine.builder.push(event(sequence, PenPhase::Move, 8. + (sequence % 32) as f32), TRANSFORM, PressureCurve::default());
+        }
+        engine.backend_mut().capture_blocked = true;
+        for frame in 1..6u64 {
+            engine.render_frame_at(200_000_000_000 + frame * 16_000_000).unwrap();
+        }
+        assert!(engine.has_active_stroke(), "the forced close waits for capture");
+        assert_eq!(engine.builder.real_points().len(), MAX_CONTACT_POINTS, "no stationary sample exceeds the contact limit");
+        engine.backend_mut().capture_blocked = false;
+        engine.render_frame_at(200_100_000_000).unwrap();
+        assert_eq!(engine.metrics().input_budget_completions, 1);
+        assert_eq!(engine.completed_stroke.as_ref().unwrap().points.len(), MAX_CONTACT_POINTS);
+    }
+
+    #[test]
+    fn recordings_keep_every_raw_update_and_only_the_replacements_ink_used() {
+        use crate::recording::{Event, Record};
+        let (mut input, mut engine) = engine("recorded updates", 512, 128);
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        engine.recording.lock().unwrap().start("engine-test").unwrap();
+        let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let samples: Vec<PenEvent> = (0..30u64).map(|index| PenEvent { timestamp_ns: 1_000_000_000 + index * 4_000_000, flags: estimated,
+            ..event(index + 1, if index == 0 { PenPhase::Down } else { PenPhase::Move }, 20. + index as f32 * 4.) }).collect();
+        let deliver = |engine: &mut CanvasEngine<RecordingRenderer>, input: &mut InputProducer<PenEvent>, event: PenEvent| {
+            engine.record_raw_input(event, TRANSFORM);
+            input.push(event).unwrap();
+        };
+        for sample in &samples {
+            deliver(&mut engine, &mut input, *sample);
+            engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_000_000).unwrap();
+        }
+        let sealed = engine.finalized_real_points;
+        assert!(sealed > 1 && sealed <= 28, "{sealed}");
+        let dropped = PenEvent { pressure: 0.3, flags: SampleFlags::CORRECTION, ..samples[1] };
+        let pressed = PenEvent { pressure: 0.3, flags: SampleFlags::CORRECTION, ..samples[29] };
+        let moved = PenEvent { surface_position: Point { x: samples[28].surface_position.x, y: 21. }, flags: SampleFlags::CORRECTION, ..samples[28] };
+        for update in [dropped, pressed, moved] {
+            deliver(&mut engine, &mut input, update);
+        }
+        let last = samples[29].timestamp_ns;
+        engine.render_frame_for(last + 1_000_000, last + 9_000_000).unwrap();
+        deliver(&mut engine, &mut input, PenEvent { timestamp_ns: last + 4_000_000, ..event(31, PenPhase::Up, 140.) });
         engine.render_frame().unwrap();
-        let mut correction = down;
-        correction.flags = SampleFlags::CORRECTION;
-        input.push(correction).unwrap();
-        engine.render_frame().unwrap();
-        let stroke = engine.completed_stroke.as_ref().unwrap();
-        assert_eq!(stroke.points.len(), 2);
-        assert!(stroke.points.iter().all(|p| p.pressure == down.pressure));
-        assert_eq!(engine.metrics.committed_strokes, 1);
-        assert!(engine.estimates.is_empty());
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        let mut recorder = engine.recording.lock().unwrap();
+        recorder.stop(crate::recording::StopReason::Manual);
+        let bytes = recorder.bytes().unwrap();
+        drop(recorder);
+        let records = crate::recording::read(bytes.as_slice()).unwrap();
+        let raw: Vec<_> = records.iter().filter_map(|record| match record {
+            Record::Raw { event, .. } if event.flags.contains(SampleFlags::CORRECTION) => Some((event.sequence, event.pressure, event.surface_position)),
+            _ => None,
+        }).collect();
+        assert_eq!(raw, [dropped, pressed, moved].map(|update| (update.sequence, update.pressure, update.surface_position)), "raw input keeps every delivered update");
+        let replaced: Vec<_> = records.iter().filter_map(|record| match record { Record::Predictor(Event::Replace(index, _)) => Some(*index), _ => None }).collect();
+        assert_eq!(replaced, [29, 28], "only accepted occurrences are replaced");
+        assert_eq!(records.iter().filter(|record| matches!(record, Record::Predictor(Event::Reset))).count(), 1, "only the moved sample resets the predictor");
+        #[cfg(feature = "prediction-bench")]
+        {
+            let summary = crate::prediction_bench::replay(std::io::BufReader::new(bytes.as_slice()), &mut Vec::new()).unwrap();
+            assert_eq!(summary.samples, 31);
+        }
     }
 
     #[test]
@@ -6968,7 +7329,81 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(engine.estimates.is_empty());
+        assert!(no_tokens(&engine));
+    }
+
+    #[test]
+    fn a_repeated_original_keeps_the_sealed_observations_capture_camera() {
+        let mut results = Vec::new();
+        for revision in [1, 2] {
+            let (mut input, mut engine) = engine("repeated estimate", 2048, 512);
+            let mut brush = default_brush(DefaultBrushPreset::GPen);
+            brush.diameter = 8.;
+            brush.stabilization.strength = 1.;
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+            let mut admission = crate::PenInput::default();
+            let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+            let mut original = event(1000, PenPhase::Move, 104.);
+            for index in 0..200 {
+                let sample = PenEvent {
+                    sequence: if index == 180 { 1000 } else { index + 1 },
+                    timestamp_ns: 1_000_000_000 + index * 4_000_000,
+                    phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 100. + index as f32 * 4., y: 100. },
+                    flags: if index == 180 { estimated } else { SampleFlags::PRIMARY },
+                    ..event(1, PenPhase::Down, 100.)
+                };
+                if index == 180 { original = sample; }
+                input.push(admission.filter(sample).unwrap()).unwrap();
+                engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_000_000).unwrap();
+            }
+            assert!(engine.finalized_real_points > 180, "retained capture facts do not hold the frontier");
+            assert!(engine.estimates.sealed.contains_key(&(1, 1000)) && !engine.estimates.live.contains_key(&(1, 1000)));
+            let sealed = engine.builder.real_points()[180];
+            engine.set_view(view(2048, 512), ViewTransform { revision: 2, surface_to_document: [1., 0., 0., 1., 100., 0.] });
+            let up = PenEvent { phase: PenPhase::Up, view_revision: revision,
+                surface_position: Point { x: 824. - if revision == 2 { 100. } else { 0. }, y: 100. }, ..original };
+            input.push(admission.filter(PenEvent { flags: SampleFlags(SampleFlags::CORRECTION.0 | SampleFlags::ESTIMATED.0), ..original }).unwrap()).unwrap();
+            input.push(admission.filter(up).unwrap()).unwrap();
+            engine.render_frame_for(1_797_000_000, 1_805_000_000).unwrap();
+            assert!(engine.pending_up.is_some());
+            input.push(admission.filter(PenEvent { flags: SampleFlags::CORRECTION, surface_position: Point { x: 824., y: 110. }, ..original }).unwrap()).unwrap();
+            engine.render_frame_for(1_798_000_000, 1_806_000_000).unwrap();
+            assert_eq!(engine.builder.real_points()[180], sealed, "revision {revision}: the sealed occurrence stays retired");
+            results.push(*engine.builder.real_points().last().unwrap());
+        }
+        assert_eq!(results[0].position, Point { x: 824., y: 110. }, "the update is read in the original observation's camera");
+        assert_eq!(results[0], results[1], "the repeat delivery's camera does not replace the original");
+    }
+
+    #[test]
+    fn stationary_copies_follow_only_an_estimated_source() {
+        for estimated_source in [false, true] {
+            let (mut input, mut engine) = engine("stationary source", 128, 128);
+            engine.settings.brush.path.continuous_rate_hz = 60.;
+            let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+            let down = PenEvent { timestamp_ns: 1_000_000, pressure: 0.2, flags: estimated, ..event(2, PenPhase::Down, 8.) };
+            let source = PenEvent { sequence: if estimated_source { 3 } else { 2 }, timestamp_ns: 2_000_000,
+                flags: if estimated_source { estimated } else { SampleFlags::PRIMARY }, ..event(2, PenPhase::Move, 30.) };
+            input.push(down).unwrap();
+            engine.render_frame_at(1_000_000).unwrap();
+            input.push(source).unwrap();
+            engine.render_frame_at(3_000_000).unwrap();
+            let before = engine.builder.real_points().to_vec();
+            assert_eq!(before.len(), 3, "a stationary copy follows the Move");
+            assert_eq!(engine.finalized_real_points, 0);
+            let fix = |sample: PenEvent, pressure| PenEvent { flags: SampleFlags::CORRECTION, pressure, ..sample };
+            input.push(fix(down, 0.4)).unwrap();
+            if estimated_source { input.push(fix(source, 0.6)).unwrap(); }
+            engine.render_frame_at(4_000_000).unwrap();
+            let after = &engine.builder.real_points()[..3];
+            let map = |pressure| engine.settings.pressure.map(pressure);
+            assert_eq!(after[0], layer_core::StrokePoint { pressure: map(0.4), ..before[0] }, "estimated_source={estimated_source}");
+            let copy = if estimated_source { layer_core::StrokePoint { pressure: map(0.6), ..before[1] } } else { before[1] };
+            assert_eq!([after[1], after[2]], [copy, layer_core::StrokePoint { elapsed_micros: before[2].elapsed_micros, ..copy }],
+                "estimated_source={estimated_source}: the stationary copy belongs to its own source");
+        }
     }
 
     #[test]
@@ -7774,20 +8209,25 @@ mod tests {
     }
 
     #[test]
-    fn a_sensor_correction_regenerates_the_held_slices_along_their_cuts() {
+    fn held_slices_take_sensor_corrections_only_before_their_points_are_consumed() {
         let taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
-        let (mut input, mut engine) = tapered_engine(taper, false);
-        let mut events = circle(240);
-        let mut correction = events[50];
-        events[50].flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
-        events[50].pressure = 0.2;
-        correction.flags = SampleFlags::CORRECTION;
-        correction.pressure = 0.95;
-        events.insert(150, correction);
-        let live = draw_tapered(&mut engine, &mut input, &events, 4, |_, _| {});
-        assert!(engine.backend.saw_reset, "the correction rebuilt the stroke");
-        assert_matches_replay(&mut engine, &live);
-        assert_eq!(engine.completed_stroke.as_ref().unwrap().points[50].pressure, 0.95);
+        for feedback in [false, true] {
+            let (mut input, mut engine) = tapered_engine(taper, feedback);
+            let mut events = circle(240);
+            let mut correction = events[50];
+            events[50].flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+            events[50].pressure = 0.2;
+            correction.flags = SampleFlags::CORRECTION;
+            correction.pressure = 0.95;
+            events.insert(if feedback { 52 } else { 150 }, correction);
+            engine.render_frame().unwrap();
+            engine.backend.saw_reset = false;
+            let live = draw_tapered(&mut engine, &mut input, &events, 4, |_, _| {});
+            assert!(!engine.backend.saw_reset, "feedback={feedback}: no correction rebuilds the stroke");
+            let accepted = PressureCurve::default().map(if feedback { 0.95 } else { 0.2 });
+            assert_eq!(engine.completed_stroke.as_ref().unwrap().points[50].pressure, accepted, "feedback={feedback}");
+            assert_matches_replay(&mut engine, &live);
+        }
     }
 
     #[test]
@@ -7795,6 +8235,7 @@ mod tests {
         let taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
         for feedback in [false, true] {
             let (mut input, mut canvas) = tapered_engine(taper, feedback);
+            canvas.backend_mut().hold_captures = true;
             input.push(event(1, PenPhase::Down, 24.)).unwrap();
             canvas.render_frame().unwrap();
             for sequence in 2..=MAX_CONTACT_POINTS {
@@ -8735,6 +9176,47 @@ mod tests {
     }
 
     #[test]
+    fn a_later_cancel_preserves_the_submitted_prefix_of_a_held_material_stroke() {
+        let preset = DefaultBrushPreset::OpaqueGouache;
+        let (mut input, mut canvas) = material_stroke(preset);
+        let lift = MATERIAL_STROKE_SAMPLES - 1;
+        queue_material_samples(&mut input, 0..lift);
+        for _ in 0..MATERIAL_STROKE_SAMPLES {
+            if !canvas.has_pending_input() && !canvas.has_pending_document_edits() { break; }
+            canvas.render_frame().unwrap();
+        }
+        assert!(canvas.has_active_stroke() && !canvas.has_pending_input() && !canvas.has_pending_document_edits());
+        canvas.recover_failed_rasters().unwrap();
+        canvas.render_frame().unwrap();
+        assert!(!canvas.backend().persistent.is_empty() && canvas.pending_frame.is_some());
+        canvas.backend_mut().pending_preparation = true;
+        canvas.render_frame().unwrap();
+        assert!(canvas.pending_frame.as_ref().is_some_and(|frame| frame.held));
+
+        queue_material_samples(&mut input, lift..MATERIAL_STROKE_SAMPLES);
+        let next = MATERIAL_STROKE_SAMPLES as u64 + 1;
+        input.push(event(next, PenPhase::Down, 30.)).unwrap();
+        input.push(event(next + 1, PenPhase::Cancel, 35.)).unwrap();
+        let demand = canvas.frame_demand();
+        for _ in 0..MATERIAL_STROKE_SAMPLES {
+            canvas.render_frame().unwrap();
+            if canvas.metrics().committed_strokes == 1 && canvas.pending_frame.is_none() { break; }
+        }
+        let stroke = canvas.completed_stroke.as_ref().unwrap();
+        let mut expected = Vec::new();
+        DabGenerator::generate(stroke, canvas.document().composition().color.space, &mut expected);
+        assert_eq!(canvas.backend().persistent.len(), expected.len(), "each material dab is submitted once after the reset");
+        assert!(canvas.backend().persistent == expected, "material dabs retain their order through the held submission");
+        assert_eq!(demand, layer_render::FrameDemand::Wait, "B's cancel cannot wake A's held frame");
+        let root = active_paint(canvas.document()).raster.clone();
+        assert!(root.try_data().is_some_and(|data| data.is_ok()));
+        canvas.render_frame().unwrap();
+        assert_eq!(canvas.metrics().committed_strokes, 1);
+        assert!(!canvas.has_pending_input() && !canvas.has_active_stroke() && !canvas.has_pending_document_edits());
+        assert_eq!(active_paint(canvas.document()).raster.identity(), root.identity());
+    }
+
+    #[test]
     fn material_replays_are_submitted_in_bounded_windows() {
         for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::WatercolorWash] {
             for rebuild in [false, true] {
@@ -8807,10 +9289,12 @@ mod tests {
                     event(4, PenPhase::Move, 190.0),
                     event(5, PenPhase::Up, 248.0),
                 ];
+                let mut closed = None;
                 for event in events {
                     producer.push(event).unwrap();
                     if one_event_per_frame {
                         engine.render_frame_at(event.timestamp_ns).unwrap();
+                        closed = engine.completed_stroke.clone().or(closed);
                         if chunked && event.phase == PenPhase::Down {
                             assert!(engine.backend().persistent.is_empty());
                             assert!(!engine.backend().preview.is_empty());
@@ -8821,11 +9305,12 @@ mod tests {
                     engine
                         .render_frame_at(events.last().unwrap().timestamp_ns)
                         .unwrap();
+                    closed = engine.completed_stroke.clone().or(closed);
                 }
                 engine.render_frame().unwrap();
-                let stroke = engine.completed_stroke.as_ref().unwrap();
+                let stroke = engine.completed_stroke.clone().or(closed).unwrap();
                 let mut replay = Vec::new();
-                DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
+                DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
                 assert_eq!(engine.backend().persistent, replay);
                 assert!(engine.backend().preview.is_empty());
                 let batches: Vec<_> = engine
