@@ -206,7 +206,7 @@ fn defaults_and_presets_never_share_a_key_between_overlapping_contexts() {
         let mut settings = Settings::default();
         crate::keymaps::select(&mut settings, preset.id).unwrap();
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows, Platform::Mac] {
-            for (definition, _) in crate::shortcuts::definitions(platform).into_iter().filter(|(d, _)| d.target.is_none()) {
+            for (definition, _) in crate::shortcuts::definitions(platform).iter().filter(|(d, _)| d.target.is_none()) {
                 for key in settings.keys(&definition.id) {
                     let others: Vec<_> = settings
                         .conflicts(&definition.id, &key, platform)

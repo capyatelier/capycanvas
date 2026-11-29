@@ -2016,7 +2016,7 @@ impl PreferencesState {
             }
             PreferenceAction::BeginShortcut { id } => {
                 let (definition, _) = crate::shortcuts::definitions(platform)
-                    .into_iter()
+                    .iter()
                     .find(|(d, _)| d.id == id)
                     .ok_or(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_ACTION).to_string())?;
                 if settings.keys(&id).len() >= crate::shortcuts::MAX_SHORTCUTS {
@@ -2293,7 +2293,7 @@ impl PreferencesState {
             capture.label = if modifier {
                 localizer.text(MessageId::SETTINGS_NEW_MODIFIER_KEY).to_string()
             } else {
-                crate::shortcuts::definitions(platform).into_iter().find(|(d, _)| d.id == capture.id)
+                crate::shortcuts::definitions(platform).iter().find(|(d, _)| d.id == capture.id)
                     .map_or_else(|| capture.label.clone(), |(d, _)| d.label.resolve(localizer))
             };
             let Some(chord) = self.capture_key.as_ref().or(capture.chord.as_ref()).cloned() else {
@@ -2851,7 +2851,7 @@ mod copy_tests {
                 let mut state = PreferencesState::default();
                 state.edit(
                     &mut capture_settings,
-                    PreferenceAction::BeginShortcut { id: definition.id },
+                    PreferenceAction::BeginShortcut { id: definition.id.clone() },
                     platform,
                  &Localizer::shared(UiLanguage::English));
                 check(&state.capture.as_ref().unwrap().shortcut);

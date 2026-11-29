@@ -330,7 +330,7 @@ fn most_common(actions: &std::collections::BTreeMap<ToolCategory, String>) -> St
 pub(crate) fn pen_editor_localized(settings: &Settings, platform: Platform, trigger: &str, per_tool: bool, l: &Localizer) -> Option<PenButtonEditor> {
     let definition = GESTURE_TRIGGERS.iter().find(|t| t.id == trigger && t.held)?;
     let all = definitions(platform);
-    let (per_tool, actions) = per_tool_rows(&all, &settings.pen_actions(trigger), per_tool, l);
+    let (per_tool, actions) = per_tool_rows(all, &settings.pen_actions(trigger), per_tool, l);
     Some(PenButtonEditor {
         dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
         trigger: trigger.into(),
@@ -380,8 +380,8 @@ pub(crate) fn modifier_rows_localized(settings: &Settings, platform: Platform, s
         .into_iter()
         .map(|hold| {
             let summary = |localizer: &Localizer| match state.context.and_then(|category| hold.actions.get(&category)) {
-                Some(target) => (target_label(&all, target, localizer), String::new()),
-                None => actions_summary(&all, &hold.actions, localizer),
+                Some(target) => (target_label(all, target, localizer), String::new()),
+                None => actions_summary(all, &hold.actions, localizer),
             };
             let (action, detail) = summary(l);
             let label = hold.key.localized_label(platform, l);
@@ -419,7 +419,7 @@ pub(crate) fn modifier_rows_localized(settings: &Settings, platform: Platform, s
 pub(crate) fn modifier_editor_localized(settings: &Settings, platform: Platform, key: &KeyChord, per_tool: bool, l: &Localizer) -> ModifierKeyEditor {
     let all = definitions(platform);
     let hold = settings.hold_keys(platform).into_iter().find(|h| h.key == *key).unwrap_or(HoldKey { key: key.clone(), actions: Default::default() });
-    let (per_tool, actions) = per_tool_rows(&all, &hold.actions, per_tool, l);
+    let (per_tool, actions) = per_tool_rows(all, &hold.actions, per_tool, l);
     ModifierKeyEditor {
         dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
         label: key.localized_label(platform, l),
@@ -555,9 +555,9 @@ pub(crate) fn trigger_rows(settings: &Settings, platform: Platform, l: &Localize
         .into_iter()
         .map(|trigger| {
             let (action, detail) = if trigger.held {
-                actions_summary(&all, &settings.pen_actions(trigger.id), l)
+                actions_summary(all, &settings.pen_actions(trigger.id), l)
             } else {
-                (action_label(&all, settings.gesture_binding(trigger.id), l), String::new())
+                (action_label(all, settings.gesture_binding(trigger.id), l), String::new())
             };
             TriggerRow {
                 id: trigger.id.into(),
@@ -629,7 +629,7 @@ pub(crate) fn view_localized(
                 hold_id(&d.id)?;
                 Some(PickerAction {
                     id: d.id.clone(),
-                    label: held_label(&all, &d.id, l),
+                    label: held_label(all, &d.id, l),
                     detail: brush(row).unwrap_or_default(),
                     selected: d.id == current,
                 })
@@ -657,7 +657,7 @@ pub(crate) fn view_localized(
                 let detail = if hold_id(&d.id).is_some() { Some(l.text(MessageId::SHORTCUT_HELD_MODE).to_string()) } else { (!keys.is_empty()).then_some(keys) };
                 Some(PickerAction {
                     id: d.id.clone(),
-                    label: target_label(&all, &d.id, l),
+                    label: target_label(all, &d.id, l),
                     detail: brush(row).into_iter().chain(detail).collect::<Vec<_>>().join(" · "),
                     selected: d.id == current,
                 })
@@ -727,7 +727,7 @@ pub(crate) fn choose_localized(settings: &mut Settings, platform: Platform, trig
     let id = held.as_deref().unwrap_or(id);
     if !id.is_empty() {
         let (definition, _) = definitions(platform)
-            .into_iter()
+            .iter()
             .find(|(d, _)| d.id == id)
             .ok_or_else(|| l.text(MessageId::SHORTCUT_UNKNOWN_ACTION).to_string())?;
         if definition.action.held() && !trigger.held {
@@ -803,8 +803,8 @@ mod tests {
         let held = all.iter().find(|(definition, _)| definition.id == "hold.eyedropper").unwrap();
         assert_eq!(held.0.target.as_deref(), Some("command.Eyedropper"));
         assert_eq!(held.0.label.resolve(&localizer), "押している間は「色を取得」");
-        assert_eq!(held_label(&all, "command.Eyedropper", &localizer), "色を取得");
-        assert_eq!(target_label(&all, "command.Eyedropper", &localizer), "色を取得");
+        assert_eq!(held_label(all, "command.Eyedropper", &localizer), "色を取得");
+        assert_eq!(target_label(all, "command.Eyedropper", &localizer), "色を取得");
     }
 
     #[test]
@@ -830,7 +830,7 @@ mod tests {
         for (category, (choice, summary)) in CONTEXTS.into_iter().zip(expected) {
             assert_eq!(page.contexts.iter().find(|choice| choice.category == Some(category)).unwrap().label, choice);
             let actions = std::collections::BTreeMap::from([(category, "command.Eyedropper".to_owned())]);
-            assert_eq!(actions_summary(&definitions(Platform::Gtk), &actions, &english).1, summary);
+            assert_eq!(actions_summary(definitions(Platform::Gtk), &actions, &english).1, summary);
         }
         let key = KeyChord::new("Alt", crate::Modifiers::default());
         let editor = modifier_editor_localized(&settings, Platform::Gtk, &key, true, &english);

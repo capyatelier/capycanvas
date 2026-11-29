@@ -600,7 +600,7 @@ pub(crate) fn import_typed(settings: &Settings, text: &str, platform: crate::Pla
         preset: candidate.keymap_preset().map_or(KEYMAP_PRESETS[0].id, |preset| preset.preset.id),
         added: Vec::new(), changed: Vec::new(), removed: Vec::new(), unavailable,
     };
-    for (definition, _) in &definitions {
+    for (definition, _) in definitions {
         let (before, after) = (settings.keys(&definition.id), candidate.keys(&definition.id));
         let action = Value::Label(definition.label.clone());
         match (before.is_empty(), after.is_empty()) {

@@ -861,9 +861,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             !settings.keys(id).is_empty()
                 || crate::GESTURE_TRIGGERS.iter().any(|t| settings.gesture_binding(t.id) == id)
         };
-        for (definition, _) in definitions.clone() {
+        for (definition, _) in definitions {
             let momentary = matches!(definition.action, crate::shortcuts::ShortcutAction::Momentary { .. });
-            match definition.action {
+            match &definition.action {
                 crate::shortcuts::ShortcutAction::Hold { action } | crate::shortcuts::ShortcutAction::Momentary { action }
                     if bound(&definition.id) =>
                 {
@@ -871,12 +871,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .iter()
                         .find(|(d, _)| Some(&d.id) == definition.target.as_ref())
                         .map_or_else(String::new, |(d, _)| d.label.resolve(l));
-                    let enabled = match *action {
+                    let enabled = match **action {
                         UiAction::Invoke { command } => self.command(command).enabled,
                         _ => true,
                     };
-                    let reason = (!enabled).then(|| self.action_disabled_reason(&action));
-                    let mut held = entry(definition.label.resolve(l), l.text(MessageId::COMMANDS_CANVAS), *action, enabled, None, (settings, platform, l));
+                    let reason = (!enabled).then(|| self.action_disabled_reason(action));
+                    let mut held = entry(definition.label.resolve(l), l.text(MessageId::COMMANDS_CANVAS), (**action).clone(), enabled, None, (settings, platform, l));
                     held.descriptor.disabled_reason = reason;
                     held.descriptor.id = definition.id.clone();
                     held.descriptor.description = if momentary {
@@ -889,12 +889,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     entries.push(held);
                 }
                 crate::shortcuts::ShortcutAction::Action { action }
-                    if matches!(&*action, UiAction::StepToolSetting { .. }) =>
+                    if matches!(&**action, UiAction::StepToolSetting { .. }) =>
                 {
-                    let enabled = matches!(&*action, UiAction::StepToolSetting { id, .. }
+                    let enabled = matches!(&**action, UiAction::StepToolSetting { id, .. }
                         if crate::tool_settings::shown(&self.state.tool_settings, id).is_some());
-                    let mut step = entry(definition.label.resolve(l), l.text(MessageId::COMMANDS_TOOL_SETTINGS), *action, enabled, None, (settings, platform, l));
-                    step.descriptor.id = definition.id;
+                    let mut step = entry(definition.label.resolve(l), l.text(MessageId::COMMANDS_TOOL_SETTINGS), (**action).clone(), enabled, None, (settings, platform, l));
+                    step.descriptor.id = definition.id.clone();
                     entries.push(step);
                 }
                 _ => (),

@@ -149,7 +149,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         };
         let id = crate::shortcuts::hold_id(&target).unwrap_or(target);
-        let Some((definition, _)) = crate::shortcuts::definitions(self.state.platform).into_iter().find(|(d, _)| d.id == id)
+        let Some((definition, _)) = crate::shortcuts::definitions(self.state.platform).iter().find(|(d, _)| d.id == id).cloned()
         else {
             return Ok(());
         };

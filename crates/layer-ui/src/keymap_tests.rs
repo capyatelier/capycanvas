@@ -73,7 +73,7 @@ fn layout_shortcuts_preserve_settings_text_and_native_editing() {
 #[test]
 fn every_keymap_preset_is_valid_and_conflict_free() {
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows, Platform::Mac] {
-        let ids: Vec<_> = crate::shortcuts::definitions(platform).into_iter().map(|(d, _)| d.id).collect();
+        let ids: Vec<_> = crate::shortcuts::definitions(platform).iter().map(|(d, _)| d.id.clone()).collect();
         for preset in crate::keymaps::KEYMAP_PRESETS {
             let mut settings = Settings::default();
             crate::keymaps::select(&mut settings, preset.id).unwrap();

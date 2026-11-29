@@ -157,7 +157,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             parts.extend(chord.alt.then(|| "alt".to_string()));
             parts
         };
-        let mut active: Vec<(Vec<String>, String, String)> = if allowed {
+        let mut active: Vec<(Vec<String>, String, String)> = if allowed && !pressed.is_empty() {
             self.state
                 .settings
                 .hold_keys(platform)

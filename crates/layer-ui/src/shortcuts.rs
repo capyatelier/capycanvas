@@ -754,7 +754,12 @@ fn command_scope(command: CommandId) -> BindingScope {
     }
 }
 
-pub(crate) fn definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSection)> {
+pub(crate) fn definitions(platform: Platform) -> &'static [(ShortcutDefinition, ShortcutSection)] {
+    static TABLES: [std::sync::OnceLock<Vec<(ShortcutDefinition, ShortcutSection)>>; Platform::ALL.len()] =
+        [const { std::sync::OnceLock::new() }; Platform::ALL.len()];
+    TABLES[platform as usize].get_or_init(|| build_definitions(platform))
+}
+fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSection)> {
     let mut rows: Vec<_> = CommandId::ALL
         .into_iter()
         .filter(|c| c.available_on(platform))
@@ -998,7 +1003,7 @@ impl Settings {
             [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows, Platform::Mac, Platform::Ios]
                 .into_iter()
                 .flat_map(definitions)
-                .map(|(definition, _)| (definition.id, definition.scope))
+                .map(|(definition, _)| (definition.id.clone(), definition.scope.clone()))
                 .collect()
         });
         DEFAULTS.get(id).cloned().unwrap_or_default()
@@ -1047,10 +1052,11 @@ impl Settings {
             return Vec::new();
         }
         let mut matches: Vec<_> = definitions(platform)
-            .into_iter()
+            .iter()
             .map(|(definition, _)| definition)
             .filter(|definition| definition.target.is_none())
             .filter(|definition| definition.scope.applies(canvas) && self.keys(&definition.id).contains(chord))
+            .cloned()
             .collect();
         matches.reverse();
         matches.sort_by_key(|definition| std::cmp::Reverse(definition.scope.specificity()));
@@ -1066,7 +1072,7 @@ impl Settings {
         };
         let mut overlaps = Vec::new();
         for chord in self.keys(id) {
-            for (other, _) in &all {
+            for (other, _) in all {
                 if other.id != definition.id && other.scope.overlaps(&definition.scope)
                     && other.scope.specificity() != definition.scope.specificity() && self.keys(&other.id).contains(&chord) {
                     overlaps.push(shortcut_scope_overlap(l, chord.localized_label(platform, l), other.label.resolve(l), &other.scope, other.scope.specificity() > definition.scope.specificity()));
@@ -1083,7 +1089,7 @@ impl Settings {
         let all = definitions(platform);
         let scope = all.iter().find(|(d, _)| d.id == id).map(|(d, _)| d.scope.clone()).unwrap_or_default();
         let mut conflicts: Vec<_> = all
-            .into_iter()
+            .iter()
             .map(|(definition, _)| definition)
             .filter(|definition| {
                 definition.target.is_none()
@@ -1091,8 +1097,9 @@ impl Settings {
                     && definition.scope.overlaps(&scope)
                     && self.keys(&definition.id).contains(chord)
             })
+            .cloned()
             .collect();
-        let press = definitions(platform).iter().any(|(d, _)| d.id == id && d.target.is_none());
+        let press = all.iter().any(|(d, _)| d.id == id && d.target.is_none());
         if press && self.hold_keys(platform).iter().any(|h| h.key == *chord && !h.actions.is_empty()) {
             conflicts.push(ShortcutDefinition {
                 id: format!("{MODIFIER_PREFIX}{}", chord.label(platform)),
@@ -1135,9 +1142,9 @@ impl Settings {
         self.conflicts(id, chord, platform).into_iter().next()
     }
     fn ambiguous(&self, id: &str, chord: &KeyChord, platform: Platform) -> bool {
-        let scope = definitions(platform).into_iter().find(|(d, _)| d.id == id).map(|(d, _)| d.scope);
+        let scope = definitions(platform).iter().find(|(d, _)| d.id == id).map(|(d, _)| &d.scope);
         self.conflicts(id, chord, platform).iter().any(|other| {
-            !other.id.starts_with(MODIFIER_PREFIX) && scope.as_ref().is_some_and(|s| s.specificity() == other.scope.specificity())
+            !other.id.starts_with(MODIFIER_PREFIX) && scope.is_some_and(|s| s.specificity() == other.scope.specificity())
         })
     }
     pub(crate) fn gesture_default(&self, trigger: &str) -> &'static str {
@@ -1167,7 +1174,7 @@ impl Settings {
         if id.is_empty() {
             return None;
         }
-        definitions(platform).into_iter().map(|(d, _)| d).find(|d| d.id == id)
+        definitions(platform).iter().map(|(d, _)| d).find(|d| d.id == id).cloned()
     }
     fn validate_gestures(&self, l: &Localizer) -> Result<(), String> {
         if self.keymap.as_ref().is_some_and(|k| crate::keymaps::preset(&k.id).is_none()) {
@@ -1291,6 +1298,15 @@ mod tests {
         assert_eq!(capture.icon(), ShortcutCaptureIcon::Information);
         capture.notice.clear();
         assert_eq!(capture.icon(), ShortcutCaptureIcon::Information);
+    }
+
+    #[test]
+    fn each_platform_builds_its_shortcut_table_once() {
+        for platform in Platform::ALL {
+            let first = definitions(platform);
+            let second = definitions(platform);
+            assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()), "{platform:?}");
+        }
     }
 
     #[test]
