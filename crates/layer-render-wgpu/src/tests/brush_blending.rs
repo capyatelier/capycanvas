@@ -1354,3 +1354,102 @@ fn partial_gpen_scaled_prediction_cancels_and_exact_queries_match_commit() {
         assert_eq!(accepted,reference.r.readback_srgb_rgba8().unwrap(),"prediction cannot alter committed group background");
     }}}
 }
+
+#[test]
+fn continuous_contact_scaled_prediction_reduces_cancels_and_matches_commit() {
+    use layer_core::DefaultBrushPreset as P;
+    let dab_at = |c: [f32; 2], m: [f32; 2], t: f32| {
+        let mut d = soft(c, [0.7, 0.2, 0.4, 1.], 56., 1.);
+        d.motion = m; d.previous = [56., 56., 1., 0.];
+        d.contact = [0.75, 0., t, 7.]; d.previous_contact = [0.75, 0., (t - m[0].hypot(m[1])).max(0.), 7.]; d
+    };
+    let send = |c: &mut Canvas, s: f32, dabs: &[Dab], batches: &[DabBatch], publish: bool| {
+        let mut f = FramePacket { composite_all: false, blend_space: BlendSpace::Perceptual, dabs, dab_batches: batches, ..packet(c.document.scene(), c.extent) };
+        let side = (c.extent[0] as f32 * s).round() as u32;
+        f.view = ViewState { width_px: side, height_px: side, document_to_surface: [s, 0., 0., s, 0., 0.] };
+        if publish { crate::test_support::submit_published(&mut c.r, f); } else { crate::test_support::submit_ready(&mut c.r, f).unwrap(); }
+    };
+    let (first, last) = (dab_at([500., 512.], [20., 4.], 24.), dab_at([548., 516.], [24., 4.], 48.));
+    for preset in [P::Paintbrush, P::BrushedInk] {
+        let make = || { let mut c = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, [1024; 2]);
+            c.paint(c.base, test_style(BrushExecution::Dry), soft([512.; 2], [0.1, 0.6, 0.3, 0.6], 2000., 1.)); c };
+        let (mut preview, mut reference) = (make(), make());
+        let mut style = crate::layer_tests::preset_style(preset); style.blend_space = BlendSpace::Perceptual;
+        let mut batch = DabBatch { stroke_id: StrokeId(7), dab_count: 1, stroke_start: true, stroke_end: false,
+            ..crate::test_support::dab_batch(preview.base, style, first.bounds().union(last.bounds())) };
+        for c in [&mut preview, &mut reference] { send(c, 0.5, &[first], std::slice::from_ref(&batch), true); }
+        let (committed, display_before) = (preview.r.readback_srgb_rgba8().unwrap(), crate::scene::scale::tests::display_pixels(&preview.r));
+        batch.stroke_start = false; batch.kind = DabBatchKind::Preview;
+        send(&mut preview, 0.5, &[last], std::slice::from_ref(&batch), false);
+        assert!(preview.r.preview_level > 0 && preview.r.preview_pages.iter().all(|p| p.active().size().width < PAGE_SIZE), "{preset:?}");
+        assert_ne!(crate::scene::scale::tests::display_pixels(&preview.r), display_before, "{preset:?}");
+        let exact = preview.r.readback_srgb_rgba8().unwrap();
+        assert_eq!(preview.r.preview_level, 0, "{preset:?}");
+        send(&mut preview, 0.5, &[], &[], false);
+        assert_eq!((preview.r.readback_srgb_rgba8().unwrap(), crate::scene::scale::tests::display_pixels(&preview.r)), (committed, display_before), "{preset:?}");
+        batch.kind = DabBatchKind::Persistent; batch.stroke_end = true;
+        for c in [&mut preview, &mut reference] { send(c, 0.5, &[last], std::slice::from_ref(&batch), false); }
+        let accepted = preview.r.readback_srgb_rgba8().unwrap();
+        assert_eq!((&accepted, &accepted), (&exact, &reference.r.readback_srgb_rgba8().unwrap()), "{preset:?}");
+    }
+    let mut c = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, [1024; 2]);
+    for (preset, scale) in [(P::Paintbrush, 0.75), (P::BrushedInk, 0.75), (P::BristlePaintbrush, 0.5)] {
+        let mut style = crate::layer_tests::preset_style(preset); style.blend_space = BlendSpace::Perceptual;
+        let b = DabBatch { kind: DabBatchKind::Preview, stroke_id: StrokeId(11), dab_count: 1, stroke_start: true, stroke_end: false,
+            ..crate::test_support::dab_batch(c.base, style, first.bounds()) };
+        send(&mut c, scale, &[first], std::slice::from_ref(&b), false);
+        assert_eq!(c.r.preview_level, 0, "{preset:?} scale={scale}");
+    }
+}
+
+#[test]
+fn cropped_compute_color_matches_full_page_for_stored_start_brushes() {
+    let (extent, dirty) = ([131u32, 129], PixelRect::new(37, 41, 131, 129));
+    let underpaint = |x: u32, y: u32| [-0.12 + x as f32 * 0.002, 0.18 + y as f32 * 0.003, 1.5 + (x + y) as f32 * 0.001, 0.6];
+    let base_bytes: Vec<_> = (0..PAGE_SIZE).flat_map(|y| (0..PAGE_SIZE).flat_map(move |x| underpaint(x, y).into_iter().flat_map(f32::to_le_bytes))).collect();
+    let mut canvas = Canvas::at(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None, extent);
+    let r = &mut canvas.r;
+    let base = r.create_page_surface(&r.raster_tiers.paint, "cropped compute source");
+    crate::test_support::upload_page(r, &base.texture, &base_bytes);
+    let mut dab = soft([112.5, 110.5], [-0.15, 0.7, 1.9, 0.6], 16., 0.35);
+    dab.motion = [6., 2.]; dab.previous = [16., 16., 1., 0.]; dab.contact = [0.7, 0., 24., 5.]; dab.previous_contact = [0.7, 0., 18., 5.];
+    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Paintbrush);
+    style.blend_space = BlendSpace::Linear;
+    for (kind, block) in [(DabBatchKind::Persistent, 1u32), (DabBatchKind::Preview, 1), (DabBatchKind::Preview, 2)] {
+        r.preview_level = if kind == DabBatchKind::Preview { block.trailing_zeros() } else { 0 };
+        r.preview_contribution = false;
+        let batch = DabBatch { kind, ..crate::test_support::dab_batch(canvas.base, style.clone(), dirty.to_rect()) };
+        let run = |r: &mut WgpuRasterizer, dispatch_dirty: PixelRect| {
+            let (size, name) = ([PAGE_SIZE / block; 2], layer_core::raster::ContentName::fresh());
+            let mut out = resident::Resident::unwritten(create_page_surface(&r.device, &r.float_texture_layout, &r.sampler, size, r.device.working_format(), "cropped output", &r.raster_tiers.paint));
+            let stale: Vec<_> = (0..size[0] * size[1]).flat_map(|_| [9f32, -7., 3., 0.9].into_iter().flat_map(f32::to_le_bytes)).collect();
+            let init = if kind == DabBatchKind::Persistent { &base_bytes[..] } else { &stale[..] };
+            r.queue.write_buffer(&r.target_buffer, 0, target_bytes(&TargetGpu::new([0; 2], extent, extent)));
+            crate::test_support::submit_encoded(r, |r, encoder| {
+                r.prepare_uploads(FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..packet(canvas.document.scene(), extent) }, &mut [Vec::new()], encoder).unwrap();
+                r.prepare_records(std::iter::once(material_sources::dry_record(dispatch_dirty, 0..1, [0; 16])), encoder).unwrap();
+                r.ensure_texture_set(&batch.style).unwrap();
+                let receipt = encoder.submission();
+                let write = out.initialize(&receipt).unwrap();
+                crate::test_support::upload_written_page(&mut r.uploads, encoder, &write, init);
+                let source = create_material_bind_group(&r.device, &r.material_layout, &[&base.view; 9], &r.dab_buffer, &r.empty_scalar_view, &base.view, wgpu::BindingResource::Buffer(r.material_records.binding()));
+                let display = crate::test_support::dry_display(r, &batch, [&base.view; 9], &write);
+                let mut needs = crate::compile::Needs::default();
+                needs.style(r, &batch.style, crate::dry_material::Reach::of_dabs(std::slice::from_ref(&dab)), false, kind == DabBatchKind::Preview);
+                pollster::block_on(needs.prepare(&r.compilation)).unwrap();
+                r.encode_dry_material_jobs(encoder, 0, &batch, &[crate::dry_material::Job {
+                    output: crate::test_support::dry_output(r, &write), source, display, coordinate: [0; 2], coverage: false, record_offset: 0, dabs: 0..1, dirty: dispatch_dirty,
+                }]);
+                write.encoded(name).publish(&encoder.submission());
+            });
+            crate::test_support::float_pixels(r, &out.read(name, None).unwrap().value().texture)
+        };
+        let (cropped, full) = (run(r, dirty), run(r, PixelRect::full(extent)));
+        let bits = |px: &[[f32; 4]]| px.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
+        assert_eq!(bits(&cropped), bits(&full), "{kind:?} block={block}");
+        if block == 1 {
+            assert_eq!(cropped[(10 * PAGE_SIZE + 10) as usize].map(f32::to_bits), underpaint(10, 10).map(f32::to_bits));
+            assert_ne!(cropped[(110 * PAGE_SIZE + 112) as usize].map(f32::to_bits), underpaint(112, 110).map(f32::to_bits));
+        }
+    }
+}

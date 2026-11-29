@@ -4,7 +4,7 @@ fn dry_block_result(id: vec2<u32>) -> MaterialOutput {
 }
 
 fn cropped_color() -> bool {
-    return MATERIAL_OPERATION==OP_DEPOSIT && contact_feature(64u,style.contact_a.z>0.5) && !contact_uniform();
+    return dry_start_stored() || (MATERIAL_OPERATION==OP_DEPOSIT && contact_feature(64u,style.contact_a.z>0.5) && !contact_uniform());
 }
 
 @compute @workgroup_size(32, 2)

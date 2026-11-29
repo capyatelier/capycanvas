@@ -1226,3 +1226,46 @@ fn source_only_dry_updates_reach_the_next_prediction_and_display() {
         }
     }}}}
 }
+
+#[test]
+fn textured_pen_effect_scene_preview_contribution_reduces_cancels_and_matches_commit() {
+    let (extent, blend) = ([517, 259], layer_core::BlendSpace::Perceptual);
+    fn send(r: &mut WgpuRasterizer, d: &Document, dabs: &[Dab], batches: &[DabBatch]) {
+        let mut f = FramePacket { composite_all: false, blend_space: layer_core::BlendSpace::Perceptual, dabs, dab_batches: batches, ..packet(d.scene(), [517, 259]) };
+        f.view = layer_render::ViewState { width_px: 130, height_px: 65, document_to_surface: [0.25, 0., 0., 0.25, 0., 0.] };
+        submit_published(r, f);
+    }
+    let make = || {
+        let mut doc = document_at(extent);
+        composition_mut(&mut doc).blend = blend;
+        paint_mut(&mut doc, 0).base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, |x, y| [(x % 251) as u8, (y % 239) as u8, 173, 211]).into()));
+        let target = source_at(&doc, 0);
+        attach_filter(&mut doc, "threshold");
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        send(&mut r, &doc, &[], &[]);
+        (doc, target, r)
+    };
+    let ((doc, target, mut r), (ref_doc, ref_target, mut reference)) = (make(), make());
+    let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::BrushedInk); style.blend_space = blend;
+    let dab_at = |c: [f32; 2], m: [f32; 2], t: f32| {
+        let mut d = crate::tests::test_dab(c, [0.05, 0.12, 0.35, 1.], 1.);
+        d.radii = [26., 19.]; d.previous = [26., 19., 1., 0.]; d.motion = m;
+        d.contact = [0.8, 0., t, 7.]; d.previous_contact = [0.8, 0., (t - m[0].hypot(m[1])).max(0.), 7.]; d
+    };
+    let (first, last) = (dab_at([140.5, 128.5], [16., 4.], 20.), dab_at([176.5, 136.5], [18., 4.], 40.));
+    let batch = |t, kind, d: &Dab, [s, e]: [bool; 2]| DabBatch { kind, stroke_id: StrokeId(9), dab_count: 1, stroke_start: s, stroke_end: e, ..dab_batch(t, style.clone(), d.bounds()) };
+    send(&mut r, &doc, &[first], &[batch(target, DabBatchKind::Persistent, &first, [true, false])]);
+    send(&mut reference, &ref_doc, &[first], &[batch(ref_target, DabBatchKind::Persistent, &first, [true, false])]);
+    let (committed, display_before) = (r.readback_srgb_rgba8().unwrap(), display_pixels(&r));
+    let preview = batch(target, DabBatchKind::Preview, &last, [false, false]);
+    send(&mut r, &doc, &[last], std::slice::from_ref(&preview));
+    assert!(r.preview_level > 0 && r.preview_contribution && r.compact_preview_contribution(&preview));
+    assert!(r.preview_pages.iter().all(|p| p.active().size().width < PAGE_SIZE) && display_pixels(&r) != display_before);
+    let exact = r.readback_srgb_rgba8().unwrap();
+    send(&mut r, &doc, &[], &[]);
+    assert_eq!((r.readback_srgb_rgba8().unwrap(), display_pixels(&r)), (committed, display_before));
+    send(&mut r, &doc, &[last], &[batch(target, DabBatchKind::Persistent, &last, [false, true])]);
+    send(&mut reference, &ref_doc, &[last], &[batch(ref_target, DabBatchKind::Persistent, &last, [false, true])]);
+    let accepted = r.readback_srgb_rgba8().unwrap();
+    assert_eq!((&accepted, &accepted), (&exact, &reference.readback_srgb_rgba8().unwrap()));
+}

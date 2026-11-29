@@ -2509,7 +2509,7 @@ impl WgpuRasterizer {
             let declaration=declares_preview.then(||self.preview_declaration.clone().ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?;
             let accepting=declaration.as_ref().filter(|_|!donating).filter(|declaration|declaration.accepts(coordinate));
             let collecting=accepting.is_some();
-            if Self::tracks_stroke_start(batch) {
+            if Self::tracks_stroke_start(batch) && !(declares_preview && !reads_preview) {
                 let committed_start = declaration.as_ref().is_some_and(|declaration|declaration.committed_seed(coordinate));
                 let needed = if reads_preview { !committed_start && self.preview_pages.iter().find(|page|page.coordinate==coordinate)
                     .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.matches(batch.stroke_id,&intent,declaration.as_ref()))) }
@@ -2557,6 +2557,14 @@ impl WgpuRasterizer {
             let mut complete=true;
             let selected=self.brush_layer_neighborhood(&mut neighborhood,batch.target,coordinate,offsets,source_preview,collecting.then_some(&mut history),encoder)?
                 .map(|view|view.map(|view|view.take(&mut complete)));
+            if let Some(declaration) = accepting
+                && Self::tracks_stroke_start(batch)
+                && !reads_preview
+                && self.stroke_start_at(batch, coordinate, intent, false, Some(declaration)).is_none()
+                && let Some(witness) = neighborhood.witnesses(batch.target, RasterPlane::Color, coordinate).into_iter().next()
+            {
+                declaration.accept_inputs(batch.target, RasterPlane::Color, coordinate, scene::PreviewStage::Seed, scene::PreviewPass::StrokeStart, vec![witness])?;
+            }
             let layer = self
                 .paint_layers
                 .iter()

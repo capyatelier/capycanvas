@@ -570,8 +570,8 @@ impl WgpuRasterizer {
                 pass.dispatch_workgroups(display_size[0], display_size[1], display_size[2]);
             }
         }
-        let cropped = operation == MaterialOperation::Deposit && dry_flow(&batch.style);
         let stored_start = pipelines.in_place() && !self.compact_preview_contribution(batch);
+        let cropped = stored_start || (operation == MaterialOperation::Deposit && dry_flow(&batch.style));
         let copied = |job: &&Job| !in_place && if stored_start { job.display.is_none() } else { !job.coverage && cropped };
         if jobs.iter().any(|job| copied(&job)) {
             let pass = encoder.compute_pass();
@@ -715,12 +715,13 @@ impl Reach {
     }
 }
 
-/// Basic analytic contacts (including G-Pen, eraser and airbrush) have no
-/// unresolved paper, fiber, bristle or texture frequencies at display scale.
 pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && style.rendering.blend_mode == BrushBlendMode::Normal && !style.rendering.edge_after_stroke
-        && !style.alpha_locked && style.selection.is_none() && style.grain.is_none()
-        && matches!(style.tip, BrushTip::AnalyticEllipse) && contact_flags(style.contact) <= 1
+        && !style.alpha_locked && style.selection.is_none() && matches!(style.tip, BrushTip::AnalyticEllipse)
+        && match style.contact {
+            None => style.grain.is_none(),
+            Some(contact) => contact.dry.is_none() && contact.bristles.is_none(),
+        }
 }
 
 pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {

@@ -156,3 +156,50 @@ fn a_frame_held_on_its_brush_compile_sleeps_on_the_compile_instead_of_asking_for
     crate::test_support::submit_ready(r, next).unwrap();
     assert!(!r.outstanding_terms().iter().any(|(term, _)| *term == "held frame"), "the submitted frame holds no demand: {:?}", r.outstanding_terms());
 }
+
+#[test]
+fn from_persistent_preview_allocates_no_stroke_start_and_matches_commit() {
+    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let base_style = crate::tests::test_style(BrushExecution::Dry);
+    let base_dabs = line([50., 360.], [710., 410.], 90., [0.2, 0.5, 0.7, 0.85]);
+    let make = || { let mut c = Canvas::new(false); c.stroke(&base_dabs, &base_style, 1, [true, true]); c };
+    let submit = |c: &mut Canvas, dabs: &[Dab], specs: &[(DabBatchKind, u64, u32, usize, [bool; 2])], commit_rasters: bool| {
+        let batches: Vec<_> = specs.iter().map(|&(kind, stroke, first, count, [s, e])| {
+            let slice = &dabs[first as usize..first as usize + count];
+            let damage = slice.iter().fold(layer_core::Rect::EMPTY, |d, dab| d.union(dab.bounds()));
+            DabBatch { kind, stroke_id: StrokeId(stroke), first_dab: first, dab_count: count as u32, stroke_start: s, stroke_end: e, ..dab_batch(c.target, style.clone(), damage) }
+        }).collect();
+        if commit_rasters && batches.iter().any(|b| b.kind == DabBatchKind::Persistent) {
+            Canvas::paint(&mut c.document, c.target).raster = RasterRevision::pending();
+        }
+        crate::test_support::submit_ready(&mut c.r, FramePacket { commit_rasters, dabs, dab_batches: &batches, ..packet(c.document.scene(), [SIDE; 2]) }).unwrap();
+        complete(&c.r);
+    };
+    let (seg0, seg1, seg2, back) = (
+        line([60., 380.], [190., 384.], 44., [0.75, 0.2, 0.15, 1.]), line([310., 384.], [450., 386.], 44., [0.75, 0.2, 0.15, 1.]),
+        line([570., 386.], [700., 390.], 44., [0.75, 0.2, 0.15, 1.]), line([170., 390.], [80., 376.], 44., [0.75, 0.2, 0.15, 1.]),
+    );
+    let (mut live, mut ramp_twin, mut cross_twin, mut twin) = (make(), make(), make(), make());
+    let before = live.r.readback_srgb_rgba8().unwrap();
+    let ramp: Vec<_> = seg0.iter().chain(&seg1).chain(&seg2).copied().collect();
+    submit(&mut live, &ramp, &[(DabBatchKind::Preview, 2, 0, ramp.len(), [true, false])], true);
+    assert!(live.starts().is_empty() && live.start_bytes() == 0);
+    submit(&mut ramp_twin, &ramp, &[(DabBatchKind::Persistent, 2, 0, ramp.len(), [true, true])], false);
+    assert_eq!(live.r.readback_srgb_rgba8().unwrap(), ramp_twin.r.readback_srgb_rgba8().unwrap());
+    submit(&mut live, &[], &[], true);
+    assert!(live.starts().is_empty() && live.r.readback_srgb_rgba8().unwrap() == before);
+    let coords = |c: &Canvas| c.starts().into_iter().map(|(at, _)| at).collect::<Vec<_>>();
+    submit(&mut live, &ramp, &[(DabBatchKind::Persistent, 3, 0, seg0.len(), [true, false]), (DabBatchKind::Preview, 3, seg0.len() as u32, ramp.len() - seg0.len(), [false, false])], true);
+    assert_eq!(coords(&live), vec![[0, 1]]);
+    let cross: Vec<_> = back.iter().chain(&seg2).copied().collect();
+    submit(&mut live, &cross, &[(DabBatchKind::Preview, 3, 0, cross.len(), [false, false])], true);
+    assert_eq!(coords(&live), vec![[0, 1]]);
+    cross_twin.stroke(&seg0, &style, 3, [true, false]);
+    submit(&mut cross_twin, &cross, &[(DabBatchKind::Persistent, 3, 0, cross.len(), [false, true])], false);
+    assert_eq!(live.r.readback_srgb_rgba8().unwrap(), cross_twin.r.readback_srgb_rgba8().unwrap());
+    submit(&mut live, &cross, &[(DabBatchKind::Persistent, 3, 0, cross.len(), [false, true])], true);
+    submit(&mut live, &[], &[], true);
+    twin.stroke(&seg0, &style, 3, [true, false]);
+    twin.stroke(&cross, &style, 3, [false, true]);
+    assert_eq!((live.r.readback_srgb_rgba8().unwrap(), live.tiles()), (twin.r.readback_srgb_rgba8().unwrap(), twin.tiles()));
+}

@@ -583,8 +583,8 @@ impl WgpuRasterizer {
                 DabBatchKind::Preview=>!coordinates.is_empty(),
                 _=>false,
             };
-            if planned && Self::tracks_stroke_start(batch) {
-                let preview=batch.kind==DabBatchKind::Preview && !from_persistent;
+            if planned && Self::tracks_stroke_start(batch) && !(batch.kind == DabBatchKind::Preview && from_persistent) {
+                let preview=batch.kind==DabBatchKind::Preview;
                 for tile in destinations.iter() {
                     if outputs.insert((target,Output::StrokeStart(tile.coordinate,batch.stroke_id,preview))) && !preview && unwritten.contains(&tile.coordinate) {
                         fresh_starts.insert((target,tile.coordinate,batch.stroke_id));
