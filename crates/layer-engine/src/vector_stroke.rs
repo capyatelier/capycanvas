@@ -67,15 +67,15 @@ impl VectorStroke {
         let key = (event.device_id, event.sequence);
         let Some((indices, transform)) = self.estimates.get(&key) else { return false };
         let corrected = to_stroke_point(event, *transform, self.curve.clone(), 0);
-        let mut changed = false;
+        let (mut changed, mut moved) = (false, false);
         for &index in indices {
             let point = StrokePoint { elapsed_micros: self.builder.real_points()[index].elapsed_micros, ..corrected };
             changed |= self.builder.real_points()[index] != point;
-            self.builder.replace_real(index, point);
+            moved |= self.builder.replace_real(index, point);
         }
         if !event.flags.contains(SampleFlags::ESTIMATED) { self.estimates.remove(&key); }
+        if moved { self.tip.prediction = PredictionState::default(); }
         if changed {
-            self.tip.prediction = PredictionState::default();
             self.generator.reset_for_stroke(StrokeId(self.id), &self.brush);
             self.dabs.clear();
             self.finalized = 0;

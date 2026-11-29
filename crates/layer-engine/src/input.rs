@@ -408,9 +408,11 @@ impl StrokeBuilder {
         self.last_event = None;
     }
 
-    pub(crate) fn replace_real(&mut self, index: usize, point: StrokePoint) {
+    pub(crate) fn replace_real(&mut self, index: usize, point: StrokePoint) -> bool {
+        let moved = self.real[index].position != point.position;
+        if moved { self.predicted.clear(); }
         self.real[index] = point;
-        self.predicted.clear();
+        moved
     }
 
     pub(crate) fn last_real_source(&self) -> usize {

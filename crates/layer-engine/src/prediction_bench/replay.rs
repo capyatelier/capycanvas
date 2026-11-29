@@ -195,10 +195,10 @@ fn replay_contacts(
                 Event::Stationary(sample) => real.push(point(sample)?),
                 Event::Replace(index, sample) => {
                     traced_real = traced_real.min(index);
-                    *real
-                        .get_mut(index)
-                        .ok_or_else(|| invalid("invalid correction index"))? = point(sample)?;
-                    platform.clear();
+                    let corrected = point(sample)?;
+                    let stored = real.get_mut(index).ok_or_else(|| invalid("invalid correction index"))?;
+                    if stored.position != corrected.position { platform.clear(); }
+                    *stored = corrected;
                 }
                 Event::Observe(timestamp_ns, pressure, tool, flags) => {
                     if !pressure.is_finite() {
@@ -219,7 +219,10 @@ fn replay_contacts(
                         phase: PenPhase::Move,
                     });
                 }
-                Event::Reset => state = PredictionState::default(),
+                Event::Reset => {
+                    state = PredictionState::default();
+                    platform.clear();
+                }
                 Event::Policy(value) => {
                     policy_valid(value)?;
                     policy = value;

@@ -6585,6 +6585,38 @@ mod tests {
     }
 
     #[test]
+    fn sensor_only_corrections_keep_the_platform_tip_and_moved_samples_drop_it() {
+        for (correction, platform_tip) in [(None, true), (Some((0.5, 20.)), true), (Some((0.7, 20.)), true), (Some((0.5, 22.)), false)] {
+            let (mut input, mut engine) = engine("platform tip", 256, 128);
+            engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+            engine.render_frame().unwrap();
+            let first = event(1, PenPhase::Down, 4.);
+            let mut last = first;
+            for index in 0..5u64 {
+                last = PenEvent {
+                    sequence: index + 1,
+                    timestamp_ns: first.timestamp_ns + index * 4_166_667,
+                    phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 4. + index as f32 * 4., y: 64. },
+                    pressure: 0.5,
+                    flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+                    ..first
+                };
+                input.push(last).unwrap();
+                engine.render_frame_for(last.timestamp_ns, last.timestamp_ns + 8_333_333).unwrap();
+            }
+            input.push(PenEvent { timestamp_ns: last.timestamp_ns + 16_666_667, surface_position: Point { x: 52., y: 64. },
+                flags: SampleFlags::PREDICTED, ..last }).unwrap();
+            if let Some((pressure, x)) = correction {
+                input.push(PenEvent { pressure, surface_position: Point { x, y: 64. }, flags: SampleFlags::CORRECTION, ..last }).unwrap();
+            }
+            let before = engine.metrics().platform_prediction_frames;
+            engine.render_frame_for(last.timestamp_ns + 4_166_667, last.timestamp_ns + 12_500_000).unwrap();
+            assert_eq!(engine.metrics().platform_prediction_frames > before, platform_tip, "correction {correction:?}");
+        }
+    }
+
+    #[test]
     fn calibration_changes_keep_contact_cursor_and_recorded_pressure_on_the_captured_curve() {
         let (mut input,mut engine)=engine("pressure preview",512,512);
         engine.settings.instant_feedback.enabled=false;

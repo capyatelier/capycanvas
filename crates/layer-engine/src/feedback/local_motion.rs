@@ -290,7 +290,8 @@ impl LocalMotion {
         let previous =
             previous.filter(|p| p.transform == transform && p.nominal_horizon == nominal);
         if let Some(old) = previous
-            && old.anchor == anchor
+            && old.anchor.position == anchor.position
+            && old.anchor.elapsed_micros == anchor.elapsed_micros
             && old.observed == observed
             && old.observed_allowance == desired
             && old.sustained == sustained
@@ -298,7 +299,7 @@ impl LocalMotion {
         {
             // Repeated queries (including frames with no new reports) do not
             // compound smoothing. Corrections that change the fit invalidate it.
-            return Some(old.clone());
+            return Some(Self { anchor, ..old.clone() });
         }
         let mut responsive = observed.clone();
         let previous = previous.filter(|p| {

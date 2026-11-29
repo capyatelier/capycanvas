@@ -59,6 +59,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut point = calibrated_stroke_point(event, estimate.transform, estimate.curve.clone(), &estimate.tilt, 0);
         point.elapsed_micros = estimate.point.elapsed_micros;
         let mut changed = false;
+        let mut moved = false;
         if point != estimate.point
             || estimate.copies.iter().any(|(_, copy)| {
                 *copy
@@ -83,7 +84,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     continue;
                 }
                 if active {
-                    self.builder.replace_real(index, new);
+                    moved |= self.builder.replace_real(index, new);
                     self.recording
                         .event(crate::recording::Event::Replace(index, new.into()));
                     changed = true;
@@ -103,10 +104,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         self.reanchor_clone_stroke();
                     }
                     let active = self.active_stroke.as_mut().unwrap();
-                    // A late sensor update is not fresh pressure/motion. Drop
-                    // preview history instead of treating delivery as input.
-                    active.tip.prediction = crate::feedback::PredictionState::default();
-                    self.recording.event(crate::recording::Event::Reset);
+                    // A late sensor update is not fresh pressure/motion. A moved
+                    // sample drops preview history instead of treating delivery as input.
+                    if moved {
+                        active.tip.prediction = crate::feedback::PredictionState::default();
+                        self.recording.event(crate::recording::Event::Reset);
+                    }
                     if !active.feedback.enabled || estimate.index < self.finalized_real_points {
                         active.replay_after_contact = true;
                     }

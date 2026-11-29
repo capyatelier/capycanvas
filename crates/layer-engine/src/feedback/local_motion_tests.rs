@@ -291,6 +291,34 @@ fn quantized_tablet_clock_does_not_misclassify_fast_strokes_as_missing_history()
 }
 
 #[test]
+fn a_pressure_only_correction_preserves_the_warmed_engine_tip_at_the_same_time() {
+    let policy = InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() };
+    let mut state = PredictionState::default();
+    let mut real = Vec::new();
+    for now in (0..=332_000).step_by(4000) {
+        let t = now as f32 * 1e-6;
+        let x = 200. * t.min(0.3) + 2200. * (t - 0.3).max(0.);
+        real.push(point(x, 0., now));
+        state.estimate_for(&real, &[], now + policy.prediction_horizon_micros, now, IDENTITY, policy);
+    }
+    let now = real.last().unwrap().elapsed_micros;
+    let forecast = |samples: &[StrokePoint]| {
+        let tip = state.clone().estimate_for(samples, &[], now + policy.prediction_horizon_micros, now, IDENTITY, policy).unwrap();
+        assert_eq!(tip.source, TipSource::Engine);
+        assert!(tip.point.elapsed_micros > now);
+        tip.point
+    };
+    let reference = forecast(&real);
+    real.last_mut().unwrap().pressure = 0.7;
+    let corrected = forecast(&real);
+    assert_eq!(corrected.position, reference.position);
+    assert_eq!(corrected.elapsed_micros, reference.elapsed_micros);
+    assert_eq!(corrected.pressure, 0.7);
+    real.last_mut().unwrap().position.x += 2.;
+    assert_ne!(forecast(&real).position.x, reference.position.x);
+}
+
+#[test]
 fn correcting_turn_history_invalidates_the_detail_allowance_without_a_new_tip() {
     let mut real: Vec<_> = (0..100)
         .map(|i| point(i as f32 * 8.8, 0., i * 4000))
