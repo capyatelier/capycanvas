@@ -108,8 +108,8 @@ available for mouse and screenless tablets without adding input prediction lead.
 ## Tapers
 
 Taper narrows a line's ends. Auto, Off, Fixed and Proportional are one choice that
-opens the Taper section, between Smoothing and Tip. The Pen, Pencil and Pastel
-tools start at Auto; a saved choice wins.
+opens the Taper section, between Smoothing and Tip. Brushes that can taper start at
+Auto; a saved choice wins.
 - Auto is decided at pen-down from the event's tool (`BrushTaper::for_input`): a
   pen or its eraser draws with Off, and a mouse, finger or unknown tool with
   Fixed ends of 5 widths at pointiness 0.5. The stroke keeps the resolved choice,
@@ -141,10 +141,10 @@ random values. Inside an end, it adds contacts between neighbours whose widths
 differ by more than 2 % of the wider one (at least 0.05 px), most densely at the
 tip, so round ends are not drawn as cones. Dry media also add contacts where the
 contact pressure changes by more than 2 %, and at each end's boundary, and their
-start, corner and end caps come from the shaped contacts. The Pen, Pencil and
-Pastel tools show the controls. The engine tapers any Uniform contact brush without
-dry media or bristles, and any Flow dry-media brush, whose size follows one rising
-Pressure mapping (`layer_engine::can_taper`); other brushes ignore it.
+start, corner and end caps come from the shaped contacts. Any brush that can taper
+shows the controls: every Uniform contact brush without dry media or bristles, and
+every Flow dry-media brush, whose size follows one rising Pressure mapping
+(`layer_engine::can_taper`); other brushes ignore it.
 
 While the pen is down, contacts that a later lift could still change are held:
 the last end length of the line and, for Proportional, the whole line until its

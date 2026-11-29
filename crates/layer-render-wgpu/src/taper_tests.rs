@@ -246,3 +246,67 @@ fn dry_taper_pastel_partition_and_live_replay_match_on_gpu() {
         assert!(live == tiles(&e), "{preset:?}: late correction after commit leaves painted tiles unchanged");
     }
 }
+
+#[test]
+fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay() {
+    let (extent, scale) = ([1024u32, 1024], 0.5f32);
+    let mut base_brush = default_brush(DefaultBrushPreset::GPen);
+    base_brush.diameter = 300.; base_brush.stabilization.strength = 0.; base_brush.color_rgba_linear = [0.25, 0.55, 0.45, 0.8];
+    let to_surface = |e: PenEvent| PenEvent { surface_position: layer_core::Point { x: e.surface_position.x * scale, y: e.surface_position.y * scale }, ..e };
+    let underlay: Vec<_> = stroke(1, 30, |t| ([100. + 820. * t, 512.], 1.)).into_iter().map(to_surface).collect();
+    let events = stroke(100, 120, |t| ([80. + 840. * t, 512. + 60. * (t * std::f32::consts::TAU).sin()], 0.85));
+    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::TransparentGlaze] {
+        let mut doc = paint_document(extent, "paint-taper-fit");
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let mut brush = default_brush(preset);
+        brush.stabilization.strength = 0.;
+        brush.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+        let run = |replayed: bool| {
+            let r = crate::memory::memory_tests::renderer(doc.composition().color, layer_core::DeviceMemoryFacts { budget_bytes: Some(2 << 30), ..Default::default() }).unwrap();
+            let (mut input, consumer) = input_queue(256);
+            let mut fit = view([512, 512]); fit.document_to_surface = [scale, 0., 0., scale, 0., 0.];
+            let mut e = CanvasEngine::new(r, doc.clone(), consumer, fit, ViewTransform { revision: 0, surface_to_document: [2., 0., 0., 2., 0., 0.] }).unwrap();
+            e.set_brush(base_brush.clone()).unwrap();
+            e.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+            settle(&mut e);
+            draw(&mut e, &mut input, &underlay, 4);
+            e.set_brush(brush.clone()).unwrap();
+            e.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
+            let (stream, correction) = if replayed { let (est, corr) = estimated(&events, 60); (est.into_iter().map(to_surface).collect::<Vec<_>>(), Some(to_surface(corr))) }
+                else { (events.iter().copied().map(to_surface).collect(), None) };
+            let (mut saw_reduced, mut saw_precommit) = (false, false);
+            for (index, event) in stream.iter().enumerate() {
+                input.push(*event).unwrap();
+                if index == 63 && let Some(corr) = correction {
+                    input.push(corr).unwrap();
+                }
+                if index % 4 == 3 || index + 1 == stream.len() {
+                    loop {
+                        e.backend_mut().wait_idle().unwrap();
+                        e.render_frame_at(event.timestamp_ns).unwrap();
+                        if !replayed && !e.backend().preview_pages.is_empty() && !e.backend().preview_footprint.is_empty() {
+                            saw_reduced |= e.backend().preview_level > 0;
+                            assert!(e.backend().preview_level > 0, "{preset:?} step={index}");
+                            if index < 20 {
+                                saw_precommit = true;
+                                assert_eq!(e.backend().paint_layers.iter().flat_map(|l| &l.pages).filter(|p| p.stroke_start.is_some()).count(), 0, "{preset:?} step={index}");
+                            }
+                        }
+                        if !e.has_pending_input() { break; }
+                    }
+                }
+            }
+            settle(&mut e);
+            if !replayed { assert!(saw_reduced && saw_precommit, "{preset:?}"); }
+            let result = tiles(&e);
+            if replayed {
+                input.push(to_surface(PenEvent { pressure: 0.15, flags: SampleFlags::CORRECTION, ..events[60] })).unwrap();
+                settle(&mut e);
+                assert!(result == tiles(&e), "{preset:?}: late correction after commit leaves painted tiles unchanged");
+            }
+            result
+        };
+        assert!(run(false) == run(true), "{preset:?}: live Paint taper with unconsumed-suffix correction matches final replay");
+    }
+}

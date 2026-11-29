@@ -382,7 +382,7 @@ const SMOOTHING: f32 = 0.1;
 pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
     let mut brush = layer_core::default_brush(preset);
     brush.stabilization.strength = SMOOTHING;
-    if crate::tool_settings::taper_visible(preset as u32, &brush) {
+    if layer_engine::can_taper(&brush) {
         brush.taper.mode = layer_core::TaperMode::Auto;
     }
     brush
@@ -680,8 +680,8 @@ impl ToolMemory {
     }
     pub fn set_override(&mut self, id: u32, setting: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
         let defaults = defaults(preset(id)?);
-        crate::tool_settings::edit(id, &defaults, setting, value, localizer)?;
-        let default = crate::tool_settings::value(id, &defaults, setting).ok_or("Unknown tool setting")?;
+        crate::tool_settings::edit(&defaults, setting, value, localizer)?;
+        let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
         if value == default {
             if let Some(values) = self.overrides.get_mut(&id) {
                 values.remove(setting);
@@ -754,7 +754,7 @@ impl ToolMemory {
         let defaults = layer_core::default_brush(preset);
         if !defaults.draws_vector_lines() { return None; }
         self.overrides.get(&(preset as u32))?.iter()
-            .find(|(setting, value)| crate::tool_settings::edit_value(preset as u32, &defaults, setting, **value).is_ok_and(|brush| !brush.draws_vector_lines()))
+            .find(|(setting, value)| crate::tool_settings::edit_value(&defaults, setting, **value).is_ok_and(|brush| !brush.draws_vector_lines()))
             .map(|(setting, _)| setting.as_str())
     }
     pub fn brush(&self, preset: DefaultBrushPreset) -> BrushSnapshot {
@@ -764,10 +764,13 @@ impl ToolMemory {
         )
     }
     fn configured(id: u32, values: &BTreeMap<String, f32>) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
-        values.iter().filter(|(setting, _)| crate::tool_settings::reads(id, setting)).try_fold(
-            defaults(preset(id)?),
-            |brush, (setting, &value)| crate::tool_settings::edit_value(id, &brush, setting, value),
-        )
+        values.iter().try_fold(defaults(preset(id)?), |brush, (setting, &value)| {
+            if crate::tool_settings::reads(&brush, setting) {
+                crate::tool_settings::edit_value(&brush, setting, value)
+            } else {
+                Ok(brush)
+            }
+        })
     }
 }
 

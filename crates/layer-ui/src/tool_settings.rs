@@ -184,15 +184,15 @@ struct Definition {
 }
 
 impl Definition {
-    fn field<'a>(&self, preset: u32, brush: &'a mut BrushSnapshot) -> Option<&'a mut f32> {
-        if shapes_taper(self.id) && !taper_visible(preset, brush) {
+    fn field<'a>(&self, brush: &'a mut BrushSnapshot) -> Option<&'a mut f32> {
+        if shapes_taper(self.id) && !can_taper(brush) {
             return None;
         }
         (self.field)(brush)
     }
 
-    fn applicable(&self, preset: u32, brush: &BrushSnapshot) -> bool {
-        let taper = |shown: fn(TaperMode) -> bool| taper_visible(preset, brush) && shown(brush.taper.mode);
+    fn applicable(&self, brush: &BrushSnapshot) -> bool {
+        let taper = |shown: fn(TaperMode) -> bool| can_taper(brush) && shown(brush.taper.mode);
         match self.id {
             "taper_start_widths" | "taper_end_widths" => taper(|mode| mode == TaperMode::Fixed),
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
@@ -314,18 +314,8 @@ pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
     })
 }
 
-fn tapering_group(preset: u32) -> bool {
-    [crate::ToolGroup::Pen, crate::ToolGroup::Pencil, crate::ToolGroup::Pastel]
-        .into_iter()
-        .any(|group| crate::tools::group_presets(group).any(|id| id == preset))
-}
-
-pub(crate) fn taper_visible(preset: u32, brush: &BrushSnapshot) -> bool {
-    tapering_group(preset) && can_taper(brush)
-}
-
-pub(crate) fn reads(preset: u32, id: &str) -> bool {
-    tapering_group(preset) || id != TAPER && !shapes_taper(id)
+pub(crate) fn reads(brush: &BrushSnapshot, id: &str) -> bool {
+    can_taper(brush) || id != TAPER && !shapes_taper(id)
 }
 
 const TAPER_START: &str = "taper_start";
@@ -373,17 +363,17 @@ pub(crate) fn section_choice(id: &'static str, label: MessageId, section: Messag
 }
 
 /// The stored value of a setting, including the Color mixing and Taper choices.
-pub(crate) fn value(preset: u32, brush: &BrushSnapshot, id: &str) -> Option<f32> {
+pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
     if id == COLOR_MIXING {
         return mixes_color(brush).then_some(f32::from(brush.wet_mix.mix_space as u8));
     }
     if id == TAPER {
-        return taper_visible(preset, brush).then_some(f32::from(brush.taper.mode as u8));
+        return can_taper(brush).then_some(f32::from(brush.taper.mode as u8));
     }
     let id = stored(id, brush);
     let mut brush = brush.clone();
     let definition = DEFINITIONS.iter().find(|d| d.id == id)?;
-    definition.field(preset, &mut brush).copied()
+    definition.field(&mut brush).copied()
 }
 
 const DEFINITIONS: &[Definition] = &[
@@ -788,7 +778,7 @@ pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer
         .iter()
         .enumerate()
         .filter_map(|(index, d)| {
-            if !d.applicable(preset, &brush) { return None; }
+            if !d.applicable(&brush) { return None; }
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
                 "size" => Some(0),
@@ -810,7 +800,7 @@ pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer
                 group_id: group.map_or("", MessageId::key),
                 group: group.map(|id| localizer.text(id)).unwrap_or_else(|| Arc::from("")),
                 numeric: d.numeric(&brush),
-                value: *d.field(preset, &mut brush)?,
+                value: *d.field(&mut brush)?,
             }))
         })
         .collect::<Vec<_>>();
@@ -818,11 +808,11 @@ pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer
     controls.into_iter().map(|(_, field)| field).collect()
 }
 
-pub(crate) fn edit(preset: u32, brush: &BrushSnapshot, id: &str, value: f32, localizer: &Localizer) -> Result<BrushSnapshot, String> {
-    edit_value(preset, brush, id, value).map_err(|reason| reason.message(localizer))
+pub(crate) fn edit(brush: &BrushSnapshot, id: &str, value: f32, localizer: &Localizer) -> Result<BrushSnapshot, String> {
+    edit_value(brush, id, value).map_err(|reason| reason.message(localizer))
 }
 
-pub(crate) fn edit_value(preset: u32, brush: &BrushSnapshot, id: &str, value: f32) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
+pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
     if id == COLOR_MIXING {
         let space = ColorMixSpace::ALL
             .into_iter()
@@ -840,7 +830,7 @@ pub(crate) fn edit_value(preset: u32, brush: &BrushSnapshot, id: &str, value: f3
             .into_iter()
             .find(|mode| f32::from(*mode as u8) == value)
             .ok_or("Unknown taper")?;
-        if !taper_visible(preset, brush) {
+        if !can_taper(brush) {
             return Err(NOT_TAPERING.into());
         }
         let mut next = brush.clone();
@@ -854,7 +844,7 @@ pub(crate) fn edit_value(preset: u32, brush: &BrushSnapshot, id: &str, value: f3
         .ok_or("Unknown tool setting")?;
     d.numeric(brush).validate(value, d.label)?;
     let mut next = brush.clone();
-    *d.field(preset, &mut next).ok_or("This setting is not used by the selected tool")? = value;
+    *d.field(&mut next).ok_or("This setting is not used by the selected tool")? = value;
     next.validate().map_err(|e| e.to_string())?;
     Ok(next)
 }
@@ -922,36 +912,35 @@ mod tests {
             let brush = default_brush(crate::preset(choice.id).unwrap());
             for control in controls(choice.id, &brush, &Localizer::shared(UiLanguage::English)) {
                 assert_eq!(
-                    edit(choice.id, &brush, control.id, control.value, &Localizer::shared(UiLanguage::English)).unwrap(),
+                    edit(&brush, control.id, control.value, &Localizer::shared(UiLanguage::English)).unwrap(),
                     brush,
                     "{}: {}",
                     choice.label,
                     control.id
                 );
                 for value in [control.numeric.min as f32, control.numeric.max as f32] {
-                    edit(choice.id, &brush, control.id, value, &Localizer::shared(UiLanguage::English)).unwrap();
+                    edit(&brush, control.id, value, &Localizer::shared(UiLanguage::English)).unwrap();
                 }
             }
         }
     }
 
     #[test]
-    fn taper_controls_appear_only_for_pen_pencil_and_pastel_presets_that_can_taper() {
+    fn taper_controls_appear_only_for_brushes_that_can_taper() {
         let english = Localizer::shared(UiLanguage::English);
         let mut tapering = 0;
         for choice in crate::brush_catalog() {
             let mut brush = default_brush(crate::preset(choice.id).unwrap());
-            let shown = matches!(choice.group, crate::ToolGroup::Pen | crate::ToolGroup::Pencil | crate::ToolGroup::Pastel)
-                && can_taper(&brush);
+            let shown = can_taper(&brush);
             tapering += usize::from(shown);
             for mode in TAPER_MODES {
                 brush.taper.mode = mode;
                 let ids = controls(choice.id, &brush, &english).into_iter().map(|c| c.id).filter(|id| id.starts_with("taper_")).count();
                 assert_eq!(ids, if shown && matches!(mode, TaperMode::Fixed | TaperMode::Proportional) { 3 } else { 0 }, "{} {mode:?}", choice.label);
-                assert_eq!(value(choice.id, &brush, TAPER).is_some(), shown, "{}", choice.label);
+                assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 17);
+        assert_eq!(tapering, 21);
     }
 
     #[test]
@@ -970,9 +959,8 @@ mod tests {
             assert_eq!(ids.contains(&"momentum"), momentum, "{preset:?}");
         }
         let crystals = default_brush(DefaultBrushPreset::LiquifyCrystals);
-        let crystals_id = DefaultBrushPreset::LiquifyCrystals as u32;
-        assert_eq!(edit(crystals_id, &crystals, "distortion", 0.9, &Localizer::shared(UiLanguage::English)).unwrap().deform.distortion, 0.9);
-        assert_eq!(edit(crystals_id, &crystals, "momentum", 0.5, &Localizer::shared(UiLanguage::English)).unwrap().deform.momentum, 0.5);
+        assert_eq!(edit(&crystals, "distortion", 0.9, &Localizer::shared(UiLanguage::English)).unwrap().deform.distortion, 0.9);
+        assert_eq!(edit(&crystals, "momentum", 0.5, &Localizer::shared(UiLanguage::English)).unwrap().deform.momentum, 0.5);
     }
 
     #[test]
@@ -993,12 +981,11 @@ mod tests {
             assert!(expected.iter().all(|id| ids.contains(id)), "{preset:?} shows {expected:?}: {ids:?}");
             assert!(!absent.iter().any(|id| ids.contains(id)), "{preset:?} hides {absent:?}: {ids:?}");
         }
-        let (crystal_id, wet_id) = (DefaultBrushPreset::CrystalBlender as u32, DefaultBrushPreset::WetBlender as u32);
-        let crystal = edit(crystal_id, &default_brush(DefaultBrushPreset::CrystalBlender), "cell_size", 0.3, &english).unwrap();
+        let crystal = edit(&default_brush(DefaultBrushPreset::CrystalBlender), "cell_size", 0.3, &english).unwrap();
         assert_eq!(crystal.blender.scale, 0.3);
-        assert!(edit(crystal_id, &crystal, "swirl", 1., &english).is_err());
-        let wet = edit(wet_id, &default_brush(DefaultBrushPreset::WetBlender), "average_pickup", 0.5, &english).unwrap();
-        assert_eq!(edit(wet_id, &wet, "persistence", 2., &english).unwrap().wet_mix.stretch, 2.);
+        assert!(edit(&crystal, "swirl", 1., &english).is_err());
+        let wet = edit(&default_brush(DefaultBrushPreset::WetBlender), "average_pickup", 0.5, &english).unwrap();
+        assert_eq!(edit(&wet, "persistence", 2., &english).unwrap().wet_mix.stretch, 2.);
     }
 
     #[test]
@@ -1011,7 +998,7 @@ mod tests {
                 let mut ids = std::collections::HashSet::new();
                 for control in profile.0 {
                     assert!(ids.insert(control.setting), "{} repeats {}", choice.label, control.setting);
-                    assert!(value(choice.id, &brush, control.setting).is_some(), "{} has no {} binding", choice.label, control.setting);
+                    assert!(value(&brush, control.setting).is_some(), "{} has no {} binding", choice.label, control.setting);
                 }
                 assert!(profile.primary().count() <= crate::MAX_RING_SETTINGS);
             }
@@ -1033,16 +1020,15 @@ mod tests {
             ("flow", f32::NAN),
             ("size", 3000.0),
         ] {
-            assert!(edit(DefaultBrushPreset::GPen as u32, &brush, id, value, &Localizer::shared(UiLanguage::English)).is_err());
+            assert!(edit(&brush, id, value, &Localizer::shared(UiLanguage::English)).is_err());
         }
     }
 
     #[test]
     fn bristle_controls_preserve_relative_scale_when_resizing_and_round_trip() {
         let brush = default_brush(DefaultBrushPreset::BristlePaintbrush);
-        let bristles = DefaultBrushPreset::BristlePaintbrush as u32;
-        let scaled = edit(bristles, &brush, "bristle_scale", 2., &Localizer::shared(UiLanguage::English)).unwrap();
-        let resized = edit(bristles, &scaled, "size", 1000., &Localizer::shared(UiLanguage::English)).unwrap();
+        let scaled = edit(&brush, "bristle_scale", 2., &Localizer::shared(UiLanguage::English)).unwrap();
+        let resized = edit(&scaled, "size", 1000., &Localizer::shared(UiLanguage::English)).unwrap();
         assert_eq!(scaled.contact, resized.contact);
         let restored: BrushSnapshot =
             serde_json::from_str(&serde_json::to_string(&resized).unwrap()).unwrap();

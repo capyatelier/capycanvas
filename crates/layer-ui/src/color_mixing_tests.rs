@@ -106,7 +106,14 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
     assert_eq!((taper.mode, taper.fixed_widths[0], taper.proportional_shares[1]), (layer_core::TaperMode::Fixed, 4.5, 0.45));
     assert!(!s.engine.can_undo(), "brush options are not document edits");
 
-    for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::PastelBlock] {
+    for preset in [
+        DefaultBrushPreset::Pencil,
+        DefaultBrushPreset::PastelBlock,
+        DefaultBrushPreset::Paintbrush,
+        DefaultBrushPreset::TexturedFlat,
+        DefaultBrushPreset::DryScumble,
+        DefaultBrushPreset::TransparentGlaze,
+    ] {
         s.select_brush(preset as u32).unwrap();
         assert!(s.command(CommandId::TaperAuto).selected, "{preset:?}");
         assert_eq!(section(&s).unwrap(), [""; 0], "{preset:?}");
@@ -114,8 +121,8 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness"], "{preset:?}");
     }
 
-    s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
-    assert!(layer_engine::can_taper(s.engine.configured_brush()));
+    s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+    assert!(!layer_engine::can_taper(s.engine.configured_brush()));
     assert!(section(&s).is_none() && !s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
     for command in crate::tool_settings::TAPER_COMMANDS {
         assert!(!s.command(command).enabled);
@@ -130,14 +137,14 @@ fn stored_taper_overrides_restore_in_either_order() {
     let values = [("taper_start_widths", 6.), ("taper_end_share", 0.2), ("taper_pointiness", 0.8)];
     let mode = ("taper", layer_core::TaperMode::Proportional as u8 as f32);
     let apply = |order: &[(&str, f32)]| order.iter()
-        .try_fold(layer_core::default_brush(pen), |brush, &(id, value)| edit_value(pen as u32, &brush, id, value)).unwrap().taper;
+        .try_fold(layer_core::default_brush(pen), |brush, &(id, value)| edit_value(&brush, id, value)).unwrap().taper;
     let expected = apply(&[mode, values[0], values[1], values[2]]);
     assert_eq!(apply(&[values[0], values[1], values[2], mode]), expected);
     assert_eq!(expected, layer_core::BrushTaper {
         mode: layer_core::TaperMode::Proportional, fixed_widths: [6., 5.], proportional_shares: [0.3, 0.2], pointiness: 0.8,
     });
     for (id, value) in [("taper", 4.), ("taper_start_widths", 200.5), ("taper_end_share", 0.6), ("taper_pointiness", -0.1)] {
-        assert!(edit_value(pen as u32, &layer_core::default_brush(pen), id, value).is_err(), "{id} {value}");
+        assert!(edit_value(&layer_core::default_brush(pen), id, value).is_err(), "{id} {value}");
     }
 
     let mut s = session(Platform::Gtk);
@@ -215,24 +222,20 @@ fn pens_default_to_auto_taper_that_saves_nothing() {
     let mut s = sized(Platform::Android, Some(DeviceClass::Phone), [412, 891], None);
     for choice in crate::brush_catalog() {
         s.select_brush(choice.id).unwrap();
-        let expected = if matches!(choice.group, crate::ToolGroup::Pen | crate::ToolGroup::Pencil | crate::ToolGroup::Pastel) {
-            TaperMode::Auto
-        } else {
-            TaperMode::Off
-        };
+        let expected = if layer_engine::can_taper(s.engine.configured_brush()) { TaperMode::Auto } else { TaperMode::Off };
         assert_eq!(mode(&s), expected, "{}", choice.label);
     }
-    s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
     assert!(!s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
 }
 
 #[test]
-fn only_pens_take_taper_values_from_settings_or_saved_overrides() {
+fn only_tapering_brushes_take_taper_values_from_settings_or_saved_overrides() {
     use layer_core::TaperMode;
-    let brush = DefaultBrushPreset::Paintbrush;
+    let brush = DefaultBrushPreset::Airbrush;
     let mut s = session(Platform::Gtk);
     s.select_brush(brush as u32).unwrap();
-    assert!(layer_engine::can_taper(s.engine.configured_brush()));
+    assert!(!layer_engine::can_taper(s.engine.configured_brush()));
     for (id, value) in [("taper", TaperMode::Fixed as u8 as f32), ("taper_end_widths", 4.), ("taper_pointiness", 0.2)] {
         assert!(s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).is_err(), "{id}");
     }
@@ -243,6 +246,8 @@ fn only_pens_take_taper_values_from_settings_or_saved_overrides() {
     editing.tools.overrides.insert(brush as u32, saved.into_iter().map(|(id, value)| (id.into(), value)).collect());
     let pencil = DefaultBrushPreset::Pencil as u32;
     editing.tools.overrides.insert(pencil, [("size".into(), 20.), ("flow".into(), 0.7)].into());
+    let paint = DefaultBrushPreset::Paintbrush as u32;
+    editing.tools.overrides.insert(paint, [("size".into(), 64.), ("flow".into(), 0.7)].into());
     let text = serde_json::to_string(&editing).unwrap();
     s.restore_editing(editing).unwrap();
     s.select_brush(brush as u32).unwrap();
@@ -252,10 +257,12 @@ fn only_pens_take_taper_values_from_settings_or_saved_overrides() {
     let restored = crate::EditingState::restore(&text, &crate::Localizer::shared(crate::UiLanguage::English));
     assert_eq!(restored.tools.overrides[&(brush as u32)].len(), 3);
 
-    s.select_brush(pencil).unwrap();
-    let configured = s.engine.configured_brush();
-    assert_eq!((configured.taper.mode, configured.diameter, configured.flow), (TaperMode::Auto, 20., 0.7));
-    assert_eq!(s.editing_state().tools.overrides[&pencil].len(), 2, "upgrade read does not write taper");
+    for (upgraded, size) in [(pencil, 20.), (paint, 64.)] {
+        s.select_brush(upgraded).unwrap();
+        let configured = s.engine.configured_brush();
+        assert_eq!((configured.taper.mode, configured.diameter, configured.flow), (TaperMode::Auto, size, 0.7));
+        assert_eq!(s.editing_state().tools.overrides[&upgraded].len(), 2, "upgrade read does not write taper");
+    }
 }
 
 #[test]

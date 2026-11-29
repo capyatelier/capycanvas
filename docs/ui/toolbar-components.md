@@ -132,7 +132,7 @@ it. Command search labels the control Smoothing.
 
 Secondary categories follow a shared order: Taper, Tip, Material, Texture, Bristles,
 Mixing, Watercolor, Bleed, Liquify and Blending. Brush Color mixing joins the
-secondary Mixing category in Tool Options. For Pen, Pencil and Pastel tools, the Taper section opens with
+secondary Mixing category in Tool Options. For brushes that can taper, the Taper section opens with
 the Taper type choice (Auto, Off, Fixed, Proportional), a labeled row of icon radio
 buttons, and then, for Fixed and Proportional, Taper start, Taper end and Pointiness. Fixed and Proportional
 share the `taper_start` and `taper_end` rows, whose range, unit and value follow

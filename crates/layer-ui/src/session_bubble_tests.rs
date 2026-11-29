@@ -2460,6 +2460,25 @@ fn dry_taper_arc_previews_fitted_line() {
 }
 
 #[test]
+fn paint_material_taper_arc_previews_fitted_line_at_large_size() {
+    let mut s = desk();
+    let id = take(&mut s, brush(DefaultBrushPreset::Paintbrush), FAR);
+    tap(&mut s, id);
+    tap(&mut s, id);
+    s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 100. }).unwrap();
+    act(&mut s, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::Paintbrush as u32, setting: "taper_start".into() }).unwrap();
+    let ring = view(&s, id).rings.into_iter().find(|r| r.setting == "taper_start").unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+    let (size, key, line) = (view(&s, id).stamp.unwrap().size, s.preview_key(), s.stamp_request().unwrap().0);
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+    assert_eq!((size, key.0), (TAPER_STAMP, crate::toolbar_preview::StampPurpose::Taper));
+    let width = |dab: &layer_render::Dab| dab.radii[0].min(dab.radii[1]);
+    let middle = width(&line.dabs[line.dabs.len() / 2]);
+    assert!(width(&line.dabs[0]) < middle && width(line.dabs.last().unwrap()) < middle);
+}
+
+#[test]
 fn taper_arc_stamps_follow_the_latest_value_one_request_at_a_time() {
     let mut s = session_with(StampRecorder::default(), Platform::Gtk);
     s.set_viewport(VIEW, [1200, 900]).unwrap();
@@ -2685,23 +2704,23 @@ fn dither_and_scatter_cell_size_is_a_localized_whole_pixel_log_slider() {
             if position == 0.5 { assert!(value < 8., "small cells occupy most of the slider"); }
         }
         for value in 1..=layer_core::BLENDER_CELL_SIZE_LIMIT {
-            let edited = tool_settings::edit(preset as u32, &brush, cell.id, value as f32, &english).unwrap();
+            let edited = tool_settings::edit(&brush, cell.id, value as f32, &english).unwrap();
             assert_eq!(edited.blender.cell_size, value as f32);
             let restored: layer_core::BrushSnapshot = serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();
             assert_eq!(restored, edited);
             restored.validate().unwrap();
         }
         for value in [0., 51., 1.5, f32::NAN, f32::INFINITY] {
-            assert!(tool_settings::edit(preset as u32, &brush, cell.id, value, &english).is_err());
+            assert!(tool_settings::edit(&brush, cell.id, value, &english).is_err());
             let mut invalid = brush.clone();
             invalid.blender.cell_size = value;
             assert!(invalid.validate().is_err());
         }
         let other_cell_id = if cell_id == "dither_cell_size" { "scatter_cell_size" } else { "dither_cell_size" };
-        assert!(tool_settings::edit(preset as u32, &brush, other_cell_id, 2., &english).is_err());
-        let (crystal_id, crystal) = (DefaultBrushPreset::CrystalBlender as u32, layer_core::default_brush(DefaultBrushPreset::CrystalBlender));
-        assert!(tool_settings::edit(crystal_id, &crystal, cell.id, 2., &english).is_err());
-        assert_eq!(tool_settings::edit(crystal_id, &crystal, "cell_size", 0.3, &english).unwrap().blender.scale, 0.3);
+        assert!(tool_settings::edit(&brush, other_cell_id, 2., &english).is_err());
+        let crystal = layer_core::default_brush(DefaultBrushPreset::CrystalBlender);
+        assert!(tool_settings::edit(&crystal, cell.id, 2., &english).is_err());
+        assert_eq!(tool_settings::edit(&crystal, "cell_size", 0.3, &english).unwrap().blender.scale, 0.3);
         for language in UiLanguage::ALL {
             let localized = tool_settings::controls(preset as u32, &brush, &Localizer::shared(language));
             let localized = localized.iter().find(|c| c.id == cell.id).unwrap();

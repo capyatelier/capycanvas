@@ -2949,7 +2949,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tool_settings::color_mixing_visible(self.engine.configured_brush())
             }
             CommandId::TaperAuto | CommandId::TaperOff | CommandId::TaperFixed | CommandId::TaperProportional => {
-                tool_settings::taper_visible(self.state.brush.preset, self.engine.configured_brush())
+                layer_engine::can_taper(self.engine.configured_brush())
             }
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => self.vector_erasing_layer(false).is_some(),
             CommandId::ScaleOutlineWidths => self.selected_vector_items().is_some(),
@@ -2994,7 +2994,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             })
             || tool_settings::taper(id).is_some_and(|mode| {
                 let brush = self.engine.configured_brush();
-                tool_settings::taper_visible(self.state.brush.preset, brush) && brush.taper.mode == mode
+                layer_engine::can_taper(brush) && brush.taper.mode == mode
             })
             || blending::blend_space(id).is_some_and(|space| document.composition().blend == space)
             || matches!((id, self.layer_interaction.tool.region().map(|(fill, source, connected)| (fill, self.lines_from(source), connected))),
@@ -4161,7 +4161,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     let brush = tools::defaults(tools::preset(self.state.brush.preset)?);
                     let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
-                    let value = tool_settings::value(self.state.brush.preset, &brush, &id).ok_or("This setting has no default")?;
+                    let value = tool_settings::value(&brush, &id).ok_or("This setting has no default")?;
                     return self.dispatch(UiAction::SetToolSetting { id, value });
                 };
                 let value = defaults.iter().find(|f| f.id == id)
@@ -6318,7 +6318,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn edit_brush(&mut self, id: &str, value: f32) -> Result<(), String> {
         let id = tool_settings::stored(id, self.engine.configured_brush());
-        let brush = tool_settings::edit(self.state.brush.preset, self.engine.configured_brush(), id, value, &self.state.localization)?;
+        let brush = tool_settings::edit(self.engine.configured_brush(), id, value, &self.state.localization)?;
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         self.engine.set_brush(brush).map_err(error)?;
@@ -6561,7 +6561,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.operation.transforming() {self.state.tool_extra.extend(self.gradient_tool_options());}
         self.state.tool_extra.extend(self.region_controls());
         if self.layer_interaction.tool == LayerCanvasTool::Paint && !self.operation.active() && !self.cropping()
-            && tool_settings::taper_visible(self.state.brush.preset, self.engine.configured_brush()) {
+            && layer_engine::can_taper(self.engine.configured_brush()) {
             let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect();
             self.state.tool_extra.extend(tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
                 &self.state.tool_settings, items, &self.state.localization));
