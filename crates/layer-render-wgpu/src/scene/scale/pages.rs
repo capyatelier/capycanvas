@@ -1943,8 +1943,7 @@ impl Cache {
             cells.unconfirmed.push((submission.clone(),index,previous));
         }
         drop(cells);
-        let [x,y,width,height]=paint_transform::texel_rect(changed.window_local(self.plan.bounds),1<<self.plan.level);
-        self.pixels.wrote(PixelRect::new(x,y,x+width,y+height));
+        self.wrote_window(changed);
         Ok(changed)
     }
     pub(super) fn show(&self,write:Write,submission:submission::Submission) {

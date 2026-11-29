@@ -1079,7 +1079,6 @@ impl Cache {
         self.pairing=overview.as_deref().filter(|_|self.plan.level==0).map_or_else(Default::default,Cache::pairing);
         let result=self.render_graph(scene,r,packet,encoding,Destination::View);
         let view=rendered(scene,result)?;
-        self.underived.add(view);
         if !first && let Some(overview)=overview.filter(|overview|!overview.held(r)) {
             encoding.retained=with(self.window_memory());
             let result=overview.render_graph(scene,r,packet,encoding,Destination::Overview(self,self.underived.region()));
@@ -1089,6 +1088,19 @@ impl Cache {
         Ok(self.presented(view,stand_in))
     }
     fn derived_overview(&mut self,encoder:&mut submission::CommandEncoder) {self.underived.take(encoder.submission());}
+    pub(super) fn wrote_window(&mut self,region:PixelRect)->PixelRect {
+        if region.is_empty() {return PixelRect::EMPTY;}
+        let output_bounds=self.output_plan().bounds;
+        let side=1<<self.plan.level;
+        let [x,y,width,height]=paint_transform::texel_rect(region.window_local(output_bounds),side);
+        let texels=PixelRect::new(x,y,x+width,y+height);
+        self.pixels.wrote(texels);
+        self.underived.add(PixelRect::new(
+            output_bounds.min_x()+x*side,output_bounds.min_y()+y*side,
+            output_bounds.min_x()+(x+width)*side,output_bounds.min_y()+(y+height)*side,
+        ).intersect(self.plan.bounds));
+        texels
+    }
 
     fn presented(&self,view:PixelRect,stand_in:PixelRect)->PixelRect {if self.complete && self.pixels.committed_root().is_some() {view} else {view.union(stand_in)}}
 
@@ -1156,10 +1168,7 @@ impl Cache {
         if live {
             let (done,blocked)=self.compose_contact(scene,r,packet,encoder,std::mem::take(&mut composes),*retained)?;
             #[cfg(test)] crate::test_support::PassCounts {destination_units:(done.len()+blocked.len()) as u64,..Default::default()}.record();
-            for (region,_) in &done {
-                self.pixels.wrote(texels(*region));
-                written=written.union(texels(*region));
-            }
+            for (region,_) in &done {written=written.union(self.wrote_window(*region));}
             shown=done.iter().filter(|(_,changed)|!changed.is_empty()).fold(PixelRect::EMPTY,|shown,(_,changed)|shown.union(texels(*changed)));
             self.publish_window(r,encoder,written)?;
             for region in blocked {self.block(region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady));}
@@ -1308,7 +1317,10 @@ impl Cache {
                 self.pages.lock().unwrap().publish_inputs(&handle);
                 if publish {composed.push(handle.region());}
             }
-            if target==Root::Window {shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));}
+            if target==Root::Window {
+                for region in &composed {written=written.union(self.wrote_window(*region));}
+                shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
+            }
             let mut followed=None;
             let held=target==Root::Store && {
                 let selection=self.select_cells(r,served,presented,presented==pages::Accuracy::Exact,&selected)?;
@@ -1323,11 +1335,11 @@ impl Cache {
                 !complete
             };
             let copied=self.copy_cells(r,encoder,commands,copies)?;
-            for region in composed.iter().copied().filter(|_|target==Root::Window).chain((!copied.is_empty()).then_some(copied)) {
-                self.pixels.wrote(texels(region));
-                written=written.union(texels(region));
+            if !copied.is_empty() {
+                let texels=texels(copied);
+                written=written.union(texels);
+                shown=shown.union(texels);
             }
-            shown=shown.union(texels(copied));
             if !held {self.publish_window(r,encoder,written)?;}
             if presented==pages::Accuracy::Exact {blocks.extend(composed.iter().map(|region|(*region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady))));}
             for (region,wait) in blocks {self.block(region,wait);}

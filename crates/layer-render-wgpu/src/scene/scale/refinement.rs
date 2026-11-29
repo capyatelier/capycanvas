@@ -437,7 +437,6 @@ impl Cache {
 
     fn project_exact(&mut self,scene:&Scene,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,commands:&mut RegionRecords)->Result<PixelRect,GpuRasterError> {
         let view=self.copy_level(scene,r,encoder,commands)?;
-        self.underived.add(view);
         Ok(self.presented(view,PixelRect::EMPTY))
     }
 }

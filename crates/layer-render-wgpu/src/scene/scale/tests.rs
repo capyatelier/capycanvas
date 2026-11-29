@@ -460,6 +460,101 @@ fn an_overview_derived_while_its_view_has_a_hole_shows_the_views_current_pixels(
 }
 
 #[test]
+fn overview_derives_direct_compose_after_copy_cells_not_ready() {
+    let extent=[2048,1024];
+    let doc=document_at(extent);
+    let target=doc.working.target.unwrap();
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
+    let mut frame=FramePacket {blend_space:doc.composition().blend,composite_all:false,..packet(doc.scene(),extent)};
+    frame.view=layer_render::ViewState {width_px:1280,height_px:1024,document_to_surface:[1.,0.,0.,1.,0.,0.]};
+    let dab=|x,y,radius,color| {
+        let mut dab=contact::material_dab(x,y,&style);
+        dab.radii=[radius;2];
+        dab.color_rgba_linear=color;
+        dab
+    };
+    let tap=|stroke_id,dab:&layer_render::Dab| DabBatch {stroke_id:layer_core::StrokeId(stroke_id),stroke_start:true,stroke_end:true,..dab_batch(target,style.clone(),dab.bounds())};
+    let overview_texel=|r:&WgpuRasterizer,point:[u32;2]| {
+        let overview=r.scale_display.as_ref().unwrap().overview.as_deref().unwrap();
+        let plan=overview.plan;
+        let texels=window_pixels(r,overview.pixels.root().unwrap(),plan);
+        let index=((point[1]>>plan.level)*plan.size[0]+(point[0]>>plan.level)) as usize;
+        texels[index]
+    };
+    let [mut r,mut oracle]=[(),()].map(|()| {
+        let mut renderer=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        layer_render::CanvasRenderer::set_working_layer(&mut renderer,doc.working.occurrence);
+        crate::test_support::submit_settled(&mut renderer,frame);
+        let warm=dab(64.,64.,16.,[0.5,0.5,0.5,1.]);
+        let batch=tap(1,&warm);
+        crate::test_support::submit_settled(&mut renderer,FramePacket {dabs:std::slice::from_ref(&warm),dab_batches:std::slice::from_ref(&batch),time_seconds:0.06,..frame});
+        renderer
+    });
+    {
+        let main=r.scale_display.as_ref().unwrap();
+        let overview=main.overview.as_deref().expect("partial viewport keeps an overview");
+        assert_eq!(main.plan.level,0);
+        assert!(overview.coverage_complete());
+        let cell_a=pages::bounds([0,0],overview.plan.level,overview.plan.extent);
+        assert_eq!(main.plan.bounds.intersect(cell_a),cell_a,"overview cell A is derived from main");
+    }
+    let before_a=overview_texel(&r,[64,64]);
+    let dab_a=dab(64.,64.,32.,[0.95,0.05,0.05,1.]);
+    let batch_a=tap(2,&dab_a);
+    let frame_a=FramePacket {dabs:std::slice::from_ref(&dab_a),dab_batches:std::slice::from_ref(&batch_a),time_seconds:0.12,..frame};
+    r.background_ready.store(false,std::sync::atomic::Ordering::Release);
+    oracle.background_ready.store(false,std::sync::atomic::Ordering::Release);
+    crate::test_support::submit_ready(&mut oracle,frame_a).unwrap();
+    crate::test_support::complete(&oracle);
+    {
+        let before_sub=r.scale_display.as_ref().unwrap().pixels.committed_root().unwrap().submission().clone();
+        r.scale_display.as_ref().unwrap().evict_window(PixelRect::new(1024,0,1280,256));
+        let paused=r.compilation.batch();
+        let compiled_project=std::mem::replace(&mut r.scene_pipelines.scale.half.project,Pipelines::new(&r.device).half.project);
+        r.submit_frame(frame_a,None).unwrap();
+        crate::test_support::complete(&r);
+
+        let mut scene=r.scene.take().unwrap();
+        let mut cache=r.scale_display.take().unwrap();
+        let mut commands=scene.scale_commands.take().unwrap_or_else(||RegionRecords::charged(&r,&scene.tiers.gpu));
+        commands.begin();
+        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+        let mut work=crate::test_support::work(false);
+        scene.prepare_signatures(&r,frame_a).unwrap();
+        cache.prepare_graph(&r,frame_a,&scene).unwrap();
+        let _=cache.render(&mut scene,&mut r,frame_a,&mut Encoding {encoder:&mut encoder,commands:&mut commands,retained:0,budget:&mut work}).unwrap();
+        scene.scale_commands=Some(commands);
+        r.scale_display=Some(cache);
+        r.scene=Some(scene);
+        r.uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete(&r);
+
+        assert!(r.scale_display.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&before_sub),
+            "copy_cells NotReady must abort main render_graph before publish_window");
+        assert!(r.scale_display.as_ref().unwrap().displays(PixelRect::new(0,0,256,256)),
+            "cell A must be composed directly into main before copy_cells NotReady");
+        r.scene_pipelines.scale.half.project=compiled_project;
+        drop(paused);
+    }
+    let dab_b=dab(600.,64.,16.,[0.05,0.1,0.95,1.]);
+    let batch_b=tap(3,&dab_b);
+    let frame_b=FramePacket {dabs:std::slice::from_ref(&dab_b),dab_batches:std::slice::from_ref(&batch_b),time_seconds:0.18,..frame};
+    for renderer in [&mut r,&mut oracle] {
+        crate::test_support::submit_ready(renderer,frame_b).unwrap();
+        crate::test_support::complete(renderer);
+        crate::test_support::submit_ready(renderer,FramePacket {time_seconds:0.24,..frame}).unwrap();
+        crate::test_support::complete(renderer);
+    }
+    let actual_a=overview_texel(&r,[64,64]);
+    let expected_a=overview_texel(&oracle,[64,64]);
+    assert!(crate::test_support::max_error(&[actual_a],&[before_a])>0.2,
+        "overview cell A must update from direct write before NotReady: {before_a:?} -> {actual_a:?}");
+    assert!(crate::test_support::max_error(&[actual_a],&[expected_a])<1e-4,
+        "overview cell A must match full reduction after disjoint edit B: actual={actual_a:?} expected={expected_a:?}");
+}
+
+#[test]
 fn a_view_without_an_overview_admits_its_root_window_beyond_a_quarter_of_the_scene_budget() {
     let extent=[2048,1024];let document=document_at(extent);
     let mut r=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
