@@ -7866,6 +7866,90 @@ mod tests {
     }
 
     #[test]
+    fn dry_live_taper_slices_match_replay_batch_for_batch_and_hold_across_rest() {
+        for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::PastelBlock] {
+            for (feedback, widths) in [(false, [2., 3.]), (true, [2., 3.]), (true, [5., 0.])] {
+                let (mut input, mut engine) = engine("dry-taper", 1024, 1024);
+                let mut brush = default_brush(preset);
+                brush.stabilization.strength = 0.;
+                brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: widths, ..Default::default() };
+                engine.set_brush(brush).unwrap();
+                engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() }).unwrap();
+                let live = draw_tapered(&mut engine, &mut input, &circle(240), 4, |_, _| {});
+                assert!(!engine.backend.persistent.is_empty(), "{preset:?} {widths:?}");
+                assert_matches_replay(&mut engine, &live);
+            }
+        }
+        let (mut input, mut rest_engine) = engine("dry-rest", 1024, 1024);
+        let mut brush = default_brush(DefaultBrushPreset::Pencil);
+        brush.stabilization.strength = 0.;
+        brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+        rest_engine.set_brush(brush).unwrap();
+        rest_engine.set_instant_feedback(InstantFeedbackConfig { enabled: true, use_platform_prediction: false, ..Default::default() }).unwrap();
+        let mut events = pen_stroke(1, 30, 1_000_000_000, |i| ([200. + 4. * i as f32, 512.], 1.));
+        let last_move = events[29];
+        events.pop();
+        for sample in &events { input.push(*sample).unwrap(); }
+        rest_engine.render_frame_at(last_move.timestamp_ns).unwrap();
+        let released_before = rest_engine.backend.persistent.len();
+        rest_engine.render_frame_at(last_move.timestamp_ns + 150_000_000).unwrap();
+        assert_eq!(rest_engine.backend.persistent.len(), released_before, "rest freeze never commits held contacts early");
+        assert!(rest_engine.backend.preview.iter().any(|d| !d.is_completion())
+            && rest_engine.backend.preview.last().is_some_and(|d| d.is_completion()),
+            "frozen preview keeps tapered held dabs and end cap");
+        input.push(PenEvent { phase: PenPhase::Up, sequence: 31, timestamp_ns: last_move.timestamp_ns + 160_000_000, ..last_move }).unwrap();
+        let mut clock = last_move.timestamp_ns + 160_000_000;
+        while rest_engine.completed_stroke.is_none() || rest_engine.has_pending_input() || rest_engine.has_pending_document_edits() {
+            clock += 4_000_000;
+            rest_engine.render_frame_at(clock).unwrap();
+        }
+        let live = rest_engine.backend.persistent_batches.clone();
+        assert_matches_replay(&mut rest_engine, &live);
+
+        let (mut input, mut auto_engine) = engine("dry-auto", 1024, 1024);
+        let mut brush = default_brush(DefaultBrushPreset::Pencil);
+        brush.stabilization.strength = 0.;
+        brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Auto, ..Default::default() };
+        auto_engine.set_brush(brush).unwrap();
+        auto_engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, use_platform_prediction: false, ..Default::default() }).unwrap();
+        for (tool, tapered) in [(ToolKind::Pen, false), (ToolKind::Mouse, true), (ToolKind::Finger, true)] {
+            let events: Vec<_> = circle(160).into_iter().map(|sample| PenEvent { tool, ..sample }).collect();
+            draw_tapered(&mut auto_engine, &mut input, &events, 4, |_, _| {});
+            assert_eq!(auto_engine.completed_stroke.as_ref().unwrap().brush.taper.mode == layer_core::TaperMode::Fixed, tapered, "{tool:?}");
+        }
+
+        for (correction, platform_tip) in [((0.7, 20.), true), ((0.5, 22.), false)] {
+            let (mut input, mut tip_engine) = engine("taper-dry-tip", 256, 128);
+            let mut brush = default_brush(DefaultBrushPreset::Pencil);
+            brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+            tip_engine.set_brush(brush).unwrap();
+            tip_engine.render_frame().unwrap();
+            let first = event(1, PenPhase::Down, 4.);
+            let mut last = first;
+            for index in 0..5u64 {
+                last = PenEvent {
+                    sequence: index + 1,
+                    timestamp_ns: first.timestamp_ns + index * 4_166_667,
+                    phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 4. + index as f32 * 4., y: 64. },
+                    pressure: 0.5,
+                    flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+                    ..first
+                };
+                input.push(last).unwrap();
+                tip_engine.render_frame_for(last.timestamp_ns, last.timestamp_ns + 8_333_333).unwrap();
+            }
+            input.push(PenEvent { timestamp_ns: last.timestamp_ns + 16_666_667, surface_position: Point { x: 52., y: 64. },
+                flags: SampleFlags::PREDICTED, ..last }).unwrap();
+            input.push(PenEvent { pressure: correction.0, surface_position: Point { x: correction.1, y: 64. },
+                flags: SampleFlags::CORRECTION, ..last }).unwrap();
+            let before = tip_engine.metrics().platform_prediction_frames;
+            tip_engine.render_frame_for(last.timestamp_ns + 4_166_667, last.timestamp_ns + 12_500_000).unwrap();
+            assert_eq!(tip_engine.metrics().platform_prediction_frames > before, platform_tip, "tapered Pencil correction {correction:?}");
+        }
+    }
+
+    #[test]
     fn input_without_tilt_draws_dry_brushes_upright_at_their_full_size() {
         use layer_core::DefaultBrushPreset as P;
         for preset in [P::Pencil, P::PointyPencil, P::ShadingPencil, P::Charcoal, P::Chalk, P::PastelBlock, P::Crayon] {

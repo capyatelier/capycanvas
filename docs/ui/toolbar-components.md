@@ -132,7 +132,7 @@ it. Command search labels the control Smoothing.
 
 Secondary categories follow a shared order: Taper, Tip, Material, Texture, Bristles,
 Mixing, Watercolor, Bleed, Liquify and Blending. Brush Color mixing joins the
-secondary Mixing category in Tool Options. For pens, the Taper section opens with
+secondary Mixing category in Tool Options. For Pen, Pencil and Pastel tools, the Taper section opens with
 the Taper type choice (Auto, Off, Fixed, Proportional), a labeled row of icon radio
 buttons, and then, for Fixed and Proportional, Taper start, Taper end and Pointiness. Fixed and Proportional
 share the `taper_start` and `taper_end` rows, whose range, unit and value follow
@@ -143,7 +143,7 @@ category boundaries and schema identity, with localized `group` text only for
 headings. They rebuild Tool Settings only when a row's ID, group or numeric kind
 changes; a new range, unit, step or precision updates the existing row. Dry media
 therefore show Size, Strength, Texture strength, Material hardness, then
-Smoothing, Tip angle under Tip and Opacity under Blending. Contact softness is hidden and fixed in the
+Smoothing, Taper, Tip angle under Tip and Opacity under Blending. Contact softness is hidden and fixed in the
 engine. Material hardness controls the pressure response of pigment loading.
 Stable numeric rules retain editors across language changes; localized endpoint
 labels do not form part of schema identity. Tool Settings and Tool Options

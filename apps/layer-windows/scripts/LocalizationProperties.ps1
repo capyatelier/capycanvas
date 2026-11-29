@@ -675,48 +675,49 @@ function Toolbar-GroupedLanguageSurface{
  }
  $compact=Fresh-Model;$compactOptions=@(foreach($panel in $compact.panels){$panel.tiles|Where-Object {$_.control.kind-eq'tool_options'-and$_.id-eq$options[0].id}})
  if($compactOptions.Count-ne1-or$compactOptions[0].control.style.text-ne$false-or$compactOptions[0].control.style.sliders-ne$false){throw 'Grouped toolbar prerequisite requires acknowledged Icons without Sliders'}
- $entry=Control 'toolbar-setting-opacity' -Arranged
- $opacityCurrent=$entry.Current
- if($opacityCurrent.ProcessId-ne$review.Id){throw 'Arranged inline Opacity belongs to another process'}
- $setup=[ordered]@{preset=$compact.state.brush.preset;settings=@($compact.state.tool_settings.id);tool_options_id=$options[0].id;style=$compactOptions[0].control.style;pencil_runtime=($pencilTile.GetRuntimeId()-join':');opacity_runtime=($entry.GetRuntimeId()-join':');opacity_bounds=$opacityCurrent.BoundingRectangle.ToString();opacity_offscreen=$opacityCurrent.IsOffscreen;opacity_process=$opacityCurrent.ProcessId;inline_fit='actual mandatory Arranged predicate passed; no assumed width'}
+ $grouped=@($compact.state.tool_settings|Where-Object {$_.group_id-and$_.group-and$_.numeric.kind-eq'slider'-and(Find ('toolbar-setting-'+$_.id) -Visible)})
+ if(!$grouped.Count){throw 'No grouped numeric slider in the arranged inline ToolOptions fields'}
+ $field=$grouped[0];$fieldId=$field.id;$groupId=$field.group_id;$inlineId='toolbar-setting-'+$fieldId;$drawerId='tool-setting-'+$fieldId
+ if($null-eq$field.value-or$field.value-lt$field.numeric.min-or$field.value-gt$field.numeric.max-or$field.numeric.scale-le0-or!$field.numeric.unit){throw 'Actual grouped numeric prerequisite absent'}
+ $drawerValue=([double]$field.value*[double]$field.numeric.scale).ToString(('0.'+('#'*[Math]::Max(1,[int]$field.numeric.digits))),[Globalization.CultureInfo]::InvariantCulture)
+ $entry=Control $inlineId -Arranged;$inlineCurrent=$entry.Current
+ if($inlineCurrent.ProcessId-ne$review.Id){throw 'Arranged inline grouped field belongs to another process'}
+ $setup=[ordered]@{preset=$compact.state.brush.preset;settings=@($compact.state.tool_settings.id);tool_options_id=$options[0].id;style=$compactOptions[0].control.style;pencil_runtime=($pencilTile.GetRuntimeId()-join':');field_id=$fieldId;group_id=$groupId;field_runtime=($entry.GetRuntimeId()-join':');field_bounds=$inlineCurrent.BoundingRectangle.ToString();field_offscreen=$inlineCurrent.IsOffscreen;field_process=$inlineCurrent.ProcessId;inline_fit='actual mandatory Arranged predicate passed; no assumed width'}
  $setupPath=Join-Path $run 'grouped-toolbar-prerequisites.json';$setupTemporary=$setupPath+'.tmp-'+[guid]::NewGuid().ToString('N')
  [IO.File]::WriteAllText($setupTemporary,($setup|ConvertTo-Json -Depth 10),[Text.UTF8Encoding]::new($false));[IO.File]::Move($setupTemporary,$setupPath)
- $base=Fresh-Model;$field=@($base.state.tool_settings|Where-Object id -eq 'opacity')[0]
- if($field.group_id-ne'tool-setting-group-blending'-or!$field.group-or$field.value-ne1-or$field.numeric.scale-ne100-or$field.numeric.unit-cne'%'-or$field.numeric.digits-ne1){throw 'Actual grouped opacity prerequisite absent'}
  Select-Draft $entry $numericDraft
  $toolbarIdentity=$entry.GetRuntimeId()-join':';$toolbarSelection=Selection $entry
  Invoke-Id ('toolbar-more-'+$options[0].id)
  Wait-Until {$v=Model;$v.state.customization.drawer-and(Find 'tool-drawer' -Visible)} 'ToolOptions did not open its original overflow drawer' 8
  $drawer=Control 'tool-drawer';$popupIdentity=$drawer.GetRuntimeId()-join':'
- $drawerEntry=Control 'tool-setting-opacity' -Within $drawer
- $drawerValue='100'
+ $drawerEntry=Control $drawerId -Within $drawer
  $drawerEntry.SetFocus();Wait-Until {$drawerEntry.Current.HasKeyboardFocus -and (Value $drawerEntry) -ceq $drawerValue} 'Grouped numeric editor did not own its current edit value'
  Select-Draft $drawerEntry $numericDraft
  $drawerIdentity=$drawerEntry.GetRuntimeId()-join':';$drawerSelection=Selection $drawerEntry
  $base=Fresh-Model;$document=$base.state.document_file|ConvertTo-Json -Depth 20 -Compress;$gpu=$base.windows_gpu_generation;$brush=$base.state.brush|ConvertTo-Json -Depth 12 -Compress
  $schema=@($base.state.tool_settings|ForEach-Object{[ordered]@{id=$_.id;group_id=$_.group_id;numeric=$_.numeric;value=$_.value}})|ConvertTo-Json -Depth 12 -Compress
- $originalGroup=@($base.state.tool_settings|Where-Object id -eq 'opacity')[0].group;$languageState=@{group_changed=$false};$records=[Collections.Generic.List[object]]::new()
+ $originalGroup=@($base.state.tool_settings|Where-Object id -eq $fieldId)[0].group;$languageState=@{group_changed=$false};$records=[Collections.Generic.List[object]]::new()
  Surface-Languages 'retained-grouped-toolbar-draft-and-overflow' {
-  $v=Fresh-Model $targetWindow $choice.tag;$f=@($v.state.tool_settings|Where-Object id -eq 'opacity')[0]
+  $v=Fresh-Model $targetWindow $choice.tag;$f=@($v.state.tool_settings|Where-Object id -eq $fieldId)[0]
   if(($v.state.document_file|ConvertTo-Json -Depth 20 -Compress)-cne$document-or$v.windows_gpu_generation-ne$gpu-or($v.state.brush|ConvertTo-Json -Depth 12 -Compress)-cne$brush){throw 'Language changed authored history, brush values or GPU owner'}
   if((@($v.state.tool_settings|ForEach-Object{[ordered]@{id=$_.id;group_id=$_.group_id;numeric=$_.numeric;value=$_.value}})|ConvertTo-Json -Depth 12 -Compress)-cne$schema){throw 'Language changed stable tool settings schema or values'}
-  $toolbar=Control 'toolbar-setting-opacity';$popup=Control 'tool-drawer';$edit=Control 'tool-setting-opacity' -Within $popup
+  $toolbar=Control $inlineId;$popup=Control 'tool-drawer';$edit=Control $drawerId -Within $popup
   if(($toolbar.GetRuntimeId()-join':')-cne$toolbarIdentity-or(Value $toolbar)-cne$numericDraft-or(Selection $toolbar)-cne$toolbarSelection){throw 'Language rebuilt dirty toolbar numeric field or lost its draft/selection'}
   if(($popup.GetRuntimeId()-join':')-cne$popupIdentity-or$popup.Current.IsOffscreen-or!$v.state.customization.drawer){throw 'Language closed or replaced the actual overflow popup'}
   if(($edit.GetRuntimeId()-join':')-cne$drawerIdentity-or(Value $edit)-cne$numericDraft-or(Selection $edit)-cne$drawerSelection-or!$edit.Current.HasKeyboardFocus){throw 'Language rebuilt grouped popup editor or lost draft/selection/focus'}
   $expected=(Catalog-Text $choice.tag 'numeric-edit-label' 'common').Replace('{ $label }',$f.label)
-  if($edit.Current.Name-cne$expected-or$toolbar.Current.Name-cne$expected){throw 'Retained opacity controls did not use current shared localized copy'}
+  if($edit.Current.Name-cne$expected-or$toolbar.Current.Name-cne$expected){throw 'Retained grouped numeric controls did not use current shared localized copy'}
   $heading=Find $f.group -Name -Within $popup -Type ([System.Windows.Automation.ControlType]::Text)
-  if(!$heading-or$heading.Current.ProcessId-ne$review.Id-or$f.group_id-ne'tool-setting-group-blending'){throw 'Grouped popup heading does not match shared current stablegroup/currentcopy'}
+  if(!$heading-or$heading.Current.ProcessId-ne$review.Id-or$f.group_id-ne$groupId){throw 'Grouped popup heading does not match shared current stablegroup/currentcopy'}
   if($f.group-cne$originalGroup){$languageState.group_changed=$true}
-  $records.Add(@{tag=$choice.tag;group_id=$f.group_id;group_caption=$f.group;toolbar_runtime=$toolbarIdentity;popup_runtime=$popupIdentity;popup_edit_runtime=$drawerIdentity;draft=$numericDraft;focus=$edit.Current.HasKeyboardFocus})
+  $records.Add(@{tag=$choice.tag;field_id=$fieldId;group_id=$f.group_id;group_caption=$f.group;toolbar_runtime=$toolbarIdentity;popup_runtime=$popupIdentity;popup_edit_runtime=$drawerIdentity;draft=$numericDraft;focus=$edit.Current.HasKeyboardFocus})
  } -Window $targetWindow
  if(!$languageState.group_changed){throw 'No actual localized group caption change observed'}
  $records|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $run 'grouped-toolbar-language-proof.json') -Encoding UTF8
- $cancelEntry=Control 'tool-setting-opacity' -Within (Control 'tool-drawer');$cancelEntry.SetFocus()
+ $cancelEntry=Control $drawerId -Within (Control 'tool-drawer');$cancelEntry.SetFocus()
  Wait-Until {$cancelEntry.Current.HasKeyboardFocus -and (Value $cancelEntry) -ceq $numericDraft -and ($cancelEntry.GetRuntimeId()-join':') -ceq $drawerIdentity} 'Grouped numeric draft did not acknowledge cleanup focus' 8
  Key 27
- Wait-Until {$entry=Find 'tool-setting-opacity' -Within (Control 'tool-drawer');$entry -and $entry.Current.HasKeyboardFocus -and (Value $entry) -ceq $drawerValue -and (Model).state.customization.drawer} 'Escape did not cancel only the focused numeric draft' 8
+ Wait-Until {$entry=Find $drawerId -Within (Control 'tool-drawer');$entry -and $entry.Current.HasKeyboardFocus -and (Value $entry) -ceq $drawerValue -and (Model).state.customization.drawer} 'Escape did not cancel only the focused numeric draft' 8
  $cancelled=Fresh-Model
  if(($cancelled.state.document_file|ConvertTo-Json -Depth 20 -Compress)-cne$document-or$cancelled.windows_gpu_generation-ne$gpu-or($cancelled.state.brush|ConvertTo-Json -Depth 12 -Compress)-cne$brush-or(@($cancelled.state.tool_settings|ForEach-Object{[ordered]@{id=$_.id;group_id=$_.group_id;numeric=$_.numeric;value=$_.value}})|ConvertTo-Json -Depth 12 -Compress)-cne$schema){throw 'Numeric cancellation changed authored state or tool settings'}
  Focus-Canvas;Key 27

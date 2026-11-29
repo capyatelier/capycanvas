@@ -160,6 +160,24 @@ impl Path {
         *self=Self::default();
         output
     }
+
+    pub(super) fn push_shaped(&mut self, dab: Dab, output: &mut Vec<Dab>) {
+        if self.vertices.is_empty() && dab.motion == [0.; 2] {
+            let _ = self.append(dab);
+            return;
+        }
+        output.push(dab);
+        output.extend(self.append(dab));
+    }
+
+    pub(super) fn finish_shaped(&mut self, output: &mut Vec<Dab>) {
+        if !self.started && self.vertices.len() == 1 {
+            output.push(self.vertices[0].dab);
+            *self = Self::default();
+            return;
+        }
+        output.extend(self.finish());
+    }
 }
 
 #[cfg(test)]

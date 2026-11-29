@@ -177,3 +177,72 @@ fn a_wide_taper_over_its_last_stroke_keeps_that_stroke_on_the_gpu() {
     assert_eq!(lookups, 0, "the second stroke reads its pages from the GPU, not from decoded tiles");
     assert!(live == run(true).1, "a late update leaves the live stroke as painted");
 }
+
+#[test]
+fn dry_taper_pastel_partition_and_live_replay_match_on_gpu() {
+    let fixed = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
+    let mut pastel = default_brush(DefaultBrushPreset::PastelBlock);
+    pastel.stabilization.strength = 0.;
+    pastel.taper = fixed;
+    let render = |brush: BrushSnapshot, events: Vec<PenEvent>, cadence: usize| {
+        let mut doc = paint_document(EXTENT, "dry-taper-gpu");
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let (mut input, mut e) = engine(doc, brush, EXTENT, false);
+        draw(&mut e, &mut input, &events, cadence);
+        let rgba = e.backend_mut().readback_srgb_rgba8().unwrap();
+        (tiles(&e), rgba)
+    };
+    let len = 10. * pastel.diameter;
+    let (_, a2) = render(pastel.clone(), stroke(1, 2, |t| ([120. + len * t, 384.], 1.)), 1);
+    let (_, a64) = render(pastel.clone(), stroke(1, 64, |t| ([120. + len * t, 384.], 1.)), 4);
+    let (mut max_diff, mut max_at, mut sum_diff, mut count) = (0u8, (0usize, 0usize, 0u8, 0u8), 0u64, 0u64);
+    for y in (384 - 24)..=(384 + 24) {
+        for x in 120..(120 + len as usize) {
+            let i = (y * EXTENT[0] as usize + x) * 4 + 3;
+            if a2[i] > 0 || a64[i] > 0 {
+                let d = a2[i].abs_diff(a64[i]);
+                if d > max_diff { max_diff = d; max_at = (x, y, a2[i], a64[i]); }
+                sum_diff += u64::from(d);
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 500, "painted pastel stroke");
+    let mean = sum_diff as f64 / count as f64;
+    assert!(max_diff <= 40 && mean <= 1.0, "PastelBlock 2-vs-64 partition diff max={max_diff} at {max_at:?} mean={mean:.2}");
+
+    for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal] {
+        let mut brush = default_brush(preset);
+        brush.stabilization.strength = 0.;
+        brush.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [3., 3.], ..Default::default() };
+        let events = stroke(1, 120, |t| {
+            let a = t * std::f32::consts::TAU * 0.8;
+            ([384. + 180. * a.cos(), 384. + 120. * a.sin()], 0.85)
+        });
+        let (live, _) = render(brush.clone(), events.clone(), 4);
+        let (estimated, correction) = estimated(&events, 60);
+        let mut doc = paint_document(EXTENT, "dry-taper-replay");
+        let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
+        doc.apply(select).unwrap();
+        let (mut input, mut e) = engine(doc, brush, EXTENT, true);
+        for (index, event) in estimated.iter().enumerate() {
+            input.push(*event).unwrap();
+            if index == 63 {
+                input.push(correction).unwrap();
+            }
+            if index % 4 == 3 || index + 1 == estimated.len() {
+                loop {
+                    e.backend_mut().wait_idle().unwrap();
+                    e.render_frame_at(event.timestamp_ns).unwrap();
+                    if !e.has_pending_input() { break; }
+                }
+            }
+        }
+        settle(&mut e);
+        assert!(live == tiles(&e), "{preset:?}: live dry taper with unconsumed-suffix correction matches final replay");
+        input.push(PenEvent { pressure: 0.15, flags: SampleFlags::CORRECTION, ..events[60] }).unwrap();
+        settle(&mut e);
+        assert!(live == tiles(&e), "{preset:?}: late correction after commit leaves painted tiles unchanged");
+    }
+}

@@ -313,7 +313,7 @@ mod tests {
                 }
                 pen.sequence += 1; pen.timestamp_ns += 16_000_000; pen.phase = PenPhase::Up; pen.pressure = 0.;
                 stroke.push(pen, &mut live);
-                assert!(stroke.finished_replay().is_none(), "{preset:?}: dry media do not taper");
+                assert!(stroke.finished_replay().is_none(), "{preset:?}: Off taper does not replay");
                 if drag {
                     assert!(live.iter().any(|dab|!dab.is_completion()),"{preset:?}: drag retains its moving body");
                     assert!(live.iter().filter(|dab|!dab.is_completion()).all(|dab|dab.motion!=[0.,0.]),"{preset:?}");
@@ -333,15 +333,17 @@ mod tests {
     }
     #[test]
     fn masks_replay_at_release_only_when_the_taper_changes_them() {
-        for (taper, x, replays) in [([2., 0.], 200., true), ([0., 2.], 200., true), ([2., 2.], 32., false)] {
-            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
-            brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: taper, ..Default::default() };
-            let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None);
-            let mut live = Vec::new();
-            for (sequence, phase, at) in [(1, PenPhase::Down, 32.), (2, PenPhase::Move, (32. + x) / 2.), (3, PenPhase::Up, x)] {
-                stroke.push(crate::test_support::event(sequence, phase, at), &mut live);
+        for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Pencil] {
+            for (taper, x, replays) in [([2., 0.], 200., true), ([0., 2.], 200., true), ([2., 2.], 32., false)] {
+                let mut brush = layer_core::default_brush(preset);
+                brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: taper, ..Default::default() };
+                let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None);
+                let mut live = Vec::new();
+                for (sequence, phase, at) in [(1, PenPhase::Down, 32.), (2, PenPhase::Move, (32. + x) / 2.), (3, PenPhase::Up, x)] {
+                    stroke.push(crate::test_support::event(sequence, phase, at), &mut live);
+                }
+                assert_eq!(stroke.finished_replay().is_some(), replays, "{preset:?} {taper:?} over {x}");
             }
-            assert_eq!(stroke.finished_replay().is_some(), replays, "{taper:?} over {x}");
         }
     }
 

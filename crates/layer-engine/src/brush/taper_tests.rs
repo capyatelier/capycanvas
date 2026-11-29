@@ -9,6 +9,16 @@ const MATERIALS: [DefaultBrushPreset; 5] = [
     DefaultBrushPreset::TransparentGlaze,
 ];
 
+const DRY: [DefaultBrushPreset; 7] = [
+    DefaultBrushPreset::Pencil,
+    DefaultBrushPreset::PointyPencil,
+    DefaultBrushPreset::ShadingPencil,
+    DefaultBrushPreset::Charcoal,
+    DefaultBrushPreset::Crayon,
+    DefaultBrushPreset::Chalk,
+    DefaultBrushPreset::PastelBlock,
+];
+
 const INK: [DefaultBrushPreset; 9] = [
     DefaultBrushPreset::GPen,
     DefaultBrushPreset::Monoline,
@@ -67,14 +77,18 @@ fn full(dab: &Dab) -> bool {
 }
 
 #[test]
-fn only_uniform_contact_brushes_without_dry_media_taper() {
+fn only_uniform_contact_and_dry_flow_brushes_taper() {
     for preset in layer_core::DefaultBrushPreset::ALL {
         let mut brush = layer_core::default_brush(preset);
         brush.taper = taper(TaperMode::Fixed, [2., 2.]);
-        assert_eq!(tapers(&brush), INK.contains(&preset) || MATERIALS.contains(&preset), "{preset:?}");
+        assert_eq!(tapers(&brush), INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset), "{preset:?}");
         brush.taper.mode = TaperMode::Off;
         assert!(!tapers(&brush), "{preset:?}");
     }
+    let mut uniform_dry = layer_core::default_brush(DefaultBrushPreset::Pencil);
+    uniform_dry.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+    uniform_dry.taper = taper(TaperMode::Fixed, [2., 2.]);
+    assert!(!tapers(&uniform_dry), "Uniform dry brushes stay excluded");
     let mut brush = pen(taper(TaperMode::Proportional, [0., 0.]));
     assert!(!tapers(&brush), "zero lengths are Off");
     brush.taper.proportional_shares = [0., 0.2];
@@ -695,4 +709,75 @@ fn the_preview_does_not_grow_with_the_held_length() {
     let held = [18f32, 100.].map(|diameter| (10. * diameter / 2.) as usize);
     assert!(held[1] >= 5 * held[0], "{held:?}");
     assert!(drawn[1] <= 2 * drawn[0], "{drawn:?} preview dabs for {held:?} held contacts");
+}
+
+#[test]
+fn dry_taper_shapes_width_tone_completions_floors_and_body_matches_off() {
+    for preset in DRY {
+        let mut off = layer_core::default_brush(preset);
+        off.stabilization.strength = 0.;
+        let mut on = off.clone();
+        on.taper = taper(TaperMode::Fixed, [5., 5.]);
+        let zone = 5. * off.diameter;
+        let step = off.reference_diameter();
+        let len = 2. * zone + 5. * step;
+        let points = line(len, |_| 1.);
+        let off_dabs = draw(&off, points.clone());
+        let on_dabs = draw(&on, points);
+        let body: Vec<_> = on_dabs.iter().filter(|d| !d.is_completion()).collect();
+        let caps: Vec<_> = on_dabs.iter().filter(|d| d.is_completion()).collect();
+        assert_eq!(caps.len(), 2, "{preset:?}: start and end caps");
+        let off_body: Vec<_> = off_dabs.iter().filter(|d| !d.is_completion()).collect();
+        let middle = body[body.len() / 2];
+        let off_middle = off_body[off_body.len() / 2];
+        assert_eq!(middle.contact[1..], off_middle.contact[1..], "{preset:?}: relief kept");
+        let floor = off.mappings[0].output_bias;
+        let full_r = middle.radii[0];
+        assert!((body.last().unwrap().radii[0] - full_r * floor).abs() <= 0.05 * full_r + 0.05, "{preset:?}: floor");
+        assert!(body.last().unwrap().contact[0] <= 0.05 * off.flow, "{preset:?}: end tone fades");
+        assert!(body[0].contact[0] < middle.contact[0] * 0.5, "{preset:?}: start tone fades");
+        assert_eq!(caps.last().unwrap().radii, body.last().unwrap().radii, "{preset:?}: end cap matches tip");
+
+        let short_two = vec![crate::test_support::point(0., 0., 1., 0), crate::test_support::point(zone * 2., 0., 1., 16_000)];
+        let two_dabs = draw(&on, short_two);
+        let two_body = two_dabs.iter().filter(|d| !d.is_completion()).count();
+        assert!(two_body >= 25, "{preset:?}: tone-bounded insertions ({two_body})");
+
+        let margin = zone + step;
+        let interior = |dabs: &[Dab]| dabs.iter().copied().filter(|d| d.center.x >= margin && d.center.x <= len - margin).collect::<Vec<_>>();
+        let on_mid = interior(&on_dabs);
+        let off_mid = interior(&off_dabs);
+        assert!(!on_mid.is_empty(), "{preset:?}: has interior body");
+        assert_eq!(on_mid, off_mid, "{preset:?}: body outside taper zones equals Off");
+    }
+
+    let mut bent_off = layer_core::default_brush(DefaultBrushPreset::Charcoal);
+    bent_off.stabilization.strength = 0.;
+    let mut bent_on = bent_off.clone();
+    bent_on.taper = taper(TaperMode::Fixed, [3., 3.]);
+    let mut bend = line(300., |_| 1.);
+    for i in 1..=150 {
+        bend.push(crate::test_support::point(300., i as f32 * 2., 1., (150 + i) * 4_000));
+    }
+    let corner_caps = |b: &BrushSnapshot| draw(b, bend.clone()).into_iter().filter(|d| d.is_completion() && (d.center.x - 300.).hypot(d.center.y) < 1.).collect::<Vec<_>>();
+    let (off_c, on_c) = (corner_caps(&bent_off), corner_caps(&bent_on));
+    assert!(!off_c.is_empty() && on_c == off_c, "body corner cap equals Off bit for bit");
+
+    let mut wide = layer_core::default_brush(DefaultBrushPreset::PointyPencil);
+    wide.diameter = 512.;
+    wide.stabilization.strength = 0.;
+    wide.taper = taper(TaperMode::Fixed, [5., 5.]);
+    let plan = TaperPlan::new(&wide).unwrap();
+    assert_eq!(plan.full_width, 512.);
+    let mut generator = DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke(StrokeId(9), &wide);
+    generator.begin_taper(&wide);
+    let mut held = HeldStroke::default();
+    let mut dabs = Vec::new();
+    for i in 0..4 {
+        let p = StrokePoint { tilt: [layer_core::BrushDryMedia::SIDE_TILT_RADIANS, 0.], ..crate::test_support::point(i as f32 * 40., 0., 1., i * 5_000) };
+        generator.append(p, &wide, &mut dabs);
+        held.stage(&mut generator, dabs.drain(..), i + 1);
+    }
+    assert!(!held.capped(), "side-tilted 512 px dry contact does not cap immediately");
 }

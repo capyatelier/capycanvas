@@ -314,16 +314,18 @@ pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
     })
 }
 
-fn pen(preset: u32) -> bool {
-    crate::tools::group_presets(crate::ToolGroup::Pen).any(|pen| pen == preset)
+fn tapering_group(preset: u32) -> bool {
+    [crate::ToolGroup::Pen, crate::ToolGroup::Pencil, crate::ToolGroup::Pastel]
+        .into_iter()
+        .any(|group| crate::tools::group_presets(group).any(|id| id == preset))
 }
 
 pub(crate) fn taper_visible(preset: u32, brush: &BrushSnapshot) -> bool {
-    pen(preset) && can_taper(brush)
+    tapering_group(preset) && can_taper(brush)
 }
 
 pub(crate) fn reads(preset: u32, id: &str) -> bool {
-    pen(preset) || id != TAPER && !shapes_taper(id)
+    tapering_group(preset) || id != TAPER && !shapes_taper(id)
 }
 
 const TAPER_START: &str = "taper_start";
@@ -354,7 +356,7 @@ pub(crate) const TAPER: &str = "taper";
 pub(crate) const TAPER_COMMANDS: [crate::CommandId; 4] =
     [crate::CommandId::TaperAuto, crate::CommandId::TaperOff, crate::CommandId::TaperFixed, crate::CommandId::TaperProportional];
 const TAPER_MODES: [TaperMode; 4] = [TaperMode::Auto, TaperMode::Off, TaperMode::Fixed, TaperMode::Proportional];
-pub(crate) const NOT_TAPERING: &str = "Choose a pen first";
+pub(crate) const NOT_TAPERING: &str = "Choose a brush that tapers first";
 
 pub(crate) fn taper(command: crate::CommandId) -> Option<TaperMode> {
     TAPER_COMMANDS.iter().position(|&taper| taper == command).map(|index| TAPER_MODES[index])
@@ -934,13 +936,14 @@ mod tests {
     }
 
     #[test]
-    fn taper_controls_appear_only_for_pens_that_can_taper() {
+    fn taper_controls_appear_only_for_pen_pencil_and_pastel_presets_that_can_taper() {
         let english = Localizer::shared(UiLanguage::English);
-        let mut pens = 0;
+        let mut tapering = 0;
         for choice in crate::brush_catalog() {
             let mut brush = default_brush(crate::preset(choice.id).unwrap());
-            let shown = choice.group == crate::ToolGroup::Pen && can_taper(&brush);
-            pens += usize::from(shown);
+            let shown = matches!(choice.group, crate::ToolGroup::Pen | crate::ToolGroup::Pencil | crate::ToolGroup::Pastel)
+                && can_taper(&brush);
+            tapering += usize::from(shown);
             for mode in TAPER_MODES {
                 brush.taper.mode = mode;
                 let ids = controls(choice.id, &brush, &english).into_iter().map(|c| c.id).filter(|id| id.starts_with("taper_")).count();
@@ -948,7 +951,7 @@ mod tests {
                 assert_eq!(value(choice.id, &brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert!(pens > 0);
+        assert_eq!(tapering, 17);
     }
 
     #[test]

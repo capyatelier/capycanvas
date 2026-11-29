@@ -347,10 +347,10 @@ impl DabGenerator {
         prepared: Option<LiftPreview>,
         start: usize,
         output: &mut Vec<Dab>,
-        main: impl FnOnce(&mut Self, &mut Vec<Dab>) -> R,
+        main: impl FnOnce(&mut Self, bool, &mut Vec<Dab>) -> R,
     ) -> R {
         if !has_completions(brush) {
-            return main(&mut self.preview(), output);
+            return main(&mut self.preview(), false, output);
         }
         let LiftPreview {
             generator: mut tip,
@@ -362,6 +362,25 @@ impl DabGenerator {
             tip.freeze_at(now, brush);
         }
         let frozen = tip.frozen();
+        if self.taper.is_some() {
+            if frozen {
+                tip.finish_lift(brush, &mut lift);
+                output.truncate(start);
+                output.extend(lift);
+                return main(&mut tip, true, output);
+            }
+            let mut main_tip = self.preview();
+            if self.opening()
+                && let Some(rest) = self.rest
+            {
+                let opening = main_tip.imprint(rest.pose, brush);
+                main_tip.last_contact = Some(opening.dab);
+                main_tip.evaluation.last = Some(rest.pose);
+                output.push(opening.dab);
+                main_tip.record_contact(opening.pose, opening.variant, opening.index, 0, 1);
+            }
+            return main(&mut main_tip, false, output);
+        }
         tip.finish_lift(brush, &mut lift);
         if frozen {
             output.truncate(start);
@@ -372,10 +391,10 @@ impl DabGenerator {
         if self.opening()
             && let Some(rest) = self.rest
         {
-            main_tip.last_contact = Some(main_tip.imprint(rest.pose, brush));
+            main_tip.last_contact = Some(main_tip.imprint(rest.pose, brush).dab);
             main_tip.evaluation.last = Some(rest.pose);
         }
-        let source = main(&mut main_tip, output);
+        let source = main(&mut main_tip, false, output);
         Self::compose_preview(lift, output, start);
         source
     }
@@ -415,7 +434,7 @@ impl DabGenerator {
     pub fn reset_for_replay(&mut self, stroke: &Stroke) {
         self.reset_for_stroke(stroke.id, &stroke.brush);
         self.barrel_twist = stroke.barrel_twist;
-        self.taper = TaperPlan::new(&stroke.brush);
+        self.begin_taper(&stroke.brush);
     }
 
     pub fn append(
@@ -594,10 +613,13 @@ impl DabGenerator {
             self.rest = None;
             if self.opening() {
                 let opening = self.imprint(rest.pose, brush);
-                self.last_contact = Some(opening);
+                self.last_contact = Some(opening.dab);
                 self.evaluation.last = Some(rest.pose);
-                if let Some(path) = &mut self.dry_completion {
-                    path.replace_opening(opening);
+                if self.taper.is_some() {
+                    output.push(opening.dab);
+                    self.record_contact(opening.pose, opening.variant, opening.index, 0, 1);
+                } else if let Some(path) = &mut self.dry_completion {
+                    path.replace_opening(opening.dab);
                 }
             }
         } else if self.last.is_none() {
@@ -1162,8 +1184,9 @@ impl DabGenerator {
         let charge = brush.wet_mix.charge
             * (-brush.wet_mix.charge_depletion * point.stroke_distance / diameter.max(0.01)).exp();
         let strength = brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0);
+        let shaped_pressure = transfer.map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |pressure| pressure));
         let (flow, pressure) = if let Some(contact) = brush.contact.filter(|c| c.dry.is_some()) {
-            (1., (point.point.pressure * contact.pressure_gain).clamp(0., 1.) * strength)
+            (1., (shaped_pressure * contact.pressure_gain).clamp(0., 1.) * strength)
         } else {
             (strength, point.point.pressure)
         };
@@ -1198,7 +1221,7 @@ impl DabGenerator {
                 ],
                 previous: [0.0; 4],
                 contact: dry_relief.map_or([
-                    transfer.map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |pressure| pressure)),
+                    shaped_pressure,
                     contact_tilt,
                     point.stroke_distance / brush.diameter.max(0.01),
                     (self.stroke_seed & 65535) as f32,
@@ -1280,7 +1303,7 @@ impl DabGenerator {
             return;
         }
         if brush.contact.is_some_and(|c| c.dry.is_some()) {
-            self.emit_dry(evaluated.dab, has_completions(brush), output, damage);
+            self.emit_dry(evaluated, has_completions(brush), output, damage);
             return;
         }
         let maximum = brush.shape.count.max(1);
@@ -1302,21 +1325,26 @@ impl DabGenerator {
             self.last_contact = Some(dab);
             output.push(dab);
         }
-        if self.taper.is_some() {
-            let interval = self.interval_peak.max(evaluated.pose.point.pressure);
-            self.prefix_peak = self.prefix_peak.max(interval);
-            self.records.push(ContactRecord {
-                pose: evaluated.pose,
-                variant: evaluated.variant,
-                index: evaluated.index,
-                copy_seed,
-                copies: count,
-                interval,
-                peak: self.prefix_peak,
-                reach: 0.,
-            });
-            self.interval_peak = 0.;
+        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
+    }
+
+    fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8) {
+        if self.taper.is_none() {
+            return;
         }
+        let interval = self.interval_peak.max(pose.point.pressure);
+        self.prefix_peak = self.prefix_peak.max(interval);
+        self.records.push(ContactRecord {
+            pose,
+            variant,
+            index,
+            copy_seed,
+            copies,
+            interval,
+            peak: self.prefix_peak,
+            reach: 0.,
+        });
+        self.interval_peak = 0.;
     }
 
     fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> Dab {
@@ -1370,11 +1398,12 @@ impl DabGenerator {
 
     fn emit_dry(
         &mut self,
-        mut dab: Dab,
+        evaluated: EvaluatedDab,
         completions: bool,
         output: &mut Vec<Dab>,
         damage: &mut Rect,
     ) {
+        let mut dab = evaluated.dab;
         let opening = self.last_contact.is_none();
         connect_contact(self.last_contact, &mut dab);
         self.last_contact = Some(dab);
@@ -1393,6 +1422,7 @@ impl DabGenerator {
                 } else {
                     include_dab(damage, dab);
                     output.push(dab);
+                    self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1);
                 }
             }
             for dab in ending {
@@ -1415,13 +1445,13 @@ impl DabGenerator {
         radii[0].min(radii[1])
     }
 
-    fn anchor_contact(&self, anchor: &Anchor, brush: &BrushSnapshot) -> Dab {
+    fn anchor_contact(&self, anchor: &Anchor, brush: &BrushSnapshot) -> EvaluatedDab {
         let mut evaluation = self.evaluation;
-        self.evaluate_variant(&mut evaluation, anchor.pose, brush, anchor.variant, self.dab_index, None).dab
+        self.evaluate_variant(&mut evaluation, anchor.pose, brush, anchor.variant, self.dab_index, None)
     }
 
-    fn imprint(&self, pose: DynamicPoint, brush: &BrushSnapshot) -> Dab {
-        let mut dab = self.anchor_contact(
+    fn imprint(&self, pose: DynamicPoint, brush: &BrushSnapshot) -> EvaluatedDab {
+        let mut evaluated = self.anchor_contact(
             &Anchor {
                 pose,
                 variant: random_variant(self.rng),
@@ -1429,10 +1459,10 @@ impl DabGenerator {
             },
             brush,
         );
-        dab.motion = [0.; 2];
-        dab.previous = [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]];
-        dab.previous_contact = dab.contact;
-        dab
+        evaluated.dab.motion = [0.; 2];
+        evaluated.dab.previous = [evaluated.dab.radii[0], evaluated.dab.radii[1], evaluated.dab.rotation[0], evaluated.dab.rotation[1]];
+        evaluated.dab.previous_contact = evaluated.dab.contact;
+        evaluated
     }
 
     pub(crate) fn finish_lift(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -1440,11 +1470,14 @@ impl DabGenerator {
         let rest = self.rest.take();
         if self.opening() {
             if let Some(rest) = rest {
-                let dab = self.imprint(rest.pose, brush);
-                include_dab(&mut damage, dab);
-                output.push(dab);
+                let tap = self.imprint(rest.pose, brush);
+                include_dab(&mut damage, tap.dab);
+                output.push(tap.dab);
+                self.record_contact(tap.pose, tap.variant, tap.index, 0, 1);
             }
-            self.dry_completion = Some(Default::default());
+            if self.taper.is_none() {
+                self.dry_completion = Some(Default::default());
+            }
             return damage;
         }
         let Some(mut anchor) = self.anchor.clone() else {
@@ -1468,9 +1501,13 @@ impl DabGenerator {
             }
         }
         let end = self.anchor_contact(&anchor, brush);
+        let end_dab = end.dab;
         self.emit_dry(end, true, output, &mut damage);
+        if self.taper.is_some() {
+            self.last = Some(anchor.pose);
+        }
         if let Some(path) = &mut self.dry_completion {
-            for dab in path.finish_with(end) {
+            for dab in path.finish_with(end_dab) {
                 include_dab(&mut damage, dab);
                 output.push(dab);
             }

@@ -2440,6 +2440,26 @@ fn taper_arcs_preview_a_fitted_tapered_line_while_dabs_keep_canvas_scale() {
 }
 
 #[test]
+fn dry_taper_arc_previews_fitted_line() {
+    let mut s = desk();
+    let id = take(&mut s, brush(DefaultBrushPreset::Pencil), FAR);
+    tap(&mut s, id);
+    tap(&mut s, id);
+    s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
+    s.dispatch(UiAction::SetBrushSize { value: 14. }).unwrap();
+    act(&mut s, BubbleAction::ToggleRingSetting { brush: DefaultBrushPreset::Pencil as u32, setting: "taper_start".into() }).unwrap();
+    let ring = view(&s, id).rings.into_iter().find(|r| r.setting == "taper_start").unwrap();
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Down, position: ring.arc.point(0.4) }).unwrap();
+    let (size, key, line) = (view(&s, id).stamp.unwrap().size, s.preview_key(), s.stamp_request().unwrap().0);
+    act(&mut s, BubbleAction::Ring { id, phase: ContactPhase::Up, position: ring.arc.point(0.4) }).unwrap();
+    assert_eq!((size, key.0), (TAPER_STAMP, crate::toolbar_preview::StampPurpose::Taper));
+    let body: Vec<_> = line.dabs.iter().filter(|d| !d.is_completion()).collect();
+    let width = |dab: &layer_render::Dab| dab.radii[0].min(dab.radii[1]);
+    let middle = width(body[body.len() / 2]);
+    assert!(width(body[0]) < middle && width(body.last().unwrap()) < middle);
+}
+
+#[test]
 fn taper_arc_stamps_follow_the_latest_value_one_request_at_a_time() {
     let mut s = session_with(StampRecorder::default(), Platform::Gtk);
     s.set_viewport(VIEW, [1200, 900]).unwrap();

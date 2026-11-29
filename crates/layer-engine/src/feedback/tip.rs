@@ -62,9 +62,9 @@ impl PreviewTip {
             lift,
             start,
             output,
-            |tip, output| {
+            |tip, frozen, output| {
                 self.real = None;
-                let source = self.build_main(generator, tip, &input, start, output);
+                let source = if frozen { None } else { self.build_main(generator, tip, &input, start, output) };
                 if let Some(held) = input.held {
                     held.present(tip, input.brush, input.transform[0].hypot(input.transform[1]), self.real.take(), start, output);
                 }
