@@ -80,8 +80,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         super.didMoveToWindow()
         guard window !== attached else { return }
         detach(); attached = window
-        let phoneContacts = PhoneBarContacts(marker: self)
-        self.phoneContacts = phoneContacts; attached?.addGestureRecognizer(phoneContacts)
+        attachPhoneContacts()
         if let layer = model?.layerTouchModel {
             let recognizer = LayerTouchRecognizer(marker: self, model: layer)
             layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
@@ -113,12 +112,17 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
             let recognizer = LayerTouchRecognizer(marker: self, model: layer)
             layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
         }
-        updateViewport(); attachEdges(); attachBubbles()
+        updateViewport(); attachPhoneContacts(); attachEdges(); attachBubbles()
         if let workspace = model as? WorkspaceReorderInteraction {
             workspace.updatePhone()
             if !workspace.enabled { workspace.phone.cancel() }
         }
         if isFirstResponder, model?.bubbleInput?.acceptsIntensityKeys != true { releaseKeyboard() }
+    }
+    private func attachPhoneContacts() {
+        guard phoneContacts == nil, let attached, phoneInput != nil else { return }
+        let phoneContacts = PhoneBarContacts(marker: self)
+        self.phoneContacts = phoneContacts; attached.addGestureRecognizer(phoneContacts)
     }
     private func attachEdges() {
         guard edge == nil, let attached, let workspace = model as? WorkspaceReorderInteraction else { return }
@@ -309,9 +313,13 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         }
         return nil
     }
-    @discardableResult fileprivate func beginPhone(_ incoming: UITouch) -> Bool {
+    fileprivate func updatePhone() -> Bool {
         guard let workspace = model as? WorkspaceReorderInteraction else { return false }
         workspace.updatePhone()
+        return workspace.phone.pointerDown || !workspace.phone.layout.isNull
+    }
+    @discardableResult fileprivate func beginPhone(_ incoming: UITouch) -> Bool {
+        guard updatePhone(), let workspace = model as? WorkspaceReorderInteraction else { return false }
         if workspace.phone.pointerDown {
             if phoneTouch === incoming { return true }
             workspace.phone.cancel(); return false
@@ -355,6 +363,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
             guard touch == nil || touch?.phase == .ended || touch?.phase == .cancelled || model.contact.target == nil else { cancel(); return false }
             updateViewport()
             let point = incoming.location(in: self)
+            if incoming.type == .pencil, incoming.view is CanvasView { model.beginContact(at: point); return false }
             guard let target = model.source(at: point) else { return false }
             let device: ReorderDevice = incoming.type == .pencil ? .pen : incoming.type == .indirectPointer ? .mouse : .touch
             model.contact.prepare(target, device: device, origin: point,
@@ -491,15 +500,16 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
     }
 }
 
-private final class PhoneBarContacts: UIGestureRecognizer {
+private final class PhoneBarContacts: UIGestureRecognizer, UIGestureRecognizerDelegate {
     private weak var marker: ReorderInputView?
     init(marker: ReorderInputView) {
         self.marker = marker
         super.init(target: nil, action: nil)
-        cancelsTouchesInView = false; delaysTouchesBegan = false; delaysTouchesEnded = false
+        delegate = self; cancelsTouchesInView = false; delaysTouchesBegan = false; delaysTouchesEnded = false
         requiresExclusiveTouchType = false
         allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
     }
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { marker?.updatePhone() == true }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard !event.buttonMask.contains(.secondary) else { return }
         for touch in touches { marker?.beginPhone(touch) }
@@ -578,7 +588,7 @@ final class EdgeReachRecognizer: UIGestureRecognizer {
         return candidate(at: touch.location(in: marker), hitView: touch.view, device: device)
     }
     fileprivate func candidate(at point: CGPoint, hitView: UIView?, device: ReorderDevice) -> EdgeReachCandidate? {
-        guard let marker, let interaction, let edgeReach = interaction.edgeReach else { return nil }
+        guard device == .touch || !(hitView is CanvasView), let marker, let interaction, let edgeReach = interaction.edgeReach else { return nil }
         guard marker.bounds.contains(point), interaction.enabled else { return nil }
         var node = hitView
         var canvas = false

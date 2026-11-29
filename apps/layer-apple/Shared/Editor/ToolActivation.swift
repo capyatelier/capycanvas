@@ -59,43 +59,75 @@ private struct ToolPointerInput: UIViewRepresentable {
     func updateUIView(_ view: ObserverView, context: Context) {}
     static func dismantleUIView(_ view: ObserverView, coordinator: ()) { view.detach() }
     final class ObserverView: UIView {
-        let observer = Pointer()
-        private weak var attached: UIWindow?
-        override init(frame: CGRect) {
-            super.init(frame: frame); isUserInteractionEnabled = false
-            observer.coordinates = self; observer.cancelsTouchesInView = false
-            observer.delaysTouchesBegan = false; observer.delaysTouchesEnded = false
-            observer.requiresExclusiveTouchType = false
-            observer.allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
-        }
+        private weak var pointer: Pointer?
+        override init(frame: CGRect) { super.init(frame: frame); isUserInteractionEnabled = false }
         required init?(coder: NSCoder) { fatalError("Use init(frame:)") }
         override func didMoveToWindow() {
-            super.didMoveToWindow(); detach(); attached = window; attached?.addGestureRecognizer(observer)
+            super.didMoveToWindow(); detach(); pointer = window.map(Pointer.observer(in:)); pointer?.markers.add(self)
         }
-        func detach() { observer.retire(); attached?.removeGestureRecognizer(observer); attached = nil }
+        func detach() { pointer?.retire(self); pointer = nil }
     }
-    final class Pointer: UIGestureRecognizer {
-        weak var coordinates: UIView?
-        private weak var touch: UITouch?
-        private var token: UUID?
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard let coordinates, let native = touches.first, native.window === coordinates.window,
-                coordinates.bounds.contains(native.location(in: coordinates)), event.buttonMask.isEmpty || event.buttonMask.contains(.primary) else { return }
-            retire(); touch = native; let token = UUID(); self.token = token
-            ToolActivation.pointer = (native.type == .pencil ? "pen" : native.type == .indirectPointer ? "mouse" : "touch", native.timestamp, token)
+    final class Pointer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+        private static var observerKey: UInt8 = 0
+        private struct Owner {
+            weak var touch: UITouch?
+            weak var marker: ObserverView?
+            let token: UUID
         }
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-            guard let touch, touches.contains(touch), let token else { return }
-            self.touch = nil
-            DispatchQueue.main.async {
-                if ToolActivation.pointer?.token == token { ToolActivation.pointer = nil }
+        fileprivate let markers = NSHashTable<ObserverView>.weakObjects()
+        private var owners: [Owner] = []
+        static func observer(in window: UIWindow) -> Pointer {
+            if let pointer = objc_getAssociatedObject(window, &observerKey) as? Pointer { return pointer }
+            let pointer = Pointer(target: nil, action: nil)
+            pointer.delegate = pointer; pointer.cancelsTouchesInView = false
+            pointer.delaysTouchesBegan = false; pointer.delaysTouchesEnded = false
+            pointer.requiresExclusiveTouchType = false
+            pointer.allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
+            window.addGestureRecognizer(pointer)
+            objc_setAssociatedObject(window, &observerKey, pointer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+            return pointer
+        }
+        private func marker(for touch: UITouch) -> ObserverView? {
+            markers.allObjects.first { $0.window === touch.window && $0.bounds.contains(touch.location(in: $0)) }
+        }
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { marker(for: touch) != nil }
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            guard event.buttonMask.isEmpty || event.buttonMask.contains(.primary) else { return }
+            for touch in touches {
+                guard let marker = marker(for: touch) else { continue }
+                let token = UUID()
+                owners.append(Owner(touch: touch, marker: marker, token: token))
+                ToolActivation.pointer = (touch.type == .pencil ? "pen" : touch.type == .indirectPointer ? "mouse" : "touch", touch.timestamp, token)
             }
         }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { if let touch, touches.contains(touch) { retire() } }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+            for index in owners.indices where owners[index].touch.map({ touches.contains($0) }) == true {
+                owners[index].touch = nil
+                let token = owners[index].token
+                DispatchQueue.main.async { [weak self] in
+                    if ToolActivation.pointer?.token == token { ToolActivation.pointer = nil }
+                    self?.owners.removeAll { $0.token == token }
+                }
+            }
+        }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+            retire { $0.touch.map({ touches.contains($0) }) == true }
+        }
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) { ToolActivation.pointer = nil }
         override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
         override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
-        func retire() { if ToolActivation.pointer?.token == token { ToolActivation.pointer = nil }; touch = nil; token = nil }
+        fileprivate func retire(_ marker: ObserverView) {
+            markers.remove(marker)
+            let last = markers.allObjects.isEmpty
+            retire { last || $0.marker === marker }
+            guard last, let window = view else { return }
+            window.removeGestureRecognizer(self)
+            objc_setAssociatedObject(window, &Self.observerKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        }
+        private func retire(where matches: (Owner) -> Bool) {
+            for owner in owners where matches(owner) && ToolActivation.pointer?.token == owner.token { ToolActivation.pointer = nil }
+            owners.removeAll(where: matches)
+        }
     }
 }
 #endif

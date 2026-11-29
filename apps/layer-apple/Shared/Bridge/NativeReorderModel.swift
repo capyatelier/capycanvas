@@ -168,6 +168,7 @@ struct EdgeReachState: Equatable {
     var edgeReach: EdgeReachCoordinator? { get }
     func edgeReachSource(at point: CGPoint, device: ReorderDevice) -> EdgeReachSource?
     func source(at point: CGPoint) -> ReorderTarget?
+    func beginContact(at point: CGPoint)
     func acceptsContext(at point: CGPoint) -> Bool
     func context(at point: CGPoint)
     func recognizeHold()
@@ -205,6 +206,7 @@ extension NativeReorderModel {
     var layerTouchModel: (any NativeLayerTouchModel)? { nil }
     var edgeReach: EdgeReachCoordinator? { nil }
     func edgeReachSource(at point: CGPoint, device: ReorderDevice) -> EdgeReachSource? { nil }
+    func beginContact(at point: CGPoint) {}
     func cancelReorder() { cancel() }
     var swiping: Bool { false }
     func beginSwipe(at point: CGPoint) -> Bool { false }

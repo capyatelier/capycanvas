@@ -57,29 +57,36 @@ private final class SuppliedTouch: UITouch {
             guard actions == expected else { throw Failure(description: "\(message): \(actions)") }
             actions.removeAll()
         }
+        func require(_ value: Bool, _ message: String) throws { if !value { throw Failure(description: message) } }
+        func admitted(_ touch: UITouch) -> Bool { recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch) ?? true }
+        var tracked = Set<UITouch>()
+        func begin(_ touch: UITouch) { if admitted(touch) { tracked.insert(touch); recognizer.touchesBegan([touch], with: UIEvent()) } }
+        func end(_ touch: UITouch, cancelled: Bool = false) {
+            guard tracked.remove(touch) != nil else { return }
+            if cancelled { recognizer.touchesCancelled([touch], with: UIEvent()) } else { recognizer.touchesEnded([touch], with: UIEvent()) }
+        }
         let pen = SuppliedTouch(canvas, at: CGPoint(x: 100, y: 100))
-        recognizer.touchesBegan([pen], with: UIEvent())
-        recognizer.touchesEnded([pen], with: UIEvent())
+        try require(!admitted(pen), "The window chrome observer refuses a canvas contact at admission")
+        begin(pen); end(pen)
         try await settle(); recognizer.reset()
         try expect([], "A canvas lift must not refresh chrome")
         let cancelled = SuppliedTouch(canvas, at: CGPoint(x: 100, y: 100))
-        recognizer.touchesBegan([cancelled], with: UIEvent())
-        recognizer.touchesCancelled([cancelled], with: UIEvent())
+        begin(cancelled); end(cancelled, cancelled: true)
         try await settle(); recognizer.reset()
         try expect([], "A cancelled canvas contact must not refresh chrome")
         let header = SuppliedTouch(chrome, at: CGPoint(x: 100, y: 40))
-        recognizer.touchesBegan([header], with: UIEvent())
+        try require(admitted(header), "The window chrome observer admits a chrome contact")
+        begin(header)
         let lift = SuppliedTouch(canvas, at: CGPoint(x: 100, y: 100))
-        recognizer.touchesBegan([lift], with: UIEvent())
-        recognizer.touchesEnded([lift], with: UIEvent())
+        begin(lift); end(lift)
         try await settle()
         try expect(["begin:true"], "A canvas lift must keep a held chrome contact")
         header.point = CGPoint(x: 100, y: 360)
-        recognizer.touchesEnded([header], with: UIEvent())
+        end(header)
         try await settle(); recognizer.reset()
         try expect(["end:false"], "A chrome contact released over the canvas must end once")
         let held = SuppliedTouch(chrome, at: CGPoint(x: 100, y: 40))
-        recognizer.touchesBegan([held], with: UIEvent())
+        begin(held)
         recognizer.reset()
         try expect(["begin:true", "end:false"], "Resetting a held chrome contact must end it")
     }

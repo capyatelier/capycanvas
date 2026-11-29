@@ -59,6 +59,10 @@ extension CanvasView: UIPencilInteractionDelegate {
     }
 }
 
+extension CanvasView: UIScribbleInteractionDelegate {
+    func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool { false }
+}
+
 struct PickerHold {
     let key: ObjectIdentifier
     let start: CGPoint
@@ -132,7 +136,7 @@ extension CanvasView {
                 if phase >= 3 { ignoredContacts.remove(key) }
                 continue
             }
-            if phase == 2, window?.gestureRecognizers?.contains(where: {
+            if phase == 2, touch.type == .direct, window?.gestureRecognizers?.contains(where: {
                 ($0 as? EdgeReachRecognizer)?.defersMotion(for: touch) == true
             }) == true {
                 cancelPickerHold()

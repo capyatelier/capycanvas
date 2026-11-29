@@ -77,6 +77,7 @@ final class CanvasView: UIView {
         let pointer = UIPointerInteraction(delegate: self)
         addInteraction(pointer)
         addInteraction(UIPencilInteraction(delegate: self))
+        addInteraction(UIScribbleInteraction(delegate: self))
         installIndirectGestures()
         updateAccessibility()
         frames.canPresent = { [weak self] in self?.sceneActive == true && self?.window != nil }

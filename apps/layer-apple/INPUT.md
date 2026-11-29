@@ -109,7 +109,7 @@ iPad canvas repeats a held non-modifier key itself after 0.4 s and then every
 0.1 s while it keeps key focus; release, a modifier change, focus loss and scene
 deactivation stop the repeat. Shared Rust decides which actions accept repeats. The canvas opts out
 of the system's three-finger editing gestures, so finger taps reach the shared
-touch gestures.
+touch gestures, and of Scribble, so Pencil strokes on it always draw.
 
 In Zen mode, iPad defers top and bottom system gestures so shared edge peek
 receives the first inward swipe.

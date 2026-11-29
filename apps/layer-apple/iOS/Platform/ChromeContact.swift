@@ -20,7 +20,7 @@ private final class EditorContactView: UIView {
     private var focus: NSObjectProtocol?
     override init(frame: CGRect) {
         super.init(frame: frame)
-        isUserInteractionEnabled = false; observer.coordinates = self
+        isUserInteractionEnabled = false; observer.coordinates = self; observer.delegate = observer
         observer.cancelsTouchesInView = false; observer.delaysTouchesBegan = false; observer.delaysTouchesEnded = false
         observer.requiresExclusiveTouchType = false
         observer.allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
@@ -42,14 +42,14 @@ private final class EditorContactView: UIView {
     }
 }
 
-private final class ChromeContacts: UIGestureRecognizer {
+private final class ChromeContacts: UIGestureRecognizer, UIGestureRecognizerDelegate {
     var action: (CGPoint?, Bool) -> Bool = { _, _ in false }
     weak var coordinates: UIView?
     private var held = [ObjectIdentifier:UUID]()
-    private static func chrome(_ touch: UITouch) -> Bool { !(touch.view is CanvasView) }
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { !(touch.view is CanvasView) }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let coordinates else { return }
-        for touch in touches where Self.chrome(touch) {
+        for touch in touches {
             let point = touch.location(in: coordinates)
             guard touch.window === coordinates.window, coordinates.bounds.contains(point) else { continue }
             if action(point, true) { held[ObjectIdentifier(touch)] = UUID() }
@@ -57,17 +57,16 @@ private final class ChromeContacts: UIGestureRecognizer {
     }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
         let retired = held.filter { key, _ in touches.contains { ObjectIdentifier($0) == key } }
-        let chrome = touches.contains(where: Self.chrome)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             for (key, owner) in retired where self.held[key] == owner { self.held.removeValue(forKey: key) }
-            if chrome { _ = self.action(nil, !self.held.isEmpty) }
+            _ = self.action(nil, !self.held.isEmpty)
             if self.held.isEmpty && self.numberOfTouches == 0 { self.state = .failed }
         }
     }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         for touch in touches { held.removeValue(forKey: ObjectIdentifier(touch)) }
-        if touches.contains(where: Self.chrome) { _ = action(nil, !held.isEmpty) }
+        _ = action(nil, !held.isEmpty)
         if event.allTouches?.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) == true { state = .failed }
     }
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }

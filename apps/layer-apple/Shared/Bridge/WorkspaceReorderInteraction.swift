@@ -64,13 +64,16 @@ import SwiftUI
             menu = result
         }
     }
+    func beginContact(at point: CGPoint) {
+        if menu.isNull || !enabled || !viewport.contains(point) { closeMenu() }
+    }
     func source(at point: CGPoint) -> ReorderTarget? {
-        guard enabled, viewport.contains(point) else { closeMenu(); return nil }
         // A new contact belongs to the menu or its dismissal backdrop. In
         // particular, a Pencil dismissal must never fall through into paint.
-        if !menu.isNull { return nil }
-        closeMenu()
-        guard let workspace, let (id, source) = workspace.hitSource(at: point), source.surface != .control,
+        let open = !menu.isNull
+        beginContact(at: point)
+        guard !open, enabled, viewport.contains(point),
+              let workspace, let (id, source) = workspace.hitSource(at: point), source.surface != .control,
               let item = try? JSON.decode(source.item) else { return nil }
         let select = tabSelection(item: item, at: point, workspace: workspace, store: store)
         return ReorderTarget(id: id, surface: source.surface, canDrag: source.canDrag,

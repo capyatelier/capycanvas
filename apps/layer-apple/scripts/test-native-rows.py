@@ -12,8 +12,8 @@ import uuid
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simulator", help="Booted iPad simulator UUID; required if several are booted")
-    parser.add_argument("--fixture", choices=["rows", "scenes", "scroll", "sheets", "chrome"], default="rows",
-                        help="Row scrolling, scene cancellation, scroll observation, fitted sheets, or chrome contacts")
+    parser.add_argument("--fixture", choices=["rows", "scenes", "scroll", "sheets", "chrome", "tools"], default="rows",
+                        help="Row scrolling, scene cancellation, scroll observation, fitted sheets, chrome contacts or tool activation")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     apple = root / "apps/layer-apple"
@@ -48,6 +48,7 @@ def main():
         "scroll": ("scroll-observation.swift", "PASS: native scroll observation"),
         "sheets": ("fitted-sheet-sizing.swift", "PASS: fitted sheet sizing"),
         "chrome": ("chrome-contact.swift", "PASS: chrome contacts"),
+        "tools": ("tool-activation.swift", "PASS: tool activation"),
     }[args.fixture]
     sources = ["Shared/Bridge/JSON.swift", "Shared/Bridge/ReorderContact.swift",
                "Shared/Bridge/NativeReorderModel.swift", "Shared/Bridge/AppleContextMenu.swift",
@@ -60,6 +61,8 @@ def main():
                    "iOS/Platform/NativePenScroll.swift", "tests/" + fixture]
     if args.fixture == "chrome":
         sources = ["iOS/Platform/ChromeContact.swift", "tests/" + fixture]
+    if args.fixture == "tools":
+        sources = ["Shared/Bridge/JSON.swift", "Shared/Editor/ToolActivation.swift", "tests/" + fixture]
     if args.fixture == "sheets":
         sources = [str(path.relative_to(apple)) for folder in [apple / "Shared", apple / "iOS"]
                    for path in sorted(folder.rglob("*.swift"))
@@ -79,7 +82,7 @@ def main():
         "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0",
         "MinimumOSVersion": minimum, "UIDeviceFamily": [2], "LSRequiresIPhoneOS": True,
     }
-    if args.fixture in ("scenes", "sheets", "chrome"):
+    if args.fixture in ("scenes", "sheets", "chrome", "tools"):
         info["UIApplicationSceneManifest"] = {
             "UIApplicationSupportsMultipleScenes": True,
             "UISceneConfigurations": {"UIWindowSceneSessionRoleApplication": [

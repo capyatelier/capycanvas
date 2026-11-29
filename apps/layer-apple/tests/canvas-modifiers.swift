@@ -25,10 +25,11 @@ private final class Contact: UITouch {
     var pressure: CGFloat = 1
     var altitude: CGFloat = .pi / 2
     var target: UIView?
+    var host: UIWindow?
     override var type: UITouch.TouchType { device }
     override var timestamp: TimeInterval { time }
     override var view: UIView? { target }
-    override var window: UIWindow? { target?.window }
+    override var window: UIWindow? { host ?? target?.window }
     override func location(in view: UIView?) -> CGPoint { point }
     override func preciseLocation(in view: UIView?) -> CGPoint { point }
     override var estimationUpdateIndex: NSNumber? { nil }
@@ -151,6 +152,9 @@ private final class NativeRotation: UIRotationGestureRecognizer {
             "The render owner must configure a standalone Metal layer without a UIView delegate")
         canvas.contentScaleFactor = 1
         defer { canvas.stop() }
+        let scribble = canvas.interactions.compactMap { $0 as? UIScribbleInteraction }
+        try require(scribble.count == 1 && scribble[0].delegate?.scribbleInteraction?(scribble[0], shouldBeginAt: CGPoint(x: 500, y: 400)) == false,
+            "Handwriting never begins on the drawing canvas")
         let native = store.native!
         let surface = CAMetalLayer(); surface.bounds = CGRect(x: 0, y: 0, width: 1200, height: 900)
         native.attach(surface, width: 1200, height: 900, scale: 1)
@@ -200,9 +204,15 @@ private final class NativeRotation: UIRotationGestureRecognizer {
             try require(!bubble.hover.isNull, "Returning hover restores the highlight")
             hover.phase = .ended; input.hoveredBubbles(hover)
             try require(bubble.hover.isNull, "Native hover end clears the highlight")
+            let pickup = window.gestureRecognizers?.first { String(describing: type(of: $0)) == "BubbleRecognizer" }
+            let pen = Contact(); pen.device = .pencil; pen.target = canvas; pen.host = window; pen.point = bubble.placement.center
+            pickup?.touchesBegan([pen], with: ContactEvent())
+            try require(pickup != nil && store.bubbles.input.active, "A Pencil over a bubble on the canvas still reaches bubble pickup")
+            pickup?.touchesCancelled([pen], with: ContactEvent()); pickup?.reset()
             try await action(["type": "bubble", "action": ["type": "put_back_all"]])
             passed("PASS: UIKit bubble hover highlights and clears with Pencil and trackpad pointer records")
         }
+        if !vectorsOnly { try await canvasPencilAdmission(store: store, canvas: canvas, flush: flush) }
         func rulers() async throws -> JSON {
             let prepared = await withCheckedContinuation { done in native.flushPersistence { done.resume(returning: $0) } }
             try require(prepared, "Prepare completed ruler input")
@@ -331,7 +341,110 @@ private final class NativeRotation: UIRotationGestureRecognizer {
         observer.touchesEnded([contact], with: event)
         try require(!store.workspace.input.phone.pointerDown && !store.workspace.input.phone.active,
             "Raw physical release completes an ordinary tap even though pan and hold never recognize")
+        let pen = Contact(); pen.device = .pencil; pen.target = CanvasView(store: store); pen.host = window
+        pen.point = CGPoint(x: 200, y: 400)
+        observer.touchesBegan([contact], with: event)
+        try require(observer.delegate?.gestureRecognizer?(observer, shouldReceive: pen) != false,
+            "A held phone-bar contact admits the next canvas contact")
+        observer.touchesBegan([pen], with: event)
+        try require(store.workspace.input.phone.pointerDown && !store.workspace.input.phone.active,
+            "A canvas Pencil cancels the held phone-bar contact")
+        observer.touchesEnded([contact], with: event); observer.touchesEnded([pen], with: event)
+        try require(!store.workspace.input.phone.pointerDown && !store.workspace.input.phone.acceptsClick,
+            "The original release ends the cancelled contact and suppresses its tap")
+        try await Task.sleep(for: .milliseconds(50))
+        observer.touchesBegan([contact], with: event)
+        try require(store.workspace.input.phone.pointerDown && store.workspace.input.phone.active,
+            "The next phone-bar contact begins normally")
+        observer.touchesEnded([contact], with: event)
         passed("PASS: UIKit raw phone contact rejects a native cover and retains ordinary physical tap completion")
+    }
+
+    private func canvasPencilAdmission(store: EditorStore, canvas: CanvasView, flush: () async throws -> Void) async throws {
+        let input = ReorderInputView(frame: CGRect(x: 0, y: 0, width: 1200, height: 900))
+        let header = ReorderInputView(frame: input.frame)
+        input.model = store.workspace.input; header.model = store.header
+        let window = UIWindow(frame: input.frame)
+        window.addSubview(input); window.addSubview(header); input.validate(); header.validate()
+        defer {
+            input.detach(); header.detach(); input.removeFromSuperview(); header.removeFromSuperview()
+            store.workspace.sourceInstances["fixture-menu"] = nil; store.workspace.sourceInstances["fixture-tile"] = nil
+            withExtendedLifetime(window) {}
+        }
+        func named(_ name: String) -> [UIGestureRecognizer] {
+            window.gestureRecognizers?.filter { String(describing: type(of: $0)) == name } ?? []
+        }
+        func own(_ kind: UIGestureRecognizer.Type) -> UIGestureRecognizer? {
+            window.gestureRecognizers?.first { ObjectIdentifier(type(of: $0)) == ObjectIdentifier(kind) && $0.delegate === input }
+        }
+        func admits(_ recognizer: UIGestureRecognizer?, _ touch: UITouch) -> Bool {
+            recognizer.map { $0.delegate?.gestureRecognizer?($0, shouldReceive: touch) ?? true } ?? true
+        }
+        let pen = Contact(); pen.device = .pencil; pen.target = canvas; pen.host = window; pen.point = CGPoint(x: 600, y: 450)
+        try require(named("PhoneBarContacts").count == 1, "Only the workspace marker attaches a raw phone-bar observer")
+        try require(!admits(named("PhoneBarContacts").first, pen), "Without a phone layout the raw phone-bar observer refuses contacts at admission")
+        let pan = own(UIPanGestureRecognizer.self), press = own(UILongPressGestureRecognizer.self)
+        let double = window.gestureRecognizers?.first { ($0 as? UITapGestureRecognizer)?.numberOfTapsRequired == 2 && $0.delegate === input }
+        try require(pan != nil && press != nil && double != nil && ![pan, press, double].contains { admits($0, pen) },
+            "Workspace reorder and edge double press refuse a free canvas Pencil")
+        guard let edge = named("EdgeReachRecognizer").first else { throw HostFailure(message: "Edge reach attaches to the window") }
+        edge.touchesBegan([pen], with: ContactEvent())
+        try require(store.edgeReach.state(for: 1) == nil, "A canvas Pencil begins no edge reach"); edge.reset()
+
+        let workspace = store.workspace.input, context = JSON(["kind": "zen_mode"])
+        var direct = JSON()
+        store.query(["type": "context", "target": context.raw]) { direct = $0 }
+        try await flush()
+        try require(workspace.enabled && !direct.isNull, "The workspace menu fixture needs a context reply: enabled \(workspace.enabled), \(direct.stableKey)")
+        store.workspace.sourceInstances["fixture-menu"] = WorkspaceSource(bounds: CGRect(x: 40, y: 400, width: 40, height: 40), layer: 0,
+            item: JSON(["kind": "tile", "panel": "fixture", "tile": 1]).stableKey, surface: .tile, context: context.stableKey)
+        for producer in ["context", "choices"] {
+            for canvasContact in [false, true] {
+                if producer == "context" { workspace.showMenu(context.stableKey, source: "fixture-menu", at: CGPoint(x: 60, y: 440)) }
+                else { workspace.showChoices(context, for: context) }
+                if canvasContact { _ = admits(pan, pen) }
+                try await flush()
+                try require(workspace.menu.isNull == canvasContact, canvasContact
+                    ? "A canvas Pencil retires the pending \(producer) menu reply" : "The \(producer) menu reply presents without another contact")
+                if !canvasContact {
+                    _ = admits(pan, pen)
+                    try require(!workspace.menu.isNull, "A contact routed past an open \(producer) menu's backdrop keeps it")
+                }
+                workspace.closeMenu()
+            }
+        }
+        workspace.showChoices(context, for: context)
+        _ = admits(pan, pen)
+        store.workspace.sourceInstances["fixture-menu"] = nil
+        try await flush()
+        try require(workspace.menu.isNull, "A retired choices reply stays retired after its source disappears")
+
+        store.workspace.sourceInstances["fixture-tile"] = WorkspaceSource(bounds: CGRect(x: 580, y: 430, width: 40, height: 40), layer: 0,
+            item: JSON(["kind": "tile", "panel": "fixture", "tile": 2]).stableKey, surface: .tile, context: nil)
+        for held in [false, true] {
+            let finger = Contact(); finger.device = .direct; finger.target = input; finger.host = window; finger.point = CGPoint(x: 600, y: 450)
+            try require(admits(pan, finger) && workspace.contact.target != nil, "A finger on a workspace tile prepares its pickup")
+            if held { workspace.recognizeHold() }
+            try require(!admits(pan, pen) && workspace.contact.target == nil,
+                "A canvas Pencil cancels a workspace pickup \(held ? "after" : "before") its hold")
+        }
+        store.workspace.sourceInstances["fixture-tile"] = nil
+
+        let layout = store.snapshot["layout"]
+        let probes = (layout["dividers"].array + layout["groups"].array).flatMap { item -> [CGPoint] in
+            let bounds = item["bounds"].rect
+            return [10.0, 20, 30].flatMap { offset in [CGPoint(x: bounds.midX, y: bounds.maxY + offset), CGPoint(x: bounds.midX, y: bounds.minY - offset),
+                CGPoint(x: bounds.maxX + offset, y: bounds.midY), CGPoint(x: bounds.minX - offset, y: bounds.midY)] }
+        }
+        guard let reach = probes.first(where: { input.bounds.contains($0) && store.edgeReach.admission(at: $0, device: .touch, contact: .free) != nil }) else {
+            throw HostFailure(message: "The iPad layout has a free canvas edge reach point")
+        }
+        let finger = Contact(); finger.device = .direct; finger.target = canvas; finger.host = window; finger.point = reach
+        edge.touchesBegan([finger], with: ContactEvent())
+        try require(store.edgeReach.state(for: 1)?.pending == true, "A finger at the canvas edge begins a pending edge reach")
+        edge.touchesBegan([pen], with: ContactEvent())
+        try require(store.edgeReach.state(for: 1) == nil, "A canvas Pencil cancels a pending edge reach"); edge.reset()
+        passed("PASS: UIKit canvas Pencil admission keeps phone, reorder, edge reach and menu cancellation")
     }
 
     private func artwork(store: EditorStore, canvas: CanvasView, root: URL) async throws {
