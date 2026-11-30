@@ -609,12 +609,14 @@ impl PredictionState {
 }
 
 pub(crate) fn finalized_count(real: &[StrokePoint], already_finalized: usize) -> usize {
+    finalized_count_at(real, already_finalized, 0)
+}
+
+pub(crate) fn finalized_count_at(real: &[StrokePoint], already_finalized: usize, silence_micros: u32) -> usize {
     let Some(latest) = real.last() else {
         return 0;
     };
-    let cutoff = latest
-        .elapsed_micros
-        .saturating_sub(FINALIZATION_LAG_MICROS);
+    let cutoff = latest.elapsed_micros.saturating_add(silence_micros).saturating_sub(FINALIZATION_LAG_MICROS);
     let stable = real.partition_point(|point| point.elapsed_micros <= cutoff);
     stable.max(1).max(already_finalized).min(real.len())
 }

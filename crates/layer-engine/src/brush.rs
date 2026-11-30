@@ -47,6 +47,14 @@ struct Rest {
     pose: DynamicPoint,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SprayRest {
+    anchor: Point,
+    start_micros: u32,
+    latest: StrokePoint,
+    emitted: u32,
+}
+
 #[derive(Clone, Debug)]
 struct Anchor {
     pose: DynamicPoint,
@@ -133,7 +141,7 @@ pub struct DabGenerator {
     dab_index: u32,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
-    continuous_fraction: f32,
+    spray_rest: Option<SprayRest>,
     taper: Option<TaperPlan>,
     records: Vec<ContactRecord>,
     interval_peak: f32,
@@ -161,6 +169,19 @@ pub(crate) fn has_completions(brush: &BrushSnapshot) -> bool {
 fn freezes_end(previous: Option<u32>, now: u32, brush: &BrushSnapshot) -> bool {
     has_completions(brush)
         && previous.is_some_and(|previous| now.saturating_sub(previous) >= REST_WINDOW_MICROS)
+}
+
+fn can_paint(brush: &BrushSnapshot) -> bool {
+    if brush.execution == layer_core::BrushExecution::Liquify { brush.deform.strength > 0. } else { brush.flow > 0. && brush.opacity > 0. }
+}
+
+fn liquify_skipped(dab: Dab, brush: &BrushSnapshot) -> bool {
+    brush.execution == layer_core::BrushExecution::Liquify && (dab.material[3] <= 0. || match brush.deform.mode {
+        layer_core::LiquifyMode::Push => dab.motion == [0.; 2],
+        layer_core::LiquifyMode::Edge => dab.previous_contact[2..] == [0.; 2],
+        layer_core::LiquifyMode::Crystals => 12. * brush.deform.distortion * dab.material[3] < 0.5,
+        _ => false,
+    })
 }
 
 impl Default for DabGenerator {
@@ -193,7 +214,7 @@ impl Default for DabGenerator {
             dab_index: 0,
             evaluation: Evaluation::default(),
             last_contact: None,
-            continuous_fraction: 0.0,
+            spray_rest: None,
             taper: None,
             records: Vec::new(),
             interval_peak: 0.,
@@ -301,20 +322,24 @@ impl DabGenerator {
         }
     }
 
-    pub(crate) fn append_points(
-        &mut self,
-        points: &[StrokePoint],
-        brush: &BrushSnapshot,
-        ending: bool,
-        output: &mut Vec<Dab>,
-    ) -> Rect {
+    pub(crate) fn append_points(&mut self, points: &[StrokePoint], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
+        self.append_points_with_rests(points, &[], brush, ending, output)
+    }
+
+    pub(crate) fn append_points_with_rests(&mut self, points: &[StrokePoint], mut rests: &[(u32, u32)], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
         let mut damage = Rect::EMPTY;
         for (index, &point) in points.iter().enumerate() {
-            damage = damage.union(if ending && index + 1 == points.len() {
-                self.append_end(point, brush, output)
-            } else {
-                self.append(point, brush, output)
-            });
+            damage = damage.union(if ending && index + 1 == points.len() { self.append_end(point, brush, output) } else { self.append(point, brush, output) });
+            damage = damage.union(self.append_rests_after(index as u32 + 1, &mut rests, brush, output));
+        }
+        damage
+    }
+
+    pub(crate) fn append_rests_after(&mut self, count: u32, rests: &mut &[(u32, u32)], brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        let mut damage = Rect::EMPTY;
+        while let Some(&(_, silence)) = rests.first().filter(|&&(n, _)| n == count) {
+            *rests = &rests[1..];
+            if let Some(rest_damage) = self.append_rest(silence, brush, output) { damage = damage.union(rest_damage); }
         }
         damage
     }
@@ -457,9 +482,7 @@ impl DabGenerator {
         field: Option<&dyn PositionField>,
         output: &mut Vec<Dab>,
     ) -> Rect {
-        if brush.execution == layer_core::BrushExecution::Liquify {
-            if brush.deform.strength <= 0. { return Rect::EMPTY; }
-        } else if brush.flow <= 0. || brush.opacity <= 0. {
+        if !can_paint(brush) {
             return Rect::EMPTY;
         }
         let previous = self.stabilized_input;
@@ -484,8 +507,52 @@ impl DabGenerator {
             ));
         }
         damage = damage.union(self.append_modeled(stabilized, brush, output));
+        damage = damage.union(self.track_spray_rest(point, brush, output));
         self.position_smoother.retain_from(point.elapsed_micros);
         damage
+    }
+
+    pub(crate) fn append_rest(&mut self, silence_micros: u32, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Option<Rect> {
+        if !can_paint(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return None; }
+        self.spray_for(silence_micros, brush, output)
+    }
+
+    fn track_spray_rest(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        if brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return Rect::EMPTY; }
+        let epsilon = 3. / brush.stabilization.input_scale;
+        match &mut self.spray_rest {
+            Some(rest) if (point.position.x - rest.anchor.x).hypot(point.position.y - rest.anchor.y) < epsilon => rest.latest = point,
+            slot => {
+                *slot = Some(SprayRest { anchor: point.position, start_micros: point.elapsed_micros, latest: point, emitted: 0 });
+                return Rect::EMPTY;
+            }
+        }
+        self.spray_for(0, brush, output).unwrap_or(Rect::EMPTY)
+    }
+
+    fn spray_for(&mut self, silence_micros: u32, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Option<Rect> {
+        let rest = self.spray_rest.as_mut()?;
+        let duration = u64::from(rest.latest.elapsed_micros.saturating_sub(rest.start_micros)) + u64::from(silence_micros);
+        let spray_micros = duration.checked_sub(u64::from(REST_WINDOW_MICROS))?;
+        let target = (spray_micros as f64 * f64::from(brush.path.continuous_rate_hz) / 1_000_000.0).floor().min(f64::from(u32::MAX)) as u32;
+        let count = (target.saturating_sub(rest.emitted) as usize).min(MAX_DABS_PER_SEGMENT);
+        if count == 0 { return None; }
+        rest.emitted = rest.emitted.saturating_add(count as u32);
+        let pose = DynamicPoint {
+            point: rest.latest,
+            speed: 0.,
+            direction_turns: self.last.map_or(0., |last| last.direction_turns),
+            stroke_distance: self.last.map_or(0., |last| last.stroke_distance),
+        };
+        let mut damage = Rect::EMPTY;
+        for _ in 0..count {
+            let (variant, dab_index) = (self.next_random(), self.dab_index);
+            self.dab_index = self.dab_index.wrapping_add(1);
+            let mut evaluation = Evaluation { last: Some(pose), ..self.evaluation };
+            let evaluated = self.evaluate_variant(&mut evaluation, pose, brush, variant, dab_index, None);
+            if !liquify_skipped(evaluated.dab, brush) { self.emit_copies(&evaluated, brush, false, output, &mut damage); }
+        }
+        Some(damage)
     }
 
     pub(crate) fn append_preview(
@@ -747,24 +814,9 @@ impl DabGenerator {
                 // A held brush can splay or roll without changing its center.
                 self.append_swept(last, current, brush, output, &mut damage);
             }
-            if brush.path.continuous_rate_hz > 0.0 {
-                let elapsed_micros = current
-                    .point
-                    .elapsed_micros
-                    .saturating_sub(last.point.elapsed_micros);
-                let requested = self.continuous_fraction
-                    + elapsed_micros as f32 / 1_000_000.0 * brush.path.continuous_rate_hz;
-                let count = requested.floor().min(MAX_DABS_PER_SEGMENT as f32) as usize;
-                self.continuous_fraction = requested - count as f32;
-                for _ in 0..count {
-                    let evaluated = self.evaluate(current, brush);
-                    self.emit_contacts(evaluated, brush, output, &mut damage);
-                }
-            }
             self.last = Some(current);
             return damage;
         }
-        self.continuous_fraction = 0.0;
 
         if brush.contact.is_some() {
             self.append_swept(last, current, brush, output, &mut damage);
@@ -865,7 +917,7 @@ impl DabGenerator {
         let mut generator = Self::new(space);
         generator.reset_for_replay(stroke);
         let start = output.len();
-        let damage = generator.append_points(&stroke.points, &stroke.brush, stroke.pen_up, output);
+        let damage = generator.append_points_with_rests(&stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output);
         let damage = damage.union(generator.finish(&stroke.brush, output));
         if generator.shape_final(&stroke.brush, output, start) {
             return damage.union(damage_for_dabs(&output[start..]));
@@ -984,7 +1036,7 @@ impl DabGenerator {
         };
         dab.center = endpoint;
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
-        if dab.motion == [0.;2] && brush.contact.is_some_and(|c| c.dry.is_some()) { return; }
+        if dab.motion == [0.; 2] && brush.contact.is_some() { return; }
         output.push(dab);
     }
 
@@ -1289,14 +1341,8 @@ impl DabGenerator {
         output: &mut Vec<Dab>,
         damage: &mut Rect,
     ) {
-        if brush.execution == layer_core::BrushExecution::Liquify {
-            let dab = evaluated.dab;
-            if dab.material[3] <= 0. || match brush.deform.mode {
-                layer_core::LiquifyMode::Push => dab.motion == [0.; 2],
-                layer_core::LiquifyMode::Edge => dab.previous_contact[2..] == [0.; 2],
-                layer_core::LiquifyMode::Crystals => 12. * brush.deform.distortion * dab.material[3] < 0.5,
-                _ => false,
-            } { return; }
+        if liquify_skipped(evaluated.dab, brush) {
+            return;
         }
         if brush.contact.is_some_and(|c| c.bristles.is_some()) {
             self.emit_fan(evaluated.dab, output, damage);
@@ -1306,26 +1352,24 @@ impl DabGenerator {
             self.emit_dry(evaluated, has_completions(brush), output, damage);
             return;
         }
+        let (copy_seed, count) = self.emit_copies(&evaluated, brush, true, output, damage);
+        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
+    }
+
+    fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
         let maximum = brush.shape.count.max(1);
-        let minimum =
-            ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
-        let count = if minimum == maximum {
-            maximum
-        } else {
-            minimum + (self.next_random() % u32::from(maximum - minimum + 1)) as u8
-        };
+        let minimum = ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
+        let count = if minimum == maximum { maximum } else { minimum + (self.next_random() % u32::from(maximum - minimum + 1)) as u8 };
         let copy_seed = self.rng;
         for _ in 0..count {
             let variant = self.next_random();
-            let mut dab = self.copy_contact(&evaluated, brush, variant);
-            if brush.contact.is_some() {
-                connect_contact(self.last_contact, &mut dab);
-            }
+            let mut dab = self.copy_contact(evaluated, brush, variant);
+            if brush.contact.is_some() { connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab); }
             include_dab(damage, dab);
-            self.last_contact = Some(dab);
+            if connect { self.last_contact = Some(dab); }
             output.push(dab);
         }
-        self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
+        (copy_seed, count)
     }
 
     fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8) {
@@ -2683,17 +2727,18 @@ mod tests {
             },
             ..BrushSnapshot::default()
         };
-        let render = || {
+        let render = |elapsed: u32| {
             let mut generator = DabGenerator::default();
             generator.reset_for_stroke(StrokeId(13), &brush);
             let mut dabs = Vec::new();
             generator.append(point(20.0, 0.7, 0), &brush, &mut dabs);
-            generator.append(point(20.0, 0.7, 100_000), &brush, &mut dabs);
+            generator.append(point(20.0, 0.7, elapsed), &brush, &mut dabs);
             dabs
         };
-        let first = render();
+        assert_eq!(render(REST_WINDOW_MICROS).len(), 1);
+        let first = render(REST_WINDOW_MICROS + 100_000);
         assert_eq!(first.len(), 11);
-        assert_eq!(first, render());
+        assert_eq!(first, render(REST_WINDOW_MICROS + 100_000));
     }
 
     #[test]
@@ -2708,10 +2753,10 @@ mod tests {
         let mut dabs = Vec::new();
         generator.reset_for_stroke(StrokeId(13), &brush);
         generator.append(point(20., 0.7, 0), &brush, &mut dabs);
-        generator.append(point(20., 0.7, 100_000), &brush, &mut dabs);
+        generator.append(point(20., 0.7, REST_WINDOW_MICROS + 100_000), &brush, &mut dabs);
         generator.finish(&brush, &mut dabs);
         assert_eq!(dabs.len(), 11);
-        assert_eq!(generator.last.unwrap().point.elapsed_micros, 100_000);
+        assert_eq!(generator.last.unwrap().point.elapsed_micros, REST_WINDOW_MICROS + 100_000);
 
         brush.path.continuous_rate_hz = 0.;
         generator.reset_for_stroke(StrokeId(14), &brush);

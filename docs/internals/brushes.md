@@ -59,6 +59,13 @@ variation shape stamped brushes. Swept dry media use neither spacing nor size
 or rotation variation. The random seed is tied to the brush and
 stroke so replay can reproduce its variation.
 
+Brushes with a continuous rate, such as Airbrush and the stationary Liquify modes,
+spray only while the pen rests within 3 captured screen pixels of where the rest
+began. Spraying starts 100 ms into a rest, at the brush's rate, at the pen's latest
+pose, and leaves the path, smoothing and spacing unchanged. Only pen samples enter a
+stroke. A silent hold is timed on the frame clock from the frame that received the
+last sample, and the stroke records it so replay matches live drawing.
+
 Dabs and shared style data are collected into batches. The renderer receives those
 batches through the [render contract](../../crates/layer-render/src/lib.rs), rather
 than receiving a separate platform callback for each mark.

@@ -108,13 +108,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         });
     }
 
-    pub(super) fn track_stationary_copy(&mut self) {
-        let Some(source) = self.builder.last_event().filter(|source| source.flags.contains(SampleFlags::ESTIMATED)) else { return };
-        if let Some(estimate) = self.estimates.live.get_mut(&(source.device_id, source.sequence)) {
-            estimate.indices.push(self.builder.real_points().len() - 1);
-        }
-    }
-
     pub(super) fn correct_input(&mut self, event: PenEvent) -> bool {
         let key = (event.device_id, event.sequence);
         let consumed = self.finalized_real_points;

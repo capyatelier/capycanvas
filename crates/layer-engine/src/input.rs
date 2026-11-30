@@ -427,28 +427,6 @@ impl StrokeBuilder {
         )
     }
 
-    /// Append a replayable stationary sample for a time-driven brush such as
-    /// an airbrush. Returns `None` when no stroke is active or time did not
-    /// advance beyond the most recent real sample.
-    pub fn append_stationary(&mut self, timestamp_ns: u64) -> Option<StrokePoint> {
-        let start_ns = self.start_ns?;
-        let last = *self.real.last()?;
-        let elapsed_micros = timestamp_ns
-            .saturating_sub(start_ns)
-            .checked_div(1_000)
-            .unwrap_or(0)
-            .min(u32::MAX as u64) as u32;
-        if elapsed_micros <= last.elapsed_micros {
-            return None;
-        }
-        let point = StrokePoint {
-            elapsed_micros,
-            ..last
-        };
-        self.real.push(point);
-        Some(point)
-    }
-
     /// Predicted points are intentionally never returned as document data.
     pub fn finish(&mut self) -> Option<Arc<[StrokePoint]>> {
         self.start_ns.take()?;

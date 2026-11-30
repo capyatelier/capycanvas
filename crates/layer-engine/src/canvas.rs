@@ -7,7 +7,7 @@
 use crate::brush::{DabGenerator, HeldStroke, Release, damage_for_dabs, pen_up_settlement_micros};
 use crate::feedback::{
     FeedbackConfigError, InstantFeedbackConfig, MAX_FINALIZATION_LAG_MICROS, PreviewTip,
-    TipInput, TipSource, finalized_count, tip_times,
+    TipInput, TipSource, finalized_count, finalized_count_at, tip_times,
 };
 use crate::input::{
     InputConsumer, PenEvent, PenPhase, PressureCurve, SampleFlags, StrokeBuilder, ToolKind,
@@ -119,6 +119,8 @@ struct ActiveStroke {
     taper: Option<HeldStroke>,
     room: TileRoom,
     landing: Option<Landing>,
+    last_real_frame_ns: Option<u64>,
+    rests: Vec<(u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1681,10 +1683,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .input
             .peek()
             .is_some_and(|e| e.phase == PenPhase::Up || e.flags.contains(SampleFlags::CORRECTION));
-        if let Some(timestamp_ns) = timestamp_ns.filter(|_| !awaiting_boundary) {
-            self.append_continuous(timestamp_ns);
+        let silence = self.rest_silence_micros(timestamp_ns, awaiting_boundary);
+        self.advance_finalized_prefix(silence);
+        if silence > 0 {
+            self.append_rest(silence);
         }
-        self.advance_finalized_prefix();
         self.release_taper(Release::Settled);
         self.record_material_update();
         if self.rebuild_all || self.rebuild_completed {
@@ -1786,24 +1789,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         result
     }
 
-    fn append_continuous(&mut self, timestamp_ns: u64) {
-        if self.pending_up.is_some() { return; }
-        let Some(active) = self.active_stroke.as_ref() else {
-            return;
-        };
-        if active.brush.path.continuous_rate_hz <= 0.0 || self.builder.real_points().len() >= MAX_CONTACT_POINTS {
-            return;
-        }
-        let feedback = active.feedback.enabled;
-        if let Some(point) = self.builder.append_stationary(timestamp_ns) {
-            self.recording
-                .event(crate::recording::Event::Stationary(point.into()));
-            if feedback {
-                self.track_stationary_copy();
-            } else {
-                self.append_real_point(self.builder.real_points().len() - 1, false);
-            }
-        }
+    fn rest_silence_micros(&self, timestamp_ns: Option<u64>, awaiting_boundary: bool) -> u32 {
+        if awaiting_boundary || self.pending_up.is_some() { return 0; }
+        let (Some(now_ns), Some(active)) = (timestamp_ns, self.active_stroke.as_ref()) else { return 0; };
+        if active.brush.path.continuous_rate_hz <= 0.0 || self.builder.real_points().len() >= MAX_CONTACT_POINTS { return 0; }
+        active.last_real_frame_ns.map_or(0, |last_ns| (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32)
+    }
+
+    fn append_rest(&mut self, silence_micros: u32) {
+        let count = self.builder.real_points().len();
+        if count == 0 || self.finalized_real_points < count { return; }
+        let Some(active) = self.active_stroke.as_ref() else { return; };
+        let chunked = matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify);
+        let start = if chunked { self.pending_chunk_dabs.len() } else { self.dabs.len() };
+        let Some(mut damage) = self.dab_generator.append_rest(
+            silence_micros, &active.brush, if chunked { &mut self.pending_chunk_dabs } else { &mut self.dabs },
+        ) else { return; };
+        let mark = count.min(u32::MAX as usize) as u32;
+        let rests = &mut self.active_stroke.as_mut().expect("stroke remains active").rests;
+        if let Some(last) = rests.last_mut().filter(|(n, _)| *n == mark) { last.1 = silence_micros; } else { rests.push((mark, silence_micros)); }
+        if chunked { self.flush_material_chunks(false); return; }
+        if self.admit_stroke_dabs(start) { damage = damage_for_dabs(&self.dabs[start..]); }
+        self.push_persistent_dabs(start, count - 1, damage);
     }
 
     fn record_material_update(&mut self) {
@@ -1825,7 +1832,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
     }
 
-    fn advance_finalized_prefix(&mut self) {
+    fn advance_finalized_prefix(&mut self, silence_micros: u32) {
         if self.pending_up.is_some() { return; }
         let Some(active) = self.active_stroke.as_ref() else {
             return;
@@ -1834,13 +1841,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         let real = self.builder.real_points();
-        let geometry = finalized_count(real, self.finalized_real_points);
+        let geometry = finalized_count_at(real, self.finalized_real_points, silence_micros);
         let count = if self.estimates.live.is_empty() {
             geometry
         } else {
             // A driver may never resolve its estimated sensor values. Give updates
             // the maximum feedback window.
-            let cutoff = real.last().map_or(0, |point| point.elapsed_micros.saturating_sub(MAX_FINALIZATION_LAG_MICROS));
+            let cutoff = real.last().map_or(0, |point| point.elapsed_micros.saturating_add(silence_micros).saturating_sub(MAX_FINALIZATION_LAG_MICROS));
             self.estimates.frontier(geometry, cutoff)
         };
         if self.finalized_real_points >= count {
@@ -1942,6 +1949,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
                 self.builder.truncate_real(samples);
+                stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
             }
             self.rebuild_completed = false;
@@ -2050,7 +2058,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 break;
             }
             if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
-                self.advance_finalized_prefix();
+                self.advance_finalized_prefix(0);
                 if frame_steps::material_page_jobs(&self.batches) >= frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME {
                     break;
                 }
@@ -2227,6 +2235,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     taper: None,
                     room,
                     landing: None,
+                    last_real_frame_ns: self.frame_clock_ns,
+                    rests: Vec::new(),
                 };
                 self.active_stroke = Some(active);
                 self.admitted_pen |= event.tool.is_pen() && !event.flags.contains(SampleFlags::UNCLASSIFIED);
@@ -2273,6 +2283,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.builder.push(event, transform, self.settings.pressure.clone());
                 self.record_builder_sample(event);
                 let active = self.active_stroke.as_mut().unwrap();
+                if !event.flags.contains(SampleFlags::PREDICTED) {
+                    active.last_real_frame_ns = self.frame_clock_ns;
+                }
                 if active.feedback.enabled {
                     self.recording.observe(event);
                     active.tip.prediction.observe(event);
@@ -2377,27 +2390,33 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
             return;
         }
-        if self.dabs.len() > start {
-            let stroke_start = !active.persistent_started;
-            active.persistent_started = true;
-            push_batches(
-                &mut self.batches,
-                &self.dabs,
-                DabBatch {
-                    preview_end: None,
-                    material_update: active.material_updates.partition_point(|end| *end as usize <= point_index) as u32,
-                    stroke_id: active.id,
-                    target: active.target,
-                    kind: DabBatchKind::Persistent,
-                    stroke_start,
-                    stroke_end: false,
-                    first_dab: start.min(u32::MAX as usize) as u32,
-                    dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
-                    style: active.style.clone(),
-                    damage,
-                },
-            );
+        self.push_persistent_dabs(start, point_index, damage);
+    }
+
+    fn push_persistent_dabs(&mut self, start: usize, point_index: usize, damage: Rect) {
+        if self.dabs.len() <= start {
+            return;
         }
+        let active = self.active_stroke.as_mut().expect("stroke remains active");
+        let stroke_start = !active.persistent_started;
+        active.persistent_started = true;
+        push_batches(
+            &mut self.batches,
+            &self.dabs,
+            DabBatch {
+                preview_end: None,
+                material_update: active.material_updates.partition_point(|end| *end as usize <= point_index) as u32,
+                stroke_id: active.id,
+                target: active.target,
+                kind: DabBatchKind::Persistent,
+                stroke_start,
+                stroke_end: false,
+                first_dab: start.min(u32::MAX as usize) as u32,
+                dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
+                style: active.style.clone(),
+                damage,
+            },
+        );
     }
 
     fn admit_stroke_dabs(&mut self, start: usize) -> bool {
@@ -2747,6 +2766,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if crate::brush::tapers(&stroke.brush) {
                 replay_tapered(stroke, &mut generator, &style, &mut self.dabs, &mut self.batches);
             } else {
+                let mut rests: &[_] = &stroke.rests;
                 for (point_index, point) in stroke.points.iter().copied().enumerate() {
                     let start = if liquify { 0 } else { self.dabs.len() };
                     let mut damage = if stroke.pen_up && point_index + 1 == stroke.points.len() {
@@ -2754,6 +2774,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     } else {
                         generator.append(point, &stroke.brush, &mut self.dabs)
                     };
+                    damage = damage.union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &stroke.brush, &mut self.dabs));
                     if point_index + 1 == stroke.points.len() {
                         damage = damage.union(generator.finish(&stroke.brush, &mut self.dabs));
                     }
@@ -2805,7 +2826,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
                 let mut replay_dabs = Vec::new();
                 let ending = self.builder.ending() && point_count == self.builder.real_points().len();
-                generator.append_points(&self.builder.real_points()[..point_count], &active.brush, ending, &mut replay_dabs);
+                generator.append_points_with_rests(&self.builder.real_points()[..point_count], &active.rests, &active.brush, ending, &mut replay_dabs);
                 if let Some((tail, emitted)) = &active.momentum {
                     generator.finish_contact(&active.brush, &mut replay_dabs);
                     replay_dabs.extend_from_slice(&tail[..*emitted]);
@@ -2854,13 +2875,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 return;
             }
             let mut started = false;
+            let mut rests = active.rests.as_slice();
             for (point_index, point) in self.builder.real_points()[..point_count]
                 .iter()
                 .copied()
                 .enumerate()
             {
                 let start = self.dabs.len();
-                let damage = generator.append(point, &active.brush, &mut self.dabs);
+                let damage = generator.append(point, &active.brush, &mut self.dabs)
+                    .union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &active.brush, &mut self.dabs));
                 if self.dabs.len() == start {
                     continue;
                 }
@@ -2954,6 +2977,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.barrel_twist = active.barrel_twist;
         stroke.material_updates = active.material_updates.into();
         stroke.taper_cuts = active.taper.as_ref().map_or_else(Default::default, |taper| taper.cuts().into());
+        stroke.rests = active.rests.into();
         stroke.selection = active.style.selection.clone();
         stroke.retouch = active.style.retouch.clone();
         stroke.paper = active.style.paper.clone();
@@ -2992,8 +3016,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             && self.builder.real_points().len()>=MAX_CONTACT_POINTS && self.backend.can_capture_raster()
         {
             let event=self.builder.last_event().expect("an active stroke has input");
-            self.process_captured_event(PenEvent {phase:PenPhase::Up,
-                timestamp_ns:self.frame_clock_ns.unwrap_or(event.timestamp_ns).max(event.timestamp_ns),..event})?;
+            self.process_captured_event(PenEvent { phase: PenPhase::Up, ..event })?;
             self.metrics.input_budget_completions=self.metrics.input_budget_completions.saturating_add(1);
             return Ok(true);
         }
@@ -7088,18 +7111,23 @@ mod tests {
         input.push(PenEvent { timestamp_ns: start, ..event(1, PenPhase::Down, 100.) }).unwrap();
         frame(&mut engine, 0);
         input.push(moved).unwrap();
-        for ms in (4..=80).step_by(4) {
+        for ms in (4..=40).step_by(4) {
+            frame(&mut engine, ms);
+        }
+        assert_eq!(engine.builder.real_points().len(), 2);
+        assert_eq!(engine.finalized_real_points, 1, "the Move waits within the estimate window");
+        input.push(update(0.3, true)).unwrap();
+        frame(&mut engine, 40);
+        assert_eq!(engine.builder.real_points()[1].pressure, low, "uncommitted Move takes the update");
+        for ms in (44..=80).step_by(4) {
             frame(&mut engine, ms);
         }
         let before = engine.builder.real_points().to_vec();
         let sealed = engine.finalized_real_points;
-        assert!(sealed > 1 && sealed + 1 < before.len(), "the aged Move is committed with its oldest copies: {sealed} of {}", before.len());
-        input.push(update(0.3, true)).unwrap();
+        assert_eq!((sealed, before.len()), (2, 2), "the aged Move commits during a spraying hold");
+        input.push(update(0.4, true)).unwrap();
         frame(&mut engine, 80);
-        let after = engine.builder.real_points().to_vec();
-        assert_eq!(after[..sealed], before[..sealed], "committed occurrences keep their values");
-        assert!(after[sealed..].iter().zip(&before[sealed..]).all(|(after, before)| *after == layer_core::StrokePoint { pressure: low, ..*before }),
-            "each uncommitted copy takes the update at its own time");
+        assert_eq!(engine.builder.real_points(), before.as_slice(), "committed occurrences keep their values");
 
         input.push(PenEvent { phase: PenPhase::Up, timestamp_ns: start + 84_000_000, pressure: 0.3, ..moved }).unwrap();
         frame(&mut engine, 84);
@@ -7236,6 +7264,7 @@ mod tests {
         engine.render_frame_at(200_100_000_000).unwrap();
         assert_eq!(engine.metrics().input_budget_completions, 1);
         assert_eq!(engine.completed_stroke.as_ref().unwrap().points.len(), MAX_CONTACT_POINTS);
+        assert!(engine.completed_stroke.as_ref().unwrap().rests.is_empty());
     }
 
     #[test]
@@ -7302,14 +7331,11 @@ mod tests {
         correction.flags = SampleFlags::CORRECTION;
         input.push(correction).unwrap();
         engine.render_frame_at(4_000_000).unwrap();
-        assert!(engine.builder.real_points().len() >= 4);
-        assert!(
-            engine
-                .builder
-                .real_points()
-                .iter()
-                .all(|p| p.pressure == 0.3)
-        );
+        assert_eq!(engine.builder.real_points().len(), 1);
+        assert_eq!(engine.builder.real_points()[0].pressure, 0.3);
+        engine.render_frame_at(202_000_000).unwrap();
+        assert!(engine.backend().persistent.len() > 1);
+        assert!(engine.backend().persistent.iter().all(|dab| dab.contact[0] == 0.3));
         input.push(event(5, PenPhase::Cancel, 8.)).unwrap();
         engine.render_frame().unwrap();
         input.push(event(6, PenPhase::Down, 30.)).unwrap();
@@ -7391,18 +7417,21 @@ mod tests {
             input.push(source).unwrap();
             engine.render_frame_at(3_000_000).unwrap();
             let before = engine.builder.real_points().to_vec();
-            assert_eq!(before.len(), 3, "a stationary copy follows the Move");
+            assert_eq!(before.len(), 2, "only pen samples enter the stroke");
             assert_eq!(engine.finalized_real_points, 0);
             let fix = |sample: PenEvent, pressure| PenEvent { flags: SampleFlags::CORRECTION, pressure, ..sample };
             input.push(fix(down, 0.4)).unwrap();
             if estimated_source { input.push(fix(source, 0.6)).unwrap(); }
             engine.render_frame_at(4_000_000).unwrap();
-            let after = &engine.builder.real_points()[..3];
+            let after = engine.builder.real_points();
             let map = |pressure| engine.settings.pressure.map(pressure);
             assert_eq!(after[0], layer_core::StrokePoint { pressure: map(0.4), ..before[0] }, "estimated_source={estimated_source}");
-            let copy = if estimated_source { layer_core::StrokePoint { pressure: map(0.6), ..before[1] } } else { before[1] };
-            assert_eq!([after[1], after[2]], [copy, layer_core::StrokePoint { elapsed_micros: before[2].elapsed_micros, ..copy }],
-                "estimated_source={estimated_source}: the stationary copy belongs to its own source");
+            let expected = if estimated_source { layer_core::StrokePoint { pressure: map(0.6), ..before[1] } } else { before[1] };
+            assert_eq!(after[1], expected, "estimated_source={estimated_source}: source keeps its own ownership");
+            engine.render_frame_at(203_000_000).unwrap();
+            let spray: Vec<_> = engine.backend().persistent.iter().filter(|dab| dab.motion == [0., 0.] && dab.center == expected.position).collect();
+            assert_eq!(spray.len(), 6, "estimated_source={estimated_source}");
+            assert!(spray.iter().all(|dab| dab.contact[0] == expected.pressure), "estimated_source={estimated_source}: spray uses source pose");
         }
     }
 
@@ -9605,6 +9634,313 @@ mod tests {
         assert!(!engine.can_undo(), "Bake and Cut are one undo step");
         assert!(engine.redo().unwrap());
         assert_authored_eq(&engine.document().artwork, &after.artwork);
+    }
+
+    #[test]
+    fn airbrush_and_liquify_late_delivery_never_sprays_while_moving() {
+        let schedules = [
+            ("125Hz+6ms", 8_000_000u64, 6_000_000u64, 30usize),
+            ("120Hz+12ms", 8_333_333u64, 12_000_000u64, 30usize),
+            ("1kHz+4ms", 1_000_000u64, 4_000_000u64, 120usize),
+        ];
+        for preset in [DefaultBrushPreset::Airbrush, DefaultBrushPreset::LiquifyTwirl] {
+            for strength in [0.0f32, 0.1, 0.3] {
+                for (label, period_ns, delay_ns, samples) in schedules {
+                    let mut brush = default_brush(preset);
+                    brush.diameter = 48.;
+                    brush.stabilization.strength = strength;
+                    let start = 1_000_000_000u64;
+                    let step_x = 320. / samples as f32;
+                    let events: Vec<PenEvent> = (0..=samples)
+                        .map(|index| {
+                            let phase = if index == 0 {
+                                PenPhase::Down
+                            } else if index == samples {
+                                PenPhase::Up
+                            } else {
+                                PenPhase::Move
+                            };
+                            let mut sample = event(index as u64 + 1, phase, 80. + index as f32 * step_x);
+                            sample.surface_position.y = 120. + (index as f32 * 0.25).sin() * 24.;
+                            sample.timestamp_ns = start + index as u64 * period_ns;
+                            sample
+                        })
+                        .collect();
+                    let min_x = events.iter().map(|e| e.surface_position.x).fold(f32::INFINITY, f32::min);
+                    let max_x = events.iter().map(|e| e.surface_position.x).fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = events.iter().map(|e| e.surface_position.y).fold(f32::INFINITY, f32::min);
+                    let max_y = events.iter().map(|e| e.surface_position.y).fold(f32::NEG_INFINITY, f32::max);
+
+                    let (mut base_input, mut base_engine) = engine("late-base", 512, 256);
+                    base_engine.set_brush(brush.clone()).unwrap();
+                    base_engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+                    for sample in &events {
+                        base_input.push(*sample).unwrap();
+                    }
+                    while base_engine.metrics().committed_strokes == 0 {
+                        base_engine.render_frame().unwrap();
+                    }
+                    let baseline = base_engine.backend().persistent.clone();
+
+                    let (mut input, mut engine) = engine("late-live", 512, 256);
+                    engine.set_brush(brush).unwrap();
+                    engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+                    let frame_step = 8_333_333u64;
+                    let mut next_event = 0usize;
+                    let mut clock = start + delay_ns;
+                    while engine.metrics().committed_strokes == 0 {
+                        while next_event < events.len() && events[next_event].timestamp_ns + delay_ns <= clock {
+                            input.push(events[next_event]).unwrap();
+                            next_event += 1;
+                        }
+                        engine.render_frame_for(clock, clock + frame_step).unwrap();
+                        clock += frame_step;
+                        assert!(clock < start + 10_000_000_000);
+                    }
+                    let live = &engine.backend().persistent;
+                    assert_eq!(live, &baseline, "{preset:?} strength={strength} {label}");
+                    assert!(
+                        live.iter().skip(1).all(|dab| dab.motion != [0., 0.]),
+                        "{preset:?} strength={strength} {label}: unexpected stationary spray while moving"
+                    );
+                    assert!(
+                        live.iter().all(|dab| {
+                            dab.center.x >= min_x - 0.5
+                                && dab.center.x <= max_x + 0.5
+                                && dab.center.y >= min_y - 0.5
+                                && dab.center.y <= max_y + 0.5
+                        }),
+                        "{preset:?} strength={strength} {label}: dab escaped pen path bounds"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rest_hold_sprays_exact_count_for_silent_exact_and_jittering_holds() {
+        #[derive(Clone, Copy, Debug)]
+        enum HoldKind {
+            Silent,
+            Exact,
+            Jitter,
+        }
+        let run = |preset: DefaultBrushPreset, strength: f32, hold_ms: u64, kind: HoldKind| {
+            let (mut input, mut engine) = engine("rest-hold", 512, 256);
+            let mut brush = default_brush(preset);
+            brush.diameter = 48.;
+            brush.stabilization.strength = strength;
+            let rate = brush.path.continuous_rate_hz;
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+            let start = 1_000_000_000u64;
+            let mut sequence = 1u64;
+            let hold = Point { x: 200., y: 120. };
+            for step in 0..=10u64 {
+                let phase = if step == 0 { PenPhase::Down } else { PenPhase::Move };
+                let mut sample = event(sequence, phase, 40. + step as f32 * 16.);
+                sample.surface_position.y = hold.y;
+                sample.timestamp_ns = start + step * 8_000_000;
+                sequence += 1;
+                input.push(sample).unwrap();
+                engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_000_000).unwrap();
+            }
+            let hold_start = start + 80_000_000;
+            match kind {
+                HoldKind::Silent => {
+                    let mut elapsed = 16u64;
+                    while elapsed < hold_ms {
+                        let clock = hold_start + elapsed * 1_000_000;
+                        engine.render_frame_for(clock, clock + 8_000_000).unwrap();
+                        elapsed += 16;
+                    }
+                    let end = hold_start + hold_ms * 1_000_000;
+                    engine.render_frame_for(end, end + 8_000_000).unwrap();
+                }
+                HoldKind::Exact | HoldKind::Jitter => {
+                    let mut elapsed = 5u64;
+                    let mut step = 0u64;
+                    while elapsed <= hold_ms {
+                        let offset = if matches!(kind, HoldKind::Jitter) {
+                            let angle = step as f32 * 1.1;
+                            Point { x: angle.cos() * 0.45, y: angle.sin() * 0.45 }
+                        } else {
+                            Point { x: 0., y: 0. }
+                        };
+                        let mut sample = event(sequence, PenPhase::Move, hold.x + offset.x);
+                        sample.surface_position.y = hold.y + offset.y;
+                        sample.timestamp_ns = hold_start + elapsed * 1_000_000;
+                        sequence += 1;
+                        step += 1;
+                        input.push(sample).unwrap();
+                        engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_000_000).unwrap();
+                        elapsed += 5;
+                    }
+                }
+            }
+            let resume = hold_start + hold_ms * 1_000_000;
+            for step in 1..=10u64 {
+                let phase = if step == 10 { PenPhase::Up } else { PenPhase::Move };
+                let mut sample = event(sequence, phase, hold.x + step as f32 * 16.);
+                sample.surface_position.y = hold.y;
+                sample.timestamp_ns = resume + step * 8_000_000;
+                sequence += 1;
+                input.push(sample).unwrap();
+                engine.render_frame_for(sample.timestamp_ns, sample.timestamp_ns + 8_000_000).unwrap();
+            }
+            let mut settle = resume + 88_000_000;
+            while engine.metrics().committed_strokes == 0 {
+                engine.render_frame_for(settle, settle + 8_000_000).unwrap();
+                settle += 8_000_000;
+            }
+            let spray: Vec<Dab> = engine
+                .backend()
+                .persistent
+                .iter()
+                .copied()
+                .filter(|dab| {
+                    dab.motion == [0., 0.]
+                        && (dab.center.x - hold.x).hypot(dab.center.y - hold.y) <= 1.5
+                })
+                .collect();
+            (spray, rate)
+        };
+        for preset in [DefaultBrushPreset::Airbrush, DefaultBrushPreset::LiquifyTwirl] {
+            for strength in [0.0f32, 0.1] {
+                for kind in [HoldKind::Silent, HoldKind::Exact, HoldKind::Jitter] {
+                    let (spray, rate) = run(preset, strength, 500, kind);
+                    let expected = ((0.4f64 * f64::from(rate)).floor()) as usize;
+                    assert_eq!(spray.len(), expected, "{preset:?} strength={strength} {kind:?}");
+                    if preset == DefaultBrushPreset::Airbrush {
+                        for dab in &spray {
+                            assert_eq!(dab.previous, [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]]);
+                        }
+                    }
+                    let (short_spray, _) = run(preset, strength, 60, kind);
+                    assert_eq!(short_spray.len(), 0, "{preset:?} strength={strength} {kind:?} 60ms pause");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spraying_stroke_live_matches_replay_with_hold_and_smoothing() {
+        for preset in [DefaultBrushPreset::Airbrush, DefaultBrushPreset::LiquifyTwirl] {
+            for feedback in [false, true] {
+                let (mut input, mut engine) = engine("spray-replay", 512, 256);
+                let mut brush = default_brush(preset);
+                brush.diameter = 48.;
+                brush.stabilization.strength = 0.1;
+                let rate = brush.path.continuous_rate_hz;
+                engine.set_brush(brush).unwrap();
+                engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, use_platform_prediction: false, ..Default::default() }).unwrap();
+                let start = 1_000_000_000u64;
+                let frame_offset = 6_000_000u64;
+                let mut sequence = 1u64;
+                let hold = Point { x: 200., y: 120. };
+                for step in 0..=10u64 {
+                    let phase = if step == 0 { PenPhase::Down } else { PenPhase::Move };
+                    let mut sample = event(sequence, phase, 40. + step as f32 * 16.);
+                    sample.surface_position.y = hold.y;
+                    sample.timestamp_ns = start + step * 8_000_000;
+                    sequence += 1;
+                    input.push(sample).unwrap();
+                    let clock = sample.timestamp_ns + frame_offset;
+                    engine.render_frame_for(clock, clock + 8_000_000).unwrap();
+                }
+                let hold_frame = start + 80_000_000 + frame_offset;
+                for ms in (16..=500u64).step_by(16) {
+                    let clock = hold_frame + ms * 1_000_000;
+                    engine.render_frame_for(clock, clock + 8_000_000).unwrap();
+                }
+                engine.render_frame_for(hold_frame + 500_000_000, hold_frame + 508_000_000).unwrap();
+                engine.rebuild_all = true;
+                engine.render_frame_for(hold_frame + 500_000_000, hold_frame + 508_000_000).unwrap();
+                let resume = start + 580_000_000;
+                for step in 1..=10u64 {
+                    let phase = if step == 10 { PenPhase::Up } else { PenPhase::Move };
+                    let mut sample = event(sequence, phase, hold.x + step as f32 * 16.);
+                    sample.surface_position.y = hold.y;
+                    sample.timestamp_ns = resume + step * 8_000_000;
+                    sequence += 1;
+                    input.push(sample).unwrap();
+                    let clock = sample.timestamp_ns + frame_offset;
+                    engine.render_frame_for(clock, clock + 8_000_000).unwrap();
+                }
+                let mut settle = resume + 88_000_000 + frame_offset;
+                while engine.metrics().committed_strokes == 0 {
+                    engine.render_frame_for(settle, settle + 8_000_000).unwrap();
+                    settle += 8_000_000;
+                }
+                let stroke = engine.completed_stroke.as_ref().expect("stroke committed");
+                assert_eq!(stroke.points.len(), 21, "{preset:?} feedback={feedback}: pen samples only");
+                let mut replay = Vec::new();
+                DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
+                assert_eq!(engine.backend().persistent, replay, "{preset:?} feedback={feedback}");
+                let spray = replay
+                    .iter()
+                    .filter(|dab| {
+                        dab.motion == [0., 0.]
+                            && (dab.center.x - hold.x).hypot(dab.center.y - hold.y) <= 1.5
+                    })
+                    .count();
+                assert_eq!(spray, (0.4f64 * f64::from(rate)).floor() as usize, "{preset:?} feedback={feedback}");
+            }
+        }
+        let (mut input, mut engine) = engine("spray-lift", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Airbrush);
+        brush.diameter = 48.;
+        brush.stabilization.strength = 0.1;
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        let mut down = event(1, PenPhase::Down, 120.);
+        down.timestamp_ns = 1_000_000_000;
+        down.pressure = 0.7;
+        input.push(down).unwrap();
+        engine.render_frame_for(down.timestamp_ns, down.timestamp_ns + 8_000_000).unwrap();
+        let mut up = event(2, PenPhase::Up, 120.);
+        up.timestamp_ns = down.timestamp_ns + 300_000_000;
+        up.pressure = 0.0;
+        input.push(up).unwrap();
+        engine.render_frame_for(up.timestamp_ns, up.timestamp_ns + 8_000_000).unwrap();
+        while engine.metrics().committed_strokes == 0 {
+            engine.render_frame().unwrap();
+        }
+        let stroke = engine.completed_stroke.as_ref().unwrap();
+        let mut replay = Vec::new();
+        DabGenerator::generate(stroke, engine.document().composition().color.space, &mut replay);
+        assert_eq!(engine.backend().persistent, replay);
+        assert_eq!(replay.len(), 13);
+        assert!(replay.iter().all(|dab| (dab.contact[0] - engine.settings.pressure.map(0.7)).abs() < 1e-5));
+    }
+
+    #[test]
+    fn resting_airbrush_preview_has_no_zero_motion_duplicate() {
+        for strength in [0.0f32, 0.1] {
+            let (mut input, mut engine) = engine("airbrush-preview", 512, 256);
+            let mut brush = default_brush(DefaultBrushPreset::Airbrush);
+            brush.diameter = 40.;
+            brush.stabilization.strength = strength;
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig::default()).unwrap();
+            let mut down = event(1, PenPhase::Down, 100.);
+            down.timestamp_ns = 8_000_000;
+            input.push(down).unwrap();
+            for step in 1..=3u64 {
+                engine.render_frame_at(step * 8_000_000 + 2_000_000).unwrap();
+                let persistent = &engine.backend().persistent;
+                let preview = &engine.backend().preview;
+                let duplicates = preview
+                    .iter()
+                    .filter(|dab| {
+                        dab.motion == [0., 0.]
+                            && !dab.is_completion()
+                            && persistent.iter().any(|committed| committed.center == dab.center)
+                    })
+                    .count();
+                assert_eq!(duplicates, 0, "strength={strength} step={step}: preview={preview:?}");
+            }
+        }
     }
 
 }

@@ -2584,7 +2584,7 @@ Marker, Paintbrush, Textured Flat, Dry Scumble and Transparent Glaze were measur
 | Chalk (6) | Simple | 1024 px | 40° writing pose: 30.40–30.76 fresh updates/s; fresh gap p99 ≤213.87 ms | **Not met**; [physical tilt](#physical-tilt-response) |
 | Crayon (43) | Simple | 1024 px | 40° writing pose: 63.87–65.25 fresh updates/s; fresh gap p99 ≤35.63 ms | **Not met**; [physical tilt](#physical-tilt-response) |
 | Eraser (3) | Simple | 1024 px | 29.9 fresh updates/s (29.71–29.95); completion gap p99 44.67–45.06 ms | **Not met** |
-| Airbrush (5) | Simple | 1024 px | 32.7 updates/s (32.4–33.1); gap p99 55.6 ms | **Not met** |
+| Airbrush (5) | Simple | 1024 px | 18.12 → 20.87 completed and fresh updates/s; worst per-stroke completion and fresh gap p99 119.27 → 67.28 ms (2026-11-29, `b2e95db87` → `72e7f4930`, ABBA, 12 MP at Fit) | **Not met on either build** |
 | Marker (7) | Complex | 1024 px | 2.05 updates/s (1.90–2.20); gap p99 706.2 ms | **Not met** |
 | Blotty Ink (33) | Complex | 1024 px | 15.1 updates/s (15.0–15.1); gap p99 105.5 ms | **Not met** |
 | Realistic Brushed Ink (34) | Complex | 1024 px | 14.3 updates/s (14.2–14.4); gap p99 178.0 ms | **Not met** |

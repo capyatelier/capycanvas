@@ -1380,6 +1380,7 @@ pub struct Stroke {
     /// an entire stroke into one transport step. Empty means one update.
     pub material_updates: Arc<[u32]>,
     pub taper_cuts: Arc<[u32]>,
+    pub rests: Arc<[(u32, u32)]>,
     pub bounds: Rect,
     /// Captured at contact start; replay must not use today's alpha lock.
     pub alpha_locked: bool,
@@ -1439,6 +1440,7 @@ impl Stroke {
             pen_up: true,
             material_updates: Arc::default(),
             taper_cuts: Arc::default(),
+            rests: Arc::default(),
             bounds,
             alpha_locked: false,
             barrel_twist: false,
