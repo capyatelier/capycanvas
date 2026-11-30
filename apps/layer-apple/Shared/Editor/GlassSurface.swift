@@ -52,7 +52,7 @@ import SwiftUI
         }
         let request = JSON(["type": "panel_bridges", "layout": layout.raw,
             "measure": ["groups": groups, "columns": columns]])
-        let key = JSON([request.raw, layout.raw, store.state["document_file"]["epoch"].raw]).stableKey
+        let key = JSON([request.raw, layout.raw, store.state.unobserved["document_file"]["epoch"].raw]).stableKey
         guard key != panelQueryKey else { flush(); return }
         panelQueryKey = key
         flush()

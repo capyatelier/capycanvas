@@ -7,7 +7,7 @@ struct LayerPropertiesPanel: View {
     private var view: JSON { store.state["layer_properties"] }
     private var controls: [JSON] { view["controls"].array }
     var body: some View {
-        let epoch = store.state["document_file"]["epoch"].uint, layer = view["layer"].uint, pages = view["pages"].array
+        let epoch = store.documentFile["epoch"].uint, layer = view["layer"].uint, pages = view["pages"].array
         let actions = view["actions"].array, palette = EditorPalette(source: store.state["palette"])
         let tools = actions.filter { !["lookup_preset", "import_lookup"].contains($0["action"]["op"].string) }
         VStack(alignment: .leading, spacing: store.panelMetrics.spacing) {
@@ -424,7 +424,7 @@ extension EditorStore {
         // Retired native fields must not edit their former layer or a new
         // document reusing its ID. Rust still needs a former layer's cancel
         // event to restore an interrupted preview in the same document.
-        guard state["document_file"]["epoch"].uint == epoch,
+        guard state.unobserved["document_file"]["epoch"].uint == epoch,
             phase == "cancel" || state["layer_tools"]["editing_layer"]["id"].uint == layer else {
             completion?(nil); return
         }

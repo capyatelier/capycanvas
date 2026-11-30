@@ -123,7 +123,7 @@ final class NativeFilterPreviews: @unchecked Sendable {
         }
         guard generation == self.generation else { return 200 }
         if let error = reply.error { store.failure = error; return 1000 }
-        guard reply.status["epoch"].uint == store.state["document_file"]["epoch"].uint else { return 200 }
+        guard reply.status["epoch"].uint == store.state.unobserved["document_file"]["epoch"].uint else { return 200 }
         if !reply.status["error"].isNull { store.failure = reply.status["error"].string }
         let next = reply.status["key"].string
         if key != next { key = next; images.removeAll() }
@@ -132,7 +132,7 @@ final class NativeFilterPreviews: @unchecked Sendable {
         if let atlas = reply.atlas {
             let decoded = await Task.detached(priority: .utility) { atlas.decode() }.value
             guard generation == self.generation,
-                reply.status["epoch"].uint == store.state["document_file"]["epoch"].uint else { return 200 }
+                reply.status["epoch"].uint == store.state.unobserved["document_file"]["epoch"].uint else { return 200 }
             if let decoded { images.merge(decoded.images) { _, image in image } }
         }
         return Int(reply.status["wait_ms"].number)

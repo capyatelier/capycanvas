@@ -113,7 +113,7 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
     @Published private(set) var menuSource: LayerMenuSource?
     private var menuRequest = UUID()
     private var layers: [JSON] { store?.state["layers"].array ?? [] }
-    private var epoch: UInt64 { store?.state["document_file"]["epoch"].uint ?? 0 }
+    private var epoch: UInt64 { store?.documentFile["epoch"].uint ?? 0 }
     private var dragRevision: UInt64 { store?.state.unobserved["revision"].uint ?? 0 }
     private var renaming: UInt64? { store?.state["layer_tools"]["rename_layer"].optionalUInt }
     var enabled: Bool { store != nil && !layers.isEmpty }

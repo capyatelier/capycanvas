@@ -121,7 +121,7 @@ struct ProofDial: View {
                         .frame(width: icon[2].number, height: icon[3].number).offset(x: icon[0].number, y: icon[1].number)
                         .allowsHitTesting(false).accessibilityHidden(true)
                 }
-                ParameterInput(region: .parameter(hdr: false), identity: String(store.state["document_file"]["epoch"].uint), nudge: { phase, part, delta in
+                ParameterInput(region: .parameter(hdr: false), identity: String(store.documentFile["epoch"].uint), nudge: { phase, part, delta in
                     controller.action(["type": "control", "phase": phase, "part": Int(part) - 1,
                         "edit": ["type": "step", "axis": delta[0] != 0 ? 0 : 1, "steps": delta[0] + delta[1]]])
                 }) { phase, part, point, size in

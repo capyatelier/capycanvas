@@ -48,7 +48,7 @@ import SwiftUI
     init(controller: ColorEditingController?, store: EditorStore?, colors: JSON, slot: String? = nil, value: JSON? = nil, opaque: Bool = false,
         viewing: JSON = JSON(), use: @escaping (JSON, Double?) -> Void) {
         self.controller = controller; self.store = store; self.viewing = viewing; self.use = use
-        epoch = store?.state["document_file"]["epoch"].uint ?? 0
+        epoch = store?.state.unobserved["document_file"]["epoch"].uint ?? 0
         rendition = store?.snapshot["color_panel"]["rendition"] ?? JSON()
         var request: [String: Any] = ["type": "editor_open", "opaque": opaque, "display_space": "DisplayP3", "rendition": rendition.raw]
         if !colors.isNull { request["colors"] = colors.raw }
@@ -117,7 +117,7 @@ import SwiftUI
         if !editor.isNull && editor["picker"]["editor"].stableKey != memory {
             store?.dispatch(["type": "color", "action": ["op": "editor_memory", "memory": editor["picker"]["editor"].raw]])
         }
-        if apply, !blocked, (store?.state["document_file"]["epoch"].uint ?? 0) == epoch {
+        if apply, !blocked, (store?.state.unobserved["document_file"]["epoch"].uint ?? 0) == epoch {
             use(view["value"], view["stops"].isNull ? nil : view["stops"].number)
         }
         controller?.ended(self)

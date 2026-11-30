@@ -351,6 +351,7 @@ private enum RustPackets {
             _ = editor.snapshot["display_status"].raw
             _ = editor.documentTabs["tabs"].array.count
             _ = editor.documentTabs["selected"].uint
+            _ = editor.documentFile["epoch"].uint
             _ = editor.state["layer_properties"].raw
             _ = editor.state["brush"].raw
             _ = editor.state["camera"].raw
@@ -381,10 +382,13 @@ private enum RustPackets {
         let brushChange = watch { _ = editor.state["brush"]["size"].uint }
         let tabsCountChange = watch { _ = editor.documentTabs["tabs"].array.count }
         let tabsSelectedChange = watch { _ = editor.documentTabs["selected"].uint }
-        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]]]}"#) == .update)
+        let epochChange = watch { _ = editor.documentFile["epoch"].uint }
+        let modifiedChange = watch { _ = editor.documentFile["modified"].bool }
+        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2]]}"#) == .update)
         precondition(undoChange.value == 1 && propsChange.value == 1 && brushChange.value == 1
             && tabsCountChange.value == 1 && tabsSelectedChange.value == 0
-            && editor.documentTabs["tabs"].array.count == 2)
+            && epochChange.value == 1 && modifiedChange.value == 0
+            && editor.documentTabs["tabs"].array.count == 2 && editor.documentFile["epoch"].uint == 2)
 
         let tabCountOverlay = watch { _ = editor.documentTabs["tabs"].array.count }
         let tabErrorOverlay = watch { _ = editor.documentTabs["storage_error"].raw }

@@ -49,6 +49,7 @@ private struct EditorReadouts: View {
                 Readout(name: "preview", probe: probe) { model.workspace.tab.stableKey }
                 Readout(name: "header-tabs", probe: probe) { String(model.documentTabs["tabs"].array.count) }
                 Readout(name: "tab-selected", probe: probe) { String(model.documentTabs["selected"].uint) }
+                Readout(name: "context-epoch", probe: probe) { String(model.documentFile["epoch"].uint) }
             }
         }
     }
@@ -137,12 +138,14 @@ private struct EditorReadouts: View {
         let beforeSteady = probe.bodies
         subscriber.send(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],8],[["document_tabs","session_stamps","0","stamp","revision"],8],[["state","document_file","revision"],8],[["state","layer_tools","editing_layer","paint_revision"],8],[["state","layers","0","paint_revision"],8],[["state","revision"],20],[["workspace_update","content_revision"],12],[["workspace_update","model_revision"],12],[["workspace_update","revision"],12]]}"#)
         try await settle()
-        for name in ["undo", "color", "menu", "layout", "camera", "group", "other-group", "tab-visible", "preview", "header-tabs", "tab-selected"] {
+        for name in ["undo", "color", "menu", "layout", "camera", "group", "other-group", "tab-visible", "preview", "header-tabs", "tab-selected", "context-epoch"] {
             precondition(probe.bodies[name] == beforeSteady[name], "Steady lift rebuilt \(name)")
         }
-        subscriber.send(#"{"model_update":[[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]]]}"#)
+        subscriber.send(#"{"model_update":[[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2]]}"#)
         try await wait("header-tabs", "2")
+        try await wait("context-epoch", "2")
         precondition(probe.bodies["header-tabs"]! > beforeSteady["header-tabs"]!)
+        precondition(probe.bodies["context-epoch"]! > beforeSteady["context-epoch"]!)
         let beforeSwitch = probe.bodies
         subscriber.send(#"{"model_update":[[["document_tabs","selected"],2]]}"#)
         try await wait("tab-selected", "2")

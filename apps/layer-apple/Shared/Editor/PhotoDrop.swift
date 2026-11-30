@@ -47,7 +47,7 @@ struct PhotoDropTarget: ViewModifier {
         let rows = store.state["layers"].array.map { row in
             ["id", "locked", "visible", "group", "depth", "collapsed"].map { row[$0].raw }
         }
-        return JSON([store.state["document_file"]["epoch"].raw, rows]).stableKey
+        return JSON([store.documentFile["epoch"].raw, rows]).stableKey
     }
     func update(_ store: EditorStore, row: UInt64, fraction: Double) {
         guard self.fraction != fraction else { return }

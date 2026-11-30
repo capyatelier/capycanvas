@@ -10,6 +10,7 @@ enum NativeDelivery: @unchecked Sendable {
 @MainActor final class EditorSnapshotState {
     private let stateFields = SnapshotProjection()
     private let snapshotFields = SnapshotProjection()
+    private let documentFileFields = SnapshotProjection()
     private let documentTabsFields = SnapshotProjection()
     private let commands = SnapshotProjection()
     private let panels = SnapshotProjection()
@@ -19,6 +20,7 @@ enum NativeDelivery: @unchecked Sendable {
     let workspace = WorkspaceMotion()
     var state: SnapshotProjection { stateFields }
     var snapshot: SnapshotProjection { snapshotFields }
+    var documentFile: SnapshotProjection { documentFileFields }
     var documentTabs: SnapshotProjection { documentTabsFields }
     func command(_ id: String) -> JSON { commands[id] }
     func panel(_ id: String) -> JSON { panels[id] }
@@ -80,6 +82,7 @@ enum NativeDelivery: @unchecked Sendable {
             ? nil : Set(delivery.paths.compactMap { $0.first == "state" && $0.count > 1 ? $0[1] : nil })
         var changes = stateFields.stage(nextState, candidates: stateCandidates)
         changes += snapshotFields.stage(model, candidates: snapshotCandidates)
+        changes += stageNested(documentFileFields, from: nextState["document_file"], prefix: ["state", "document_file"], complete: complete, delivery: delivery)
         changes += stageNested(documentTabsFields, from: model["document_tabs"], prefix: ["document_tabs"], complete: complete, delivery: delivery)
         if complete || delivery.touches(["state", "commands"]) {
             changes += commands.stage(SnapshotProjection.indexed(nextState["commands"]))

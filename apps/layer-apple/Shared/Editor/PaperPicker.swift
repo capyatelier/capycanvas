@@ -132,7 +132,7 @@ struct PaperTexture: Identifiable {
             let id = request["id"].uint
             if request["kind"]["request"]["type"].string == "import" {
                 guard importRequest == nil else { continue }
-                handled.insert(id); importRequest = request; importEpoch = store.state["document_file"]["epoch"].uint
+                handled.insert(id); importRequest = request; importEpoch = store.state.unobserved["document_file"]["epoch"].uint
                 store.projectFiles.choosePaper { [weak self] url in self?.imported(url) }
             } else { handled.insert(id); run(request) }
         }
@@ -155,7 +155,7 @@ struct PaperTexture: Identifiable {
                 if id == 0 && self.reloadPending { self.reloadPending = false; self.reload() }
             }
         }
-        native.paperTask(id:UInt32(id),epoch:epoch ?? store.state["document_file"]["epoch"].uint,directory:directory) { [weak self] job,error in
+        native.paperTask(id:UInt32(id),epoch:epoch ?? store.state.unobserved["document_file"]["epoch"].uint,directory:directory) { [weak self] job,error in
             DispatchQueue.main.async {
                 guard let job else { complete(error); return }
                 if let self {
@@ -199,7 +199,7 @@ struct PaperTexture: Identifiable {
     }
     func choose(layer: UInt64) {
         guard let store else { return }
-        texture = PaperTexture(layer:layer,epoch:store.state["document_file"]["epoch"].uint)
+        texture = PaperTexture(layer:layer,epoch:store.state.unobserved["document_file"]["epoch"].uint)
     }
     func closeTexture(then item: JSON? = nil) { afterTexture = item; texture = nil }
     func textureClosed() {
@@ -302,7 +302,7 @@ private struct TextureDialog: View {
     @FocusState private var focused: Bool
     private var control: JSON {
         let properties = store.state["layer_properties"]
-        guard store.state["document_file"]["epoch"].uint == request.epoch, properties["layer"].optionalUInt == request.layer else { return JSON() }
+        guard store.documentFile["epoch"].uint == request.epoch, properties["layer"].optionalUInt == request.layer else { return JSON() }
         return properties["controls"].array.first { !$0["paper"].isNull } ?? JSON()
     }
     private var ids: [String?] { control["paper"]["tiles"].array.map { $0["id"].raw as? String } }

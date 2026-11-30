@@ -111,7 +111,7 @@ struct ToolSettingsControls: View {
     private var context: String {
         let selected = ["groups", "subtools"].flatMap { store.state["tool_set"][$0].array }
             .filter { $0["selected"].bool }.map { $0["action"].stableKey }.joined(separator: ":")
-        return String(store.state["document_file"]["epoch"].uint)
+        return String(store.documentFile["epoch"].uint)
             + ":" + String(store.state["toolbar_context_generation"].uint)
             + ":" + selected + ":" + String(store.state["brush"]["preset"].uint)
             + ":" + String(store.state["layer_tools"]["editing_layer"]["id"].uint)

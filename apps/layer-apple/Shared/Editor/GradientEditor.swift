@@ -21,7 +21,7 @@ struct GradientEditor: View {
     private var field: String { "\(owner):\(revision):\(index):\(stops.count)" }
     private var palette: EditorPalette { EditorPalette(source: store.state["palette"]) }
     private var ownerKey: String {
-        JSON([store.state["document_file"]["epoch"].raw, target["kind"].raw, target["layer"].raw, target["key"].raw]).stableKey
+        JSON([store.documentFile["epoch"].raw, target["kind"].raw, target["layer"].raw, target["key"].raw]).stableKey
     }
     private func edit(_ edit: [String: Any], phase: String? = nil, target: JSON? = nil,
         completion: @escaping @MainActor (String?) -> Void = { _ in }) {

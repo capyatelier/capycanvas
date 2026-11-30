@@ -15,7 +15,7 @@ struct LayerPanel: View {
     private var palette: EditorPalette { EditorPalette(source: store.state["palette"]) }
     private var view: JSON { store.state["layer_tools"] }
     private var current: JSON { view["editing_layer"] }
-    private var editingTarget: String { JSON([store.state["document_file"]["epoch"].raw, current["id"].raw]).stableKey }
+    private var editingTarget: String { JSON([store.documentFile["epoch"].raw, current["id"].raw]).stableKey }
     private var layers: [JSON] { store.state["layers"].array }
     private var rows: [LayerPanelRow] {
         layers.map { LayerPanelRow(layer: $0) }
@@ -103,7 +103,7 @@ struct LayerPanel: View {
             }
             .onChange(of: interaction.inputs) { _, _ in interaction.validate() }
             .onChange(of: store.state["layer_tools"]["rename_layer"].optionalUInt) { _, _ in interaction.validate() }
-            .onChange(of: store.state["document_file"]["epoch"].uint) { _, _ in
+            .onChange(of: store.documentFile["epoch"].uint) { _, _ in
                 interaction.cancel(); filterMenu = JSON()
             }
             .onDisappear { interaction.cancel() }
@@ -600,7 +600,7 @@ struct LayerOpacityField: View {
     var inline = true
     var body: some View {
         let layer = store.state["layer_tools"]["editing_layer"]
-        let epoch = store.state["document_file"]["epoch"].uint
+        let epoch = store.documentFile["epoch"].uint
         let change: (Double, String?, @escaping @MainActor (String?) -> Void) -> Void = { value, phase, completion in
             store.effect(layer["id"].uint, epoch: epoch, key: "opacity",
                 action: ["op": "layer_opacity", "opacity": value], phase: phase, completion: completion)
