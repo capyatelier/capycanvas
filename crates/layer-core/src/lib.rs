@@ -1612,6 +1612,13 @@ impl Document {
             SourceTarget::Selection(_) => None,
         }
     }
+    pub(crate) fn swap_raster(&mut self, target: SourceTarget, revision: raster::RasterRevision) -> Result<Edit, DocumentError> {
+        let next_revision = self.revision.checked_add(1).ok_or(DocumentError::InvalidLayerOperation("Document revision exhausted"))?;
+        let raster = self.target_raster_mut(target).ok_or(DocumentError::MissingTarget(target))?;
+        let inverse = Edit::SetRaster { target, revision: std::mem::replace(raster, revision) };
+        self.revision = next_revision;
+        Ok(inverse)
+    }
     pub fn apply(&mut self, edit: Edit) -> Result<Edit, DocumentError> {
         let next_revision =
             self.revision
@@ -1633,15 +1640,7 @@ impl Document {
                 let mut roots=RootInventory::default();roots.document(self);roots.rasters.push(revision);
                 roots.validate_resources().map_err(DocumentError::InvalidArtwork)?;
             }
-            let raster = self
-                .target_raster_mut(*target)
-                .ok_or(DocumentError::MissingTarget(*target))?;
-            let inverse = Edit::SetRaster {
-                target: *target,
-                revision: std::mem::replace(raster, revision.clone()),
-            };
-            self.revision = next_revision;
-            return Ok(inverse);
+            return self.swap_raster(*target, revision.clone());
         }
         if edit.presents_same_images(self) {
             edit.validate_changed_vectors(self)?;

@@ -222,6 +222,8 @@ impl ResourceInventory {
         self.insert(ResourceEntry { kind:"capy.vector-items/1", data:json!({"records":chunk.records().len()}), raw_encoding:"capy.vector-records/1", payload:Payload::Vector(chunk.clone()) })
     }
     pub fn tile(&mut self, tile: Arc<TileBlob>) -> Result<Value, String> {
+        let id = tile.resource_id();
+        if self.entries.get(&id).is_some_and(|entry| matches!(&entry.payload, Payload::Tile(inserted) if Arc::ptr_eq(inserted, &tile))) {return Ok(reference(id));}
         let data = encode_descriptor(tile.descriptor)?;
         self.insert(ResourceEntry { kind:"capy.raster-tile/1", data, raw_encoding:"capy.lz4-tile/1", payload:Payload::Tile(tile) })
     }

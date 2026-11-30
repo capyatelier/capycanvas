@@ -203,6 +203,43 @@ fn every_record_and_raster_edit_restores_semantics_across_undo_redo_and_branchin
     assert_editor(&original,&restored);
     assert_eq!(original.allocate_stroke_id(),restored.allocate_stroke_id());
 }
+#[test]
+fn replayed_history_matches_validated_apply() {
+    let mut editor=fixture();
+    let paint=SourceTarget::Paint(editor.document().artwork.paint.iter().next().unwrap().0);
+    let coverage=SourceTarget::Coverage(editor.document().artwork.coverage.iter().next().unwrap().0);
+    for stroke in 0..64u8 {
+        if stroke==20 {
+            let art=&editor.document().artwork;let h=editor.document().working.occurrence.unwrap();
+            let mut occurrence=art.occurrences.get(h).unwrap().clone();occurrence.name="Hatching 色".into();
+            editor.perform(Edit::Occurrence(RecordChange::replace(&art.occurrences,h,Some(occurrence)).unwrap())).unwrap();
+        }
+        let (target,data)=if stroke%2==0 {(paint,raster(RasterPlane::Color,stroke,true))}else {(coverage,raster(RasterPlane::Mask,stroke,false))};
+        if stroke==40 {
+            let pending=RasterRevision::pending();
+            editor.perform(Edit::SetRaster {target,revision:pending.clone()}).unwrap();
+            pending.publish(Ok((*data.wait_data().unwrap()).clone())).unwrap();
+        }else {editor.perform(Edit::SetRaster {target,revision:data}).unwrap();}
+    }
+    for _ in 0..5 {assert!(editor.undo().unwrap());}
+    let cancel=AtomicBool::new(false);
+    let capture=editor.capture_session(editor.capture(11,editor.document().output().context.clone()).unwrap()).unwrap();
+    let (current,undo,redo)=capture.documents(&cancel).unwrap();
+    for (replayed,entries) in [(undo,&capture.undo),(redo,&capture.redo)] {
+        let mut document=current.clone();document.revision=0;document.working.generation=0;
+        assert_eq!(replayed.len(),entries.len());
+        for ((state,checkpoint),(edit,expected)) in replayed.iter().zip(entries.iter().rev()) {
+            document.apply(edit.clone()).unwrap();
+            assert_eq!(checkpoint,expected);assert_eq!(state.revision,document.revision);assert_eq!(state.working,document.working);
+            assert_eq!(state.next_stroke_id,document.next_stroke_id);assert_eq!(state.artwork,document.artwork);
+        }
+    }
+    let mut restored=reopen(&editor);
+    while editor.undo().unwrap() {assert!(restored.undo().unwrap());assert_editor(&editor,&restored);}
+    assert!(!restored.undo().unwrap());
+    while editor.redo().unwrap() {assert!(restored.redo().unwrap());assert_editor(&editor,&restored);}
+    assert!(!restored.redo().unwrap());
+}
 
 #[test]
 fn paint_color_modes_and_sample_descriptors_survive_private_history() {

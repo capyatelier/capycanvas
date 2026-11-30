@@ -112,6 +112,17 @@ fn tile_inventory() -> (ResourceInventory,[Value;2]) {
     (inventory,references)
 }
 #[test]
+fn reinserting_a_tile_keeps_its_entry_and_another_owner_of_its_id_still_conflicts() {
+    let blob=tile(7);let mut inventory=ResourceInventory::default();
+    let reference=inventory.tile(blob.clone()).unwrap();let stored=inventory.stored_bytes;
+    assert_eq!(inventory.tile(blob.clone()).unwrap(),reference);
+    assert_eq!(inventory.stored_bytes,stored);assert_eq!(inventory.entries.len(),1);
+    assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
+    let other=TileBlob::from_compressed_with_id(blob.resource_id(),blob.descriptor,blob.content_digest().unwrap(),blob.memory_compressed().unwrap().unwrap()).unwrap();
+    assert!(inventory.tile(Arc::new(other)).unwrap_err().contains("owner differs"));
+    assert!(matches!(&inventory.entries[&blob.resource_id()].payload,Payload::Tile(kept) if Arc::ptr_eq(kept,&blob)));
+}
+#[test]
 fn equal_tile_payloads_keep_ids_but_read_validate_and_charge_one_physical_range() {
     use super::super::ByteSource;
     use std::sync::atomic::AtomicUsize;

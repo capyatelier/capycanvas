@@ -42,7 +42,8 @@ impl EditorCapture {
         fn history(current:&Document,entries:&[(Edit,u64)],cancel:&AtomicBool)->Result<Vec<(Document,u64)>,String> {
             let mut document=current.clone();document.revision=0;document.working.generation=0;let mut states=Vec::with_capacity(entries.len());
             for (edit,checkpoint) in entries.iter().rev() {
-                active(cancel)?;document.apply(edit.clone()).map_err(|e|e.to_string())?;
+                active(cancel)?;
+                match edit {Edit::SetRaster {target,revision}=>document.swap_raster(*target,revision.clone()),edit=>document.apply(edit.clone())}.map_err(|e|e.to_string())?;
                 states.push((document.clone(),*checkpoint));
             }
             Ok(states)
