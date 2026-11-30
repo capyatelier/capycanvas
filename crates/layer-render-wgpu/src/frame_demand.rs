@@ -180,7 +180,8 @@ impl WgpuRasterizer {
             ("settling", self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
                 else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
                 else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), self.restore_preparation()).unwrap_or(Runnable) })),
-            ("retouch sources", self.retouch.as_ref().and_then(|retouch| Outstanding::either(retouch.refused_room(self), gated(retouch.pending())))),
+            ("retouch sources", self.retouch.as_ref().and_then(|retouch| Outstanding::either(retouch.refused_room(self),
+                gated(retouch.pending()).map(|state| if retouch.compiled() { state } else { Blocked(Input::Compile) })))),
             ("navigator", self.navigator.outstanding(self).map(|state| match objects { Some(Blocked(input)) => Blocked(input), _ => state })),
             ("floor", crate::scene::scale::Floor::demand(self)),
             ("canonical names", (self.navigator.waiting_for_name()

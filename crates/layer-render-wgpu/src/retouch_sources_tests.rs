@@ -658,6 +658,21 @@ fn a_clone_reads_a_lone_watercolor_reference_as_it_is_composed_not_as_its_raw_pi
 }
 
 #[test]
+fn a_reference_prefetch_waits_for_the_pipelines_it_captures_with() {
+    let mut fixture=Fixture::new(document([256;2]));let (r,frame)=fixture.frame();
+    crate::test_support::submit_settled(r,frame);
+    let paused=r.compilation.batch();
+    r.prepare_retouch(Some(&RetouchPreparation {execution:layer_core::BrushExecution::Clone,target:TARGET,retouch:Retouch {source:RetouchSource::References,references:Arc::new([PHOTO_USE].into()),..Default::default()},points:vec![Point {x:100.,y:100.}]}));
+    for _ in 0..4 { crate::test_support::submit_ready(r,FramePacket {composite_all:false,..frame}).unwrap(); }
+    assert!(r.outstanding_terms().contains(&("retouch sources",crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Compile))),
+        "the prefetch sleeps on the pipelines it captures with: {:?}",r.outstanding_terms());
+    drop(paused);
+    crate::test_support::submit_settled(r,frame);
+    let (_,complete)=sample(r,[0,0],[0.;2]);
+    assert!(complete,"the reference is captured once its pipelines compile");
+}
+
+#[test]
 fn retouch_reference_reads_arbitrary_base_offset_and_transparent_tile_override() {
     use layer_core::authored::{PaintBase, PaintBasePolicy};
     use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};

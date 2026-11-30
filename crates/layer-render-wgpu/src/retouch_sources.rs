@@ -394,6 +394,11 @@ impl RetouchSources {
         self.pipelines.required(self.prepared.as_ref().map_or(BrushExecution::Clone,|p|p.execution))
     }
 
+    pub fn compiled(&self) -> bool {
+        let (render, compute) = self.pipelines();
+        render.iter().all(Deferred::ready) && compute.iter().all(Deferred::ready)
+    }
+
     pub fn prepared(&self) -> bool {
         self.prepared.is_some()
     }
@@ -510,6 +515,11 @@ impl RetouchSources {
         let extent = r.document_extent;
         let region = page_rect(coordinate).intersect(PixelRect::full(extent));
         if region.is_empty() {
+            return Ok(None);
+        }
+        let (render, compute) = self.pipelines();
+        if !(r.compilation.require(&render, startup::BRUSH) & r.compilation.require(&compute, startup::BRUSH)) {
+            self.pending = true;
             return Ok(None);
         }
         if let Some(layer) = lone_layer(&frame) {
