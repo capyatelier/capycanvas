@@ -140,6 +140,8 @@ impl Owner {
     fn start(mut poll:impl FnMut()->Result<bool,String>+Send+'static,handle:RetirementHandle,receiver:mpsc::Receiver<Message>,queue:Arc<OnceLock<wgpu::Queue>>,loss:Arc<crate::pipeline_device::DeviceLoss>)->std::io::Result<Self> {
         let worker_handle=handle.clone();
         let worker=std::thread::Builder::new().name("capy-gpu-poll".into()).spawn(move|| {
+            #[cfg(target_vendor="apple")]
+            unsafe {libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,0);}
             let mut failure=None;
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(&mut poll,&worker_handle,&receiver,&queue,&loss,&mut failure);
@@ -366,6 +368,18 @@ mod tests {
         let notified=notified.expect("retirement release must wake its capacity waiter");
         assert!(notified<loop_end && notified.duration_since(dropped)<=Duration::from_millis(50),"capacity waiter did not wake within50ms");
         assert_eq!(tier.used(),0);
+    }
+    #[cfg(target_vendor="apple")]
+    #[test]
+    fn the_poll_owner_runs_at_the_render_thread_quality_of_service() {
+        let (send,receive)=mpsc::channel();
+        let _owner=owner(move|| {
+            let (mut class,mut priority)=(libc::qos_class_t::QOS_CLASS_UNSPECIFIED,0);
+            unsafe {libc::pthread_get_qos_class_np(libc::pthread_self(),&mut class,&mut priority);}
+            let _=send.send(class);Ok(false)
+        });
+        let class=receive.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(class,libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE),"the GPU poll thread runs at {class:?}, below the render thread it can block");
     }
     #[test]
     fn the_poll_owner_sleeps_until_its_submission_completes() {
