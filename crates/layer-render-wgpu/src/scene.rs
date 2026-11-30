@@ -229,6 +229,23 @@ enum Job {
         height: u32,
     },
 }
+impl Job {
+    fn writes(&self, texture: &wgpu::Texture) -> bool {
+        match self {
+            Self::Collection(job) => job.output.texture() == texture,
+            Self::Vector(job) => job.output.texture() == texture,
+            Self::Placement(job) => job.target() == texture,
+            Self::Compose { output, .. } | Self::Reduce { output, .. } => output.texture() == texture,
+            Self::Resample { views, .. } => views[1].texture() == texture,
+            Self::Transform(region) => region.destination() == texture,
+            Self::VectorResample { target, .. } | Self::Effect { target, .. } | Self::Draw { target, .. }
+            | Self::Clear(target, _) | Self::Watercolor { target, .. } => target.texture() == texture,
+            Self::Fold(fold) => fold.target.texture() == texture,
+            Self::Copy { destination, .. } => destination == texture,
+            Self::Publish { .. } | Self::Sampling(_) | Self::PaintBase(_) | Self::Positions(..) | Self::DecodedTile(_) => false,
+        }
+    }
+}
 fn needs_blend(device:&PipelineDevice,job:&Job)->bool {
     device.portable_blend() && matches!(job,Job::Draw {over:true,..}|Job::Watercolor {..})
 }
@@ -2762,22 +2779,29 @@ impl Scene {
     }
 
     fn encode_jobs_inner(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>) -> Result<(), GpuRasterError> {
+        self.encode_jobs_watching(r, encoder, grid, None)
+    }
+    fn encode_jobs_watching(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>,
+        watch: Option<(&wgpu::Texture, &mut bool)>,
+    ) -> Result<(), GpuRasterError> {
         #[cfg(test)]
         crate::scene::sources::assert_reading("job encoding");
 
         let mut jobs=std::mem::take(&mut self.jobs);
         let mut source_jobs=std::mem::take(&mut self.source_jobs);
-        let result=self.encode_batch(r,encoder,grid,&jobs,&source_jobs);
+        let result=self.encode_batch(r,encoder,grid,&jobs,&source_jobs,watch);
         if result.is_ok() {jobs.clear();source_jobs.clear();}
         self.jobs=jobs;self.source_jobs=source_jobs;
         result
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Batch encoding shares jobs, source ranges and optional write watch")]
     fn encode_batch(
         &mut self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
         grid: Option<[u32;4]>, jobs: &[Job], source_jobs: &[std::ops::Range<usize>],
+        mut watch: Option<(&wgpu::Texture, &mut bool)>,
     ) -> Result<(), GpuRasterError> {
         let job_grid = |i| grid.filter(|_| !source_jobs.iter().any(|range| range.contains(&i)));
         self.effects.encode_preparation(&mut r.uploads, encoder, jobs.iter().filter_map(|job| match job {
@@ -2847,6 +2871,12 @@ impl Scene {
                 if jobs[i..end].iter().any(|job|matches!(job,Job::Placement(_) | Job::Reduce {..} | Job::Watercolor {..})) {
                     crate::test_support::PassCounts {material_batches:1,..Default::default()}.record();
                 }
+                if let Some((watched, hit)) = watch.as_mut()
+                    && jobs[i..end].iter().any(|job| !matches!(job, Job::Clear(..)) && job.writes(watched))
+                {
+                    **hit = true;
+                    watch = None;
+                }
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("placed material tiles"), timestamp_writes: None,
                 });
@@ -2911,6 +2941,12 @@ impl Scene {
                 let (layout, inputs, pipeline) = &r.scene_pipelines.constant;
                 let end = (i + 1..jobs.len()).find(|&j| !matches!(&jobs[j],Job::Publish {..}) && !is_compute(&jobs[j]) && !compute_clear(j) && !overwritten_clear(j))
                     .unwrap_or(jobs.len());
+                if let Some((watched, hit)) = watch.as_mut()
+                    && (i..end).any(|j| !overwritten_clear(j) && !matches!(&jobs[j], Job::Publish { .. }) && jobs[j].writes(watched))
+                {
+                    **hit = true;
+                    watch = None;
+                }
                 let pass = encoder.compute_pass();
                 self.effect_passes+=u64::from(jobs[i..end].iter().any(|job|matches!(job,Job::Effect {..})));
                 for (j, job) in jobs.iter().enumerate().take(end).skip(i) {
@@ -2988,6 +3024,11 @@ impl Scene {
                 encoded_through = end;
                 continue;
             }
+            if matches!(job, Job::Clear(..)) && overwritten_clear(i) { continue; }
+            if !matches!(job, Job::Transform(_)) && let Some((watched, hit)) = watch.as_mut() && job.writes(watched) {
+                **hit = true;
+                watch = None;
+            }
             match job {
                 Job::Publish {..}=>Self::publish_job(r,&encoder.submission(),job)?,
                 Job::Collection(job) => r.scene_pipelines.objects.clone().preview(&r.device,encoder,&mut r.uploads,job,&r.empty_view)?,
@@ -2995,6 +3036,7 @@ impl Scene {
                 Job::Vector(job) => self.vectors.encode(r,encoder,job)?,
                 Job::Transform(region) => {
                     region.encode(r, encoder, &self.buffer, ((base+i)*self.stride) as u64)?;
+                    if let Some((watched, hit)) = watch.as_mut() && region.destination() == *watched { **hit = true; watch = None; }
                 }
                 Job::PaintBase(assembly) => assembly.encode(r,encoder),
                 Job::Placement(_) | Job::Reduce { .. } | Job::Compose { .. } | Job::Resample { .. } | Job::Fold(_) => unreachable!(),
@@ -3007,7 +3049,6 @@ impl Scene {
                 }
                 Job::DecodedTile(pending) => Self::recorded_upload(pending)?,
                 Job::Clear(target, color) => {
-                    if overwritten_clear(i) { continue; }
                     let attachments = [Some(attachment(target, wgpu::LoadOp::Clear(*color)))];
                     let _pass = encoder.begin_render_pass(&descriptor(&attachments));
                 }

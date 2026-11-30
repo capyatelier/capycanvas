@@ -664,11 +664,18 @@ pub(crate) fn flush_engine(engine: &mut layer_engine::CanvasEngine<WgpuRasterize
     }
 }
 pub(crate) fn submit_ready(r: &mut WgpuRasterizer, frame: FramePacket<'_>) -> Result<(), GpuRasterError> {
+    submit_ready_before(r, frame, |_| {})
+}
+pub(crate) fn submit_ready_before(
+    r: &mut WgpuRasterizer, frame: FramePacket<'_>, mut before: impl FnMut(&mut WgpuRasterizer),
+) -> Result<(), GpuRasterError> {
     let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
     let preview = r.transform_preview.clone();
     loop {
+        before(r);
         r.poll_pending(frame.view)?;
         pace(r);
+        before(r);
         if r.can_submit() && let std::task::Poll::Ready(result) = r.submit_when_ready(frame, preview.as_ref()) { return result; }
         assert!(std::time::Instant::now() < deadline, "frame dependencies must become ready");
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -720,6 +727,13 @@ pub(crate) fn submit_settled(r: &mut WgpuRasterizer, frame: FramePacket<'_>) {
 }
 
 pub(crate) fn submit_settled_observing(r: &mut WgpuRasterizer, frame: FramePacket<'_>, mut observe: impl FnMut(&WgpuRasterizer)) {
+    submit_settled_with(r, frame, |_| {}, |r| observe(r));
+}
+
+pub(crate) fn submit_settled_with(
+    r: &mut WgpuRasterizer, frame: FramePacket<'_>,
+    mut before: impl FnMut(&mut WgpuRasterizer), mut observe: impl FnMut(&mut WgpuRasterizer),
+) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let idle = FramePacket { dabs: &[], dab_batches: &[], restore_rasters: &[],
         reset_layers: false, composite_all: false, ..frame };
@@ -729,11 +743,13 @@ pub(crate) fn submit_settled_observing(r: &mut WgpuRasterizer, frame: FramePacke
     r.set_preparation_wake(Arc::new(move || { if let Some(wake) = &forward { wake(); } let _ = signal.send(()); }));
     let mut first = true;
     loop {
+        before(r);
         r.poll_startup().unwrap();
         r.poll_pending(frame.view).unwrap();
         let next = if first { frame } else { idle };
         let preview = r.transform_preview.clone();
         pace(r);
+        before(r);
         if r.can_submit() && let std::task::Poll::Ready(result) = r.submit_when_ready(next, preview.as_ref()) {
             result.unwrap();
             first = false;

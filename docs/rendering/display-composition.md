@@ -218,7 +218,10 @@ canonicalization still invalidates every rewritten page. Spatial and global
 programs retain their dependency propagation. A full-document
 overview serves pixels outside the window. Covered overview
 regions derive from completed detail; uncovered regions use reduced composition,
-avoiding duplicate exact-source work.
+avoiding duplicate exact-source work. Every write to the main window marks the
+corresponding document area for the overview as soon as the write is encoded. A
+later wait for a display page cannot erase it. The overview consumes that damage
+when its own reduction succeeds. An abandoned submission leaves the area owed.
 Unwritten pages show the finest whole-document picture available: a complete
 overview, a previous view, or the display floor. The floor is a pinned
 whole-document image at the Navigator's plan. It is written in the same
@@ -271,7 +274,15 @@ source or layer edges use eight samples per axis.
 
 Navigator uses one renderer-owned retained whole-document image, at most 512
 texels on either side, shared by standalone and in-surface presenters. It copies
-or reduces a completed whole-document level when available. Direct roots evaluate
+or reduces a completed whole-document level when available. During a stroke and
+after pen-up, it can copy or reduce only the area changed in a whole-document
+main level or overview when it holds an unbroken change record from that source
+and keeps the same valid destination and format. Switching sources, losing that
+record or replacing the destination requires a full copy or reduction, and empty
+damage can advance the record without writing pixels or advancing the visible
+revision. A write-free graph composition attempt keeps the record, while the
+first write to, or replacement of, the Navigator root clears it even if the
+attempt later defers; only inheritance establishes a new record. Direct roots evaluate
 through the same graph and resampler at thumbnail resolution, retaining a coarser
 prepared source level when the main view already uses one. Their main output
 stays virtual. Navigator, coarse coverage, refinement and source/mask levels share

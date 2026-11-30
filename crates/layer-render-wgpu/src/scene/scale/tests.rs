@@ -643,7 +643,7 @@ fn stack_occurrence(doc: &mut Document, name: &str, entries: Vec<OccurrenceHandl
     let stack = doc.artwork.stacks.insert(PortableId::random(), Stack { entries }).unwrap();
     doc.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Stack(stack), name)).unwrap()
 }
-fn set_root_entries(doc: &mut Document, entries: Vec<OccurrenceHandle>) { let stack=doc.composition().result; doc.artwork.stacks.get_mut(stack).unwrap().entries=entries; reindex(doc); }
+pub(super) fn set_root_entries(doc: &mut Document, entries: Vec<OccurrenceHandle>) { let stack=doc.composition().result; doc.artwork.stacks.get_mut(stack).unwrap().entries=entries; reindex(doc); }
 
 fn swap_entries(doc:&mut Document,a:usize,b:usize){ let stack=doc.composition().result;doc.artwork.stacks.get_mut(stack).unwrap().entries.swap(a,b);reindex(doc); }
 

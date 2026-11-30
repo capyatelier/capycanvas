@@ -1,11 +1,18 @@
 use super::*;
 use layer_core::raster::ContentVersion;
 
+pub(super) struct Inherited {
+    pub(super) contact: Option<u64>,
+    pub(super) submission: submission::Submission,
+    pub(super) taken: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Pixels {
     root: Option<Box<Window>>,
     next: Option<Box<Window>>,
     unreduced: Backlog,
+    inherited: Option<Inherited>,
 }
 #[derive(Default)]
 pub(super) struct Backlog {region:PixelRect,taken:Vec<(submission::Submission,PixelRect)>}
@@ -149,9 +156,9 @@ impl Pixels {
         self.unreduced.add(region);
         if let Some(root)=&mut self.root {root.changed=root.changed.union(region);}
     }
-    pub(super) fn take_changes(&mut self,source:&WindowSource,since:Option<u64>)->(u64,PixelRect) {
+    pub(super) fn take_changes(&mut self,source:&WindowSource,since:Option<u64>)->Option<(u64,PixelRect)> {
         self.root.iter_mut().chain(&mut self.next).find(|window|window.image.texture==source.image.texture)
-            .map_or_else(||(new_take(),source.image.plan.bounds),|window|window.take_changes(since))
+            .map(|window|window.take_changes(since))
     }
     pub(super) fn hold_current(&mut self,frame:&Arc<SignatureFrame>) {
         if let Some(image)=self.root.as_deref_mut().and_then(Window::committed_mut) {image.current=Some(Current {frame:frame.clone(),derived:false});}
@@ -178,7 +185,12 @@ impl Pixels {
         self.unreduced.add(PixelRect::new(0,0,root[0],root[1]));
         true
     }
+    pub(super) fn inherited(&self)->Option<&Inherited> {self.inherited.as_ref()}
+    pub(super) fn inherited_mut(&mut self)->Option<&mut Inherited> {self.inherited.as_mut()}
+    pub(super) fn set_inherited(&mut self,inherited:Option<Inherited>) {self.inherited=inherited;}
+    pub(super) fn clear_inherited(&mut self) {self.inherited=None;}
     pub(super) fn take(&mut self)->Vec<Image> {
+        self.inherited=None;
         self.root.take().into_iter().chain(self.next.take()).map(|window|window.image).collect()
     }
 }
@@ -1766,7 +1778,7 @@ impl RegionRecords {
         Ok((self.record_binding.clone(),binding,offset,[width,height],PixelRect::new(x,y,x+width,y+height)))
     }
     fn project_batch(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,copies:&[(&Projection,&Image)],
-        color:layer_core::color::DocumentColor,blend:layer_core::BlendSpace,
+        color:layer_core::color::DocumentColor,blend:layer_core::BlendSpace,before_write:impl FnOnce(),
     )->Result<(),GpuRasterError> {
         let mut records=Vec::with_capacity(copies.len());
         for (copy,output) in copies {
@@ -1774,6 +1786,7 @@ impl RegionRecords {
                 && copy.key.color==color && copy.key.blend_space==blend {None}
                 else {Some(self.project(r,encoder,&copy.image,&output.view,output.plan,copy.region,&copy.key,color,blend)?)});
         }
+        before_write();
         let mut pass:Option<wgpu::ComputePass<'static>>=None;
         let mut written=Vec::<(wgpu::Texture,PixelRect)>::new();
         for ((copy,output),record) in copies.iter().zip(records) {
@@ -1866,7 +1879,7 @@ impl Cache {
             self.above.ensure_root(r,plan,self.precision.format(),"moving paths foreground projection",window);
         }
         let output=self.above.root().unwrap();
-        commands.project_batch(r,encoder,&copies.iter().map(|copy|(copy,output)).collect::<Vec<_>>(),self.color,self.graph.blend_space())?;
+        commands.project_batch(r,encoder,&copies.iter().map(|copy|(copy,output)).collect::<Vec<_>>(),self.color,self.graph.blend_space(),|| {})?;
         let store=self.pages.lock().unwrap();
         for copy in &copies {copy.image.clone().track(encoder);}
         let versions=copies.iter().flat_map(|copy|copy.versions.iter().cloned()).collect();
@@ -1945,7 +1958,8 @@ impl Cache {
             || copy.key.level!=self.plan.level || copy.key.color!=self.color || copy.key.blend_space!=self.graph.blend_space());
         if conversion && !commands.projection_ready(r,self.precision.format()) {return Err(GpuRasterError::NotReady);}
         let output=self.pixels.root().ok_or(GpuRasterError::NotReady)?.clone();
-        commands.project_batch(r,encoder,&copies.iter().map(|(_,copy,_)|(copy,&output)).collect::<Vec<_>>(),self.color,self.graph.blend_space())?;
+        let pairs:Vec<_>=copies.iter().map(|(_,copy,_)|(copy,&output)).collect();
+        commands.project_batch(r,encoder,&pairs,self.color,self.graph.blend_space(),|| self.pixels.clear_inherited())?;
         #[cfg(test)]
         crate::test_support::PassCounts {projected_copies:copies.len() as u64,destination_units:copies.len() as u64,..Default::default()}.record();
         let submission=encoder.submission();let mut changed=PixelRect::EMPTY;
@@ -2363,6 +2377,11 @@ impl Cache {
             .map(|(cell,coordinate)|(bounds(coordinate,self.plan.level,self.plan.extent),cell.wait.clone())).collect());
         Pairing {held,live}
     }
+    pub(super) fn take_window_changes(&mut self,source:&WindowSource,since:Option<u64>)->(u64,PixelRect) {
+        self.pixels.take_changes(source,since)
+            .or_else(||self.overview.as_deref_mut().and_then(|overview|overview.pixels.take_changes(source,since)))
+            .unwrap_or_else(||(new_take(),source.image.plan.bounds))
+    }
     pub(super) fn current_window(&self,reader:&Cache)->Option<WindowSource> {
         #[cfg(test)] crate::test_support::PassCounts {navigator_checks:1,..Default::default()}.record();
         if self.transform.is_some() || self.plan.bounds!=PixelRect::full(self.plan.extent) || reader.plan.bounds!=self.plan.bounds {return None;}
@@ -2389,9 +2408,12 @@ impl Cache {
     }
     pub(super) fn inherit(&mut self,scene:&Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,commands:&mut RegionRecords,source:WindowSource,region:PixelRect)->Result<PixelRect,GpuRasterError> {
         let reduced=self.reduce_from(scene,r,encoder,commands,&source.image,region)?.ok_or(GpuRasterError::NotReady)?;
-        for cell in &mut self.cells.lock().unwrap().cells {cell.shown=None;cell.invalidate();}
-        self.pixels.commit_root(encoder.submission(),Vec::new(),source.versions,source.current,source.authored);
+        self.commit_inherited(encoder.submission(),source);
         Ok(reduced)
+    }
+    pub(super) fn commit_inherited(&mut self,submission:submission::Submission,source:WindowSource) {
+        for cell in &mut self.cells.lock().unwrap().cells {cell.shown=None;cell.invalidate();}
+        self.pixels.commit_root(submission,Vec::new(),source.versions,source.current,source.authored);
     }
     #[cfg(test)]
     pub(in crate::scene) fn retained_ready(&self)->bool {self.ready_at(Accuracy::Display)}

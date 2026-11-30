@@ -134,6 +134,9 @@ impl PreparedRegion {
     pub fn values(&self) -> Option<&[u8; resample::UNIFORM_BYTES as usize]> {
         match &self.0 { Region::Draw { values, .. } => Some(values), Region::Copy { .. } => None }
     }
+    pub fn destination(&self) -> &wgpu::Texture {
+        match &self.0 { Region::Copy { destination, .. } | Region::Draw { destination, .. } => destination.texture() }
+    }
     pub fn encode(&self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder,
         uniforms: &wgpu::Buffer, offset: u64,
     ) -> Result<(), GpuRasterError> {

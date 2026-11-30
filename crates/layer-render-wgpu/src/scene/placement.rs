@@ -30,6 +30,7 @@ pub(super) struct PlacementJob {
 
 impl PlacementJob {
     pub(super) fn work(&self)->u64 {self.region.area().saturating_mul(u64::from(self.taps.max(1)))}
+    pub(super) fn target(&self) -> &wgpu::Texture { self.target.texture() }
     pub(super) fn source_views(&self) -> impl Iterator<Item = &wgpu::TextureView> {
         self.sources.iter().map(|(_, view)| view).chain(self.positions.iter())
     }

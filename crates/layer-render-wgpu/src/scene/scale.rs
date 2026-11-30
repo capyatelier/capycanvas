@@ -1511,7 +1511,13 @@ impl Cache {
     fn encode_units(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder,
         units: impl IntoIterator<Item = Unit>,
     ) -> Result<(), GpuRasterError> {
-        if let Err(error) = scene.encode_jobs_inner(r, encoder, None) {
+        let mut wrote_root = false;
+        let result = {
+            let watch = self.pixels.inherited().and(self.pixels.root()).map(|image| (&image.texture, &mut wrote_root));
+            scene.encode_jobs_watching(r, encoder, None, watch)
+        };
+        if wrote_root { self.pixels.clear_inherited(); }
+        if let Err(error) = result {
             scene.discard_unencoded_jobs();return Err(error);
         }
         for mut unit in units {

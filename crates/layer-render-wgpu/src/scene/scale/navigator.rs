@@ -5,8 +5,6 @@ std::thread_local! {
     static RENDER_GRAPHS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};
 }
 
-struct Inherited {contact:u64,taken:u64}
-
 #[derive(Default)]
 pub(crate) struct Navigator {
     cache: Option<Cache>,
@@ -14,7 +12,6 @@ pub(crate) struct Navigator {
     pub revision: u64,
     contact: Option<u64>,
     stale: bool,
-    inherited: Option<Inherited>,
 }
 
 impl Navigator {
@@ -44,11 +41,11 @@ impl Navigator {
     }
     pub fn scale(&self) -> f32 { self.cache.as_ref().map_or(1., |c| (1 << c.plan.level) as f32) }
     pub fn storage_bytes(&self) -> u64 { self.cache.as_ref().map_or(0, Cache::window_bytes) }
-    pub(crate) fn release(&mut self) { self.cache = None; self.inherited = None; }
+    pub(crate) fn release(&mut self) { self.cache = None; }
 
     pub(in crate::scene) fn prepare(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,pages:Pages,reset:bool)->Result<(),GpuRasterError> {
         #[cfg(test)] crate::test_support::PassCounts {navigator_checks:1,..Default::default()}.record();
-        self.contact=None;self.stale=false;self.inherited=None;
+        self.contact=None;self.stale=false;
         let plan=display_mips::Plan::new(packet.document_extent)?;
         if reset || self.cache.as_ref().is_none_or(|cache|cache.plan!=plan) {
             let window=self.cache.as_ref().map(|cache|cache.window);
@@ -58,6 +55,21 @@ impl Navigator {
         let cache=self.cache.as_mut().unwrap();
         cache.pages=pages;
         cache.prepare_graph(r,packet,scene)
+    }
+    #[cfg(test)]
+    fn inherited(&self)->Option<&pages::Inherited> {self.cache.as_ref()?.pixels.inherited()}
+    #[cfg(test)]
+    fn clear_inherited(&mut self) {if let Some(cache)=&mut self.cache {cache.pixels.clear_inherited();}}
+    fn inherited_since(&self,contact:Option<u64>)->Option<u64> {
+        let cache=self.cache.as_ref()?;
+        let earlier=cache.pixels.inherited()?;
+        let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
+        let root=cache.pixels.committed_root()?;
+        let matches=valid
+            && root.image().texture.format()==cache.precision.format()
+            && root.submission().same(&earlier.submission)
+            && (contact.is_none() || earlier.contact==contact);
+        matches.then_some(earlier.taken)
     }
     pub(super) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
     pub(in crate::scene) fn follows(&self,display:&Cache)->bool {self.contact.is_some() && self.contact==display.contact_id()}
@@ -76,20 +88,23 @@ impl Navigator {
         let follows=followed.is_some();
         let behind=!follows && display.holds_advanced_frame();
         let deferred=self.held(r) || changed && self.view().is_some() && packet.time_seconds>=self.refreshed && packet.time_seconds-self.refreshed<0.05;
-        let mut inherited=None;
+        let mut candidate=None;
         let source=if let Some((source,contact))=followed {
             if deferred {
                 self.stale=true;self.contact=Some(contact);return Ok(());
             }
-            let since=self.inherited.take().filter(|earlier|earlier.contact==contact && self.view().is_some()).map(|earlier|earlier.taken);
-            let (taken,region)=r.scale_display.as_mut().unwrap().pixels.take_changes(&source,since);
-            if region.is_empty() {
-                self.inherited=Some(Inherited {contact,taken});self.contact=Some(contact);self.stale=false;return Ok(());
+            let since=self.inherited_since(Some(contact));
+            let (taken,region)=r.scale_display.as_mut().unwrap().take_window_changes(&source,since);
+            if region.is_empty() && self.cache.as_ref().is_some_and(|cache|cache.presented_matches_expected()) {
+                if let Some(earlier)=self.cache.as_mut().and_then(|cache|cache.pixels.inherited_mut()) {earlier.taken=taken;}
+                self.contact=Some(contact);self.stale=false;return Ok(());
             }
-            inherited=Some(Inherited {contact,taken});
+            candidate=Some((Some(contact),taken));
             Some((source,Some(contact),region))
         } else if behind && self.view().is_some() {
-            self.contact=None;self.inherited=None;self.stale=true;return Ok(());
+            self.contact=None;
+            if let Some(cache)=&mut self.cache {cache.pixels.clear_inherited();}
+            self.stale=true;return Ok(());
         } else {
             let pages=display.pages.clone();
             self.prepare(r,packet,r.scene.as_ref().unwrap(),pages,false)?;
@@ -98,14 +113,31 @@ impl Navigator {
             let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
             if matches && valid || deferred {return Ok(());}
             let cache=self.cache.as_ref().unwrap();
-            let source=r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
-                .filter_map(|window|window.current_window(cache).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level())
-                .map(|(source,contact)|(source,contact,cache.plan.bounds));
-            if source.is_none() && self.awaits_producer(r) {self.stale=true;return Ok(());}
-            source
+            let selected=r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
+                .filter_map(|window|window.current_window(cache).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level());
+            match selected {
+                Some((source,contact))=>{
+                    let since=self.inherited_since(None);
+                    let (taken,region)=r.scale_display.as_mut().unwrap().take_window_changes(&source,since);
+                    candidate=Some((None,taken));
+                    Some((source,contact,region))
+                },
+                None if self.awaits_producer(r)=>{self.stale=true;return Ok(());},
+                None=>None,
+            }
         };
         let contact=source.as_ref().and_then(|(source,contact,_)|contact.filter(|_|source.current()));
         let cache = self.cache.as_mut().unwrap();
+        if source.as_ref().is_some_and(|(_,_,region)|region.is_empty()) {
+            let (source,_,_)=source.unwrap();
+            cache.release_streaming();
+            cache.commit_inherited(encoder.submission(),source);
+            if !follows && !cache.presented_matches_expected() {return Ok(());}
+            self.contact=contact;
+            if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
+            self.stale=behind;
+            return Ok(());
+        }
         let write = crate::submission::CacheWrite::new();
         let mut scene = r.scene.take().unwrap();
         let scene_write = scene.begin_write(r,encoder)?;
@@ -140,7 +172,8 @@ impl Navigator {
             return Ok(());
         }
         cache.submission_valid = Some(write.validity());
-        self.contact=contact;self.inherited=inherited;
+        self.contact=contact;
+        if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
         write.track(encoder);
         scene_write.track(encoder);
         self.refreshed = packet.time_seconds;self.stale=behind;
@@ -617,7 +650,7 @@ mod tests {
                     Mishap::BlockedCell(blocked) if step==blocked+1=>crate::test_support::settle_decodes(r),
                     _=>{},
                 }
-                if twin==1 {r.navigator.inherited=None;}
+                if twin==1 {r.navigator.clear_inherited();}
                 let (counts,revision)=(crate::test_support::PassCounts::snapshot(),r.navigator.revision);
                 crate::test_support::submit_ready(r,FramePacket {dabs,dab_batches:&batches,time_seconds:time,..frame}).unwrap();
                 frames[twin]=(crate::test_support::PassCounts::snapshot().delta(counts).window_reduced_texels,r.navigator.revision!=revision);
@@ -629,7 +662,7 @@ mod tests {
             let [contact,_]=twins.each_ref().map(|r| {
                 let display=r.scale_display.as_ref().unwrap();
                 let cell=pages::coordinates(under_the_stroke(),display.plan.level).next().unwrap();
-                Contact {id:display.contact_id(),shown:display.coverage_complete(),remembered:r.navigator.inherited.is_some(),
+                Contact {id:display.contact_id(),shown:display.coverage_complete(),remembered:r.navigator.inherited().is_some(),
                     owed:display.shown_cells().into_iter().any(|(coordinate,shown)|coordinate==cell && shown.is_none()),
                     sourced:display.contact_id().zip(r.navigator.cache.as_ref()).is_some_and(|(id,cache)|display.contact_window(id,cache).is_some())}
             });
@@ -1350,5 +1383,408 @@ mod tests {
         let shown=navigator_texel(&r,[600,400]);
         assert!(!r.navigator.pending() && r.navigator.content_revision().is_some() && shown[0]>before[0]+0.2,
             "after pen-up the Navigator names the revision that shows the mark: {shown:?}, before the stroke {before:?}");
+    }
+
+    fn renderer(doc:&Document)->WgpuRasterizer {
+        let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        layer_render::CanvasRenderer::set_working_layer(&mut r,doc.working.occurrence);
+        r
+    }
+    fn odd_hdr_document()->Document {
+        let extent=[2051,1027];
+        let mut doc=Document::new(layer_core::authored::PortableId::random(),extent[0],extent[1],
+            layer_core::DocumentNames {paint:"Current ink".into(),paper:"Paper".into()});
+        let SourceTarget::Paint(paint)=doc.working.target.unwrap() else {unreachable!()};
+        doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent,|x,y|[(x/9) as u8,(y/5) as u8,40,255]).into()));
+        let root=doc.artwork.root;
+        let composition=doc.artwork.compositions.get_mut(root).unwrap();
+        composition.color.depth=layer_core::color::SampleDepth::F32;
+        composition.blend=layer_core::BlendSpace::Linear;
+        doc
+    }
+    fn hdr_dab(x:f32,y:f32,style:&layer_render::DabStyle,color:[f32;4])->layer_render::Dab {
+        let mut dab=super::super::tests::contact::material_dab(x,y,style);
+        dab.color_rgba_linear=color;
+        dab
+    }
+    fn view_frame<'a>(doc:&'a Document,zoom:f32,width_px:u32,height_px:u32)->FramePacket<'a> {
+        let mut frame=FramePacket {blend_space:doc.composition().blend,composite_all:false,..packet(doc.scene(),doc.composition().size)};
+        frame.view=layer_render::ViewState {width_px,height_px,document_to_surface:[zoom,0.,0.,zoom,0.,0.]};
+        frame
+    }
+    fn tap(target:SourceTarget,style:&layer_render::DabStyle,stroke_id:u64,dab:&layer_render::Dab)->DabBatch {
+        DabBatch {stroke_id:layer_core::StrokeId(stroke_id),stroke_start:true,stroke_end:true,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())}
+    }
+    fn empty_pen_up(target:SourceTarget,style:&layer_render::DabStyle,stroke_id:u64)->DabBatch {
+        DabBatch {stroke_id:layer_core::StrokeId(stroke_id),stroke_start:false,stroke_end:true,first_dab:0,dab_count:0,
+            ..crate::test_support::dab_batch(target,style.clone(),layer_core::Rect::EMPTY)}
+    }
+    fn whole_texels(r:&WgpuRasterizer)->u64 {r.navigator.cache.as_ref().unwrap().plan.size.map(u64::from).into_iter().product()}
+    fn assert_twin_bits(label:&str,twins:&[WgpuRasterizer;2]) {
+        let [partial,all]=twins.each_ref().map(|r|pixels(r).into_iter().map(|texel|texel.map(f32::to_bits)).collect::<Vec<_>>());
+        assert_eq!(partial.len(),all.len(),"{label}: Navigator dimensions match");
+        let differing=partial.iter().zip(&all).filter(|(a,b)|a!=b).count();
+        assert_eq!(differing,0,"{label}: {differing} Navigator texels differ from full-window reduction");
+    }
+    fn step_one(r:&mut WgpuRasterizer,frame:FramePacket<'_>,dabs:&[layer_render::Dab],batches:&[DabBatch],time:f32,clear_cursor:bool)->(u64,bool) {
+        let (counts,revision)=(crate::test_support::PassCounts::snapshot(),r.navigator.revision);
+        crate::test_support::submit_ready_before(r,FramePacket {dabs,dab_batches:batches,time_seconds:time,..frame},
+            |r|if clear_cursor {r.navigator.clear_inherited();}).unwrap();
+        crate::test_support::complete(r);
+        (crate::test_support::PassCounts::snapshot().delta(counts).window_reduced_texels,r.navigator.revision!=revision)
+    }
+    fn step_twins(label:&str,twins:&mut [WgpuRasterizer;2],frame:FramePacket<'_>,dabs:&[layer_render::Dab],batches:&[DabBatch],time:f32)->([u64;2],[bool;2]) {
+        let (a,b)=(step_one(&mut twins[0],frame,dabs,batches,time,false),step_one(&mut twins[1],frame,dabs,batches,time,true));
+        assert_eq!(twins[0].navigator.view().is_some(),twins[1].navigator.view().is_some(),"{label}: view availability matches");
+        assert_twin_bits(label,twins);
+        ([a.0,b.0],[a.1,b.1])
+    }
+    fn settle_one(r:&mut WgpuRasterizer,frame:FramePacket<'_>,time:f32,clear_cursor:bool)->u64 {
+        let counts=crate::test_support::PassCounts::snapshot();
+        crate::test_support::submit_settled_with(r,FramePacket {time_seconds:time,..frame},
+            |r|if clear_cursor {r.navigator.clear_inherited();},|_|{});
+        crate::test_support::PassCounts::snapshot().delta(counts).window_reduced_texels
+    }
+    fn refresh_once(r:&mut WgpuRasterizer,frame:FramePacket<'_>,submit:bool)->(u64,submission::Submission) {
+        let mut navigator=std::mem::take(&mut r.navigator);
+        let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+        let counts=crate::test_support::PassCounts::snapshot();
+        navigator.refresh(r,frame,false,&mut encoder,&mut crate::test_support::work(false)).unwrap();
+        let (texels,receipt)=(crate::test_support::PassCounts::snapshot().delta(counts).window_reduced_texels,encoder.submission());
+        r.navigator=navigator;
+        if submit {r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);} else {drop(encoder);}
+        (texels,receipt)
+    }
+    fn settle_twins(label:&str,twins:&mut [WgpuRasterizer;2],frame:FramePacket<'_>,time:f32)->[u64;2] {
+        let texels=[settle_one(&mut twins[0],frame,time,false),settle_one(&mut twins[1],frame,time,true)];
+        assert_eq!(twins[0].navigator.view().is_some(),twins[1].navigator.view().is_some(),"{label}: view availability matches");
+        assert_twin_bits(label,twins);
+        texels
+    }
+
+    #[test]
+    fn a_post_contact_navigator_matches_full_window_reduction_through_pen_up_deferral_abandon_and_source_switches() {
+        let doc=odd_hdr_document();
+        let extent=doc.composition().size;
+        let target=doc.working.target.unwrap();
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit_next=view_frame(&doc,0.5,1200,600);
+        let mut zoomed=view_frame(&doc,2.,512,512);
+        zoomed.view.document_to_surface=[2.,0.,0.,2.,-3600.,0.];
+        let mut twins=[renderer(&doc),renderer(&doc)];
+
+        let fresh=settle_twins("fresh destination",&mut twins,fit_next,0.);
+        let whole=whole_texels(&twins[0]);
+        assert_eq!(twins[0].navigator.cache.as_ref().unwrap().plan.size,[257,129]);
+        assert_eq!(fresh,[whole,whole]);
+        assert!(twins[0].scale_display.as_ref().unwrap().pixels.committed_next().is_some() && twins[0].navigator.inherited().is_some());
+
+        let mut time=0.06;
+        for (step,[x,y]) in [[1960.,960.],[2036.,1012.]].into_iter().enumerate() {
+            let dab=hdr_dab(x,y,&style,[1.8,0.4,1.2,1.]);
+            let batch=DabBatch {stroke_id:layer_core::StrokeId(1),stroke_start:step==0,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
+            step_twins("in-contact stroke",&mut twins,fit_next,std::slice::from_ref(&dab),std::slice::from_ref(&batch),time);
+            time+=0.06;
+        }
+        let edge_before=navigator_texel(&twins[0],[extent[0]-1,extent[1]-1]);
+        let pen_up=hdr_dab(2049.,1025.,&style,[2.4,0.25,1.6,1.]);
+        let pen_up_batch=DabBatch {stroke_id:layer_core::StrokeId(1),stroke_start:false,stroke_end:true,..crate::test_support::dab_batch(target,style.clone(),pen_up.bounds())};
+        let (pen_up_texels,pen_up_pub)=step_twins("pen-up odd HDR edge",&mut twins,fit_next,std::slice::from_ref(&pen_up),std::slice::from_ref(&pen_up_batch),time);
+        assert!(pen_up_texels[0]>0 && pen_up_texels[0]*4<whole && pen_up_texels[1]==whole && pen_up_pub==[true,true],
+            "pen-up inherits partially while oracle reduces whole: {pen_up_texels:?} / {whole}");
+        assert!(navigator_texel(&twins[0],[extent[0]-1,extent[1]-1])[0]>edge_before[0]+0.5);
+
+        let before_def=(navigator_texel(&twins[0],[260,220]),navigator_texel(&twins[0],[extent[0]-1,320]));
+        let (da,db)=(hdr_dab(260.,220.,&style,[0.2,2.1,0.5,1.]),hdr_dab(2049.,320.,&style,[0.3,0.4,2.3,1.]));
+        let (ba,bb)=(tap(target,&style,2,&da),tap(target,&style,3,&db));
+        assert_eq!(step_twins("deferred A",&mut twins,fit_next,std::slice::from_ref(&da),std::slice::from_ref(&ba),time+0.01).0[0],0);
+        assert_eq!(step_twins("deferred B",&mut twins,fit_next,std::slice::from_ref(&db),std::slice::from_ref(&bb),time+0.03).0[0],0);
+        let (flush,flush_pub)=step_twins("flush deferred",&mut twins,fit_next,&[],&[],time+0.04);
+        assert!(flush[0]>0 && flush[0]<whole && flush[1]==whole && flush_pub==[true,true] && !twins[0].navigator.pending());
+        assert!(navigator_texel(&twins[0],[260,220])[1]>before_def.0[1]+0.5 && navigator_texel(&twins[0],[extent[0]-1,320])[2]>before_def.1[2]+0.5);
+
+        time+=0.04;
+        let abandon_before=navigator_texel(&twins[0],[900,extent[1]-1]);
+        let abandon_dab=hdr_dab(900.,1025.,&style,[2.5,1.9,0.2,1.]);
+        let abandon_batch=tap(target,&style,4,&abandon_dab);
+        assert_eq!(step_twins("before abandon",&mut twins,fit_next,std::slice::from_ref(&abandon_dab),std::slice::from_ref(&abandon_batch),time+0.01).0[0],0);
+        for (twin,r) in twins.iter_mut().enumerate() {
+            if twin==1 {r.navigator.clear_inherited();}
+            refresh_once(r,FramePacket {time_seconds:time+0.02,..fit_next},false);
+            assert!(r.navigator.view().is_none() && r.navigator.pending());
+        }
+        assert_eq!(step_twins("recover abandon",&mut twins,fit_next,&[],&[],time+0.08),([whole,whole],[true,true]));
+        assert!(navigator_texel(&twins[0],[900,extent[1]-1])[0]>abandon_before[0]+0.5);
+
+        time+=0.14;
+        settle_twins("zoom to overview",&mut twins,zoomed,time);
+        assert!(twins[0].scale_display.as_ref().unwrap().overview.is_some());
+        let mut ov_switch=hdr_dab(2050.,100.,&style,[2.3,0.3,0.4,1.]);ov_switch.radii=[1.,1.];
+        let ov_switch_batch=tap(target,&style,5,&ov_switch);
+        let sw=step_twins("switch to overview",&mut twins,zoomed,std::slice::from_ref(&ov_switch),std::slice::from_ref(&ov_switch_batch),time+0.06).0[0]
+            +settle_twins("settle overview switch",&mut twins,zoomed,time+0.12)[0];
+        assert_eq!(sw,whole,"switching from main to overview falls back to full bounds");
+
+        let ov_before=navigator_texel(&twins[0],[extent[0]-1,200]);
+        let mut ov_partial=hdr_dab(2050.,200.,&style,[0.2,2.4,0.3,1.]);ov_partial.radii=[1.,1.];
+        let ov_partial_batch=tap(target,&style,6,&ov_partial);
+        let partial=step_twins("partial overview",&mut twins,zoomed,std::slice::from_ref(&ov_partial),std::slice::from_ref(&ov_partial_batch),time+0.18).0[0]
+            +settle_twins("settle partial overview",&mut twins,zoomed,time+0.24)[0];
+        assert!(partial>0 && partial*4<whole,"staying on overview reduces partially: {partial} / {whole}");
+        assert!(crate::test_support::max_error(&[navigator_texel(&twins[0],[extent[0]-1,200])],&[ov_before])>0.05);
+
+        settle_twins("zoom back to main",&mut twins,fit_next,time+0.30);
+        for r in &mut twins {let cache=r.navigator.cache.as_mut().unwrap();cache.pixels.take();cache.forget_cells();}
+        assert!(twins[0].navigator.inherited().is_none());
+        assert_eq!(step_twins("fresh destination without release",&mut twins,fit_next,&[],&[],time+0.36).0,[whole,whole]);
+    }
+
+    #[test]
+    fn a_failed_or_invalid_post_contact_navigator_cursor_never_skips_damage_and_empty_damage_carries_proof() {
+        let doc=super::super::tests::document_at([1537,769]);
+        let target=doc.working.target.unwrap();
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit=view_frame(&doc,0.5,1024,512);
+        let mut r=renderer(&doc);
+        settle_one(&mut r,fit,0.,false);
+        let whole=whole_texels(&r);
+        assert_eq!(r.navigator.cache.as_ref().unwrap().texture().format(),wgpu::TextureFormat::Rgba16Float);
+
+        let contact_dab=hdr_dab(300.,250.,&style,[0.8,0.2,0.1,1.]);
+        let contact_batch=DabBatch {stroke_id:layer_core::StrokeId(1),stroke_start:true,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),contact_dab.bounds())};
+        step_one(&mut r,fit,std::slice::from_ref(&contact_dab),std::slice::from_ref(&contact_batch),0.06,false);
+        let (before_taken,before_rev)=(r.navigator.inherited().unwrap().taken,r.navigator.revision);
+        let pen_up=empty_pen_up(target,&style,1);
+        assert_eq!(step_one(&mut r,fit,&[],std::slice::from_ref(&pen_up),0.14,false),(0,false));
+        assert_ne!(r.navigator.inherited().unwrap().taken,before_taken);
+        assert_eq!((r.navigator.revision,r.navigator.pending(),r.navigator.content_revision()),
+            (before_rev,false,Some((doc.scene().owner(),doc.scene().revision()))));
+        let next_dab=hdr_dab(400.,300.,&style,[0.9,0.1,0.2,1.]);
+        let next_batch=tap(target,&style,2,&next_dab);
+        let (after_proof,_)=step_one(&mut r,fit,std::slice::from_ref(&next_dab),std::slice::from_ref(&next_batch),0.22,false);
+        assert!(after_proof>0 && after_proof*4<whole,"proof-only inherit preserves cursor continuity: {after_proof} / {whole}");
+
+        let fail_before=navigator_texel(&r,[1200,500]);
+        let fail_dab=hdr_dab(1200.,500.,&style,[0.95,0.05,0.95,1.]);
+        let fail_batch=tap(target,&style,3,&fail_dab);
+        assert_eq!(step_one(&mut r,fit,std::slice::from_ref(&fail_dab),std::slice::from_ref(&fail_batch),0.23,false).0,0);
+        let (before_taken,before_rev)=(r.navigator.inherited().unwrap().taken,r.navigator.revision);
+        layer_render::CanvasRenderer::set_clipping_preview(&mut r,true,false);
+        r.scene_tiers.windows.update_limit(0);
+        assert_eq!(refresh_once(&mut r,FramePacket {time_seconds:0.24,..fit},true).0,0);
+        assert_eq!((r.navigator.revision,r.navigator.inherited().unwrap().taken),(before_rev,before_taken),"failed inherit must not advance durable cursor");
+        r.scene_tiers.windows.update_limit(u64::MAX);
+        layer_render::CanvasRenderer::set_clipping_preview(&mut r,false,false);
+        assert_eq!(step_one(&mut r,fit,&[],&[],0.30,false),(whole,true));
+        assert!(crate::test_support::max_error(&[navigator_texel(&r,[1200,500])],&[fail_before])>0.3);
+
+        let fmt_before=navigator_texel(&r,[700,600]);
+        let fmt_dab=hdr_dab(700.,600.,&style,[0.95,0.05,0.95,1.]);
+        let fmt_batch=tap(target,&style,4,&fmt_dab);
+        assert_eq!(step_one(&mut r,fit,std::slice::from_ref(&fmt_dab),std::slice::from_ref(&fmt_batch),0.31,false).0,0);
+        layer_render::CanvasRenderer::set_clipping_preview(&mut r,true,false);
+        assert_eq!(refresh_once(&mut r,FramePacket {time_seconds:0.37,..fit},true).0,whole,"destination format change on a live cursor falls back to full bounds");
+        assert_eq!(r.navigator.cache.as_ref().unwrap().texture().format(),wgpu::TextureFormat::Rgba32Float);
+        assert!(crate::test_support::max_error(&[navigator_texel(&r,[700,600])],&[fmt_before])>0.3);
+    }
+
+    #[test]
+    fn write_free_graph_preserves_partial_inheritance() {
+        let doc=super::super::tests::document_at([1537,769]);
+        let (target,owner)=(doc.working.target.unwrap(),doc.working.occurrence.unwrap());
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit=view_frame(&doc,0.5,1024,512);
+        let mut twins=[renderer(&doc),renderer(&doc)];
+        settle_twins("initial settle",&mut twins,fit,0.);
+        let whole=whole_texels(&twins[0]);
+        let mut edited=doc.clone();
+        edited.artwork.occurrences.get_mut(owner).unwrap().opacity=0.3;
+        let edit_frame=FramePacket {scene:edited.scene(),time_seconds:0.08,..fit};
+        {
+            let r=&mut twins[0];
+            let scene=r.scene.take().unwrap();scene.prepare_signatures(r,edit_frame).unwrap();r.scene=Some(scene);
+            let (before_renders,before_rev)=(RENDER_GRAPHS.with(std::cell::Cell::get),r.navigator.revision);
+            let before_texture=r.navigator.cache.as_ref().unwrap().texture().clone();
+            let before_sub=r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().clone();
+            let before_taken=r.navigator.inherited().unwrap().taken;
+            r.scene_tiers.display.update_limit(0);
+            refresh_once(r,edit_frame,true);
+            r.scene_tiers.display.update_limit(u64::MAX);
+            assert!(RENDER_GRAPHS.with(std::cell::Cell::get)>before_renders && r.navigator.revision==before_rev);
+            assert_eq!(r.navigator.cache.as_ref().unwrap().texture(),&before_texture);
+            assert!(r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&before_sub));
+            assert_eq!(r.navigator.inherited().unwrap().taken,before_taken,"write-free graph attempt keeps producer token intact");
+        }
+        let dab=hdr_dab(400.,300.,&style,[0.9,0.1,0.2,1.]);
+        let batch=tap(target,&style,2,&dab);
+        let recover=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..fit};
+        let texels=settle_twins("local dab after write-free graph",&mut twins,recover,0.16);
+        assert!(texels[0]>0 && texels[0]<whole && texels[1]==whole,"write-free graph preserves partial inherit: {texels:?} / {whole}");
+    }
+
+    #[test]
+    fn navigator_root_write_before_not_ready_forces_full_inherit() {
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey};
+        let extent=[1024,512];
+        let mut doc=super::super::tests::document_at(extent);
+        let target=doc.working.target.unwrap();
+        let clear_src=layer_core::color::source::rgba8_source([256,256],|_,_|[0,0,0,0]);
+        let overlay=super::super::tests::paint_occurrence(&mut doc,"Cell A overlay",Some(clear_src));
+        let base=doc.scene().order()[0];
+        super::super::tests::set_root_entries(&mut doc,vec![overlay,base]);
+        let mut alt_doc=doc.clone();
+        let overlay_index=alt_doc.scene().order().iter().position(|&handle|handle==overlay).unwrap();
+        let descriptor=RasterPlane::Color.descriptor(doc.composition().color);
+        let red_tile=RasterTile::backed(TileBlob::encode(descriptor,&[240,20,20,255].repeat((PAGE_SIZE*PAGE_SIZE) as usize)).unwrap());
+        let red_blob=red_tile.try_backing().unwrap().unwrap();
+        let mut tiles=BTreeMap::new();
+        tiles.insert(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},red_tile);
+        super::super::tests::paint_mut(&mut alt_doc,overlay_index).raster=RasterRevision::backed(RasterData {tiles:tiles.into(),..Default::default()});
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let half=view_frame(&doc,0.5,512,256);
+        let fit=view_frame(&doc,1.,1024,512);
+        let mut twins=[renderer(&doc),renderer(&doc)];
+        for r in &mut twins {layer_render::CanvasRenderer::set_clipping_preview(r,true,false);}
+        settle_twins("initial settle half",&mut twins,half,0.);
+        for r in &mut twins {
+            layer_render::CanvasRenderer::set_clipping_preview(r,false,false);
+            let cache=r.navigator.cache.as_mut().unwrap();cache.pixels.take();cache.forget_cells();
+        }
+        settle_twins("settle fit",&mut twins,fit,0.06);
+        assert_eq!(twins[0].navigator.cache.as_ref().unwrap().texture().format(),wgpu::TextureFormat::Rgba16Float);
+        let whole=whole_texels(&twins[0]);
+        {
+            let r=&mut twins[0];
+            let before_a=navigator_texel(r,[64,64]);
+            let before_sub=r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().clone();
+            assert!(r.navigator.inherited().is_some());
+            let mut needs=crate::compile::Needs::capture_scene(r,alt_doc.scene(),false);
+            needs.render.extend(crate::startup::SourceKinds::for_scene(alt_doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
+            needs.compute.extend(r.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba16Float).into_iter().cloned());
+            pollster::block_on(needs.prepare(&r.compilation)).unwrap();
+            let dummy=hdr_dab(64.,64.,&style,[0.;4]);
+            let dummy_batch=tap(target,&style,2,&dummy);
+            let frame_a=FramePacket {scene:alt_doc.scene(),dabs:std::slice::from_ref(&dummy),dab_batches:std::slice::from_ref(&dummy_batch),time_seconds:0.14,..fit};
+            let (mut scene,mut nav_cache)=(r.scene.take().unwrap(),r.navigator.cache.take().unwrap());
+            let cell_a=PixelRect::new(0,0,512,512);
+            {
+                let prep=crate::object_image_mips::prepare_raster_tile(&red_blob,doc.composition().color.space,&r.device.source_samples).unwrap();
+                let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+                Scene::decode_prepared_raster(r,&mut encoder,&red_blob,doc.composition().color.space,r.device.working_space(),prep,Class::Navigator).unwrap();
+                let mut work=crate::test_support::work(false);
+                scene.begin_frame();scene.scale_sources.prepare(r,frame_a,&[]);
+                super::super::tests::prepare_fixture_frame(r,frame_a,&scene);nav_cache.prepare_graph(r,frame_a,&scene).unwrap();
+                let reqs=nav_cache.region_sources(&scene,r,frame_a,cell_a,true);
+                if !reqs.iter().all(|(id,req)|nav_cache.source_ready(&scene,r,*id,req)) {
+                    let node=nav_cache.graph.content.clone().unwrap_or_else(||nav_cache.graph.root.clone().unwrap());
+                    let handle=nav_cache.accept_parent(&mut scene,r,frame_a,cell_a,&reqs,0,true,std::slice::from_ref(&node),Root::Window,false,Class::Navigator,Class::Prefetch,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap().unwrap();
+                    let streamed=nav_cache.stream_sources(&mut scene,r,frame_a,&mut encoder,&handle,&reqs,Class::Navigator,&mut work,None).unwrap();
+                    assert!(matches!(streamed,super::sources::Streamed::Complete),"cell A Navigator inputs must finish streaming");
+                    nav_cache.pages.lock().unwrap().finish_inputs(&handle);
+                }
+                r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
+            }
+            assert!(nav_cache.pixels.inherited().is_some(),"preparing source inputs for cell A keeps inheritance cursor intact");
+            let paused=r.compilation.batch();
+            let compiled=std::mem::replace(&mut r.scene_pipelines.scale.half.project,Pipelines::new(&r.device).half.project);
+            let mut commands=scene.scale_commands.take().unwrap_or_else(||RegionRecords::charged(r,&scene.tiers.gpu));
+            commands.begin();
+            let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            let mut work=crate::test_support::work(false);
+            scene.begin_frame();scene.scale_sources.prepare(r,frame_a,&[]);
+            super::super::tests::prepare_fixture_frame(r,frame_a,&scene);nav_cache.prepare_graph(r,frame_a,&scene).unwrap();
+            let reqs_a=nav_cache.region_sources(&scene,r,frame_a,cell_a,true);
+            assert!(reqs_a.iter().all(|(id,req)|nav_cache.source_ready(&scene,r,*id,req)),"cell A inputs must be resident before pausing projection");
+            let outcome=nav_cache.render_graph(&mut scene,r,frame_a,&mut Encoding {encoder:&mut encoder,commands:&mut commands,retained:0,budget:&mut work},Destination::Navigator);
+            assert!(matches!(outcome,Err(GpuRasterError::NotReady)),"expected paused projection NotReady, got {outcome:?}");
+            scene.scale_commands=Some(commands);r.navigator.cache=Some(nav_cache);r.scene=Some(scene);
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
+            r.scene_pipelines.scale.half.project=compiled;drop(paused);
+            assert!(r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&before_sub));
+            let after_a=navigator_texel(r,[64,64]);
+            assert!(crate::test_support::max_error(&[after_a],&[before_a])>0.2,"failed Navigator direct compose must write cell A: before={before_a:?} after={after_a:?}");
+            assert!(r.navigator.inherited().is_none(),"encoding a root write invalidates the inheritance cursor");
+        }
+        let dab_b=hdr_dab(700.,256.,&style,[0.05,0.1,0.95,1.]);
+        let batch_b=tap(target,&style,3,&dab_b);
+        let (texels,_)=step_twins("cell B change after Navigator root write NotReady",&mut twins,fit,std::slice::from_ref(&dab_b),std::slice::from_ref(&batch_b),0.22);
+        assert_eq!(texels,[whole,whole],"Navigator root write before NotReady forces whole-root reduction");
+    }
+
+    #[test]
+    fn direct_compose_records_damage_before_copy_cells_error() {
+        let doc=super::super::tests::document_at([1024,512]);
+        let target=doc.working.target.unwrap();
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit=view_frame(&doc,1.,1024,512);
+        let mut twins=[renderer(&doc),renderer(&doc)];
+        settle_twins("initial settle",&mut twins,fit,0.);
+        let warm=hdr_dab(600.,64.,&style,[0.5,0.5,0.5,1.]);
+        let warm_batch=tap(target,&style,1,&warm);
+        step_twins("warm brush",&mut twins,fit,std::slice::from_ref(&warm),std::slice::from_ref(&warm_batch),0.06);
+        settle_twins("settle warm",&mut twins,fit,0.12);
+        let whole=whole_texels(&twins[0]);
+
+        let before_a=navigator_texel(&twins[0],[64,64]);
+        let dab_a=hdr_dab(64.,64.,&style,[0.95,0.05,0.05,1.]);
+        let batch_a=tap(target,&style,2,&dab_a);
+        let frame_a=FramePacket {dabs:std::slice::from_ref(&dab_a),dab_batches:std::slice::from_ref(&batch_a),time_seconds:0.20,..fit};
+        step_one(&mut twins[1],fit,std::slice::from_ref(&dab_a),std::slice::from_ref(&batch_a),0.20,true);
+        {
+            let r=&mut twins[0];
+            let before_sub=r.scale_display.as_ref().unwrap().pixels.committed_root().unwrap().submission().clone();
+            r.scale_display.as_ref().unwrap().evict_window(PixelRect::new(256,0,512,256));
+            let paused=r.compilation.batch();
+            let compiled=std::mem::replace(&mut r.scene_pipelines.scale.half.project,Pipelines::new(&r.device).half.project);
+            r.submit_frame(frame_a,None,false,web_time::Instant::now()).unwrap();crate::test_support::complete(r);
+            let (mut scene,mut cache)=(r.scene.take().unwrap(),r.scale_display.take().unwrap());
+            let mut commands=scene.scale_commands.take().unwrap_or_else(||RegionRecords::charged(r,&scene.tiers.gpu));
+            commands.begin();
+            let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            let mut work=crate::test_support::work(false);
+            scene.prepare_signatures(r,frame_a).unwrap();cache.prepare_graph(r,frame_a,&scene).unwrap();
+            let outcome=cache.render_graph(&mut scene,r,frame_a,&mut Encoding {encoder:&mut encoder,commands:&mut commands,retained:0,budget:&mut work},Destination::View);
+            assert!(matches!(outcome,Err(GpuRasterError::NotReady)));
+            scene.scale_commands=Some(commands);r.scale_display=Some(cache);r.scene=Some(scene);
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
+            assert!(r.scale_display.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&before_sub));
+            assert!(r.scale_display.as_ref().unwrap().displays(PixelRect::new(0,0,256,256)));
+            r.scene_pipelines.scale.half.project=compiled;drop(paused);
+        }
+        let dab_c=hdr_dab(600.,64.,&style,[0.05,0.1,0.95,1.]);
+        let batch_c=tap(target,&style,3,&dab_c);
+        let (texels,_)=step_twins("disjoint edit after copy_cells NotReady",&mut twins,fit,std::slice::from_ref(&dab_c),std::slice::from_ref(&batch_c),0.28);
+        assert!(texels[0]>0 && texels[0]<whole,"Navigator inherits partially while covering cell A and cell C: {texels:?} / {whole}");
+        assert!(crate::test_support::max_error(&[navigator_texel(&twins[0],[64,64])],&[before_a])>0.2);
+        let [mip_partial,mip_oracle]=twins.each_ref().map(|r|float_pixels(r,&r.scale_display.as_ref().unwrap().pixels.next().unwrap().texture)
+            .into_iter().map(|texel|texel.map(f32::to_bits)).collect::<Vec<_>>());
+        assert_eq!(mip_partial,mip_oracle,"main next mip must cover cell A write encoded before copy_cells NotReady");
+    }
+
+    #[test]
+    fn proof_only_abandonment_keeps_old_pixels_and_falls_back_to_full_bounds() {
+        let doc=super::super::tests::document_at([1537,769]);
+        let target=doc.working.target.unwrap();
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit=view_frame(&doc,0.5,1024,512);
+        let mut r=renderer(&doc);
+        settle_one(&mut r,fit,0.,false);
+        let whole=whole_texels(&r);
+
+        let dab=hdr_dab(300.,250.,&style,[0.8,0.2,0.1,1.]);
+        let contact=DabBatch {stroke_id:layer_core::StrokeId(1),stroke_start:true,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
+        step_one(&mut r,fit,std::slice::from_ref(&dab),std::slice::from_ref(&contact),0.06,false);
+        let (old_pixels,old_rev)=(pixels(&r),r.navigator.revision);
+        let old_receipt=r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().clone();
+        let pen_up=empty_pen_up(target,&style,1);
+        assert_eq!(step_one(&mut r,fit,&[],std::slice::from_ref(&pen_up),0.07,false),(0,false));
+
+        let (proof_texels,proof_receipt)=refresh_once(&mut r,FramePacket {time_seconds:0.14,..fit},false);
+        assert_eq!((proof_texels,r.navigator.revision),(0,old_rev));
+        assert!(proof_receipt.discarded() && r.navigator.view().is_some() && r.navigator.pending() && pixels(&r)==old_pixels);
+        assert!(r.navigator.cache.as_ref().unwrap().pixels.committed_root().unwrap().submission().same(&old_receipt));
+        assert_eq!(step_one(&mut r,fit,&[],&[],0.20,false),(whole,true));
+        assert!(!r.navigator.pending());
     }
 }
