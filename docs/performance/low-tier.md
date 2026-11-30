@@ -85,6 +85,48 @@ arm), G-Pen 30 px 130.34 → 131.51, G-Pen 1024 px at Fit 44.22 → 44.41, Lifts
 
 Idle native heap after five retained 256 px strokes stays 24–35 MiB below Off.
 
+### Pencils, pastels and Paint
+
+Measured 2026-11-29 on the 12 MP photo at Fit, benchmark APKs in ABBA order, three
+five-second gestures per arm and six for Lifts rows, thermal status 0. Control
+`bdf4c04cc` with Taper Off; candidate `39f2a4cba` with Fixed, 5 widths, pointiness
+0.5, the Auto taper for finger and mouse lines:
+
+| Row | Completed updates/s | Completed p99 gap ms | Fresh input updates/s |
+| --- | ---: | ---: | ---: |
+| Pencil 14 px | 128.08 → 119.30 | 14.73 → 18.29 | 128.08 → 119.30 |
+| Pencil 14 px, Lifts | 91.30 → 81.99 | 41.21 → 48.38 | 68.05 → 60.05 |
+| Shading pencil 37 px | 131.24 → 123.37 | 13.99 → 15.94 | 131.04 → 123.37 |
+| Shading pencil 37 px, Lifts | 92.14 → 85.73 | 37.97 → 56.82 | 68.01 → 64.33 |
+| Pastel block 33 px | 130.44 → 120.18 | 15.38 → 16.48 | 130.25 → 119.98 |
+| Pastel block 33 px, Lifts | 89.21 → 81.81 | 52.64 → 49.75 | 64.93 → 57.72 |
+| Charcoal 24 px | 135.59 → 127.44 | 14.66 → 17.76 | 135.00 → 127.44 |
+| Charcoal 24 px, Lifts | 93.71 → 86.10 | 40.09 → 57.09 | 68.25 → 61.79 |
+| Paintbrush 92 px | 77.06 → 82.61 | 21.90 → 23.59 | 77.06 → 82.61 |
+| Paintbrush 92 px, Lifts | 52.24 → 46.21 | 68.33 → 70.14 | 37.98 → 35.16 |
+| Transparent glaze 100 px | 82.31 → 81.38 | 19.83 → 26.16 | 82.31 → 81.38 |
+| Transparent glaze 100 px, Lifts | 53.34 → 44.74 | 59.32 → 74.05 | 39.41 → 35.96 |
+
+Taper Off on both builds, same session:
+
+| Row | Completed updates/s | Completed p99 gap ms | Fresh input updates/s |
+| --- | ---: | ---: | ---: |
+| Paintbrush 92 px | 80.21 → 111.96 | 21.03 → 17.02 | 80.21 → 111.56 |
+| Paintbrush 92 px, Lifts | 54.53 → 72.47 | 56.21 → 63.13 | 40.68 → 49.93 |
+| Brushed ink 52 px | 110.53 → 126.41 | 19.42 → 16.72 | 110.53 → 126.21 |
+| Brushed ink 52 px, Lifts | 74.68 → 84.87 | 62.53 → 55.38 | 52.14 → 60.31 |
+| G-Pen 18 px | 133.08 → 132.82 | 16.29 → 16.38 | 132.69 → 132.62 |
+| G-Pen 18 px, Lifts | 95.76 → 95.98 | 47.44 → 61.67 | 69.06 → 70.29 |
+| Marker 180 px | 79.77 → 80.09 | 24.37 → 26.85 | 79.77 → 79.99 |
+| Marker 180 px, Lifts | 51.27 → 50.49 | 70.72 → 79.72 | 35.67 → 33.39 |
+| Pencil 14 px | 133.24 → 130.09 | 16.01 → 16.79 | 133.04 → 129.99 |
+| Pencil 14 px, Lifts | 92.47 → 87.88 | 50.22 → 60.09 | 64.87 → 62.01 |
+
+Every Lifts row misses the 33.3 ms p99 on both builds. Tapered Paintbrush and
+Transparent glaze Lifts, and Marker 180 px Lifts, also miss 60 updates/s on both.
+The Pencil 14 px Taper Off Lifts drop did not reproduce on the Huion KP1202 against
+`8d35eb815`, the commit before the taper work: 207.18 → 204.37 updates/s.
+
 ## Stroke patches below 100%
 
 Measured 2026-11-21 against `bd6ad1e02`: benchmark APKs in ABBA order, candidate
