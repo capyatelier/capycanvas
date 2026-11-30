@@ -2,9 +2,6 @@ use super::*;
 use crate::test_support::{float_pixels, page_texture, upload_page};
 use crate::PAGE_SIZE;
 use crate::WgpuRasterizer;
-use layer_core::color::f16;
-
-fn half(value: f32) -> f32 { f16::from_f32(value).to_f32() }
 
 fn texel(x: f32, y: f32) -> u8 {
     let v = 0.5 + 0.22 * (x * 0.37 + y * 0.11).sin() * (y * 0.29 - x * 0.07).cos() + 0.12 * ((x * 1.7).sin() * (y * 1.3).cos());
@@ -91,8 +88,8 @@ impl Harness {
         std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
     }
     fn tile_rgba(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<[f32; 4]> {
-        self.tile_field(layer, field, tile).as_chunks::<8>().0.iter()
-            .map(|t| std::array::from_fn(|i| f16::from_bits(u16::from_le_bytes([t[i * 2], t[i * 2 + 1]])).to_f32())).collect()
+        self.tile_field(layer, field, tile).as_chunks::<16>().0.iter()
+            .map(|t| std::array::from_fn(|i| f32::from_le_bytes(t[i * 4..i * 4 + 4].try_into().unwrap()))).collect()
     }
     fn words(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u32> {
         self.tile_field(layer, 3, tile).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
@@ -104,7 +101,7 @@ impl Harness {
             for x in 0..SLOT_CELLS {
                 let c = cell([tile[0] * SLOT_CELLS + x, tile[1] * SLOT_CELLS + y]);
                 for (field, values) in [c.state, c.pops, c.deposit].iter().enumerate() {
-                    fields[field].extend(values.iter().flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes()));
+                    fields[field].extend(values.iter().flat_map(|v| v.to_le_bytes()));
                 }
                 fields[3].extend(c.word.to_le_bytes());
             }
@@ -132,7 +129,7 @@ impl Harness {
 }
 
 fn tick(serial: u64, rate: Rate) -> Tick {
-    Tick { serial, rate, grow: serial % u64::from(rate.per_second() / 15) == 0 }
+    Tick { rate, grow: serial % u64::from(rate.per_second() / 15) == 0 }
 }
 
 fn wash(center: [f32; 2], radius: f32) -> Dab {
@@ -153,14 +150,14 @@ fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     let mut ordered = h.layer(&tiles);
     let mut shuffled = h.layer(&[[7, 7], [8, 8], [2, 1], [0, 1], [1, 1], [9, 9], [2, 0], [1, 0], [0, 0]]);
     let painted = shuffled.slot([7, 7]).unwrap();
-    h.run(|encoder| shuffled.inject(encoder, 0, &[wash([7. * 256. + 250., 7. * 256. + 128.], 60.)]));
+    h.run(|encoder| shuffled.inject(encoder, &[wash([7. * 256. + 250., 7. * 256. + 128.], 60.)]));
     h.steps(&mut shuffled, 0..4, Rate::Sixty, Look::default());
     assert_ne!(h.activity(&shuffled, painted), [0; 4]);
     for tile in [[7, 7], [9, 9], [8, 8]] { shuffled.release(tile); }
     assert_ne!(ordered.slot([0, 0]), shuffled.slot([0, 0]));
     let dabs = stroke([40., 250.], [700., 270.], 70.);
     for layer in [&mut ordered, &mut shuffled] {
-        h.run(|encoder| layer.inject(encoder, 0, &dabs[..12]));
+        h.run(|encoder| layer.inject(encoder, &dabs[..12]));
         h.steps(layer, 0..31, Rate::Sixty, Look::default());
     }
     let live: Vec<u32> = tiles.iter().map(|&t| shuffled.slot(t).unwrap()).collect();
@@ -172,7 +169,7 @@ fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     assert!(h.words(&shuffled, [20, 20]).iter().all(|&w| w == 0));
     assert!(shuffled.slot([49, 20]).unwrap() >= ATLAS_SLOTS);
     for layer in [&mut ordered, &mut shuffled] {
-        h.run(|encoder| layer.inject(encoder, 31, &dabs[12..]));
+        h.run(|encoder| layer.inject(encoder, &dabs[12..]));
         h.steps(layer, 31..60, Rate::Sixty, Look::default());
     }
     for tile in tiles {
@@ -196,7 +193,7 @@ fn dye_crosses_a_seam_as_it_crosses_the_interior() {
     };
     let (seam, interior) = (profile(56), profile(24));
     assert!(seam[22] > 0.01, "{seam:?}");
-    for (a, b) in seam.iter().zip(&interior) { assert!((a - b).abs() <= 2e-3, "{seam:?}\n{interior:?}"); }
+    assert_eq!(seam, interior);
 }
 
 #[test]
@@ -204,7 +201,7 @@ fn a_dab_on_a_four_tile_corner_spreads_symmetrically() {
     let h = Harness::new(true);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let mut layer = h.layer(&tiles);
-    h.run(|encoder| layer.inject(encoder, 0, &[Dab { center: [256., 256.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [0.8, 0.8, 0.8], pickup: 1., flow: 0.6 }]));
+    h.run(|encoder| layer.inject(encoder, &[Dab { center: [256., 256.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [0.8, 0.8, 0.8], pickup: 1., flow: 0.6 }]));
     h.steps(&mut layer, 0..45, Rate::Sixty, Look::default());
     let mut grid = vec![[0f32; 4]; 128 * 128];
     for tile in tiles {
@@ -221,7 +218,7 @@ fn a_dab_on_a_four_tile_corner_spreads_symmetrically() {
     }).fold(0f32, f32::max);
     let peak = grid.iter().map(|v| v[0]).fold(0f32, f32::max);
     assert!(peak > 0.1, "{peak}");
-    assert!(worst <= 1e-2, "asymmetry {worst}");
+    assert!(worst <= 1e-6, "asymmetry {worst}");
 }
 
 #[test]
@@ -229,7 +226,7 @@ fn a_closed_domain_conserves_water_and_pigment_and_keeps_moving_water_within_eac
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let mut layer = h.layer(&tiles);
-    h.run(|encoder| layer.inject(encoder, 0, &stroke([60., 60.], [450., 420.], 60.)));
+    h.run(|encoder| layer.inject(encoder, &stroke([60., 60.], [450., 420.], 60.)));
     h.assert_mobile_water_fits(&layer, &tiles);
     let before = h.totals(&layer, &tiles);
     h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., rewet_lift: 0., ..Look::default() });
@@ -237,7 +234,7 @@ fn a_closed_domain_conserves_water_and_pigment_and_keeps_moving_water_within_eac
     h.assert_mobile_water_fits(&layer, &tiles);
     for c in 0..4 {
         assert!(before[c] > 100.);
-        assert!(((after[c] - before[c]) / before[c]).abs() < 5e-4, "channel {c}: {before:?} -> {after:?}");
+        assert!(((after[c] - before[c]) / before[c]).abs() < 600. * 2f64.powi(-24), "channel {c}: {before:?} -> {after:?}");
     }
 }
 
@@ -251,7 +248,7 @@ fn water_stops_at_the_document_edge() {
     let cells = h.tile_rgba(&layer, 0, [1, 0]);
     assert!(cells.iter().enumerate().all(|(i, c)| i % 64 == 0 || c[0] == 0.), "water left the document");
     let total: f32 = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).map(|c| c[0]).sum();
-    assert!((total - 0.6 * 64.).abs() < 0.02, "{total}");
+    assert!((total - 0.6 * 64.).abs() < 60. * 2f32.powi(-24) * 0.6 * 64., "{total}");
     assert!(h.tile_rgba(&layer, 0, [0, 0]).iter().any(|c| c[0] > 0.01));
 }
 
@@ -264,12 +261,12 @@ fn injection_scales_each_population_with_the_water() {
     let centre = |layer: &WetLayer, x: usize| (h.tile_rgba(layer, 0, [0, 0])[32 * 64 + x], h.tile_rgba(layer, 1, [0, 0])[32 * 64 + x]);
     for water in [0.6f32, 0.45] {
         let before = centre(&layer, 30);
-        h.run(|encoder| layer.inject(encoder, 0, &[Dab { center: [130., 130.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water, absorbance: [0.5; 3], pickup: 1., flow: 1. }]));
+        h.run(|encoder| layer.inject(encoder, &[Dab { center: [130., 130.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water, absorbance: [0.5; 3], pickup: 1., flow: 1. }]));
         let (state, pops) = centre(&layer, 30);
-        assert!((state[0] - water).abs() < 2e-3, "{state:?}");
-        for (p, q) in pops.iter().zip(before.1) { assert!((p - q * half(water) / before.0[0]).abs() < 1e-3, "{pops:?} from {before:?}"); }
+        assert!((state[0] - water).abs() < 1e-6, "{state:?}");
+        for (p, q) in pops.iter().zip(before.1) { assert!((p - q * water / before.0[0]).abs() < 1e-6, "{pops:?} from {before:?}"); }
         let (dry_state, dry_pops) = centre(&layer, 50);
-        assert!((dry_state[0] - water).abs() < 2e-3 && dry_pops.iter().all(|p| (p - dry_state[0] / 6.).abs() < 1e-3), "{dry_state:?} {dry_pops:?}");
+        assert!((dry_state[0] - water).abs() < 1e-6 && dry_pops.iter().all(|p| (p - dry_state[0] / 6.).abs() < 1e-6), "{dry_state:?} {dry_pops:?}");
     }
 }
 
@@ -277,7 +274,7 @@ fn injection_scales_each_population_with_the_water() {
 fn a_dab_without_flow_or_covered_pixels_leaves_no_water_pigment_or_extent() {
     let h = Harness::new(true);
     let mut layer = h.layer(&[[0, 0]]);
-    h.run(|encoder| layer.inject(encoder, 0, &[
+    h.run(|encoder| layer.inject(encoder, &[
         Dab { center: [100., 100.], radii: [0.3; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [3.; 3], pickup: 1., flow: 1. },
         Dab { center: [100., 100.], radii: [60.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [3.; 3], pickup: 1., flow: 0. },
     ]));
@@ -290,9 +287,9 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
     let h = Harness::new(true);
     let mut layer = h.layer(&[[0, 0]]);
     h.set_tile(&layer, [0, 0], |[x, _]| Cell { word: 0, ..prewet(if x < 32 { 0.75 } else { 0. }, 0.) });
-    h.run(|encoder| layer.step(encoder, Tick { serial: 1, rate: Rate::Sixty, grow: false }, TRANSPORT));
+    h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: false }, TRANSPORT));
     assert!(h.words(&layer, [0, 0]).iter().all(|&w| w == 0));
-    h.run(|encoder| layer.step(encoder, Tick { serial: 2, rate: Rate::Sixty, grow: true }, TRANSPORT));
+    h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: true }, TRANSPORT));
     let words = h.words(&layer, [0, 0]);
     assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
 }
@@ -341,8 +338,8 @@ fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     assert_eq!(timeline.next_due(), Some(1_000 * ms + 8_333_334));
     assert_eq!({ timeline }.due(1_000 * ms + 8_333_333), 0);
     assert_eq!(timeline.due(1_017 * ms), 2);
-    for serial in 0..2 {
-        assert_eq!(timeline.tick(), Tick { serial, rate: Rate::OneTwenty, grow: serial == 0 });
+    for grow in [true, false] {
+        assert_eq!(timeline.tick(), Tick { rate: Rate::OneTwenty, grow });
         timeline.advance();
     }
     assert_eq!(timeline.seal(), Some(1_016_666_667));
@@ -352,11 +349,11 @@ fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     timeline.advance();
     timeline.advance();
     assert_eq!(timeline.due(2_000 * ms), 0);
-    assert_eq!(timeline.tick().serial, 4);
+    assert_eq!(timeline.paper(), 4 * 3, "four steps at 120 Hz");
     timeline.stop();
     timeline.set_display_rate(90.);
     timeline.start(3_000 * ms);
-    assert_eq!(timeline.tick(), Tick { serial: 4, rate: Rate::Ninety, grow: false });
+    assert_eq!((timeline.tick(), timeline.paper()), (Tick { rate: Rate::Ninety, grow: false }, 4 * 3));
     assert_eq!(timeline.due(3_012 * ms), 1);
 }
 
@@ -377,7 +374,7 @@ fn each_step_is_due_at_the_instant_the_timeline_names() {
 }
 
 #[test]
-fn switching_rate_keeps_the_serial_and_the_growth_schedule() {
+fn switching_rate_keeps_paper_time_and_the_growth_schedule() {
     let mut timeline = Timeline::default();
     timeline.start(0);
     assert_eq!(timeline.due(34_000_000), 2);
@@ -387,9 +384,9 @@ fn switching_rate_keeps_the_serial_and_the_growth_schedule() {
     assert_eq!(timeline, unchanged);
     timeline.switch_rate(Rate::Thirty);
     assert_eq!(timeline.seal(), Some(33_333_334));
+    assert_eq!(timeline.paper(), unchanged.paper());
     let ticks: Vec<Tick> = (0..3).map(|_| { let tick = timeline.tick(); timeline.advance(); tick }).collect();
-    assert_eq!(ticks.iter().map(|t| (t.serial, t.rate, t.grow)).collect::<Vec<_>>(),
-        [(2, Rate::Thirty, false), (3, Rate::Thirty, true), (4, Rate::Thirty, false)]);
+    assert_eq!(ticks.iter().map(|t| (t.rate, t.grow)).collect::<Vec<_>>(), [(Rate::Thirty, false), (Rate::Thirty, true), (Rate::Thirty, false)]);
     assert_eq!(timeline.next_due(), Some(33_333_334 + 133_333_334));
 }
 
@@ -398,7 +395,7 @@ fn growth_comes_every_fifteenth_of_a_second_of_paper_time_at_every_rate() {
     for (hertz, rate) in [(60., Rate::Sixty), (90., Rate::Ninety), (120., Rate::OneTwenty)] {
         let mut timeline = Timeline::default();
         timeline.set_display_rate(hertz);
-        let grown: Vec<u64> = (0..rate.per_second()).filter_map(|_| { let t = timeline.tick(); timeline.advance(); t.grow.then_some(t.serial) }).collect();
+        let grown: Vec<u64> = (0..u64::from(rate.per_second())).filter(|_| { let grow = timeline.tick().grow; timeline.advance(); grow }).collect();
         let interval = u64::from(rate.per_second() / 15);
         assert_eq!(grown, (0..15).map(|i| i * interval).collect::<Vec<_>>(), "{rate:?}");
     }
@@ -415,8 +412,8 @@ fn paint_oracle(scene: &Scene, pixel: [i32; 2], base: [f32; 4]) -> [f32; 4] {
         let (x, y) = (o[0] as i32 + dx, o[1] as i32 + dy);
         if !(0..scene.size[0]).contains(&x) || !(0..scene.size[1]).contains(&y) { continue; }
         let c = (scene.cells)(x, y);
-        for i in 0..4 { state[i] += weight * half(c.state[i]); }
-        for i in 0..3 { deposit[i] += weight * half(c.deposit[i]); }
+        for i in 0..4 { state[i] += weight * c.state[i]; }
+        for i in 0..3 { deposit[i] += weight * c.deposit[i]; }
         let cover = weight * (c.word.count_ones() + (c.word & 0xAAAA_AAAA).count_ones()) as f32 / 48.;
         norm += cover;
         heights += cover * (1. - ((scene.codes)(x, y) & 255) as f32 / 255.);
@@ -524,11 +521,11 @@ fn a_closed_gate_keeps_pigment_and_an_open_one_takes_its_share() {
         h.steps(&mut layer, 0..1, Rate::Sixty, TRANSPORT);
         let cells = h.tile_rgba(&layer, 0, [0, 0]);
         let kappa = 0.75 * (0.7 + 0.6 * (127 >> 2) as f32 / 63.);
-        let share = (1. - kappa) * half(0.5 / 6.);
+        let share = (1. - kappa) * 0.5 / 6.;
         let received = cells[32 * 64 + 33][1];
-        assert!(if open { (received - share).abs() < 2e-4 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
+        assert!(if open { (received - share).abs() < 1e-7 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
         let total: f32 = cells.iter().map(|c| c[1]).sum();
-        assert!((total - 0.5).abs() < 1e-3, "{total}");
+        assert!((total - 0.5).abs() < 1e-6, "{total}");
     }
 }
 
@@ -538,12 +535,12 @@ fn repeated_injection_never_lets_moving_water_exceed_the_water() {
     let mut layer = h.layer(&[[0, 0]]);
     h.set_tile(&layer, [0, 0], |_| Cell { state: [0.125, 0., 0., 0.], pops: [0.0395813, 0.02082825, 0.00208282, 0.02082825], deposit: [0.; 4], word: u32::MAX });
     let dab = Dab { center: [128., 128.], radii: [400.; 2], rotation: [1., 0.], hardness: 1., water: 0.125 + 15. / 16. * 2f32.powi(-13), absorbance: [0.; 3], pickup: 1., flow: 1. };
-    h.run(|encoder| for _ in 0..700 { layer.inject(encoder, 17, &[dab]); });
+    h.run(|encoder| for _ in 0..700 { layer.inject(encoder, &[dab]); });
     h.assert_mobile_water_fits(&layer, &[[0, 0]]);
 }
 
 #[test]
-fn a_tiny_deposit_onto_heavy_paint_is_kept_on_average() {
+fn a_tiny_deposit_onto_heavy_paint_stays_within_the_f32_rounding_bound() {
     let h = Harness::new(true);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let mut layer = h.layer(&tiles);
@@ -552,19 +549,5 @@ fn a_tiny_deposit_onto_heavy_paint_is_kept_on_average() {
     let before = h.totals(&layer, &tiles);
     h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., wet_edge: 0., rewet_lift: 0., ..Look::default() });
     let after = h.totals(&layer, &tiles);
-    let moved: f64 = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).map(|c| f64::from(half(suspended) - c[1])).sum();
-    assert!(moved > 0.5, "{moved}");
-    for c in 1..4 { assert!((after[c] - before[c]).abs() < 0.35, "channel {c}: {before:?} -> {after:?}, moved {moved}"); }
-}
-
-#[test]
-fn a_transfer_far_below_one_rounding_step_still_reaches_the_deposit() {
-    let h = Harness::new(true);
-    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
-    let mut layer = h.layer(&tiles);
-    let suspended = 2f32.powi(-18);
-    for &tile in &tiles { h.set_tile(&layer, tile, |_| Cell { state: [0.1875, suspended, 0., 0.], pops: [0.03125; 4], deposit: [8., 0., 0., 0.], word: u32::MAX }); }
-    h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., wet_edge: 0., rewet_lift: 0., ..Look::default() });
-    let raised = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 2, t)).filter(|d| d[0] > 8.).count();
-    assert!((1..30).contains(&raised), "{raised} deposits rose by one step");
+    for c in 0..4 { assert!(((after[c] - before[c]) / before[c]).abs() < 600. * 2f64.powi(-24), "channel {c}: {before:?} -> {after:?}"); }
 }

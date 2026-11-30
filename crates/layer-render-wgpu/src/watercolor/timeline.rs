@@ -7,7 +7,6 @@ const GROWTH_UNITS: u64 = PAPER_UNITS_PER_SECOND / 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tick {
-    pub serial: u64,
     pub rate: Rate,
     pub grow: bool,
 }
@@ -15,14 +14,13 @@ pub(crate) struct Tick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timeline {
     rate: Rate,
-    serial: u64,
     paper: u64,
     growth: u64,
     anchor: Option<(u64, u64)>,
 }
 
 impl Default for Timeline {
-    fn default() -> Self { Self { rate: Rate::Sixty, serial: 0, paper: 0, growth: 0, anchor: None } }
+    fn default() -> Self { Self { rate: Rate::Sixty, paper: 0, growth: 0, anchor: None } }
 }
 
 impl Timeline {
@@ -47,7 +45,7 @@ impl Timeline {
     pub(crate) fn seal(&self) -> Option<u64> { self.boundary(0) }
     #[cfg(test)]
     pub(crate) fn next_due(&self) -> Option<u64> { self.boundary(1) }
-    pub(crate) fn tick(&self) -> Tick { Tick { serial: self.serial, rate: self.rate, grow: self.paper >= self.growth } }
+    pub(crate) fn tick(&self) -> Tick { Tick { rate: self.rate, grow: self.paper >= self.growth } }
     pub(crate) fn due(&mut self, present_ns: u64) -> u64 {
         let Some((base, count)) = self.anchor else { return 0 };
         let interval_steps = (present_ns.saturating_sub(base) * u64::from(self.rate.per_second()) / SECOND_NS).saturating_sub(count);
@@ -59,6 +57,5 @@ impl Timeline {
         if let Some((_, count)) = self.anchor.as_mut() { *count += 1; }
         if self.paper >= self.growth { self.growth += GROWTH_UNITS; }
         self.paper += PAPER_UNITS_PER_SECOND / u64::from(self.rate.per_second());
-        self.serial += 1;
     }
 }

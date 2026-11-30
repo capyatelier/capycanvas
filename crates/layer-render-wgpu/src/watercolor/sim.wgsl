@@ -29,7 +29,6 @@ struct Params {
     lift: f32,
     pin: f32,
     wick: f32,
-    serial: u32,
     extent: vec2<u32>,
     spread: f32,
     grain: vec4<f32>,
@@ -49,9 +48,9 @@ struct Dab { center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>, hardness:
 @group(0) @binding(6) var words_in: texture_2d<u32>;
 @group(0) @binding(7) var link: texture_2d<u32>;
 @group(0) @binding(8) var paper: texture_2d<f32>;
-@group(0) @binding(9) var state_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(10) var pops_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(11) var dep_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(9) var state_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(10) var pops_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(11) var dep_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(12) var words_out: texture_storage_2d<r32uint, write>;
 @group(0) @binding(13) var link_out: texture_storage_2d<r32uint, write>;
 @group(0) @binding(14) var paper_out: texture_storage_2d<rgba8unorm, write>;
@@ -94,43 +93,6 @@ fn blocking_code(code: u32) -> u32 { return min(code >> 2u, CLOSED_LINK - 1u); }
 fn kappa(code: u32) -> f32 { return 1.0 - min(1.0, params.spread * (1.0 - clamp(params.blocking * (0.7 + 0.6 * f32(code) / 63.0), 0.0, 0.95))); }
 fn capacity(paper_height: f32) -> f32 { return CAP * (0.6 + 0.8 * (1.0 - paper_height)); }
 fn conc_of(s: vec4<f32>) -> vec3<f32> { return s.yzw / max(s.x, 1e-5); }
-
-fn pcg(v: u32) -> u32 {
-    let state = v * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-fn dither(global: vec2<i32>) -> vec4<f32> {
-    let a = pcg(pcg(u32(global.x) | (u32(global.y) << 16u)) ^ params.serial);
-    let b = pcg(a);
-    let c = pcg(b);
-    return vec4<f32>(vec4<u32>(a, b, c, pcg(c))) * 2.3283064e-10 + 1.1641532e-10;
-}
-fn spacing(v: vec4<f32>) -> vec4<u32> { return max((bitcast<vec4<u32>>(v) >> vec4<u32>(23u)) & vec4<u32>(255u), vec4<u32>(113u)) - vec4<u32>(10u); }
-fn in_units(v: vec4<f32>, exponent: vec4<u32>) -> vec4<f32> { return v * bitcast<vec4<f32>>((vec4<u32>(254u) - exponent) << vec4<u32>(23u)); }
-fn unit(exponent: vec4<u32>) -> vec4<f32> { return bitcast<vec4<f32>>(exponent << vec4<u32>(23u)); }
-fn stored(v: vec4<f32>, r: vec4<f32>) -> vec4<f32> {
-    let exponent = spacing(v);
-    let x = in_units(v, exponent);
-    let whole = floor(x);
-    return (whole + select(vec4<f32>(0.0), vec4<f32>(1.0), r < x - whole)) * unit(exponent);
-}
-fn stored_sum(base: vec4<f32>, delta: vec4<f32>, end: vec4<f32>, r: vec4<f32>) -> vec4<f32> {
-    let falling = delta < vec4<f32>(0.0);
-    let exponent = spacing(select(end, min(end, base * 0.99975586), falling));
-    let x = in_units(base, exponent);
-    let step = in_units(delta, exponent);
-    let whole = floor(x);
-    let part = x - whole + step;
-    let down = select(vec4<f32>(0.0), vec4<f32>(1.0), (part < vec4<f32>(0.0)) & (r < -part));
-    let up = select(vec4<f32>(0.0), vec4<f32>(1.0), (part >= vec4<f32>(0.0)) & (r < fract(part)));
-    let near = (whole + floor(max(part, vec4<f32>(0.0))) + up - down) * unit(exponent);
-    return select(stored(end, r), near, abs(step) < vec4<f32>(1.0));
-}
-fn truncated(v: vec4<f32>) -> vec4<f32> {
-    let exponent = spacing(v);
-    return floor(in_units(v, exponent)) * unit(exponent);
-}
 
 fn paper_row(at: vec2<i32>, row: i32) -> vec4<f32> { return textureLoad(paper, vec2<i32>(at.x * 4 + row, at.y), 0); }
 fn paper_pixel(at: vec2<i32>, pixel: vec2<i32>) -> f32 { return paper_row(at, pixel.y)[pixel.x]; }
@@ -267,13 +229,13 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let rate = 1.0 - (1.0 - base_rate) * exp(-params.wet_edge * decayed);
     let moved = select(pigment * rate, pigment, w2 < SETTLE);
     let lift = deposit.xyz * clamp(params.dt * LIFT * params.lift * clamp(film / CAP, 0.0, 1.0), 0.0, 1.0);
-    let r = dither(global_cell(index, local));
     let suspended = select(transport + lift - moved, lift - c.yzw, w2 < SETTLE);
-    let water = stored_sum(c, vec4<f32>(w2 - c.x, suspended), vec4<f32>(w2, c.yzw + suspended), r);
-    textureStore(state_out, me.at, max(water, vec4<f32>(0.0)));
-    textureStore(pops_out, me.at, select(vec4<f32>(0.0), truncated(pops * (w2 / max(streamed, 1e-30))), water.x >= MOBILE));
-    let laid_down = vec4<f32>(moved - lift, arrival - decayed);
-    textureStore(dep_out, me.at, max(stored_sum(deposit, laid_down, deposit + laid_down, r.zwxy), vec4<f32>(0.0)));
+    let state = max(vec4<f32>(w2, c.yzw + suspended), vec4<f32>(0.0));
+    let populations = select(vec4<f32>(0.0), pops * (w2 / max(streamed, 1e-30)), w2 >= MOBILE);
+    let settled = max(deposit + vec4<f32>(moved - lift, arrival - decayed), vec4<f32>(0.0));
+    textureStore(state_out, me.at, state);
+    textureStore(pops_out, me.at, populations);
+    textureStore(dep_out, me.at, settled);
     if w2 > 0.0 { atomicMax(&activity[index * ACTIVITY], bitcast<u32>(w2)); }
     if w2 > WET { atomicOr(&activity[index * ACTIVITY + 1u], edge_flags(local)); }
 }
@@ -359,10 +321,10 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
         kept = kept && water >= MOBILE;
         state = vec4<f32>(water, pigment);
     }
-    let injected = stored(state, dither(global).wzyx);
-    let carried = select(vec4<f32>(injected.x / 6.0), pops * (injected.x / max(first, MOBILE)), kept);
-    textureStore(state_out, at, injected);
-    textureStore(pops_out, at, select(vec4<f32>(0.0), truncated(carried), injected.x >= MOBILE));
+    let carried = select(vec4<f32>(state.x / 6.0), pops * (state.x / max(first, MOBILE)), kept);
+    let populations = select(vec4<f32>(0.0), carried, state.x >= MOBILE);
+    textureStore(state_out, at, state);
+    textureStore(pops_out, at, populations);
     textureStore(words_out, at, vec4<u32>(word, 0u, 0u, 0u));
 }
 

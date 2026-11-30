@@ -89,13 +89,13 @@ impl Default for Finish {
 }
 
 #[derive(Default)]
-struct Params { dt: f32, blocking: f32, evaporation: f32, deposit: f32, wet_edge: f32, rim_decay: f32, lift: f32, pin: f32, wick: f32, serial: u32, spread: f32, finish: Finish }
+struct Params { dt: f32, blocking: f32, evaporation: f32, deposit: f32, wet_edge: f32, rim_decay: f32, lift: f32, pin: f32, wick: f32, spread: f32, finish: Finish }
 impl Params {
     fn bytes(&self, extent: [u32; 2], grain: Grain) -> [u8; 128] {
         let Finish { mode, threshold, alpha_locked, luma: [r, g, b] } = self.finish;
         let words = [self.dt, self.blocking, self.evaporation, self.deposit, self.wet_edge, self.rim_decay, self.lift, self.pin, self.wick]
             .map(f32::to_bits).into_iter()
-            .chain([self.serial, extent[0], extent[1], self.spread.to_bits(), 0, 0, 0])
+            .chain([0, extent[0], extent[1], self.spread.to_bits(), 0, 0, 0])
             .chain(grain.tile.iter().chain(&grain.axes).map(|v| v.to_bits()))
             .chain([mode, threshold, f32::from(u8::from(alpha_locked)), 0., r, g, b, 0.].map(f32::to_bits));
         let mut bytes = [0; 128];
@@ -137,7 +137,7 @@ impl Binding {
             Binding::Words | Binding::Link => texture_of(n, stage, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
             Binding::PaperSource => texture(n, stage, true),
             Binding::PaperSampler => sampler(n, stage, wgpu::SamplerBindingType::Filtering),
-            Binding::StateOut | Binding::PopsOut | Binding::DepositOut => write(wgpu::TextureFormat::Rgba16Float),
+            Binding::StateOut | Binding::PopsOut | Binding::DepositOut => write(wgpu::TextureFormat::Rgba32Float),
             Binding::WordsOut | Binding::LinkOut => write(wgpu::TextureFormat::R32Uint),
             Binding::PaperOut => write(wgpu::TextureFormat::Rgba8Unorm),
             Binding::PaintOut => write(wgpu::TextureFormat::Rgba32Float),
@@ -210,9 +210,9 @@ struct Fields { state: Plane, pops: Plane, deposit: Plane, words: Plane }
 impl Fields {
     fn new(device: &PipelineDevice, cells: [u32; 2]) -> Self {
         Self {
-            state: Plane::new(device, "Watercolor state", cells, wgpu::TextureFormat::Rgba16Float),
-            pops: Plane::new(device, "Watercolor populations", cells, wgpu::TextureFormat::Rgba16Float),
-            deposit: Plane::new(device, "Watercolor deposit", cells, wgpu::TextureFormat::Rgba16Float),
+            state: Plane::new(device, "Watercolor state", cells, wgpu::TextureFormat::Rgba32Float),
+            pops: Plane::new(device, "Watercolor populations", cells, wgpu::TextureFormat::Rgba32Float),
+            deposit: Plane::new(device, "Watercolor deposit", cells, wgpu::TextureFormat::Rgba32Float),
             words: Plane::new(device, "Watercolor extent", cells, wgpu::TextureFormat::R32Uint),
         }
     }
@@ -281,7 +281,7 @@ impl WetLayer {
             max_rows: limit / SLOT_CELLS,
             slots: Self::slot_buffer(device, capacity),
             activity: Self::activity_buffer(device, capacity),
-            zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: u64::from(SLOT_CELLS * SLOT_CELLS * 8),
+            zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: u64::from(SLOT_CELLS * SLOT_CELLS * 16),
                 usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
             atlas,
             tiles: Default::default(),
@@ -310,7 +310,7 @@ impl WetLayer {
     pub(crate) fn set_phase(&mut self, phase: Phase) {
         Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh } = phase;
     }
-    const ROW_BYTES: u64 = (ATLAS_SLOTS * SLOT_CELLS * SLOT_CELLS) as u64 * 60 + (PAPER_WIDTH * SLOT_CELLS * 4) as u64
+    const ROW_BYTES: u64 = (ATLAS_SLOTS * SLOT_CELLS * SLOT_CELLS) as u64 * 108 + (PAPER_WIDTH * SLOT_CELLS * 4) as u64
         + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES + SLOT_BYTES as u64);
     pub(crate) fn atlas_bytes(tiles: usize) -> u64 { u64::from(tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32) * Self::ROW_BYTES }
     pub(crate) fn readback_bytes(tiles: usize) -> u64 { u64::from(tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32 * ATLAS_SLOTS) * ACTIVITY_BYTES }
@@ -442,14 +442,14 @@ impl WetLayer {
         pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
     }
 
-    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, serial: u64, dabs: &[Dab]) {
+    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, dabs: &[Dab]) {
         self.prepare(encoder);
         let touched = self.touched(dabs);
         if touched.is_empty() { return; }
         let words: Vec<u8> = dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes).collect();
         let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dabs"), contents: &words, usage: wgpu::BufferUsages::STORAGE });
         let list = self.list(&touched);
-        let params = self.params(Params { serial: serial as u32, ..Default::default() });
+        let params = self.params(Params::default());
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let (words, spare_words) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
         self.dispatch(encoder, Entry::Inject, &[
@@ -495,7 +495,6 @@ impl WetLayer {
             lift: look.rewet_lift,
             pin: look.pin,
             wick: look.wick,
-            serial: tick.serial as u32,
             finish: Finish::default(),
         });
         let (input, output) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);

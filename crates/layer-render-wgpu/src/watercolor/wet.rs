@@ -466,7 +466,7 @@ impl Wet {
         self.mark(batch.target, Some(mark));
         let source = source.get(skip..).unwrap_or_default();
         if source.is_empty() { return Ok(()); }
-        let (serial, paper) = (self.state.timeline.tick().serial, self.state.timeline.paper());
+        let paper = self.state.timeline.paper();
         let wet = self.target_mut(batch.target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
         let grid = wet.tiles();
         wet.allocate(encoder, footprint(source, true, grid).collect::<Vec<_>>())?;
@@ -474,7 +474,7 @@ impl Wet {
         let fresh: Vec<_> = footprint(source, false, grid).filter(|tile| wet.layer.slot(*tile).is_some()).collect();
         wet.fresh.extend(fresh);
         let dabs: Vec<_> = source.iter().map(|dab| Dab::of(dab, &batch.style)).collect();
-        wet.layer.inject(encoder, serial, &dabs);
+        wet.layer.inject(encoder, &dabs);
         wet.look = Look::of(&batch.style);
         wet.stroke = wet.stroke.max(batch.stroke_id);
         wet.frozen = false;
