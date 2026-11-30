@@ -288,7 +288,7 @@ impl Needs {
             return;
         }
         if watercolor::simulates(style) {
-            self.compute.extend(watercolor::pipelines(&r.device).kernels().iter().cloned());
+            self.compute.extend(watercolor::pipelines(r).kernels().iter().cloned());
             return;
         }
         if style.execution == BrushExecution::Liquify {

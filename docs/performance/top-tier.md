@@ -2406,8 +2406,8 @@ are kept separate from the 10 s comparison table below.
 | Dual Texture (9) | Complex | 1024 px | 80.0 updates/s (79.5–80.6); gap p99 21.3 ms | **Not met** |
 | Spray (8) | Complex | 1024 px | 33.8 updates/s (32.7–34.3); gap p99 113.2 ms | **Not met** |
 | Opaque Gouache (19) | Very complex | 512 px | 10.4 updates/s (10.3–10.7); input 10.4/s; completion-gap p99 115.4 ms | **Not met** |
-| Watercolor Wash (20) | Very complex | 512 px | 23.8 updates/s (23.7–24.0); input 23.8/s; completion-gap p99 65.8 ms | **Not met**; [layer color modes](#layer-color-modes) |
-| Wet Watercolor (21) | Very complex | 512 px | 24.5 updates/s (24.0–24.7); input 24.5/s; completion-gap p99 63.4 ms | **Not met** |
+| Watercolor Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 31.38 → 155.82 updates/s (152.49–159.57); input 31.38 → 153.72/s; completion-gap p99 45.0 → 13.0 ms; post-lift observed buffer cadence 32.0 → 107.0/s, p99 66.7 → 16.7 ms | Contact **met**; post-lift **not met** (114/s); shared miss with main; no regression in these measurements; [layer color modes](#layer-color-modes); `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
+| Wet Watercolor (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 29.38 → 154.20 updates/s (148.36–157.46); input 29.38 → 148.81/s; completion-gap p99 51.0 → 14.8 ms; post-lift observed buffer cadence 32.0 → 104.9/s, p99 66.7 → 25.0 ms | Contact **met**; post-lift **not met** (114/s); shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
 | Loaded Oil (22) | Very complex | 512 px | 7.7 updates/s (7.6–8.0); input 7.7/s; completion-gap p99 157.3 ms | **Not met** |
 | Palette Knife (23) | Very complex | 512 px | 11.1 updates/s (11.0–11.2); input 11.1/s; completion-gap p99 110.1 ms | **Not met** |
 | Wet Round (11) | Very complex | 512 px | 33.1 updates/s (32.8–33.6); input 33.1/s; completion-gap p99 54.1 ms | **Not met** |
@@ -2428,6 +2428,10 @@ are kept separate from the 10 s comparison table below.
 | Liquify Crystals (39) | Very complex | 512 px | 154.61 fresh updates/s (152.92–154.97); fresh completion-gap p99 ≤22.53 ms | **Gap not met** |
 | Liquify Edge (63) | Very complex | 512 px | 155.55 fresh updates/s (146.84–159.02); fresh completion-gap p99 ≤28.42 ms | **Gap not met** |
 | Liquify Reconstruct (64) | Very complex | 512 px | 172.73 fresh updates/s (171.20–179.56); fresh completion-gap p99 ≤16.54 ms | **Completion limits met** |
+
+At 61 MP, both brushes met the contact target. After lift, Watercolor Wash
+presented 107 buffers/s and Wet Watercolor presented 105, below the 114/s
+target. The cause on the Pro 14 was not measured.
 
 ### Blenders on populated photographic paint
 

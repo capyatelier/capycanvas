@@ -2639,8 +2639,8 @@ Marker, Paintbrush, Textured Flat, Dry Scumble and Transparent Glaze were measur
 | Dual Texture (9) | Complex | 1024 px | 2.6 updates/s (2.5–2.7); gap p99 559.5 ms | **Not met** |
 | Spray (8) | Complex | 1024 px | 7.4 updates/s (7.3–7.7); gap p99 217.2 ms | **Not met** |
 | Opaque Gouache (19) | Very complex | 512 px | 1.2 updates/s (1.2–1.2); input 1.2/s; completion-gap p99 1130.5 ms | **Not met** |
-| Watercolor Wash (20) | Very complex | 512 px | 1.1 updates/s (1.1–1.2); input 1.1/s; completion-gap p99 1858.7 ms | **Not met**; [layer color modes](#layer-color-modes) |
-| Wet Watercolor (21) | Very complex | 512 px | 1.0 updates/s (1.0–1.0); input 1.0/s; completion-gap p99 2049.0 ms | **Not met** |
+| Watercolor Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 12 MP Fit: 0.80 → 14.27 updates/s (14.26–14.48); input 0.80 → 14.27/s; completion-gap p99 1538.0 → 103.6 ms; post-lift observed buffer cadence 0.83 → 27.6/s, p99 1482.9 → 583.1 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; [layer color modes](#layer-color-modes); `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
+| Wet Watercolor (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 12 MP Fit: 0.70 → 14.04 updates/s (13.78–14.66); input 0.70 → 14.04/s; completion-gap p99 1745.7 → 105.5 ms; post-lift observed buffer cadence 0.83 → 28.5/s, p99 1649.4 → 499.8 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
 | Loaded Oil (22) | Very complex | 512 px | 1.2 updates/s (1.2–1.2); input 1.2/s; completion-gap p99 1122.9 ms | **Not met** |
 | Palette Knife (23) | Very complex | 512 px | 1.2 updates/s (1.2–1.2); input 1.2/s; completion-gap p99 1613.5 ms | **Not met** |
 | Wet Round (11) | Very complex | 512 px | 1.6 updates/s (1.6–1.6); input 1.6/s; completion-gap p99 913.0 ms | **Not met** |
@@ -2661,6 +2661,12 @@ Marker, Paintbrush, Textured Flat, Dry Scumble and Transparent Glaze were measur
 | Liquify Crystals (39) | Very complex | 512 px | 21.28 fresh updates/s (20.90–21.34); fresh completion-gap p99 ≤84.49 ms | **Not met** |
 | Liquify Edge (63) | Very complex | 512 px | 24.50 fresh updates/s (23.93–24.94); fresh completion-gap p99 ≤125.31 ms | **Not met** |
 | Liquify Reconstruct (64) | Very complex | 512 px | 34.84 fresh updates/s (34.66–36.60); fresh completion-gap p99 ≤65.94 ms | **Not met** |
+
+During contact the Watercolor misses are GPU time at the official stroke speed:
+the gesture is a 512 px Wash around a large ellipse at about 7,800 document
+px/s, and the TCL's GPU is busy 97% of the time, at about 68 ms per frame; after
+lift, the longest gaps mix CPU and GPU work
+(`artifacts/watercolor-impl/official-scene-attribution.md`).
 
 ### Blenders on populated photographic paint
 

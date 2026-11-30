@@ -123,7 +123,9 @@ wettest cell has stayed settled for half a second of paper time, or once 20
 seconds of paper time have passed since its last ink. A frozen wash stops
 stepping and growing but keeps its atlas: the engine then ends it with a
 capture, whose frame writes every tile that trails the wash, and the renderer
-releases the atlas once that capture is backed.
+releases the atlas once that capture is backed. Its step runs in 8×8 workgroups
+on adapters that allow at most 512 invocations per workgroup, and in 16×16
+workgroups otherwise.
 
 The wash writes into its layer's own live pages. A write bakes the layer's
 pixels from before the wash under the wash's paint, as an ordinary raster write

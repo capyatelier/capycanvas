@@ -165,9 +165,10 @@ pub(crate) struct Pipelines {
     selection: wgpu::BindGroupLayout,
     page: wgpu::BindGroupLayout,
     unselected: wgpu::Buffer,
+    step: [u32; 2],
 }
 impl Pipelines {
-    fn new(device: &PipelineDevice) -> Self {
+    fn new(device: &PipelineDevice, step: [u32; 2]) -> Self {
         let stride = format!("const PITCH: i32 = {PITCH};");
         let source = crate::compose_wgsl(&[&stride, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), include_str!("sim.wgsl")]);
@@ -181,7 +182,8 @@ impl Pipelines {
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
-            (layout, Deferred::compute(device, name, &pipeline_layout, &module, name))
+            let constants = if index == Entry::Step as usize { vec![("STEP_X", f64::from(step[0])), ("STEP_Y", f64::from(step[1]))] } else { Vec::new() };
+            (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
         }).unzip();
         let unselected = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor without selection"),
             contents: &[0; 48], usage: wgpu::BufferUsages::STORAGE });
@@ -194,13 +196,15 @@ impl Pipelines {
             ..Default::default()
         });
         let gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Watercolor gather"), ..Default::default() });
-        Self { layouts, pipelines, sampler, gather, selection, page, unselected }
+        Self { layouts, pipelines, sampler, gather, selection, page, unselected, step }
     }
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.pipelines }
 }
 
-pub(crate) fn pipelines(device: &PipelineDevice) -> &Arc<Pipelines> {
-    device.watercolor_pipelines.get_or_init(|| Arc::new(Pipelines::new(device)))
+fn step_group(invocations: u32) -> [u32; 2] { if invocations <= 512 { [8, 8] } else { [16, 16] } }
+
+pub(crate) fn pipelines(r: &crate::WgpuRasterizer) -> &Arc<Pipelines> {
+    r.device.watercolor_pipelines.get_or_init(|| Arc::new(Pipelines::new(&r.device, step_group(r.adapter().limits().max_compute_invocations_per_workgroup))))
 }
 
 #[derive(Clone)]
@@ -322,12 +326,11 @@ pub(crate) struct WetLayer {
 }
 
 impl WetLayer {
-    pub(crate) fn new(device: &PipelineDevice, paper: wgpu::TextureView, grain: Grain, extent: [u32; 2]) -> Result<Self, GpuRasterError> {
+    pub(crate) fn new(device: &PipelineDevice, pipelines: Arc<Pipelines>, paper: wgpu::TextureView, grain: Grain, extent: [u32; 2]) -> Result<Self, GpuRasterError> {
         let limit = device.limits().max_texture_dimension_2d;
         if limit < PAPER_WIDTH { return Err(GpuRasterError::Invariant("the device cannot hold a watercolor atlas")); }
         let atlas = Atlas::new(device, 1);
         let capacity = atlas.capacity();
-        let pipelines = pipelines(device).clone();
         let mut dryness = Dryness::default();
         dryness.resize(capacity as usize);
         Ok(Self {
@@ -657,7 +660,7 @@ impl WetLayer {
             encoder.copy_buffer_to_buffer(&staging, 0, &self.step_params, 0, staging.size());
             self.stepping = Some((tick.rate, look));
         }
-        let groups = [SLOT_CELLS / 16, SLOT_CELLS / 16, self.tiles.len() as u32];
+        let groups = [SLOT_CELLS / self.pipelines.step[0], SLOT_CELLS / self.pipelines.step[1], self.tiles.len() as u32];
         let (input, output) = (self.parity, 1 - self.parity);
         let growing = if tick.grow { self.grow_list(encoder, uploads)? } else { 0 };
         if growing != 0 {

@@ -1612,8 +1612,8 @@ simple brushes retain unqualified rows.
 | Dual Texture (9) | Complex | 1024 px | 6.2 updates/s (6.2–6.2); gap p99 201.8 ms | **Not met** |
 | Spray (8) | Complex | 1024 px | 5.9 updates/s (5.5–6.5); gap p99 266.9 ms | **Not met** |
 | Opaque Gouache (19) | Very complex | 512 px | 1.9 updates/s (1.9–1.9); input 2.1/s; completion-gap p99 978.2 ms | **Not met** |
-| Watercolor Wash (20) | Very complex | 512 px | 1.7 updates/s (1.7–1.7); input 1.8/s; completion-gap p99 736.2 ms | **Not met** |
-| Wet Watercolor (21) | Very complex | 512 px | 1.6 updates/s (1.6–1.6); input 1.7/s; completion-gap p99 768.4 ms | **Not met** |
+| Watercolor Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 24 MP Fit: 1.50 → 53.17 updates/s (52.82–53.56); input 1.50 → 53.17/s; completion-gap p99 879.1 → 36.9 ms; post-lift observed buffer cadence 1.73 → 54.5/s, p99 770.3 → 312.6 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
+| Wet Watercolor (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 24 MP Fit: 1.40 → 51.44 updates/s (50.92–51.56); input 1.40 → 51.44/s; completion-gap p99 925.7 → 43.1 ms; post-lift observed buffer cadence 1.75 → 56.6/s, p99 803.7 → 313.0 ms | Contact and post-lift **not met**; shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md` |
 | Loaded Oil (22) | Very complex | 512 px | 1.8 updates/s (1.8–1.8); input 2.0/s; completion-gap p99 1050.0 ms | **Not met** |
 | Palette Knife (23) | Very complex | 512 px | 1.6 updates/s (1.6–1.6); input 1.7/s; completion-gap p99 1262.1 ms | **Not met** |
 | Wet Round (11) | Very complex | 512 px | 2.6 updates/s (2.5–2.6); input 2.7/s; completion-gap p99 466.7 ms | **Not met** |
@@ -1649,6 +1649,11 @@ simple brushes retain unqualified rows.
 | Clone Stamp (40) | Very complex | 512 px | 115.7 fresh updates/s; completion gap p99 15.2 ms | **Met for drawing** |
 | Healing Brush (41) | Very complex | 512 px | 113.7 fresh updates/s; completion gap p99 15.2 ms | **Met for drawing** |
 | Spot Healing Brush (42) | Very complex | 512 px | 119.7 fresh updates/s; completion gap p99 13.6 ms | **Met for drawing** |
+
+During contact the MovinkPad 11's renderer took 18.8 ms of GPU timestamp elapsed
+time per sampled frame against the 11.1 ms budget; hardware busy time was
+unavailable, and the post-lift cause is open
+(`artifacts/watercolor-impl/official-scene-attribution.md`).
 
 Retouching rows use the integrated-compositor measurements below, copying from the photo marked as a reference layer.
 

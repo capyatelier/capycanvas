@@ -265,7 +265,10 @@ fn report(index: u32) {
     report_change(index, atomicLoad(&changed), packed);
 }
 
-@compute @workgroup_size(16, 16)
+override STEP_X: u32;
+override STEP_Y: u32;
+
+@compute @workgroup_size(STEP_X, STEP_Y)
 fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);

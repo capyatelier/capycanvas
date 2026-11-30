@@ -25,7 +25,7 @@ impl Harness {
     }
     fn with_paper(size: [u32; 2], height: impl Fn(u32, u32) -> u8) -> Self {
         let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        pollster::block_on(r.device.compilation().unwrap().prepare_all(pipelines(&r.device).kernels())).unwrap();
+        pollster::block_on(r.device.compilation().unwrap().prepare_all(pipelines(&r).kernels())).unwrap();
         let bytes: Vec<u8> = (0..size[0] * size[1]).map(|i| height(i % size[0], i / size[0])).collect();
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
         let paper = r.device.create_texture(&wgpu::TextureDescriptor {
@@ -43,9 +43,10 @@ impl Harness {
         crate::test_support::complete_device(&self.r.device);
         value
     }
-    fn layer_in(&self, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer {
+    fn layer_in(&self, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer { self.layer_with(pipelines(&self.r).clone(), tiles, extent) }
+    fn layer_with(&self, pipelines: Arc<Pipelines>, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer {
         let grain = Grain { tile: [self.paper.width() as f32, self.paper.height() as f32, 0., 0.], axes: Grain::FLAT.axes };
-        let mut layer = WetLayer::new(&self.r.device, self.paper.create_view(&Default::default()), grain, extent).unwrap();
+        let mut layer = WetLayer::new(&self.r.device, pipelines, self.paper.create_view(&Default::default()), grain, extent).unwrap();
         self.add(&mut layer, tiles);
         layer
     }
@@ -308,6 +309,37 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
     assert_eq!(f32::from_bits(h.activity(&layer, 0)[2]), 1., "growth reports its tile as changed");
     let words = h.words(&layer, [0, 0]);
     assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
+}
+
+#[test]
+fn adapters_with_at_most_512_invocations_per_workgroup_step_in_8_by_8_groups() {
+    assert_eq!([384, 512, 513, 1024].map(step_group), [[8, 8], [8, 8], [16, 16], [16, 16]]);
+}
+
+#[test]
+fn a_renderer_chooses_its_watercolor_step_group_from_its_adapter() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    assert_eq!(pipelines(&r).step, step_group(r.adapter().limits().max_compute_invocations_per_workgroup));
+}
+
+#[test]
+fn an_8_by_8_step_writes_every_field_and_activity_word_a_16_by_16_step_writes() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [1, 2]];
+    let layers = [[8, 8], [16, 16]].map(|step| {
+        let shaped = Arc::new(Pipelines::new(&h.r.device, step));
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(shaped.kernels())).unwrap();
+        let mut layer = h.layer_with(shaped, &tiles, [1 << 16; 2]);
+        for &tile in &tiles { h.set_tile(&layer, tile, |[x, y]| { let c = painted(x as i32, y as i32); Cell { pops: [c.state[0] / 6.; 4], ..c } }); }
+        h.steps(&mut layer, 0..6, Rate::Sixty, Look::default());
+        layer
+    });
+    for &tile in &tiles {
+        for (plane, (narrow, wide)) in h.padded(&layers[0], tile).iter().zip(&h.padded(&layers[1], tile)).enumerate() {
+            assert!(narrow == wide, "tile {tile:?} plane {plane}");
+        }
+        assert_eq!(h.activity(&layers[0], layers[0].slot(tile).unwrap()), h.activity(&layers[1], layers[1].slot(tile).unwrap()), "tile {tile:?}");
+    }
 }
 
 #[test]

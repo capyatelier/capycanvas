@@ -213,7 +213,7 @@ impl WgpuRasterizer {
         let painting: Vec<_> = painting(packet).collect();
         if painting.is_empty() { return None; }
         let mut compiling = crate::compile::Needs::default();
-        self.require_brush(super::pipelines(&self.device).kernels(), &mut compiling.compute);
+        self.require_brush(super::pipelines(self).kernels(), &mut compiling.compute);
         if painting.iter().any(|batch| batch.style.selection.is_some()) { self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute); }
         if !compiling.compute.is_empty() {
             return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));
@@ -238,7 +238,7 @@ impl WgpuRasterizer {
     fn create_wash(&mut self, batch: &DabBatch, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         let (paper, grain) = self.wet_paper(&batch.style)?;
         let extent = scene.target_extent(batch.target);
-        let mut layer = WetLayer::new(&self.device, paper, grain, extent)?;
+        let mut layer = WetLayer::new(&self.device, super::pipelines(self).clone(), paper, grain, extent)?;
         let selection = batch.style.selection.as_ref().map(|geometry| {
             let mut clip = self.selection_clip.sharing(&self.raster_tiers.paint);
             clip.prepare(&self.device, encoder, extent, geometry).map(|()| Arc::new(clip))
