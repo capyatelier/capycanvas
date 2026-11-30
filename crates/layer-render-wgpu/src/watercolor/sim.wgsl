@@ -21,6 +21,8 @@ const K_W: f32 = WET_DARKENING / CAP;
 const NOTICED: f32 = 1.0 / 16384.0;
 const EDGE_REACH: i32 = 8;
 const ACTIVITY: u32 = 4u;
+const BORDERS: u32 = 255u << 8u;
+const GREW: u32 = 1u << 16u;
 
 struct Slot { tile: vec2<i32>, present: u32, pad: u32, axis: vec4<u32>, diagonal: vec4<u32> }
 
@@ -250,10 +252,9 @@ fn note(water: f32, edges: u32, change: f32, borders: u32) {
     if packed != 0u { atomicOr(&flags, packed); }
 }
 
-fn report_change(index: u32, packed: u32) {
-    let change = atomicLoad(&changed);
+fn report_change(index: u32, change: u32, packed: u32) {
     if change != 0u { atomicMax(&activity[index * ACTIVITY + 2u], change); }
-    if (packed >> 8u) != 0u { atomicOr(&activity[index * ACTIVITY + 3u], packed >> 8u); }
+    if (packed & BORDERS) != 0u { atomicOr(&activity[index * ACTIVITY + 3u], (packed & BORDERS) >> 8u); }
 }
 
 fn report(index: u32) {
@@ -261,7 +262,7 @@ fn report(index: u32) {
     if water != 0u { atomicMax(&activity[index * ACTIVITY], water); }
     let packed = atomicLoad(&flags);
     if (packed & 255u) != 0u { atomicOr(&activity[index * ACTIVITY + 1u], packed & 255u); }
-    report_change(index, packed);
+    report_change(index, atomicLoad(&changed), packed);
 }
 
 @compute @workgroup_size(16, 16)
@@ -348,13 +349,10 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     if lane == 0u { report(index); }
 }
 
-fn grown_pixel(word: u32, pixel: vec2<i32>, global: vec2<i32>, c: f32, wx: f32, wy: f32, height: f32, scale: f32) -> u32 {
+fn joins(pixel: vec2<i32>, first: vec2<i32>, c: f32, wx: f32, wy: f32, height: f32, scale: f32) -> u32 {
     let o = abs(2.0 * vec2<f32>(pixel) - 3.0) / 8.0;
     let wp = c + o.x * (wx - c) + o.y * (wy - c);
-    let joins = wp * scale + 0.5 * (height - 0.5) > 1.0 && in_document(global * 4 + pixel);
-    let shift = 2u * u32(pixel.y * 4 + pixel.x);
-    let level = max((word >> shift) & 3u, selected_level(global * 4 + pixel));
-    return select(word, (word & ~(3u << shift)) | (level << shift), joins);
+    return u32(wp * scale + 0.5 * (height - 0.5) > 1.0 && in_document(first + pixel)) << u32(pixel.y * 4 + pixel.x);
 }
 
 @compute @workgroup_size(16, 16)
@@ -364,35 +362,41 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     let h = home(index);
     let me = cell(h, local);
     let word = textureLoad(words_in, me.at, 0).x;
-    let c = textureLoad(state_in, me.at, 0).x;
-    let e = textureLoad(state_in, cell(h, local + vec2<i32>(1, 0)).at, 0).x;
-    let n = textureLoad(state_in, cell(h, local + vec2<i32>(0, 1)).at, 0).x;
-    let w = textureLoad(state_in, cell(h, local - vec2<i32>(1, 0)).at, 0).x;
-    let s = textureLoad(state_in, cell(h, local - vec2<i32>(0, 1)).at, 0).x;
-    let scale = 1.0 / (0.7 * capacity(height_of(textureLoad(link, me.at, 0).x)));
-    let global = global_cell(index, local);
     var out = word;
-    if word != 0xFFFFFFFFu && max(c, max(max(e, n), max(w, s))) * scale + 0.25 > 1.0 {
-        for (var y = 0; y < 4; y += 1) {
-            let row = paper_row(origin(index) + local, y);
-            let wy = select(s, n, y >= 2);
-            out = grown_pixel(out, vec2<i32>(0, y), global, c, w, wy, row.x, scale);
-            out = grown_pixel(out, vec2<i32>(1, y), global, c, w, wy, row.y, scale);
-            out = grown_pixel(out, vec2<i32>(2, y), global, c, e, wy, row.z, scale);
-            out = grown_pixel(out, vec2<i32>(3, y), global, c, e, wy, row.w, scale);
+    if word != 0xFFFFFFFFu {
+        let c = textureLoad(state_in, me.at, 0).x;
+        let e = textureLoad(state_in, cell(h, local + vec2<i32>(1, 0)).at, 0).x;
+        let n = textureLoad(state_in, cell(h, local + vec2<i32>(0, 1)).at, 0).x;
+        let w = textureLoad(state_in, cell(h, local - vec2<i32>(1, 0)).at, 0).x;
+        let s = textureLoad(state_in, cell(h, local - vec2<i32>(0, 1)).at, 0).x;
+        let scale = 1.0 / (0.7 * capacity(height_of(textureLoad(link, me.at, 0).x)));
+        let first = global_cell(index, local) * 4;
+        var joined = 0u;
+        if max(c, max(max(e, n), max(w, s))) * scale + 0.25 > 1.0 {
+            for (var y = 0; y < 4; y += 1) {
+                let row = paper_row(origin(index) + local, y);
+                let wy = select(s, n, y >= 2);
+                joined |= joins(vec2<i32>(0, y), first, c, w, wy, row.x, scale) | joins(vec2<i32>(1, y), first, c, w, wy, row.y, scale)
+                    | joins(vec2<i32>(2, y), first, c, e, wy, row.z, scale) | joins(vec2<i32>(3, y), first, c, e, wy, row.w, scale);
+            }
+        }
+        for (var bit = 0u; bit < 16u; bit += 1u) {
+            if ((joined >> bit) & 1u) == 0u { continue; }
+            let shift = 2u * bit;
+            out = (out & ~(3u << shift)) | (max((out >> shift) & 3u, selected_level(first + vec2<i32>(i32(bit % 4u), i32(bit / 4u)))) << shift);
         }
     }
+
     let edges = rim(local);
     for (var copy = 0; copy < 4; copy += 1) {
         if reaches(edges, copy) { textureStore(words_out, copy_at(index, local, edges, copy), vec4<u32>(out, 0u, 0u, 0u)); }
     }
-    if out != word {
-        atomicMax(&changed, bitcast<u32>(1.0));
-        let borders = border_flags(local);
-        if borders != 0u { atomicOr(&flags, borders << 8u); }
-    }
+    if out != word { atomicOr(&flags, GREW | (border_flags(local) << 8u)); }
     workgroupBarrier();
-    if lane == 0u { report_change(index, atomicLoad(&flags)); }
+    if lane == 0u {
+        let packed = atomicLoad(&flags);
+        report_change(index, select(0u, bitcast<u32>(1.0), (packed & GREW) != 0u), packed);
+    }
 }
 
 fn coverage_at(d: Dab, point: vec2<f32>, height: f32) -> f32 {

@@ -321,7 +321,7 @@ impl WgpuRasterizer {
         }
         let targets: Vec<_> = self.wet.targets().keys().copied().collect();
         for &target in &targets { self.read_bases(target, encoder)?; }
-        if packet.commit_rasters { self.wet.step(&self.device, &self.queue, encoder, now); }
+        if packet.commit_rasters { self.wet.step(&self.device, &self.queue, &mut self.uploads, encoder, now)?; }
         for (target, planned) in writes {
             let Some(wet) = self.wet.target(target).filter(|wet| !wet.ended) else { continue };
             let flush = planned.reset || planned.capture.is_some();

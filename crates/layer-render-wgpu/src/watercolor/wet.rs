@@ -99,7 +99,7 @@ pub(crate) struct Plan {
 }
 
 #[derive(Clone)]
-struct Sample { ticket: u64, paper: u64, epoch: u64, steps: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<Arc<[u32]>>> }
+struct Sample { ticket: u64, paper: u64, epoch: u64, steps: u64, taken: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<Arc<[u32]>>> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64> }
@@ -496,7 +496,7 @@ impl Wet {
             let (change, borders) = change(tile);
             (words[slot as usize * 4 + 2], words[slot as usize * 4 + 3]) = (change.to_bits(), borders);
         }
-        let sample = Sample { ticket: 0, paper: 0, epoch: wet.epoch, steps: wet.stepped, slots, words: Some(Some(words.into())) };
+        let sample = Sample { ticket: 0, paper: 0, epoch: wet.epoch, steps: wet.stepped, taken: wet.layer.steps(), slots, words: Some(Some(words.into())) };
         observe(wet, sample, &mut self.state.freezes, &mut self.changes);
     }
     pub(crate) fn wrote(&mut self, target: SourceTarget, tile: [u32; 2]) {
@@ -630,19 +630,20 @@ impl Wet {
         timer.begun
     }
 
-    pub(crate) fn step(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, encoder: &mut CommandEncoder, now: web_time::Instant) {
+    pub(crate) fn step(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, uploads: &mut crate::Uploads, encoder: &mut CommandEncoder, now: web_time::Instant)
+        -> Result<(), GpuRasterError> {
         let stepping: Vec<_> = self.state.targets.iter().filter(|(_, wet)| !wet.frozen && !wet.ended).map(|(&target, _)| target).collect();
         let due = if stepping.is_empty() { 0 } else {
             self.state.timeline.due(now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS)
         };
-        if due == 0 { self.stop_when_dry(); return; }
+        if due == 0 { self.stop_when_dry(); return Ok(()); }
         let timed = self.time_steps(device, queue, encoder, due);
         for &target in &stepping { self.touch_step(target); }
         for _ in 0..due {
             let tick = self.state.timeline.tick();
             for &target in &stepping {
                 let wet = self.state.targets.get_mut(&target).unwrap();
-                wet.layer.step(encoder, tick, wet.look);
+                wet.layer.step(encoder, uploads, tick, wet.look)?;
                 wet.stepped += 1;
                 self.changed(target);
             }
@@ -655,6 +656,7 @@ impl Wet {
             if paper.saturating_sub(wet.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
             if self.state.targets[&target].samples.len() < SAMPLES { self.read_activity(device, encoder, target, paper); }
         }
+        Ok(())
     }
 
     fn read_activity(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, target: SourceTarget, paper: u64) {
@@ -662,7 +664,7 @@ impl Wet {
         let ticket = self.tickets;
         let wet = self.state.targets.get_mut(&target).unwrap();
         let (readback, size) = wet.layer.sample(encoder);
-        wet.samples.push_back(Sample { ticket, paper, epoch: wet.epoch, steps: wet.stepped, slots: wet.layer.residents().into(), words: None });
+        wet.samples.push_back(Sample { ticket, paper, epoch: wet.epoch, steps: wet.stepped, taken: wet.layer.steps(), slots: wet.layer.residents().into(), words: None });
         let (session, sender) = (wet.session, self.sender.clone());
         crate::raster::map_then(device, Some(encoder), &readback, size,
             |bytes| Ok(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Arc<[u32]>>()),
@@ -737,10 +739,12 @@ fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut
         if changes.len() <= slot as usize { changes.resize(slot as usize + 1, None); }
         *changes[slot as usize].get_or_insert(0.) += change;
     };
+    wet.layer.observe(sample.taken);
     for &(slot, tile, generation) in sample.slots.iter() {
         let Some(&[water, edges, change, borders]) = words.get(slot as usize * 4..).and_then(<[u32]>::first_chunk) else { continue };
         if wet.layer.resident(slot) != Some((tile, generation)) { continue; }
         let water = f32::from_bits(water);
+        if water == 0. { wet.layer.quiet(slot); }
         wettest = wettest.max(water);
         for bit in (0..4).filter(|bit| edges & (1 << bit) != 0) {
             let Some(neighbour) = wet.neighbour(tile, BORDERS[bit]) else { continue };

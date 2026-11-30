@@ -201,7 +201,7 @@ impl Arena {
         Ok((self.buffer.clone().unwrap(), offset))
     }
 }
-fn fill_words(mapped: &mut wgpu::BufferViewMut, start: usize, words: impl Iterator<Item = u32>) {
+pub(crate) fn fill_words(mapped: &mut wgpu::BufferViewMut, start: usize, words: impl Iterator<Item = u32>) {
     let mut block = [0u8; 4096];
     let (mut filled, mut offset) = (0usize, start);
     for word in words {

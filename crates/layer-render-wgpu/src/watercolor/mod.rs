@@ -1,4 +1,4 @@
-use crate::{deferred::Deferred, paper::Grain, submission::CommandEncoder, GpuRasterError, PipelineDevice};
+use crate::{deferred::Deferred, paper::Grain, submission::{CommandEncoder, Submission}, GpuRasterError, PipelineDevice, Uploads};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -265,7 +265,28 @@ const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
 struct Page { generation: u32, base: Option<wgpu::TextureView>, out: wgpu::TextureView, group: wgpu::BindGroup }
 
 #[derive(Clone)]
-pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize }
+pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize, dryness: Dryness }
+
+#[derive(Clone, Default)]
+struct Dryness { steps: u64, relaid: u64, taken: Option<u64>, inked: Vec<u64>, still: Vec<bool>, mirrored: Vec<bool> }
+
+impl Dryness {
+    fn resize(&mut self, capacity: usize) { self.inked.resize(capacity, 0); self.still.resize(capacity, false); self.mirrored.resize(capacity, false); }
+    fn proved(&self) -> bool { self.taken.is_some_and(|taken| self.relaid < taken && self.steps - taken < u64::from(SLOT_CELLS)) }
+    fn still(&self, slot: u32) -> bool { slot == MISSING || self.still[slot as usize] }
+}
+
+#[derive(Clone)]
+struct Growing { buffer: wgpu::Buffer, receipt: Option<Submission>, slots: Vec<u32>, count: usize }
+
+impl Growing {
+    fn new(device: &PipelineDevice, capacity: u32) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor growth"), size: u64::from(capacity) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Self { buffer, receipt: None, slots: vec![0; capacity as usize], count: 0 }
+    }
+    fn listed(&self) -> &[u32] { &self.slots[..self.count] }
+}
 
 #[derive(Clone)]
 pub(crate) struct WetLayer {
@@ -290,6 +311,9 @@ pub(crate) struct WetLayer {
     fresh: BTreeSet<u32>,
     selection: wgpu::BindGroup,
     resident: wgpu::Buffer,
+    around: Vec<[u32; 8]>,
+    growing: Growing,
+    dryness: Dryness,
     stepping: Option<(Rate, Look)>,
     step_params: wgpu::Buffer,
     finished: Option<(Finish, wgpu::Buffer)>,
@@ -304,6 +328,8 @@ impl WetLayer {
         let atlas = Atlas::new(device, 1);
         let capacity = atlas.capacity();
         let pipelines = pipelines(device).clone();
+        let mut dryness = Dryness::default();
+        dryness.resize(capacity as usize);
         Ok(Self {
             selection: Self::selection_group(device, &pipelines, &pipelines.unselected),
             pipelines,
@@ -326,6 +352,9 @@ impl WetLayer {
             topology_changed: false,
             fresh: Default::default(),
             resident: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dispatch"), contents: &[0; 4], usage: wgpu::BufferUsages::STORAGE }),
+            around: Vec::new(),
+            growing: Growing::new(device, capacity),
+            dryness,
             stepping: None,
             step_params: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
                 contents: &Params::default().bytes(extent, grain), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }),
@@ -346,10 +375,42 @@ impl WetLayer {
     }
     pub(crate) fn extent(&self) -> [u32; 2] { self.extent }
     pub(crate) fn phase(&self) -> Phase {
-        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh.clone(), sampled: self.sampled }
+        Phase {
+            parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh.clone(), sampled: self.sampled,
+            dryness: self.dryness.clone(),
+        }
     }
     pub(crate) fn set_phase(&mut self, phase: Phase) {
-        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh, sampled: self.sampled } = phase;
+        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh, sampled: self.sampled, dryness: self.dryness } = phase;
+    }
+    pub(crate) fn steps(&self) -> u64 { self.dryness.steps }
+    pub(crate) fn observe(&mut self, taken: u64) {
+        self.dryness.taken = Some(taken);
+        self.dryness.still.fill(false);
+    }
+    pub(crate) fn quiet(&mut self, slot: u32) {
+        let dryness = &mut self.dryness;
+        dryness.still[slot as usize] = dryness.taken.is_some_and(|taken| dryness.inked[slot as usize] < taken);
+    }
+    fn grow_list(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads) -> Result<u32, GpuRasterError> {
+        let proved = self.dryness.proved();
+        let Self { tiles, around, dryness, growing, .. } = self;
+        growing.count = 0;
+        for &slot in tiles.values() {
+            let dry = proved && dryness.still(slot) && around[slot as usize].iter().all(|&other| dryness.still(other));
+            let mirrored = std::mem::replace(&mut dryness.mirrored[slot as usize], dry);
+            if !(dry && mirrored) {
+                growing.slots[growing.count] = slot;
+                growing.count += 1;
+            }
+        }
+        if growing.count == 0 { return Ok(0); }
+        let receipt = encoder.submission();
+        let first = !growing.receipt.as_ref().is_some_and(|held| held.same(&receipt));
+        growing.receipt = Some(receipt);
+        let commands = if first { encoder.prologue() } else { &mut **encoder };
+        uploads.write_mapped(commands, &growing.buffer, 0, 4 * growing.count as u64, |mapped| crate::vector::fill_words(mapped, 0, growing.listed().iter().copied()))?;
+        Ok(growing.count as u32)
     }
     const ROW_BYTES: u64 = (ATLAS_SLOTS * PITCH * PITCH) as u64 * 108 + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 20
         + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64);
@@ -435,6 +496,8 @@ impl WetLayer {
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
         self.generations.resize(capacity as usize, 0);
+        self.dryness.resize(capacity as usize);
+        self.growing = Growing::new(&self.device, capacity);
         self.groups.clear();
         self.topology_changed = true;
         Some(())
@@ -448,17 +511,21 @@ impl WetLayer {
     pub(crate) fn prepare(&mut self, encoder: &mut CommandEncoder) {
         if !self.topology_changed { return; }
         let mut bytes = vec![0u8; self.atlas.capacity() as usize * SLOT_BYTES];
+        let mut around = vec![[MISSING; 8]; self.atlas.capacity() as usize];
         for (&tile, &slot) in &self.tiles {
             let present = (-1..=1).flat_map(|y| (-1..=1).map(move |x| [x, y])).enumerate()
                 .filter(|&(_, offset)| self.neighbour(tile, offset) != MISSING).fold(0, |mask, (bit, _)| mask | 1 << bit);
-            let neighbours = AXIS.iter().chain(&DIAGONAL).map(|&offset| self.neighbour(tile, offset));
-            let words = [tile[0], tile[1], present, 0].into_iter().chain(neighbours);
+            around[slot as usize] = std::array::from_fn(|i| self.neighbour(tile, [AXIS, DIAGONAL].as_flattened()[i]));
+            let words = [tile[0], tile[1], present, 0].into_iter().chain(around[slot as usize]);
             let start = slot as usize * SLOT_BYTES;
             for (chunk, word) in bytes[start..start + SLOT_BYTES].chunks_exact_mut(4).zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
         }
         let staging = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor slot upload"), contents: &bytes, usage: wgpu::BufferUsages::COPY_SRC });
         encoder.copy_buffer_to_buffer(&staging, 0, &self.slots, 0, bytes.len() as u64);
         self.topology_changed = false;
+        self.around = around;
+        self.dryness.relaid = self.dryness.steps;
+        self.dryness.mirrored.fill(false);
         let fresh: Vec<u32> = std::mem::take(&mut self.fresh).into_iter().collect();
         let relinked: BTreeSet<u32> = fresh.iter().flat_map(|&slot| {
             let tile = self.occupants[slot as usize].unwrap();
@@ -532,6 +599,11 @@ impl WetLayer {
         self.prepare(encoder);
         let touched = self.touched(dabs);
         if touched.is_empty() { return; }
+        for &slot in &touched {
+            self.dryness.inked[slot as usize] = self.dryness.steps;
+            self.dryness.still[slot as usize] = false;
+            self.dryness.mirrored[slot as usize] = false;
+        }
         let words: Vec<u8> = dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes).collect();
         let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dabs"), contents: &words, usage: wgpu::BufferUsages::STORAGE });
         let list = self.list(&touched);
@@ -562,9 +634,9 @@ impl WetLayer {
         touched.into_iter().collect()
     }
 
-    pub(crate) fn step(&mut self, encoder: &mut CommandEncoder, tick: Tick, look: Look) {
+    pub(crate) fn step(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: Look) -> Result<(), GpuRasterError> {
         self.prepare(encoder);
-        if self.tiles.is_empty() { return; }
+        if self.tiles.is_empty() { return Ok(()); }
         if self.stepping != Some((tick.rate, look)) {
             let dt = 1. / tick.rate.per_second() as f32;
             let params = Params {
@@ -587,16 +659,17 @@ impl WetLayer {
         }
         let groups = [SLOT_CELLS / 16, SLOT_CELLS / 16, self.tiles.len() as u32];
         let (input, output) = (self.parity, 1 - self.parity);
-        if tick.grow {
+        let growing = if tick.grow { self.grow_list(encoder, uploads)? } else { 0 };
+        if growing != 0 {
             let group = self.cached(Entry::Grow, |layer| {
                 let fields = &layer.atlas.fields;
                 layer.bound(Entry::Grow, &[
-                    layer.slots.as_entire_binding(), layer.resident.as_entire_binding(), layer.step_params.as_entire_binding(),
+                    layer.slots.as_entire_binding(), layer.growing.buffer.as_entire_binding(), layer.step_params.as_entire_binding(),
                     fields[input].state.resource(), fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
                     fields[1 - layer.word_parity].words.resource(), layer.activity.as_entire_binding(),
                 ])
             });
-            self.run(encoder, Entry::Grow, &[&group, &self.selection], groups);
+            self.run(encoder, Entry::Grow, &[&group, &self.selection], [SLOT_CELLS / 16, SLOT_CELLS / 16, growing]);
         }
         let group = self.cached(Entry::Step, |layer| {
             let fields = &layer.atlas.fields;
@@ -610,6 +683,8 @@ impl WetLayer {
         self.run(encoder, Entry::Step, &[&group], groups);
         self.parity = output;
         if tick.grow { self.word_parity = 1 - self.word_parity; }
+        self.dryness.steps += 1;
+        Ok(())
     }
 
     pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) {

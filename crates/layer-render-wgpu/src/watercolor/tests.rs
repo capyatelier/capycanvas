@@ -17,6 +17,7 @@ fn prewet(water: f32, dye: f32) -> Cell {
 }
 
 const TRANSPORT: Look = Look { spread: 1., drying: 0., deposit: 0., wet_edge: 0., rim_seconds: 1. / 120., rewet_lift: 0., pin: 0.05, wick: 0.02 };
+const FLOOD: Look = Look { spread: 4., pin: 0., ..TRANSPORT };
 
 impl Harness {
     fn new(flat: bool) -> Self {
@@ -53,7 +54,12 @@ impl Harness {
         self.run(|encoder| for &tile in tiles { layer.allocate(encoder, tile).unwrap(); });
     }
     fn steps(&self, layer: &mut WetLayer, serials: std::ops::Range<u64>, rate: Rate, look: Look) {
-        self.run(|encoder| for serial in serials { layer.step(encoder, tick(serial, rate), look); });
+        self.run(|encoder| for serial in serials { self.step(encoder, layer, tick(serial, rate), look); });
+    }
+    fn step(&self, encoder: &mut CommandEncoder, layer: &mut WetLayer, tick: Tick, look: Look) {
+        let mut uploads = crate::Uploads::new(&self.r.device, 4096);
+        layer.step(encoder, &mut uploads, tick, look).unwrap();
+        uploads.finish(encoder);
     }
     fn tile_field(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<u8> {
         self.read_region(slot_copy(layer.fields()[field], layer.slot(tile).unwrap()), SLOT_EXTENT)
@@ -93,6 +99,14 @@ impl Harness {
     }
     fn words(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u32> {
         self.tile_field(layer, 3, tile).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    }
+    fn padded(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<Vec<u8>> {
+        let slot = layer.slot(tile).unwrap();
+        layer.atlas.fields.iter().flat_map(Fields::planes).map(|plane| {
+            let source = slot_copy(&plane.texture, slot);
+            let origin = wgpu::Origin3d { x: source.origin.x - 1, y: source.origin.y - 1, z: 0 };
+            self.read_region(wgpu::TexelCopyTextureInfo { origin, ..source }, wgpu::Extent3d { width: PITCH, height: PITCH, depth_or_array_layers: 1 })
+        }).collect()
     }
     fn set_tile(&self, layer: &WetLayer, tile: [u32; 2], cell: impl Fn([u32; 2]) -> Cell) {
         let slot = layer.slot(tile).unwrap();
@@ -287,10 +301,10 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
     let h = Harness::new(true);
     let mut layer = h.layer(&[[0, 0]]);
     h.set_tile(&layer, [0, 0], |[x, _]| Cell { word: 0, ..prewet(if x < 32 { 0.75 } else { 0. }, 0.) });
-    h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: false }, TRANSPORT));
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { rate: Rate::Sixty, grow: false }, TRANSPORT));
     assert!(h.words(&layer, [0, 0]).iter().all(|&w| w == 0));
     assert!(f32::from_bits(h.activity(&layer, 0)[2]) < 1., "a step that grows nothing reports only its own change");
-    h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: true }, TRANSPORT));
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { rate: Rate::Sixty, grow: true }, TRANSPORT));
     assert_eq!(f32::from_bits(h.activity(&layer, 0)[2]), 1., "growth reports its tile as changed");
     let words = h.words(&layer, [0, 0]);
     assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
@@ -534,7 +548,7 @@ fn a_frames_steps_their_growth_and_its_bakes_share_one_compute_pass() {
     h.run(|encoder| layer.prepare(encoder));
     let pages: Vec<_> = (0..5).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
     let passes = h.run(|encoder| {
-        for serial in 0..2 { layer.step(encoder, tick(serial, Rate::Sixty), Look::default()); }
+        for serial in 0..2 { h.step(encoder, &mut layer, tick(serial, Rate::Sixty), Look::default()); }
         for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, *tile, Some(&pages[0]), out, Finish::default()); }
         encoder.pass_count()
     });
@@ -676,4 +690,247 @@ fn a_full_core_dab_raises_only_the_documented_selected_levels() {
     selected.select(Some(&selection));
     h.run(|encoder| selected.inject(encoder, &[dab]));
     assert_eq!(h.words(&selected, [0, 0])[32 * 64 + 40], 0x5555_5555, "a half-selected core takes the selected level");
+}
+
+#[test]
+fn growth_leaves_out_tiles_a_sample_proved_dry_and_writes_the_words_a_full_dispatch_writes() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]];
+    let (mut skipping, mut full) = (h.layer(&tiles), h.layer(&tiles));
+    let slots: Vec<u32> = tiles.iter().map(|&tile| skipping.slot(tile).unwrap()).collect();
+    let same = |skipping: &WetLayer, full: &WetLayer, serial: u64| for (&tile, &slot) in tiles.iter().zip(&slots) {
+        assert!(h.padded(skipping, tile) == h.padded(full, tile), "tile {tile:?} after tick {serial}");
+        assert_eq!(h.activity(skipping, slot), h.activity(full, slot), "tile {tile:?} after tick {serial}");
+    };
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[wash([200., 128.], 30.)]));
+        h.steps(layer, 1..3, Rate::Sixty, FLOOD);
+    }
+    assert_eq!(quiet(&h, &mut skipping), slots[1..].iter().copied().collect(), "the sample sees water only in the painted tile");
+    h.run(|encoder| full.sample(encoder));
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 3..5, Rate::Sixty, FLOOD); }
+    assert_eq!(skipping.growing.listed(), slots, "the first growth tick that proves tiles dry still grows them");
+    assert_eq!(mirrored(&skipping), slots[2..].iter().copied().collect(), "the first growth tick proves the three far tiles dry");
+    same(&skipping, &full, 4);
+    let before = h.words(&full, [3, 0]);
+    for layer in [&mut skipping, &mut full] { h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([4.5 * 256., 128.], 110.) }])); }
+    for serial in 5..41 {
+        for layer in [&mut skipping, &mut full] { h.steps(layer, serial..serial + 1, Rate::Sixty, FLOOD); }
+        if !tick(serial, Rate::Sixty).grow { continue; }
+        same(&skipping, &full, serial);
+        assert_eq!(skipping.growing.listed(), [&slots[..2], &slots[3..]].concat(), "only the tile between the two fronts is left out at tick {serial}");
+        assert_eq!(mirrored(&skipping), [slots[2]].into(), "only the tile between the two fronts stays proved dry at tick {serial}");
+    }
+    assert!(h.words(&full, [3, 0]) != before, "the new front grows the tile next to the one left out");
+    assert!(h.tile_rgba(&full, 0, [1, 0]).iter().any(|cell| cell[0] > 0.), "the first front reaches the tile on the other side");
+}
+
+#[test]
+fn a_tile_that_grew_at_the_last_growth_tick_grows_once_more_before_growth_leaves_it_out() {
+    const PARCHING: Look = Look { drying: 1000., ..FLOOD };
+    let h = Harness::new(false);
+    let (mut skipping, mut full) = (h.layer(&[[0, 0]]), h.layer(&[[0, 0]]));
+    let slot = skipping.slot([0, 0]).unwrap();
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }]));
+    }
+    let painted = h.words(&full, [0, 0]);
+    for layer in [&mut skipping, &mut full] {
+        h.steps(layer, 1..5, Rate::Sixty, FLOOD);
+        h.steps(layer, 5..7, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.sample(encoder));
+        h.steps(layer, 7..8, Rate::Sixty, PARCHING);
+    }
+    assert!(h.words(&full, [0, 0]) != painted, "the wash grows before it dries");
+    assert_eq!(quiet(&h, &mut skipping), [slot].into(), "the wash has dried by the sample");
+    h.run(|encoder| full.sample(encoder));
+    for serial in 8..13 {
+        for layer in [&mut skipping, &mut full] { h.steps(layer, serial..serial + 1, Rate::Sixty, PARCHING); }
+        if !tick(serial, Rate::Sixty).grow { continue; }
+        assert!(h.padded(&skipping, [0, 0]) == h.padded(&full, [0, 0]), "tick {serial}");
+        assert_eq!(skipping.growing.listed(), if serial == 8 { vec![slot] } else { vec![] }, "the dry tile grows at tick 8 and is left out at tick {serial}");
+        assert_eq!(mirrored(&skipping), [slot].into(), "the dry tile is proved dry at tick {serial}");
+    }
+    for layer in [&mut skipping, &mut full] { h.run(|encoder| layer.inject(encoder, &[wash([128., 128.], 30.)])); }
+    let before = crate::test_support::PassCounts::snapshot();
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 13..17, Rate::Sixty, PARCHING); }
+    let created = crate::test_support::PassCounts::snapshot().delta(before);
+    assert_eq!(skipping.growing.listed(), [slot], "a dab makes the tile grow again at tick 16");
+    assert_eq!(created.bind_groups, 0, "a changed grow list reuses the bind groups cached at tick 8");
+    assert!(h.padded(&skipping, [0, 0]) == h.padded(&full, [0, 0]), "tick 16");
+}
+
+#[test]
+fn growth_ticks_recorded_in_one_submission_each_grow_the_tiles_their_own_list_names() {
+    const PARCHING: Look = Look { drying: 1000., ..FLOOD };
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [2, 0]];
+    let (mut skipping, mut full) = (h.layer(&tiles), h.layer(&tiles));
+    let [dried, inked] = tiles.map(|tile| skipping.slot(tile).unwrap());
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }]));
+        h.steps(layer, 1..5, Rate::Sixty, FLOOD);
+        h.steps(layer, 5..7, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.sample(encoder));
+        h.steps(layer, 7..8, Rate::Sixty, PARCHING);
+    }
+    assert_eq!(quiet(&h, &mut skipping), [dried, inked].into(), "both tiles are dry by the sample");
+    h.run(|encoder| full.sample(encoder));
+    let same = |skipping: &WetLayer, full: &WetLayer, serial: u64| for tile in tiles {
+        assert!(h.padded(skipping, tile) == h.padded(full, tile), "tile {tile:?} after tick {serial}");
+    };
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[wash([2.5 * 256., 128.], 30.)]));
+        h.steps(layer, 8..13, Rate::Sixty, PARCHING);
+    }
+    same(&skipping, &full, 12);
+    assert_eq!(skipping.growing.listed(), [inked], "tick 12 leaves out the tile tick 8 grew in the same submission");
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 13..17, Rate::Sixty, PARCHING); }
+    same(&skipping, &full, 16);
+    assert_eq!(skipping.growing.listed(), [inked], "a later submission leaves the dry tile out");
+}
+
+fn mirrored(layer: &WetLayer) -> BTreeSet<u32> {
+    layer.dryness.mirrored.iter().enumerate().filter(|&(_, &mirrored)| mirrored).map(|(slot, _)| slot as u32).collect()
+}
+
+fn quiet(h: &Harness, layer: &mut WetLayer) -> BTreeSet<u32> {
+    let taken = layer.steps();
+    let readback = h.run(|encoder| layer.sample(encoder).0);
+    let words = h.mapped(&readback);
+    readback.unmap();
+    let quiet: BTreeSet<u32> = layer.residents().into_iter().map(|(slot, ..)| slot).filter(|&slot| words[slot as usize * 16..][..4] == [0; 4]).collect();
+    layer.observe(taken);
+    for &slot in &quiet { layer.quiet(slot); }
+    quiet
+}
+
+#[test]
+fn a_list_that_changes_within_one_submission_grows_each_tick_from_its_own_list() {
+    const PARCHING: Look = Look { drying: 1000., ..FLOOD };
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [2, 0]];
+    let (mut skipping, mut full) = (h.layer(&tiles), h.layer(&tiles));
+    let [drying, dry] = tiles.map(|tile| skipping.slot(tile).unwrap());
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }]));
+        h.steps(layer, 1..3, Rate::Sixty, FLOOD);
+    }
+    assert_eq!(quiet(&h, &mut skipping), [dry].into(), "the first sample sees water only in the painted tile");
+    h.run(|encoder| full.sample(encoder));
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 3..5, Rate::Sixty, FLOOD); }
+    assert_eq!((skipping.growing.listed().to_vec(), mirrored(&skipping)), (vec![drying, dry], [dry].into()), "tick 4 proves only the unpainted tile dry");
+    for layer in [&mut skipping, &mut full] {
+        h.steps(layer, 5..7, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.sample(encoder));
+        h.steps(layer, 7..8, Rate::Sixty, PARCHING);
+    }
+    assert_eq!(quiet(&h, &mut skipping), [drying, dry].into(), "the wash has dried by the second sample");
+    h.run(|encoder| full.sample(encoder));
+    for (layer, skips) in [(&mut skipping, true), (&mut full, false)] {
+        h.run(|encoder| {
+            h.step(encoder, layer, tick(8, Rate::Sixty), PARCHING);
+            if skips { assert_eq!(layer.growing.listed(), [drying], "tick 8 grows only the tile that dried since tick 4"); }
+            layer.inject(encoder, &[wash([2.5 * 256., 128.], 30.)]);
+            for serial in 9..13 { h.step(encoder, layer, tick(serial, Rate::Sixty), PARCHING); }
+        });
+    }
+    assert_eq!(skipping.growing.listed(), [dry], "tick 12 grows only the tile the dab wet");
+    for (tile, slot) in tiles.into_iter().zip([drying, dry]) {
+        assert!(h.padded(&skipping, tile) == h.padded(&full, tile), "tile {tile:?} after tick 12");
+        assert_eq!(h.activity(&skipping, slot), h.activity(&full, slot), "tile {tile:?} after tick 12");
+    }
+}
+
+#[test]
+fn a_retry_that_needs_the_abandoned_list_grows_from_its_own_upload() {
+    const PARCHING: Look = Look { drying: 1000., ..FLOOD };
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [2, 0]];
+    let (mut skipping, mut full) = (h.layer(&tiles), h.layer(&tiles));
+    let [dried, inked] = tiles.map(|tile| skipping.slot(tile).unwrap());
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }]));
+        h.steps(layer, 1..5, Rate::Sixty, FLOOD);
+        h.steps(layer, 5..7, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.sample(encoder));
+        h.steps(layer, 7..8, Rate::Sixty, PARCHING);
+    }
+    assert_eq!(quiet(&h, &mut skipping), [dried, inked].into(), "both tiles are dry by the sample");
+    h.run(|encoder| full.sample(encoder));
+    for layer in [&mut skipping, &mut full] {
+        h.steps(layer, 8..9, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.inject(encoder, &[wash([2.5 * 256., 128.], 30.)]));
+    }
+    assert_eq!(skipping.growing.listed(), [dried, inked], "tick 8 grows both tiles it first proves dry");
+    let phase = skipping.phase();
+    let mut abandoned = CommandEncoder::new(&h.r.device, &Default::default());
+    for serial in 9..13 { h.step(&mut abandoned, &mut skipping, tick(serial, Rate::Sixty), PARCHING); }
+    assert_eq!(skipping.growing.listed(), [inked], "the abandoned tick 12 grows only the tile the dab wet");
+    drop(abandoned);
+    skipping.set_phase(phase);
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 9..13, Rate::Sixty, PARCHING); }
+    assert_eq!(skipping.growing.listed(), [inked], "the retried tick 12 grows only the tile the dab wet");
+    for (tile, slot) in tiles.into_iter().zip([dried, inked]) {
+        assert!(h.padded(&skipping, tile) == h.padded(&full, tile), "tile {tile:?} after tick 12");
+        assert_eq!(h.activity(&skipping, slot), h.activity(&full, slot), "tile {tile:?} after tick 12");
+    }
+}
+
+#[test]
+fn a_retry_that_needs_the_last_submitted_list_grows_from_its_own_upload() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [2, 0]];
+    let (mut skipping, mut full) = (h.layer(&tiles), h.layer(&tiles));
+    let [dry, wet] = tiles.map(|tile| skipping.slot(tile).unwrap());
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([2.5 * 256., 128.], 60.) }]));
+        h.steps(layer, 1..3, Rate::Sixty, FLOOD);
+    }
+    assert_eq!(quiet(&h, &mut skipping), [dry].into(), "the sample sees water only in the painted tile");
+    h.run(|encoder| full.sample(encoder));
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 3..9, Rate::Sixty, FLOOD); }
+    assert_eq!(skipping.growing.listed(), [wet], "tick 8 leaves out the tile tick 4 proved dry");
+    let saved = skipping.clone();
+    let mut abandoned = CommandEncoder::new(&h.r.device, &Default::default());
+    skipping.inject(&mut abandoned, &[wash([128., 128.], 30.)]);
+    for serial in 9..13 { h.step(&mut abandoned, &mut skipping, tick(serial, Rate::Sixty), FLOOD); }
+    assert_eq!(skipping.growing.listed(), [dry, wet], "the abandoned tick 12 also grows the tile its dab wet");
+    drop(abandoned);
+    skipping = saved;
+    for layer in [&mut skipping, &mut full] { h.steps(layer, 9..13, Rate::Sixty, FLOOD); }
+    assert_eq!(skipping.growing.listed(), [wet], "the retried tick 12 grows only the painted tile");
+    for (tile, slot) in tiles.into_iter().zip([dry, wet]) {
+        assert!(h.padded(&skipping, tile) == h.padded(&full, tile), "tile {tile:?} after tick 12");
+        assert_eq!(h.activity(&skipping, slot), h.activity(&full, slot), "tile {tile:?} after tick 12");
+    }
+}
+
+#[test]
+fn a_dab_between_a_sample_and_its_observation_keeps_the_tile_growing() {
+    const PARCHING: Look = Look { drying: 1000., ..FLOOD };
+    let h = Harness::new(false);
+    let (mut skipping, mut full) = (h.layer(&[[0, 0]]), h.layer(&[[0, 0]]));
+    let slot = skipping.slot([0, 0]).unwrap();
+    for layer in [&mut skipping, &mut full] {
+        h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }]));
+        h.steps(layer, 1..5, Rate::Sixty, FLOOD);
+        h.steps(layer, 5..7, Rate::Sixty, PARCHING);
+        h.run(|encoder| layer.sample(encoder));
+        h.steps(layer, 7..8, Rate::Sixty, PARCHING);
+    }
+    let taken = skipping.steps();
+    let readback = h.run(|encoder| skipping.sample(encoder).0);
+    h.run(|encoder| full.sample(encoder));
+    for layer in [&mut skipping, &mut full] { h.run(|encoder| layer.inject(encoder, &[Dab { water: 1., flow: 1., ..wash([128., 128.], 60.) }])); }
+    assert_eq!(h.mapped(&readback)[slot as usize * 16..][..4], [0; 4], "the wash has dried by the sample");
+    readback.unmap();
+    skipping.observe(taken);
+    skipping.quiet(slot);
+    for serial in 8..13 {
+        for layer in [&mut skipping, &mut full] { h.steps(layer, serial..serial + 1, Rate::Sixty, FLOOD); }
+        if !tick(serial, Rate::Sixty).grow { continue; }
+        assert_eq!(skipping.growing.listed(), [slot], "the dab after the sample keeps the tile growing at tick {serial}");
+        assert!(h.padded(&skipping, [0, 0]) == h.padded(&full, [0, 0]), "tick {serial}");
+    }
 }
