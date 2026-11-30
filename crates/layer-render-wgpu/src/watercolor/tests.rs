@@ -566,3 +566,22 @@ fn a_tiny_deposit_onto_heavy_paint_stays_within_the_f32_rounding_bound() {
     let after = h.totals(&layer, &tiles);
     for c in 0..4 { assert!(((after[c] - before[c]) / before[c]).abs() < 600. * 2f64.powi(-24), "channel {c}: {before:?} -> {after:?}"); }
 }
+
+#[test]
+fn a_full_core_dab_raises_only_the_documented_selected_levels() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let dab = Dab { center: [200., 128.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [0.5; 3], pickup: 1., flow: 1. };
+    let mut whole = h.layer_in(&tiles, [258, 256]);
+    h.run(|encoder| whole.inject(encoder, &[dab]));
+    assert_eq!(h.words(&whole, [0, 0])[32 * 64 + 40], u32::MAX, "an unselected core inside the document fills every level");
+    assert_eq!(h.tile_rgba(&whole, 0, [0, 0])[32 * 64 + 40][0], dab.water, "an unselected core inside the document takes the dab's water");
+    assert_eq!(h.words(&whole, [1, 0])[32 * 64], 0x0F0F_0F0F, "the core across the document edge fills only its documented half");
+    let header = [0u32, 0, 260, 256, 0, 2, 0, 0];
+    let bytes: Vec<u8> = header.into_iter().chain(std::iter::repeat_n(0x8080_8080, 65 * 256)).flat_map(u32::to_le_bytes).collect();
+    let selection = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE });
+    let mut selected = h.layer_in(&tiles, [258, 256]);
+    selected.select(Some(&selection));
+    h.run(|encoder| selected.inject(encoder, &[dab]));
+    assert_eq!(h.words(&selected, [0, 0])[32 * 64 + 40], 0x5555_5555, "a half-selected core takes the selected level");
+}

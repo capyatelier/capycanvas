@@ -107,8 +107,8 @@ impl Params {
 }
 
 #[derive(Clone, Copy)]
-enum Entry { FillPaper, Links, Step, Grow, Inject, Bake, BorderValues, HaloValues, BorderWords, HaloWords }
-const ENTRIES: [(&str, &[Binding], bool); 10] = [
+enum Entry { FillPaper, Links, Step, Grow, Inject, Bake, BorderValues, HaloValues, BorderWords, HaloWords, Spare }
+const ENTRIES: [(&str, &[Binding], bool); 11] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut], true),
     ("step", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words,
@@ -122,6 +122,7 @@ const ENTRIES: [(&str, &[Binding], bool); 10] = [
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
     ("halo_words", &[Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
+    ("spare", &[Binding::Dispatch, Binding::State, Binding::Pops, Binding::Words, Binding::StateOut, Binding::PopsOut, Binding::WordsOut], false),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -479,11 +480,10 @@ impl WetLayer {
         let params = self.params(Params::default());
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let (words, spare_words) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
-        for &slot in &touched {
-            for (source, target) in [(&current.state, &spare.state), (&current.pops, &spare.pops), (words, spare_words)] {
-                copy_slot(encoder, &source.texture, &target.texture, slot);
-            }
-        }
+        self.dispatch(encoder, Entry::Spare, &[
+            list.as_entire_binding(), current.state.resource(), current.pops.resource(), words.resource(), spare.state.resource(), spare.pops.resource(),
+            spare_words.resource(),
+        ], [SLOT_CELLS / 16, SLOT_CELLS / 16, touched.len() as u32]);
         self.dispatch(encoder, Entry::Inject, &[
             self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), spare.state.resource(), spare.pops.resource(),
             spare_words.resource(), self.atlas.paper.resource(), current.state.resource(), current.pops.resource(),
@@ -574,10 +574,6 @@ fn slot_copy(texture: &wgpu::Texture, slot: u32) -> wgpu::TexelCopyTextureInfo<'
     wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All }
 }
 const SLOT_EXTENT: wgpu::Extent3d = wgpu::Extent3d { width: SLOT_CELLS, height: SLOT_CELLS, depth_or_array_layers: 1 };
-
-fn copy_slot(encoder: &mut CommandEncoder, source: &wgpu::Texture, target: &wgpu::Texture, slot: u32) {
-    encoder.copy_texture_to_texture(slot_copy(source, slot), slot_copy(target, slot), SLOT_EXTENT);
-}
 
 fn clear_slot(encoder: &mut CommandEncoder, zeros: &wgpu::Buffer, texture: &wgpu::Texture, slot: u32) {
     let row = SLOT_CELLS * texture.format().block_copy_size(None).unwrap();

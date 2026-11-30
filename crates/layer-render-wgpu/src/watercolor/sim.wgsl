@@ -360,41 +360,93 @@ fn coverage_at(d: Dab, point: vec2<f32>, height: f32) -> f32 {
 }
 
 @compute @workgroup_size(16, 16)
-fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
+fn spare(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = padded(dispatch[id.z]) + vec2<i32>(id.xy);
+    textureStore(state_out, at, textureLoad(state_in, at, 0));
+    textureStore(pops_out, at, textureLoad(pops_in, at, 0));
+    textureStore(words_out, at, textureLoad(words_in, at, 0));
+}
+
+fn reach(d: Dab) -> f32 { return max(d.radii.x, d.radii.y) * 1.07 + 4.0; }
+fn full_core(d: Dab, centre: vec2<f32>) -> bool {
+    let radius = min(max(d.radii.x, 1e-3), max(d.radii.y, 1e-3)) / length(d.rotation);
+    let sharpness = min(1.0 / max(1.0 - d.hardness, 1e-6), 10.0);
+    return d.water >= 0.45 && (0.94 - (length(centre - d.center) + 2.13) / radius) * sharpness >= 0.85;
+}
+
+fn level_of(coverage: f32, selected: u32, documented: u32, bit: u32) -> f32 {
+    return select(0.0, min(coverage, f32((selected >> (2u * bit)) & 3u) / 3.0), ((documented >> bit) & 1u) != 0u);
+}
+fn raised(word: u32, level: f32, bit: u32) -> u32 {
+    let shift = 2u * bit;
+    return (word & ~(3u << shift)) | (max((word >> shift) & 3u, u32(round(level * 3.0))) << shift);
+}
+
+@compute @workgroup_size(16, 16)
+fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     var state = textureLoad(state_in, at, 0);
-    let pops = textureLoad(pops_in, at, 0);
     var word = textureLoad(words_in, at, 0).x;
     let global = global_cell(index, local);
     let first = state.x;
     var kept = first >= MOBILE;
     let corner = vec2<f32>(global * 4);
+    let paper_at = origin(index) + local;
+    var selected = 0u;
+    var documented = 0u;
+    var reached = false;
+    let low = vec2<f32>((slots[index].tile * SLOT + vec2<i32>(group.xy) * 16) * 4) + 2.0;
     for (var i = 0u; i < arrayLength(&dabs); i += 1u) {
+        let centre = dabs[i].center;
+        if dabs[i].flow <= 0.0 || length(clamp(centre, low, low + 60.0) - centre) > max(dabs[i].radii.x, dabs[i].radii.y) * 1.07 + 5.0 { continue; }
         let d = dabs[i];
-        if d.flow <= 0.0 || length(corner + 2.0 - d.center) > max(d.radii.x, d.radii.y) * 1.07 + 4.0 { continue; }
-        var sum = 0.0;
-        for (var y = 0; y < 4; y += 1) {
-            let row = paper_row(origin(index) + local, y);
-            for (var x = 0; x < 4; x += 1) {
-                let pixel = global * 4 + vec2<i32>(x, y);
-                let level = select(0.0, min(coverage_at(d, corner + vec2<f32>(f32(x), f32(y)) + 0.5, row[x]), f32(selected_level(pixel)) / 3.0), in_document(pixel));
-                sum += level;
-                let shift = 2u * u32(y * 4 + x);
-                word = (word & ~(3u << shift)) | (max((word >> shift) & 3u, u32(round(level * 3.0))) << shift);
+        if length(corner + 2.0 - d.center) > reach(d) { continue; }
+        if !reached {
+            reached = true;
+            let unselected = brush_selection.info.y == 0u;
+            let whole = in_document(global * 4) && in_document(global * 4 + 3);
+            selected = select(0u, 0xFFFFFFFFu, unselected);
+            documented = select(0u, 0xFFFFu, whole);
+            for (var p = 0; p < 16; p += 1) {
+                let pixel = global * 4 + vec2<i32>(p % 4, p / 4);
+                if !unselected { selected |= selected_level(pixel) << (2u * u32(p)); }
+                if !whole { documented |= u32(in_document(pixel)) << u32(p); }
             }
         }
-        let c = sum / 16.0 * d.flow;
+        var sum = 0.0;
+        if full_core(d, corner + 2.0) && selected == 0xFFFFFFFFu && documented == 0xFFFFu {
+            sum = 16.0;
+            word = 0xFFFFFFFFu;
+        } else if full_core(d, corner + 2.0) {
+            for (var bit = 0u; bit < 16u; bit += 1u) {
+                let level = level_of(1.0, selected, documented, bit);
+                sum += level;
+                word = raised(word, level, bit);
+            }
+        } else {
+            for (var y = 0; y < 4; y += 1) {
+                let row = paper_row(paper_at, y);
+                for (var x = 0; x < 4; x += 1) {
+                    let bit = u32(y * 4 + x);
+                    let level = level_of(coverage_at(d, corner + vec2<f32>(f32(x), f32(y)) + 0.5, row[x]), selected, documented, bit);
+                    sum += level;
+                    word = raised(word, level, bit);
+                }
+            }
+        }
+        let c = sum / 16.0 * dabs[i].flow;
         if c <= 0.0 { continue; }
-        let water = max(state.x + (d.water - state.x) * c, 0.0);
-        let added = max(water - state.x, 0.0) * d.absorbance;
-        let exchanged = (d.absorbance * water - state.yzw) * c;
-        let pigment = max(state.yzw + select(max(exchanged, added), exchanged * d.pickup, exchanged < vec3<f32>(0.0)), vec3<f32>(0.0));
+        let absorbance = dabs[i].absorbance;
+        let water = max(state.x + (dabs[i].water - state.x) * c, 0.0);
+        let added = max(water - state.x, 0.0) * absorbance;
+        let exchanged = (absorbance * water - state.yzw) * c;
+        let pigment = max(state.yzw + select(max(exchanged, added), exchanged * dabs[i].pickup, exchanged < vec3<f32>(0.0)), vec3<f32>(0.0));
         kept = kept && water >= MOBILE;
         state = vec4<f32>(water, pigment);
     }
-    let carried = select(vec4<f32>(state.x / 6.0), pops * (state.x / max(first, MOBILE)), kept);
+    let carried = select(vec4<f32>(state.x / 6.0), textureLoad(pops_in, at, 0) * (state.x / max(first, MOBILE)), kept);
     let populations = select(vec4<f32>(0.0), carried, state.x >= MOBILE);
     let edges = rim(local);
     for (var copy = 0; copy < 4; copy += 1) {
