@@ -701,6 +701,29 @@ impl WgpuRasterizer {
         Ok(())
     }
     pub fn poll_startup(&mut self) -> Result<StartupProgress, GpuRasterError> {
+        if let Some(startup) = &self.startup
+            && startup.finished
+            && !startup.host_catalog_pending
+            && startup.effects.is_none()
+            && startup.papers.is_empty()
+            && self.paper_overlay.is_none()
+            && self.paper_lighting.is_none()
+            && !self.papers.has_pending()
+            && self.scene.is_some()
+            && startup.masks.ready()
+            && startup.compiler.pending() == 0
+            && !self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready())
+            && !self.source_results.iter().any(|(_, prepared, _)| matches!(prepared, object_image_mips::PreparedImageWork::Paper { .. }))
+        {
+            #[cfg(target_arch = "wasm32")]
+            let browser_empty = self.browser_image_result.borrow().is_empty();
+            #[cfg(not(target_arch = "wasm32"))]
+            let browser_empty = true;
+            if browser_empty {
+                startup.compiler.check()?;
+                return Ok(StartupProgress::COMPLETE);
+            }
+        }
         if let Some(startup) = &mut self.startup {
             for (binding,id) in &mut startup.papers {
                 *id=self.papers.require(&self.device,Some(&startup.compiler),binding,BRUSH)?;
@@ -752,11 +775,13 @@ impl WgpuRasterizer {
         let brush_ready = canvas_ready && startup.current.ready() && startup.strokes.ready() && startup.masks.ready()
             && startup.papers.iter().all(|(_,id)| self.papers.view(id).is_some());
         startup.brush_ready = brush_ready;
+        #[cfg(not(target_arch = "wasm32"))]
+        let was_finished = startup.finished;
         startup.finished = brush_ready
             && !startup.host_catalog_pending
             && startup.compiler.pending() == 0;
         #[cfg(not(target_arch = "wasm32"))]
-        if startup.finished {
+        if startup.finished && !was_finished {
             startup.compiler.save();
         }
         let progress = StartupProgress {

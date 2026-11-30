@@ -525,6 +525,9 @@ impl WgpuRasterizer {
     }
     fn raster_outputs(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>])
         ->(Vec<(SourceTarget,Output)>,Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,Vec<((SourceTarget,u32),paint_transform::Plan)>) {
+        if packet.dab_batches.is_empty() && self.fill_preview.is_none() {
+            return (self.wet_plan.outputs.iter().map(|&(target,c)|(target,Output::Color(c))).collect(),Vec::new(),Vec::new());
+        }
         let mut outputs=BTreeSet::new();let mut fresh_starts=BTreeSet::new();let mut transforms=Vec::new();
         let from_persistent=self.preview_from_persistent(packet.dab_batches);
         let rectangular=from_persistent && !Self::sparse_preview(packet.dab_batches);

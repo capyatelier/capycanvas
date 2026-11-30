@@ -12,8 +12,9 @@ Recipes for one dry target share its two coverage-layout pipeline layouts.
 Material paint and compute recipes capture full or partial stroke opacity.
 Partial opacity values remain uniforms and share one prepared recipe. Gathering,
 reservoir exchange, direct drawing and visibility masks retain their own keys.
-Hosts keep polling compiler failures after initial startup completes, including
-pipelines requested by a later transform frame.
+Once startup is complete, a quiet poll with no Paper or other preparation to
+service checks for a late compiler error and returns, so hosts keep observing
+failures on pipelines requested by a later transform frame.
 
 ## Order
 
@@ -227,7 +228,9 @@ package installation and atomic validation remain available. Identical library
 refreshes are no-ops on all three hosts. Prepared pipeline recipes remain in
 process for reuse. On adapters with pipeline-cache support (not Metal), the
 native process GPU loads and saves its pipeline cache in `shaders/`, one checked file per backend, GPU and driver, kept across app updates
-and rewritten when compilation drains, including when no frame follows. Entries are reused for unchanged shaders and compilers;
+and rewritten when compilation drains, including when no frame follows; native
+startup requests a cache save as it becomes complete, and later compiler drains
+can still save new pipelines. Entries are reused for unchanged shaders and compilers;
 unreadable or foreign data is discarded. Web relies on the browser's caches.
 Native startup completes after required
 dependencies and host catalog admission, without a disk-cache finalization job.

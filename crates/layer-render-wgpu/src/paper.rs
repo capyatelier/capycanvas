@@ -383,6 +383,7 @@ impl Papers {
     pub fn from_recipes(recipes: Arc<Recipes>) -> Self {
         Self { recipes, programs: Vec::new(), slope_programs: None, bakes: Vec::new(), clock: 0, submitted: Arc::new(AtomicBool::new(true)) }
     }
+    pub fn has_pending(&self) -> bool { self.bakes.iter().any(|bake| !bake.complete()) }
     fn image_complete(bake:&Bake)->bool {
         match &bake.surface.texture {
             TextureSource::Image(source)=>bake.image.as_ref().is_some_and(|input|input.count==(source.extent[0].div_ceil(PAGE_SIZE)*source.extent[1].div_ceil(PAGE_SIZE)) as usize),
