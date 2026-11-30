@@ -61,11 +61,12 @@ struct Dab { center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>, hardness:
 @group(0) @binding(14) var paper_out: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(15) var<storage, read_write> activity: array<atomic<u32>>;
 @group(0) @binding(16) var<storage, read> dabs: array<Dab>;
-@group(0) @binding(17) var base: texture_2d<f32>;
-@group(0) @binding(18) var paint_out: texture_storage_2d<rgba32float, write>;
+@group(1) @binding(17) var base: texture_2d<f32>;
+@group(1) @binding(18) var paint_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(19) var paper_source: texture_2d<f32>;
 @group(0) @binding(20) var paper_sampler: sampler;
 @group(0) @binding(21) var gather_sampler: sampler;
+@group(1) @binding(22) var<uniform> baked: u32;
 
 fn place(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i32(index / ATLAS_SLOTS)); }
 fn origin(index: u32) -> vec2<i32> { return place(index) * SLOT; }
@@ -540,7 +541,7 @@ fn laid(existing: vec4<f32>, transmittance: vec3<f32>, minimum: f32) -> vec4<f32
 
 @compute @workgroup_size(16, 16)
 fn bake(@builtin(global_invocation_id) id: vec3<u32>) {
-    let index = dispatch[0];
+    let index = baked;
     let pixel = vec2<i32>(id.xy);
     let local = pixel / 4;
     let h = home(index);

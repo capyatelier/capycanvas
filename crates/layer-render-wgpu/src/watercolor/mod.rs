@@ -43,7 +43,7 @@ impl Rate {
     pub(crate) fn higher(self) -> Self { self.by(1) }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Look {
     pub spread: f32,
     pub drying: f32,
@@ -109,7 +109,7 @@ impl Params {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry { FillPaper, Links, Step, Grow, Inject, Bake, BorderValues, HaloValues, BorderWords, HaloWords, Spare }
 const ENTRIES: [(&str, &[Binding], bool); 11] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
@@ -120,19 +120,19 @@ const ENTRIES: [(&str, &[Binding], bool); 11] = [
         Binding::Activity], true),
     ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Words, Binding::Paper,
         Binding::StateOut, Binding::PopsOut, Binding::WordsOut, Binding::Dabs], true),
-    ("bake", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper,
-        Binding::Base, Binding::PaintOut], false),
+    ("bake", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper], false),
     ("border_values", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
     ("halo_words", &[Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
     ("spare", &[Binding::Dispatch, Binding::State, Binding::Pops, Binding::Words, Binding::StateOut, Binding::PopsOut, Binding::WordsOut], false),
 ];
+const PAGE: [Binding; 3] = [Binding::Base, Binding::PaintOut, Binding::Baked];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Slots, Dispatch, Params, State, Pops, Deposit, Words, Link, Paper, StateOut, PopsOut, DepositOut, WordsOut, LinkOut, PaperOut,
-    Activity, Dabs, Base, PaintOut, PaperSource, PaperSampler, GatherSampler,
+    Activity, Dabs, Base, PaintOut, PaperSource, PaperSampler, GatherSampler, Baked,
 }
 impl Binding {
     fn entry(self) -> wgpu::BindGroupLayoutEntry {
@@ -142,7 +142,7 @@ impl Binding {
         let write = |format| storage_texture(n, stage, format, wgpu::StorageTextureAccess::WriteOnly);
         match self {
             Binding::Slots | Binding::Dispatch | Binding::Dabs => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
-            Binding::Params => buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None),
+            Binding::Params | Binding::Baked => buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None),
             Binding::Activity => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
             Binding::State | Binding::Pops | Binding::Deposit | Binding::Paper | Binding::Base => texture(n, stage, false),
             Binding::Words | Binding::Link => texture_of(n, stage, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
@@ -163,6 +163,7 @@ pub(crate) struct Pipelines {
     sampler: wgpu::Sampler,
     gather: wgpu::Sampler,
     selection: wgpu::BindGroupLayout,
+    page: wgpu::BindGroupLayout,
     unselected: wgpu::Buffer,
 }
 impl Pipelines {
@@ -173,11 +174,13 @@ impl Pipelines {
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
         let selection = crate::bindings::layout(device, "Watercolor selection",
             &[crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None)]);
-        let (layouts, pipelines) = ENTRIES.iter().map(|&(name, bindings, selected)| {
+        let page = crate::bindings::layout(device, "Watercolor page", &PAGE.map(Binding::entry));
+        let (layouts, pipelines) = ENTRIES.iter().enumerate().map(|(index, &(name, bindings, selected))| {
             let layout = crate::bindings::layout(device, name, &bindings.iter().map(|b| b.entry()).collect::<Vec<_>>());
-            let groups = [Some(&layout), Some(&selection)];
+            let second = if selected { Some(&selection) } else { (index == Entry::Bake as usize).then_some(&page) };
+            let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
-                bind_group_layouts: &groups[..1 + usize::from(selected)], immediate_size: 0 });
+                bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
             (layout, Deferred::compute(device, name, &pipeline_layout, &module, name))
         }).unzip();
         let unselected = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor without selection"),
@@ -191,7 +194,7 @@ impl Pipelines {
             ..Default::default()
         });
         let gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Watercolor gather"), ..Default::default() });
-        Self { layouts, pipelines, sampler, gather, selection, unselected }
+        Self { layouts, pipelines, sampler, gather, selection, page, unselected }
     }
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.pipelines }
 }
@@ -259,6 +262,9 @@ const AXIS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
 
 #[derive(Clone)]
+struct Page { generation: u32, base: wgpu::TextureView, out: wgpu::TextureView, group: wgpu::BindGroup }
+
+#[derive(Clone)]
 pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize }
 
 #[derive(Clone)]
@@ -283,6 +289,12 @@ pub(crate) struct WetLayer {
     topology_changed: bool,
     fresh: BTreeSet<u32>,
     selection: wgpu::BindGroup,
+    resident: wgpu::Buffer,
+    stepping: Option<(Rate, Look)>,
+    step_params: wgpu::Buffer,
+    finished: Option<(Finish, wgpu::Buffer)>,
+    groups: BTreeMap<(Entry, usize, usize), wgpu::BindGroup>,
+    pages: BTreeMap<u32, Page>,
 }
 
 impl WetLayer {
@@ -313,6 +325,13 @@ impl WetLayer {
             word_parity: 0,
             topology_changed: false,
             fresh: Default::default(),
+            resident: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dispatch"), contents: &[0; 4], usage: wgpu::BufferUsages::STORAGE }),
+            stepping: None,
+            step_params: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
+                contents: &Params::default().bytes(extent, grain), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }),
+            finished: None,
+            groups: BTreeMap::new(),
+            pages: BTreeMap::new(),
             device: device.clone(),
         })
     }
@@ -395,6 +414,7 @@ impl WetLayer {
     pub(crate) fn release(&mut self, tile: [u32; 2]) {
         if let Some(slot) = self.tiles.remove(&tile) {
             self.occupants[slot as usize] = None;
+            self.pages.remove(&slot);
             self.fresh.remove(&slot);
             self.topology_changed = true;
         }
@@ -415,6 +435,7 @@ impl WetLayer {
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
         self.generations.resize(capacity as usize, 0);
+        self.groups.clear();
         self.topology_changed = true;
         Some(())
     }
@@ -466,6 +487,8 @@ impl WetLayer {
             self.dispatch(encoder, gather, &[self.slots.as_entire_binding(), resident_list.as_entire_binding(), haloed.resource(), border.resource()], groups);
             self.dispatch(encoder, fill, &[resident_list.as_entire_binding(), border.resource(), haloed.resource()], groups);
         }
+        self.resident = resident_list;
+        self.groups.retain(|&(entry, ..), _| entry == Entry::Bake);
     }
     fn list(&self, slots: &[u32]) -> wgpu::Buffer {
         let bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -477,18 +500,32 @@ impl WetLayer {
             contents: &params.bytes(self.extent, self.grain), usage: wgpu::BufferUsages::UNIFORM })
     }
 
-    fn dispatch(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], groups: [u32; 3]) {
-        if groups[2] == 0 { return; }
-        let (name, bindings, selected) = ENTRIES[entry as usize];
+    fn bind(&self, layout: &wgpu::BindGroupLayout, name: &str, bindings: &[Binding], resources: &[wgpu::BindingResource<'_>]) -> wgpu::BindGroup {
         assert_eq!(bindings.len(), resources.len(), "{name}");
         let entries: Vec<wgpu::BindGroupEntry> = bindings.iter().zip(resources)
             .map(|(&binding, resource)| wgpu::BindGroupEntry { binding: binding as u32, resource: resource.clone() }).collect();
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(name), layout: &self.pipelines.layouts[entry as usize], entries: &entries });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(name), timestamp_writes: None });
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(name), layout, entries: &entries })
+    }
+    fn cached(&mut self, entry: Entry, resources: impl FnOnce(&Self) -> wgpu::BindGroup) -> wgpu::BindGroup {
+        let key = (entry, self.parity, self.word_parity);
+        if !self.groups.contains_key(&key) { self.groups.insert(key, resources(self)); }
+        self.groups[&key].clone()
+    }
+    fn bound(&self, entry: Entry, resources: &[wgpu::BindingResource<'_>]) -> wgpu::BindGroup {
+        let (name, bindings, _) = ENTRIES[entry as usize];
+        self.bind(&self.pipelines.layouts[entry as usize], name, bindings, resources)
+    }
+    fn run(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], workgroups: [u32; 3]) {
+        let pass = encoder.compute_pass();
         pass.set_pipeline(self.pipelines.pipelines[entry as usize].compile());
-        pass.set_bind_group(0, &group, &[]);
-        if selected { pass.set_bind_group(1, &self.selection, &[]); }
-        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+        for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, &[]); }
+        pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+    }
+
+    fn dispatch(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], groups: [u32; 3]) {
+        if groups[2] == 0 { return; }
+        let group = self.bound(entry, resources);
+        self.run(encoder, entry, &[&group, &self.selection][..1 + usize::from(ENTRIES[entry as usize].2)], groups);
     }
 
     pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, dabs: &[Dab]) {
@@ -527,53 +564,77 @@ impl WetLayer {
 
     pub(crate) fn step(&mut self, encoder: &mut CommandEncoder, tick: Tick, look: Look) {
         self.prepare(encoder);
-        let active: Vec<u32> = self.tiles.values().copied().collect();
-        if active.is_empty() { return; }
-        let list = self.list(&active);
-        let groups = [SLOT_CELLS / 16, SLOT_CELLS / 16, active.len() as u32];
-        let dt = 1. / tick.rate.per_second() as f32;
-        let params = self.params(Params {
-            dt,
-            blocking: tick.rate.blocking(),
-            spread: look.spread,
-            evaporation: look.drying,
-            deposit: look.deposit,
-            wet_edge: look.wet_edge,
-            rim_decay: 1. - (-dt / look.rim_seconds.max(1. / 120.)).exp(),
-            lift: look.rewet_lift,
-            pin: look.pin,
-            wick: look.wick,
-            finish: Finish::default(),
-        });
-        let (input, output) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
-        let words = &self.atlas.fields[self.word_parity].words;
-        if tick.grow {
-            self.dispatch(encoder, Entry::Grow, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), input.state.resource(), words.resource(),
-                self.atlas.link.resource(), self.atlas.paper.resource(), self.atlas.fields[1 - self.word_parity].words.resource(),
-                self.activity.as_entire_binding(),
-            ], groups);
+        if self.tiles.is_empty() { return; }
+        if self.stepping != Some((tick.rate, look)) {
+            let dt = 1. / tick.rate.per_second() as f32;
+            let params = Params {
+                dt,
+                blocking: tick.rate.blocking(),
+                spread: look.spread,
+                evaporation: look.drying,
+                deposit: look.deposit,
+                wet_edge: look.wet_edge,
+                rim_decay: 1. - (-dt / look.rim_seconds.max(1. / 120.)).exp(),
+                lift: look.rewet_lift,
+                pin: look.pin,
+                wick: look.wick,
+                finish: Finish::default(),
+            };
+            let staging = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameter upload"),
+                contents: &params.bytes(self.extent, self.grain), usage: wgpu::BufferUsages::COPY_SRC });
+            encoder.copy_buffer_to_buffer(&staging, 0, &self.step_params, 0, staging.size());
+            self.stepping = Some((tick.rate, look));
         }
-        self.dispatch(encoder, Entry::Step, &[
-            self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), input.state.resource(), input.pops.resource(),
-            input.deposit.resource(), words.resource(), self.atlas.link.resource(), output.state.resource(), output.pops.resource(),
-            output.deposit.resource(), self.activity.as_entire_binding(), wgpu::BindingResource::Sampler(&self.pipelines.gather),
-        ], groups);
-        self.parity = 1 - self.parity;
+        let groups = [SLOT_CELLS / 16, SLOT_CELLS / 16, self.tiles.len() as u32];
+        let (input, output) = (self.parity, 1 - self.parity);
+        if tick.grow {
+            let group = self.cached(Entry::Grow, |layer| {
+                let fields = &layer.atlas.fields;
+                layer.bound(Entry::Grow, &[
+                    layer.slots.as_entire_binding(), layer.resident.as_entire_binding(), layer.step_params.as_entire_binding(),
+                    fields[input].state.resource(), fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
+                    fields[1 - layer.word_parity].words.resource(), layer.activity.as_entire_binding(),
+                ])
+            });
+            self.run(encoder, Entry::Grow, &[&group, &self.selection], groups);
+        }
+        let group = self.cached(Entry::Step, |layer| {
+            let fields = &layer.atlas.fields;
+            layer.bound(Entry::Step, &[
+                layer.slots.as_entire_binding(), layer.resident.as_entire_binding(), layer.step_params.as_entire_binding(),
+                fields[input].state.resource(), fields[input].pops.resource(), fields[input].deposit.resource(), fields[layer.word_parity].words.resource(),
+                layer.atlas.link.resource(), fields[output].state.resource(), fields[output].pops.resource(), fields[output].deposit.resource(),
+                layer.activity.as_entire_binding(), wgpu::BindingResource::Sampler(&layer.pipelines.gather),
+            ])
+        });
+        self.run(encoder, Entry::Step, &[&group], groups);
+        self.parity = output;
         if tick.grow { self.word_parity = 1 - self.word_parity; }
     }
 
     pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: &wgpu::TextureView, out: &wgpu::TextureView, finish: Finish) {
         self.prepare(encoder);
         let Some(slot) = self.slot(tile) else { return };
-        let list = self.list(&[slot]);
-        let params = self.params(Params { finish, ..Default::default() });
-        let fields = &self.atlas.fields[self.parity];
-        self.dispatch(encoder, Entry::Bake, &[
-            self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(),
-            self.atlas.fields[self.word_parity].words.resource(), self.atlas.link.resource(), self.atlas.paper.resource(),
-            wgpu::BindingResource::TextureView(base), wgpu::BindingResource::TextureView(out),
-        ], [TILE_PIXELS / 16, TILE_PIXELS / 16, 1]);
+        if self.finished.as_ref().is_none_or(|(finished, _)| *finished != finish) {
+            self.finished = Some((finish, self.params(Params { finish, ..Default::default() })));
+            self.groups.retain(|&(entry, ..), _| entry != Entry::Bake);
+        }
+        let fields = self.cached(Entry::Bake, |layer| {
+            let fields = &layer.atlas.fields[layer.parity];
+            layer.bound(Entry::Bake, &[
+                layer.slots.as_entire_binding(), layer.finished.as_ref().unwrap().1.as_entire_binding(), fields.state.resource(), fields.deposit.resource(),
+                layer.atlas.fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
+            ])
+        });
+        let generation = self.generations[slot as usize];
+        if self.pages.get(&slot).is_none_or(|page| page.generation != generation || page.base != *base || page.out != *out) {
+            let index = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor baked slot"),
+                contents: &[slot, 0, 0, 0].map(u32::to_le_bytes).concat(), usage: wgpu::BufferUsages::UNIFORM });
+            let group = self.bind(&self.pipelines.page, "Watercolor page", &PAGE,
+                &[wgpu::BindingResource::TextureView(base), wgpu::BindingResource::TextureView(out), index.as_entire_binding()]);
+            self.pages.insert(slot, Page { generation, base: base.clone(), out: out.clone(), group });
+        }
+        self.run(encoder, Entry::Bake, &[&fields, &self.pages[&slot].group], [TILE_PIXELS / 16, TILE_PIXELS / 16, 1]);
     }
 
     #[cfg(test)]

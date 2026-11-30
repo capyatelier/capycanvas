@@ -75,6 +75,10 @@ fn current(r: &WgpuRasterizer, target: SourceTarget) -> usize {
     r.wet.target(target).map_or(0, |wet| wet.layer.tiles().filter(|tile| wet.current(*tile)).count())
 }
 
+fn groups(r: &WgpuRasterizer, target: SourceTarget) -> std::collections::BTreeSet<(super::Entry, usize, usize)> {
+    r.wet.target(target).unwrap().layer.groups.keys().copied().collect()
+}
+
 fn stale(r: &WgpuRasterizer, target: SourceTarget) -> usize { r.wet.target(target).map_or(0, |wet| wet.stale().count()) }
 
 fn live_pixels(r: &WgpuRasterizer, target: SourceTarget, tile: [u32; 2]) -> Vec<[f32; 4]> {
@@ -394,6 +398,40 @@ fn a_mode_change_mid_flow_clamps_the_solver_at_its_next_step_and_a_higher_ceilin
     assert_eq!(wet.rate(), Rate::Sixty, "a stopped solver takes the display rate");
     wet.set_display_rate(120);
     assert_eq!(wet.rate(), Rate::OneTwenty, "a stopped solver takes a higher display rate too");
+}
+
+#[test]
+fn steady_flow_frames_create_no_bind_groups_or_textures() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(EXTENT, "steady flow");
+    draw(&mut r, &mut layer, wash(), 1, blue([256., 256.], 60.), false);
+    let target = target(&layer);
+    let frames = |r: &mut WgpuRasterizer, count: usize| for _ in 0..count { std::thread::sleep(Duration::from_millis(16)); idle(r, &layer); };
+    frames(&mut r, 20);
+    let (before, writes, tiles, kept) = (crate::test_support::PassCounts::snapshot(), r.wet.writes(), r.wet.target(target).unwrap().layer.tiles().count(), groups(&r, target));
+    frames(&mut r, 60);
+    let created = crate::test_support::PassCounts::snapshot().delta(before);
+    let wet = r.wet.target(target).unwrap();
+    assert!(r.wet.writes() > writes && !wet.frozen && wet.layer.tiles().count() == tiles, "the wash keeps flowing over the same tiles");
+    let first_used = groups(&r, target).difference(&kept).count() as u64;
+    assert_eq!((created.bind_groups, created.textures), (first_used, 0), "60 steady flow frames create no textures and rebuild no bind groups");
+}
+
+#[test]
+fn a_solver_rate_switch_keeps_the_steps_bind_groups() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(EXTENT, "rate switch");
+    draw(&mut r, &mut layer, wash(), 1, blue([256., 256.], 60.), false);
+    let target = target(&layer);
+    let frame = |r: &mut WgpuRasterizer| { std::thread::sleep(Duration::from_millis(16)); idle(r, &layer); };
+    for _ in 0..20 { frame(&mut r); }
+    let (before, kept, switched) = (crate::test_support::PassCounts::snapshot(), groups(&r, target), r.wet.rate().lower());
+    r.wet.timeline_mut().switch_rate(switched);
+    let stepped: Vec<_> = (0..20).map(|_| { frame(&mut r); r.wet.target(target).unwrap().layer.stepping.map(|(rate, _)| rate) }).collect();
+    assert!(stepped.contains(&Some(switched)), "the wash steps at the switched rate: {stepped:?}");
+    let first_used = groups(&r, target).difference(&kept).count() as u64;
+    assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).bind_groups, first_used,
+        "a solver rate switch rebuilds no bind group; it creates only those of parities the old rate never reached");
 }
 
 fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Document, SourceTarget) {

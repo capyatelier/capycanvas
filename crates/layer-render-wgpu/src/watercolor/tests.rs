@@ -489,6 +489,21 @@ fn bake_page(h: &Harness, layer: &mut WetLayer, tile: [u32; 2]) -> Vec<[f32; 4]>
 }
 
 #[test]
+fn a_frames_steps_their_growth_and_its_bakes_share_one_compute_pass() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    h.run(|encoder| layer.prepare(encoder));
+    let pages: Vec<_> = (0..5).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
+    let passes = h.run(|encoder| {
+        for serial in 0..2 { layer.step(encoder, tick(serial, Rate::Sixty), Look::default()); }
+        for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, *tile, &pages[0], out, Finish::default()); }
+        encoder.pass_count()
+    });
+    assert_eq!(passes, 1, "two steps, a growth and four bakes");
+}
+
+#[test]
 fn the_bake_lays_the_paint_function_over_the_layer_across_seams_on_varying_paper() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];

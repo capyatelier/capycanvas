@@ -330,11 +330,7 @@ impl WgpuRasterizer {
             let tiles: Vec<_> = if flush { wet.layer.tiles().collect() } else {
                 planned.tiles.iter().copied().filter(|_| !leased).chain(wet.fresh.iter().copied()).collect()
             };
-            let frame = self.wet.frames();
-            for tile in tiles {
-                if self.wet.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some() && !wet.current(tile)
-                    && (flush || wet.fresh.contains(&tile) || wet.due(tile, 0, frame).is_some())) { self.write_wash(target, tile, packet.scene, encoder)?; }
-            }
+            self.write_wash(target, tiles, flush, packet.scene, encoder)?;
             self.wet.note_due(target);
             if let Some(root) = &planned.capture { self.wet.capture(target, root); }
         }
@@ -345,31 +341,35 @@ impl WgpuRasterizer {
     fn flush_wash(&mut self, target: SourceTarget, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         self.wet.invalidate(target);
         let stale: Vec<_> = self.wet.target(target).map_or_else(Vec::new, |wet| wet.stale().collect());
-        for tile in stale { self.write_wash(target, tile, scene, encoder)?; }
-        Ok(())
+        self.write_wash(target, stale, true, scene, encoder)
     }
 
-    fn write_wash(&mut self, target: SourceTarget, tile: [u32; 2], scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
-        self.accepted_raster_output(target, RasterOutput::Color(tile))?;
-        let zero = self.wet.zero(&self.zero_pages[0]);
+    fn write_wash(&mut self, target: SourceTarget, tiles: Vec<[u32; 2]>, flush: bool, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        let Some(alpha_locked) = self.wet.target(target).filter(|_| !tiles.is_empty()).map(|wet| wet.context.alpha_locked) else { return Ok(()) };
+        let (zero, frame) = (self.wet.zero(&self.zero_pages[0]), self.wet.frames());
         let [mode, threshold, ..] = crate::layer_color_parameters(scene.color_mode(target), self.document_color);
-        let luma = self.document_color.space.to_xyz()[1].map(|v| v as f32);
-        let receipt = encoder.submission();
-        let intent = self.raster_intent(target, RasterPlane::Color, tile)?;
-        let layer = self.paint_layers.iter_mut().find(|layer| layer.id == target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-        let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
-        let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
-        let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-        let finish = Finish { mode, threshold, alpha_locked: wet.context.alpha_locked, luma };
-        let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref().unwrap_or(&zero);
-        write.value().preview.set(None);
-        wet.layer.bake(encoder, tile, base, &write.value().view, finish);
-        let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))
-            .publish(&encoder.submission());
-        self.record_raster_write(target, written)?;
-        self.wet.wrote(target, tile);
-        self.transform_damage.push((target, crate::page_rect(tile)));
-        if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, crate::page_rect(tile))]); }
+        let finish = Finish { mode, threshold, alpha_locked, luma: self.document_color.space.to_xyz()[1].map(|v| v as f32) };
+        let layer = self.paint_layers.iter().position(|layer| layer.id == target);
+        for tile in tiles {
+            if !self.wet.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some() && !wet.current(tile)
+                && (flush || wet.fresh.contains(&tile) || wet.due(tile, 0, frame).is_some())) { continue; }
+            self.accepted_raster_output(target, RasterOutput::Color(tile))?;
+            let receipt = encoder.submission();
+            let intent = self.raster_intent(target, RasterPlane::Color, tile)?;
+            let layer = layer.map(|index| &mut self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
+            let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
+            let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
+            let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
+            let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref().unwrap_or(&zero);
+            write.value().preview.set(None);
+            wet.layer.bake(encoder, tile, base, &write.value().view, finish);
+            let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))
+                .publish(&receipt);
+            self.record_raster_write(target, written)?;
+            self.wet.wrote(target, tile);
+            self.transform_damage.push((target, crate::page_rect(tile)));
+            if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, crate::page_rect(tile))]); }
+        }
         Ok(())
     }
 

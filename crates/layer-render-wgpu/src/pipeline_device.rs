@@ -346,6 +346,7 @@ impl PipelineDevice {
     }
     pub fn create_texture(&self, descriptor: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
         let _trace = crate::performance_trace::Span::new(c"capy.allocate_texture");
+        #[cfg(test)] crate::test_support::PassCounts {textures:1,..Default::default()}.record();
         self.device.create_texture(descriptor)
     }
     pub fn create_buffer(&self, descriptor: &wgpu::BufferDescriptor<'_>) -> wgpu::Buffer {
@@ -354,6 +355,7 @@ impl PipelineDevice {
     }
     pub fn create_bind_group(&self, descriptor: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
         let _trace = crate::performance_trace::Span::new(c"capy.allocate_binding");
+        #[cfg(test)] crate::test_support::PassCounts {bind_groups:1,..Default::default()}.record();
         self.device.create_bind_group(descriptor)
     }
     #[cfg(not(target_arch = "wasm32"))]
