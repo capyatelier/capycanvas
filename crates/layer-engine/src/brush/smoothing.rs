@@ -5,6 +5,7 @@ const INTERVAL_RESPONSE_SECONDS: f64 = 0.015;
 
 mod curve;
 mod preview;
+pub(crate) use curve::FieldTime;
 pub(crate) use preview::{CurveModel, PositionField, CurvePreview, pen_up_settlement_micros};
 
 #[derive(Clone, Debug, Default)]
@@ -65,7 +66,10 @@ impl PositionSmoother {
     }
     pub(super) fn curve_sample(&self, time: f64) -> Option<(Point, f32)> { self.curve.as_ref().map(|c| c.sample(time)) }
     pub(super) fn retain_from(&mut self, time: u32) { if let Some(curve) = &mut self.curve { curve.retain_from(time); } }
-    pub(super) fn acceleration_bound(&self, begin: f64, end: f64) -> f64 {
+    pub(super) fn at(&self, time: f64) -> FieldTime {
+        self.curve.as_ref().map_or(FieldTime { time, clock: 0., rate: 0. }, |curve| curve.at(time))
+    }
+    pub(super) fn acceleration_bound(&self, begin: FieldTime, end: FieldTime) -> f64 {
         self.curve.as_ref().map_or(0., |curve| curve.acceleration_bound(begin, end))
     }
 }
@@ -107,6 +111,24 @@ mod tests {
                 for end in [80, 120, 160] { assert_eq!(filter(&points[..end], settings), fitted[..end]); }
             }
         }
+    }
+
+    #[test]
+    fn subdividing_a_landing_evaluates_each_split_clock_once() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        brush.stabilization.strength = 0.1;
+        let mut generator = crate::brush::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+        let mut dabs = Vec::new();
+        for i in 0..=24 {
+            let u = i as f32 / 24.;
+            generator.append(point(300. * (1. - (1. - 2. * u).abs()), 40. * u, 1., i * 4167), &brush, &mut dabs);
+        }
+        let counts = || (curve::CLOCKS.with(std::cell::Cell::get), curve::SAMPLES.with(std::cell::Cell::get));
+        let before = counts();
+        generator.finish(&brush, &mut dabs);
+        let (clocks, samples) = (counts().0 - before.0, counts().1 - before.1);
+        assert!(samples >= 8, "{samples} samples");
+        assert!(clocks <= 2 * samples + 1, "{clocks} clock evaluations for {samples} samples");
     }
 
     #[test]

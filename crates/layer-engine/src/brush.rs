@@ -22,7 +22,7 @@ mod taper;
 mod rest_tests;
 #[cfg(test)]
 mod taper_tests;
-pub(crate) use smoothing::{CurveModel, PositionField, CurvePreview, pen_up_settlement_micros};
+pub(crate) use smoothing::{CurveModel, FieldTime, PositionField, CurvePreview, pen_up_settlement_micros};
 pub use taper::can_taper;
 pub(crate) use taper::{landing_preview, tapers, HeldStroke, Release};
 use taper::{ContactRecord, TaperPlan, Transfer};
@@ -491,8 +491,8 @@ impl DabGenerator {
         if let Some(previous) = previous.filter(|previous| previous.elapsed_micros < point.elapsed_micros)
             && brush.stabilization.strength > 0.
         {
-            let begin = f64::from(previous.elapsed_micros) * 1e-6;
-            let end = f64::from(point.elapsed_micros) * 1e-6;
+            let begin = self.field_time(field, f64::from(previous.elapsed_micros) * 1e-6);
+            let end = self.field_time(field, f64::from(point.elapsed_micros) * 1e-6);
             let tolerance = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
             damage = damage.union(self.append_curve_interval(
                 previous,
@@ -581,8 +581,8 @@ impl DabGenerator {
             damage = self.append_curve_interval(
                 previous,
                 current,
-                f64::from(previous.elapsed_micros) * 1e-6,
-                f64::from(point.elapsed_micros) * 1e-6,
+                field.at(f64::from(previous.elapsed_micros) * 1e-6),
+                field.at(time),
                 Some(field),
                 tolerance,
                 brush,
@@ -593,8 +593,12 @@ impl DabGenerator {
         damage.union(self.feed_point(current, brush, output))
     }
 
+    fn field_time(&self, field: Option<&dyn PositionField>, time: f64) -> FieldTime {
+        field.map_or_else(|| self.position_smoother.at(time), |field| field.at(time))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn append_curve_interval(&mut self, previous: StrokePoint, current: StrokePoint, begin: f64, end: f64,
+    fn append_curve_interval(&mut self, previous: StrokePoint, current: StrokePoint, begin: FieldTime, end: FieldTime,
         field: Option<&dyn PositionField>,
         tolerance: f64,
         brush: &BrushSnapshot,
@@ -603,15 +607,15 @@ impl DabGenerator {
     ) -> Rect {
         let bound = field.map_or_else(|| self.position_smoother.acceleration_bound(begin, end),
             |field| field.acceleration_bound(begin, end));
-        if (end - begin) <= 1e-6 || bound * (end - begin).powi(2) <= 8. * tolerance { return Rect::EMPTY; }
-        let middle = (begin + end) * 0.5;
+        if (end.time - begin.time) <= 1e-6 || bound * (end.time - begin.time).powi(2) <= 8. * tolerance { return Rect::EMPTY; }
+        let middle = self.field_time(field, (begin.time + end.time) * 0.5);
         let mut damage = self.append_curve_interval(
             previous, current, begin, middle, field, tolerance, brush, output, feed,
         );
         let duration = current.elapsed_micros.saturating_sub(previous.elapsed_micros);
-        let fraction = if duration == 0 { 0. } else { ((middle * 1e6 - f64::from(previous.elapsed_micros)) / f64::from(duration)) as f32 };
+        let fraction = if duration == 0 { 0. } else { ((middle.time * 1e6 - f64::from(previous.elapsed_micros)) / f64::from(duration)) as f32 };
         let mut sample = interpolate_point(previous, current, fraction);
-        (sample.position, sample.pressure) = field.map_or_else(|| self.position_smoother.curve_sample(middle).unwrap(), |field| field.sample(middle));
+        (sample.position, sample.pressure) = field.map_or_else(|| self.position_smoother.curve_sample(middle.time).unwrap(), |field| field.sample(middle.time));
         damage = damage.union(feed(self, sample, brush, output));
         damage.union(self.append_curve_interval(
             previous, current, middle, end, field, tolerance, brush, output, feed,
@@ -635,8 +639,8 @@ impl DabGenerator {
         let damage = self.append_curve_interval(
             previous,
             endpoint,
-            begin,
-            end,
+            field.at(begin),
+            field.at(end),
             Some(field),
             tolerance,
             brush,
@@ -2086,7 +2090,8 @@ mod tests {
                 let u = (time / 0.004).clamp(0., 1.);
                 (Point { x: (u.powi(3) * (10. + u * (-15. + u * 6.))) as f32, y: 0. }, 1.)
             }
-            fn acceleration_bound(&self, begin: f64, _: f64) -> f64 { if begin < 0.004 { 1e6 } else { 0. } }
+            fn at(&self, time: f64) -> FieldTime { FieldTime { time, clock: 0., rate: 0. } }
+            fn acceleration_bound(&self, begin: FieldTime, _: FieldTime) -> f64 { if begin.time < 0.004 { 1e6 } else { 0. } }
         }
         let field = Field { evaluations: Cell::new(0) };
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);

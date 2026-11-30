@@ -77,6 +77,15 @@ fn kernel_bound(lo: f64, hi: f64) -> f64 {
     if hi < 0. || lo > 1. { 0. } else { kernel(0.25f64.clamp(lo.max(0.), hi.min(1.))) }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static CLOCKS: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+    pub(super) static SAMPLES: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FieldTime { pub(crate) time: f64, pub(crate) clock: f64, pub(crate) rate: f64 }
+
 #[derive(Clone, Debug)]
 pub(super) struct Curve { nodes: VecDeque<Node> }
 impl Curve {
@@ -111,6 +120,7 @@ impl Curve {
     pub(super) fn support(&self) -> f64 { let rate = self.nodes.back().unwrap().rate; if rate > 0. { 1. / rate } else { 0. } }
     pub(super) fn end_time(&self) -> f64 { f64::from(self.latest().elapsed_micros) * 1e-6 + self.support() }
     fn clock(&self, time: f64) -> (f64, f64, f64) {
+        #[cfg(test)] CLOCKS.with(|count| count.set(count.get() + 1));
         let index = self.nodes.partition_point(|node| f64::from(node.point.elapsed_micros) * 1e-6 <= time);
         if index == 0 { return (self.nodes[0].clock, self.nodes[0].rate, 0.); }
         let a = &self.nodes[index - 1];
@@ -180,6 +190,7 @@ impl Curve {
         jet
     }
     pub(super) fn sample(&self, time: f64) -> (Point, f32) {
+        #[cfg(test)] SAMPLES.with(|count| count.set(count.get() + 1));
         let value = self.evaluate::<1>(self.clock(time).0)[0];
         (Point { x: value[0] as f32, y: value[1] as f32 }, value[2].clamp(0., 1.) as f32)
     }
@@ -187,8 +198,12 @@ impl Curve {
         let cutoff = self.clock(f64::from(time) * 1e-6).0 - 1.;
         while self.nodes.len() > 2 && self.nodes[1].clock < cutoff { self.nodes.pop_front(); }
     }
-    pub(super) fn acceleration_bound(&self, begin: f64, end: f64) -> f64 {
-        let lo = self.clock(begin).0; let hi = self.clock(end).0;
+    pub(super) fn at(&self, time: f64) -> FieldTime {
+        let (clock, rate, _) = self.clock(time);
+        FieldTime { time, clock, rate }
+    }
+    pub(super) fn acceleration_bound(&self, begin: FieldTime, end: FieldTime) -> f64 {
+        let (lo, hi) = (begin.clock, end.clock);
         let mut velocity: f64 = 0.;
         let first = &self.nodes[0];
         let mut acceleration = first.slope_norm * kernel_bound(lo - first.clock, hi - first.clock);
@@ -202,10 +217,10 @@ impl Curve {
         }
         let last = self.nodes.back().unwrap();
         acceleration += last.slope_norm * kernel_bound(lo - last.clock, hi - last.clock);
-        let mut rate = self.clock(begin).1.max(self.clock(end).1);
+        let mut rate = begin.rate.max(end.rate);
         let mut change: f64 = 0.;
-        let start = self.nodes.partition_point(|node| f64::from(node.point.elapsed_micros) * 1e-6 <= begin).max(1);
-        let stop = (self.nodes.partition_point(|node| f64::from(node.point.elapsed_micros) * 1e-6 < end) + 1).min(self.nodes.len());
+        let start = self.nodes.partition_point(|node| f64::from(node.point.elapsed_micros) * 1e-6 <= begin.time).max(1);
+        let stop = (self.nodes.partition_point(|node| f64::from(node.point.elapsed_micros) * 1e-6 < end.time) + 1).min(self.nodes.len());
         for i in start..stop {
             let a = &self.nodes[i - 1]; let b = &self.nodes[i];
             rate = rate.max(a.rate).max(b.rate);
@@ -271,7 +286,7 @@ pub(super) mod tests {
             for pair in times.windows(2) {
                 for end in [pair[1], pair[1] + 0.03, curve.end_time() + 0.2] {
                     let begin = pair[0];
-                    assert_eq!(curve.acceleration_bound(begin, end).to_bits(), full_scan(&curve, begin, end).to_bits(), "retained={retained}, {begin}..{end}");
+                    assert_eq!(curve.acceleration_bound(curve.at(begin), curve.at(end)).to_bits(), full_scan(&curve, begin, end).to_bits(), "retained={retained}, {begin}..{end}");
                 }
             }
         }
@@ -331,7 +346,7 @@ pub(super) mod tests {
             for derivative in 0..3 { for axis in 0..2 { assert!((a[derivative][axis] - b[derivative][axis]).abs() < 0.1, "{i} {derivative}: {a:?} {b:?}"); } }
             for part in 0..10 {
                 let begin = t + part as f64 * 0.01; let end = begin + 0.01;
-                let bound = curve.acceleration_bound(begin, end);
+                let bound = curve.acceleration_bound(curve.at(begin), curve.at(end));
                 for j in 0..=10 { let jet = jet_at(&curve, begin + (end - begin) * j as f64 / 10.); assert!(jet[2][0].hypot(jet[2][1]) <= bound + 0.001, "{begin} {end}: {jet:?}, bound {bound}"); }
             }
         }

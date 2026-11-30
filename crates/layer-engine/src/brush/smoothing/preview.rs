@@ -1,9 +1,10 @@
-use super::{PositionSmoother, curve::Curve};
+use super::{PositionSmoother, curve::{Curve, FieldTime}};
 use layer_core::{BrushStabilization, Point, StrokePoint};
 
 pub(crate) trait PositionField {
     fn sample(&self, time: f64) -> (Point, f32);
-    fn acceleration_bound(&self, begin: f64, end: f64) -> f64;
+    fn at(&self, time: f64) -> FieldTime;
+    fn acceleration_bound(&self, begin: FieldTime, end: FieldTime) -> f64;
 }
 
 #[derive(Clone, Debug)]
@@ -28,7 +29,8 @@ impl CurveModel {
 }
 impl PositionField for CurveModel {
     fn sample(&self, time: f64) -> (Point, f32) { self.curve.sample(time) }
-    fn acceleration_bound(&self, begin: f64, end: f64) -> f64 { self.curve.acceleration_bound(begin, end) }
+    fn at(&self, time: f64) -> FieldTime { self.curve.at(time) }
+    fn acceleration_bound(&self, begin: FieldTime, end: FieldTime) -> f64 { self.curve.acceleration_bound(begin, end) }
 }
 
 fn progress(u: f64) -> f64 {
@@ -134,7 +136,8 @@ impl PositionField for CurvePreview {
         let display = self.current.as_ref().unwrap();
         if time * 1e6 <= f64::from(display.canonical.real_through) { display.canonical.sample(time) } else { display.continuation.sample(time) }
     }
-    fn acceleration_bound(&self, begin: f64, end: f64) -> f64 {
+    fn at(&self, time: f64) -> FieldTime { self.current.as_ref().unwrap().continuation.at(time) }
+    fn acceleration_bound(&self, begin: FieldTime, end: FieldTime) -> f64 {
         let display = self.current.as_ref().unwrap();
         display.continuation.acceleration_bound(begin, end)
     }
