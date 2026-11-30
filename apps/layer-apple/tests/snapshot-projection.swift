@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if canImport(Combine)
+import Combine
+#endif
 
 private func decoded(_ text: String) -> JSON { try! JSON.decode(text) }
 
@@ -1038,12 +1041,27 @@ private enum RustPackets {
 
         let completeGen2 = try! stream.receive(JSON([
             "namespace": 1,
-            "state": ["revision": 1, "camera": ["zoom": 1, "revision": 1], "commands": [], "requests": [], "notice": NSNull()],
+            "state": ["revision": 1, "document_file": ["revision": 1, "epoch": 1, "close_ready": false],
+                      "camera": ["zoom": 1, "revision": 1], "commands": [], "requests": [], "notice": NSNull()],
             "panels": [], "application_menus": [],
             "document_tabs": tabs(NSNull()),
             "workspace_update": ["revision": 1, "model_revision": 1, "content_revision": 1, "drag": NSNull()]
         ]))
         store.receive(.snapshot(completeGen2), nil)
+        var projectFilePublishes = 0
+        let projectFileWatch = store.projectFiles.objectWillChange.sink { projectFilePublishes += 1 }
+        defer { _ = projectFileWatch }
+        let paintLift = try! stream.receive(decoded(#"{"model_update":[[["state","document_file","revision"],2],[["state","revision"],2]]}"#))
+        store.receive(.snapshot(paintLift), nil)
+        precondition(projectFilePublishes == 0 && !store.projectFiles.blocksEditor,
+            "Revision-only stroke updates must not republish ProjectFiles")
+        let closeApproved = try! stream.receive(decoded(#"{"model_update":[[["state","document_file","close_ready"],true],[["state","revision"],3]]}"#))
+        store.receive(.snapshot(closeApproved), nil)
+        precondition(projectFilePublishes == 1 && store.projectFiles.blocksEditor,
+            "Changing close_ready must still publish ProjectFiles")
+        let closeCleared = try! stream.receive(decoded(#"{"model_update":[[["state","document_file","close_ready"],false],[["state","revision"],4]]}"#))
+        store.receive(.snapshot(closeCleared), nil)
+        precondition(projectFilePublishes == 2 && !store.projectFiles.blocksEditor)
         let settledWakes = wakes
         store.receive(.snapshot(completeGen1), nil)
         store.receive(.snapshot(completeGen1), "retired failure")

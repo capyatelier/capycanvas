@@ -108,9 +108,10 @@ import UIKit
     func receive(_ state: JSON) {
         submitExternalOpen()
         let file = state["document_file"]
-        if !busy { blocksEditor = file["close_ready"].bool }
-        if !file["close_ready"].bool { handledClose = false }
-        if file["close_ready"].bool && !handledClose && requestID == nil {
+        let closeReady = file["close_ready"].bool
+        if !busy && blocksEditor != closeReady { blocksEditor = closeReady }
+        if !closeReady { handledClose = false }
+        if closeReady && !handledClose && requestID == nil {
             handledClose = true
             if closeCompletion != nil { finishClose(true) } else { store?.drawingTabs.closeApproved() }
         }
