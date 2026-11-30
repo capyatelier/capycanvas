@@ -15,12 +15,13 @@ private final class State: @unchecked Sendable {
     private var storage = JSON()
     private var failure: String?
     private var publications = 0
-    func receive(_ next: JSON?, _ error: String?) {
+    func receive(_ next: NativeDelivery?, _ error: String?) {
         lock.lock(); defer { lock.unlock() }
         if let error { failure = error }
-        if let next {
-            if !next["state"].isNull { snapshot = next; publications += 1 }
-            if !next["persistence"].isNull { storage = next["persistence"] }
+        switch next {
+        case .snapshot(let delivery) where delivery.kind != .presentation: snapshot = delivery.model; publications += 1
+        case .persistence(let status): storage = status
+        default: break
         }
     }
     func read() -> (JSON, JSON, String?) { lock.lock(); defer { lock.unlock() }; return (snapshot, storage, failure) }

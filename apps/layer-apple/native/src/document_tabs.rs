@@ -37,6 +37,7 @@ impl CapyApple {
         }
         if value["op"] != "open" {
             let request = serde_json::from_value(value).map_err(|e| e.to_string())?;
+            self.apple_fields_changed();
             return self.window.request(&mut self.host, request);
         }
         if self.host.session.state().document_file.busy

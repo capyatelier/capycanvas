@@ -57,7 +57,7 @@ pub struct MetalHost {
     timing: Option<GpuFrameTimer>,
     pub(crate) navigators: Navigators,
     pub(crate) glass: Glass,
-    presented_panel_revision: Option<u64>,
+    pub(crate) presented_panel_revision: Option<u64>,
     watch: layer_host::DeviceWatch,
     screen_presented: Option<Instant>,
 }
@@ -131,9 +131,9 @@ impl MetalHost {
         let retained = self.local_tone.current(host).is_some();
         serde_json::json!({"hdr":hdr,"hdr_output":hdr_output,"retained":retained,"error":self.local_tone.error,
             "glass_regions":self.glass.count(),
-            "panel_revision":self.presented_panel_revision,
-            "backdrop_frames":self.surface.as_ref().map_or([0; 2], |s| s.presenter.backdrop_frames())})
+            "panel_revision":self.presented_panel_revision})
     }
+    pub(crate) fn panel_revision(&self) -> Option<u64> { self.presented_panel_revision }
     fn encoding(color:layer_core::color::DocumentColor)->SdrSurfaceColor {
         if color.depth.is_float(){SdrSurfaceColor::ExtendedLinearSrgb}else{SdrSurfaceColor::DisplayP3}
     }
@@ -444,11 +444,7 @@ impl MetalHost {
         costs[3] = clock.elapsed().as_nanos() as u64 - costs[..3].iter().sum::<u64>();
         costs[4] = clock.elapsed().as_nanos() as u64 - costs[..4].iter().sum::<u64>();
         host.session.renderer_mut().0.as_mut().unwrap().after_present();
-        let revision = Some(self.glass.panel_revision());
-        if self.presented_panel_revision != revision {
-            self.presented_panel_revision = revision;
-            host.invalidate_snapshot();
-        }
+        self.presented_panel_revision = Some(self.glass.panel_revision());
         Ok((host.frame_demand(), costs))
     }
 }

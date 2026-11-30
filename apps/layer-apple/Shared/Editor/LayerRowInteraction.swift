@@ -85,20 +85,17 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
         store?.input(["type": "layer_touch", "surface": touchSurface, "id": id, "phase": phase,
             "position": [point.x * scale, point.y * scale], "row": row, "time_ns": UInt64(max(0, timestamp) * 1_000_000_000)])
     }
-    struct DropHit: Equatable {
-        let target: UInt64
-        let fraction: Double
-        let surface: String
-    }
+    typealias DropHit = LayerDropHit
     struct Drag {
-        let id: UInt64
         let bounds: CGRect
         let origin: CGPoint
         var point: CGPoint
-        var hit: DropHit?
-        var target: UInt64?
-        var position: String?
-        var effectOwner: UInt64?
+        var preview: LayerDropPreview
+        var id: UInt64 { preview.id }
+        var hit: DropHit? { preview.hit }
+        var target: UInt64? { preview.target }
+        var position: String? { preview.position }
+        var effectOwner: UInt64? { preview.effectOwner }
     }
     weak var store: EditorStore?
     weak var scrollPosition: EditorScrollPosition?
@@ -115,9 +112,9 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
     @Published private(set) var menu = JSON()
     @Published private(set) var menuSource: LayerMenuSource?
     private var menuRequest = UUID()
-    private var dropRequest = UUID()
     private var layers: [JSON] { store?.state["layers"].array ?? [] }
     private var epoch: UInt64 { store?.state["document_file"]["epoch"].uint ?? 0 }
+    private var dragRevision: UInt64 { store?.state.unobserved["revision"].uint ?? 0 }
     private var renaming: UInt64? { store?.state["layer_tools"]["rename_layer"].optionalUInt }
     var enabled: Bool { store != nil && !layers.isEmpty }
     private func row(at point: CGPoint) -> JSON? {
@@ -136,6 +133,7 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
         let resting = store?.layerSwipe.atRest(owner: swipeOwner, layer: id) == true
         let grip = resting && frame.grip.contains(point)
         let pickup = { (row: JSON) in grip ? row["drag_from_handle"].bool : !row["drag_from_body"].array.isEmpty }
+        let dropsBelow = row["can_drop_below"].bool
         let canDrag = resting && pickup(row) && (grip || ThumbnailSelectionLoad.current() == nil)
         return ReorderTarget(id: identity(id), surface: grip ? .handle : .row,
             canDrag: canDrag,
@@ -143,13 +141,15 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
             valid: { [weak self] _ in
                 guard let self else { return false }
                 return enabled && epoch == currentEpoch && renaming != id && layers.contains {
-                    $0["id"].uint == id && (!row["can_drop_below"].bool || $0["can_drop_below"].bool) && (!canDrag || pickup($0))
+                    $0["id"].uint == id && (!dropsBelow || $0["can_drop_below"].bool) && (!canDrag || pickup($0))
                 }
             }, openContext: { [weak self] in self?.openMenu(id: id, mask: mask) },
             closeContext: { [weak self] in self?.closeMenu() },
             begin: { [weak self] origin in
-                self?.store?.layerSwipe.close()
-                self?.drag = Drag(id: id, bounds: frame.row, origin: origin, point: origin)
+                guard let self else { return }
+                store?.layerSwipe.close()
+                drag = Drag(bounds: frame.row, origin: origin, point: origin,
+                    preview: LayerDropPreview(id: id, revision: dragRevision))
             },
             move: { [weak self] point in self?.move(point) },
             finish: { [weak self] point in self?.finishDrop(point) },
@@ -199,21 +199,17 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
     private func move(_ point: CGPoint, refresh: Bool = false) {
         guard var drag, let store else { return }
         drag.point = point
-        let hit = hit(point, excluding: drag.id)
-        if !refresh && drag.hit == hit { self.drag = drag; return }
-        drag.hit = hit; drag.target = nil; drag.position = nil; drag.effectOwner = nil; self.drag = drag
-        let request = UUID(), currentEpoch = epoch; dropRequest = request
-        guard let hit else { return }
-        let id = drag.id
+        let hit = hit(point, excluding: drag.id), currentRevision = dragRevision
+        let request = drag.preview.prepare(hit: hit, revision: currentRevision, refresh: refresh)
+        self.drag = drag
+        guard let request, let hit else { return }
+        let id = drag.id, currentEpoch = epoch
         store.query(["type": "layer_drop", "epoch": currentEpoch, "id": id, "target": hit.target,
             "fraction": hit.fraction, "surface": hit.surface]) { [weak self] result in
-            guard let self, dropRequest == request, epoch == currentEpoch, result["epoch"].uint == currentEpoch,
-                  var current = self.drag, current.id == id, current.hit == hit,
-                  layers.contains(where: { $0["id"].uint == hit.target }) else { return }
-            if !result["position"].isNull && !result["target"].isNull {
-                current.target = result["target"].uint; current.position = result["position"].string
-                current.effectOwner = result["effect_owner"].isNull ? nil : result["effect_owner"].uint
-            }
+            guard let self, var current = self.drag, current.id == id, current.hit == hit,
+                  current.preview.apply(result, request: request, expectedEpoch: currentEpoch,
+                      currentEpoch: epoch, expectedRevision: currentRevision, currentRevision: dragRevision,
+                      layers: layers) else { return }
             self.drag = current
         }
     }
@@ -232,7 +228,7 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
             store.layer(["op": "drop", "id": id, "target": hit.target, "fraction": hit.fraction, "surface": hit.surface])
         }
     }
-    private func cancelDrop() { dropRequest = UUID(); if drag != nil { drag = nil } }
+    private func cancelDrop() { if drag != nil { drag = nil } }
     func acceptsContext(at point: CGPoint) -> Bool { row(at: point) != nil }
     func context(at point: CGPoint) {
         guard !contact.dragging else { return }
@@ -253,13 +249,19 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
         }
     }
     func closeMenu() { menuRequest = UUID(); if menuSource != nil { menuSource = nil }; if !menu.isNull { menu = JSON() } }
+    var inputs: LayerRowInputs {
+        guard let store else { return LayerRowInputs(rows: [], dragRevision: nil) }
+        return LayerRowInputs.read(state: store.state, swiped: store.layerSwipe.layer, dragging: drag != nil)
+    }
     func validate() {
         // A document edit can remove the source while the pointer is stationary.
         // Retire it on publication, without waiting for a native move or release.
         if contact.target != nil, !contact.validate() { cancel() }
         if let swipe = store?.layerSwipe, swipe.owner == swipeOwner,
            !layers.contains(where: { $0["id"].uint == swipe.layer && ($0["swipe_actions"].array.contains { $0["enabled"].bool } || !$0["right_swipe"].isNull) }) { swipe.close() }
-        if let drag { move(drag.point, refresh: true) }
+        if let drag, drag.preview.needsRevalidation(currentRevision: dragRevision, currentHit: hit(drag.point, excluding: drag.id)) {
+            move(drag.point, refresh: true)
+        }
     }
     func cancel() {
         contact.cancel(); cancelDrop(); closeMenu()

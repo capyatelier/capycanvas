@@ -257,7 +257,7 @@ fn host_owned_surfaces_lift_the_launch_cover_until_they_close() {
         assert!(app.try_request(2, &json!({"type": "launch_interaction"})).is_err());
         for active in [true, false] {
             assert_eq!(app.request(2, json!({"type": "launch_interaction", "active": active})), Some(Value::Null));
-            let launch = app.request(7, Value::Null).unwrap()["launch"].clone();
+            let launch = app.published()["launch"].clone();
             assert_eq!(launch, json!({"visible": !active, "finished": false, "revealing": false, "frame": null}));
         }
     }

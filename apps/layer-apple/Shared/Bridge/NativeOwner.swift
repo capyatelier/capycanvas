@@ -197,12 +197,13 @@ final class NativeOwner: @unchecked Sendable {
     private var workspaceInitialized = false
     private var surfaceSized = false
     #endif
-    let receive: @Sendable (JSON?, String?) -> Void
+    let receive: @Sendable (NativeDelivery?, String?) -> Void
+    private var stream = SnapshotStream()
     var sessions: URL? { persistence.locations?.sessions }
 
     init(platform: UInt32, persistence: EditorPersistence = .shared, screen: JSON? = nil,
         traceDuration: TimeInterval? = nil, workload: [String: Any]? = nil, managedWorkspaces: Bool = false, phone: Bool? = nil,
-        receive: @escaping @Sendable (JSON?, String?) -> Void) throws {
+        receive: @escaping @Sendable (NativeDelivery?, String?) -> Void) throws {
         #if DEBUG
         let fixtureActions = try ProcessInfo.processInfo.environment["CAPY_INITIAL_ACTIONS"].map { try JSON.decode($0).array } ?? []
         #endif
@@ -261,6 +262,7 @@ final class NativeOwner: @unchecked Sendable {
             throw HostFailure(message:launchConfiguration?.failure ?? "Native session initialization failed")
         }
         handle = nativeHandle(capy_apple_launch(platform,nativeValue(prepared), &bootstrap, &error))
+        stream.restart()
 
         let launchError = takeNativeText(error)
         let bootstrapText = takeNativeText(bootstrap)
@@ -269,7 +271,8 @@ final class NativeOwner: @unchecked Sendable {
             let view = try JSON.decode(bootstrap)
             let catalog = handle == nil ? nil : try request(2, JSON(["type": "catalog"]))
             catalogLoaded = catalog?.isNull == false
-            receive(JSON(["bootstrap": view.raw, "catalog": catalog?.raw ?? NSNull()]), nil)
+            receive(.snapshot(SnapshotDelivery(kind: .presentation, update: .ignored, generation: stream.generation, model: JSON(),
+                paths: [], motion: nil, packet: JSON(["bootstrap": view.raw, "catalog": catalog?.raw ?? NSNull()]))), nil)
         }
         guard handle != nil else {
             launchFailure = launchError ?? "Native session initialization failed"
@@ -281,7 +284,7 @@ final class NativeOwner: @unchecked Sendable {
             guard let context else { return }
             Unmanaged<NativeWake>.fromOpaque(context).takeUnretainedValue().notify()
         }))
-        let storageWake = NativeWake { [receive] in receive(JSON(["workspace_wake": true]), nil) }
+        let storageWake = NativeWake { [receive] in receive(.workspaceWake, nil) }
         workspaceWake = storageWake
         try check(capy_apple_set_workspace_wake(nativeValue(handle), Unmanaged.passUnretained(storageWake).toOpaque(), { context in
             guard let context else { return }
@@ -326,42 +329,62 @@ final class NativeOwner: @unchecked Sendable {
     }
     private func publish() throws {
         defer { motionPublicationPending = false }
-        if let snapshot = try request(7) {
-            if !snapshot["launch"].isNull {
-                launchVisible = snapshot["launch"]["visible"].bool
-                if launchFrame?.ticket != snapshot["launch"]["frame"].optionalUInt { launchFrame = nil }
-            }
-            if !snapshot["catalog"].isNull {
-                catalogLoaded = true
-                documentDeliveryCopy = snapshot["catalog"]["document_delivery_copy"]
-            }
-            if !snapshot["document_tabs"].isNull {
-                let selected = snapshot["document_tabs"]["selected"].uint
-                if selected != selectedDocument { penDevice = nil }
-                selectedDocument = selected
-            }
-            if !snapshot["state"].isNull {
-                let epoch = snapshot["state"]["document_file"]["epoch"].uint
-                if epoch != penDocumentEpoch { penDevice = nil; penDocumentEpoch = epoch }
-            }
-            if !snapshot["proof_panel"].isNull {
-                let hdr = snapshot["proof_panel"]["hdr"].bool
-                if hdr != hdrDocument {
-                    hdrDocument = hdr
-                    gpuHealth?.schedule(deadline: .now(), repeating: hdr ? 0.2 : 1, leeway: .milliseconds(50))
-                }
-            }
-            if !snapshot["canvas_ready"].isNull { canvasReady = snapshot["canvas_ready"].bool }
-            if !snapshot["shaders_ready"].isNull { shadersReady = snapshot["shaders_ready"].bool }
-            try persist(snapshot)
-            #if DEBUG
-            receive(snapshot.replacing("initial_actions_ready", with: JSON(initialActions.isEmpty && pendingInitialWorkspaceID == nil)), nil)
-            #else
-            receive(snapshot, nil)
-            #endif
+        if let delivery = try takePublication() {
+            observe(delivery)
+            try persist(delivery)
+            receive(.snapshot(delivery), nil)
             takeScopes()
         }
         try prepareLanguage()
+    }
+    private func takePublication() throws -> SnapshotDelivery? {
+        #if DEBUG
+        let local: [String: Any] = ["initial_actions_ready": initialActions.isEmpty && pendingInitialWorkspaceID == nil]
+        #else
+        let local: [String: Any] = [:]
+        #endif
+        do {
+            guard let packet = try request(7) else {
+                let delivery = try stream.receive(JSON([String: Any]()), local: local)
+                return delivery.update == .ignored ? nil : delivery
+            }
+            return try stream.receive(packet, local: local)
+        } catch {
+            stream.restart()
+            _ = try request(2, JSON(["type": "restart_publication"]))
+            guard let packet = try request(7) else { throw error }
+            return try stream.receive(packet, local: local)
+        }
+    }
+    private func observe(_ delivery: SnapshotDelivery) {
+        if delivery.update != .ignored, delivery.touches(["launch"]), !delivery.value(["launch"]).isNull {
+            let launch = delivery.value(["launch"])
+            launchVisible = launch["visible"].bool
+            if launchFrame?.ticket != launch["frame"].optionalUInt { launchFrame = nil }
+        }
+        let catalog = delivery.packet["catalog"]
+        if !catalog.isNull {
+            catalogLoaded = true
+            documentDeliveryCopy = catalog["document_delivery_copy"]
+        }
+        if delivery.update != .ignored, delivery.touches(["document_tabs", "selected"]), !delivery.value(["document_tabs"]).isNull {
+            let selected = delivery.value(["document_tabs", "selected"]).uint
+            if selected != selectedDocument { penDevice = nil }
+            selectedDocument = selected
+        }
+        if delivery.update != .ignored, delivery.touches(["state", "document_file", "epoch"]) {
+            let epoch = delivery.model["state"]["document_file"]["epoch"].uint
+            if epoch != penDocumentEpoch { penDevice = nil; penDocumentEpoch = epoch }
+        }
+        if delivery.update != .ignored, delivery.touches(["proof_panel", "hdr"]) {
+            let hdr = delivery.model["proof_panel"]["hdr"].bool
+            if hdr != hdrDocument {
+                hdrDocument = hdr
+                gpuHealth?.schedule(deadline: .now(), repeating: hdr ? 0.2 : 1, leeway: .milliseconds(50))
+            }
+        }
+        if delivery.update != .ignored, delivery.touches(["canvas_ready"]) { canvasReady = delivery.model["canvas_ready"].bool }
+        if delivery.update != .ignored, delivery.touches(["shaders_ready"]) { shadersReady = delivery.model["shaders_ready"].bool }
     }
     private func takeScopes() {
         guard !scopesBusy, scopesReceived != nil,
@@ -473,16 +496,21 @@ final class NativeOwner: @unchecked Sendable {
             } catch { completion(nil, error.localizedDescription) }
         }
     }
-    private func persist(_ snapshot: JSON) throws {
-        guard !snapshot["state"].isNull else { return }
-        currentSettings = snapshot["state"]["settings"]
-        currentLanguagePreference = currentSettings["language"].stableKey
-        for request in snapshot["state"]["requests"].array where request["kind"]["type"].string == "save_settings" {
-            let id = request["id"].uint
-            guard !settingsRequests.contains(id) else { continue }
-            let data = try JSONSerialization.data(withJSONObject: request["kind"]["settings"].raw, options: [.sortedKeys])
-            settingsRequests.insert(id)
-            saveSettings(data, request: id)
+    private func persist(_ delivery: SnapshotDelivery) throws {
+        guard delivery.update != .ignored else { return }
+        let state = delivery.model["state"]
+        if delivery.touches(["state", "settings"]) {
+            currentSettings = state["settings"]
+            currentLanguagePreference = currentSettings["language"].stableKey
+        }
+        if delivery.touches(["state", "requests"]) {
+            for request in state["requests"].array where request["kind"]["type"].string == "save_settings" {
+                let id = request["id"].uint
+                guard !settingsRequests.contains(id) else { continue }
+                let data = try JSONSerialization.data(withJSONObject: request["kind"]["settings"].raw, options: [.sortedKeys])
+                settingsRequests.insert(id)
+                saveSettings(data, request: id)
+            }
         }
         reportStorage()
     }
@@ -842,7 +870,7 @@ final class NativeOwner: @unchecked Sendable {
             "can_retry": failedSettingsWrite])
         guard let data = try? JSONSerialization.data(withJSONObject: status.raw, options: [.sortedKeys]), data != lastStorageStatus else { return }
         lastStorageStatus = data
-        receive(JSON(["persistence": status.raw]), nil)
+        receive(.persistence(status), nil)
     }
     /// A barrier across both queues includes accepted edits, their writes and
     /// acknowledgments. Lifecycle adapters can hold a background/termination
@@ -964,7 +992,7 @@ final class NativeOwner: @unchecked Sendable {
             guard let self else { return }
             // EDR headroom can change while the display link is asleep. Poll
             // only HDR documents, using the existing foreground health timer.
-            if hdrDocument { receive(JSON(["display_poll": true]), nil) }
+            if hdrDocument { receive(.displayPoll, nil) }
             // Failure callbacks can arrive after the display link goes idle.
             // Healthy checks do not publish UI state or submit canvas work.
             let status = capy_apple_poll_renderer(nativeValue(handle))

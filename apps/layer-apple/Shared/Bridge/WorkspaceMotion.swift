@@ -13,19 +13,6 @@ import Foundation
     var dropHint: JSON { fields["drop_hint"] }
     func position(_ group: UInt64) -> JSON { positions[String(group)] }
 
-    func accepts(_ update: JSON, full: Bool, reflow: Bool = false) -> Bool {
-        if update.isNull { return full }
-        guard !update["model_revision"].isNull, !update["revision"].isNull else { return false }
-        if let revision, update["revision"].uint < revision { return false }
-        if !full, let contentRevision {
-            guard !update["content_revision"].isNull, contentRevision == update["content_revision"].uint else { return false }
-        }
-        if reflow {
-            guard let contentRevision, let modelRevision, !update["content_revision"].isNull else { return false }
-            return contentRevision == update["content_revision"].uint && update["model_revision"].uint >= modelRevision
-        }
-        return full || modelRevision == update["model_revision"].uint
-    }
     func stage(_ update: JSON) -> [SnapshotSignal] {
         modelRevision = update.isNull ? nil : update["model_revision"].uint
         contentRevision = update["content_revision"].isNull ? nil : update["content_revision"].uint

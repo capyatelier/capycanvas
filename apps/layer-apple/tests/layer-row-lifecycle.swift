@@ -240,6 +240,24 @@ import QuartzCore
         try await edit(store, ["type": "invoke", "command": "redo"])
         try require(row(paint)["depth"].uint == 0 && order(store) == [group, paint, paper],
             "Redo must restore the indicated drop outside the group")
+        try await edit(store, ["type": "layer", "action": ["op": "select", "id": paint, "mask": false]])
+        let stationaryStart = CGPoint(x: model.frames[paint]!.name.midX, y: model.frames[paint]!.name.midY)
+        let stationaryOver = CGPoint(x: stationaryStart.x, y: model.frames[group]!.row.midY)
+        number += 1; try event(.leftMouseDown, at: stationaryStart, marker: marker, number: number); try await drain(0.02)
+        number += 1; try event(.leftMouseDragged, at: stationaryOver, marker: marker, number: number); try await drain()
+        try await wait("Stationary drag over unlocked group shows into feedback") {
+            model.drag?.id == paint && model.drag?.target == group && model.drag?.position == "into"
+        }
+        try await edit(store, ["type": "layer", "action": ["op": "toggle_selection", "id": group]])
+        try await wait("Adding the destination group to the selection clears stationary drop feedback") {
+            model.drag?.id == paint && model.drag?.target == nil && model.drag?.position == nil
+        }
+        await barrier(store)
+        try require(model.drag?.id == paint && model.drag?.target == nil && model.drag?.position == nil,
+            "Requeried stationary drop reply must keep the destination marker cleared")
+        number += 1; try event(.leftMouseUp, at: stationaryOver, marker: marker, number: number); try await drain()
+        try require(model.drag == nil && row(paint)["depth"].uint == 0,
+            "Releasing after stationary invalidation preserves hierarchy")
         try require(store.failure == nil, store.failure ?? "")
         note("PASS platform \(platform): native group reparent/boundaries, locked source/destination and descendant rejection with history retained")
     }

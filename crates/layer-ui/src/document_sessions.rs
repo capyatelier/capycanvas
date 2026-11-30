@@ -345,6 +345,7 @@ impl<T> DocumentSessions<T> {
             .flatten()
     }
     pub fn storage_error(&self)->Option<String> {self.pressure.error()}
+    pub fn storage_status(&self)->(usize,Option<String>,bool) {self.pressure.status()}
     pub fn storage_completed(&mut self, result: Result<(), String>) {
         self.pressure.storage_completed(result);
     }

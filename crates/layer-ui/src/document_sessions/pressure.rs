@@ -81,6 +81,10 @@ impl StoragePressure {
     pub fn wait(&self)->Option<TrimWait> {self.0.state.lock().unwrap().wait.clone()}
     pub fn in_flight(&self)->bool {self.0.state.lock().unwrap().wait.is_some()}
     pub fn error(&self)->Option<String> {self.0.state.lock().unwrap().error.clone()}
+    pub fn status(&self)->(usize,Option<String>,bool) {
+        let state=self.0.state.lock().unwrap();
+        (state.resident,state.error.clone(),state.wait.is_some())
+    }
     pub fn storage_completed(&self,result:Result<(),String>) {
         self.0.state.lock().unwrap().error=result.err();self.0.notify();
     }

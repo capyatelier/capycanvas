@@ -104,22 +104,36 @@ impl ModelUpdates {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelLayout {
+    Packed,
+    Inline,
+}
+
 impl NativeHost {
     /// Same full snapshots and workspace/camera updates as the layout stream;
     /// subsequent full models may use `model_update` (path/value pairs). Apply
     /// them to the last full model before consuming it. Paths contain literal
     /// object keys, and a segment under an array is a decimal index. Arrays whose
     /// length changes and objects whose keys change are replaced whole, so every
-    /// object keeps the key order of a full model. The header omits its primary
-    /// menu; query it as `ApplicationMenu::Primary`. Camera, search and workspace
+    /// object keeps the key order of a full model. Camera, search and workspace
     /// layout messages leave the baseline alone, so updates stay relative to the
     /// last full model, not to those messages.
     pub fn take_model_update_bytes(&mut self) -> Result<Option<Vec<u8>>, serde_json::Error> {
-        self.model_transport = true;
-        let Some(next) = self.layout_update_bytes()? else {
+        self.take_model_update_with(ModelLayout::Packed, |_, _| Ok(Vec::new()))
+    }
+
+    pub fn take_model_update_with(
+        &mut self,
+        layout: ModelLayout,
+        fields: impl FnOnce(&Self, bool) -> Result<Vec<u8>, serde_json::Error>,
+    ) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        self.model_layout = layout;
+        let Some((packet, complete)) = self.layout_update_bytes()? else {
             return Ok(None);
         };
-        self.model_updates.publish(next).map(Some)
+        let packet = crate::extend_update(packet, &fields(self, complete)?);
+        Ok(Some(if complete { self.model_updates.publish(packet)? } else { packet }))
     }
 }
 
@@ -217,7 +231,7 @@ mod tests {
         let packed=host.panel_vector_data();
         let baseline=host.model_updates.baseline.as_ref().unwrap().text.clone();
         assert_eq!(host.snapshot_bytes().unwrap(),host.snapshot_bytes().unwrap());
-        assert!(host.model_transport);
+        assert_eq!(host.model_layout, ModelLayout::Packed);
         assert_eq!(host.panel_vector_data(),packed,"a query cannot replace the published geometry cache");
         assert_eq!(host.model_updates.baseline.as_ref().unwrap().text,baseline);
         let packet=host.take_model_update_bytes().unwrap().expect("density change must publish even when logical extent is unchanged");
@@ -340,7 +354,7 @@ mod tests {
                 assert_eq!(bytes,host.snapshot_bytes().unwrap());
                 assert!(host.last_snapshot==acknowledged);
                 assert_eq!((host.last_workspace_model_revision,host.last_workspace_content_revision,host.last_camera_revision),revisions);
-                assert_eq!(host.model_transport,model_transport);
+                assert_eq!(host.model_layout==ModelLayout::Packed,model_transport);
                 assert_eq!(host.model_updates.baseline.as_ref().map(|b|b.text.clone()),baseline);
                 let current: Value=serde_json::from_slice(&bytes).unwrap();
                 let packet=take(&mut host).expect("a query cannot consume the subscriber's pending update");
@@ -393,6 +407,33 @@ mod tests {
         )
         .unwrap();
         serde_json::to_value(update).unwrap()
+    }
+
+    const APPLE_REDUCER_MODELS: [&str; 5] = [
+        r#"{"application_menus":[{"enabled":false,"id":"edit"}],"color_preview":{"picker":{"preview":null}},"display_status":{"glass_regions":0,"panel_revision":null},"document_tabs":{"selected":1,"session_stamps":[{"id":1,"stamp":{"revision":1}}],"tabs":[{"id":1,"title":"Untitled"}]},"main_menu":{"extras":[]},"panels":[{"id":"layers","label":"Layers"}],"state":{"big":18446744073709551615,"camera":{"revision":1,"zoom":1},"command_search":null,"commands":[{"enabled":false,"id":"undo"},{"enabled":false,"id":"redo"}],"flag":true,"layers":[{"id":1,"name":"A","paint_revision":1},{"id":2,"name":"B","paint_revision":1}],"notice":null,"revision":1,"x/y":{"0":2,"a.b":1},"zero":-0.0},"workspace_update":{"canvas_bar":null,"content_revision":40,"drag":null,"model_revision":40,"revision":40}}"#,
+        r#"{"application_menus":[{"enabled":false,"id":"edit"}],"color_preview":{"picker":{"preview":null}},"display_status":{"glass_regions":0,"panel_revision":null},"document_tabs":{"selected":1,"session_stamps":[{"id":1,"stamp":{"revision":2}}],"tabs":[{"id":1,"title":"Untitled"}]},"main_menu":{"extras":[]},"panels":[{"id":"layers","label":"Layers"}],"state":{"big":18446744073709551615,"camera":{"revision":1,"zoom":1},"command_search":null,"commands":[{"enabled":true,"id":"undo"},{"enabled":false,"id":"redo"}],"flag":true,"layers":[{"id":1,"name":"A","paint_revision":2},{"id":2,"name":"B","paint_revision":1}],"notice":null,"revision":2,"x/y":{"0":2,"a.b":1},"zero":-0.0},"workspace_update":{"canvas_bar":null,"content_revision":40,"drag":null,"model_revision":40,"revision":40}}"#,
+        r#"{"application_menus":[{"enabled":false,"id":"edit"}],"color_preview":{"picker":{"preview":null}},"display_status":{"glass_regions":0,"panel_revision":null},"document_tabs":{"selected":1,"session_stamps":[{"id":1,"stamp":{"revision":2}}],"tabs":[{"id":1,"title":"Untitled"}]},"main_menu":{"extras":[]},"panels":[{"id":"layers","label":"Layers"}],"state":{"big":18446744073709551615,"camera":{"revision":1,"zoom":1},"command_search":null,"commands":[{"enabled":false,"id":"redo"},{"enabled":true,"id":"undo"}],"flag":1,"layers":[{"id":2,"name":"B","paint_revision":1},{"id":1,"name":"A","paint_revision":2}],"notice":{"id":5,"text":"Locked"},"revision":3,"x/y":{"0":2,"a.b":3},"zero":-0.0},"workspace_update":{"canvas_bar":null,"content_revision":41,"drag":null,"model_revision":41,"revision":41}}"#,
+        r#"{"application_menus":[{"enabled":false,"id":"edit"}],"color_preview":{"picker":{"preview":null}},"display_status":{"glass_regions":0,"panel_revision":null},"document_tabs":{"selected":1,"session_stamps":[{"id":1,"stamp":{"revision":2}}],"tabs":[{"id":1,"title":"Untitled"}]},"main_menu":{"extras":[]},"panels":[{"id":"layers","label":"Layers"}],"state":{"big":18446744073709551615,"camera":{"revision":1,"zoom":1},"command_search":null,"commands":[{"enabled":false,"id":"redo"},{"enabled":true,"id":"undo"}],"flag":1,"layers":[{"id":2,"name":"B","paint_revision":1}],"notice":null,"revision":4,"x/y":{"a.b":3},"zero":-0.0},"workspace_update":{"canvas_bar":null,"content_revision":42,"drag":null,"model_revision":42,"revision":42}}"#,
+        r#"{"application_menus":[{"enabled":false,"id":"edit"}],"color_preview":{"picker":{"preview":null}},"display_status":{"glass_regions":0,"panel_revision":null},"document_tabs":{"selected":1,"session_stamps":[{"id":1,"stamp":{"revision":2}}],"tabs":[{"id":1,"title":"Untitled"}]},"main_menu":{"extras":[]},"panels":[{"id":"layers","label":"Layers"}],"state":{"big":18446744073709551615,"camera":{"revision":1,"zoom":1},"command_search":null,"commands":[{"enabled":false,"id":"redo"},{"enabled":true,"id":"undo"}],"flag":1,"layers":[{"id":2,"name":"B","paint_revision":1}],"notice":null,"revision":4,"x/y":{"a.b":3},"zero":-0.0},"workspace_update":{"canvas_bar":null,"content_revision":42,"drag":null,"model_revision":42,"revision":42}}"#,
+    ];
+
+    const APPLE_REDUCER_PACKETS: [&str; 4] = [
+        r#"{"model_update":[[["document_tabs","session_stamps","0","stamp","revision"],2],[["state","commands","0","enabled"],true],[["state","layers","0","paint_revision"],2],[["state","revision"],2]]}"#,
+        r#"{"model_update":[[["state","commands","0","enabled"],false],[["state","commands","0","id"],"redo"],[["state","commands","1","enabled"],true],[["state","commands","1","id"],"undo"],[["state","flag"],1],[["state","layers","0","id"],2],[["state","layers","0","name"],"B"],[["state","layers","0","paint_revision"],1],[["state","layers","1","id"],1],[["state","layers","1","name"],"A"],[["state","layers","1","paint_revision"],2],[["state","notice"],{"id":5,"text":"Locked"}],[["state","revision"],3],[["state","x/y","a.b"],3],[["workspace_update","content_revision"],41],[["workspace_update","model_revision"],41],[["workspace_update","revision"],41]]}"#,
+        r#"{"model_update":[[["state","layers"],[{"id":2,"name":"B","paint_revision":1}]],[["state","notice"],null],[["state","revision"],4],[["state","x/y"],{"a.b":3}],[["workspace_update","content_revision"],42],[["workspace_update","model_revision"],42],[["workspace_update","revision"],42]]}"#,
+        r#"{"model_update":[]}"#,
+    ];
+
+    #[test]
+    fn apple_reducer_fixture_packets_are_the_encoder_output() {
+        let mut transport = ModelUpdates::default();
+        let mut retained = Value::Null;
+        for (index, model) in APPLE_REDUCER_MODELS.into_iter().enumerate() {
+            let packet = String::from_utf8(transport.publish(model.as_bytes().to_vec()).unwrap()).unwrap();
+            assert_eq!(packet, if index == 0 { model } else { APPLE_REDUCER_PACKETS[index - 1] });
+            apply(&mut retained, serde_json::from_str(&packet).unwrap());
+            assert_eq!(retained, serde_json::from_str::<Value>(model).unwrap());
+        }
     }
 
     #[test]

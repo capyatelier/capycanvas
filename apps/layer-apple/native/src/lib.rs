@@ -28,6 +28,7 @@ mod scopes;
 pub use previews::*;
 pub use scopes::*;
 mod workspaces;
+mod publication;
 mod stroke_recording;
 pub use stroke_recording::*;
 #[cfg(test)]
@@ -54,7 +55,7 @@ pub struct CapyApple {
     workspaces: Option<layer_workspace::WorkspaceController<layer_workspace::StoreWorker>>,
     workspace_wake: Option<layer_host::PreparationWake>,
     language: layer_ui::LanguageTransition,
-    published_bootstrap: Option<(u64, layer_ui::ZenIcon)>,
+    publication: publication::Publication,
     scopes: scopes::Cache,
 }
 impl AsMut<NativeHost> for CapyApple {
@@ -206,7 +207,7 @@ fn apple_launch_prepared(platform: u32, prepared: &CapyAppleLaunch) -> Result<u6
     let window = document_tabs::Window::localized(host.session.localization());
     handles::store_app(CapyApple {
         language: layer_ui::LanguageTransition::new(host.session.localization().clone()),
-        published_bootstrap: None,
+        publication: Default::default(),
         scopes: Default::default(),
         host,
         window,
@@ -555,35 +556,7 @@ pub unsafe extern "C" fn capy_apple_request(
     let app=&mut *lease_app;
     app.perform(|a| {
         if request == 7 {
-            let Some(bytes) = a.host.take_layout_update_bytes().map_err(|e| e.to_string())? else {
-                return Ok(None);
-            };
-            let mut extension = serde_json::json!({
-                "display_status": a.metal.display_status(&a.host),
-                "document_tabs": a.window.view(&a.host, a.host.logical[0]),
-                "main_menu": {
-                    "extras": a.host.session.main_menu_extras(),
-                    "drawing": layer_ui::DocumentTabLabel::new(a.window.documents.selected(),
-                        &a.host.session.state().document_file, a.host.session.localization()).menu_item(a.window.documents.order().len()),
-                },
-            });
-            let current = a.host.bootstrap_key();
-            if a.published_bootstrap != Some(current) {
-                extension["language_generation"] = current.0.into();
-                extension["bootstrap"] = serde_json::to_value(a.host.bootstrap_view()).map_err(|e| e.to_string())?;
-                if a.published_bootstrap.is_none_or(|(generation, _)| generation != current.0) {
-                    extension["catalog"] = a.host.query(serde_json::json!({"type":"catalog"}))?;
-                    if let Some(workspaces) = &a.workspaces {
-                        extension["workspace_view"] = serde_json::to_value(&workspaces.view).map_err(|e| e.to_string())?;
-                    }
-                }
-                a.published_bootstrap = Some(current);
-            }
-            let extension = serde_json::to_vec(&extension)
-            .map_err(|e| e.to_string())?;
-            return CString::new(layer_host::extend_update(bytes, &extension))
-                .map(|snapshot| Some(handles::text(snapshot)))
-                .map_err(|e| e.to_string());
+            return a.take_publication().map(|packet| packet.map(handles::text));
         }
         let value = {
             if json.is_null() {
@@ -624,6 +597,10 @@ pub unsafe extern "C" fn capy_apple_request(
                     serde_json::Value::Null
                 },
                 Some("bootstrap") => serde_json::to_value(a.host.bootstrap_view()).map_err(|e| e.to_string())?,
+                Some("restart_publication") => {
+                    a.restart_publication(true);
+                    serde_json::Value::Null
+                }
                 Some("launch_interaction") => {
                     a.host.set_launch_interaction(value["active"].as_bool().ok_or("Missing launch interaction")?);
                     serde_json::Value::Null

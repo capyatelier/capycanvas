@@ -82,9 +82,45 @@ struct PrivateRoot { path: std::path::PathBuf, completion: std::sync::mpsc::Send
 impl Drop for PrivateRoot {
     fn drop(&mut self) { let _ = self.completion.send(std::fs::remove_dir_all(&self.path)); }
 }
-struct App(u64, Option<(layer_host::session_stores::SessionStores, std::sync::mpsc::Receiver<std::io::Result<()>>)>, std::cell::Cell<u64>);
+struct App(u64, Option<(layer_host::session_stores::SessionStores, std::sync::mpsc::Receiver<std::io::Result<()>>)>, std::cell::Cell<u64>, std::cell::RefCell<Retained>);
+const SPARSE_FIELDS: [&str; 5] = ["bootstrap", "catalog", "language_generation", "workspace_view", "namespace"];
+#[derive(Default)]
+struct Retained { canonical: Option<Value>, effective: Option<Value>, namespace: Option<u64> }
+fn replay(retained: &mut Retained, packet: &Value) {
+    assert!(packet.get("state").is_none() || packet.get("model_update").is_none(), "one model discriminator: {packet}");
+    if let Some(state) = packet.get("state") {
+        assert!(state.is_object(), "a complete model has a state object");
+        let namespace = packet["namespace"].as_u64().expect("a complete model names its namespace");
+        assert!(retained.namespace.is_none_or(|current| namespace >= current), "a subscriber never returns to an older namespace");
+        let mut model = packet.clone();
+        for field in SPARSE_FIELDS { model.as_object_mut().unwrap().remove(field); }
+        retained.canonical = Some(model);
+        retained.namespace = Some(namespace);
+    } else if let Some(changes) = packet.get("model_update") {
+        let model = retained.canonical.as_mut().expect("a model update follows a complete model");
+        for change in changes.as_array().unwrap() {
+            let mut target = &mut *model;
+            for key in change[0].as_array().unwrap() {
+                let key = key.as_str().unwrap();
+                target = match target {
+                    Value::Array(items) => items.get_mut(key.parse::<usize>().unwrap()).expect("an array update stays in range"),
+                    Value::Object(fields) => fields.get_mut(key).expect("an object update names an existing field"),
+                    _ => panic!("a model update path crosses a value: {change}"),
+                };
+            }
+            *target = change[1].clone();
+        }
+    } else {
+        let Some(model) = retained.effective.as_mut() else { return };
+        for field in publication::STABLE_FIELDS {
+            if let Some(value) = packet.get(field) { model[field] = value.clone(); }
+        }
+        return;
+    }
+    retained.effective = retained.canonical.clone();
+}
 impl App {
-    fn from_handle(handle: u64) -> Self { Self(handle, None, std::cell::Cell::new(2_000_000_000)) }
+    fn from_handle(handle: u64) -> Self { Self(handle, None, std::cell::Cell::new(2_000_000_000), Default::default()) }
     fn frame_time(&self, now: u64) -> u64 {
         let now = now.max(self.2.get());
         self.2.set(now);
@@ -174,6 +210,8 @@ mod tonal;
 mod palette;
 #[path = "paper_tests.rs"]
 mod papers;
+#[path = "publication_tests.rs"]
+mod publication_stream;
 
 mod fixtures {
     use super::*;
@@ -1365,6 +1403,7 @@ impl App {
             serde_json::from_slice(handles::take_text(result).to_bytes()).unwrap()
         });
         let error = unsafe { capy_apple_error(self.0) };
+        if kind == 7 && let Some(packet) = &reply { replay(&mut self.3.borrow_mut(), packet); }
         if error==0 {
             Ok(reply)
         } else {
@@ -1377,7 +1416,21 @@ impl App {
     }
     fn full_snapshot(&self) -> Value {
         self.borrow().host.invalidate_snapshot();
-        self.request(7, Value::Null).unwrap()
+        self.request(7, Value::Null).unwrap();
+        self.3.borrow().canonical.clone().unwrap()
+    }
+    fn published(&self) -> Value {
+        self.request(7, Value::Null).expect("a change publishes");
+        self.3.borrow().effective.clone().unwrap()
+    }
+    fn model(&self) -> Value {
+        let native = self.borrow();
+        let mut model: Value = serde_json::from_slice(&native.host.snapshot_bytes().unwrap()).unwrap();
+        let fields = publication::stable_fields(&native.metal, &native.window, &native.host).unwrap();
+        for (name, value) in publication::STABLE_FIELDS.into_iter().zip(fields) {
+            model[name] = serde_json::from_str(&value).unwrap();
+        }
+        model
     }
     fn launched(&self) {
         let ready = layer_ui::LaunchReadiness { canvas: true, brush: true, chrome: true, failed: false };
@@ -2139,7 +2192,7 @@ fn apple_launch_bootstrap_carries_the_saved_capy_before_the_session_publishes() 
 fn apple_snapshot_republishes_the_bootstrap_when_the_capy_changes() {
     for platform in [0, 1] {
         let app = App::new(platform);
-        let first = app.full_snapshot();
+        let first = app.request(7, Value::Null).unwrap();
         assert!(first["catalog"].is_object());
         for (index, (icon, _)) in layer_ui::ZenIcon::CHOICES.into_iter().enumerate().rev() {
             app.borrow().host.dispatch(layer_ui::UiAction::Preferences { action: layer_ui::PreferenceAction::Edit {

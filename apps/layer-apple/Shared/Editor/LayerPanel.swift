@@ -101,9 +101,7 @@ struct LayerPanel: View {
                 retainedOffset = nil
                 if !current["id"].isNull { scrollPosition.scrollTo(id: current["id"].uint) }
             }
-            .onChange(of: store.state["revision"].uint) { _, _ in
-                interaction.validate(); store.layerThumbnails.refresh()
-            }
+            .onChange(of: interaction.inputs) { _, _ in interaction.validate() }
             .onChange(of: store.state["layer_tools"]["rename_layer"].optionalUInt) { _, _ in interaction.validate() }
             .onChange(of: store.state["document_file"]["epoch"].uint) { _, _ in
                 interaction.cancel(); filterMenu = JSON()

@@ -7,6 +7,15 @@ import SwiftUI
     var bodies: [String: Int] = [:]
     var rendered: [String: String] = [:]
 }
+@MainActor private final class Subscriber {
+    var stream = SnapshotStream()
+    let model = EditorSnapshotState()
+    private var namespace = 0
+    init() { stream.restart() }
+    func full(_ packet: JSON) { send(packet.replacing("namespace", with: JSON(namespace))) }
+    func send(_ packet: JSON) { model.receive(try! stream.receive(packet)) }
+    func send(_ text: String) { send(try! JSON.decode(text)) }
+}
 private struct RenderedValue: NSViewRepresentable {
     let name: String, value: String
     let probe: ViewProbe
@@ -47,7 +56,7 @@ private struct EditorReadouts: View {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        let model = EditorSnapshotState(), probe = ViewProbe()
+        let subscriber = Subscriber(), model = subscriber.model, probe = ViewProbe()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 100),
                               styleMask: [.borderless], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
@@ -73,35 +82,35 @@ private struct EditorReadouts: View {
                   "application_menus": [["id": "edit", "enabled": enabled]], "layout": ["width": 1200]])
         }
         try await wait("loading", "yes")
-        model.receive(snapshot(false))
+        subscriber.full(snapshot(false))
         try await wait("undo", "false")
         precondition(probe.rendered["color"] == "Color" && probe.rendered["menu"] == "false")
         let initial = probe.bodies
-        model.receive(snapshot(true))
+        subscriber.full(snapshot(true))
         try await wait("undo", "true"); try await wait("menu", "true")
         precondition(probe.bodies["undo"]! > initial["undo"]! && probe.bodies["menu"]! > initial["menu"]!)
         precondition(probe.bodies["color"] == initial["color"] && probe.bodies["layout"] == initial["layout"]
                      && probe.bodies["camera"] == initial["camera"], "Command updates must not rebuild unrelated bodies")
         let beforeCamera = probe.bodies
-        model.receive(JSON(["camera": ["zoom": 2], "revision": 3]))
+        subscriber.send(JSON(["camera": ["zoom": 2], "revision": 3]))
         try await wait("camera", "2.0")
         for name in ["undo", "color", "menu", "layout"] { precondition(probe.bodies[name] == beforeCamera[name]) }
         let beforeNoOp = probe.bodies
-        model.receive(try JSON.decode(model.snapshot.json.encoded()))
+        subscriber.full(try JSON.decode(model.snapshot.json.encoded()))
         try await settle()
         precondition(probe.bodies == beforeNoOp, "An equivalent full snapshot must not rebuild any body")
-        model.receive(snapshot(true, color: "Colour"))
+        subscriber.full(snapshot(true, color: "Colour"))
         try await wait("color", "Colour")
         func motion(_ revision: Int, _ x: Int) -> JSON {
             JSON(["revision": revision, "model_revision": 10,
                   "drag": ["group": ["id": 7, "bounds": ["x": x]],
                            "tab": ["group": 7, "panel": "color", "preview": ["x": x]]]])
         }
-        model.receive(snapshot(true, color: "Colour").replacing("workspace_update", with: motion(10, 100)))
+        subscriber.full(snapshot(true, color: "Colour").replacing("workspace_update", with: motion(10, 100)))
         try await wait("group", "100")
         let beforeMotion = probe.bodies
         for x in 101...110 {
-            model.receive(JSON(["workspace_update": motion(x, x).raw]))
+            subscriber.send(JSON(["workspace_update": motion(x, x).raw]))
             try await wait("group", String(x))
         }
         precondition(probe.bodies["group"]! >= beforeMotion["group"]! + 10 && probe.bodies["preview"]! >= beforeMotion["preview"]! + 10)
@@ -109,10 +118,27 @@ private struct EditorReadouts: View {
             precondition(probe.bodies[name] == beforeMotion[name], "Motion rebuilt unrelated body: \(name)")
         }
         let beforeRejected = probe.bodies
-        model.receive(JSON(["workspace_update": motion(109, 999).raw, "camera": ["zoom": 99]]))
+        subscriber.send(JSON(["workspace_update": motion(109, 999).raw, "camera": ["zoom": 99]]))
         try await settle()
         precondition(probe.bodies == beforeRejected, "A stale motion packet must not alter any rendered value")
-        print("SwiftUI snapshot views passed: initial publication, command/menu changes, unchanged bodies, camera patches and no-op snapshots")
+        subscriber.full(JSON([
+            "state": ["revision": 19, "document_file": ["revision": 7, "epoch": 1], "layer_tools": ["editing_layer": ["id": 1, "paint_revision": 7]],
+                      "layers": [["id": 1, "name": "Ink", "paint_revision": 7]],
+                      "commands": [["id": "undo", "enabled": true]], "camera": ["zoom": 2]],
+            "panels": [["id": "color", "label": "Colour"]],
+            "application_menus": [["id": "edit", "enabled": true]],
+            "layout": ["width": 1200],
+            "workspace_update": ["revision": 11, "model_revision": 11, "content_revision": 11, "drag": NSNull()],
+            "document_tabs": ["selected": 1, "tabs": [["id": 1, "title": "Sketch"]], "session_stamps": [["id": 1, "stamp": ["checkpoint": 7, "revision": 7]]]]
+        ]))
+        try await settle()
+        let beforeSteady = probe.bodies
+        subscriber.send(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],8],[["document_tabs","session_stamps","0","stamp","revision"],8],[["state","document_file","revision"],8],[["state","layer_tools","editing_layer","paint_revision"],8],[["state","layers","0","paint_revision"],8],[["state","revision"],20],[["workspace_update","content_revision"],12],[["workspace_update","model_revision"],12],[["workspace_update","revision"],12]]}"#)
+        try await settle()
+        for name in ["undo", "color", "menu", "layout", "camera", "group", "other-group", "tab-visible", "preview"] {
+            precondition(probe.bodies[name] == beforeSteady[name], "Steady lift rebuilt \(name)")
+        }
+        print("SwiftUI snapshot views passed: initial publication, command/menu changes, unchanged bodies, camera patches, steady lifts and no-op snapshots")
         print("SwiftUI workspace motion passed: ten rendered movements without rebuilding controls, other groups or tab visibility")
     }
 }

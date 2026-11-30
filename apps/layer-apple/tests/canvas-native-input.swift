@@ -84,12 +84,12 @@ private struct TabletRecordExpectation {
     let ui = EditorSnapshotState()
     var failure: String?
     var publicationKeys: [[String]] = []
-    func receive(_ next: JSON?, _ error: String?) {
+    func receive(_ next: NativeDelivery?, _ error: String?) {
         if let error { failure = error }
-        guard let next else { return }
-        publicationKeys.append(next.object.keys.sorted().prefix(64).map { String($0.prefix(128)) })
+        guard case .snapshot(let delivery) = next else { return }
+        publicationKeys.append(delivery.packet.keys.sorted().prefix(64).map { String($0.prefix(128)) })
         if publicationKeys.count > 16 { publicationKeys.removeFirst() }
-        ui.receive(next)
+        ui.receive(delivery)
     }
 }
 

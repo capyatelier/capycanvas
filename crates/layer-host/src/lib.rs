@@ -21,7 +21,7 @@ mod snapshot;
 #[cfg(not(target_arch="wasm32"))]
 mod model_update;
 #[cfg(not(target_arch="wasm32"))]
-pub use model_update::ModelUpdates;
+pub use model_update::{ModelLayout, ModelUpdates};
 #[cfg(not(target_arch="wasm32"))]
 pub mod open;
 #[cfg(not(target_arch="wasm32"))]
@@ -196,7 +196,7 @@ pub struct NativeHost {
     paint_start_sequence: u64,
     last_snapshot: Option<SnapshotKey>,
     model_updates: ModelUpdates,
-    model_transport: bool,
+    model_layout: ModelLayout,
     panel_vectors: std::cell::RefCell<layer_ui::PanelVectorCache>,
     pixel_scale: f32,
     last_workspace_model_revision: Option<u64>,
@@ -370,11 +370,14 @@ impl NativeHost {
         }
         *self.catalog = layer_ui::ui_catalog_localized(self.session.localization());
         self.localization_generation = self.localization_generation.saturating_add(1);
+        self.reset_model_publication();
+        true
+    }
+    pub fn reset_model_publication(&mut self) {
         self.last_snapshot = None;
         self.model_updates = ModelUpdates::default();
         self.last_workspace_model_revision = None;
         self.last_workspace_content_revision = None;
-        true
     }
     pub fn new(platform: layer_ui::Platform) -> Result<Self, String> {
         window::prepare_cleanup()?;
@@ -412,7 +415,7 @@ impl NativeHost {
             paint_start_sequence: 0,
             last_snapshot: None,
             model_updates: ModelUpdates::default(),
-            model_transport: false,
+            model_layout: ModelLayout::Inline,
             panel_vectors: Default::default(),
             pixel_scale: 1.,
             last_workspace_model_revision: None,

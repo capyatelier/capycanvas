@@ -776,7 +776,7 @@ import UIKit
         packageSummary = nil; packageImage = nil; packageSource = nil; packageCopying = false
         activeTask = nil; cancelling = false; exportDelivery = nil; exportEditor = nil
         loadingPhoto = false; copying = false; copyProgress = nil
-        if let state = store?.state.json {
+        if let state = store?.state.unobserved {
             receive(state)
             if requestID == nil && closeCompletion != nil { finishClose(state["document_file"]["close_ready"].bool) }
             if requestID == nil {

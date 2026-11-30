@@ -97,7 +97,7 @@ impl NativeHost {
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>,serde_json::Error> {
         let mut bytes=Vec::new();
         let mut serializer=serde_json::Serializer::with_formatter(&mut bytes,SnapshotFormatter);
-        self.serialize_snapshot(&mut serializer,&self.session.workspace_update(),false)?;
+        self.serialize_snapshot(&mut serializer,&self.session.workspace_update(),crate::ModelLayout::Inline)?;
         Ok(bytes)
     }
 
@@ -113,30 +113,30 @@ impl NativeHost {
     /// apply matching revisions at placement/draw time and retain panel content.
     /// Full snapshots and motion use the same acknowledgement/serialization path.
     pub fn take_update_bytes(&mut self) -> Result<Option<Vec<u8>>, serde_json::Error> {
-        self.model_transport = false;
+        self.model_layout = crate::ModelLayout::Inline;
         self.model_updates = crate::ModelUpdates::default();
         let mut bytes = Vec::new();
         let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, SnapshotFormatter);
         Ok(self
             .take_snapshot_with(&mut serializer, false)?
-            .map(|()| bytes))
+            .map(|_| bytes))
     }
 
     /// Opt-in live reflow: retain controls at content_revision while applying a
     /// complete resolved layout and current camera/measurements, including viewport changes.
     /// Consumers of take_update_bytes refresh all models for dimension changes.
     pub fn take_layout_update_bytes(&mut self) -> Result<Option<Vec<u8>>, serde_json::Error> {
-        self.model_transport = false;
+        self.model_layout = crate::ModelLayout::Inline;
         self.model_updates = crate::ModelUpdates::default();
-        self.layout_update_bytes()
+        Ok(self.layout_update_bytes()?.map(|(bytes, _)| bytes))
     }
 
-    pub(super) fn layout_update_bytes(&mut self) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    pub(super) fn layout_update_bytes(&mut self) -> Result<Option<(Vec<u8>, bool)>, serde_json::Error> {
         let mut bytes = Vec::new();
         let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, SnapshotFormatter);
         Ok(self
             .take_snapshot_with(&mut serializer, true)?
-            .map(|()| bytes))
+            .map(|(_, complete)| (bytes, complete)))
     }
 
     /// Painting is reported ready only once a contact would paint: the brush
@@ -161,7 +161,7 @@ impl NativeHost {
         &mut self,
         serializer: S,
         layout: bool,
-    ) -> Result<Option<S::Ok>, S::Error> {
+    ) -> Result<Option<(S::Ok, bool)>, S::Error> {
         let key = SnapshotKey {
             revision: self.session.state().revision,
             canvas_bar: self.session.canvas_bar_presentation().copied(),
@@ -207,7 +207,7 @@ impl NativeHost {
                 self.last_camera_revision = Some(camera.revision);
                 self.last_color_preview = Some(color_preview);
                 self.last_snapshot = Some(key);
-                return Ok(Some(snapshot));
+                return Ok(Some((snapshot, false)));
             }
             return Ok(None);
         }
@@ -234,7 +234,7 @@ impl NativeHost {
                 revision: key.revision,
             }.serialize(serializer)?;
             self.last_snapshot = Some(key);
-            return Ok(Some(snapshot));
+            return Ok(Some((snapshot, false)));
         }
         let update = self.session.workspace_update();
         if self.last_workspace_model_revision == Some(update.model_revision)
@@ -263,7 +263,7 @@ impl NativeHost {
             self.last_camera_revision = Some(camera.revision);
             self.last_color_preview = Some(color_preview);
             self.last_snapshot = Some(key);
-            return Ok(Some(snapshot));
+            return Ok(Some((snapshot, false)));
         }
         if layout && !color_preview_changed
             && self.last_workspace_content_revision == Some(update.content_revision)
@@ -278,28 +278,28 @@ impl NativeHost {
             })
         {
             let mut packet=self.session.workspace_layout_update(self.logical);
-            if self.model_transport {
+            if self.model_layout == crate::ModelLayout::Packed {
                 packet.layout=self.vector_layout(packet.layout);
             }
             let snapshot = packet.serialize(serializer)?;
             self.last_snapshot = Some(key);
             self.last_workspace_model_revision = Some(update.model_revision);
             self.last_camera_revision = Some(camera.revision);
-            return Ok(Some(snapshot));
+            return Ok(Some((snapshot, false)));
         }
-        let snapshot = self.serialize_snapshot(serializer, &update,self.model_transport)?;
+        let snapshot = self.serialize_snapshot(serializer, &update,self.model_layout)?;
         // A serializer failure cannot acknowledge an update that was not sent.
         self.last_snapshot = Some(key);
         self.last_workspace_content_revision = Some(update.content_revision);
         self.last_workspace_model_revision = Some(update.model_revision);
         self.last_camera_revision = Some(self.session.state().camera.revision);
         self.last_color_preview = Some(color_preview);
-        Ok(Some(snapshot))
+        Ok(Some((snapshot, true)))
     }
 
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> serde_json::Value {
-        self.serialize_snapshot(serde_json::value::Serializer, &self.session.workspace_update(),self.model_transport)
+        self.serialize_snapshot(serde_json::value::Serializer, &self.session.workspace_update(),self.model_layout)
             .expect("Native snapshot contains JSON-compatible fields")
     }
 
@@ -333,10 +333,10 @@ impl NativeHost {
         &self,
         serializer: S,
         update: &layer_ui::WorkspaceUpdate,
-        model_transport: bool,
+        representation: crate::ModelLayout,
     ) -> Result<S::Ok, S::Error> {
         let mut layout = self.session.layout(self.logical);
-        if model_transport {
+        if representation == crate::ModelLayout::Packed {
             layout=self.vector_layout(layout);
         }
         let state = self.session.state();
@@ -400,7 +400,7 @@ impl NativeHost {
             &self.session.filter_preview_revision(),
         )?;
         map.serialize_entry("application_menus", &menus)?;
-        map.serialize_entry("header", &self.session.header_view_with((!model_transport).then(|| self.session.application_menu_from(
+        map.serialize_entry("header", &self.session.header_view_with((representation == crate::ModelLayout::Inline).then(|| self.session.application_menu_from(
             layer_ui::ApplicationMenu::Primary,
             |id| menus.iter().find(|menu| menu.id == id).map(|menu| menu.model.sections.clone()).unwrap_or_default(),
         ))))?;

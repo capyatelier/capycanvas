@@ -47,6 +47,7 @@ fn apple_request_seven_extends_the_shared_layout_update() {
         assert_eq!(main_menu["extras"], json!(app.borrow().host.session.main_menu_extras()));
         assert_eq!(main_menu["drawing"]["action"]["command"], "drawings");
         assert_eq!(extension.remove("language_generation"), Some(json!(0)));
+        assert!(extension.remove("namespace").is_some_and(|namespace| namespace.is_u64()));
         assert_eq!(extension.remove("bootstrap"), Some(app.request(2, json!({"type":"bootstrap"})).unwrap()));
         assert_eq!(extension.remove("catalog"), Some(app.request(2, json!({"type":"catalog"})).unwrap()));
         normalize_session_identity(&shared, &mut expected);

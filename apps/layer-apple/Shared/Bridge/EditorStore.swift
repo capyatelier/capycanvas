@@ -202,8 +202,8 @@ import UIKit
             #endif
             native = try NativeOwner(platform: platform, persistence: storage, screen: screen,
                 traceDuration: workload.map { $0.seconds + ($0.document == nil ? 140 : 240) }, workload: workload?.metadata,
-                managedWorkspaces: usesWorkspaceLibrary, phone: phone) { [weak self] snapshot, failure in
-                DispatchQueue.main.async { self?.receive(snapshot, failure) }
+                managedWorkspaces: usesWorkspaceLibrary, phone: phone) { [weak self] delivery, failure in
+                DispatchQueue.main.async { self?.receive(delivery, failure) }
             }
             native?.languageInputBusy = { [weak self] in self?.workspace.languageInputBusy == true }
             native?.setScopesReceiver { [weak self] update in DispatchQueue.main.async {
@@ -224,94 +224,104 @@ import UIKit
             else if let workload { drawingWorkload = DrawingWorkload(store: self, plan: workload) }
         } catch { failure = error.localizedDescription }
     }
-    private func receive(_ next: JSON?, _ error: String?) {
-        if next?["display_poll"].bool == true { observeDisplayHeadroom?(); return }
-        if next?["workspace_wake"].bool == true { workspaces?.tick(); return }
-        if let error {
-            let changed = failure != error
-            if changed { NSLog("Capy Canvas native diagnostic: %@", Self.diagnostic(error)) }
-            failure = error
-            if next == nil { if changed { wake?() }; return }
+    func receive(_ delivery: NativeDelivery?, _ error: String?) {
+        ui.deliver(delivery, error: error,
+            displayPoll: { observeDisplayHeadroom?() },
+            workspaceWake: { workspaces?.tick() },
+            persistence: { status in
+                let pending = status["pending"].uint != 0
+                if storagePending != pending { storagePending = pending }
+                let retry = status["can_retry"].bool
+                if canRetryStorage != retry { canRetryStorage = retry }
+                let failure = status["error"].isNull ? nil : status["error"].string
+                if storageFailure != failure { storageFailure = failure }
+            },
+            recordError: { error in
+                let changed = failure != error
+                if changed { NSLog("Capy Canvas native diagnostic: %@", Self.diagnostic(error)) }
+                failure = error
+                return changed
+            },
+            applySnapshot: { receive($0) },
+            wake: { wake?() })
+    }
+    private func receive(_ next: SnapshotDelivery) {
+        guard ui.accepts(next) else { return }
+        let packet = next.packet
+        let bootstrapped = !packet["bootstrap"].isNull
+        if bootstrapped {
+            bootstrap = packet["bootstrap"]; interfaceLanguage = bootstrap["active_tag"].string
+            colorPreferences.setLanguage(interfaceLanguage)
+            if !packet["catalog"].isNull {
+                catalog = packet["catalog"]
+                canvasBar.delay = catalog["canvas_bar_reappear_ms"].number / 1000
+            }
+            if !packet["language_generation"].isNull { languageGeneration = packet["language_generation"].uint }
         }
-        if let next {
-            if !next["bootstrap"].isNull {
-                bootstrap = next["bootstrap"]; interfaceLanguage = bootstrap["active_tag"].string
-                colorPreferences.setLanguage(interfaceLanguage)
-                if !next["catalog"].isNull {
-                    catalog = next["catalog"]
-                    canvasBar.delay = catalog["canvas_bar_reappear_ms"].number / 1000
-                }
-                languageGeneration = next["language_generation"].uint
-                if !next["workspace_view"].isNull { workspaces?.receiveLanguage(next["workspace_view"]) }
-                palettes.refreshLanguage()
-                bootstrapChanged?()
-                if next["state"].isNull { wake?(); return }
-            }
-            if !next["persistence"].isNull {
-                storagePending = next["persistence"]["pending"].uint != 0
-                canRetryStorage = next["persistence"]["can_retry"].bool
-                storageFailure = next["persistence"]["error"].isNull ? nil : next["persistence"]["error"].string
-                return
-            }
-            if !next["error"].isNull && lastCanvasDiagnostic != next["error"].string {
-                lastCanvasDiagnostic = next["error"].string
-                NSLog("Capy Canvas renderer diagnostic: %@", Self.diagnostic(next["error"].string))
-            }
-            let hadRenderer = snapshot["gpu_ready"].bool
-            let hadCanvas = snapshot["canvas_ready"].bool
-            let documentEpoch = state["document_file"]["epoch"].uint, cursor = navigationCursor
-            let update = ui.receive(next)
-            if update == .full || update == .reflow {
-                let context = state["workspace_ready"].bool ? snapshot["layout"]["phone"]["edge"].string : "pending"
-                if phoneMetricsContext != context { phoneMetricsContext = context; phoneMetricsChanged?() }
-            }
-            if cursor != navigationCursor { cursorChanged?() }
-            switch update {
-            case .full:
-                // Replacing a document retires its GPU readbacks even when
-                // the new renderer is already ready in the same publication.
-                if hadRenderer != snapshot["gpu_ready"].bool || documentEpoch != state["document_file"]["epoch"].uint {
-                    layerThumbnails.reset()
-                }
-                if hadRenderer != snapshot["gpu_ready"].bool {
-                    filterPreviews.reset()
-                    if !snapshot["gpu_ready"].bool { canvasSubmitted = false }
-                }
-                if hadRenderer != snapshot["gpu_ready"].bool || hadCanvas != snapshot["canvas_ready"].bool { bootstrapChanged?() }
-                filterPreviews.refresh()
-                camera.receive(state["camera"])
-                proof.receive(state.json, gpuReady: snapshot["gpu_ready"].bool)
-                drawingTabs.receive()
-                colorEditing.receive(state.json)
-                projectFiles.receive(state.json)
-                papers.receive()
-                windowPresentation.receive(state.json)
-                contentDrawers.refresh()
-                workspace.refresh()
-                bubbles.refresh()
-                if state["requests"].array.contains(where: { $0["kind"]["type"].string == "workspace" }) {
-                    workspaces?.tick()
-                }
-            case .reflow:
-                camera.receive(state["camera"])
-                contentDrawers.refresh()
-                workspace.refresh()
-                bubbles.refresh()
-            case .search: break
-            case .workspace, .camera:
-                // Camera patches update the readout alone; dragging the canvas
-                // must not rebuild every panel and brush preview at input rate.
-                if !next["camera"].isNull { camera.receive(next["camera"]) }
-            case .ignored: break
-            }
-            if update != .ignored, (next["workspace_update"].raw as? NSDictionary)?["canvas_bar"] != nil {
-                canvasBar.receive(next["workspace_update"]["canvas_bar"])
-            }
-            cameraRevision = state["camera"]["revision"].uint
-            notice.publish(state["notice"])
-            recovery.observe()
+        let hadRenderer = snapshot.unobserved["gpu_ready"].bool
+        let hadCanvas = snapshot.unobserved["canvas_ready"].bool
+        let documentEpoch = state.unobserved["document_file"]["epoch"].uint, cursor = navigationCursor
+        let update = ui.receive(next)
+        if bootstrapped {
+            if !packet["workspace_view"].isNull { workspaces?.receiveLanguage(packet["workspace_view"]) }
+            palettes.refreshLanguage()
+            bootstrapChanged?()
         }
-        wake?()
+        guard update != .ignored else { return }
+        let rendererError = snapshot.unobserved["error"]
+        if !rendererError.isNull && lastCanvasDiagnostic != rendererError.string {
+            lastCanvasDiagnostic = rendererError.string
+            NSLog("Capy Canvas renderer diagnostic: %@", Self.diagnostic(rendererError.string))
+        }
+        if update == .full || update == .update || update == .reflow {
+            let context = state.unobserved["workspace_ready"].bool ? snapshot.unobserved["layout"]["phone"]["edge"].string : "pending"
+            if phoneMetricsContext != context { phoneMetricsContext = context; phoneMetricsChanged?() }
+        }
+        if cursor != navigationCursor { cursorChanged?() }
+        let gpuReady = snapshot.unobserved["gpu_ready"].bool
+        let canvasReadyNow = snapshot.unobserved["canvas_ready"].bool
+        let currentState = state.unobserved
+        if ui.refreshesDrawingTabs(next, update: update) { drawingTabs.receive() }
+        switch update {
+        case .full, .update:
+            if hadRenderer != gpuReady || documentEpoch != currentState["document_file"]["epoch"].uint {
+                layerThumbnails.reset()
+            }
+            if hadRenderer != gpuReady {
+                filterPreviews.reset()
+                if !gpuReady { canvasSubmitted = false }
+            }
+            if hadRenderer != gpuReady || hadCanvas != canvasReadyNow { bootstrapChanged?() }
+            filterPreviews.refresh()
+            layerThumbnails.refresh()
+            camera.receive(currentState["camera"])
+            proof.receive(currentState, gpuReady: gpuReady)
+            colorEditing.receive(currentState)
+            projectFiles.receive(currentState)
+            papers.receive()
+            windowPresentation.receive(currentState)
+            contentDrawers.refresh()
+            workspace.refresh()
+            bubbles.refresh()
+            if currentState["requests"].array.contains(where: { $0["kind"]["type"].string == "workspace" }) {
+                workspaces?.tick()
+            }
+        case .reflow:
+            camera.receive(currentState["camera"])
+            contentDrawers.refresh()
+            workspace.refresh()
+            bubbles.refresh()
+        case .workspace, .camera:
+            camera.receive(currentState["camera"])
+        case .presentation, .search, .ignored: break
+        }
+        if (update == .full || update == .update || update == .reflow || update == .workspace),
+            snapshot.unobserved["workspace_update"].contains("canvas_bar") {
+            canvasBar.receive(snapshot.unobserved["workspace_update"]["canvas_bar"])
+        }
+        cameraRevision = currentState["camera"]["revision"].uint
+        notice.publish(currentState["notice"])
+        recovery.observe()
     }
     func restartCanvas() {
         guard !restartingCanvas, let native else { return }

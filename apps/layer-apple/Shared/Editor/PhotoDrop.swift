@@ -27,27 +27,36 @@ struct PhotoDropTarget: ViewModifier {
                     }
                 }
             }
-            .onChange(of: store.state["revision"].uint) { _, _ in feedback.clear() }
+            .onChange(of: feedback.active ? PhotoDropFeedback.target(store) : nil) { _, next in
+                if let next, next != feedback.target { feedback.clear() }
+            }
             .onDisappear { feedback.clear() }
     }
 }
 
-@MainActor private final class PhotoDropFeedback: ObservableObject {
+@MainActor final class PhotoDropFeedback: ObservableObject {
     @Published private var hint: JSON?
     var position: String? { hint.flatMap { $0["position"].isNull ? nil : $0["position"].string } }
-    // A pending query must not reject a stationary native drop before the
-    // owner replies. The placement task revalidates the actual release target.
     var allowed: Bool { hint == nil || position != nil }
     private var generation: UInt64 = 0
     private var fraction: Double?
-    func clear() { generation &+= 1; hint = nil; fraction = nil }
+    private(set) var target: String?
+    var active: Bool { fraction != nil }
+    func clear() { generation &+= 1; hint = nil; fraction = nil; target = nil }
+    static func target(_ store: EditorStore) -> String {
+        let rows = store.state["layers"].array.map { row in
+            ["id", "locked", "visible", "group", "depth", "collapsed"].map { row[$0].raw }
+        }
+        return JSON([store.state["document_file"]["epoch"].raw, rows]).stableKey
+    }
     func update(_ store: EditorStore, row: UInt64, fraction: Double) {
         guard self.fraction != fraction else { return }
-        self.fraction = fraction; hint = nil
+        let captured = Self.target(store)
+        self.fraction = fraction; hint = nil; target = captured
         generation &+= 1
         let request = generation
-        store.query(["type": "image_layer_drop", "target": row, "fraction": fraction]) { [weak self] value in
-            guard let self, generation == request else { return }
+        store.query(["type": "image_layer_drop", "target": row, "fraction": fraction]) { [weak self, weak store] value in
+            guard let self, let store, generation == request, Self.target(store) == captured else { return }
             hint = value
         }
     }

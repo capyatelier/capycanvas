@@ -1,105 +1,96 @@
 import Foundation
 
-/// Shared iPad/Mac presentation state. Rust still supplies every value; these
-/// projections only control which native views need to reevaluate their bodies.
+enum NativeDelivery: @unchecked Sendable {
+    case snapshot(SnapshotDelivery)
+    case persistence(JSON)
+    case displayPoll
+    case workspaceWake
+}
+
 @MainActor final class EditorSnapshotState {
     private let stateFields = SnapshotProjection()
     private let snapshotFields = SnapshotProjection()
     private let commands = SnapshotProjection()
     private let panels = SnapshotProjection()
     private let menus = SnapshotProjection()
+    private var generation: UInt64?
+    private var newest: UInt64?
     let workspace = WorkspaceMotion()
-    enum Update { case full, reflow, workspace, camera, search, ignored }
     var state: SnapshotProjection { stateFields }
     var snapshot: SnapshotProjection { snapshotFields }
     func command(_ id: String) -> JSON { commands[id] }
     func panel(_ id: String) -> JSON { panels[id] }
     func applicationMenu(_ id: String) -> JSON { menus[id] }
 
-    @discardableResult func receive(_ next: JSON) -> Update {
-        var changes: [SnapshotSignal] = []
-        defer {
-            #if DEBUG
-            let ready = next["initial_actions_ready"]
-            if !ready.isNull, !SnapshotProjection.equal(snapshotFields.unobserved["initial_actions_ready"].raw, ready.raw) {
-                changes += snapshotFields.stagePatch(["initial_actions_ready": ready])
-            }
-            #endif
-            changes.forEach { $0.publish() }
+    func accepts(_ delivery: SnapshotDelivery) -> Bool {
+        if let newest, delivery.generation < newest { return false }
+        if delivery.update == .ignored && delivery.kind == .presentation && delivery.model.isNull {
+            return generation.map { delivery.generation > $0 } ?? true
         }
-        let full = !next["state"].isNull, motion = next["workspace_update"]
-        let kind: Update
-        if full {
-            guard workspace.accepts(motion, full: true) else { return .ignored }
-            changes = stateFields.stage(next["state"])
-            changes += snapshotFields.stage(next)
-            changes += commands.stage(SnapshotProjection.indexed(next["state"]["commands"]))
-            changes += panels.stage(SnapshotProjection.indexed(next["panels"]))
-            changes += menus.stage(SnapshotProjection.indexed(next["application_menus"]))
-            changes += workspace.stage(motion)
-            kind = .full
-        } else if (next.raw as? NSDictionary)?["command_search"] != nil {
-            changes = stateFields.stagePatch(["command_search": next["command_search"]])
-            changes += snapshotFields.stagePatch(["state": stateFields.unobserved])
-            kind = .search
-        } else if !motion.isNull {
-            if !next["layout"].isNull || !next["workspace_layout"].isNull {
-                guard workspace.accepts(motion, full: false, reflow: true),
-                    let updatedWorkspace = reflowWorkspace(next) else { return .ignored }
-                // Preserve the content revision and all control indexes. The
-                // live workspace dimensions and camera become visible together.
-                changes = stateFields.stagePatch(["workspace": updatedWorkspace, "camera": next["camera"]])
-                var retained = snapshotFields.unobserved.object
-                for key in ["layout", "header_presentation", "panel_measurements", "workspace_update",
-                    "phone_tools", "phone_settings", "phone_sliders", "capy_caption"] {
-                    retained[key] = next.object[key]
-                }
-                retained["state"] = stateFields.unobserved.raw
-                changes += snapshotFields.stage(JSON(retained))
-                changes += workspace.stage(motion)
-                kind = .reflow
-            } else {
-                guard workspace.accepts(motion, full: false) else { return .ignored }
-                changes = workspace.stage(motion)
-                var patch = ["workspace_update": motion]
-                if !next["color_preview"].isNull { patch["color_preview"] = next["color_preview"] }
-                if !next["camera"].isNull {
-                    changes += stateFields.stagePatch(["camera": next["camera"]])
-                    patch["state"] = stateFields.unobserved
-                }
-                // Ordinary placement retains the complete layout model. Neither
-                // kind of geometry patch promotes state.revision or wakes its
-                // content readers, such as layer thumbnails.
-                changes += snapshotFields.stagePatch(patch)
-                kind = .workspace
-            }
-        } else if !next["camera"].isNull {
-            // A camera patch must remain cheap and cannot acknowledge or alter
-            // any unrelated command, panel, menu or persistent workspace value.
-            var patch = ["camera": next["camera"]]
-            if workspace.modelRevision == nil { patch["revision"] = next["revision"] }
-            changes = stateFields.stagePatch(patch)
-            changes += snapshotFields.stagePatch(["state": stateFields.unobserved])
-            kind = .camera
-        } else { return .ignored }
-        // All reads, including those in synchronous observation callbacks, now
-        // see coherent retained models and their matching presentation.
-        if !full, !next["main_menu"].isNull { changes += snapshotFields.stagePatch(["main_menu": next["main_menu"]]) }
-        return kind
+        return delivery.generation == generation || delivery.kind == .complete
     }
-    private func reflowWorkspace(_ next: JSON) -> JSON? {
-        let current = stateFields.unobserved["workspace"], layout = next["layout"]
-        guard current["layout"].raw is NSDictionary, layout.raw is NSDictionary,
-            next["camera"].raw is NSDictionary, next["panel_measurements"].raw is NSArray,
-            next["header_presentation"].raw is NSDictionary,
-            ["groups", "dividers", "collapsed", "viewport"].allSatisfy({ layout[$0].raw is NSArray }),
-            layout["work_area"].raw is NSDictionary, layout["status"].raw is NSDictionary,
-            layout["tab_bar_height"].raw is NSNumber else { return nil }
-        var dimensions = current["layout"].object
-        for key in ["bands", "floating", "collapsed", "fit_tab_groups", "fit_height_groups", "column_stacks"] {
-            guard next["workspace_layout"][key].raw is NSArray else { return nil }
-            dimensions[key] = next["workspace_layout"][key].raw
+
+    func refreshesDrawingTabs(_ delivery: SnapshotDelivery, update: SnapshotDelivery.Update) -> Bool {
+        update == .full || update == .update || (update != .ignored && delivery.touches(["document_tabs"]))
+    }
+
+    func deliver(
+        _ delivery: NativeDelivery?,
+        error: String?,
+        displayPoll: () -> Void,
+        workspaceWake: () -> Void,
+        persistence: (JSON) -> Void,
+        recordError: (String) -> Bool,
+        applySnapshot: (SnapshotDelivery) -> Void,
+        wake: () -> Void
+    ) {
+        switch delivery {
+        case .displayPoll: displayPoll()
+        case .workspaceWake: workspaceWake()
+        case .persistence(let status): persistence(status)
+        case .snapshot(let next):
+            guard accepts(next) else { return }
+            if let error { _ = recordError(error) }
+            applySnapshot(next)
+            wake()
+        case nil:
+            if let error {
+                if recordError(error) { wake() }
+                return
+            }
+            wake()
         }
-        return current.replacing("layout", with: JSON(dimensions))
+    }
+
+    @discardableResult func receive(_ delivery: SnapshotDelivery) -> SnapshotDelivery.Update {
+        guard accepts(delivery) else { return .ignored }
+        newest = max(newest ?? 0, delivery.generation)
+        if delivery.generation != generation {
+            guard delivery.kind == .complete else { return .ignored }
+            generation = delivery.generation
+        }
+        guard delivery.update != .ignored else { return .ignored }
+        let complete = delivery.kind == .complete
+        let model = delivery.model, nextState = model["state"]
+        let snapshotCandidates: Set<String>? = complete || delivery.paths.contains(where: \.isEmpty)
+            ? nil : Set(delivery.paths.compactMap(\.first))
+        let stateCandidates: Set<String>? = complete || delivery.paths.contains(where: { $0.isEmpty || $0 == ["state"] })
+            ? nil : Set(delivery.paths.compactMap { $0.first == "state" && $0.count > 1 ? $0[1] : nil })
+        var changes = stateFields.stage(nextState, candidates: stateCandidates)
+        changes += snapshotFields.stage(model, candidates: snapshotCandidates)
+        if complete || delivery.touches(["state", "commands"]) {
+            changes += commands.stage(SnapshotProjection.indexed(nextState["commands"]))
+        }
+        if complete || delivery.touches(["panels"]) {
+            changes += panels.stage(SnapshotProjection.indexed(model["panels"]))
+        }
+        if complete || delivery.touches(["application_menus"]) {
+            changes += menus.stage(SnapshotProjection.indexed(model["application_menus"]))
+        }
+        if complete || delivery.motion != nil {
+            changes += workspace.stage(delivery.motion ?? model["workspace_update"])
+        }
+        changes.forEach { $0.publish() }
+        return delivery.update
     }
 }
