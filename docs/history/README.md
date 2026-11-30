@@ -45,6 +45,9 @@ Progress notes, validation reports and other work records are not committed
   that keep large vector layers fast on the tier devices, with its
   [source reports](vector-performance-research).
 - [Layers: illustration workflows and panel design](layers-research.md).
+- [GPU UI framework research](ui-framework-research.md): how GTK, Chromium,
+  Flutter, HWUI and Core Animation keep UI motion fast, the Rust UI libraries
+  compared, and the `wgpu` changes a shared GPU UI needs.
 - [Professional illustration and manga gaps](illustration-manga-gap-audit.md):
   current capabilities and recommended behavior, with detailed daily-editing and
   enclosed-region coloring priorities.
