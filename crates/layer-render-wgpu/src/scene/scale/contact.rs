@@ -323,11 +323,11 @@ impl Cache {
         let span=(PAGE_SIZE<<self.plan.level) as f32;
         let near=PixelRect::new((x-span).max(0.) as u32,(y-span).max(0.) as u32,(x+span).max(0.) as u32+1,(y+span).max(0.) as u32+1).intersect(self.plan.bounds);
         let tiled=self.tiled(r,packet,scene,&root);
-        let inside:BTreeSet<SourceTarget>=self.pivot_halves().iter().flat_map(|node|node.reads().0).collect();
+        let inside:BTreeSet<SourceTarget>=self.pivot_half_nodes().into_iter().flatten().flat_map(|node|node.reads().0).collect();
         for coordinate in pages::coordinates(near,self.plan.level) {
             let cell=pages::bounds(coordinate,self.plan.level,self.plan.extent);
             if self.pivot_missing(cell) {continue;}
-            for (id,request) in self.region_sources(scene,r,packet,cell,tiled) {
+            for (id,request) in self.region_sources_in(scene,r,packet,cell,tiled,true) {
                 if budget.source_pages(Class::Refinement)==0 || prepared.refusal.is_some() {return Ok(prepared);}
                 if inside.contains(&id) || self.source_ready(scene,r,id,&request) {continue;}
                 prepared=prepared.or(self.prepare_source(scene,r,packet,encoder,id,request,Class::Refinement,allowance,budget)?);
@@ -457,13 +457,18 @@ impl Cache {
                 }}
                 request.required=Damage::from_regions(unheld);
             }
-            let mut refusal=None;
+            let (mut refusal,mut prepared)=(None,false);
             if let Some(class)=class {
-                for (id,request) in wanted.iter().filter(|(id,request)|!self.source_ready(scene,r,*id,request)).cloned().collect::<Vec<_>>() {
+                let unready:Vec<_>={
+                    let mut pages=self.pages.lock().unwrap();
+                    wanted.iter().filter(|(id,request)|!Self::request_ready_locked(&mut pages,scene,r,*id,request)).cloned().collect()
+                };
+                prepared=!unready.is_empty();
+                for (id,request) in unready {
                     refusal=refusal.or(self.prepare_source(scene,r,packet,encoder,id,request,class,crate::frame_demand::Allowance::Fresh,budget)?.refusal);
                 }
             }
-            if !wanted.iter().all(|(id,request)|self.source_ready(scene,r,*id,request)) {waits.push((cell,refusal));continue;}
+            if (class.is_none() || prepared) && !self.sources_ready(scene,r,&wanted) {waits.push((cell,refusal));continue;}
             if let Some(class)=class.filter(|_|!claims.is_empty()) {
                 let Claimed {pages:acquired,refill:missing,inputs}=match self.claim(scene,r,packet,encoder,frame,target,class,claims,tiles)? {Ok(claim)=>claim,Err(refusal)=>{waits.push((cell,refusal));continue;}};
                 refill.extend(missing);

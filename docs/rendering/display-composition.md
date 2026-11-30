@@ -243,7 +243,11 @@ Retained windows are admitted again when their source requirements change.
 Presentation regeneration advances display damage independently of the artwork
 revision used by document previews; camera motion does not publish an artwork edit.
 An unchanged output is reusable only when all requested pages are valid or its
-direct placement is complete. An output that a deferred composition could not
+direct placement is complete. The renderer checks the image and its accuracy
+while holding the page store lock once, checking the full-precision page and
+overlapping coverage as needed. A pending publication waits, and a request can
+also defer after a write completes when the requested image is unavailable while
+another page already covers the area; a miss goes through normal preparation. An output that a deferred composition could not
 reuse stays unreusable until a later composition publishes. Allocated pixels survive deferred evaluation, but
 partial page coverage cannot replace the accepted display.
 
@@ -382,7 +386,10 @@ repaints the union of their damage, and the complete view once it is more than
 sixteen revisions behind. Native identity composition already
 contains exact pixels. Moving transform previews defer refinement until release.
 Each cache tracks exact validity alongside ordinary display validity; edits
-invalidate both through the same dependency regions. The first stroke on an empty
+invalidate both through the same dependency regions. Refinement scans the cell
+array and considers a new main cell only after it shows a current display image
+that still needs exact pixels, while previously admitted work resumes even when
+no new cell qualifies. The first stroke on an empty
 layer changes the expression tree but retains untouched output pages when the
 layer metadata is unchanged and sparse damage bounds the edit. Changes to layer
 settings still invalidate the complete affected graph. Navigation retains exact

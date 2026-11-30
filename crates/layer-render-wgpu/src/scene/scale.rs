@@ -505,6 +505,8 @@ pub(super) fn waiting_on(scene: &Scene, r: &WgpuRasterizer, declarations: u64, e
 fn outgrown(r: &WgpuRasterizer, class: Class) -> crate::residency::Blocked { r.scene_tiers.display.wanting(class, 0) }
 
 pub(super) fn bounded(scene: SceneView<'_>) -> bool {
+    #[cfg(test)]
+    crate::test_support::PassCounts { footprint_builds: 1, ..Default::default() }.record();
     !scene.order().iter().any(|handle| scene.visible(*handle) && scene.effect(*handle).is_some_and(|effect| effect.program.image_boundary()))
 }
 fn effect_radius(scene: SceneView<'_>, level: u32) -> Option<u32> {
@@ -535,18 +537,28 @@ fn overview_plan(plan: display_mips::Plan) -> display_mips::Plan {
     display_mips::Plan::at(plan.extent, display_mips::Plan::new(plan.extent).unwrap().level.max(plan.level + 1))
 }
 
+fn target_eligible(r: &WgpuRasterizer, packet: FramePacket<'_>, handle: OccurrenceHandle, target: SourceTarget) -> bool {
+    #[cfg(test)]
+    crate::test_support::PassCounts { source_target_visits: 1, ..Default::default() }.record();
+    let scene = packet.scene;
+    let Some(occurrence) = scene.occurrence(handle) else { return false; };
+    let visible = scene.visible(handle);
+    match target {
+        SourceTarget::Paint(_) => visible && occurrence.is_artwork() && occurrence.kind() == LayerKind::Paint
+            && (stack::has_content(r, scene, handle) || scene.paint_source(handle).is_some_and(|paint| !paint.raster.is_empty() || !paint.operations.is_empty())
+                || packet.dab_batches.iter().any(|batch| batch.target == target)
+                || r.native_color_coordinates(target).next().is_some()),
+        SourceTarget::Coverage(_) => scene.mask(handle).is_some_and(|(mask, _)| mask.enabled && (packet.inspect_mask == Some(handle) || visible)),
+        SourceTarget::Selection(_) => false,
+    }
+}
+
 fn targets<'r, 'p: 'r>(r: &'r WgpuRasterizer, packet: FramePacket<'p>) -> impl Iterator<Item = (OccurrenceHandle, SourceTarget)> + 'r {
     packet.scene.order().iter().copied().flat_map(move |handle| {
         let scene = packet.scene;
-        let occurrence = scene.occurrence(handle).unwrap();
-        let visible = scene.visible(handle);
-        let target = scene.source_target(handle);
-        let paint = target.filter(|_| visible && occurrence.is_artwork() && occurrence.kind() == LayerKind::Paint
-            && (stack::has_content(r, scene, handle) || scene.paint_source(handle).is_some_and(|paint| !paint.raster.is_empty() || !paint.operations.is_empty())
-                || packet.dab_batches.iter().any(|batch| Some(batch.target) == target)
-                || target.is_some_and(|target| r.native_color_coordinates(target).next().is_some())));
-        let mask = scene.mask(handle).filter(|(mask, _)| mask.enabled && (packet.inspect_mask == Some(handle) || visible))
-            .map(|(mask, _)| SourceTarget::Coverage(mask.source));
+        let paint = scene.source_target(handle).filter(|&target| target_eligible(r, packet, handle, target));
+        let mask = scene.mask(handle).map(|(mask, _)| SourceTarget::Coverage(mask.source))
+            .filter(|&target| target_eligible(r, packet, handle, target));
         paint.into_iter().chain(mask).map(move |target| (handle, target))
     })
 }
@@ -1199,7 +1211,7 @@ impl Cache {
                 if !budget.fits(class(region),!accepted.is_empty(),object_cache::PASS_TAPS) {break;}
                 let requests=self.region_sources(scene,r,packet,region,tiled);
                 let streaming=self.streaming(region)?;
-                if !streaming && !requests.iter().all(|(id,request)|self.source_ready(scene,r,*id,request)) {
+                if !streaming && !self.sources_ready(scene,r,&requests) {
                     if let Some(wait)=&producing {blocks.push((region,Option::clone(wait)));continue;}
                     if budget.source_pages(class(region))==0 {blocks.push((region,None));continue;}
                 }
@@ -1426,7 +1438,7 @@ impl Cache {
             if !streaming && pivot.is_none() {continue;}
             let allowance=if pivot==Some(crate::frame_demand::Allowance::Fresh) {self.cell_allowance(r,region)}else {crate::frame_demand::Allowance::Spent};
             let requests=self.region_sources(scene,r,packet,region,tiled);
-            if !streaming && !requests.iter().all(|(id,request)|self.source_ready(scene,r,*id,request)) {
+            if !streaming && !self.sources_ready(scene,r,&requests) {
                 if let Some(wait)=&producing {built.blocks.push((region,Option::clone(wait)));continue;}
                 if budget.source_pages(class)==0 {built.deferred=true;break;}
             }

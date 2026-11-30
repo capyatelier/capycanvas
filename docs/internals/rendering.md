@@ -301,7 +301,14 @@ on a 4K screen, the display presents the next coarser level that fits.
 
 Below 100% the settled display reduces each layer to the view's level and
 composes there, and the working layer's below and above halves are composed the
-same way, so Undo, Fit and strokes do no full-resolution composition. Exact
+same way, so Undo, Fit and strokes do no full-resolution composition. For a
+bounded, effect-free whole view, the graph remembers which paint and mask
+occurrences lie outside the retained layers above and below the working layer.
+If a required half is missing, the working-layer readiness check returns no
+source requests. With the halves ready, it checks only those saved candidates
+for a supported whole view—verifying page residency, visibility and source
+readiness again on use—and falls back to the ordinary source walk for a smaller
+region or an unsupported graph. Exact
 composition at full resolution is for views at 100% and above and for exact
 queries: export, colour samples, filters, retouch references, fills and
 thumbnails (`an_undo_at_fit_composes_no_level_zero_cell_and_shows_its_whole_picture_once`).

@@ -220,6 +220,7 @@ pub(super) struct Graph {
     pub root: Option<Node>,
     pub content: Option<Node>,
     pub parts: Option<Parts>,
+    pub pivot_candidates: Option<Vec<(OccurrenceHandle, SourceTarget)>>,
     pub motion: Option<[Node; 2]>,
     pub prepared: Option<[Node; 2]>,
     cached: HashSet<Node>,
@@ -235,7 +236,7 @@ impl Graph {
     pub fn objects(&self)->&object_spatial::SpatialIndex {&self.objects}
     pub fn blend_space(&self)->layer_core::BlendSpace {self.blend_space}
     pub fn without_pixels(&self) -> Self {
-        Self { root: self.root.clone(), content:self.content.clone(), parts: self.parts.as_ref().map(|parts|Parts {nodes:parts.nodes.clone(),scopes:parts.scopes.clone()}), motion: None, prepared: None, cached: HashSet::new(), interned: self.interned.clone(), effects: self.effects.clone(),
+        Self { root: self.root.clone(), content:self.content.clone(), parts: self.parts.as_ref().map(|parts|Parts {nodes:parts.nodes.clone(),scopes:parts.scopes.clone()}), pivot_candidates: None, motion: None, prepared: None, cached: HashSet::new(), interned: self.interned.clone(), effects: self.effects.clone(),
             revision: self.revision, blend_space: self.blend_space, objects:self.objects.clone(), active: self.active, inputs: None }
     }
     pub fn prepare(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, sources: &Sources, plan: display_mips::Plan, _held: bool) -> Result<(), GpuRasterError> {
@@ -292,6 +293,21 @@ impl Graph {
         self.content = content;
         self.root = Some(root);
         self.parts = parts.filter(|_| !super::refinement::objects_or_vectors(packet.scene));
+        self.pivot_candidates = self.parts.as_ref().and_then(|parts| {
+            let (reduced, effects) = self.root.as_ref()?.reads();
+            if !effects.is_empty() || !super::bounded(packet.scene) || super::effect_radius(packet.scene, plan.level) != Some(0) {
+                return None;
+            }
+            let inside: BTreeSet<SourceTarget> = [&parts.nodes[0], &parts.nodes[2]].into_iter()
+                .filter(|node| self.cached.contains(*node) && !Expression::is_clear(node))
+                .flat_map(|node| node.reads().0).collect();
+            Some(packet.scene.order().iter().copied().flat_map(|handle| {
+                let paint = packet.scene.source_target(handle).filter(|id| reduced.contains(id) && !inside.contains(id));
+                let mask = packet.scene.mask(handle).map(|(mask, _)| SourceTarget::Coverage(mask.source))
+                    .filter(|id| reduced.contains(id) && !inside.contains(id));
+                paint.into_iter().chain(mask).map(move |id| (handle, id))
+            }).collect())
+        });
         self.inputs = Some(inputs);
         Ok(())
     }
@@ -455,14 +471,8 @@ impl Evaluator<'_> {
         let mut key=self.cache.page_key(node.clone(),region);
         let exact_at_view=super::refinement::exact_at_view_level(self.packet.scene,self.cache.plan.level);
         let presented=super::refinement::presented_accuracy(self.r,self.packet.scene,self.cache.plan.level,self.preview,self.cache.approximates(self.r,self.packet));
-        let cached={
-            let mut store=self.cache.pages.lock().unwrap();
-            store.get(&key,region,pages::Accuracy::Display,required_input_level,self.class).or_else(||store.get(&key,region,pages::Accuracy::Exact,0,self.class)).map(|image| {
-                let exact=store.get(&key,region,pages::Accuracy::Exact,required_input_level,self.class).is_some();(image,exact)
-            })
-        };
-        if let Some((image,exact))=cached.filter(|(_,exact)|*exact || presented==pages::Accuracy::Display) {
-            if key.level==self.cache.plan.level && !key.plan().bounds.intersect(self.cache.plan.bounds).is_empty() && self.cache.shows(&key.expression) {self.cache.pages.lock().unwrap().set_visible(&key);}
+        let mark_visible=key.level==self.cache.plan.level && !key.plan().bounds.intersect(self.cache.plan.bounds).is_empty() && self.cache.shows(&key.expression);
+        if let Some((image,exact))=self.cache.pages.lock().unwrap().get_with_accuracy(&key,region,required_input_level,presented,self.class,mark_visible) {
             self.approximate|=!exact;
             self.unit.reads.push(image.clone());
             return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));

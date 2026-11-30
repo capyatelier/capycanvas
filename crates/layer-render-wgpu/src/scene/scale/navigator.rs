@@ -1676,7 +1676,7 @@ mod tests {
                 scene.begin_frame();scene.scale_sources.prepare(r,frame_a,&[]);
                 super::super::tests::prepare_fixture_frame(r,frame_a,&scene);nav_cache.prepare_graph(r,frame_a,&scene).unwrap();
                 let reqs=nav_cache.region_sources(&scene,r,frame_a,cell_a,true);
-                if !reqs.iter().all(|(id,req)|nav_cache.source_ready(&scene,r,*id,req)) {
+                if !nav_cache.sources_ready(&scene,r,&reqs) {
                     let node=nav_cache.graph.content.clone().unwrap_or_else(||nav_cache.graph.root.clone().unwrap());
                     let handle=nav_cache.accept_parent(&mut scene,r,frame_a,cell_a,&reqs,0,true,std::slice::from_ref(&node),Root::Window,false,Class::Navigator,Class::Prefetch,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap().unwrap();
                     let streamed=nav_cache.stream_sources(&mut scene,r,frame_a,&mut encoder,&handle,&reqs,Class::Navigator,&mut work,None).unwrap();
@@ -1695,7 +1695,7 @@ mod tests {
             scene.begin_frame();scene.scale_sources.prepare(r,frame_a,&[]);
             super::super::tests::prepare_fixture_frame(r,frame_a,&scene);nav_cache.prepare_graph(r,frame_a,&scene).unwrap();
             let reqs_a=nav_cache.region_sources(&scene,r,frame_a,cell_a,true);
-            assert!(reqs_a.iter().all(|(id,req)|nav_cache.source_ready(&scene,r,*id,req)),"cell A inputs must be resident before pausing projection");
+            assert!(nav_cache.sources_ready(&scene,r,&reqs_a),"cell A inputs must be resident before pausing projection");
             let outcome=nav_cache.render_graph(&mut scene,r,frame_a,&mut Encoding {encoder:&mut encoder,commands:&mut commands,retained:0,budget:&mut work},Destination::Navigator);
             assert!(matches!(outcome,Err(GpuRasterError::NotReady)),"expected paused projection NotReady, got {outcome:?}");
             scene.scale_commands=Some(commands);r.navigator.cache=Some(nav_cache);r.scene=Some(scene);

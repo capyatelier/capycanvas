@@ -453,12 +453,15 @@ impl Recorded {
     fn matches(&self,frame:&SignatureFrame,required_input_level:u32)->bool {self.matches_as(frame,&self.key.expression,required_input_level)}
     fn matches_as(&self,frame:&SignatureFrame,expression:&graph::Node,required_input_level:u32)->bool {
         if self.input_level>required_input_level {return false;}
-        let key=Key {expression:expression.clone(),..self.key.clone()};
-        frame.expected_key(&key,self.region,self.input_level)
+        let owned;
+        let key=if *expression==self.key.expression {&self.key}else {owned=Key {expression:expression.clone(),..self.key.clone()};&owned};
+        frame.expected_key(key,self.region,self.input_level)
             .is_ok_and(|expected|self.version.authored()==expected.authored() && self.version.matches(&expected)==Some(true))
     }
 }
 fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32)->bool {
+    if area.is_empty() {return false;}
+    if let [recorded]=records {return recorded.written.intersect(area)==area && recorded.matches(frame,required_input_level);}
     let mut missing=vec![area];
     for recorded in records {
         if recorded.written.intersect(area).is_empty() {continue;}
@@ -467,15 +470,17 @@ fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,req
     }
     missing.is_empty()
 }
+fn record_authored_matches(recorded:&Recorded,frame:&SignatureFrame,authored:layer_core::raster::ContentStamp)->bool {
+    recorded.authored==authored || frame.authored_revision(&recorded.key.expression).ok()==Some(authored)
+        && frame.expected_key(&recorded.key,recorded.region,recorded.input_level).is_ok_and(|expected|recorded.version.authored()==expected.authored())
+}
 fn authored_matches(records:&[Recorded],frame:&SignatureFrame,authored:layer_core::raster::ContentStamp,area:PixelRect)->bool {
+    if area.is_empty() {return false;}
+    if let [recorded]=records {return recorded.written.intersect(area)==area && record_authored_matches(recorded,frame,authored);}
     let mut missing=vec![area];
     for recorded in records {
         if recorded.written.intersect(area).is_empty() {continue;}
-        if recorded.authored!=authored {
-            if frame.authored_revision(&recorded.key.expression).ok()!=Some(authored) {return false;}
-            let Ok(expected)=frame.expected_key(&recorded.key,recorded.region,recorded.input_level) else {return false;};
-            if recorded.version.authored()!=expected.authored() {return false;}
-        }
+        if !record_authored_matches(recorded,frame,authored) {return false;}
         missing=missing.into_iter().flat_map(|part|part.subtract(recorded.written)).filter(|part|!part.is_empty()).collect();
     }
     missing.is_empty()
@@ -555,11 +560,22 @@ impl Page {
     fn pinned(&self)->bool {self.pin.strong_count()!=0}
     fn unwanted(&self)->bool {self.coverage.written.is_empty() && !self.pinned()}
     fn matches(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->bool {
-        if area.intersect(self.image.plan.bounds)!=area || !self.coverage.covers(area) {return false;}
+        if area.intersect(self.image.plan.bounds)!=area {return false;}
         let Some(frame)=frame else {return false;};
-        coordinates(area,self.coverage.written.level).all(|coordinate| {
-            let cell=bounds(coordinate,self.coverage.written.level,self.image.plan.extent).intersect(area);
-            self.versions.get(&coordinate).filter(|recorded|recorded.written.intersect(cell)==cell).is_some_and(|recorded|recorded.matches(frame,required_input_level))
+        if area.is_empty() {return true;}
+        let level=self.coverage.written.level;let span=PAGE_SIZE<<level;
+        let min=[area.min_x()/span,area.min_y()/span];
+        let max=[(area.max_x()-1)/span,(area.max_y()-1)/span];
+        if min==max {
+            if !self.coverage.valid(&min) {return false;}
+            return self.versions.get(&min).filter(|recorded|recorded.written.intersect(area)==area)
+                .is_some_and(|recorded|recorded.matches(frame,required_input_level));
+        }
+        coordinates(area,level).all(|coordinate| {
+            if !self.coverage.valid(&coordinate) {return false;}
+            let cell=bounds(coordinate,level,self.image.plan.extent).intersect(area);
+            self.versions.get(&coordinate).filter(|recorded|recorded.written.intersect(cell)==cell)
+                .is_some_and(|recorded|recorded.matches(frame,required_input_level))
         })
     }
 }
@@ -986,21 +1002,55 @@ impl Store {
         let held=page.hold(&self.pinned);self.victims.touch(&page);self.pages.insert(key,page);self.victims.compact(&self.pages);
         held
     }
+    fn exact_fallback(&self,key:&Key,area:PixelRect,accuracy:Accuracy)->bool {
+        accuracy==Accuracy::Exact && key.format!=wgpu::TextureFormat::Rgba32Float
+            && !self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area))
+    }
     pub(super) fn has(&self,key:&Key,area:PixelRect,accuracy:Accuracy,required_input_level:u32)->bool {
-        let exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};
-        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area)) {&exact}else{key};
+        let exact;
+        let key=if self.exact_fallback(key,area,accuracy) {exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};&exact}else {key};
         self.pages.get(key).is_some_and(|page|page.matches(self.expected.as_deref(),area,required_input_level)
             && (accuracy==Accuracy::Display || page.coverage.exact.covers(area)))
+    }
+    pub(super) fn has_display_or_exact(&self,key:&mut Key,area:PixelRect,required_input_level:u32)->bool {
+        let expected=self.expected.as_deref();
+        if let Some(page)=self.pages.get(key) {
+            if page.matches(expected,area,required_input_level) {return true;}
+            if page.coverage.exact.covers(area) {return false;}
+        }
+        let saved=key.format;
+        if saved==wgpu::TextureFormat::Rgba32Float {return false;}
+        key.format=wgpu::TextureFormat::Rgba32Float;
+        let hit=self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area) && page.matches(expected,area,0));
+        key.format=saved;
+        hit
     }
     pub(super) fn get(&mut self,key:&Key,area:PixelRect,accuracy:Accuracy,required_input_level:u32,class:Class)->Option<Held> {
         #[cfg(test)]
         crate::test_support::PassCounts {store_gets:1,..Default::default()}.record();
-        let exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};
-        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area)) {&exact}else{key};
+        let exact;
+        let key=if self.exact_fallback(key,area,accuracy) {exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};&exact}else {key};
         let page=self.pages.get_mut(key)?;
         if !page.matches(self.expected.as_deref(),area,required_input_level)
             || accuracy==Accuracy::Exact && !page.coverage.exact.covers(area) {return None;}
         self.victims.used(&mut self.clock,page,class);let held=page.hold(&self.pinned);self.victims.compact(&self.pages);Some(held)
+    }
+    pub(super) fn get_with_accuracy(&mut self,key:&Key,region:PixelRect,required_input_level:u32,presented:Accuracy,class:Class,mark_visible:bool)->Option<(Held,bool)> {
+        #[cfg(test)]
+        crate::test_support::PassCounts {store_gets:1,..Default::default()}.record();
+        let hit=if let Some(page)=self.pages.get_mut(key).filter(|page|page.matches(self.expected.as_deref(),region,required_input_level)) {
+            self.victims.used(&mut self.clock,page,class);
+            let image=page.hold(&self.pinned);
+            let exact=page.coverage.exact.covers(region) || key.format!=wgpu::TextureFormat::Rgba32Float
+                && self.get(&Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()},region,Accuracy::Exact,required_input_level,class).is_some();
+            self.victims.compact(&self.pages);
+            Some((image,exact))
+        } else {
+            self.get(key,region,Accuracy::Exact,0,class).map(|image|(image,true))
+        };
+        let (image,exact)=hit.filter(|(_,exact)|*exact || presented==Accuracy::Display)?;
+        if mark_visible {self.set_visible(key);}
+        Some((image,exact))
     }
     fn presented(&mut self,key:&Key,area:PixelRect,class:Class)->Option<Held> {
         let page=self.pages.get_mut(key)?;
@@ -1230,9 +1280,8 @@ impl Store {
         }
         for (window,victim) in pinned {self.victims.windows.entry(window).or_default().heap.push(victim);}
     }
-    pub(super) fn refinement_frontier(&mut self,key:&Key,pages:&mut Vec<Key>) {
-        if self.get(key,key.plan().bounds,Accuracy::Exact,0,Class::Refinement).is_some() {return;}
-        if !pages.contains(key) {pages.push(key.clone());}
+    pub(super) fn needs_exact_refinement(&mut self,key:&Key)->bool {
+        self.get(key,key.plan().bounds,Accuracy::Exact,0,Class::Refinement).is_none()
     }
     pub(super) fn reduction(&mut self,key:&Key,required_input_level:u32,class:Class)->Option<(Vec<(Key,Held)>,Accuracy)> {
         if key.level==0 {return None;}
@@ -1683,6 +1732,7 @@ impl Pairing {
 #[derive(Default)]
 pub(super) struct Cells {cells:Vec<Cell>,template:Option<Key>,input_level:u32,position:u64,frames:u64,unconfirmed:Vec<(submission::Submission,usize,Option<Shown>)>,unconfirmed_reductions:Vec<(submission::Submission,usize)>}
 impl Cells {
+    pub(super) fn is_refused(&self,index:usize,r:&WgpuRasterizer)->bool {self.cells.get(index).is_some_and(|cell|cell.refused(r))}
     fn index(plan:display_mips::Plan,coordinate:[u32;2])->usize {
         let side=1<<plan.level;
         let [x,y]=[plan.bounds.min_x()/side/PAGE_SIZE,plan.bounds.min_y()/side/PAGE_SIZE];
@@ -1696,7 +1746,9 @@ impl Cells {
     fn sync(&mut self,store:&mut Store,template:&Key,plan:display_mips::Plan,input_level:u32) {
         store.confirm();
         let count=coordinates(plan.bounds,plan.level).count();
-        let regrouped=self.template.as_ref().filter(|held|Key {expression:template.expression.clone(),..(*held).clone()}==*template).map(|held|held.expression!=template.expression);
+        let regrouped=self.template.as_ref().filter(|held|held.source==template.source && held.extent==template.extent && held.color==template.color
+            && held.blend_space==template.blend_space && held.level==template.level && held.coordinate==template.coordinate && held.format==template.format)
+            .map(|held|held.expression!=template.expression);
         let same=self.cells.len()==count && regrouped.is_some() && self.input_level==input_level;
         match store.changes.since(self.position).filter(|_|same) {
             None=> {
@@ -1728,7 +1780,8 @@ impl Cells {
             if submission.discarded() && let Some(cell)=self.cells.get_mut(*index) {cell.reduced=false;}
         }
         self.unconfirmed_reductions.retain(|(submission,..)|submission.pending());
-        self.template=Some(template.clone());self.input_level=input_level;self.position=store.changes.end();self.frames=store.frames;
+        if self.template.as_ref()!=Some(template) {self.template=Some(template.clone());}
+        self.input_level=input_level;self.position=store.changes.end();self.frames=store.frames;
     }
     pub(super) fn derivations(&self,plan:display_mips::Plan,changed:PixelRect)->PixelRect {
         self.cells.iter().zip(coordinates(plan.bounds,plan.level))
@@ -1894,11 +1947,12 @@ impl Cache {
         let frame=store.expected().cloned().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?;
         selection.transition=self.pixels.committed_root().is_some_and(|root|root.authored()!=frame.authored_revision(&template.expression).ok());
         let (plan,input_level)=(self.plan,self.required_input_level());
+        let mut key=template.clone();
         for (index,coordinate) in coordinates(plan.bounds,plan.level).enumerate() {
             if !cells.cells[index].due(exact) {continue;}
             let region=bounds(coordinate,plan.level,plan.extent);
             let hold=(!region.intersect(visible).is_empty()).then_some(index);
-            let key=Key {coordinate,..template.clone()};
+            key.coordinate=coordinate;
             let expected=frame.expected_key(&key,region,input_level);
             if let Ok(expected)=&expected {cells.cells[index].select(expected);}
             if cells.cells[index].refused(r) {selection.held=selection.held.or(hold);continue;}
@@ -2056,6 +2110,15 @@ impl Cache {
         cells.sync(&mut store,&template,self.plan,self.required_input_level());
         Some((store,cells,template))
     }
+    pub(super) fn lock_cells_and_store(&self)->(std::sync::MutexGuard<'_,Cells>,Locked<'_>) {
+        let (store,cells)=lock_cells(&self.cells,&self.pages);(cells,store)
+    }
+    pub(super) fn exact_refinement_coordinates(&self)->Vec<[u32;2]> {
+        let Some((_store,cells,_))=self.cells() else {return Vec::new();};
+        cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level))
+            .filter(|(cell,_)|cell.due(true) && cell.parked_by(Class::Refinement))
+            .map(|(_,coordinate)|coordinate).collect()
+    }
     #[cfg(test)]
     pub(crate) fn has_exact_window(&self)->bool {
         self.window_coverage_snapshot().ready(self.plan.bounds,Accuracy::Exact)
@@ -2135,6 +2198,7 @@ impl Cache {
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn awaits_compose(&self,region:PixelRect)->bool {
         let cells=self.cells.lock().unwrap();
         Cells::reached(self.plan,region).into_iter().filter_map(|index|cells.cells.get(index)).any(|cell|cell.pending() && !cell.parked_by(Class::Refinement))
@@ -2549,7 +2613,7 @@ pub(super) mod query_tests {
         }
     }
 
-    fn settled_view(document:&layer_core::Document)->(WgpuRasterizer,FramePacket<'_>) {
+    pub(super) fn settled_view(document:&layer_core::Document)->(WgpuRasterizer,FramePacket<'_>) {
         let extent=document.composition().size;
         let mut frame=packet(document.scene(),extent);frame.composite_all=false;
         frame.view.width_px=extent[0];frame.view.height_px=extent[1];frame.view.document_to_surface=[1.,0.,0.,1.,0.,0.];
@@ -2576,7 +2640,7 @@ pub(super) mod query_tests {
         key
     }
     fn quiet(cell:&Cell)->bool {!cell.queued && cell.current && cell.shown.is_some()}
-    fn table(cache:&Cache)->std::sync::MutexGuard<'_,Cells> {
+    pub(super) fn table(cache:&Cache)->std::sync::MutexGuard<'_,Cells> {
         let template=cache.page_key(cache.graph.root.clone().unwrap(),cache.plan.bounds);
         let mut cells=cache.cells.lock().unwrap();
         cells.sync(&mut cache.pages.lock().unwrap(),&template,cache.plan,cache.required_input_level());
@@ -4623,6 +4687,8 @@ impl Store {
             if key.source==Some(id) && key.level==level {inputs.retain(|input|area.intersect(input.region).is_empty());}
         }
     }
+    #[cfg(test)]
+    pub(super) fn page_used(&self,key:&Key)->Option<u64> {self.pages.get(key).map(|page|page.used)}
     pub(super) fn retained_pages(&self) -> Vec<RetainedPage> {
         self.pages.iter().filter(|(_,page)|page.coverage.written.is_empty() || page.coverage.valid_written().next().is_some())
             .map(|(key,page)|RetainedPage {key:key.clone(),texture:page.image.texture.clone(),
@@ -5040,5 +5106,205 @@ mod fit_return_tests {
         }
         let missing=fit_keys.iter().filter(|key|!store.pages.contains_key(key)).count();
         assert_eq!(missing,0,"returning to Fit rebuilds {missing} of {} pages the pan pushed out",fit_keys.len());
+    }
+}
+
+#[cfg(test)]
+mod stage2_tests {
+    use super::*;
+
+    #[test]
+    fn store_get_with_accuracy_preserves_three_outcomes_retention_and_empty_areas() {
+        let extent=[PAGE_SIZE;2];
+        let mut document=super::super::tests::document_at(extent);
+        let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let initial_frame=Arc::new(SignatureFrame::from_scene(crate::test_support::packet(document.scene(),extent),Declared::default()).unwrap());
+        let mut store=Store::default();
+        store.set_expected(initial_frame.clone());
+        let expression=Arc::new(graph::Expression::Color([1f32.to_bits();4]));
+        let key_16f=Key {source:None,expression:expression.clone(),extent,color:r.document_color(),blend_space:layer_core::BlendSpace::Linear,
+            level:0,coordinate:[0,0],format:wgpu::TextureFormat::Rgba16Float};
+        let key_32f=Key {format:wgpu::TextureFormat::Rgba32Float,..key_16f.clone()};
+        let area=key_16f.plan().bounds;
+        let commit_page=|r:&mut WgpuRasterizer,store:&mut Store,key:&Key,accuracy:Accuracy| {
+            let _held=store.claim(r,key.clone(),u64::MAX,WindowId::default(),Class::Visible).unwrap();
+            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+            let write=store.prepare_write(key.clone(),area,accuracy,0).unwrap();
+            store.commit(write,1,&mut encoder);
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);
+            crate::test_support::complete(r);
+        };
+
+        commit_page(&mut r,&mut store,&key_32f,Accuracy::Display);
+        assert!(store.get_with_accuracy(&key_16f,area,0,Accuracy::Display,Class::Visible,false).is_none(),
+            "32F Display-only match with 16F absent must miss");
+        assert!(store.get_with_accuracy(&key_16f,area,0,Accuracy::Exact,Class::Visible,false).is_none(),
+            "32F Display-only match requested as Exact must miss");
+
+        commit_page(&mut r,&mut store,&key_32f,Accuracy::Exact);
+        commit_page(&mut r,&mut store,&key_16f,Accuracy::Display);
+        store.set_optional(&key_16f);
+        let dummy=Key {expression:Arc::new(graph::Expression::Color([0;4])),..key_16f.clone()};
+        drop(store.claim(&r,dummy,u64::MAX,WindowId::default(),Class::Visible).unwrap());
+        let used_16f=store.pages[&key_16f].used;
+        let used_32f=store.pages[&key_32f].used;
+        match store.get_with_accuracy(&key_16f,area,0,Accuracy::Exact,Class::Visible,true) {
+            Some((image,exact))=>{
+                assert!(exact);
+                assert_eq!(image.texture.format(),wgpu::TextureFormat::Rgba16Float);
+            },
+            None=>panic!("expected two-format Hit"),
+        }
+        assert!(store.pages[&key_16f].used>used_16f,"16F page retention clock must advance");
+        assert!(store.pages[&key_32f].used>used_32f,"32F exact page retention clock must advance");
+        assert!(!store.pages[&key_16f].optional,"mark_visible clears optional on bound working key");
+
+        let recorded=store.pages[&key_32f].versions[&[0,0]].clone();
+        let authored=initial_frame.authored_revision(&key_32f.expression).unwrap();
+        assert!(!recorded_matches(std::slice::from_ref(&recorded),&initial_frame,PixelRect::EMPTY,0));
+        assert!(!authored_matches(std::slice::from_ref(&recorded),&initial_frame,authored,PixelRect::EMPTY));
+        assert!(store.pages[&key_32f].matches(Some(&initial_frame),PixelRect::EMPTY,0));
+        assert!(!store.pages[&key_32f].matches(None,PixelRect::EMPTY,0));
+
+        let target=document.working.target.unwrap();
+        let paint_expression=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent,outside:0});
+        let p16=Key {expression:paint_expression.clone(),..key_16f.clone()};
+        let p32=Key {format:wgpu::TextureFormat::Rgba32Float,..p16.clone()};
+        commit_page(&mut r,&mut store,&p16,Accuracy::Exact);
+        match store.get_with_accuracy(&p16,area,0,Accuracy::Exact,Class::Visible,false) {
+            Some((image,exact))=>{
+                assert!(exact);
+                assert_eq!(image.texture.format(),wgpu::TextureFormat::Rgba16Float);
+            },
+            None=>panic!("working-format Exact must hit directly"),
+        }
+        let SourceTarget::Paint(handle)=target else {unreachable!()};
+        document.artwork.paint.get_mut(handle).unwrap().base=Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent,|_,_|[9,99,199,255]).into()));
+        let next_frame=Arc::new(SignatureFrame::from_scene(crate::test_support::packet(document.scene(),extent),Declared::default()).unwrap());
+        store.set_expected(next_frame);
+        commit_page(&mut r,&mut store,&p32,Accuracy::Exact);
+        assert!(store.get_with_accuracy(&p16,area,0,Accuracy::Exact,Class::Visible,false).is_none(),
+            "stale working-format exact retains working-format selection and misses when 32F matches");
+    }
+
+    #[test]
+    fn cell_local_bits_preserve_waiting_sleep_sync_and_stale_predicates() {
+        let extent=[1024,512];
+        let document=super::super::tests::document_at(extent);
+        let (mut r,frame)=query_tests::settled_view(&document);
+        let cache=r.scale_display.as_ref().unwrap();
+        let cell_area=|coord:[u32;2]|bounds(coord,cache.plan.level,extent);
+        let idx=|coord:[u32;2]|Cells::index(cache.plan,coord);
+
+        let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+        let key0=cache.page_key(cache.graph.root.clone().unwrap(),cell_area([0,0]));
+        let write0=cache.pages.lock().unwrap().prepare_write(key0,cell_area([0,0]),Accuracy::Display,cache.required_input_level()).unwrap();
+        cache.show(write0,encoder.submission());
+        r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
+
+        let schedule=crate::schedule::Schedule::default();
+        let group=schedule.want(1,1,Class::Visible,true,crate::schedule::Closure {bytes:0,seats:0,seat:0},0);
+        let waiter=schedule.waiter(&group).expect("unsettled waiter");
+        let lease=r.scene_tiers.display.heap().lease(&Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        cache.sleep(cell_area([0,0]),vec![(lease,Some(waiter))]);
+        assert!(!query_tests::table(cache).cells[idx([0,0])].queued);
+        assert!(cache.exact_refinement_coordinates().contains(&[0,0]),"sleeping Display-shown cell stays an Exact candidate");
+        assert_eq!(cache.cells_demand(&r,true),None,"sleeping cell is observed live by cells_demand");
+        drop(group);
+        assert_eq!(cache.cells_demand(&r,true),Some(crate::frame_demand::Outstanding::Runnable));
+
+        let idx1=idx([1,0]);
+        {
+            let mut cells=query_tests::table(cache);
+            cells.cells[idx1].wait=Some(crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Declaration(r.raster_declarations())));
+            assert!(!cells.cells[idx1].due(false) && !cells.cells[idx1].due(true));
+        }
+        assert!(cache.waiting_cells(&r),"waiting_cells inspects naming independently of due predicates");
+        query_tests::table(cache).cells[idx1].wait=None;
+        assert!(!cache.waiting_cells(&r));
+
+        let idx2=idx([2,0]);
+        query_tests::table(cache).cells[idx2].queue();
+        assert!(cache.contact_cells().contains(&cell_area([2,0])));
+        assert!(!cache.stale_cells().contains(&cell_area([2,0])),"current keyed queued cell is excluded from stale_cells");
+        query_tests::table(cache).cells[idx2].invalidate();
+        assert!(cache.stale_cells().contains(&cell_area([2,0])));
+
+        let quiet=|cache:&Cache| {
+            let mut cells=query_tests::table(cache);
+            for cell in &mut cells.cells {
+                cell.queued=false;cell.current=true;
+                if let Some(shown)=&mut cell.shown {shown.exact=true;}
+            }
+            assert_eq!(cells.cells.iter().filter(|cell|cell.due(false) || cell.due(true)).count(),0);
+        };
+        cache.pages.lock().unwrap().changes.push(Change::Keys(0,DocRect::from(cell_area([3,0])),None));
+        assert!(query_tests::table(cache).cells[idx([3,0])].due(false));
+        quiet(cache);
+        cache.pages.lock().unwrap().changes.push(Change::Reset);
+        assert_eq!(query_tests::table(cache).cells.iter().filter(|cell|cell.due(false)).count(),8);
+        quiet(cache);
+        {
+            let mut store=cache.pages.lock().unwrap();
+            for _ in 0..=Changes::KEPT {store.changes.push(Change::Keys(1,DocRect::default(),None));}
+        }
+        assert_eq!(query_tests::table(cache).cells.iter().filter(|cell|cell.due(true)).count(),8);
+
+        quiet(cache);
+        let mut cache=r.scale_display.take().unwrap();
+        cache.pages=Pages::default();
+        let expected=Arc::new(SignatureFrame::from_scene(frame,Declared::default()).unwrap());
+        cache.pages.lock().unwrap().set_expected(expected);
+        assert_eq!(query_tests::table(&cache).cells.iter().filter(|cell|cell.due(true)).count(),8);
+        r.scale_display=Some(cache);
+    }
+
+    #[test]
+    fn dirtying_one_cell_checks_only_dirty_cell_keys_at_54_and_204_cells() {
+        let mut counts=Vec::new();
+        for (extent,zoom,expected_level,expected_cells) in [([4608,3072],0.5f32,1u32,54u64),([4352,3072],1.0f32,0u32,204u64)] {
+            let document=super::super::tests::document_at(extent);
+            let mut frame=crate::test_support::packet(document.scene(),extent);
+            frame.composite_all=false;
+            frame.view.width_px=(extent[0] as f32*zoom) as u32;
+            frame.view.height_px=(extent[1] as f32*zoom) as u32;
+            frame.view.document_to_surface=[zoom,0.,0.,zoom,0.,0.];
+            let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+            crate::test_support::submit_settled(&mut r,frame);
+            crate::test_support::complete(&r);
+            let cache=r.scale_display.as_ref().unwrap();
+            assert_eq!((cache.plan.level,cache.view_cells()),(expected_level,expected_cells));
+
+            let before=crate::test_support::PassCounts::snapshot();
+            let _=cache.select_cells(&r,cache.plan.bounds,Accuracy::Display,false,&|_|Class::Visible).unwrap();
+            let _=cache.select_cells(&r,cache.plan.bounds,Accuracy::Display,true,&|_|Class::Visible).unwrap();
+            assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).expected_keys,0,
+                "{expected_cells} cells: settled view runs zero expected_key lookups");
+
+            let cell0=bounds([0,0],expected_level,extent);
+            cache.pages.lock().unwrap().changes.push(Change::Keys(expected_level,DocRect::from(cell0),None));
+            assert_eq!(cache.contact_cells(),vec![cell0]);
+            assert_eq!(cache.stale_cells(),vec![cell0]);
+            let before=crate::test_support::PassCounts::snapshot();
+            let _=cache.select_cells(&r,cache.plan.bounds,Accuracy::Display,false,&|_|Class::Visible).unwrap();
+            let display_keys=crate::test_support::PassCounts::snapshot().delta(before).expected_keys;
+            assert_eq!(display_keys,2,"{expected_cells} cells: Display selection runs expected_key only for the 1 dirty cell");
+
+            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+            let key0=cache.page_key(cache.graph.root.clone().unwrap(),cell0);
+            let write0=cache.pages.lock().unwrap().prepare_write(key0,cell0,Accuracy::Display,cache.required_input_level()).unwrap();
+            cache.show(write0,encoder.submission());
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
+
+            assert_eq!(cache.exact_refinement_coordinates(),vec![[0,0]],"{expected_cells} cells: exact frontier contains only the 1 Display-shown cell");
+            evict_composite_pages(cache,&[cell0]);
+            let before=crate::test_support::PassCounts::snapshot();
+            let _=cache.select_cells(&r,cache.plan.bounds,Accuracy::Display,true,&|_|Class::Visible).unwrap();
+            let exact_keys=crate::test_support::PassCounts::snapshot().delta(before).expected_keys;
+            assert_eq!(exact_keys,2,"{expected_cells} cells: Exact selection runs expected_key only for the 1 due cell");
+            counts.push((display_keys,exact_keys));
+        }
+        assert_eq!(counts,vec![(2,2),(2,2)],"expected_key counts stay identical between 54 and 204 cells: {counts:?}");
     }
 }

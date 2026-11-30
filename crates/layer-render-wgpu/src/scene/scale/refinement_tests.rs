@@ -1188,11 +1188,17 @@ fn exact_refinement_keeps_its_source_until_the_consuming_submission() {
     let source=rgba8_source(extent,|_,_|[31,71,113,255]);
     crate::layer_tests::placement::set_source(&mut document,source.clone());
     let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
-    let view=layer_render::ViewState {width_px:64,height_px:64,document_to_surface:[0.25,0.,0.,0.25,0.,0.]};
+    let view=layer_render::ViewState {width_px:PAGE_SIZE,height_px:PAGE_SIZE,document_to_surface:[1.,0.,0.,1.,0.,0.]};
     let frame=FramePacket {view,..packet(document.scene(),extent)};
-    crate::test_support::submit_settled(&mut r,frame);
+    r.background_ready=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement=true;
+    submit_published(&mut r,frame);
+    r.background_ready.store(true,std::sync::atomic::Ordering::Release);
+    r.background_refinement=false;
     crate::test_support::complete(&r);
     let cache=r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level,0);
+    assert!(cache.shows_reduced(PixelRect::full(extent)) && !cache.awaits_compose(PixelRect::full(extent)));
     let key=cache.refinement_interest(cache.plan.level,PixelRect::full(extent)).key;
     let color=[31.,71.,113.].map(|channel|layer_core::color::srgb_decode(channel/255.));
     let expected=vec![[color[0],color[1],color[2],1.];key.plan().size.into_iter().product::<u32>() as usize];
@@ -1322,10 +1328,16 @@ fn edited_pivot_with_evicted_cells(doc:&mut Document,extent:[u32;2],pivot:Occurr
     settle_refinement(&mut r,doc,extent,"open");
     let index=doc.scene().order().iter().position(|&handle|handle==pivot).unwrap();
     paint_mut(doc,index).base=Some(layer_core::authored::PaintBase::new(rgba8_source(extent,|x,y|[(x%233) as u8,(y%229) as u8,40,200]).into()));
-    settle_refinement(&mut r,doc,extent,"edit");
+    r.background_ready=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement=true;
+    submit_published(&mut r,FramePacket {composite_all:false,..packet(doc.scene(),extent)});
+    r.background_ready.store(true,std::sync::atomic::Ordering::Release);
+    r.background_refinement=false;
     let cells:Vec<_>={let cache=r.scale_display.as_ref().unwrap();pages::coordinates(cache.plan.bounds,cache.plan.level).map(|coordinate|pages::bounds(coordinate,cache.plan.level,cache.plan.extent)).collect()};
-    assert!(cells.len()>=2 && r.scale_display.as_ref().unwrap().plan.level==0,"the fixture refines two cells at level 0");
-    evict_composite_pages(r.scale_display.as_ref().unwrap(),&cells);
+    let cache=r.scale_display.as_ref().unwrap();
+    assert!(cells.len()>=2 && cache.plan.level==0,"the fixture refines two cells at level 0");
+    assert!(cache.pivot_edited() && cells.iter().all(|cell|cache.shows_reduced(*cell) && !cache.awaits_compose(*cell)),"edited cells are Display-shown and owe Exact refinement");
+    evict_composite_pages(cache,&cells);
     (r,cells)
 }
 
@@ -1739,4 +1751,153 @@ fn a_pivot_cell_whose_exact_halves_are_current_but_not_held_stays_runnable() {
     pages::unproven_exact_page(cache,&cache.page_key(half,cell));
     assert!(cache.half_cells(cell).is_empty(),"the display half no longer holds the cell");
     assert_eq!(cache.outstanding(&r),Some(Outstanding::Runnable),"a cell whose exact halves are current waits for no name");
+}
+
+#[test]
+fn evicting_an_exact_cells_composite_triggers_zero_fresh_captures_while_a_due_cell_refines() {
+    let extent=[512,256];
+    let mut doc=document_at(extent);
+    let paint=primary_paint(&doc);
+    doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(
+        rgba8_source(extent,|x,y|[((x*3)%251) as u8,((y*5)%241) as u8,90,255]).into()));
+    let frame=FramePacket {composite_all:false,..packet(doc.scene(),extent)};
+    let mut exact=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    exact.test.reference=true;
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r,frame);
+    let cache=r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level,0);
+    assert!(cache.has_exact_window());
+
+    let dab=crate::tests::test_dab([384.,128.],[0.9,0.2,0.1,1.],1.);
+    let batch=dab_batch(doc.working.target.unwrap(),crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds());
+    let stroke=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame};
+    submit_published(&mut exact,stroke);
+    r.background_ready=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement=true;
+    submit_published(&mut r,stroke);
+    r.background_ready.store(true,std::sync::atomic::Ordering::Release);
+    r.background_refinement=false;
+    crate::test_support::complete(&r);
+
+    let cache=r.scale_display.as_ref().unwrap();
+    let [cell_a,cell_b]=[pages::bounds([0,0],0,extent),pages::bounds([1,0],0,extent)];
+    assert!(!cache.shows_reduced(cell_a),"cell A stays Exact");
+    assert!(cache.shows_reduced(cell_b) && !cache.awaits_compose(cell_b),"cell B is Display-shown and owes Exact");
+    evict_composite_pages(cache,&[cell_a,cell_b]);
+    r.metrics.frame_composited_pages.clear();
+    let mut composed=Vec::new();
+    for _ in 0..8 {
+        if r.scale_display.as_ref().unwrap().has_exact_window() {break;}
+        refine_frame(&mut r,frame,false);
+        composed.extend(r.metrics.frame_composited_pages.drain(..));
+    }
+    assert!(composed.contains(&(0,[1,0])),"due cell B must refine");
+    assert!(!composed.contains(&(0,[0,0])),"already-exact cell A must trigger zero fresh captures after composite eviction: {composed:?}");
+    assert_settled(&mut r,frame,&pixels(&exact,crate::test_support::document_texture(&exact)));
+}
+
+#[test]
+fn admitted_exact_stream_runs_first_even_with_zero_new_candidates() {
+    let extent=[512,256];
+    let mut doc=document_at(extent);
+    let paint=primary_paint(&doc);
+    doc.artwork.paint.get_mut(paint).unwrap().base=Some(layer_core::authored::PaintBase::new(
+        rgba8_source(extent,|x,y|[((x*7)%251) as u8,((y*11)%241) as u8,120,255]).into()));
+    let frame=FramePacket {composite_all:false,..packet(doc.scene(),extent)};
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    r.background_ready=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement=true;
+    submit_published(&mut r,frame);
+    r.background_ready.store(true,std::sync::atomic::Ordering::Release);
+    r.background_refinement=false;
+    crate::test_support::complete(&r);
+    evict_composite_pages(r.scale_display.as_ref().unwrap(),&[PixelRect::full(extent)]);
+
+    refine_frame(&mut r,frame,true);
+    let admitted:Vec<_>=r.scale_display.as_ref().unwrap().streamed_interests(frame.view).map(|interest|interest.key).collect();
+    assert!(!admitted.is_empty(),"spent refinement leaves an admitted level-0 stream");
+    let target_key=admitted[0].clone();
+
+    let cache=r.scale_display.as_ref().unwrap();
+    let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+    for coordinate in pages::coordinates(cache.plan.bounds,cache.plan.level) {
+        let area=pages::bounds(coordinate,cache.plan.level,extent);
+        let key=cache.page_key(cache.graph.root.clone().unwrap(),area);
+        let write=cache.pages.lock().unwrap().prepare_write(key,area,pages::Accuracy::Exact,cache.required_input_level()).unwrap();
+        cache.show(write,encoder.submission());
+    }
+    r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(&r);
+
+    let cache=r.scale_display.as_ref().unwrap();
+    assert!(cache.exact_refinement_coordinates().is_empty(),"zero new exact candidates remain");
+    assert!(!cache.pivot_edited());
+    assert!(cache.pages.lock().unwrap().get(&target_key,target_key.plan().bounds,pages::Accuracy::Exact,0,Class::Refinement).is_none());
+
+    refine_frame(&mut r,frame,false);
+    let cache=r.scale_display.as_ref().unwrap();
+    assert!(cache.pages.lock().unwrap().get(&target_key,target_key.plan().bounds,pages::Accuracy::Exact,0,Class::Refinement).is_some(),
+        "already-admitted stream must still run and commit when new candidate list is empty");
+    assert!(cache.streamed_interests(frame.view).all(|interest|interest.key!=target_key));
+}
+
+#[test]
+fn post_prepare_pivot_rechecks_readiness_live_after_preparation() {
+    let extent=[1024,512];
+    let mut doc=document_at(extent);
+    let below=translucent_layers(&mut doc,extent,18);
+    let top=paint_occurrence(&mut doc,"Top",Some(rgba8_source(extent,|x,y|[(y%251) as u8,90,(x%239) as u8,160])));
+    set_root_entries(&mut doc,std::iter::once(top).chain(below).collect());
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r,Some(top));
+    let mut frame=FramePacket {composite_all:false,..packet(doc.scene(),extent)};
+    frame.view.width_px=extent[0]/2;frame.view.height_px=extent[1]/2;frame.view.document_to_surface=[0.5,0.,0.,0.5,0.,0.];
+    crate::test_support::submit_settled(&mut r,frame);
+    let index=doc.scene().order().iter().position(|&handle|handle==top).unwrap();
+    paint_mut(&mut doc,index).base=Some(layer_core::authored::PaintBase::new(rgba8_source(extent,|x,y|[(x%233) as u8,(y%229) as u8,40,200]).into()));
+    let mut frame=FramePacket {composite_all:false,..packet(doc.scene(),extent)};
+    frame.view.width_px=extent[0]/2;frame.view.height_px=extent[1]/2;frame.view.document_to_surface=[0.5,0.,0.,0.5,0.,0.];
+    crate::test_support::submit_settled(&mut r,frame);
+    let cache=r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level,1);
+    assert!(!cache.pivot_missing(cache.plan.bounds));
+
+    let target=doc.scene().source_target(top).unwrap();
+    let request_key=|requests:Vec<(SourceTarget,SourceRequest)>|requests.into_iter()
+        .map(|(id,req)|(id,req.plan,req.required.regions,req.covered)).collect::<Vec<_>>();
+    let check_live=|r:&WgpuRasterizer,context:&str| {
+        let cache=r.scale_display.as_ref().unwrap();
+        let scene=r.scene.as_ref().unwrap();
+        let tiled=use_tiles(r,cache.plan,frame,Some(scene)) && !(cache.plan.level>0 && cache.graph.root.as_ref().unwrap().fused_transform(r));
+        let before=crate::test_support::PassCounts::snapshot();
+        let fast=cache.pivot_requests(scene,r,frame,cache.plan.bounds);
+        let counts=crate::test_support::PassCounts::snapshot().delta(before);
+        let mut half_keys=cache.pivot_half_keys();
+        let cold_missing=!half_keys.iter().all(Option::is_none)
+            && cache.pivot_missing_locked(&cache.pages.lock().unwrap(),&mut half_keys,cache.plan.bounds,cache.required_input_level());
+        let cold=if cold_missing {Vec::new()}else {cache.region_sources(scene,r,frame,cache.plan.bounds,tiled)};
+        let expected_pending=!cold.is_empty() && !cache.sources_ready(scene,r,&cold);
+        assert_eq!(request_key(fast),request_key(cold),"{context}: fast pivot requests match cold planner");
+        assert_eq!(counts.footprint_builds,0,"{context}: stable pivot geometry skips scene-walking planner");
+        assert!(counts.source_target_visits<=1,"{context}: pivot skips unrelated occurrences ({})",counts.source_target_visits);
+        assert_eq!(cache.pivot_pending,expected_pending,"{context}: pivot_pending matches cold live readiness");
+    };
+    cache.pages.lock().unwrap().remove_source_level(target,1);
+    assert!(cache.pivot_inputs_pending(r.scene.as_ref().unwrap(),&r,frame),"removing pivot source level makes pivot inputs pending");
+    refine_frame(&mut r,frame,true);
+    assert!(r.scale_display.as_ref().unwrap().pivot_pending,"spent budget keeps pivot_pending true when preparation cannot commit");
+    check_live(&r,"spent refine");
+    for _ in 0..8 {
+        if !r.scale_display.as_ref().unwrap().pivot_pending {break;}
+        refine_frame(&mut r,frame,false);
+        check_live(&r,"successful refine");
+        crate::test_support::settle_decodes(&mut r);r.wait_idle().unwrap();
+    }
+    assert!(!r.scale_display.as_ref().unwrap().pivot_pending,"post-prepare_pivot live recheck clears pivot_pending once prepared");
+    let cache=r.scale_display.as_ref().unwrap();
+    assert!(!cache.pivot_inputs_pending(r.scene.as_ref().unwrap(),&r,frame));
+    cache.pages.lock().unwrap().remove_source_level(target,1);
+    assert!(cache.pivot_inputs_pending(r.scene.as_ref().unwrap(),&r,frame),"evicting a pivot source misses that turn");
+    evict_composite_pages(cache,&[pages::bounds([0,0],1,extent)]);
+    assert!(cache.pivot_missing(cache.plan.bounds),"evicting a half reports missing that turn");
 }

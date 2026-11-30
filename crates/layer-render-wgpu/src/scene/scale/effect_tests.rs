@@ -127,11 +127,16 @@ fn cells_a_frame_composes_leave_their_refinement_units_to_refinement_and_settle_
     exact.test.reference = true;
     submit_published(&mut exact, frame);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    crate::test_support::submit_settled(&mut r, frame);
+    r.background_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.background_refinement = true;
+    submit_published(&mut r, frame);
+    r.background_ready.store(true, std::sync::atomic::Ordering::Release);
+    r.background_refinement = false;
     assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
     let cache=r.scale_display.as_ref().unwrap();
     let keys=pages::coordinates(cache.plan.bounds,0).map(|coordinate|cache.refinement_interest(0,pages::bounds(coordinate,0,cache.plan.extent)).key).collect::<Vec<_>>();
     assert!(keys.len()>1);
+    assert!(keys.iter().all(|key|cache.shows_reduced(key.plan().bounds)));
     evict_composite_pages(cache,&[cache.plan.bounds]);
     assert!(keys.iter().all(|key|!cache.awaits_compose(key.plan().bounds) && cache.pages.lock().unwrap().get(key,key.plan().bounds,pages::Accuracy::Exact,0,Class::Refinement).is_none()));
     crate::test_support::complete(&r);

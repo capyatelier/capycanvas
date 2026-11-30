@@ -129,6 +129,7 @@ impl Sources {
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(super) fn half_cells(&self,region:PixelRect)->Vec<PixelRect> {
         let halves=self.pivot_halves();
         let required_input_level=self.required_input_level();
@@ -177,32 +178,60 @@ impl Cache {
         }).collect()
     }
     pub(super) fn region_sources(&self,scene:&Scene,r:&WgpuRasterizer,packet:FramePacket<'_>,region:PixelRect,tiled:bool)->Vec<(SourceTarget,SourceRequest)> {
+        self.region_sources_in(scene,r,packet,region,tiled,false)
+    }
+    #[expect(clippy::too_many_arguments,reason="A source request binds the candidate layer, target and clipped read areas")]
+    fn source_request(&self,scene:&Scene,r:&WgpuRasterizer,packet:FramePacket<'_>,input:display_mips::Plan,expected:Option<&SignatureFrame>,
+        region:PixelRect,tiled:bool,handle:OccurrenceHandle,id:SourceTarget,required:&[DocRect],
+    )->Option<(SourceTarget,SourceRequest)> {
+        if required.is_empty() || r.transforms.as_ref().is_some_and(|t|t.display_source(id)) {return None;}
+        let frame=source_frame(Some(&scene.scale_sources),packet.scene,id);
+        let extent=packet.scene.target_extent(id);let moving=r.moving_layer==Some(handle);
+        let level=expected.map_or(0,|expected|expected.source_level(id,frame,extent,region.into(),input.level,moving));
+        let plan=source_plan(input,frame,extent,moving,level);
+        if tiled && self.plan.level==0 && plan.level==0 {return None;}
+        let (required,covered)=local_damage(required,PixelRect::EMPTY,frame,extent,plan.level,moving);
+        let required=required.intersect(PixelRect::full(scene.scale_sources.entries[&id].valid_extent(plan.level)));
+        Some((id,SourceRequest {plan,required,covered}))
+    }
+    pub(super) fn region_sources_in(&self,scene:&Scene,r:&WgpuRasterizer,packet:FramePacket<'_>,region:PixelRect,tiled:bool,halves_ready:bool)->Vec<(SourceTarget,SourceRequest)> {
+        let expected=scene.scale_pages.lock().unwrap().expected().cloned();
+        if region==self.plan.bounds && halves_ready && let Some(candidates)=&self.graph.pivot_candidates {
+            let clipped=DocRect::from(region.intersect(PixelRect::full(self.plan.extent))).intersect(self.plan.doc_bounds);
+            if clipped.is_empty() {return Vec::new();}
+            return candidates.iter().copied()
+                .filter(|&(handle,id)|target_eligible(r,packet,handle,id))
+                .filter_map(|(handle,id)|self.source_request(scene,r,packet,self.plan,expected.as_deref(),region,tiled,handle,id,&[clipped]))
+                .collect();
+        }
+        #[cfg(test)]
+        crate::test_support::PassCounts { footprint_builds: 1, ..Default::default() }.record();
         let root=self.graph.root.as_ref().unwrap();
         let (level,extent,at_rest)=(self.plan.level,self.plan.extent,self.at_rest(r,packet));
         let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
-        let expected=scene.scale_pages.lock().unwrap().expected().cloned();
         let unit=unit_plan(input,packet.scene,region,tiled,Some(self.graph.objects()));
         let read=(unit!=input).then_some(unit.doc_bounds);
         let whole=cell_plan::Footprint::of(root,packet.scene,region,extent,level,at_rest).reduced;
-        let held=self.half_cells(region);
-        let inside:BTreeSet<SourceTarget>=self.pivot_halves().iter().flat_map(|node|node.reads().0).collect();
-        let open=Damage::from_regions(pages::coordinates(region.intersect(self.plan.bounds),level)
-            .map(|coordinate|pages::bounds(coordinate,level,extent).intersect(region))
-            .filter(|cell|!held.contains(&cell.intersect(self.plan.bounds))));
-        let partial=cell_plan::Footprint::of(root,packet.scene,open,extent,level,at_rest).reduced;
-        targets(r,packet).filter(|(_,id)|whole.contains_key(id) && !r.transforms.as_ref().is_some_and(|t|t.display_source(*id)))
+        let inside:BTreeSet<SourceTarget>=self.pivot_half_nodes().into_iter().flatten().flat_map(|node|node.reads().0).collect();
+        let partial=(!inside.is_empty() && !halves_ready).then(|| {
+            let (mut keys,required_input_level)=(self.pivot_half_keys(),self.required_input_level());
+            let open:Vec<PixelRect>={
+                let store=self.pages.lock().unwrap();
+                pages::coordinates(region.intersect(self.plan.bounds),level).filter_map(|coordinate| {
+                    let cell=pages::bounds(coordinate,level,extent);
+                    let full=cell.intersect(self.plan.bounds);
+                    let clipped=cell.intersect(region);
+                    let held=clipped.intersect(self.plan.bounds)==full && keys.iter_mut().flatten().all(|key|{key.coordinate=coordinate;store.has_display_or_exact(key,full,required_input_level)});
+                    (!held).then_some(clipped)
+                }).collect()
+            };
+            (!open.is_empty()).then(||cell_plan::Footprint::of(root,packet.scene,Damage::from_regions(open),extent,level,at_rest).reduced)
+        }).flatten();
+        targets(r,packet).filter(|(_,id)|whole.contains_key(id))
             .filter_map(|(handle,id)| {
-                let required:Vec<DocRect>=if inside.contains(&id) {partial.get(&id).cloned().unwrap_or_default()}else {whole[&id].iter().copied().chain(read).collect()}
+                let required:Vec<DocRect>=if inside.contains(&id) {partial.as_ref()?.get(&id).cloned().unwrap_or_default()}else {whole[&id].iter().copied().chain(read).collect()}
                     .into_iter().map(|area|area.intersect(input.doc_bounds)).filter(|area|!area.is_empty()).collect();
-                if required.is_empty() {return None;}
-                let frame=source_frame(Some(&scene.scale_sources),packet.scene,id);
-                let extent=packet.scene.target_extent(id);let moving=r.moving_layer==Some(handle);
-                let level=expected.as_ref().map_or(0,|expected|expected.source_level(id,frame,extent,region.into(),input.level,moving));
-                let plan=source_plan(input,frame,extent,moving,level);
-                if tiled && self.plan.level==0 && plan.level==0 {return None;}
-                let (required,covered)=local_damage(&required,PixelRect::EMPTY,frame,extent,plan.level,moving);
-                let required=required.intersect(PixelRect::full(scene.scale_sources.entries[&id].valid_extent(plan.level)));
-                Some((id,SourceRequest {plan,required,covered}))
+                self.source_request(scene,r,packet,input,expected.as_deref(),region,tiled,handle,id,&required)
             }).collect()
     }
     #[expect(clippy::too_many_arguments,reason="A unit declaration evaluates the same region, input plan and preview stage as its reader")]
@@ -362,14 +391,23 @@ impl Cache {
         match result {Ok(())=>Ok(Ok(handle)),Err(GpuRasterError::Waiting(waiting))=>Ok(Err(refused.or_else(||Some(waiting.need().clone())))),
             Err(GpuRasterError::SourceWorkingSetExceeded|GpuRasterError::NotReady)=>Ok(Err(refused)),Err(error)=>Err(error)}
     }
-    pub(super) fn source_ready(&self,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
+    pub(super) fn request_ready_locked(pages:&mut pages::Store,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
         let source=&scene.scale_sources.entries[&id];
-        let mut pages=self.pages.lock().unwrap();
-        request.required.regions.iter().all(|area|pages::coordinates(*area,request.plan.level).all(|coordinate| {
-            let key=source.key(r,id,request.plan.level,coordinate);
+        let level=request.plan.level;
+        let mut key=None::<pages::Key>;
+        request.required.regions.iter().all(|area|pages::coordinates(*area,level).all(|coordinate| {
+            let key=match &mut key {Some(key)=>{key.coordinate=coordinate;key},None=>key.insert(source.key(r,id,level,coordinate))};
             let region=key.plan().bounds.intersect(*area).intersect(PixelRect::full(key.extent));
-            region.is_empty() || pages.get(&key,region,pages::Accuracy::Display,request.plan.level,Class::Visible).is_some()
+            region.is_empty() || pages.get(key,region,pages::Accuracy::Display,level,Class::Visible).is_some()
         }))
+    }
+    pub(super) fn source_ready(&self,scene:&Scene,r:&WgpuRasterizer,id:SourceTarget,request:&SourceRequest)->bool {
+        Self::request_ready_locked(&mut self.pages.lock().unwrap(),scene,r,id,request)
+    }
+    pub(super) fn sources_ready(&self,scene:&Scene,r:&WgpuRasterizer,requests:&[(SourceTarget,SourceRequest)])->bool {
+        if requests.is_empty() {return true;}
+        let mut pages=self.pages.lock().unwrap();
+        requests.iter().all(|(id,request)|Self::request_ready_locked(&mut pages,scene,r,*id,request))
     }
     pub(super) fn streaming(&self,region:PixelRect)->Result<bool,GpuRasterError> {Ok(self.pages.lock().unwrap().streaming(&self.parent_interest(region))?.is_some())}
     #[expect(clippy::too_many_arguments,reason="A cell streams its declared source writes into the pages its admission holds")]
@@ -391,7 +429,7 @@ impl Cache {
             Some(Streamed::Refused(need))=>{self.pages.lock().unwrap().finish_inputs(handle);Ok(Streamed::Refused(need))},
             Some(stopped)=>Ok(stopped),
             None if pending=>Ok(Streamed::Waiting(None)),
-            None if requests.iter().all(|(id,request)|self.source_ready(scene,r,*id,request))=>Ok(Streamed::Complete),
+            None if self.sources_ready(scene,r,requests)=>Ok(Streamed::Complete),
             None=>{self.pages.lock().unwrap().finish_inputs(handle);Ok(Streamed::Waiting(waiting_on(scene,r,declarations,&GpuRasterError::NotReady)))},
         }
     }
@@ -1336,5 +1374,63 @@ mod replacement_tests {
         assert_eq!(kept.expect("physical raster reset cannot discard unchanged source preparation").texture,texture);
         assert!(cache.pages.lock().unwrap().get(&next_key,page_rect([1,0]),pages::Accuracy::Display,next_key.level,crate::residency::Class::Visible).is_none());
         assert!(next.source_tiles.borrow().prepared_view(&source,[0;2]).is_some());
+    }
+
+    #[test]
+    fn region_sources_empty_open_sources_ready_retention_and_pivot_missing_exit() {
+        let extent=[1024,512];
+        let mut doc=crate::scene::scale::tests::document_at(extent);
+        let below=(0..6u32).map(|index| {
+            let source=layer_core::color::source::rgba8_source(extent,move|x,y|[((x+index*7)%251) as u8,((y+index*13)%241) as u8,(index*19) as u8,255]);
+            let handle=crate::scene::scale::tests::paint_occurrence(&mut doc,"Layer",Some(source));
+            doc.artwork.occurrences.get_mut(handle).unwrap().opacity=0.3;
+            handle
+        }).collect::<Vec<_>>();
+        let top=crate::scene::scale::tests::paint_occurrence(&mut doc,"Top",Some(layer_core::color::source::rgba8_source(extent,|x,y|[(y%251) as u8,90,(x%239) as u8,160])));
+        crate::scene::scale::tests::set_root_entries(&mut doc,std::iter::once(top).chain(below).collect());
+        let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        layer_render::CanvasRenderer::set_working_layer(&mut r,Some(top));
+        fn make_frame(doc:&layer_core::Document,extent:[u32;2])->FramePacket<'_> {
+            let mut frame=crate::test_support::packet(doc.scene(),extent);
+            frame.composite_all=false;
+            frame.view.width_px=extent[0]/2;frame.view.height_px=extent[1]/2;
+            frame.view.document_to_surface=[0.5,0.,0.,0.5,0.,0.];
+            frame
+        }
+        crate::test_support::submit_settled(&mut r,make_frame(&doc,extent));
+        let index=doc.scene().order().iter().position(|&handle|handle==top).unwrap();
+        crate::scene::scale::tests::paint_mut(&mut doc,index).base=Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent,|x,y|[(x%233) as u8,(y%229) as u8,40,200]).into()));
+        let frame=make_frame(&doc,extent);
+        crate::test_support::submit_settled(&mut r,frame);
+
+        let cache=r.scale_display.as_ref().unwrap();
+        let scene=r.scene.as_ref().unwrap();
+        let pivot_target=doc.scene().source_target(top).unwrap();
+        assert!(!cache.pivot_missing(cache.plan.bounds),"settled edited pivot has all halves ready");
+        let full=cache.region_sources(scene,&r,frame,cache.plan.bounds,false);
+        let ready=cache.region_sources_in(scene,&r,frame,cache.plan.bounds,false,true);
+        let full_ids:Vec<_>=full.iter().map(|(id,_)|*id).collect();
+        let ready_ids:Vec<_>=ready.iter().map(|(id,_)|*id).collect();
+        assert_eq!(full_ids,ready_ids);
+        assert_eq!(full_ids,vec![pivot_target],"empty open region skips every layer inside the halves");
+
+        let source_key=scene.scale_sources.entries[&pivot_target].key(&r,pivot_target,full[0].1.plan.level,[0,0]);
+        let dummy=pages::Key {source:None,expression:Arc::new(graph::Expression::Color([0;4])),..source_key.clone()};
+        let used_before={
+            let mut store=cache.pages.lock().unwrap();
+            let used=store.page_used(&source_key).expect("pivot source page in Store");
+            drop(store.claim(&r,dummy,u64::MAX,pages::WindowId::default(),Class::Visible).unwrap());
+            used
+        };
+        assert!(cache.sources_ready(scene,&r,&full));
+        assert!(cache.pages.lock().unwrap().page_used(&source_key).unwrap()>used_before,"sources_ready preserves Class::Visible retention touch");
+
+        let cell0=pages::bounds([0,0],cache.plan.level,extent);
+        let halves=cache.pivot_halves();
+        pages::evict_composite_pages_where(cache,&[cell0],|key|halves.contains(&key.expression));
+        assert!(cache.pivot_missing(cache.plan.bounds),"evicting one cell half makes pivot_missing true");
+        let reopened=cache.region_sources(scene,&r,frame,cache.plan.bounds,false);
+        assert!(reopened.len()>1,"missing half re-opens inside layer requests");
     }
 }
