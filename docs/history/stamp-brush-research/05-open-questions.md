@@ -7,24 +7,30 @@
 | Area | Basis |
 | --- | --- |
 | Feature coverage | Every feature found in 300+ real brush files is classed as add, approximate or reject, and the model includes the additions |
-| Accuracy | On three tablet GPUs, micro-tiles stayed within 0.3/255 and the super-dab within 1.1/255 of exact stamping |
-| Super-dab speed | Measured 2–9× faster than today's kernel shape at 1024–2048 px |
+| Accuracy | On every GPU each path ran on, five in all, the ordered paths stayed within 0.9/255 of exact stamping, including with a random size, angle and Glaze cap on every dab |
+| Tip-resolution speed | At 1024 px and 2% spacing, 2.5–3.5× faster than full-resolution tiles and 1.5–4.1× faster than the super-dab, within 6 ms on the Mali-G57 and Adreno 640 |
 | Sub-designs | Edges, ribbons, paint-like mixing, preview consistency and dense sprays each have a simulated algorithm |
 | Today's costs | Uncropped page dispatch, per-dab grain and single-level tips were confirmed in code |
 | Editor model | It extends the shared tool form, which every host already renders |
 
 ## Open, highest risk first
 
-1. **Micro-tile speed.** Most real brushes need ordered micro-tiles, and on
-   devices they gained only 0.8–1.5× at 1024–2048 px. The kernel is load/store
-   bound at 50% occupancy. Load-efficient variants and a recalibrated model come
-   next; until they pass on devices, the low tier's 1024 px guarantee for crisp
-   tips is unproven. Merge latency, the live resolve in composition and
-   display-resolution previews at Fit are still unmeasured.
-2. **Fast-path reach.** Only about 3% of real brushes qualify for the super-dab,
-   so the engine's speed rests on micro-tiles (see
+1. **Full-resolution tiles at large sizes.** About a third of real brushes can't
+   take the tip-resolution path (see
    [which path real brushes take](03-gpu-design.md#which-path-real-brushes-take)).
-3. **Behaviour only the apps can show.**
+   At 1024 px and 2% spacing they take 10.4 ms on the Mali-G57, so on Mali the
+   1024 px guarantee for these brushes holds only at wider spacing or at Fit,
+   where catch-up is modelled to finish 1.6 s after pen-up, beyond the targets'
+   refinement aim. Drawing soft analytic tips from tip images moves up to 10%
+   of brushes to the faster path; the rest need a faster full-resolution kernel.
+2. **The low-tier tablet.** These builds ran on the Huion (Mali-G57) and the
+   Note 10 (Adreno 640, the low tier's phone reference). The TCL (Mali-G52), the
+   low tier's tablet reference, needs one sustained run of the same build before
+   the 1024 px guarantee is claimed for tablets.
+3. **Display-resolution live stroke and dab journal.** Catch-up, undo during
+   catch-up, a second stroke queued behind the first and zooming in mid-stroke
+   are modelled, not prototyped. The live resolve in composition is unmeasured.
+4. **Behaviour only the apps can show.**
    - Clip Studio: the Outline texture maths and texture mode numbering, Auto gap
      values, thickness above 100% with the vertical flag, millimetre sizes at
      different dpi, perceptual mixing, Running color's blur, unknown blend mode 31.
@@ -32,12 +38,14 @@
      wet edges, Grade and Blur.
    - Photoshop: wet edges, texture depth polarity per mode, hardness falloff, the
      Build-up rate, Mixer load depletion.
-4. **Sub-designs on devices.** The edge, ribbon, mixing, preview and spray designs
-   are simulated, and their costs are uncalibrated model numbers.
-5. **Fitting into the engine.** The invariants the stroke buffer and merge must
+5. **Sub-designs on devices.** The edge, ribbon, mixing, preview and spray designs
+   are simulated, and their costs are uncalibrated model numbers. Stamp mixing
+   carries 21% of real brushes and reads the canvas at full resolution, so it is
+   the first to measure.
+6. **Fitting into the engine.** The invariants the stroke buffer and merge must
    keep are listed in [the GPU design](03-gpu-design.md#sub-designs); they need a
    written spec reviewed before code.
-6. **Saved data.** Extending `BrushSnapshot` under the
+7. **Saved data.** Extending `BrushSnapshot` under the
    [saved-state rules](../../ui/settings.md#saving-and-loading), and a Capy brush
    file for export.
 

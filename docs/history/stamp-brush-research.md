@@ -2,14 +2,14 @@
 
 [Technical documentation](../README.md) · [Design history](README.md)
 
-Research date: **2026-11-29**, source baseline **`323445218`**.
+Research dates: **2026-11-29 to 2026-11-30**, source baseline **`323445218`**.
 
 This record holds the research and decisions for a stamp brush engine that
 imports Clip Studio Paint, Procreate and Photoshop brushes, and Krita brushes on
 a best-effort basis, and for the brush editor built on it. It describes intended
 work, not implemented capabilities. Speed figures were first modelled, then
-measured with a standalone GPU prototype on Mali-G52, Mali-G57 and Adreno 735
-tablets; the measurements replace the model where they disagree.
+measured with a standalone GPU prototype on Mali-G52, Mali-G57, Adreno 640 and
+Adreno 735 GPUs; the measurements replace the model where they disagree.
 
 ## Decisions
 
@@ -20,18 +20,21 @@ tablets; the measurements replace the model where they disagree.
   [the GPU design](stamp-brush-research/03-gpu-design.md#minimal-control-set).
 - **Rendering.** Every stamp brush runs an ordered dab loop in small tiles, so
   each accumulation rule stays exact. The loop writes a pooled 16-bit unorm
-  stroke buffer. Composition resolves that buffer live and the layer is written
-  once at pen-up. Three paths sit beside it:
-  - a **super-dab**, which accumulates a frame's dabs at the tip image's own
-    resolution, for large magnified tips;
-  - a **stamp mixing path**, a pickup pass and then the normal deposit, for
-    colour-mixing brushes;
-  - a **ribbon** path for tips drawn along the stroke as a strip.
+  stroke buffer. Composition resolves that buffer live, and the layer is written
+  in chunks after pen-up. The loop runs in one of two ways:
+  - at **tip resolution** when the dab is at least twice the size of its tip
+    image, with canvas grain applied at full resolution as it upsamples;
+  - at **full resolution** for the rest, four pixels per thread, reading compact
+    dab records written per tile.
 
-  A swept-integral fast path was dropped after device measurements showed it
-  slower and less accurate.
+  Two paths sit beside it: a **stamp mixing path** (a pickup pass and then the
+  normal deposit) for colour-mixing brushes, and a **ribbon** path for tips drawn
+  along the stroke as a strip. When zoomed out, the live stroke evaluates at
+  display resolution and full resolution catches up from a dab journal.
 
-  Previews of stamp strokes evaluate at display resolution when zoomed out.
+  A swept-integral path and an order-free super-dab were dropped after device
+  measurements: tip-resolution tiles are faster than the super-dab and stay
+  ordered.
 - **Imports.** Clip Studio first, then Procreate and Photoshop, Krita best effort.
   Every imported brush keeps an import report of what came over exactly, what was
   approximated and what is unsupported.
@@ -50,23 +53,26 @@ tablets; the measurements replace the model where they disagree.
 ## Measured speed
 
 GPU time per frame on the prototype, 1024 px chalk tip with paper grain at 2%
-spacing and 9000 px/s, measured 2026-11-29 (details in
+spacing and 9000 px/s, after a 3 s warm-up, median of three runs, measured
+2026-11-30 (details in
 [the GPU design](stamp-brush-research/03-gpu-design.md#device-measurements)):
 
-| GPU | Today's kernel shape | Micro-tiles | Super-dab |
-| --- | --- | --- | --- |
-| Mali-G52 MC2 (low tier) | 17.4 ms | 11.8 ms | 3.6 ms |
-| Mali-G57 MC2 | 16.3 ms | 18.2 ms | 3.0 ms |
-| Adreno 735 (top tier) | 11.2 ms | 8.3 ms | 1.2 ms |
+| GPU (device) | Today's kernel shape | First micro-tiles | Full-resolution tiles | Tip-resolution tiles |
+| --- | --- | --- | --- | --- |
+| Mali-G57 MC2 (Huion Kamvas Pad 12) | 11.3 ms | 20.7 ms | 10.4 ms | 3.6 ms |
+| Adreno 640 (Galaxy Note 10, low-tier phone) | 18.4 ms | 13.4 ms | 5.2 ms | 1.9 ms |
 
-- The super-dab is 2–9× faster than today. It keeps magnified brushes up to
-  1024 px within the low tier's 6 ms half budget; 2048 px takes 10 ms.
-- Micro-tiles, which most real brushes need, are only 0.8–1.5× faster at large
-  sizes (2.3–4.1× at 30 px). The kernel is bound by reloading dab records, and
-  fixing that is the open item that decides the low tier's 1024 px guarantee for
-  crisp tips.
-- The cost models overestimated device throughput by about 3× on Mali-G52 and 27×
-  on Adreno 735 for micro-tiles; they are being recalibrated to these rows.
+- With a random size and angle and a different Glaze cap on every dab,
+  tip-resolution tiles take 4.3 ms on the Mali-G57 and 2.3 ms on the Adreno 640,
+  against 11.1 and 5.9 ms at full resolution, within 0.9/255 of exact stamping.
+- Tip-resolution tiles hold 1024 px within the low tier's 6 ms half budget on
+  both GPUs and serve 43% of real brushes at that size. At 2048 px they take
+  13.2 and 7.2 ms.
+- Full-resolution tiles, which about a third of real brushes need at 1024 px,
+  take 10.4 ms on the Mali-G57 at 2% spacing and 3.3 ms at 10%.
+- The low tier's tablet (TCL, Mali-G52) hasn't run these builds yet. Refitted
+  cost models still ran 2.6× optimistic on the Mali-G57, so device runs, not
+  models, set the budgets.
 
 ## Streams
 

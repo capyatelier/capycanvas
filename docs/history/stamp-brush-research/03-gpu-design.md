@@ -54,52 +54,75 @@ extend it instead of adding a second saved brush type.
 
 ```text
 pen samples ─▶ smoothing ─▶ dab placement and dynamics (CPU)
-                                │ 64-byte dab records, binned by tile
+                                │ 32-byte dab records, written per tile
                                 ▼
-         ┌──────────── per frame, cheapest allowed path ────────────┐
-         │ ordered micro-tiles │ super-dab │ stamp mixing │ ribbon   │
-         └──────────────────────────┬───────────────────────────────┘
-                                    ▼
-                  stroke buffer (pooled, 16-bit unorm)
-                                    │ live resolve in composition:
-                                    │ opacity, blend mode, per-stroke
-                                    │ grain, second tip, edges, threshold
-                                    ▼
-                      chunked merge into the layer at pen-up
+       ┌─────────────── one path per stroke, chosen at pen-down ───────────────┐
+       │ ordered tiles at  │ ordered tiles at   │ stamp mixing │ ribbon        │
+       │ tip resolution    │ full resolution    │              │               │
+       └────────────────────────────────┬──────────────────────────────────────┘
+                                        │ zoomed out: live stroke at display
+                                        │ resolution, full resolution catches
+                                        │ up from the dab journal
+                                        ▼
+                      stroke buffer (pooled, 16-bit unorm)
+                                        │ live resolve in composition:
+                                        │ opacity, blend mode, per-stroke
+                                        │ grain, second tip, edges, threshold
+                                        ▼
+                          chunked merge into the layer at pen-up
 ```
 
-- **Binning.** The CPU bins dab indices into 16, 32 or 64 px tiles by dab size
-  (under 6k entries and about 25 KB per frame), so a pixel only walks the dabs that
-  can reach its tile. Today every pixel of a 256² page walks every dab on that page.
-- **Records.** A 64-byte stamp dab replaces the 160-byte contact record, which
-  carries 96 bytes of dry-media fields that stamps don't use.
-- **Ordered micro-tiles.** One compute dispatch walks each tile's dabs in order
-  with the pixel's state in registers, so every accumulation rule is exact. Grain
-  fixed to the canvas is fetched once per pixel; tips have mipmaps.
+- **Binning.** The CPU bins dabs into 16, 32 or 64 px tiles by dab size and
+  writes each tile's dab records one after another, so a pixel walks only the
+  dabs that can reach its tile, with no index to follow. Today every pixel of a
+  256² page walks every dab on that page.
+- **Records.** A 32-byte stamp dab (inverse axes, centre, flow, cap and mip level,
+  half precision where the error gates allow) replaces the 160-byte contact
+  record, which carries 96 bytes of dry-media fields that stamps don't use.
+- **Ordered tiles at full resolution.** One compute dispatch walks each tile's
+  dabs in order with the pixels' state in registers, so every accumulation rule
+  is exact. Each thread handles four pixels along a row, so one record load
+  serves four pixels; the stroke buffer is read only where the tile already has
+  coverage, and grain fixed to the canvas is fetched once per pixel from a packed
+  texture. Tips have mipmaps. On the Mali-G57 this raised occupancy from 50% to
+  100% and cut load/store work from 5.5 to 2.0 cycles per pixel.
+- **Ordered tiles at tip resolution.** When the dab is at least twice the size of
+  its tip image (most tip images are 512 px or smaller), the same ordered loop
+  runs on a grid at the tip's resolution, `down = min(4, dab size / tip size)`.
+  One record load then serves up to 32 full-resolution pixels and the loop does
+  a sixteenth of the tip reads. Grain fixed to the canvas stays at full
+  resolution: each grid cell follows the ordered accumulation at four grain
+  values, and a second pass interpolates between them by each pixel's grain
+  while it upsamples into the stroke buffer. Applying grain once after
+  upsampling is not enough, because a Glaze cap per dab doesn't commute with
+  grain. The grid is RGBA16Float, about 6 MB for a 12 MP canvas at `down` 4.
+  It serves Build-up, Glaze, Procreate gradual and smooth grain fixed to the
+  canvas (Multiply, Height, Linear Burn, Color Burn, Subtract, Overlay). Tips
+  that aren't magnified, hard analytic tips, grain that moves with the dab,
+  threshold grain (Hard Mix, Threshold), fine colour jitter and sprays of
+  particles much smaller than the tip stay at full resolution.
 - **Stroke buffer.** 4 bytes per pixel for one colour plus a second-tip channel,
   8 with per-dab colour. At 0.5% flow over 200 dabs, 8-bit stalls by 44 codes,
   half-float drifts by 0.88 and 16-bit unorm by 0.006. A storage buffer of packed
   unorm16 works on every backend.
-- **Super-dab.** For large magnified bitmap tips (dab at least 384 px, tip image at
-  most half the dab size, six or more dabs a frame, order-free rule), the frame's
-  dabs accumulate at the tip image's resolution and then stamp once at full
-  resolution. On for the low and mid tiers.
-- **Choosing a path.** The super-dab is allowed only when its error gate holds for
-  the tip, spacing and flow, computed once at pen-down. All paths write the same
-  buffer, so switching between them is not visible.
+- **Choosing a path.** The path is chosen once per stroke at pen-down from the
+  brush's settings and its largest size, so a stroke never changes path partway.
 - **Merge.** At pen-up the stroke buffer merges into the RGBA32Float layer in
-  bounded chunks. A 20 MP stroke is about 400 MB of traffic, roughly 40 ms on the
-  low tier, so the merge must not block a frame. Undo, recovery and replay keep
-  using saved samples.
+  bounded chunks. Measured merges cost 4.8–5.1 ms per megapixel on the Mali-G57
+  and 1.9–2.9 ms on the Adreno 640, so a 12 MP stroke takes about 60 ms on the
+  Mali and must merge about 1 MP a frame. Undo, recovery and replay keep using
+  saved samples.
 
 | Brush feature | Path |
 | --- | --- |
-| Large magnified bitmap, order-free rule, six or more dabs a frame | Super-dab on the low and mid tiers |
-| Per-dab opacity cap, Procreate gradual, per-dab Height or Subtract grain, several tips, scatter, moving grain, colour jitter | Ordered micro-tiles; order-free shortcuts err by 47–100/255 here |
+| Bitmap tip magnified at least 2×, with no grain or smooth grain fixed to the canvas, any accumulation rule, size and angle jitter, scatter, several tips | Ordered tiles at tip resolution |
+| Tip not magnified, hard analytic tip, grain moving with the dab, threshold grain, fine colour jitter, small-particle sprays | Ordered tiles at full resolution |
 | Opacity, blend mode, per-stroke grain, second tip combine, edges, threshold | Stroke buffer and live resolve, once per pixel per frame |
 | Ribbon | A textured strip along the arc length into the stroke buffer |
-| Everything else | Ordered micro-tiles |
 | Canvas mixing | Stamp mixing path |
+
+Order-free shortcuts err by 47–100/255 on per-dab opacity caps and Procreate's
+gradual rule, so every path stays ordered.
 
 ## Preview and smoothing
 
@@ -110,11 +133,34 @@ smoothing, then the brush's dynamics curves (`sensor_value` in
 [`brush.rs`](../../../crates/layer-engine/src/brush.rs)), and taper shapes the
 stroke ends last. Stamp brushes keep that order.
 
-Committed strokes stamp at document resolution. When zoomed out, the live preview
-of the newest part of the stroke must evaluate at display resolution, as dry media
-already do, or large stamp brushes at Fit miss their budget. With that tail, every
-guaranteed brush size fits half of its tier's GPU budget; the low tier's 2048 px
-goal needs the whole stroke previewed at display resolution.
+Committed strokes stamp at document resolution. When zoomed out, the live stroke
+can evaluate at display resolution while full-resolution stamping catches up in
+the GPU time each frame leaves over, finishing after pen-up. Modelled for the TCL
+at Fit (0.42 scale) on the official ellipse stroke at 7800 px/s:
+
+| Size, 2% spacing | Live stroke | Tip-resolution catch-up | Full-resolution catch-up |
+| --- | --- | --- | --- |
+| 1024 px | 1.4 ms a frame | Keeps up; nothing left at pen-up | Done 1.6 s after pen-up |
+| 2048 px | 2.0–2.9 ms a frame | Done 1.4–3.5 s after pen-up | Done 7–9 s after pen-up |
+
+The targets aim for 100–250 ms of stroke refinement on the low tier, so the
+display-resolution stroke covers brushes that can't take the tip-resolution
+path and sizes above 1024 px; it does not replace a fast kernel. With seeded
+randomness and mipmapped grain (see [sub-designs](#sub-designs)), the preview
+stays within 3.1/255 RMSE of the committed stroke.
+
+The display-resolution buffer is only a view. The record of truth is a **dab
+journal**: the stroke's seed, its finished dabs and how many of them have reached
+full resolution.
+
+- **Undo** of a stroke that is still catching up cancels its queue and restores
+  the layer at once, without waiting for the backlog.
+- **A second stroke** on the same layer queues behind the first, at most two
+  deep, and strokes commit to the layer in order.
+- **Recovery** saves the samples and the seed at pen-up, and capture finishes or
+  replays the catch-up before it reads the layer.
+- **Zooming in mid-stroke** keeps showing the upscaled preview while catch-up does
+  visible tiles first; new dabs stamp at full resolution from 0.75 scale.
 
 ## Cost model
 
@@ -136,6 +182,12 @@ tablet. Mid and top tier rates come from the tier hardware table and are not
 calibrated, and dispatch overhead is a guess. Both models rank the options; they
 don't promise frame rates until a prototype is measured.
 
+Per-GPU rates were later refitted to the device rows: on the Adreno 735 the fit
+was within 15% in sample and 23% leaving one size out. Even so, the model fitted
+to one Mali-G57 tablet predicted 1.4 ms for tip-resolution tiles where another
+Mali-G57 tablet measured 3.6 ms. Model figures rank paths; device runs set the
+budgets.
+
 ## Device measurements
 
 A standalone prototype (an ignored GPU test, not production code) times each path
@@ -144,6 +196,8 @@ stamping. Its `today` path emulates the production page kernel's shape: a
 whole-page dispatch, 160-byte dab records, RGBA32Float state, grain per dab and
 single-level tips. It leaves out the Perceptual encode, the opacity copy and the
 selection and alpha-lock work, so the production kernel is slower than it.
+
+### First run on the tier tablets
 
 GPU time per frame in ms, median, 1024 px chalk tip with Multiply grain, measured
 2026-11-29 on prototype build 2a37a7f8d:
@@ -170,20 +224,78 @@ Every micro-tile and super-dab case stayed within 1.1/255 of exact stamping.
   direction-following, curved and 10%-spacing chalk strokes and on small tight
   turns, and on Mali-G52 it was slower than today. It is dropped.
 
-Making micro-tiles load-efficient (more pixels per thread, a compact contiguous
-dab record, a workgroup-shared dab list) and recalibrating the model to these
-rows is the next step; the low tier's 1024 px guarantee for crisp tips depends on
-it, because the super-dab only applies to magnified tips.
+### Load-efficient tiles and the tip-resolution path
+
+The next two rounds ran on the Huion Kamvas Pad 12 (Mali-G57 MC2) and the Galaxy
+Note 10 (Adreno 640), which is also the low tier's phone reference, so the tier
+tablets stayed free for other work. Mali clocks roughly doubled between short
+bursts and sustained work, so each case now replays its stroke for at least 3 s
+before it is timed. Medians of three runs on builds 338db4652 and 04f3177ff,
+measured 2026-11-30, chalk tip with Multiply grain at 2% spacing, Build-up:
+
+| GPU | Size | today | first micro-tiles | full-resolution tiles | tip-resolution tiles | super-dab |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mali-G57 | 1024 px | 11.3* | 20.7 | 10.4 | 3.6 | 5.4 |
+| Mali-G57 | 2048 px | 25.3 | 30.7* | 25.9 | 11.4 | 15.1 |
+| Adreno 640 | 1024 px | 18.4 | 13.4 | 5.2 | 1.9 | 7.2 |
+| Adreno 640 | 2048 px | 32.3 | 24.1 | 11.9 | 6.0 | 25.1 |
+
+\* Not timing-consistent in all three runs.
+
+The ordered workload gives every dab a random size (0.75–1.25×), a random angle
+and its own Glaze cap (0.35–0.90), over the same grain:
+
+| GPU | Size, spacing | full-resolution tiles | tip-resolution tiles |
+| --- | --- | --- | --- |
+| Mali-G57 | 1024 px, 2% | 11.1 | 4.3 |
+| Mali-G57 | 1024 px, 10% | 3.7 | 2.9 |
+| Mali-G57 | 2048 px, 2% | 26.6 | 13.2 |
+| Adreno 640 | 1024 px, 2% | 5.9 | 2.3 |
+| Adreno 640 | 1024 px, 10% | 1.7 | 1.5 |
+| Adreno 640 | 2048 px, 2% | 13.0 | 7.2* |
+
+- **Full-resolution tiles.** Four pixels per thread with the compact record made
+  them 2.0× faster than the first micro-tiles on the Mali-G57 and 3.0× on the
+  Adreno 640 (geometric mean over 32 cases), the fastest variant in 31 and 28 of
+  them. A workgroup-shared dab list was slower. At 1024 px they still take
+  10.4 ms on the Mali at 2% spacing, and 3.3 ms at 10%.
+- **Tip-resolution tiles** beat full-resolution tiles in every case on both GPUs,
+  by 1.2–3.5× for Build-up and 1.1–2.6× for the ordered workload, and the
+  super-dab by 1.3–1.7× on Mali and 3.8–5.5× on Adreno, while keeping every rule
+  ordered. They replace the super-dab.
+- **Budget.** Within the low tier's 6 ms half budget at 2% spacing,
+  tip-resolution tiles reach 1024 px on both GPUs for both workloads; full-
+  resolution tiles reach 256 px on the Mali and 1024 px on the Adreno.
+- **Accuracy.** Every case passed its gates. Tip-resolution tiles stayed within
+  0.88/255 of exact stamping (p99 at most 0.43), full-resolution tiles within
+  0.06/255.
+- **Desktop GPUs** finish every case in under 0.03 ms, so the path choice only
+  matters on tablets.
+- **The low-tier tablet** (TCL, Mali-G52) hasn't run these builds. In the first
+  run it was 1.3–1.5× faster on micro-tiles than the two Mali-G57 tablets, which
+  suggests it is no slower than the Huion, but the tablet guarantee needs its own
+  sustained run.
 
 ## Which path real brushes take
 
-Running all 400 stamp brushes in the corpus through the path rules (at 512 and
-1024 px) puts 52% on ordered micro-tiles, about 19% on micro-tiles where a fast
-path was also allowed, 21% on stamp mixing, 5% on ribbons, about 3% on the
-super-dab and 1 brush on the sweep. Random angle, size or flip jitter (158
-brushes), per-dab opacity caps (93), several tip images (50) and scatter (36) are
-what most often require ordered evaluation. The micro-tile kernel therefore
-carries the engine.
+Random angle, size or flip jitter (158 of the corpus's 400 stamp brushes),
+per-dab opacity caps (93), several tip images (50) and scatter (36) are what most
+often require ordered evaluation, which is why every path is ordered. Running the
+corpus through the path rules at 1024 px:
+
+| Path | Brushes | Share |
+| --- | --- | --- |
+| Ordered tiles at tip resolution | 171 | 43% |
+| Ordered tiles at full resolution: tip not magnified at this size, mostly Photoshop sampled tips | 60 | 15% |
+| Ordered tiles at full resolution: analytic round tip | 40 | 10% |
+| Ordered tiles at full resolution: moving grain, per-dab threshold grain, small-particle sprays | 26 | 7% |
+| Stamp mixing | 83 | 21% |
+| Ribbon | 20 | 5% |
+
+The tip-resolution share is 35% at 512 px and 56% at 2048 px. Where a file
+doesn't state its tip size, 256 px is assumed for Clip Studio and Krita and
+512 px for Procreate, so the shares are estimates. Soft analytic tips could be
+drawn from a tip image to reach the tip-resolution path; hard ones can't.
 
 ## Simulation evidence
 
@@ -196,8 +308,10 @@ excluding one diameter at each end of the stroke.
 | Swept hard round tip (hardness 0.95, flow 0.95), 2% / 10% spacing | 10.9 / 111 | Visible scallops; stay on stamps |
 | Swept bristle tip, constant flow | 0.30–1.02 | Pass |
 | Swept bristle tip, flow ramp over 4 segments | 20.9 | Split segments or use stamps |
-| Super-dab, magnified chalk and watercolour tips | 0.81–0.96 | Pass |
+| Super-dab, magnified chalk and watercolour tips | 0.81–0.96 | Pass, later replaced |
 | Super-dab, crisp tip at 1:1 or per-dab Height grain | 16.9–113 | Reject; use stamps |
+| Tip-resolution tiles, random size and angle, Glaze cap per dab, Multiply grain, 1024–2048 px | 0.15–0.38 | Pass |
+| Tip-resolution tiles with grain applied once after upsampling, Glaze cap per dab | 11.1–11.4 | Reject; follow four grain values |
 | Order-free shortcut for a per-dab opacity cap | 47–190 | Reject; ordered compute |
 | Dab thinning ×4, crisp star tip | 31–49 | Rejected |
 
@@ -218,7 +332,12 @@ dropped.
   dab, spray dots waste quads, and many mobile GPUs can't blend RGBA32Float. Not
   chosen.
 - **Dab thinning.** Keeping every m-th dab with m× weight works for soft tips, but
-  crisp tips scallop, and where it works the super-dab is faster. Rejected.
+  crisp tips scallop, and where it works tip-resolution tiles are faster. Rejected.
+- **Super-dab.** Accumulating a frame's dabs at the tip's resolution with an
+  order-free rule and stamping the result once. It passed its gate and was 2–9×
+  faster than today, but it allowed only order-free rules, about 3% of real
+  brushes, and ordered tip-resolution tiles turned out faster on both research
+  GPUs. Replaced.
 - **Sweep (swept integral).** Prefix-summed rotated tip tables integrate all dabs
   on a segment in two taps per pixel. On devices it was slower than micro-tiles
   and failed its accuracy gate on most bitmap strokes, and only 1 of 400 real
@@ -268,7 +387,7 @@ should move onto it, so there is one averaged-pickup implementation.
 ## Sub-designs
 
 Each was simulated against an exact reference where one exists; costs are model
-estimates for the low tier and still need the recalibration above.
+estimates for the low tier and still need device runs.
 
 - **Edges.** Wet edges are a curve on coverage and burnt edges a darkening of low
   coverage against the layer below; both run in the live resolve and the merge
