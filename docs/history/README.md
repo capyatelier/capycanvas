@@ -35,6 +35,10 @@ Progress notes, validation reports and other work records are not committed
   elements of other editors and painting apps, the reader fixes and model changes
   that made it so, and the slot each later feature uses, with its
   [source reports](object-content-extensions).
+- [Stamp brushes: research and design](stamp-brush-research.md): how Clip Studio,
+  Procreate, Photoshop and Krita stamp brushes work, what their brush files
+  contain, a GPU design and cost model for a stamp engine, colour mixing, and the
+  brush editor and brush management, with its [streams](stamp-brush-research).
 - [Vector layer performance](vector-performance-research.md): scale targets,
   lessons from Vello, Graphite, Inkscape, Chromium, WebRender and other editors,
   and the data structures, coverage kernel, caching, gesture and panel rules

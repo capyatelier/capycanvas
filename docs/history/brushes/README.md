@@ -16,6 +16,7 @@ features have shipped. Current behavior belongs in the
 | Blenders and the paper | [Paper-aware blenders](paper-aware-blenders.md) |
 | Shared stroke stabilization | [Full-horizon reference objective](stroke-stabilization.md) |
 | Curve-fit stabilization | [Implemented curve model and open tuning](curve-fit-work-in-progress.md) |
+| Stamp brushes and brush import | [Research and proposed design](../stamp-brush-research.md) |
 
 The earlier [pencil, charcoal and ink redesign](../dry-media-brush-design.md)
 provides broader context for stroke generation and the existing contact engine.
