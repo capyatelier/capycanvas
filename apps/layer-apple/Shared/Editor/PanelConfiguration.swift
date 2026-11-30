@@ -65,7 +65,7 @@ struct PanelConfiguration: View {
             }
         case "layer_opacity":
             LayerOpacityField(store: store, inline: false)
-                .disabled(!store.state["layer_tools"]["controls"]["opacity"].bool)
+                .disabled(!store.layerTools["controls"]["opacity"].bool)
         case "layer_actions":
             ConfigurationFlow(spacing: 6) {
                 ForEach(store.catalog["layer_commands"].array.map(\.string), id: \.self) { id in

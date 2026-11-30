@@ -13,8 +13,8 @@ struct LayerPanel: View {
     @State private var paperHover = false
     @State private var footerWidth: CGFloat = 0
     private var palette: EditorPalette { EditorPalette(source: store.state["palette"]) }
-    private var view: JSON { store.state["layer_tools"] }
-    private var current: JSON { view["editing_layer"] }
+    private var view: SnapshotProjection { store.layerTools }
+    private var current: SnapshotProjection { store.editingLayer }
     private var editingTarget: String { JSON([store.documentFile["epoch"].raw, current["id"].raw]).stableKey }
     private var layers: [JSON] { store.state["layers"].array }
     private var rows: [LayerPanelRow] {
@@ -102,7 +102,7 @@ struct LayerPanel: View {
                 if !current["id"].isNull { scrollPosition.scrollTo(id: current["id"].uint) }
             }
             .onChange(of: interaction.inputs) { _, _ in interaction.validate() }
-            .onChange(of: store.state["layer_tools"]["rename_layer"].optionalUInt) { _, _ in interaction.validate() }
+            .onChange(of: store.layerTools["rename_layer"].optionalUInt) { _, _ in interaction.validate() }
             .onChange(of: store.documentFile["epoch"].uint) { _, _ in
                 interaction.cancel(); filterMenu = JSON()
             }
@@ -139,7 +139,7 @@ struct LayerPanel: View {
                 let attachment = view["attachment"]
                 LayerButton(icon: attachment["icon"].string, label: attachment["label"].string, side: store.panelMetrics.height,
                     enabled: !attachment["action"].isNull, selected: attachment["checked"].bool) {
-                    let action = store.state["layer_tools"]["attachment"]["action"]
+                    let action = store.layerTools["attachment"]["action"]
                     if !action.isNull { store.layer(action.object) }
                 }.accessibilityHint(attachment["description"].string).help(attachment["description"].string)
                     .accessibilityIdentifier("layer-attachment")
@@ -167,7 +167,7 @@ struct LayerPanel: View {
             }
             Spacer(minLength: 0)
             LayerButton(icon: "more-small", label: store.catalog["native_copy"]["layers"]["actions"].string, side: store.panelMetrics.height, enabled: !current.isNull) {
-                openMenu(current, mask: current["mask_selected"].bool, source: .footer)
+                openMenu(id: current["id"].uint, mask: current["mask_selected"].bool, source: .footer)
             }.editorPopover(isPresented: menuPresented(at: .footer), placement: .inward) { menuContent }
         }.padding(.horizontal, layerEdgeInset).padding(.vertical, 4)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { footerWidth = $0 }
@@ -201,8 +201,8 @@ struct LayerPanel: View {
             identifier: "layer-context-menu", dismiss: closeMenu)
     }
     private func closeMenu() { interaction.closeMenu() }
-    private func openMenu(_ layer: JSON, mask: Bool, source: LayerMenuSource? = nil) {
-        interaction.openMenu(id: layer["id"].uint, mask: mask, source: source)
+    private func openMenu(id: UInt64, mask: Bool, source: LayerMenuSource? = nil) {
+        interaction.openMenu(id: id, mask: mask, source: source)
     }
     @ViewBuilder private func dropMark(_ layer: JSON) -> some View {
         if let drag = interaction.drag {
@@ -233,7 +233,7 @@ private struct LayerConnections: View {
     var body: some View {
         GeometryReader { allocation in
             let rows = store.state["layers"].array
-            let connections = store.state["layer_tools"]["connections"].array
+            let connections = store.layerTools["connections"].array
             let palette = EditorPalette(source: store.state["palette"])
             let order = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($0.element["id"].uint, $0.offset) })
             let bounds = allocation.frame(in: .named("editor-workspace"))
@@ -408,7 +408,7 @@ private struct LayerRow: View {
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
                 .modifier(LayerRowMeasurement(id: id, part: \.name, enabled: !preview))
                 .contentShape(Rectangle()).onTapGesture {
-                    if store.state["layer_tools"]["rename_layer"].optionalUInt != id {
+                    if store.layerTools["rename_layer"].optionalUInt != id {
                         selectRow()
                     }
                 }
@@ -572,7 +572,7 @@ private struct LayerName: View {
     @State private var name = ""
     @State private var finished = false
     @FocusState private var focused: Bool
-    private var renaming: Bool { !preview && store.state["layer_tools"]["rename_layer"].optionalUInt == layer["id"].uint }
+    private var renaming: Bool { !preview && store.layerTools["rename_layer"].optionalUInt == layer["id"].uint }
     var body: some View {
         Group {
             if renaming {
@@ -599,16 +599,17 @@ struct LayerOpacityField: View {
     @ObservedObject var store: EditorStore
     var inline = true
     var body: some View {
-        let layer = store.state["layer_tools"]["editing_layer"]
+        let id = store.editingLayer["id"].uint
+        let opacity = store.editingLayer["opacity"].number
         let epoch = store.documentFile["epoch"].uint
         let change: (Double, String?, @escaping @MainActor (String?) -> Void) -> Void = { value, phase, completion in
-            store.effect(layer["id"].uint, epoch: epoch, key: "opacity",
+            store.effect(id, epoch: epoch, key: "opacity",
                 action: ["op": "layer_opacity", "opacity": value], phase: phase, completion: completion)
         }
-        NumberControl(store: store, label: store.catalog["native_copy"]["layers"]["opacity"].string, value: layer["opacity"].number,
+        NumberControl(store: store, label: store.catalog["native_copy"]["layers"]["opacity"].string, value: opacity,
             control: store.catalog[inline ? "layer_opacity" : "opacity"], identifier: "layer-opacity", inline: inline,
             gestureChange: { change($1, $0, $2) }) { value, completion in
             change(value, nil, completion)
-        }.id("\(epoch):\(layer["id"].uint)")
+        }.id("\(epoch):\(id)")
     }
 }

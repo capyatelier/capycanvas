@@ -310,7 +310,8 @@ private enum RustPackets {
                 "revision": 100,
                 "document_file": ["revision": 10, "epoch": 1, "modified": true, "close_ready": false],
                 "layers": [["id": 1, "name": "Ink", "paint_revision": 10], ["id": 2, "name": "Paper", "paint_revision": 1]],
-                "layer_tools": ["editing_layer": ["id": 1, "paint_revision": 10], "tool": "brush"],
+                "layer_tools": ["editing_layer": ["id": 1, "mask_selected": false, "paint_revision": 10], "tool": "brush",
+                                "mask_editing": NSNull(), "canvas_size": NSNull()],
                 "layer_properties": ["epoch": 3, "controls": [["id": "opacity"]]],
                 "commands": [["id": "undo", "enabled": true], ["id": "redo", "enabled": false]],
                 "brush": ["preset": 2, "size": 14],
@@ -352,6 +353,11 @@ private enum RustPackets {
             _ = editor.documentTabs["tabs"].array.count
             _ = editor.documentTabs["selected"].uint
             _ = editor.documentFile["epoch"].uint
+            _ = editor.layerTools["tool"].string
+            _ = editor.layerTools["mask_editing"].raw
+            _ = editor.layerTools["canvas_size"].raw
+            _ = editor.editingLayer["id"].uint
+            _ = editor.editingLayer["mask_selected"].bool
             _ = editor.state["layer_properties"].raw
             _ = editor.state["brush"].raw
             _ = editor.state["camera"].raw
@@ -384,11 +390,24 @@ private enum RustPackets {
         let tabsSelectedChange = watch { _ = editor.documentTabs["selected"].uint }
         let epochChange = watch { _ = editor.documentFile["epoch"].uint }
         let modifiedChange = watch { _ = editor.documentFile["modified"].bool }
-        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2]]}"#) == .update)
+        let toolChange = watch { _ = editor.layerTools["tool"].string }
+        let canvasSizeChange = watch { _ = editor.layerTools["canvas_size"].raw }
+        let editingIDChange = watch { _ = editor.editingLayer["id"].uint }
+        let editingMaskChange = watch { _ = editor.editingLayer["mask_selected"].bool }
+        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2],[["state","layer_tools","tool"],"pick_visible"],[["state","layer_tools","editing_layer","id"],2]]}"#) == .update)
         precondition(undoChange.value == 1 && propsChange.value == 1 && brushChange.value == 1
             && tabsCountChange.value == 1 && tabsSelectedChange.value == 0
             && epochChange.value == 1 && modifiedChange.value == 0
-            && editor.documentTabs["tabs"].array.count == 2 && editor.documentFile["epoch"].uint == 2)
+            && toolChange.value == 1 && canvasSizeChange.value == 0
+            && editingIDChange.value == 1 && editingMaskChange.value == 0
+            && editor.documentTabs["tabs"].array.count == 2 && editor.documentFile["epoch"].uint == 2
+            && editor.layerTools["tool"].string == "pick_visible" && editor.editingLayer["id"].uint == 2)
+
+        let clearEditingNull = watch { _ = editor.editingLayer.isNull }
+        let clearEditingID = watch { _ = editor.editingLayer["id"].uint }
+        let keepTool = watch { _ = editor.layerTools["tool"].string }
+        precondition(subscriber.send(#"{"model_update":[[["state","layer_tools","editing_layer"],null]]}"#) == .update)
+        precondition(clearEditingNull.value == 1 && clearEditingID.value == 1 && keepTool.value == 0 && editor.editingLayer.isNull)
 
         let tabCountOverlay = watch { _ = editor.documentTabs["tabs"].array.count }
         let tabErrorOverlay = watch { _ = editor.documentTabs["storage_error"].raw }

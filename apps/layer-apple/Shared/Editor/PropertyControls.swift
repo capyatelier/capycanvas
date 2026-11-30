@@ -425,7 +425,7 @@ extension EditorStore {
         // document reusing its ID. Rust still needs a former layer's cancel
         // event to restore an interrupted preview in the same document.
         guard state.unobserved["document_file"]["epoch"].uint == epoch,
-            phase == "cancel" || state["layer_tools"]["editing_layer"]["id"].uint == layer else {
+            phase == "cancel" || state.unobserved["layer_tools"]["editing_layer"]["id"].uint == layer else {
             completion?(nil); return
         }
         var action = action; action["layer"] = layer; action["key"] = key

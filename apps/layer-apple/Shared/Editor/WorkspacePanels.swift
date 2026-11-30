@@ -56,7 +56,7 @@ struct WorkspacePanels: View {
             CanvasFloorLayer(store: store, presence: store.notice, bar: store.canvasBar).zIndex(181)
             WorkspaceContentDrawers(store: store, drawers: store.contentDrawers).environment(\.workspacePanelMeasurementOrigins, [:])
             ToolbarSliderPreviewOverlay(preview: workspace.sliderPreview, palette: EditorPalette(source: store.state["palette"])).zIndex(350)
-            PaletteDragOverlay(controller: store.palettes, hdr: store.snapshot["color_panel"]["hdr"].bool, viewing: store.colorViewing).zIndex(380)
+            PaletteDragOverlay(store: store, controller: store.palettes).zIndex(380)
             WorkspaceContactMenu(interaction: workspace.input, store: store).zIndex(400)
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .environment(\.workspacePanelMeasurementOrigins, store.panelMeasurements.origins(scale: displayScale,

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SizeDialogs: ViewModifier {
     @ObservedObject var store: EditorStore
-    private var tools: JSON { store.state["layer_tools"] }
+    private var tools: SnapshotProjection { store.layerTools }
     func body(content: Content) -> some View {
         content.editorSheet(store: store, intent: tools["canvas_size"]["dialog"], isPresented: presented("canvas_size")) {
             SizeForm(store: store, kind: .canvas).modifier(EditorFittedPresentation()).modifier(EditorPopupPresentation())
@@ -25,7 +25,7 @@ private struct SizeForm: View {
     let kind: SizeKind
     @State private var admissions = NumericAdmissions()
     @Environment(\.editorDialogPage) private var page
-    private var view: JSON { store.state["layer_tools"][kind.rawValue] }
+    private var view: JSON { store.layerTools[kind.rawValue] }
     private func send(_ action: [String: Any]) { store.dispatch(["type": kind.rawValue, "action": action]) }
     private func finish(_ discard: Bool) -> Bool {
         admissions.finish(discard)

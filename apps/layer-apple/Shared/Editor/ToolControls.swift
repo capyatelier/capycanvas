@@ -114,12 +114,12 @@ struct ToolSettingsControls: View {
         return String(store.documentFile["epoch"].uint)
             + ":" + String(store.state["toolbar_context_generation"].uint)
             + ":" + selected + ":" + String(store.state["brush"]["preset"].uint)
-            + ":" + String(store.state["layer_tools"]["editing_layer"]["id"].uint)
-            + ":" + String(store.state["layer_tools"]["editing_layer"]["mask_selected"].bool)
+            + ":" + String(store.editingLayer["id"].uint)
+            + ":" + String(store.editingLayer["mask_selected"].bool)
     }
     var body: some View { content.environment(\.compactPanelControls, true) }
     @ViewBuilder private var content: some View {
-        if ["pick_visible", "pick_layer"].contains(store.state["layer_tools"]["tool"].string) {
+        if ["pick_visible", "pick_layer"].contains(store.layerTools["tool"].string) {
             PickerSettingsRows(store: store)
         } else if store.tonalActive {
             TonalSettingsControls(store: store, context: context).id(context)

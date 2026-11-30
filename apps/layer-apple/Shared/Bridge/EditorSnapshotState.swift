@@ -12,6 +12,8 @@ enum NativeDelivery: @unchecked Sendable {
     private let snapshotFields = SnapshotProjection()
     private let documentFileFields = SnapshotProjection()
     private let documentTabsFields = SnapshotProjection()
+    private let layerToolsFields = SnapshotProjection()
+    private let editingLayerFields = SnapshotProjection()
     private let commands = SnapshotProjection()
     private let panels = SnapshotProjection()
     private let menus = SnapshotProjection()
@@ -22,6 +24,8 @@ enum NativeDelivery: @unchecked Sendable {
     var snapshot: SnapshotProjection { snapshotFields }
     var documentFile: SnapshotProjection { documentFileFields }
     var documentTabs: SnapshotProjection { documentTabsFields }
+    var layerTools: SnapshotProjection { layerToolsFields }
+    var editingLayer: SnapshotProjection { editingLayerFields }
     func command(_ id: String) -> JSON { commands[id] }
     func panel(_ id: String) -> JSON { panels[id] }
     func applicationMenu(_ id: String) -> JSON { menus[id] }
@@ -84,6 +88,8 @@ enum NativeDelivery: @unchecked Sendable {
         changes += snapshotFields.stage(model, candidates: snapshotCandidates)
         changes += stageNested(documentFileFields, from: nextState["document_file"], prefix: ["state", "document_file"], complete: complete, delivery: delivery)
         changes += stageNested(documentTabsFields, from: model["document_tabs"], prefix: ["document_tabs"], complete: complete, delivery: delivery)
+        changes += stageNested(layerToolsFields, from: nextState["layer_tools"], prefix: ["state", "layer_tools"], complete: complete, delivery: delivery)
+        changes += stageNested(editingLayerFields, from: nextState["layer_tools"]["editing_layer"], prefix: ["state", "layer_tools", "editing_layer"], complete: complete, delivery: delivery)
         if complete || delivery.touches(["state", "commands"]) {
             changes += commands.stage(SnapshotProjection.indexed(nextState["commands"]))
         }

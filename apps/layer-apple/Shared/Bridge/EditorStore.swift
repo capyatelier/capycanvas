@@ -157,8 +157,10 @@ import UIKit
     var state: SnapshotProjection { ui.state }
     var documentFile: SnapshotProjection { ui.documentFile }
     var documentTabs: SnapshotProjection { ui.documentTabs }
+    var layerTools: SnapshotProjection { ui.layerTools }
+    var editingLayer: SnapshotProjection { ui.editingLayer }
     var displayColors: JSON {
-        let mask = state["layer_tools"]["mask_editing"]["colors"]
+        let mask = layerTools["mask_editing"]["colors"]
         return mask.isNull ? state["colors"] : mask
     }
     var colorPreviewing: Bool { !snapshot["color_preview"]["picker"]["preview"].isNull }
@@ -166,7 +168,7 @@ import UIKit
     var panelColors: JSON { colorPreviewing ? snapshot["color_preview"]["colors"] : displayColors }
     var colorViewing: JSON {
         JSON(["document_space": displayColors["rgb_space"].raw, "recipe": snapshot["proof_panel"]["recipe"].raw,
-              "document_depth": state["layer_tools"]["mask_editing"].isNull ? snapshot["proof_panel"]["depth"].raw : displayColors["hdr_depth"].raw, "headroom": displayHeadroom, "hdr": snapshot["color_panel"]["hdr"].bool])
+              "document_depth": layerTools["mask_editing"].isNull ? snapshot["proof_panel"]["depth"].raw : displayColors["hdr_depth"].raw, "headroom": displayHeadroom, "hdr": snapshot["color_panel"]["hdr"].bool])
     }
     var paintPair: JSON { snapshot["paint_pair"] }
     var workspaceMotion: WorkspaceMotion { ui.workspace }

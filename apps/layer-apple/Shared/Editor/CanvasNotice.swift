@@ -47,7 +47,7 @@ struct CanvasFloorLayer: View {
     @State private var previewKey = ""
     private static let previewWidth: CGFloat = 360
     var body: some View {
-        let tools = store.state["layer_tools"]
+        let tools = store.layerTools
         let preview: (view: JSON, operations: CanvasPreviewPanel.Operations)? = !tools["selection_resize"].isNull ? (tools["selection_resize"], .refine)
             : !tools["frequency_separation"].isNull ? (tools["frequency_separation"], .frequencySeparation) : nil
         GeometryReader { geometry in

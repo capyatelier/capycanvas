@@ -397,13 +397,12 @@ struct PaletteMeasurement: View {
 }
 
 struct PaletteDragOverlay: View {
+    @ObservedObject var store: EditorStore
     @ObservedObject var controller: PaletteController
-    let hdr: Bool
-    let viewing: JSON
     @Environment(\.editorPalette) private var palette
     var body: some View {
         if let lift = controller.lift {
-            PaletteFace(rgba: lift.rgba, color: lift.color, hdr: hdr, viewing: viewing)
+            PaletteFace(rgba: lift.rgba, color: lift.color, hdr: store.snapshot["color_panel"]["hdr"].bool, viewing: store.colorViewing)
                 .padding(3).frame(width: lift.frame.width, height: lift.frame.height)
                 .background(palette["panel"], in: SquircleShape.control)
                 .overlay { if lift.selected { SquircleShape.control.strokeBorder(palette.accent, lineWidth: 2) } }
