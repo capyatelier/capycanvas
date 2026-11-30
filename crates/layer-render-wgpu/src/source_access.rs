@@ -25,6 +25,34 @@ pub(super) fn retained_targets(scene: SceneView<'_>) -> std::collections::BTreeM
     targets
 }
 
+pub(super) fn pending_roots(scene: SceneView<'_>) -> std::collections::BTreeMap<SourceTarget, SceneView<'_>> {
+    let mut targets = retained_targets(scene);
+    targets.retain(|target, scene| scene.raster(*target).is_some_and(|root| root.try_data().is_none()));
+    targets
+}
+
+pub fn pending_rasters(scene: SceneView<'_>) -> Vec<(SourceTarget, layer_core::raster::RasterRevision)> {
+    let mut roots: Vec<(SourceTarget, layer_core::raster::RasterRevision)> = Vec::new();
+    let mut hold = |target: SourceTarget, scene: SceneView<'_>| if let Some(root) = scene.raster(target)
+        .filter(|root| root.try_data().is_none() && !roots.iter().any(|(_, held)| held == *root)) { roots.push((target, root.clone())); };
+    for target in placed_targets(scene) { hold(target, scene); }
+    for (snapshot, scope, low) in pending_bakes(scene) {
+        for target in crate::snapshot::capture_targets(snapshot.with_scope(scope), scope).into_iter().chain(low) { hold(target, snapshot); }
+    }
+    roots
+}
+
+pub(super) fn fail_orphaned_roots(scene: SceneView<'_>) {
+    let mut retained = None;
+    for (snapshot, scope, low) in pending_bakes(scene) {
+        for target in crate::snapshot::capture_targets(snapshot.with_scope(scope), scope).into_iter().chain(low) {
+            let Some(root) = snapshot.raster(target).filter(|root| root.try_data().is_none()) else { continue };
+            let captured = retained.get_or_insert_with(|| retained_targets(scene)).get(&target).and_then(|scene| scene.raster(target));
+            if captured.is_some_and(|captured| captured != root) { let _ = root.publish(Err("The layer changed before its raster capture".into())); }
+        }
+    }
+}
+
 pub(super) fn neighborhood<const N:usize>(coordinate:[u32;2],offsets:[Option<[i32;2]>;N])->impl Iterator<Item=[u32;2]> {
     offsets.into_iter().flatten().filter_map(move|[dx,dy]| {
         let [x,y]=[i64::from(coordinate[0])+i64::from(dx),i64::from(coordinate[1])+i64::from(dy)];

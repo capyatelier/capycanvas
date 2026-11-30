@@ -385,20 +385,33 @@ struct Frame {
     chrome: ChromePresentation,
     stroke_target: Option<crate::wayland::StrokeTarget>,
     // Every queued producer must resolve its immutable roots, even on failure.
-    pending_rasters: Vec<layer_core::raster::RasterRevision>,
+    pending_rasters: PendingRasters,
     memory_refusals: u64,
     #[cfg(test)]
     queued_ns: u64,
 }
-impl Drop for Frame {
-    fn drop(&mut self) { self.fail_rasters("GPU worker stopped before raster capture"); }
+#[derive(Default)]
+struct PendingRasters(Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>);
+impl Drop for PendingRasters {
+    fn drop(&mut self) { self.fail("GPU worker stopped before raster capture", |_| true); }
 }
-impl Frame {
-    fn fail_rasters(&mut self, cause: &str) {
-        for raster in self.pending_rasters.drain(..).filter(|raster| raster.try_data().is_none()) {
+impl PendingRasters {
+    fn fail(&mut self, cause: &str, owned: impl Fn(layer_core::StrokeId) -> bool) {
+        for (raster, _) in self.0.extract_if(.., |(_, owner)| owned(*owner)).filter(|(raster, _)| raster.try_data().is_none()) {
             let _ = raster.publish(Err(cause.into()));
         }
     }
+    fn take(&mut self, carried: &mut Self, scene: layer_core::SceneView<'_>) {
+        if carried.0.is_empty() { return; }
+        let pending = frame_rasters(scene);
+        self.0.extend(carried.0.extract_if(.., |(raster, _)| pending.iter().any(|(_, held)| held == raster)));
+    }
+}
+fn frame_rasters(scene: layer_core::SceneView<'_>) -> Vec<(SourceTarget, layer_core::raster::RasterRevision)> {
+    let outer = scene.targets().filter_map(|target| Some((target, scene.raster(target)?.clone())));
+    outer.chain(layer_render_wgpu::pending_rasters(scene)).filter(|(_, raster)| raster.try_data().is_none()).collect()
+}
+impl Frame {
     fn withdraw_refused(&mut self, report: &FrameReport) -> bool {
         let mut refusals = report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         refusals.retain(|refusal| refusal.number > self.memory_refusals);
@@ -407,13 +420,15 @@ impl Frame {
             withdrew |= layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
             refusal.steps &= !self.commit_rasters;
         }
-        withdrew && self.batches.is_empty()
+        let abandoned = withdrew && self.batches.is_empty();
+        if abandoned { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner.0 != 0 && refusals.iter().any(|refusal| refusal.stroke == owner)); }
+        abandoned
     }
     fn refuse(&mut self, report: &FrameReport, refusal: layer_render::Refusal) -> std::task::Poll<bool> {
         let trimmed = layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
         if !trimmed && refusal.drawn != 0 && !self.batches.is_empty() { return std::task::Poll::Pending; }
         let retries = trimmed && !self.batches.is_empty();
-        if !retries { self.fail_rasters("Not enough memory to submit the raster edit"); }
+        if !retries { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner == refusal.stroke); }
         report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: !self.commit_rasters });
         std::task::Poll::Ready(retries)
     }
@@ -1689,10 +1704,14 @@ impl CanvasRenderer for RenderWorker {
             _ => (),
         }
         self.guarded_rasters.retain(|(raster, _)| raster.try_data().is_none());
-        let pending_rasters: Vec<_> = packet.scene.targets().filter_map(|target| packet.scene.raster(target))
-            .filter(|raster| packet.commit_rasters && raster.try_data().is_none() && !self.guarded_rasters.iter().any(|(guarded, _)| guarded == *raster)).cloned().collect();
-        let closing = packet.dab_batches.iter().find(|batch| batch.stroke_end).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
-        self.guarded_rasters.extend(pending_rasters.iter().map(|raster| (raster.clone(), closing)));
+        let owner = |target| packet.dab_batches.iter().find(|batch| batch.target == target
+            && (batch.stroke_end || matches!(batch.kind, layer_render::DabBatchKind::RasterOperation(_)))).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
+        let mut pending_rasters = PendingRasters::default();
+        for (target, raster) in packet.commit_rasters.then(|| frame_rasters(packet.scene)).unwrap_or_default() {
+            if self.guarded_rasters.iter().any(|(guarded, _)| *guarded == raster) { continue; }
+            self.guarded_rasters.push((raster.clone(), owner(target)));
+            pending_rasters.0.push((raster, owner(target)));
+        }
         let input_order = if self.present_frames {
             input_frame_order(&mut self.input_order, packet.dabs.len(), packet.dab_batches.iter().any(|batch| batch.stroke_end))
         } else { 0 };
@@ -1726,7 +1745,7 @@ impl CanvasRenderer for RenderWorker {
         self.in_flight.fetch_add(1, Ordering::Release);
         self.first_frame_sent = true;
         self.settling_view = None;
-        self.settling_roots = if packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals()) { frame.pending_rasters.clone() } else { Vec::new() };
+        self.settling_roots = if packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals()) { frame.pending_rasters.0.iter().map(|(raster, _)| raster.clone()).collect() } else { Vec::new() };
         let presentation = self.present_frames.then(|| Presentation {
             view: packet.view, geometry, cursor: self.cursor.clone(), picker: self.picker,
         });
@@ -1823,6 +1842,7 @@ struct Worker {
     launch_frame: LaunchFrame,
     last_owner: Option<u64>,
     hidden: bool,
+    carried: PendingRasters,
 }
 impl Worker {
     #[cfg(test)]
@@ -2152,7 +2172,7 @@ impl Worker {
             #[cfg(test)]
             if let Command::PendingDependency(reply) = command {
                 let missing = pending_frames.front().is_some_and(|frame|
-                    frame.pending_rasters.iter().any(|raster| raster.try_data().is_none()));
+                    frame.pending_rasters.0.iter().any(|(raster, _)| raster.try_data().is_none()));
                 let _ = reply.send((pending_frames.len(), missing));
                 continue;
             }
@@ -2524,6 +2544,7 @@ impl Worker {
             launch_frame: LaunchFrame::default(),
             last_owner: None,
             hidden: false,
+            carried: PendingRasters::default(),
         })
     }
     /// Publish whether the renderer has work for later frames, and wake an
@@ -2594,7 +2615,8 @@ impl Worker {
         report: &FrameReport,
         #[cfg(test)] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
-        if frame.withdraw_refused(report) { return Ok(true); }
+        if frame.withdraw_refused(report) { self.carried.0.append(&mut frame.pending_rasters.0); return Ok(true); }
+        if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view()); }
         if self.initial_completion.is_some() || !startup.canvas_ready
             || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
             || frame.waits_for_raster() && !self.renderer.raster_ready() {
@@ -2713,12 +2735,13 @@ impl Worker {
         match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
             std::task::Poll::Pending => return Ok(false),
             std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {
+                self.carried.0.append(&mut frame.pending_rasters.0);
                 wake_canvas(&self.area, &self.presented_chrome);
                 return Ok(true);
             },
         }
         self.last_owner = Some(frame.scene.view().owner());
-        if self.renderer.has_pending_submission() { frame.pending_rasters.clear(); }
+        if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
         #[cfg(test)]
         timing.photo_frame(frame.scene.view());
         #[cfg(test)]

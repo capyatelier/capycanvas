@@ -1304,6 +1304,57 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
 }
 
 #[test]
+fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, PortableId};
+    let (mut worker, commands, _chrome, _reply) = RenderWorker::channels(Default::default());
+    let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let refreshed = document.working.target.unwrap();
+    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: document.composition().size,
+        base: None, raster: Default::default(), operations: Default::default() }).unwrap();
+    let occurrence = document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(source), "Ink")).unwrap();
+    document.artwork.stacks.get_mut(document.composition().result).unwrap().entries.insert(0, occurrence);
+    let working = document.working.clone();
+    document = layer_core::Document::from_artwork(document.artwork.clone()).unwrap();
+    document.working = working;
+    let stroked = SourceTarget::Paint(source);
+    let [refresh, lifted] = [layer_core::raster::RasterRevision::pending(), layer_core::raster::RasterRevision::pending()];
+    document.apply(layer_core::Edit::SetRaster { target: refreshed, revision: refresh.clone() }).unwrap();
+    document.apply(layer_core::Edit::SetRaster { target: stroked, revision: lifted.clone() }).unwrap();
+    let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
+    let end = DabBatch { preview_end: None, material_update: 0, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, style, damage: Default::default() };
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let carrier = queued_frame(&commands);
+    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, steps: false });
+    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }));
+    assert!(lifted.failed(), "the refused stroke's own root fails");
+    assert!(refresh.try_data().is_none(), "a refresh of another layer in the same packet keeps its own owner");
+    let mut carrier = carrier;
+    assert_eq!(carrier.refuse(&worker.report, layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }), std::task::Poll::Ready(false));
+    let mut carrier_roots = PendingRasters::default();
+    carrier_roots.0.append(&mut carrier.pending_rasters.0);
+    drop(carrier);
+    assert!(refresh.try_data().is_none(), "abandoning the refused carrier leaves the refresh to a later frame");
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut later = queued_frame(&commands);
+    later.pending_rasters.take(&mut carrier_roots, later.scene.view());
+    assert!(later.pending_rasters.0.iter().any(|(raster, _)| *raster == refresh), "the next frame that captures the refresh carries it");
+    drop(later);
+    assert!(refresh.failed(), "the refresh fails with the frame that last carried it");
+}
+
+#[test]
 fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_stroke_keeps_what_it_drew() {
     use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
     #[derive(Default)]

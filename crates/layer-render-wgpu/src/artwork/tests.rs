@@ -353,3 +353,15 @@ fn liquify_exact_preview_reprepares_resources_after_mask_upload() {
 fn dry_exact_preview_reprepares_resources_after_mask_upload() {
     exact_preview_after_mask_upload(BrushExecution::Dry);
 }
+
+#[test]
+fn a_pending_frame_fails_only_the_roots_its_final_slice_captures() {
+    let mut layer = crate::layer_tests::placement::paint_document([256; 2], "pending roots");
+    crate::layer_tests::placement::paint_mut(&mut layer).raster = RasterRevision::pending();
+    let root = crate::layer_tests::placement::paint(&layer).raster.clone();
+    let frame = |commit_rasters| Arc::new(Frame::new(FramePacket { commit_rasters, ..packet(layer.scene(), [256; 2]) }, Default::default()));
+    drop(PendingFrame::new(frame(false), packet(layer.scene(), [256; 2]).view, layer_core::StrokeId(1)));
+    assert!(!root.failed(), "a nonfinal slice owns no root");
+    drop(PendingFrame::new(frame(true), packet(layer.scene(), [256; 2]).view, layer_core::StrokeId(1)));
+    assert!(root.failed(), "the final slice fails the root it owned");
+}

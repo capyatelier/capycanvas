@@ -426,16 +426,16 @@ impl WgpuRasterizer {
     }
 
     fn native_commit_keys(&self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])->Result<(usize,u64,u64),GpuRasterError> {
-        let pending:BTreeSet<_>=source_access::placed_targets(scene).filter(|target|scene.raster(*target).is_some_and(|root|root.try_data().is_none())).collect();
+        let pending=source_access::pending_roots(scene);
         let mut keys=BTreeSet::new();
         for &(target,ref output) in outputs {
-            if !pending.contains(&target) {continue;}
+            if !pending.contains_key(&target) {continue;}
             if let Some(key)=output.native_key() {keys.insert((target,key));}
         }
-        for &target in &pending {keys.extend(self.native_capture_keys(scene,target,std::iter::empty()).into_iter().map(|key|(target,key)));}
+        for (&target,&scene) in &pending {keys.extend(self.native_capture_keys(scene,target,std::iter::empty()).into_iter().map(|key|(target,key)));}
         let mut bytes=0u64;let mut largest=0;
         for &(target,key) in &keys {
-            let size=key.plane.descriptor_for(self.document_color(),scene.color_mode(target)).byte_len([PAGE_SIZE;2]).unwrap() as u64;
+            let size=key.plane.descriptor_for(self.document_color(),pending[&target].color_mode(target)).byte_len([PAGE_SIZE;2]).unwrap() as u64;
             bytes=bytes.checked_add(size).ok_or(GpuRasterError::SizeOverflow)?;largest=largest.max(size);
         }
         Ok((keys.len(),bytes,largest))
@@ -453,7 +453,7 @@ impl WgpuRasterizer {
 
     pub(crate) fn prepare_native_admission(&mut self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])
         ->Result<NativeAdmission,GpuRasterError> {
-        if source_access::placed_targets(scene).any(|target|scene.raster(target).is_some_and(|root|root.try_data().is_none())) {
+        if !source_access::pending_roots(scene).is_empty() {
             let runtime=self.raster.get_or_insert_with(Default::default);
             runtime.ensure_worker()?;
             if runtime.worker.as_ref().is_some_and(|worker|!worker.ready()) {return Err(GpuRasterError::NotReady);}
@@ -473,9 +473,8 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn prepare_native_rasters(&mut self, scene: SceneView<'_>, submission:Option<&submission::Submission>) -> Result<Option<NativeJob>, GpuRasterError> {
-        if self.native_edit.is_none()
-            || !source_access::placed_targets(scene).any(|target| scene.raster(target).is_some_and(|r| r.try_data().is_none()))
-        {
+        let pending = source_access::pending_roots(scene);
+        if self.native_edit.is_none() || pending.is_empty() {
             if let Some(restore)=&mut self.restore_preflight {restore.native=None;}
             return Ok(None);
         }
@@ -495,11 +494,8 @@ impl WgpuRasterizer {
         let runtime = self.raster.as_ref().unwrap();
         let mut inputs = Vec::new();
         let mut canonical=Vec::new();let mut intents=Vec::new();let mut working_inputs=Vec::new();
-        for target in source_access::placed_targets(scene).filter(|t| scene.raster(*t).is_some()) {
-            let (id, revision) = (target, scene.raster(target).unwrap());
-            if revision.try_data().is_some() {
-                continue;
-            }
+        for (&id, &scene) in &pending {
+            let revision = scene.raster(id).unwrap();
             let Some(current) = runtime.targets.get(&id) else {
                 continue;
             };

@@ -1098,8 +1098,7 @@ fn settle_completed_capture(preview_fits: bool) {
     r.scene_pipelines.source = crate::scene::Pipelines::new(&r.device).source;
     r.set_preparation_wake(Arc::new(|| {}));
     r.wait_idle().unwrap();
-    r.settling = Some(crate::artwork::PendingFrame { frame: Arc::new(crate::artwork::Frame::new(frame, Default::default())), view: frame.view,
-        operation: layer_core::StrokeId(1), capture: None });
+    r.settling = Some(crate::artwork::PendingFrame::new(Arc::new(crate::artwork::Frame::new(frame, Default::default())), frame.view, layer_core::StrokeId(1)));
     let submissions = r.metrics.submissions;
     let captured = |r: &WgpuRasterizer| r.settling.as_ref().and_then(|pending| pending.capture.as_ref()).is_some_and(|capture| capture.complete());
     wait_until("the settlement completes its capture", || {

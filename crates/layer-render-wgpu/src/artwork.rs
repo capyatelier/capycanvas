@@ -14,19 +14,23 @@ pub(super) struct Frame {
     pub inspect_mask: Option<layer_core::authored::OccurrenceHandle>,
     pub previews: Vec<DabBatch>,
     preview_dabs: Vec<Dab>,
+    pub commit_rasters: bool,
 }
 pub(super) struct PendingFrame {
     pub frame: Arc<Frame>,
     pub view: ViewState,
     pub operation: layer_core::StrokeId,
     pub capture: Option<raster::native_edit::NativeJob>,
+    owned: Vec<layer_core::raster::RasterRevision>,
 }
 impl PendingFrame {
+    pub fn new(frame: Arc<Frame>, view: ViewState, operation: layer_core::StrokeId) -> Self {
+        let scene = frame.scene.view();
+        let owned = frame.commit_rasters.then(|| source_access::pending_rasters(scene).into_iter().map(|(_, root)| root).collect()).unwrap_or_default();
+        Self { frame, view, operation, capture: None, owned }
+    }
     pub fn fail(&self, error: &str) {
-        let view = self.frame.scene.view();
-        for root in source_access::placed_targets(view).filter_map(|target| view.raster(target)) {
-            if root.try_data().is_none() { let _ = root.publish(Err(error.into())); }
-        }
+        for root in self.owned.iter().filter(|root| root.try_data().is_none()) { let _ = root.publish(Err(error.into())); }
     }
 }
 impl Drop for PendingFrame {
@@ -110,11 +114,12 @@ impl Frame {
             inspect_mask: packet.inspect_mask,
             previews,
             preview_dabs,
+            commit_rasters: packet.commit_rasters,
         }
     }
     pub fn without_previews(&self) -> Self { Self { previews: Vec::new(), preview_dabs: Vec::new(), ..self.clone() } }
     pub fn settlement(&self, extent: [u32; 2], view: ViewState, composite_all: bool) -> FramePacket<'_> {
-        FramePacket { view, composite_all, ..self.packet(extent) }
+        FramePacket { view, composite_all, commit_rasters: self.commit_rasters, ..self.packet(extent) }
     }
     pub fn packet(&self, extent: [u32; 2]) -> FramePacket<'_> {
         FramePacket {

@@ -52,6 +52,7 @@ mod bristle_table;
 mod kernel_spirv;
 mod color_sample;
 mod source_access;
+pub use source_access::pending_rasters;
 mod material_sources;
 mod brush_tiles;
 mod dry_material;
@@ -4547,7 +4548,7 @@ impl WgpuRasterizer {
             self.uploads.finish(&encoder);
             self.metrics.command_passes += encoder.pass_count();
             self.hold_background(false,&encoder);
-            self.last_submission = encoder.submit(&self.queue);
+            self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
             self.telemetry.submitted(&self.queue);
             self.settling = Some(pending);
         } else {
@@ -4576,6 +4577,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn raster_dependencies_ready(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> bool {
         self.activate_presentation(packet.scene);
+        source_access::fail_orphaned_roots(packet.scene);
         if self.retained_transition_frame(packet, preview) { return true; }
         if preview.is_some_and(|preview| preview.transform.validate().is_err()) { return true; }
         let installed = preview.map(|preview| self.transform_preview.replace(preview.clone()));
@@ -5289,7 +5291,7 @@ impl WgpuRasterizer {
                 let cooperative = !packet.reset_layers && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
                 self.encode_heal(batch, &mut encoder, cooperative)?;
                 if cooperative && self.retouch.as_ref().is_some_and(|s| s.heal_pending()) {
-                    self.settling = Some(artwork::PendingFrame { frame: Arc::new(artwork::Frame::new(packet, context.clone())), view: requested_view, operation: packet.operation(), capture: None });
+                    self.settling = Some(artwork::PendingFrame::new(Arc::new(artwork::Frame::new(packet, context.clone())), requested_view, packet.operation()));
                 }
             }
         }
@@ -5318,7 +5320,7 @@ impl WgpuRasterizer {
             None => match self.encode_native_rasters(packet.scene,&mut encoder) {
                 Ok(commit)=>commit,
                 Err(error) if error.is_preparation_pending()=>{
-                    self.settling=Some(artwork::PendingFrame {frame:Arc::new(artwork::Frame::new(packet,context.clone())),view:requested_view,operation:packet.operation(),capture:None});
+                    self.settling=Some(artwork::PendingFrame::new(Arc::new(artwork::Frame::new(packet,context.clone())),requested_view,packet.operation()));
                     None
                 },
                 Err(error)=>return Err(error),
