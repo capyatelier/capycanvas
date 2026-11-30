@@ -1038,3 +1038,69 @@ fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cell
         assert!(settling_dep[0] > 0.4, "dry settling cell moves suspended pigment to deposit: {settling_dep:?}");
     }
 }
+
+#[test]
+fn unselected_grow_shortcut_matches_masked_path_with_and_without_selection_edge() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let extent = [510, 510];
+    let sim = include_str!("sim.wgsl");
+    let grow_at = sim.find("fn grow(").expect("sim.wgsl must define fn grow");
+    let grow_end = sim[grow_at..].find("\nfn ").map_or(sim.len(), |end| grow_at + end);
+    let grow_src = &sim[grow_at..grow_end];
+    let needle = "if brush_selection.info.y == 0u {";
+    assert_eq!(grow_src.matches(needle).count(), 1, "fn grow must contain one unselected branch");
+    let masked_sim = format!("{}{}{}", &sim[..grow_at], grow_src.replacen(needle, "if false {", 1), &sim[grow_end..]);
+    let fast_p = Arc::new(Pipelines::new(&h.r.device, [8, 8]));
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, [8, 8], &masked_sim));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(fast_p.kernels())).unwrap();
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+    let header = [0u32, 0, 512, 512, 0, 2, 0, 0];
+    let row_words: Vec<u32> = (0..128u32).map(|w| {
+        let base = w * 4;
+        let byte = |x: u32| if x < 248 { 0xFFu32 } else if x == 248 { 0xB0 } else if x == 249 { 0x60 } else if x == 250 { 0x20 } else if x < 264 { 0xAA } else { 0x00 };
+        byte(base) | (byte(base + 1) << 8) | (byte(base + 2) << 16) | (byte(base + 3) << 24)
+    }).collect();
+    let selection_bytes: Vec<u8> = header.into_iter()
+        .chain(std::iter::repeat_n(&row_words, 512).flatten().copied())
+        .flat_map(u32::to_le_bytes).collect();
+    let selection = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: &selection_bytes, usage: wgpu::BufferUsages::STORAGE,
+    });
+    let seed = |[x, y]: [u32; 2]| {
+        let wet = (56..72).contains(&x) && (56..72).contains(&y) || (x >= 124 && y >= 124);
+        let word = match (x + y) % 4 { 0 => 0, 1 => 0x5555_5555, 2 => 0x0303_0000, _ => 0xAAAA_0F0F };
+        Cell { word, ..prewet(if wet { 0.75 } else { 0. }, if wet { 0.3 } else { 0. }) }
+    };
+    for (selected, label) in [(None, "unselected"), (Some(&selection), "selection edge")] {
+        let mut fast = h.layer_with(fast_p.clone(), &tiles, extent);
+        let mut reference = h.layer_with(ref_p.clone(), &tiles, extent);
+        for layer in [&mut fast, &mut reference] {
+            layer.select(selected);
+            for &tile in &tiles { h.set_tile(layer, tile, seed); }
+        }
+        let initial: Vec<Vec<u32>> = tiles.iter().map(|&t| h.words(&fast, t)).collect();
+        for serial in 0..13 {
+            for layer in [&mut fast, &mut reference] { h.steps(layer, serial..serial + 1, Rate::Sixty, FLOOD); }
+            if tick(serial, Rate::Sixty).grow {
+                assert_eq!(fast.growing.listed(), reference.growing.listed(), "{label} tick {serial} dispatched tiles");
+                for &tile in &tiles {
+                    assert!(h.padded(&fast, tile) == h.padded(&reference, tile), "{label} tile {tile:?} tick {serial}");
+                    assert_eq!(h.activity(&fast, fast.slot(tile).unwrap()), h.activity(&reference, reference.slot(tile).unwrap()),
+                        "{label} tile {tile:?} activity tick {serial}");
+                }
+            }
+        }
+        let grown: Vec<Vec<u32>> = tiles.iter().map(|&t| h.words(&fast, t)).collect();
+        assert_ne!(grown, initial, "{label}: extent must grow during test");
+        if selected.is_some() {
+            let has_fractional = grown.iter().zip(&initial).flat_map(|(after, before)| after.iter().zip(before))
+                .any(|(&after, &before)| after != before && (0..16).any(|bit| {
+                    let old = (before >> (2 * bit)) & 3;
+                    let new = (after >> (2 * bit)) & 3;
+                    new > old && (new == 1 || new == 2)
+                }));
+            assert!(has_fractional, "selection edge must produce newly grown fractional levels 1 or 2");
+        }
+    }
+}

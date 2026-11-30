@@ -387,6 +387,15 @@ fn joins(pixel: vec2<i32>, first: vec2<i32>, c: f32, wx: f32, wy: f32, height: f
     return u32(wp * scale + 0.5 * (height - 0.5) > 1.0 && in_document(first + pixel)) << u32(pixel.y * 4 + pixel.x);
 }
 
+fn expand_joined(bits: u32) -> u32 {
+    var x = bits & 0xFFFFu;
+    x = (x | (x << 8u)) & 0x00FF00FFu;
+    x = (x | (x << 4u)) & 0x0F0F0F0Fu;
+    x = (x | (x << 2u)) & 0x33333333u;
+    x = (x | (x << 1u)) & 0x55555555u;
+    return x | (x << 1u);
+}
+
 @compute @workgroup_size(16, 16)
 fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatch[id.z];
@@ -412,10 +421,16 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     | joins(vec2<i32>(2, y), first, c, e, wy, row.z, scale) | joins(vec2<i32>(3, y), first, c, e, wy, row.w, scale);
             }
         }
-        for (var bit = 0u; bit < 16u; bit += 1u) {
-            if ((joined >> bit) & 1u) == 0u { continue; }
-            let shift = 2u * bit;
-            out = (out & ~(3u << shift)) | (max((out >> shift) & 3u, selected_level(first + vec2<i32>(i32(bit % 4u), i32(bit / 4u)))) << shift);
+        if joined != 0u {
+            if brush_selection.info.y == 0u {
+                out |= expand_joined(joined);
+            } else {
+                for (var bit = 0u; bit < 16u; bit += 1u) {
+                    if ((joined >> bit) & 1u) == 0u { continue; }
+                    let shift = 2u * bit;
+                    out = (out & ~(3u << shift)) | (max((out >> shift) & 3u, selected_level(first + vec2<i32>(i32(bit % 4u), i32(bit / 4u)))) << shift);
+                }
+            }
         }
     }
 
