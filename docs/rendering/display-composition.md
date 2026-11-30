@@ -205,7 +205,9 @@ Replacing a scene preserves this cache; changing document color resets it.
 Other native sources use the shared paint and
 mask gatherers; minified sources use retained reduced windows or streamed tiles. Composition batches
 uniform records and compute dispatches, flushing before source preparation,
-transforms, effects or reduction consume or replace their inputs. Admission
+transforms, effects or reduction consume or replace their inputs; streamed-step
+batching and writing-encoder publication follow the
+[reduced-cell streaming rules](../internals/rendering.md#merges). Admission
 reserves the root, its adjacent mip,
 bounded working tiles and placement gathers separately. Panning reuses valid
 overlap. New root pages initialize completely; warm root pages update contact

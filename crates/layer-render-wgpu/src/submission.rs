@@ -268,6 +268,8 @@ impl CommandEncoder {
     }
     pub fn on_submitted_work_done(&self,callback:impl FnOnce()+Send+'static) {self.completions.borrow_mut().push(Box::new(callback));}
     pub fn hold(&self,value:impl Send+'static) {self.on_submitted_work_done(move||drop(value));}
+    #[cfg(test)]
+    pub(crate) fn completion_count(&self)->usize {self.completions.borrow().len()}
     pub fn retire(&self,value:impl Send+'static) {
         #[cfg(not(target_arch="wasm32"))]
         {let value=self.poll.handle(&self.device).retirement(value);self.on_submitted_work_done(move||value.complete());}

@@ -686,9 +686,9 @@ impl Cache {
                             .map(|changed|paint_transform::texel_rect(changed.window_local(region),side));
                         if let Some(texels)=texels {crop(&mut scene.jobs[start..],texels);}
                         if let Some((stroked,reads))=now {fresh.push((cell,stroked,reads));}
-                        for write in &mut unit.window {write.witness=witness(cell);}
-                        unit.work=scene.planned_work(start);units.push(unit);
                         let written=texels.map_or(region,|[x,y,width,height]|PixelRect::new(x*side,y*side,(x+width)*side,(y+height)*side).translated([region.min_x(),region.min_y()]).intersect(region));
+                        for write in &mut unit.window {write.witness=witness(cell); write.region=written;}
+                        unit.work=scene.planned_work(start);units.push(unit);
                         composed.push((written,lag.map_or(written,|lag|written.intersect(lag))));
                     },
                     Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished|GpuRasterError::SourceWorkingSetExceeded)=>{scene.discard_jobs_from(start);blocked.push(region);},

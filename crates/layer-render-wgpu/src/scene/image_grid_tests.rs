@@ -379,7 +379,7 @@ fn every_job_stages_the_record_an_unused_slot_would_hold() {
     use super::Image;
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut reused = Scene::new(&r).unwrap();
-    let mut unused = Scene::new(&r).unwrap();
+    let unused = Scene::new(&r).unwrap();
     let image = Image::new(&r, display_mips::Plan::at([PAGE_SIZE; 2], 0), "record target");
     let view = || image.view.clone();
     let sources = || [view(), view(), r.empty_view.clone(), r.empty_paper_view.clone()];
@@ -406,10 +406,12 @@ fn every_job_stages_the_record_an_unused_slot_would_hold() {
     ];
     let (kinds, jobs): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
     let grid = |_| Some([3, 5, 700, 900]);
-    reused.stage_records(&r, &vec![resample(0xff); jobs.len()], grid);
-    reused.stage_records(&r, &jobs, grid);
-    unused.stage_records(&r, &jobs, grid);
-    for ((kind, reused), unused) in kinds.into_iter().zip(reused.upload.chunks(reused.stride)).zip(unused.upload.chunks(unused.stride)) {
+    let (mut reused_bytes, mut unused_bytes) = (vec![0u8; jobs.len() * reused.stride], vec![0u8; jobs.len() * unused.stride]);
+    let float_depth = r.document_color().depth.is_float();
+    reused.pack_records(&vec![resample(0xff); jobs.len()], float_depth, grid, |o, rec| reused_bytes[o..o + RECORD_BYTES].copy_from_slice(rec));
+    reused.pack_records(&jobs, float_depth, grid, |o, rec| reused_bytes[o..o + RECORD_BYTES].copy_from_slice(rec));
+    unused.pack_records(&jobs, float_depth, grid, |o, rec| unused_bytes[o..o + RECORD_BYTES].copy_from_slice(rec));
+    for ((kind, reused), unused) in kinds.into_iter().zip(reused_bytes.chunks(reused.stride)).zip(unused_bytes.chunks(unused.stride)) {
         let kept = reused.iter().zip(unused).position(|(reused, unused)| reused != unused);
         assert_eq!(kept, None, "{kind}: the first byte kept from the record staged before");
     }

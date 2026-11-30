@@ -160,6 +160,10 @@ impl Pixels {
         self.root.iter_mut().chain(&mut self.next).find(|window|window.image.texture==source.image.texture)
             .map(|window|window.take_changes(since))
     }
+    #[cfg(test)]
+    pub(super) fn take_root_changes(&mut self,since:Option<u64>)->Option<(u64,PixelRect)> {
+        self.root.as_mut().map(|window|window.take_changes(since))
+    }
     pub(super) fn hold_current(&mut self,frame:&Arc<SignatureFrame>) {
         if let Some(image)=self.root.as_deref_mut().and_then(Window::committed_mut) {image.current=Some(Current {frame:frame.clone(),derived:false});}
     }
@@ -1643,6 +1647,10 @@ pub(super) struct Projection {
     key: Key,
     versions:Vec<Recorded>,
 }
+#[cfg(test)]
+impl Projection {
+    pub(super) fn keyless(region:PixelRect,image:Held,key:Key)->Self {Self {region,image,key,versions:Vec::new()}}
+}
 struct Shown {recorded:Option<Recorded>,submission:submission::Submission,exact:bool,direct:bool,refused:bool,witness:Option<super::contact::Witness>}
 impl Shown {
     fn unnamed(&self)->bool {self.recorded.is_none() && !self.submission.discarded()}
@@ -1813,37 +1821,37 @@ impl RegionRecords {
         let pipeline=&r.scene_pipelines.scale.output(format).project;
         r.compilation.require([pipeline],startup::DOCUMENT)
     }
-    fn project(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,image:&Image,output:&wgpu::TextureView,
-        plan:display_mips::Plan,region:PixelRect,key:&Key,color:layer_core::color::DocumentColor,blend:layer_core::BlendSpace,
-    )->Result<(wgpu::BindGroup,wgpu::BindGroup,u32,[u32;2],PixelRect),GpuRasterError> {
-        let target_side=1<<plan.level;let source_side=(1<<image.plan.level) as f32;
-        let [x,y,width,height]=paint_transform::texel_rect(region.window_local(plan.bounds),target_side);
-        let matrix=key.color.space.linear_transform(color.space);
-        let origin=[(region.min_x()-image.plan.bounds.min_x()) as f32/source_side,(region.min_y()-image.plan.bounds.min_y()) as f32/source_side];
-        let mut bytes=[0;96];
-        for (destination,value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([x,y,width,height,origin[0].to_bits(),origin[1].to_bits(),(target_side as f32/source_side).to_bits(),working_color::space_id(key.color.space) as u32]
-            .into_iter().chain(matrix.into_iter().flat_map(|row|row.map(|value|(value as f32).to_bits()).into_iter().chain([0])))
-            .chain([u32::from(key.blend_space==layer_core::BlendSpace::Perceptual),u32::from(blend==layer_core::BlendSpace::Perceptual),0,0])) {
-            *destination=value.to_le_bytes();
-        }
-        let offset=self.write(r,encoder,&bytes)?;
-        let binding=Self::binding(r,&image.view,&r.empty_view,output);
-        Ok((self.record_binding.clone(),binding,offset,[width,height],PixelRect::new(x,y,x+width,y+height)))
-    }
-    fn project_batch(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,copies:&[(&Projection,&Image)],
+    pub(super) fn project_batch(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,copies:&[(&Projection,&Image)],
         color:layer_core::color::DocumentColor,blend:layer_core::BlendSpace,before_write:impl FnOnce(),
     )->Result<(),GpuRasterError> {
-        let mut records=Vec::with_capacity(copies.len());
-        for (copy,output) in copies {
-            records.push(if copy.image.plan.level==output.plan.level && copy.image.texture.format()==output.texture.format()
-                && copy.key.color==color && copy.key.blend_space==blend {None}
-                else {Some(self.project(r,encoder,&copy.image,&output.view,output.plan,copy.region,&copy.key,color,blend)?)});
-        }
+        let direct=|copy:&Projection,output:&Image|copy.image.plan.level==output.plan.level && copy.image.texture.format()==output.texture.format()
+            && copy.key.color==color && copy.key.blend_space==blend;
+        let projected=copies.iter().filter(|(copy,output)|!direct(copy,output)).count();
+        let (records,base)=self.write_batch(r,encoder,projected,|mapped,stride| {
+            let mut slot=0;
+            for &(copy,output) in copies {
+                if direct(copy,output) {continue;}
+                let (plan,image,key)=(output.plan,&copy.image,&copy.key);
+                let (target_side,source_side)=(1<<plan.level,(1<<image.plan.level) as f32);
+                let [x,y,width,height]=paint_transform::texel_rect(copy.region.window_local(plan.bounds),target_side);
+                let matrix=key.color.space.linear_transform(color.space);
+                let origin=[(copy.region.min_x()-image.plan.bounds.min_x()) as f32/source_side,(copy.region.min_y()-image.plan.bounds.min_y()) as f32/source_side];
+                let mut words=[0u32;24];
+                words[..8].copy_from_slice(&[x,y,width,height,origin[0].to_bits(),origin[1].to_bits(),(target_side as f32/source_side).to_bits(),working_color::space_id(key.color.space) as u32]);
+                for (row_index,row) in matrix.into_iter().enumerate() {words[8+row_index*4..11+row_index*4].copy_from_slice(&row.map(|value|(value as f32).to_bits()));}
+                words[20]=u32::from(key.blend_space==layer_core::BlendSpace::Perceptual);words[21]=u32::from(blend==layer_core::BlendSpace::Perceptual);
+                let mut bytes=[0u8;96];Self::write_words(&mut bytes,&words);
+                mapped.slice(slot*stride..slot*stride+96).copy_from_slice(&bytes);
+                slot+=1;
+            }
+        })?;
         before_write();
-        let mut pass:Option<wgpu::ComputePass<'static>>=None;
-        let mut written=Vec::<(wgpu::Texture,PixelRect)>::new();
-        for ((copy,output),record) in copies.iter().zip(records) {
-            if let Some((records,binding,offset,[width,height],area))=record {
+        let (mut slot,mut pass,mut written)=(0u32,None::<wgpu::ComputePass<'static>>,Vec::<(wgpu::Texture,PixelRect)>::new());
+        for &(copy,output) in copies {
+            if !direct(copy,output) {
+                let [x,y,width,height]=paint_transform::texel_rect(copy.region.window_local(output.plan.bounds),1<<output.plan.level);
+                let (area,binding,offset)=(PixelRect::new(x,y,x+width,y+height),Self::binding(r,&copy.image.view,&r.empty_view,&output.view),base+slot*self.stride);
+                slot+=1;
                 if written.iter().any(|(texture,previous)|*texture==output.texture && !previous.intersect(area).is_empty()) {drop(pass.take());written.clear();}
                 let pass=pass.get_or_insert_with(||encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label:Some("project retained composite pages"),timestamp_writes:None}).forget_lifetime());
@@ -2028,12 +2036,13 @@ impl Cache {
         self.wrote_window(changed);
         Ok(changed)
     }
-    pub(super) fn show(&self,write:Write,submission:submission::Submission) {
-        if write.key.level!=self.plan.level || write.accepted.is_none() && self.gesture.is_none() {return;}
+    pub(super) fn show(&self,write:Write,submission:submission::Submission)->bool {
+        if write.key.level!=self.plan.level || write.accepted.is_none() && self.gesture.is_none() {return false;}
         let mut cells=self.cells.lock().unwrap();
         let index=Cells::index(self.plan,write.key.coordinate);
         let previous=std::mem::replace(&mut cells.cells[index],Cell::showing(Shown {recorded:write.accepted.map(|accepted|accepted.recorded),submission:submission.clone(),exact:write.accuracy==Accuracy::Exact,direct:true,refused:false,witness:write.witness})).shown;
         cells.unconfirmed.push((submission,index,previous));
+        true
     }
     pub(super) fn commit_window(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
         let Some((store,cells,template))=self.cells() else {return Ok(());};
@@ -2056,9 +2065,13 @@ impl Cache {
         self.complete=count as usize==cell_count;
         let level=self.plan.level;let window=self.plan.bounds;
         let data=[count,window.min_x()>>level,window.min_y()>>level,window.max_x().div_ceil(1<<level),window.max_y().div_ceil(1<<level)];
-        #[cfg(test)]
-        let observed_written=written.clone();
-        r.uploads.write_at(encoder,&self.geometry,12,&data.into_iter().chain(written).flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
+        let mut header=[0u8;32];
+        RegionRecords::write_words(&mut header[..12],&self.projection_scales());
+        RegionRecords::write_words(&mut header[12..32],&data);
+        r.uploads.write_mapped(encoder,&self.geometry,0,self.geometry.size(),|mapped| {
+            mapped.slice(..32).copy_from_slice(&header);
+            for (index,word) in written.iter().enumerate() {mapped.slice(32+index*4..36+index*4).copy_from_slice(&word.to_le_bytes());}
+        })?;
         self.pixels.commit_root(encoder.submission(),Vec::new(),versions,current,same.then_some(authored));
         self.pixels.certify_root(self.complete,(self.complete && self.graph.motion.is_none()).then(||self.graph.blend_space()),keyed);
         self.pixels.carry_to_next(encoder.submission());
@@ -2066,7 +2079,7 @@ impl Cache {
         {
             let root=self.pixels.committed_root().unwrap();
             crate::test_support::record_published_coverage(crate::test_support::coverage_hash(&self.geometry),&root.submission,crate::test_support::PublishedCoverage {
-                plan:root.image.plan,receipt:root.submission.observation_id(),pages:Vec::new(),written:observed_written,
+                plan:root.image.plan,receipt:root.submission.observation_id(),pages:Vec::new(),written,
             });
         }
         Ok(())

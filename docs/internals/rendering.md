@@ -316,10 +316,16 @@ thumbnails (`an_undo_at_fit_composes_no_level_zero_cell_and_shows_its_whole_pict
 A reduced cell is admitted once, before its first layer write. The grant holds
 the cell's output, every layer page it reads, its scratch and the decoded tiles
 of the native coordinates it holds at once that the view's earlier cells cannot
-lend; the cell then writes its layer pages one native coordinate at a time,
-every layer at that coordinate together, holds the following coordinates'
-decodes in flight up to one source array ahead, and keeps its place across
-frames while it waits for them. The grant pins the decoded tiles the cell will
+lend; each streamed step owns one native coordinate's reads, writing every layer
+at that coordinate together, holding the following coordinates' decodes in
+flight up to one source array ahead, and keeping its place across frames while
+it waits for them. Several ready steps can share a batch within the existing
+budget, holding their sources together until the batch is encoded, with one
+mapped upload for that batch's uniform records, earlier producers running first
+and consumers finishing before their scratch is reused. Reads are tracked and
+page coverage is published on the encoder that wrote the pixels, including when
+an upload splits the encoder; streamed steps are removed only after successful
+encoding, and an encoding error returns each step's sources to its step. The grant pins the decoded tiles the cell will
 read, never lends one of them to the cell's own missing tiles and counts a new
 source array whole; once it is spent, the next coordinate waits for the
 submission whose read frees a slot instead of asking for more room

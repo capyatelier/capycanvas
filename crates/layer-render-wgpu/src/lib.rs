@@ -298,6 +298,8 @@ impl Uploads {
             offset,
             size.get(),
         );
+        #[cfg(test)]
+        test_support::PassCounts { buffer_writes: 1, ..Default::default() }.record();
         Ok(())
     }
     /// Write directly into reusable mapped staging storage. The copy stays at

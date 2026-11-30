@@ -394,17 +394,17 @@ fn effect_mask_bindings_reuse_retire_and_bound_real_texture_views() {
             label: Some("mask binding lifetime oracle"), layout: &layout, entries: &entries,
         })
     };
-    let original = scene.mask_bindings.get(&views, || create(&views)).clone();
+    let original = scene.mask_bindings.get(&views, || create(&views));
     scene.begin_frame();
-    assert_eq!(*scene.mask_bindings.get(&views, || panic!("an unchanged mask set must reuse its binding")), original);
+    assert_eq!(scene.mask_bindings.get(&views, || panic!("an unchanged mask set must reuse its binding")), original);
     let distinct_flags = (views.0.clone(), r.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("distinct changed-cell binding"), size: 20, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
     }));
-    assert_ne!(*scene.mask_bindings.get(&distinct_flags, || create(&distinct_flags)), original,
+    assert_ne!(scene.mask_bindings.get(&distinct_flags, || create(&distinct_flags)), original,
         "matching mask textures must not share bindings with a different changed-cell buffer");
     scene.forget_bindings(&[views.0[0].clone()]);
     assert!(scene.mask_bindings.entries.is_empty());
-    assert_ne!(*scene.mask_bindings.get(&views, || create(&views)), original);
+    assert_ne!(scene.mask_bindings.get(&views, || create(&views)), original);
     for _ in 0..=4096 {
         let mut distinct = views.clone();
         distinct.0[0] = r.empty_view.texture().create_view(&Default::default());

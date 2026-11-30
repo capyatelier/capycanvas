@@ -246,41 +246,80 @@ impl Job {
         }
     }
 }
+fn same_unit(unit_ends: &[usize], a: usize, b: usize) -> bool {
+    unit_ends.partition_point(|&end| end <= a) == unit_ends.partition_point(|&end| end <= b)
+}
 fn needs_blend(device:&PipelineDevice,job:&Job)->bool {
     device.portable_blend() && matches!(job,Job::Draw {over:true,..}|Job::Watercolor {..})
 }
-fn portable_draw(device:&PipelineDevice,jobs:&[Job],index:usize)->bool {
+fn portable_draw(device:&PipelineDevice,jobs:&[Job],index:usize,unit_ends:&[usize])->bool {
     let target=match &jobs[index] {Job::Draw {target,..}|Job::Watercolor {target,..}=>target,_=>return false};
-    needs_blend(device,&jobs[index]) && !(index>0 && matches!(&jobs[index-1],Job::Clear(previous,color)
+    needs_blend(device,&jobs[index]) && !(index>0 && same_unit(unit_ends,index-1,index) && matches!(&jobs[index-1],Job::Clear(previous,color)
         if previous==target && *color==wgpu::Color::TRANSPARENT))
 }
-fn bound_fragment(device: &PipelineDevice, jobs: &[Job], index: usize) -> Option<usize> {
+fn bound_fragment(device: &PipelineDevice, jobs: &[Job], index: usize, unit_ends: &[usize]) -> Option<usize> {
     let Job::Draw {target, data, over, pipeline, ..} = &jobs[index] else {return None;};
     if is_compute(&jobs[index]) {return None;}
-    let format = if portable_draw(device, jobs, index) {device.working_format()} else {target.texture().format()};
+    let format = if portable_draw(device, jobs, index, unit_ends) {device.working_format()} else {target.texture().format()};
     pipeline.or_else(|| fragment_pipeline(data[8] as u32, *over, format == device.scalar_format()))
 }
-fn material_compute(jobs:&[Job],index:usize)->bool {
+fn material_compute(jobs:&[Job],index:usize,unit_ends:&[usize])->bool {
     match &jobs[index] {
         Job::Placement(_) | Job::Reduce {..} | Job::Compose {..} | Job::Resample {..}=>true,
-        Job::Watercolor {target,..}=>index>0 && matches!(&jobs[index-1],Job::Clear(previous,color) if previous==target && *color==wgpu::Color::TRANSPARENT),
+        Job::Watercolor {target,..}=>index>0 && same_unit(unit_ends,index-1,index) && matches!(&jobs[index-1],Job::Clear(previous,color) if previous==target && *color==wgpu::Color::TRANSPARENT),
         _=>false,
     }
 }
-fn material_run_end(jobs:&[Job],start:usize)->usize {
+fn material_conflicts(jobs:&[Job],start:usize,end:usize,next:usize,unit_ends:&[usize])->bool {
+    if unit_ends.is_empty() {return false;}
+    let next_write=jobs[next].material_write();
+    (start..end).any(|prev| {
+        if same_unit(unit_ends,prev,next) {return false;}
+        if let Some((pw,pr))=jobs[prev].material_write() {
+            if jobs[next].material_reads(pw) {return true;}
+            if let Some((nw,nr))=next_write && pw==nw && !pr.intersect(nr).is_empty() {return true;}
+        }
+        next_write.is_some_and(|(nw,_)|jobs[prev].material_reads(nw))
+    })
+}
+fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
     (start+1..jobs.len()).find(|&index|match &jobs[index] {
-        Job::Publish {..}=>false,
-        Job::DecodedTile(pending)=>jobs[start..index].iter().any(|job|match job {
-            Job::Placement(job)=>job.reads(pending.texture.raw()),
-            Job::Reduce {sources,..}|Job::Compose {sources,..}=>sources.iter().any(|source|source.texture()==pending.texture.raw()),
-            Job::Resample {views,..}=>views[0].texture()==pending.texture.raw(),
-            _=>false,
-        }),
-        Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..})) || !material_compute(jobs,index+1),
-        _=>!material_compute(jobs,index),
+        Job::Publish {..}=>!unit_ends.is_empty(),
+        Job::DecodedTile(pending)=>jobs[start..index].iter().any(|job|job.material_reads(pending.texture.raw())),
+        Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..}))
+            || !same_unit(unit_ends,index,index+1)
+            || !material_compute(jobs,index+1,unit_ends)
+            || material_conflicts(jobs,start,index,index+1,unit_ends),
+        _=>!material_compute(jobs,index,unit_ends) || material_conflicts(jobs,start,index,index,unit_ends),
     }).unwrap_or(jobs.len())
 }
 impl Job {
+    fn material_write(&self)->Option<(&wgpu::Texture,PixelRect)> {
+        fn full(texture:&wgpu::Texture)->Option<(&wgpu::Texture,PixelRect)> {Some((texture,PixelRect::full([texture.width(),texture.height()])))}
+        match self {
+            Self::Reduce {output,values,size,kernel,..}=>{
+                let [x,y]=match kernel {
+                    Reduction::Pages=>[values[0],values[1]],
+                    Reduction::Phased=>[values[0]+(values[14]&0xffff),values[1]+(values[14]>>16)],
+                };
+                Some((output.texture(),PixelRect::new(x,y,x+size[0],y+size[1])))
+            }
+            Self::Compose {output,values,..}=>Some((output.texture(),PixelRect::new(values[0],values[1],values[0]+values[2],values[1]+values[3]))),
+            Self::Resample {views,..}=>full(views[1].texture()),
+            Self::Watercolor {target,..}=>full(target.texture()),
+            Self::Placement(job)=>full(job.target()),
+            _=>None,
+        }
+    }
+    fn material_reads(&self,texture:&wgpu::Texture)->bool {
+        match self {
+            Self::Placement(job)=>job.reads(texture),
+            Self::Reduce {sources,..}|Self::Compose {sources,..}=>sources.iter().any(|source|source.texture()==texture),
+            Self::Resample {views,..}=>views[0].texture()==texture,
+            Self::Watercolor {views,..}=>views.iter().any(|view|view.texture()==texture),
+            _=>false,
+        }
+    }
     fn work(&self)->u64 {
         let area=|size:[u32;2]|size.into_iter().map(u64::from).product::<u64>();
         let texture=|view:&wgpu::TextureView|area([view.texture().width(),view.texture().height()]);
@@ -307,7 +346,7 @@ impl Job {
             Self::Transform(_)=>object_cache::PASS_TAPS,
         }
     }
-    fn record(&self,r:&WgpuRasterizer,grid:Option<[u32;4]>)->[u8;RECORD_BYTES] {
+    fn record(&self,float_depth:bool,grid:Option<[u32;4]>)->[u8;RECORD_BYTES] {
         let words=|values:&[u32]| {
             let mut record=[0;RECORD_BYTES];
             for (bytes,value) in record.as_chunks_mut::<4>().0.iter_mut().zip(values) {*bytes=value.to_ne_bytes();}
@@ -321,7 +360,7 @@ impl Job {
             words(&values)
         };
         match self {
-            Self::Reduce {values,..}=>words(&scale::RegionRecords::reduction_record(r,*values)),
+            Self::Reduce {values,..}=>words(&scale::RegionRecords::reduction_record(float_depth,*values)),
             Self::Compose {values,..}=>words(values),
             Self::Resample {values,..}=>*values,
             Self::Fold(fold)=>fold.record(),
@@ -466,7 +505,6 @@ pub(super) struct Scene {
     stride: usize,
     capacity: usize,
     record_count: usize,
-    upload: Vec<u8>,
     pipeline: [Deferred<wgpu::RenderPipeline>; FRAGMENTS.len()],
     pending_pipelines: compile::Needs,
     pub(super) effects: effects::Effects,
@@ -561,33 +599,30 @@ impl Scene {
         result
     }
     fn source_uniform(&mut self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,data:sources::SourceColor)->Result<u32,GpuRasterError> {
-        let offset=(self.reserve_records(r,1)*self.stride) as u32;
+        let offset=(self.reserve_records(r,1)?*self.stride) as u32;
         let mut bytes=[0;144];
         data.write_uniform(&mut bytes);
         r.uploads.write_at(encoder,&self.buffer,u64::from(offset),&bytes)?;
         Ok(offset)
     }
-    fn reserve_records(&mut self,r:&WgpuRasterizer,count:usize)->usize {
-        let base=self.record_count;
-        self.record_count+=count;
-        if self.record_count>self.capacity {
-            self.capacity=self.record_count.next_power_of_two();
-            self.records_charge.resize((self.capacity*self.stride) as u64+32);
-            self.buffer=r.device.create_buffer(&wgpu::BufferDescriptor {
-                label:Some("scene records"),size:(self.capacity*self.stride) as u64,
-                usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
-            });
+    fn reserve_records(&mut self,r:&WgpuRasterizer,count:usize)->Result<usize,GpuRasterError> {
+        if count==0 {return Ok(self.record_count);}
+        let (stride,max)=(self.stride as u64,r.device.limits().max_buffer_size);
+        let needed=self.record_count.checked_add(count).ok_or(GpuRasterError::ExtentUnsupported)?;
+        let total=(count as u64).checked_mul(stride).ok_or(GpuRasterError::ExtentUnsupported)?;
+        let end=(needed as u64).checked_mul(stride).ok_or(GpuRasterError::ExtentUnsupported)?;
+        if needed>self.capacity || end>max || end-stride>u64::from(u32::MAX) {
+            let cap=needed.checked_next_power_of_two().map_or((max/stride) as usize,|n|n.min((max/stride) as usize));
+            if count>cap || total-stride>u64::from(u32::MAX) {return Err(GpuRasterError::ExtentUnsupported);}
+            self.capacity=cap;let size=cap as u64*stride;
+            self.records_charge.resize(size+32);
+            self.buffer=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("scene records"),size,usage:wgpu::BufferUsages::UNIFORM|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
             self.binding=uniform_binding(&r.device,&self.uniforms,&self.buffer);
             self.reduction_binding=scale::RegionRecords::record_binding(r,&self.buffer);
             self.fold_binding=r.scene_pipelines.fold.records(&r.device,&self.buffer);
+            self.record_count=count;return Ok(0);
         }
-        base
-    }
-    fn stage_records(&mut self,r:&WgpuRasterizer,jobs:&[Job],grid:impl Fn(usize)->Option<[u32;4]>) {
-        self.upload.resize(jobs.len()*self.stride,0);
-        for (i,(slot,job)) in self.upload.chunks_exact_mut(self.stride).zip(jobs).enumerate() {
-            slot[..RECORD_BYTES].copy_from_slice(&job.record(r,grid(i)));
-        }
+        Ok(std::mem::replace(&mut self.record_count,needed))
     }
     pub(super) fn analysis_changed(&mut self) {
         self.retire_images(|scene| scene.images = images::ImageStages::charged(&scene.tiers.gpu, &scene.tiers.ram));
@@ -766,8 +801,8 @@ impl Scene {
         let mut index=start;let mut passes=0u64;
         while index<self.jobs.len() {
             passes+=1;
-            if material_compute(&self.jobs,index) {
-                let end=material_run_end(&self.jobs,index);
+            if material_compute(&self.jobs,index,&[start]) {
+                let end=material_run_end(&self.jobs,index,&[start]);
                 passes+=self.jobs[index..end].iter().filter(|job|matches!(job,Job::DecodedTile(tile) if !tile.recorded())).count() as u64;
                 index=end;
             } else {index+=1;}
@@ -866,7 +901,6 @@ impl Scene {
             capacity: 128,
             records_charge: tiers.gpu.charge(stride as u64*128+32),
             record_count: 0,
-            upload: Vec::new(),
             pipeline,
             pending_pipelines: Default::default(),
             effects,
@@ -911,10 +945,7 @@ impl Scene {
     }
     fn reserve_allocation(&mut self,r:&WgpuRasterizer,scalar:bool,reserved:Option<(u64,&mut crate::residency::Reservation)>)->Result<usize,GpuRasterError> {
         let format = if scalar { r.device.scalar_format() } else { r.device.working_format() };
-        let id = self
-            .used
-            .iter()
-            .enumerate()
+        let id = self.used.iter().enumerate()
             .position(|(i, v)| !v.occupied() && self.pool[i].texture.format() == format)
             .unwrap_or(self.pool.len());
         if id == self.pool.len() {
@@ -934,9 +965,7 @@ impl Scene {
         self.used[id].reserve();
         Ok(id)
     }
-    fn free(&mut self, id: usize) {
-        self.used[id].reset();
-    }
+    fn free(&mut self, id: usize) { self.used[id].reset(); }
     fn own(&mut self, id: usize) -> scratch::Lease { self.used[id].lease(id) }
     fn hold_operation_scratch(&mut self,r:&WgpuRasterizer,pages:usize)->Result<(),GpuRasterError> {
         for _ in self.operation_scratch.len()..pages {let page=self.reserve(r)?;let lease=self.own(page);self.operation_scratch.push(lease);}
@@ -2654,7 +2683,7 @@ impl Scene {
         for (i,job) in self.jobs.iter().enumerate().skip(start) {
             if is_compute(job) || matches!(job,Job::Clear(..)) {compute(&r.scene_pipelines.constant.2);}
             match job {
-                Job::Draw {..}=>if let Some(index)=bound_fragment(&r.device,&self.jobs,i) {render(&self.pipeline[index]);},
+                Job::Draw {..}=>if let Some(index)=bound_fragment(&r.device,&self.jobs,i,&[start]) {render(&self.pipeline[index]);},
                 Job::Fold(_)=>compute(&r.scene_pipelines.fold.pipeline),
                 Job::Effect {prepared,..}=> {
                     effects_ready &= prepared.pipeline.ready();
@@ -2678,7 +2707,7 @@ impl Scene {
                 Job::Collection(job)=>job.objects.iter().for_each(|object|compute(if object.samples.is_some_and(|samples|samples.format()==wgpu::TextureFormat::Rg32Uint) {&r.scene_pipelines.objects.preview_integer}else {&r.scene_pipelines.objects.preview})),
                 Job::DecodedTile(source)=>if let Some(pipeline)=source.pipeline(&r.scene_pipelines.source) {render(pipeline);},
                 Job::Transform(region)=>region.pipelines(r).into_iter().flatten().for_each(&mut render),
-                Job::Watercolor {..}=>if material_compute(&self.jobs,i) {compute(&r.pipelines.watercolor_compute.1);}else {render(&r.pipelines.watercolor_composite);},
+                Job::Watercolor {..}=>if material_compute(&self.jobs,i,&[start]) {compute(&r.pipelines.watercolor_compute.1);}else {render(&r.pipelines.watercolor_composite);},
                 _=>{},
             }
         }
@@ -2743,12 +2772,10 @@ impl Scene {
         let ready=self.jobs.iter().position(|job|matches!(job,Job::DecodedTile(source) if !source.ready())).unwrap_or(self.jobs.len());
         let end=if Self::upload_jobs(r,encoder,&self.jobs[..ready],Class::Visible)? {ready}
             else {self.jobs.iter().position(|job|matches!(job,Job::DecodedTile(source) if !source.recorded())).unwrap_or(ready)};
-        let remaining=self.jobs.split_off(end);
-        let ranges=std::mem::take(&mut self.source_jobs);
-        self.source_jobs=ranges.iter().filter_map(|range|{let end=range.end.min(end);(range.start<end).then_some(range.start..end)}).collect();
+        let (remaining,remaining_ranges)=self.split_jobs_from(end);
         let result=self.prepare_jobs(r,encoder,0,Class::Visible).and_then(|ready|if ready {self.encode_jobs_inner(r,encoder,grid)}else {Err(GpuRasterError::NotReady)});
         self.jobs=remaining;
-        self.source_jobs=ranges.into_iter().filter_map(|range|{let start=range.start.max(end);(start<range.end).then(||start-end..range.end-end)}).collect();
+        self.source_jobs=remaining_ranges;
         result?;
         if let Some(Job::DecodedTile(source))=self.jobs.first() {
             if !source.ready() {r.source_receipt=Some(Arc::downgrade(source));source.prepare(r,Class::Visible)?;}
@@ -2764,6 +2791,29 @@ impl Scene {
         Ok(true)
     }
 
+    fn split_jobs_from(&mut self,start:usize)->(Vec<Job>,Vec<std::ops::Range<usize>>) {
+        let suffix=self.jobs.split_off(start);
+        let (mut kept,mut moved)=(Vec::new(),Vec::new());
+        for range in self.source_jobs.drain(..) {
+            if range.end<=start {kept.push(range);}
+            else if range.start>=start {moved.push(range.start-start..range.end-start);}
+            else {kept.push(range.start..start);moved.push(0..range.end-start);}
+        }
+        self.source_jobs=kept;
+        (suffix,moved)
+    }
+    fn ordered_flush_flags(&self)->(bool,bool) {
+        let mut prefix=false;
+        let mut suffix=false;
+        for job in &self.jobs {
+            match job {
+                Job::Placement(_)|Job::Publish {..}=>{prefix=true;suffix=true;break;}
+                Job::DecodedTile(source) if !source.recorded()=>prefix=true,
+                _=>{}
+            }
+        }
+        (prefix,suffix)
+    }
     fn clear_unencoded_jobs(&mut self) {
         self.jobs.clear();self.source_jobs.clear();self.clear_material_pages();
     }
@@ -2779,46 +2829,53 @@ impl Scene {
     }
 
     fn encode_jobs_inner(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>) -> Result<(), GpuRasterError> {
-        self.encode_jobs_watching(r, encoder, grid, None)
+        self.encode_jobs_watching(r, encoder, grid, &[], None)
     }
-    fn encode_jobs_watching(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>,
+    #[cfg(test)]
+    fn encode_jobs_with(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>, unit_ends: &[usize]) -> Result<(), GpuRasterError> {
+        self.encode_jobs_watching(r, encoder, grid, unit_ends, None)
+    }
+    fn encode_jobs_watching(&mut self, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, grid: Option<[u32;4]>, unit_ends: &[usize],
         watch: Option<(&wgpu::Texture, &mut bool)>,
     ) -> Result<(), GpuRasterError> {
         #[cfg(test)]
         crate::scene::sources::assert_reading("job encoding");
 
-        let mut jobs=std::mem::take(&mut self.jobs);
-        let mut source_jobs=std::mem::take(&mut self.source_jobs);
-        let result=self.encode_batch(r,encoder,grid,&jobs,&source_jobs,watch);
-        if result.is_ok() {jobs.clear();source_jobs.clear();}
-        self.jobs=jobs;self.source_jobs=source_jobs;
+        let (mut jobs, mut source_jobs) = (std::mem::take(&mut self.jobs), std::mem::take(&mut self.source_jobs));
+        let result = self.encode_batch(r, encoder, grid, &jobs, &source_jobs, unit_ends, watch);
+        if result.is_ok() { jobs.clear(); source_jobs.clear(); }
+        self.jobs = jobs;
+        self.source_jobs = source_jobs;
         result
     }
+    fn pack_records(&self, jobs: &[Job], float_depth: bool, job_grid: impl Fn(usize) -> Option<[u32; 4]>, mut write: impl FnMut(usize, &[u8; RECORD_BYTES])) {
+        for (i, job) in jobs.iter().enumerate() {
+            write(i * self.stride, &job.record(float_depth, job_grid(i)));
+        }
+    }
 
-    #[expect(clippy::too_many_arguments, reason = "Batch encoding shares jobs, source ranges and optional write watch")]
+    #[expect(clippy::too_many_arguments, reason = "Batch encoding shares jobs, source ranges, unit boundaries and optional write watch")]
     fn encode_batch(
         &mut self,
         r: &mut WgpuRasterizer,
         encoder: &mut crate::submission::CommandEncoder,
-        grid: Option<[u32;4]>, jobs: &[Job], source_jobs: &[std::ops::Range<usize>],
+        grid: Option<[u32;4]>, jobs: &[Job], source_jobs: &[std::ops::Range<usize>], unit_ends: &[usize],
         mut watch: Option<(&wgpu::Texture, &mut bool)>,
     ) -> Result<(), GpuRasterError> {
         let job_grid = |i| grid.filter(|_| !source_jobs.iter().any(|range| range.contains(&i)));
         self.effects.encode_preparation(&mut r.uploads, encoder, jobs.iter().filter_map(|job| match job {
             Job::Effect { prepared, .. } => Some(&prepared._parameters), _ => None,
         }))?;
-        let base=self.reserve_records(r,jobs.len());
-        self.stage_records(r,jobs,job_grid);
-        if !self.upload.is_empty() {
-            r.uploads.write_at(
-                encoder,
-                &self.buffer,
-                (base * self.stride) as u64,
-                &self.upload,
-            )?;
+        let base=self.reserve_records(r,jobs.len())?;
+        if !jobs.is_empty() {
+            let (stride,float_depth)=(self.stride,r.document_color().depth.is_float());
+            r.uploads.write_mapped(encoder,&self.buffer,(base*stride) as u64,(jobs.len()*stride) as u64,|mapped| {
+                self.pack_records(jobs,float_depth,job_grid,|offset,record|mapped.slice(offset..offset+RECORD_BYTES).copy_from_slice(record));
+            })?;
         }
         let overwritten_clear = |i: usize| {
             let Job::Clear(target, _) = &jobs[i] else { return false; };
+            if !same_unit(unit_ends, i, i + 1) { return false; }
             if matches!(jobs.get(i + 1), Some(Job::Fold(fold)) if fold.absorbs(target)) { return true; }
             jobs.get(i + 1).is_some_and(|next|
                 matches!(next, Job::Draw { target: next, .. } | Job::Effect { target: next, .. }
@@ -2829,7 +2886,7 @@ impl Scene {
         #[cfg(test)]
         crate::test_support::PassCounts {scene_dispatches:jobs.iter().enumerate().map(|(i,job)|match job {
             Job::Clear(..)=>u64::from(!overwritten_clear(i)),
-            Job::Draw {..}|Job::Watercolor {..}=>1+u64::from(portable_draw(&r.device,jobs,i)),
+            Job::Draw {..}|Job::Watercolor {..}=>1+u64::from(portable_draw(&r.device,jobs,i,unit_ends)),
             Job::Effect {..}|Job::Reduce {..}|Job::Compose {..}|Job::Resample {..}|Job::Placement(_)|Job::Fold(_)=>1,
             _=>0,
         }).sum(),fold_inputs:jobs.iter().map(|job|if let Job::Fold(fold)=job {fold.layers}else {0}).sum(),..Default::default()}.record();
@@ -2849,8 +2906,8 @@ impl Scene {
             if i < encoded_through {
                 continue;
             }
-            if material_compute(jobs,i) {
-                let end=material_run_end(jobs,i);
+            if material_compute(jobs,i,unit_ends) {
+                let end=material_run_end(jobs,i,unit_ends);
                 let mut draws = Vec::new();
                 let mut resamples = Vec::new();
                 for (j,job) in jobs.iter().enumerate().take(end).skip(i) {
@@ -2887,13 +2944,14 @@ impl Scene {
                             self.placement[*plane].encode_placement(&mut pass, draw);
                         }
                         Job::Watercolor { coordinates, target, views, record } => {
-                            let binding=self.watercolor_bindings.get(views,||views_group(&r.device,"layer watercolor pigment and wetness neighborhood",&r.watercolor_layout,views)).clone();
+                            let binding=self.watercolor_bindings.get(views,||views_group(&r.device,"layer watercolor pigment and wetness neighborhood",&r.watercolor_layout,views));
                             let (layout, pipeline) = &r.pipelines.watercolor_compute;
+                            let owned_output;
                             let output = match self.pool.iter().find(|page| page.view == *target) {
                                 Some(page) => page.scene_output(r, layout),
-                                None => output_bindings.get(target, || crate::bindings::group(
+                                None => { owned_output = output_bindings.get(target, || crate::bindings::group(
                                     &r.device, "watercolor output", layout, [wgpu::BindingResource::TextureView(target)],
-                                )),
+                                )); &owned_output },
                             };
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &r.style_bind_group, &[*record * r.style_stride as u32]);
@@ -2903,7 +2961,7 @@ impl Scene {
                             pass.dispatch_workgroups(PAGE_SIZE.div_ceil(8), PAGE_SIZE.div_ceil(8), 1);
                         }
                         Job::Reduce { output, sources, size, kernel, format,.. } => {
-                            let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output)).clone();
+                            let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output));
                             let kernels=r.scene_pipelines.scale.output(*format);
                             pass.set_pipeline(match kernel {
                                 Reduction::Pages => &kernels.reduce,
@@ -2914,7 +2972,7 @@ impl Scene {
                             pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
                         }
                         Job::Compose { values, output, sources, format,.. } => {
-                            let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output)).clone();
+                            let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output));
                             pass.set_pipeline(&r.scene_pipelines.scale.output(*format).compose);
                             pass.set_bind_group(0, &self.reduction_binding, &[((base+j)*self.stride) as u32]);
                             pass.set_bind_group(1, &binding, &[]);
@@ -2955,15 +3013,16 @@ impl Scene {
                         let size = target.texture().size();
                         let empty = [r.empty_view.clone(), r.empty_view.clone(), r.empty_view.clone(), r.empty_paper_view.clone()];
                         let input = compute_bindings.get(&empty, || compute_source_binding(r, inputs, &empty));
+                        let owned_output;
                         let output = match self.pool.iter().find(|page| page.view == *target) {
                             Some(page) => page.scene_output(r, layout),
-                            None => output_bindings.get(target, || crate::bindings::group(&r.device, "scene normal layers destination", layout, [
+                            None => { owned_output = output_bindings.get(target, || crate::bindings::group(&r.device, "scene normal layers destination", layout, [
                                 wgpu::BindingResource::TextureView(target),
-                            ])),
+                            ])); &owned_output },
                         };
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &self.binding, &[((base + j) * self.stride) as u32]);
-                        pass.set_bind_group(1, input, &[]);
+                        pass.set_bind_group(1, &input, &[]);
                         pass.set_bind_group(2, output, &[]);
                         pass.dispatch_workgroups(size.width.div_ceil(32), size.height.div_ceil(2), 1);
                         continue;
@@ -2971,15 +3030,16 @@ impl Scene {
                     if let Job::Fold(fold)=job {
                         let key=(fold.views(&r.empty_view),fold.transfer.clone());
                         let inputs=fold_bindings.get(&key,||r.scene_pipelines.fold.inputs(&r.device,&key.0,&key.1));
+                        let owned_output;
                         let output = match self.pool.iter().find(|page| page.view == fold.target) {
                             Some(page) => page.scene_output(r, layout),
-                            None => output_bindings.get(&fold.target, || crate::bindings::group(&r.device, "scene fold destination", layout, [
+                            None => { owned_output = output_bindings.get(&fold.target, || crate::bindings::group(&r.device, "scene fold destination", layout, [
                                 wgpu::BindingResource::TextureView(&fold.target),
-                            ])),
+                            ])); &owned_output },
                         };
                         pass.set_pipeline(&r.scene_pipelines.fold.pipeline);
                         pass.set_bind_group(0,&self.fold_binding,&[((base+j)*self.stride) as u32]);
-                        pass.set_bind_group(1,inputs,&[]);
+                        pass.set_bind_group(1,&inputs,&[]);
                         pass.set_bind_group(2,output,&[]);
                         pass.dispatch_workgroups(PAGE_SIZE.div_ceil(32),PAGE_SIZE.div_ceil(2),1);
                         continue;
@@ -2993,9 +3053,9 @@ impl Scene {
                         ));
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0,&self.binding,&[((base+j)*self.stride) as u32]);
-                        pass.set_bind_group(1,input,&[]);
+                        pass.set_bind_group(1,&input,&[]);
                         pass.set_bind_group(2,&prepared.binding,&[]);
-                        pass.set_bind_group(3,output,&[]);
+                        pass.set_bind_group(3,&output,&[]);
                         let size=job_grid(j).map_or([data[2] as u32,data[3] as u32],query_grid_size);
                         debug_assert!(!size.contains(&0), "empty pointwise effect job was queued");
                         pass.dispatch_workgroups(size[0].div_ceil(32),size[1].div_ceil(2),1);
@@ -3004,14 +3064,15 @@ impl Scene {
                     let Job::Draw { target, sources, data, clip, .. } = job else { unreachable!() };
                     pass.set_pipeline(pipeline);
                     let input = compute_bindings.get(sources, || compute_source_binding(r, inputs, sources));
+                    let owned_output;
                     let output = match self.pool.iter().find(|page| page.view == *target) {
                         Some(page) => page.scene_output(r, layout),
-                        None => output_bindings.get(target, || crate::bindings::group(&r.device, "scene normal layers destination", layout, [
+                        None => { owned_output = output_bindings.get(target, || crate::bindings::group(&r.device, "scene normal layers destination", layout, [
                             wgpu::BindingResource::TextureView(target),
-                        ])),
+                        ])); &owned_output },
                     };
                     pass.set_bind_group(0, &self.binding, &[((base + j) * self.stride) as u32]);
-                    pass.set_bind_group(1, input, &[]);
+                    pass.set_bind_group(1, &input, &[]);
                     pass.set_bind_group(2, output, &[]);
                     let drawn = clip.filter(|_| !matches!(data[8] as u32, 13 | 15))
                         .map_or([data[2], data[3]], |clip| [clip.max_x() as f32 - data[0], clip.max_y() as f32 - data[1]]).map(|n| n as u32);
@@ -3090,6 +3151,7 @@ impl Scene {
                             || is_compute(&jobs[j]))
                         .unwrap_or(jobs.len()) };
                     let load = if i > 0
+                        && same_unit(unit_ends, i - 1, i)
                         && let Job::Clear(previous, color) = &jobs[i - 1]
                         && previous == target
                     {
@@ -3097,7 +3159,7 @@ impl Scene {
                     } else {
                         wgpu::LoadOp::Load
                     };
-                    let portable = portable_draw(&r.device,jobs,i);
+                    let portable = portable_draw(&r.device,jobs,i,unit_ends);
                     let source = portable.then(|| r.portable_blend.source(&r.device,target,r.device.working_format()));
                     if portable && let wgpu::LoadOp::Clear(color) = load {
                         let attachments = [Some(attachment(target,wgpu::LoadOp::Clear(color)))];
@@ -3118,7 +3180,7 @@ impl Scene {
                         if effect { self.effect_passes += 1; }
                         for (j, job) in jobs.iter().enumerate().take(end).skip(i) {
                             if let Job::Watercolor { coordinates, views, record, .. } = job {
-                                let binding=self.watercolor_bindings.get(views,||views_group(&r.device,"layer watercolor pigment and wetness neighborhood",&r.watercolor_layout,views)).clone();
+                                let binding=self.watercolor_bindings.get(views,||views_group(&r.device,"layer watercolor pigment and wetness neighborhood",&r.watercolor_layout,views));
                                 pass.set_pipeline(&r.pipelines.watercolor_composite);
                                 pass.set_bind_group(0, &r.style_bind_group, &[*record * r.style_stride as u32]);
                                 pass.set_bind_group(1, &coordinates.0, &[coordinates.1]);
@@ -3151,13 +3213,13 @@ impl Scene {
                                         label:Some("effect tile masks and changed cells"),layout:&self.effects.masks,entries:&entries,
                                     })
                                 });
-                                pass.set_bind_group(3, masks, &[]);
+                                pass.set_bind_group(3, &masks, &[]);
                             } else if let Job::Draw { edges, .. } = job {
                                 pass.set_bind_group(2,edges.as_ref().unwrap_or(&self.edge_binding),&[]);
-                                pass.set_pipeline(&self.pipeline[bound_fragment(&r.device, jobs, j).expect("fragment draw operation")]);
+                                pass.set_pipeline(&self.pipeline[bound_fragment(&r.device, jobs, j, unit_ends).expect("fragment draw operation")]);
                             }
                             pass.set_bind_group(0, &self.binding, &[((base + j) * self.stride) as u32]);
-                            pass.set_bind_group(1, binding, &[]);
+                            pass.set_bind_group(1, &binding, &[]);
                             let (data, clip) = match job {
                                 Job::Draw { data, clip, .. } => (data, *clip),
                                 // A fullscreen triangle extends beyond its rectangle.
@@ -3487,22 +3549,23 @@ impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
         let frame = self.frame;
         self.entries.retain(|_, (used, _)| frame - *used <= 1);
     }
-    pub(super) fn get(&mut self, key: &K, create: impl FnOnce() -> wgpu::BindGroup) -> &wgpu::BindGroup {
+    pub(super) fn get(&mut self, key: &K, create: impl FnOnce() -> wgpu::BindGroup) -> wgpu::BindGroup {
         self.get_by(key, || key.clone(), |_| create())
     }
     pub(super) fn get_by<Q: std::hash::Hash + Eq + ?Sized>(&mut self, query: &Q, key: impl FnOnce() -> K,
-        create: impl FnOnce(&K) -> wgpu::BindGroup) -> &wgpu::BindGroup where K: std::borrow::Borrow<Q> {
-        let frame = self.frame;
-        if let Some(entry) = self.entries.get_mut(query) { entry.0 = frame; } else {
-            if self.entries.len() >= BINDINGS {
-                self.frame += 1;
-                self.entries.clear();
-            }
-            let key = key();
-            let group = create(&key);
-            self.entries.insert(key, (self.frame, group));
+        create: impl FnOnce(&K) -> wgpu::BindGroup) -> wgpu::BindGroup where K: std::borrow::Borrow<Q> {
+        if let Some(entry) = self.entries.get_mut(query) {
+            entry.0 = self.frame;
+            return entry.1.clone();
         }
-        &self.entries.get(query).unwrap().1
+        if self.entries.len() >= BINDINGS {
+            self.frame += 1;
+            self.entries.clear();
+        }
+        let key = key();
+        let group = create(&key);
+        self.entries.insert(key, (self.frame, group.clone()));
+        group
     }
 }
 pub(super) type ResourceBindingKey<const B: usize, const V: usize> = ([wgpu::Buffer; B], [wgpu::TextureView; V]);

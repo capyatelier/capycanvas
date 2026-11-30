@@ -204,7 +204,7 @@ fn waiting_parent(attempt:&mut Attempt)->(PixelRect,Vec<(SourceTarget,SourceRequ
     let handle=match cache.accept_parent(scene,r,frame,region,&requests,0,true,std::slice::from_ref(&root),Root::Store,false,Class::Visible,Class::Visible,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap() {
         Ok(handle)=>handle,Err(refusal)=>panic!("the producer is admitted: {refusal:?}"),
     };
-    let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,Class::Visible,&mut work,None).unwrap()};
+    let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,Class::Visible,&mut work,None,None).unwrap()};
     assert!(matches!(streamed,sources::Streamed::Waiting(_)),"gated decodes keep the producer's stream waiting");
     assert!(cache.streaming(region).unwrap());
     scene.discard_unencoded_jobs();r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
@@ -248,7 +248,7 @@ fn a_waiting_parent_does_not_write_a_reduced_source_page_another_path_has_writte
     loop {
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         scene.begin_frame();
-        let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,Class::Visible,&mut work,None).unwrap()};
+        let streamed={let mut work=crate::test_support::work(false);cache.stream_sources(scene,r,frame,&mut encoder,&handle,&requests,Class::Visible,&mut work,None,None).unwrap()};
         scene.encode_jobs(r,&mut encoder).unwrap();r.uploads.finish(&encoder);encoder.submit(&r.queue);crate::test_support::complete(r);
         if matches!(streamed,sources::Streamed::Complete) {break;}
         assert!(std::time::Instant::now()<deadline,"the producer completes once its inputs are written");

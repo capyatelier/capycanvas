@@ -1679,7 +1679,7 @@ mod tests {
                 if !nav_cache.sources_ready(&scene,r,&reqs) {
                     let node=nav_cache.graph.content.clone().unwrap_or_else(||nav_cache.graph.root.clone().unwrap());
                     let handle=nav_cache.accept_parent(&mut scene,r,frame_a,cell_a,&reqs,0,true,std::slice::from_ref(&node),Root::Window,false,Class::Navigator,Class::Prefetch,crate::frame_demand::Allowance::Fresh,None,&mut encoder).unwrap().unwrap();
-                    let streamed=nav_cache.stream_sources(&mut scene,r,frame_a,&mut encoder,&handle,&reqs,Class::Navigator,&mut work,None).unwrap();
+                    let streamed=nav_cache.stream_sources(&mut scene,r,frame_a,&mut encoder,&handle,&reqs,Class::Navigator,&mut work,None,None).unwrap();
                     assert!(matches!(streamed,super::sources::Streamed::Complete),"cell A Navigator inputs must finish streaming");
                     nav_cache.pages.lock().unwrap().finish_inputs(&handle);
                 }

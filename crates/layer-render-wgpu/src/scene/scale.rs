@@ -212,48 +212,42 @@ impl RegionRecords {
             ],
         )
     }
-    pub(super) fn record(
-        &mut self,
-        r: &mut WgpuRasterizer,
-        encoder: &mut crate::submission::CommandEncoder,
-        values: [u32; 20],
-    ) -> Result<u32, GpuRasterError> {
-        let mut bytes = [0; 80];
-        for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-            dst.copy_from_slice(&value.to_le_bytes());
-        }
-        self.write(r, encoder, &bytes)
+    pub(super) fn write_batch(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, count: usize, fill: impl FnOnce(&mut wgpu::BufferViewMut, usize)) -> Result<(wgpu::BindGroup, u32), GpuRasterError> {
+        if count == 0 { return Ok((self.record_binding.clone(), 0)); }
+        let (stride, max) = (u64::from(self.stride), r.device.limits().max_buffer_size);
+        let total = (count as u64).checked_mul(stride).ok_or(GpuRasterError::ExtentUnsupported)?;
+        let needed = u64::from(self.cursor).checked_mul(stride).and_then(|o| o.checked_add(total)).ok_or(GpuRasterError::ExtentUnsupported)?;
+        let offset = if needed > self.records.size() || needed > max || needed - stride > u64::from(u32::MAX) {
+            let size = needed.checked_next_power_of_two().map_or(max, |n| n.min(max));
+            if total > size || total - stride > u64::from(u32::MAX) { return Err(GpuRasterError::ExtentUnsupported); }
+            *self = Self::with_capacity(r, size, self.charge.tier());
+            0
+        } else { u64::from(self.cursor) * stride };
+        r.uploads.write_mapped(encoder, &self.records, offset, total, |mapped| fill(mapped, self.stride as usize))?;
+        self.cursor = (offset / stride + count as u64) as u32;
+        Ok((self.record_binding.clone(), offset as u32))
     }
-    pub(super) fn write(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, bytes: &[u8]) -> Result<u32, GpuRasterError> {
-        let offset = u64::from(self.cursor) * u64::from(self.stride);
-        let needed = offset + bytes.len() as u64;
-        if needed > self.records.size() {
-            let size = needed.next_power_of_two().min(r.device.limits().max_buffer_size).min(u64::from(u32::MAX));
-            if size < needed { return Err(GpuRasterError::ExtentUnsupported); }
-            let mut grown = Self::with_capacity(r, size, self.charge.tier());
-            encoder.copy_buffer_to_buffer(&self.records, 0, &grown.records, 0, offset);
-            grown.cursor = self.cursor;
-            *self = grown;
-        }
-        let offset = offset as u32;
-        self.cursor += (bytes.len() as u32).div_ceil(self.stride);
-        r.uploads.write_at(encoder, &self.records, u64::from(offset), bytes)?;
-        Ok(offset)
+    pub(super) fn write_words(dst: &mut [u8], values: &[u32]) {
+        for (slot, value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) { *slot = value.to_le_bytes(); }
     }
-    pub(super) fn reduction_record(r: &WgpuRasterizer, mut values: [u32; 20]) -> [u32; 20] {
-        if r.document_color().depth.is_float() && values[7] & 128 != 0 { values[7] |= 16; }
+    pub(super) fn reduction_record(float_depth: bool, mut values: [u32; 20]) -> [u32; 20] {
+        if float_depth && values[7] & 128 != 0 { values[7] |= 16; }
         values
+    }
+    fn write_reduction(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, values: [u32; 20]) -> Result<(wgpu::BindGroup, u32), GpuRasterError> {
+        let mut bytes = [0; 80];
+        Self::write_words(&mut bytes, &Self::reduction_record(r.document_color().depth.is_float(), values));
+        self.write_batch(r, encoder, 1, |mapped, _| mapped.slice(..80).copy_from_slice(&bytes))
     }
     fn reduce(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
         values: [u32; 20], binding: &wgpu::BindGroup, label: &str, format:wgpu::TextureFormat,
     ) -> Result<(), GpuRasterError> {
-        let values = Self::reduction_record(r, values);
-        let offset = self.record(r, encoder, values)?;
+        let (records, offset) = self.write_reduction(r, encoder, values)?;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(label), timestamp_writes: None,
         });
         pass.set_pipeline(&r.scene_pipelines.scale.output(format).reduce);
-        pass.set_bind_group(0, &self.record_binding, &[offset]);
+        pass.set_bind_group(0, &records, &[offset]);
         pass.set_bind_group(1, binding, &[]);
         pass.dispatch_workgroups(values[2].div_ceil(8), values[3].div_ceil(8), 1);
         Ok(())
@@ -911,10 +905,12 @@ impl Cache {
             || r.memory.retention_grant()<r.scene_tiers.display.floor().saturating_add(previous.window_bytes()) {self.previous=None;}
         else {lease.stamp(Class::Fallback);}
     }
+    fn projection_scales(&self) -> [u32; 3] {
+        [1 << self.plan.level, 0, 1 << self.pixels.committed_next().map_or(self.plan.level, |image| image.image().plan.level)]
+    }
     fn write_projection_scales(&self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
-        let next=self.pixels.committed_next().map_or(self.plan.level,|image|image.image().plan.level);
-        let levels=[1<<self.plan.level,0,1<<next];
-        let bytes=levels.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let mut bytes=[0;12];
+        RegionRecords::write_words(&mut bytes,&self.projection_scales());
         r.uploads.write_at(encoder,&self.geometry,0,&bytes)
     }
     pub(crate) fn pinned_page_bytes(&self) -> u64 { self.pages.lock().unwrap().pinned_bytes() }
@@ -1173,14 +1169,14 @@ impl Cache {
         let class=|region:PixelRect|if region.intersect(visible).is_empty() {deferred}else if transition || own.contains(&region) {Class::Authored}else {Class::Visible};
         let side=1<<self.plan.level;
         let output_bounds=self.output_plan().bounds;
-        let texels=|region:PixelRect| {let [x,y,width,height]=paint_transform::texel_rect(region.window_local(output_bounds),side);PixelRect::new(x,y,x+width,y+height)};
+        let texels=|region:PixelRect| if region.is_empty() {PixelRect::EMPTY} else {let [x,y,width,height]=paint_transform::texel_rect(region.window_local(output_bounds),side);PixelRect::new(x,y,x+width,y+height)};
         let mut written=PixelRect::EMPTY;
         let mut shown=PixelRect::EMPTY;
         let mut composed=Vec::new();
         if live {
             let (done,blocked)=self.compose_contact(scene,r,packet,encoder,std::mem::take(&mut composes),*retained)?;
             #[cfg(test)] crate::test_support::PassCounts {destination_units:(done.len()+blocked.len()) as u64,..Default::default()}.record();
-            for (region,_) in &done {written=written.union(self.wrote_window(*region));}
+            for (region,_) in &done {written=written.union(texels(*region));}
             shown=done.iter().filter(|(_,changed)|!changed.is_empty()).fold(PixelRect::EMPTY,|shown,(_,changed)|shown.union(texels(*changed)));
             self.publish_window(r,encoder,written)?;
             for region in blocked {self.block(region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady));}
@@ -1232,7 +1228,7 @@ impl Cache {
                     Err(error@GpuRasterError::NotPublished)=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
                     Err(error)=>return Err(error),
                 };
-                match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class(region),budget,finer.map(|(finer,_)|finer))? {
+                match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class(region),budget,finer.map(|(finer,_)|finer),None)? {
                     sources::Streamed::Complete=>{},
                     sources::Streamed::Waiting(wait)=>{
                         #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
@@ -1255,7 +1251,7 @@ impl Cache {
                 #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
                 accepted.push((region,handle,sources,evaluated,node));
             }
-            let mut completed = Vec::<ReadyUnit>::new();
+            let mut completed = ReadyUnits::default();
             let mut sleeping=Vec::new();
             let mut accepted=accepted.into_iter();
             for (region,handle,mut sources,evaluated,node) in accepted.by_ref() {
@@ -1281,7 +1277,7 @@ impl Cache {
                     let _record=crate::scene::sources::record_reads(&sources);
                     let mut compositor = Evaluator { cache: &mut *self, scene: &mut *scene, packet, r: &mut *r, encoder,
                         region: region.into(), declared: region.into(), input, tiled, unit: &mut unit, accepted:&mut sources,
-                        previous_motion: completed.iter().rev().find_map(|ready| ready.unit.motion.as_ref()),retained:*retained,
+                        previous_motion: completed.units.iter().rev().find_map(|ready| ready.unit.motion.as_ref()),retained:*retained,
                         approximate: false, preview, class: evaluated };
                     compositor.evaluate_root(&node, target)?;
                     if !compositor.unit.ready(compositor.scene, compositor.r, compositor.encoder, start, class(region))? {
@@ -1321,20 +1317,20 @@ impl Cache {
             for (region,handle,sources,_,_) in accepted {
                 if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
             }
+            sleeping.extend(completed.units.iter_mut().filter(|ready|ready.publish).map(|ready|(ready.handle.region(),std::mem::take(&mut ready.unit.waits))));
+            let lags=self.shown_writes(&completed.units.iter().filter(|ready|ready.publish).map(|ready|ready.handle.region()).collect::<Vec<_>>());
             let before=completed.len();
             let built=self.half_units(scene,r,packet,encoder,*retained,budget,prepared,&halves,Class::Prefetch,Some(crate::frame_demand::Allowance::Fresh),&mut completed)?;
             self.preparing.extend((built.deferred || more && completed.len()>before).then(crate::frame_demand::UnitWait::default));
             self.preparing.extend(built.blocks.into_iter().map(|(_,wait)|wait.unwrap_or_default()));
             self.preparing.extend(built.refusals.into_iter().map(|(_,refusal,allowance)|crate::frame_demand::UnitWait::parked(refusal,allowance)));
-            sleeping.extend(completed.iter_mut().filter(|ready|ready.publish).map(|ready|(ready.handle.region(),std::mem::take(&mut ready.unit.waits))));
-            let lags=self.shown_writes(&completed.iter().filter(|ready|ready.publish).map(|ready|ready.handle.region()).collect::<Vec<_>>());
-            self.encode_units(scene, r, encoder, completed.iter_mut().map(|ready| std::mem::take(&mut ready.unit)))?;
-            for ReadyUnit {handle,publish,..} in completed {
+            self.encode_ready_units(scene, r, encoder, &mut completed)?;
+            for ReadyUnit {handle,publish,..} in completed.units {
                 self.pages.lock().unwrap().publish_inputs(&handle);
                 if publish {composed.push(handle.region());}
             }
             if target==Root::Window {
-                for region in &composed {written=written.union(self.wrote_window(*region));}
+                for region in &composed {written=written.union(texels(*region));}
                 shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
             }
             let mut held_regions=None;
@@ -1419,7 +1415,7 @@ impl Cache {
     }
     #[expect(clippy::too_many_arguments, reason = "Half units share the frame's scene, encoding and budget with the pass that wants them")]
     fn half_units(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, packet: FramePacket<'_>, encoder: &mut submission::CommandEncoder, retained: u64,
-        budget: &mut WorkBudget, regions: Vec<PixelRect>, halves: &[graph::Node], class: Class, pivot: Option<crate::frame_demand::Allowance>, completed: &mut Vec<ReadyUnit>,
+        budget: &mut WorkBudget, regions: Vec<PixelRect>, halves: &[graph::Node], class: Class, pivot: Option<crate::frame_demand::Allowance>, completed: &mut ReadyUnits,
     ) -> Result<HalfUnits, GpuRasterError> {
         let mut built=HalfUnits::default();
         let Some(root)=self.graph.root.clone() else {return Ok(built);};
@@ -1465,7 +1461,7 @@ impl Cache {
                 Err(error@GpuRasterError::NotPublished)=>{built.blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
                 Err(error)=>return Err(error),
             };
-            match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class,budget,None)? {
+            match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class,budget,None,Some(completed))? {
                 sources::Streamed::Complete=>{},
                 sources::Streamed::Waiting(wait)=>{
                     if class.demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
@@ -1484,7 +1480,7 @@ impl Cache {
                 let _record=crate::scene::sources::record_reads(&sources);
                 let mut compositor = Evaluator { cache: self, scene, packet, r, encoder, region: region.into(), declared: region.into(), input, tiled,
                     unit: &mut unit, accepted:&mut sources,
-                    previous_motion: completed.iter().rev().find_map(|ready| ready.unit.motion.as_ref()),retained,
+                    previous_motion: completed.units.iter().rev().find_map(|ready| ready.unit.motion.as_ref()),retained,
                     approximate: false, preview: false, class };
                 for half in &missing { compositor.evaluate_root(half,Root::Store)?; }
                 compositor.unit.ready(compositor.scene, compositor.r, compositor.encoder, start, class)
@@ -1520,13 +1516,21 @@ impl Cache {
         }
         Ok(built)
     }
+    fn encode_ready_units(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder,
+        ready: &mut ReadyUnits,
+    ) -> Result<(), GpuRasterError> {
+        let start = ready.committed;
+        self.encode_units(scene, r, encoder, ready.units[start..].iter_mut().map(|ready| std::mem::take(&mut ready.unit)))?;
+        ready.committed = ready.units.len();
+        Ok(())
+    }
     fn encode_units(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder,
         units: impl IntoIterator<Item = Unit>,
     ) -> Result<(), GpuRasterError> {
         let mut wrote_root = false;
         let result = {
             let watch = self.pixels.inherited().and(self.pixels.root()).map(|image| (&image.texture, &mut wrote_root));
-            scene.encode_jobs_watching(r, encoder, None, watch)
+            scene.encode_jobs_watching(r, encoder, None, &[], watch)
         };
         if wrote_root { self.pixels.clear_inherited(); }
         if let Err(error) = result {
@@ -1620,35 +1624,26 @@ impl Cache {
             self.reduction_wait=None;
             self.pixels.ensure(r,self.plan,self.precision.format(),reservation.charge());
         }
-        let levels = [self.pixels.root().unwrap().clone(), self.pixels.next().unwrap().clone()];
-        let mut changed = region;
-        let mut jobs = Vec::with_capacity(levels.len() - 1);
-        for pair in levels.windows(2) {
-            let [input, output] = pair else { unreachable!() };
-            let next_origin = [changed.min_x() / 2, changed.min_y() / 2];
-            let next_end = [changed.max_x().div_ceil(2), changed.max_y().div_ceil(2)];
-            let next_size = [0, 1].map(|i| next_end[i] - next_origin[i]);
-            let binding = RegionRecords::binding(r, &input.view, &r.empty_view, &output.view);
-            let mut values = [0; 20];
-            values[..8].copy_from_slice(&[
-                next_origin[0], next_origin[1], next_size[0], next_size[1],
-                input.plan.bounds.width(), input.plan.bounds.height(), 2, (input.plan.level << 8) | 8,
-            ]);
-            let offset = commands.record(r, encoder, values)?;
-            jobs.push((binding, offset, next_size));
-            changed = PixelRect::new(next_origin[0], next_origin[1], next_end[0], next_end[1]);
-        }
+        let (input, output) = (self.pixels.root().unwrap().clone(), self.pixels.next().unwrap().clone());
+        let next_origin = [region.min_x() / 2, region.min_y() / 2];
+        let next_end = [region.max_x().div_ceil(2), region.max_y().div_ceil(2)];
+        let next_size = [0, 1].map(|i| next_end[i] - next_origin[i]);
+        let binding = RegionRecords::binding(r, &input.view, &r.empty_view, &output.view);
+        let mut values = [0; 20];
+        values[..8].copy_from_slice(&[
+            next_origin[0], next_origin[1], next_size[0], next_size[1],
+            input.plan.bounds.width(), input.plan.bounds.height(), 2, (input.plan.level << 8) | 8,
+        ]);
+        let (records, offset) = commands.write_reduction(r, encoder, values)?;
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("reduce composed display levels"), timestamp_writes: None,
         });
-        pass.set_pipeline(&r.scene_pipelines.scale.output(levels[1].texture.format()).reduce_pair);
-        for (binding, offset, size) in &jobs {
-            pass.set_bind_group(0, &commands.record_binding, &[*offset]);
-            pass.set_bind_group(1, binding, &[]);
-            pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        }
+        pass.set_pipeline(&r.scene_pipelines.scale.output(output.texture.format()).reduce_pair);
+        pass.set_bind_group(0, &records, &[offset]);
+        pass.set_bind_group(1, &binding, &[]);
+        pass.dispatch_workgroups(next_size[0].div_ceil(8), next_size[1].div_ceil(8), 1);
         drop(pass);
-        self.pixels.commit_next(encoder.submission(),changed);
+        self.pixels.commit_next(encoder.submission(), PixelRect::new(next_origin[0], next_origin[1], next_end[0], next_end[1]));
         self.write_projection_scales(r,encoder)?;
         Ok(())
     }
@@ -1731,6 +1726,17 @@ struct ReadyUnit {
     handle: pages::Accepted,
     publish: bool,
 }
+#[derive(Default)]
+struct ReadyUnits {
+    units: Vec<ReadyUnit>,
+    committed: usize,
+}
+impl ReadyUnits {
+    fn push(&mut self, ready: ReadyUnit) { self.units.push(ready); }
+    fn is_empty(&self) -> bool { self.units.is_empty() }
+    fn len(&self) -> usize { self.units.len() }
+    fn has_uncommitted(&self) -> bool { self.committed < self.units.len() }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Root {Window, Store}
@@ -1756,7 +1762,12 @@ impl Unit {
     fn commit(self, cache: &mut Cache, scene: &mut Scene, encoder:&mut submission::CommandEncoder) {
         for image in self.reads {image.track(encoder);}
         for write in self.pages {cache.pages.lock().unwrap().commit(write,self.work,encoder);}
-        for write in self.window {cache.show(write,encoder.submission());}
+        for write in self.window {
+            let region = write.region;
+            if cache.show(write, encoder.submission()) {
+                cache.wrote_window(region);
+            }
+        }
         for (id, pages) in self.updates { scene.scale_sources.entries.get_mut(&id).unwrap().updates += pages as u64; }
         if let Some(motion) = self.motion { scene.vectors.replace_motion(motion); }
     }

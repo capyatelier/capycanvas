@@ -54,7 +54,7 @@ fn assert_bindings(r: &mut WgpuRasterizer, frame: FramePacket<'_>, case: &str) {
         scene.group(r, frame, None, [0; 2],&mut accepted).unwrap_or_else(|error| panic!("{case}, ordered={ordered}, planning: {error:?}"));
         let mut fragments = Vec::new();
         for i in 0..scene.jobs.len() {
-            if let Some(index) = bound_fragment(&r.device, &scene.jobs, i) {
+            if let Some(index) = bound_fragment(&r.device, &scene.jobs, i, &[]) {
                 assert!(predicted.contains(&scene.pipeline[index].identity()),
                     "{case}, portable={}, ordered={ordered}: missing {}", r.device.portable_blend(), FRAGMENTS[index].1);
                 fragments.push(index);
@@ -214,7 +214,7 @@ fn coverage_prediction_prepares_bake_and_erase_before_binding() {
                 let output = scene.reserve_format(&r, true).unwrap();
                 scene.draw(&r, output, r.empty_view.clone(), Some(r.empty_view.clone()),
                     [0., 0., 256., 256.], [operation, 1., 0., 0.], false, Convert::None);
-                assert_eq!(bound_fragment(&r.device, &scene.jobs, 0), Some(2));
+                assert_eq!(bound_fragment(&r.device, &scene.jobs, 0, &[]), Some(2));
                 let predicted: Vec<_> = r.scene_pipelines.for_scene(&r, document.scene(), &[]).cloned().collect();
                 assert!(predicted.iter().any(|pipeline| pipeline.identity() == scene.pipeline[2].identity()));
                 let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());

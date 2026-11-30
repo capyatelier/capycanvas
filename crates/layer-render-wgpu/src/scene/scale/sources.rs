@@ -412,7 +412,7 @@ impl Cache {
     pub(super) fn streaming(&self,region:PixelRect)->Result<bool,GpuRasterError> {Ok(self.pages.lock().unwrap().streaming(&self.parent_interest(region))?.is_some())}
     #[expect(clippy::too_many_arguments,reason="A cell streams its declared source writes into the pages its admission holds")]
     pub(super) fn stream_sources(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,handle:&pages::Accepted,
-        requests:&[(SourceTarget,SourceRequest)],class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,
+        requests:&[(SourceTarget,SourceRequest)],class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,outer:Option<&mut ReadyUnits>,
     )->Result<Streamed,GpuRasterError> {
         let mut stream=self.pages.lock().unwrap().take_stream(handle)?;
         let class=stream.class.map_or(class,|held|held.min(class));
@@ -421,7 +421,7 @@ impl Cache {
             for accepted in stream.steps.iter_mut().filter_map(|step|step.acquired.as_mut()) {accepted.raise(r,class);}
         }
         stream.class=Some(class);
-        let streamed=self.stream_steps(scene,r,packet,encoder,&mut stream,class,budget,finer);
+        let streamed=self.stream_steps(scene,r,packet,encoder,&mut stream,class,budget,finer,outer);
         let pending=stream.pending();
         self.pages.lock().unwrap().hold_stream(handle,stream)?;
         let declarations=self.declarations();
@@ -435,7 +435,7 @@ impl Cache {
     }
     #[expect(clippy::too_many_arguments,reason="A stream records its steps with the frame's scene, encoder and budget")]
     fn stream_steps(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
-        class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,
+        class:Class,budget:&mut WorkBudget,finer:Option<&Cache>,mut outer:Option<&mut ReadyUnits>,
     )->Result<Option<Streamed>,GpuRasterError> {
         if budget.source_pages(class)==0 {return Ok(None);}
         let declarations=self.declarations();
@@ -444,43 +444,114 @@ impl Cache {
         };
         let mut waiting=None;
         let authored=|r:&WgpuRasterizer|r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.awaits(Class::Authored));
+        let (mut batch,mut batch_jobs,mut batch_source_jobs,mut unit_ends)=(Vec::<(usize,Unit,[u32;2],u64)>::new(),Vec::new(),Vec::new(),Vec::<usize>::new());
+        let flush=|cache:&mut Self,scene:&mut Scene,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,stream:&mut Stream,
+                   batch:&mut Vec<(usize,Unit,[u32;2],u64)>,batch_jobs:&mut Vec<Job>,batch_source_jobs:&mut Vec<std::ops::Range<usize>>,
+                   unit_ends:&mut Vec<usize>,index:&mut usize|->Result<(),GpuRasterError> {
+            if batch.is_empty() {return Ok(());}
+            #[cfg(test)]
+            crate::scene::sources::assert_reading("job encoding");
+            if let Err(error)=scene.encode_batch(r,encoder,None,batch_jobs,batch_source_jobs,unit_ends,None) {
+                for (step_index,unit,_,_) in batch.drain(..).rev() {stream.steps[step_index].acquired=Some(unit.sources);}
+                batch_jobs.clear();batch_source_jobs.clear();unit_ends.clear();
+                return Err(error);
+            }
+            let submission=encoder.submission();
+            let mut removed=Vec::with_capacity(batch.len());
+            for (step_index,mut unit,page,bytes) in batch.drain(..) {
+                #[cfg(test)]
+                for write in &unit.pages {crate::test_support::record_source_preparation((write.key.source.unwrap(),write.key.level,[write.region.min_x()/PAGE_SIZE,write.region.min_y()/PAGE_SIZE]));}
+                stream.cohort.read(&unit.sources,&submission);
+                let cell=pages::bounds(page,0,cache.plan.extent);
+                if finer.is_some_and(|finer|finer.owes_native(r,packet.view,cell)) {cache.paired.push((cell,unit.sources.to_vec(),bytes));}
+                std::mem::take(&mut unit.sources).track(encoder);
+                unit.commit(cache,scene,encoder);
+                removed.push(step_index);
+            }
+            for step_index in removed.into_iter().rev() {
+                stream.steps.remove(step_index);
+                if step_index<*index {*index-=1;}
+            }
+            batch_jobs.clear();batch_source_jobs.clear();unit_ends.clear();
+            Ok(())
+        };
         loop {
             let mut progressed=false;
             let mut index=0;
             while budget.source_pages(class)!=0 && let Some(mut accepted)=stream.steps.get_mut(index).and_then(|step|step.acquired.take()) {
-                let ready=if index==0 {accepted.prepare(r)?}else {accepted.prepare_at(r,(!authored(r)).then_some(Class::Prefetch))?};
+                let ready=match if index==batch.len() {accepted.prepare(r)}else {accepted.prepare_at(r,(!authored(r)).then_some(Class::Prefetch))} {
+                    Ok(ready)=>ready,
+                    Err(error)=>{
+                        stream.steps[index].acquired=Some(accepted);
+                        let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index);
+                        return Err(error);
+                    },
+                };
                 if !ready {stream.steps[index].acquired=Some(accepted);waiting=Some(stopped(scene,r,GpuRasterError::NotReady));index+=1;continue;}
-                let step=&stream.steps[index];
-                let (start,reads)=(scene.jobs.len(),r.metrics.display_reduction_reads);
-                let mut unit=Unit::default();
-                let recorded=(|| {
-                    #[cfg(test)]
-                    let _record=crate::scene::sources::record_reads(&accepted);
-                    for write in &step.writes {
-                        if self.pages.lock().unwrap().has(&write.key,write.region,pages::Accuracy::Display,write.plan.level) {continue;}
-                        budget.begin_source(class);
-                        let image=self.pages.lock().unwrap().allocated(&write.key,class).ok_or(GpuRasterError::Invariant("a streamed source write has no admitted page"))?;
-                        unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),write.region,pages::Accuracy::Display,write.plan.level)?);
-                        scene.record_write(r,packet,write,&image,&mut unit,&mut accepted)?;
+                if !scene.jobs.is_empty() || outer.as_deref().is_some_and(ReadyUnits::has_uncommitted) {
+                    let result=match outer.as_deref_mut() {
+                        Some(units)=>self.encode_ready_units(scene,r,encoder,units),
+                        None=>scene.encode_jobs_inner(r,encoder,None).inspect_err(|_|scene.discard_unencoded_jobs()),
+                    };
+                    if let Err(error)=result {
+                        stream.steps[index].acquired=Some(accepted);
+                        return Err(error);
                     }
-                    unit.ready(scene,r,encoder,start,class)
+                }
+                let (page,bytes)=(stream.steps[index].page,stream.steps[index].bytes);
+                let reads=r.metrics.display_reduction_reads;
+                let (mut unit,mut suffix_flush)=(Unit::default(),false);
+                let recorded=(|| {
+                    {
+                        #[cfg(test)]
+                        let _record=crate::scene::sources::record_reads(&accepted);
+                        for write in &stream.steps[index].writes {
+                            if self.pages.lock().unwrap().has(&write.key,write.region,pages::Accuracy::Display,write.plan.level) {continue;}
+                            budget.begin_source(class);
+                            let image=self.pages.lock().unwrap().allocated(&write.key,class).ok_or(GpuRasterError::Invariant("a streamed source write has no admitted page"))?;
+                            unit.pages.push(self.pages.lock().unwrap().prepare_write(write.key.clone(),write.region,pages::Accuracy::Display,write.plan.level)?);
+                            scene.record_write(r,packet,write,&image,&mut unit,&mut accepted)?;
+                        }
+                    }
+                    let (prefix_flush,post_flush)=scene.ordered_flush_flags();
+                    suffix_flush=post_flush;
+                    if prefix_flush && !batch.is_empty() {
+                        flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                    }
+                    unit.ready(scene,r,encoder,0,class)
                 })();
                 match recorded {
                     Ok(true)=>{
-                        #[cfg(test)]
-                        for write in &unit.pages {crate::test_support::record_source_preparation((write.key.source.unwrap(),write.key.level,[write.region.min_x()/PAGE_SIZE,write.region.min_y()/PAGE_SIZE]));}
                         budget.spend((r.metrics.display_reduction_reads-reads).max(u64::from(PAGE_SIZE).pow(2)));
-                        stream.cohort.read(&accepted,&encoder.submission());
-                        let cell=pages::bounds(step.page,0,self.plan.extent);
-                        if finer.is_some_and(|finer|finer.owes_native(r,packet.view,cell)) {self.paired.push((cell,accepted.to_vec(),step.bytes));}
-                        unit.sources=accepted;self.encode_units(scene,r,encoder,[unit])?;
-                        stream.steps.remove(index);progressed=true;
+                        let base=batch_jobs.len();
+                        batch_jobs.append(&mut scene.jobs);
+                        batch_source_jobs.extend(scene.source_jobs.drain(..).map(|range|range.start+base..range.end+base));
+                        unit.sources=accepted;batch.push((index,unit,page,bytes));unit_ends.push(batch_jobs.len());
+                        index+=1;progressed=true;
+                        if suffix_flush {flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;}
                     },
-                    Ok(false)=>{scene.discard_jobs_from(start);stream.steps[index].acquired=Some(accepted);waiting=Some(stopped(scene,r,GpuRasterError::NotReady));index+=1;},
-                    Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished|GpuRasterError::Waiting(_)))=>{scene.discard_jobs_from(start);stream.steps[index].acquired=Some(accepted);return Ok(Some(stopped(scene,r,error)));},
-                    Err(error)=>{scene.discard_unencoded_jobs();return Err(error);},
+                    other=>{
+                        scene.discard_unencoded_jobs();
+                        stream.steps[index].acquired=Some(accepted);
+                        match other {
+                            Ok(false)=>{
+                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                                waiting=Some(stopped(scene,r,GpuRasterError::NotReady));index+=1;
+                            },
+                            Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished|GpuRasterError::Waiting(_)))=>{
+                                flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
+                                return Ok(Some(stopped(scene,r,error)));
+                            },
+                            Err(error)=>{
+                                let _=flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index);
+                                return Err(error);
+                            },
+                            Ok(true)=>unreachable!(),
+                        }
+                    },
                 }
             }
+            flush(self,scene,r,encoder,stream,&mut batch,&mut batch_jobs,&mut batch_source_jobs,&mut unit_ends,&mut index)?;
             let mut ahead=stream.steps.iter().map_while(|step|step.acquired.as_ref().map(|_|step.bytes)).sum::<u64>()+self.paired.iter().map(|(_,_,bytes)|*bytes).sum::<u64>();
             let mut credit=stream.cohort.spare_credit(&r.source_tiles.borrow(),stream.steps.iter().filter(|step|step.acquired.is_none()).map(|step|&step.native));
             for (index,step) in stream.steps.iter_mut().enumerate().skip_while(|(_,step)|step.acquired.is_some()) {

@@ -176,10 +176,10 @@ impl Cache {
             let (required_input_level,store)=(self.required_input_level(),self.pages.lock().unwrap());
             cells.into_iter().filter(|cell|self.pivot_missing_locked(&store,&mut half_keys,*cell,required_input_level)).collect()
         };
-        let mut completed=Vec::new();
+        let mut completed=ReadyUnits::default();
         let built=self.half_units(scene,r,packet,encoder,retained,budget,cells,&halves,class,pivot,&mut completed)?;
-        self.encode_units(scene,r,encoder,completed.iter_mut().map(|ready|std::mem::take(&mut ready.unit)))?;
-        for ready in completed {self.pages.lock().unwrap().finish_inputs(&ready.handle);}
+        self.encode_ready_units(scene,r,encoder,&mut completed)?;
+        for ready in completed.units {self.pages.lock().unwrap().finish_inputs(&ready.handle);}
         let mut exact=Exact::default();
         for (region,wait) in built.blocks {exact.blocks.extend(halves.first().map(|half|(self.page_key(half.clone(),region),wait)));}
         for (region,refusal,allowance) in built.refusals {exact.refuse(region,refusal,allowance,true);}
