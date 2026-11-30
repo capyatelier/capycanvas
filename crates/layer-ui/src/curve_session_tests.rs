@@ -356,3 +356,34 @@ fn queued_curve_removal_after_the_hosts_own_cancel_uses_the_same_published_epoch
         assert_eq!(app.engine.document().scene().effect(occurrence_handle(layer).unwrap()).unwrap().value(&key),Some(&layer_core::EffectValue::Curve(original)));
     }
 }
+
+#[test]
+fn paint_keeps_the_curves_editor_and_undoing_its_edit_on_the_same_layer_retires_it() {
+    let mut app=session(Platform::Gtk);
+    let paint=occurrence_token(app.engine.document().working.occurrence.unwrap());
+    app.dispatch(UiAction::Effect{action:EffectAction::Insert{effect:"curves".into()}}).unwrap();
+    let curves=occurrence_token(app.engine.document().working.occurrence.unwrap());
+    let key=app.state.layer_properties.controls.iter().find(|c|matches!(c.value,layer_core::EffectValue::Curve(_))).unwrap().key.clone();
+    let selected=|app:&UiSession<Recorder>|app.state.layer_properties.controls.iter().find(|c|c.key==key).and_then(|c|c.curve.as_ref()).and_then(|curve|curve.selected);
+    layer(&mut app,LayerAction::Select{id:paint,mask:false});
+    let painted=app.engine.document().revision;
+    pen_at(&mut app,1,PenPhase::Down,[400.,400.]);pen_at(&mut app,2,PenPhase::Move,[420.,410.]);pen_at(&mut app,3,PenPhase::Up,[440.,420.]);
+    app.frame(4,4).unwrap();
+    assert_ne!(app.engine.document().revision,painted,"the fixture paints");
+    layer(&mut app,LayerAction::Select{id:curves,mask:false});
+    let epoch=app.state.layer_properties.epoch;
+    let revision=app.engine.document().revision;
+    app.dispatch(UiAction::Invoke{command:CommandId::Undo}).unwrap();app.frame(5,5).unwrap();
+    assert_ne!(app.engine.document().revision,revision,"undoing the stroke changes the document");
+    assert_eq!(app.state.layer_properties.layer,Some(curves));
+    assert_eq!(app.state.layer_properties.epoch,epoch,"paint elsewhere leaves the curves editor's inputs unchanged");
+    app.dispatch(UiAction::Effect{action:EffectAction::CurveSelectPoint{layer:curves,key:key.clone(),epoch,index:Some(1)}}).unwrap();
+    assert_eq!(selected(&app),Some(1),"an edit captured before the paint still applies");
+    app.dispatch(UiAction::Effect{action:EffectAction::Set{layer:curves,key:key.clone(),value:layer_core::EffectValue::Curve(vec![[0.,0.],[0.5,0.6],[1.,1.]])}}).unwrap();
+    let epoch=app.state.layer_properties.epoch;
+    app.dispatch(UiAction::Invoke{command:CommandId::Undo}).unwrap();app.frame(6,6).unwrap();
+    assert_eq!(app.state.layer_properties.layer,Some(curves));
+    assert_ne!(app.state.layer_properties.epoch,epoch,"undoing the curve on the same layer retires captured edits");
+    app.dispatch(UiAction::Effect{action:EffectAction::CurveSelectPoint{layer:curves,key:key.clone(),epoch,index:Some(2)}}).unwrap();
+    assert_ne!(selected(&app),Some(2),"a stale edit is refused");
+}

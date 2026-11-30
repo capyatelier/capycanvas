@@ -124,6 +124,7 @@ pub(crate) struct PropertyEditorState {
     document:Option<u64>,
     layer:Option<u64>,
     revision:u64,
+    inputs:Vec<u8>,
     pages:Vec<String>,
     page:Option<String>,
     pub epoch:u64,
@@ -132,13 +133,13 @@ pub(crate) struct PropertyEditorState {
     pressed_key:Option<String>,
 }
 impl PropertyEditorState {
-    pub fn sync(&mut self,document:u64,layer:Option<u64>,revision:u64,pages:Vec<String>,gesture_active:bool) {
+    pub fn sync(&mut self,document:u64,layer:Option<u64>,revision:u64,inputs:Vec<u8>,pages:Vec<String>,gesture_active:bool) {
         if self.document.as_ref()!=Some(&document) || self.layer!=layer || self.pages!=pages {
             self.document=Some(document);
             self.layer=layer;self.pages=pages;self.page=self.pages.first().cloned();self.selected=None;
             self.invalidate();
-        } else if self.revision!=revision && !gesture_active {self.invalidate();}
-        self.revision=revision;
+        } else if self.revision!=revision && !gesture_active && self.inputs!=inputs {self.invalidate();}
+        self.revision=revision;self.inputs=inputs;
     }
     fn invalidate(&mut self) {self.epoch=self.epoch.wrapping_add(1);self.contact=None;self.pressed_key=None;}
     pub fn accepts(&self,layer:u64,epoch:u64)->bool {self.layer==Some(layer) && self.epoch==epoch}
@@ -181,27 +182,34 @@ impl PropertyEditorState {
 #[cfg(test)] mod state_tests {
     use super::*;
     #[test] fn page_selection_and_stale_contact_are_transient() {
-        let mut state=PropertyEditorState::default();state.sync(1,Some(3),1,vec!["rgb".into(),"red".into()],false);
+        let mut state=PropertyEditorState::default();state.sync(1,Some(3),1,vec![1],vec!["rgb".into(),"red".into()],false);
         let old=state.epoch;assert!(state.select(3,old,"rgb",Some(1),&[[0.,0.],[1.,1.]]));
         assert!(state.select_page(3,"red"));assert!(!state.accepts(3,old));assert_eq!(state.page(),Some("red"));
-        state.sync(1,Some(3),2,vec!["rgb".into(),"red".into()],false);assert!(!state.accepts(3,old));
-        state.sync(1,Some(4),2,vec!["rgb".into(),"red".into()],false);assert_eq!(state.page(),Some("rgb"));
+        state.sync(1,Some(3),2,vec![2],vec!["rgb".into(),"red".into()],false);assert!(!state.accepts(3,old));
+        state.sync(1,Some(4),2,vec![2],vec!["rgb".into(),"red".into()],false);assert_eq!(state.page(),Some("rgb"));
     }
     #[test] fn replacing_document_invalidates_same_layer_revision_and_pages() {
-        let mut state=PropertyEditorState::default();state.sync(1,Some(3),1,vec!["rgb".into()],false);let epoch=state.epoch;
-        state.sync(2,Some(3),1,vec!["rgb".into()],false);assert!(!state.accepts(3,epoch));
+        let mut state=PropertyEditorState::default();state.sync(1,Some(3),1,vec![1],vec!["rgb".into()],false);let epoch=state.epoch;
+        state.sync(2,Some(3),1,vec![1],vec!["rgb".into()],false);assert!(!state.accepts(3,epoch));
+    }
+    #[test] fn a_revision_with_unchanged_inputs_keeps_captured_edits() {
+        let mut state=PropertyEditorState::default();state.sync(1,Some(3),1,vec![7],vec!["rgb".into()],false);let epoch=state.epoch;
+        assert!(state.select(3,epoch,"curve",Some(1),&[[0.,0.],[0.5,0.5],[1.,1.]]));
+        state.sync(1,Some(3),2,vec![7],vec!["rgb".into()],false);
+        assert!(state.accepts(3,epoch));assert_eq!(state.selected("curve",&[[0.,0.],[0.5,0.5],[1.,1.]]),Some(1));
+        state.sync(1,Some(3),3,vec![8],vec!["rgb".into()],false);assert!(!state.accepts(3,epoch));
     }
     #[test] fn native_key_release_matches_current_repeat_gesture() {
         let mut state=PropertyEditorState::default();state.press_key("ArrowUp");assert!(!state.release_key("ArrowDown"));assert!(state.release_key("ArrowUp"));assert_eq!(state.key(),None);
     }
     #[test] fn revision_replacement_rejects_stale_point_and_closes_key_capture() {
         let mut state=PropertyEditorState::default();
-        state.sync(1,Some(3),1,vec!["rgb".into()],false);
+        state.sync(1,Some(3),1,vec![1],vec!["rgb".into()],false);
         let epoch=state.epoch;
         state.select(3,epoch,"curve",Some(1),&[[0.,0.],[0.5,0.5],[1.,1.]]);
         state.begin_contact("curve",1,[50.,50.],[100.,100.],[0.5,0.5]);
         state.press_key("ArrowUp");
-        state.sync(1,Some(3),2,vec!["rgb".into()],false);
+        state.sync(1,Some(3),2,vec![2],vec!["rgb".into()],false);
         assert!(!state.accepts(3,epoch));
         assert_eq!(state.contact_index("curve"),None);
         assert_eq!(state.key(),None);
@@ -209,14 +217,14 @@ impl PropertyEditorState {
     }
     #[test] fn own_live_preview_keeps_epoch_until_external_edit() {
         let mut state=PropertyEditorState::default();
-        state.sync(1,Some(3),1,vec!["rgb".into()],false);
+        state.sync(1,Some(3),1,vec![1],vec!["rgb".into()],false);
         let epoch=state.epoch;
         state.press_key("ArrowRight");
-        state.sync(1,Some(3),2,vec!["rgb".into()],true);
+        state.sync(1,Some(3),2,vec![2],vec!["rgb".into()],true);
         assert!(state.accepts(3,epoch));
         assert_eq!(state.key(),Some("ArrowRight"));
         assert!(state.release_key("ArrowRight"));
-        state.sync(1,Some(3),3,vec!["rgb".into()],false);
+        state.sync(1,Some(3),3,vec![3],vec!["rgb".into()],false);
         assert!(!state.accepts(3,epoch));
     }
 

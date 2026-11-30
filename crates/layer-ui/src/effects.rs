@@ -770,7 +770,10 @@ pub(super) fn publish_properties(view:&mut LayerPropertiesView,doc:&Document,sta
     let effect=view.layer.and_then(|token| occurrence_handle(token).ok()).and_then(|handle| property_effect(doc, handle));
     view.histogram=effect.is_some_and(|effect|effect.program.id.as_ref()=="levels");
     view.pages=effect.map_or_else(Vec::new,|effect|effect.program.pages.iter().filter(|page|view.controls.iter().any(|control|control.page.as_deref()==Some(page.id.as_ref()))).map(|page|PropertyPageView{id:page.id.to_string(),label:resource_label(&page.label,l).to_string()}).collect());
-    state.sync(doc.owner,view.layer,doc.revision,view.pages.iter().map(|page|page.id.clone()).collect(),gesture.is_some());
+    let lookup=effect.and_then(|effect|effect.lut3d()).map(|resource|Arc::as_ptr(resource) as usize);
+    let inputs=serde_json::to_vec(&(&view.title,&view.name,&view.layer_type,&view.description,view.enabled,&view.controls,view.curve_max,view.curve_white,view.histogram,lookup))
+        .unwrap_or_default();
+    state.sync(doc.owner,view.layer,doc.revision,inputs,view.pages.iter().map(|page|page.id.clone()).collect(),gesture.is_some());
     view.epoch=state.epoch;view.page=state.page().map(str::to_string);
     view.actions=effect.map_or_else(Vec::new,|effect| {
         use layer_core::levels::CalibrationRole;
