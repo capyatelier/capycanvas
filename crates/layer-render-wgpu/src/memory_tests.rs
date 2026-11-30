@@ -858,15 +858,17 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
     use layer_core::raster::TileBlob;
     const TILE: usize = 8 << 16;
     let doc = document();
-    let r = renderer(doc.composition().color, layer_core::DeviceMemoryFacts {unified: true, ..Default::default()}).unwrap();
+    let mut r = renderer(doc.composition().color, layer_core::DeviceMemoryFacts {unified: true, ..Default::default()}).unwrap();
     let candidate = r.color_candidate_staged(doc.composition().color).unwrap();
     let budget = r.factory.memory_budget().clone();
     let descriptor = layer_core::color::DocumentColor {depth: layer_core::color::SampleDepth::U16, ..Default::default()}.paint_descriptor();
-    let tiles: Vec<_> = (0..64u8).map(|value| Arc::new(TileBlob::encode(descriptor, &vec![value; TILE]).unwrap())).collect();
-    let decoded = std::cell::RefCell::new(Vec::new());
+    let tiles: Vec<_> = (0..80u8).map(|value| Arc::new(TileBlob::encode(descriptor, &vec![value; TILE]).unwrap())).collect();
+    let decoded = std::cell::RefCell::new(Vec::<std::sync::Weak<Vec<u8>>>::new());
     let decode = |renderer: &WgpuRasterizer, tiles: &[Arc<TileBlob>]| tiles.iter().map(|tile| {
         let samples = renderer.device.source_samples.decode_on_worker(tile).unwrap();
-        decoded.borrow_mut().push(Arc::downgrade(&samples));
+        let weak = Arc::downgrade(&samples);
+        let mut list = decoded.borrow_mut();
+        if !list.iter().any(|old| old.ptr_eq(&weak)) { list.push(weak); }
         samples
     }).collect::<Vec<_>>();
     let check = |step: &str| {
@@ -874,6 +876,7 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
         let counted = budget.snapshot().rows[Kind::DecodedSamples as usize].iter().map(|row| row.ram_bytes).sum::<u64>();
         let live = decoded.borrow().iter().filter_map(std::sync::Weak::upgrade).map(|samples| samples.capacity() as u64).sum::<u64>();
         assert_eq!(counted, live, "after {step} the ledger counts {counted} decoded sample bytes while {live} are alive");
+        counted
     };
     r.device.source_samples.set_limit(48 * TILE);
     let held = decode(&r, &tiles[..40]);
@@ -884,8 +887,32 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
     candidate.device.source_samples.set_limit(40 * TILE);
     candidate.device.source_samples.trim_unused(usize::MAX);
     check("the other renderer trims");
-    drop(decode(&r, &tiles[56..]));
+    drop(decode(&r, &tiles[56..64]));
     check("one renderer evicts unread samples");
+    r.shader_idle(true, true);
+    r.after_present();
+    let held_reader = decode(&r, &tiles[..1]);
+    for tile in &tiles[1..80] { drop(decode(&r, std::slice::from_ref(tile))); }
+    let snapshot = budget.snapshot();
+    let other = budget.register_owner(Kind::Other, MemoryClass::Pinned, None);
+    other.report(MemoryReport { ram_bytes: snapshot.ram_limit_bytes, pinned_ram_bytes: snapshot.ram_limit_bytes, ..Default::default() });
+    let grant = r.memory.sample_grant();
+    assert_eq!(grant, SOURCE_WORKING_BYTES);
+    r.after_present();
+    assert!(check("initial lowered grant pass") > grant, "initial bounded pass leaves excess above fixed grant {grant}");
+    let before = crate::test_support::PassCounts::snapshot();
+    for step in ["first bounded idle pass", "second bounded idle pass"] {
+        r.after_present();
+        check(step);
+    }
+    assert!(check("converged idle passes") <= grant, "two bounded idle passes converge decoded samples to fixed grant {grant}");
+    drop(decode(&r, &tiles[1..2]));
+    drop(held_reader);
+    r.after_present();
+    let counts = crate::test_support::PassCounts::snapshot().delta(before);
+    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "bounded idle sample maintenance creates no grant encoder or sync");
+    assert!(check("reaped retired reader") <= grant);
+    drop(other);
 }
 
 
@@ -2108,10 +2135,34 @@ fn a_frame_that_cannot_submit_still_brings_the_display_under_a_lowered_grant() {
 fn an_unchanged_idle_frame_creates_no_grant_encoder_and_syncs_no_report() {
     let (_doc, mut r, view) = retained_photo_display();
     r.poll_pending(view).unwrap();
+    r.after_present();
     let before = crate::test_support::PassCounts::snapshot();
-    for _ in 0..3 { r.poll_pending(view).unwrap(); }
+    for _ in 0..3 {
+        r.poll_pending(view).unwrap();
+        r.after_present();
+    }
     let counts = crate::test_support::PassCounts::snapshot().delta(before);
-    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "unchanged idle frames ran the grant pass");
+    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "unchanged idle frames and settled after_present ran the grant pass");
+    let budget = r.factory.memory_budget();
+    let snapshot = budget.snapshot();
+    let other = budget.register_owner(Kind::Other, MemoryClass::Pinned, Some(snapshot.devices[0].device));
+    let held = snapshot.devices[0].limit_bytes.saturating_sub(snapshot.devices[0].pinned_bytes);
+    let before_resident = display_resident(&r);
+    other.publish(MemoryReport { gpu_bytes: held, pinned_gpu_bytes: held, ..Default::default() });
+    r.poll_pending(view).unwrap();
+    complete(&r);
+    let after_resident = display_resident(&r);
+    assert!(after_resident < before_resident && after_resident <= r.memory.retention_grant(),
+        "external publish trims settled retention: before {before_resident} after {after_resident} grant {}", r.memory.retention_grant());
+    r.after_present();
+    let before = crate::test_support::PassCounts::snapshot();
+    for _ in 0..3 {
+        r.poll_pending(view).unwrap();
+        r.after_present();
+    }
+    let counts = crate::test_support::PassCounts::snapshot().delta(before);
+    assert_eq!([counts.grant_encoders, counts.report_syncs], [0, 0], "settled post-trim idle passes ran the grant pass");
+    drop(other);
 }
 
 #[test]

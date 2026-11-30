@@ -1459,7 +1459,11 @@ submission. The capture of committed pages never waits for room: when the lane
 cannot admit even its smallest window, one tile with the comparison status of
 the capture, it takes that window past the limit, because only the capture can
 unpin those pages and each window returns its bytes when it lands. Requested mips pin their roots and in-flight work.
-Idle after-present trims release unused storage against the grants.
+On an idle after-present pass, the renderer checks changed reports and grants;
+released preparation, newly unpinned storage, outstanding retirement or reclaim,
+and raster or staging storage that can now shrink can require another GPU pass.
+An unchanged grant still permits bounded eviction of decoded CPU samples and
+reaping of released handles, letting the next quiet pass skip the GPU encoder.
 Each memory sample charges the allocator's reserved block capacity beyond the
 owners' bytes to the device, so free space kept in allocator blocks counts as
 the renderer's. Decoded GPU tiles hold only the working set of the frame's units:

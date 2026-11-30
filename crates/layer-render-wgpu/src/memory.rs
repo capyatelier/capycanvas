@@ -84,6 +84,7 @@ pub(super) struct Memory {
     demand_key: std::cell::Cell<Option<DemandKey>>,
     applied_limits: std::cell::Cell<Option<[u64; 4]>>,
     limits_dirty: std::cell::Cell<bool>,
+    budget_changes: std::cell::Cell<u64>,
     preparation: std::cell::Cell<u64>,
     target: std::cell::Cell<u64>,
     refused: std::cell::Cell<u64>,
@@ -149,12 +150,13 @@ impl Memory {
             let owed = forwarded.lock().unwrap().clone().filter(|(_, display)| display.upgrade().is_some_and(|display| display.owes_ledger()));
             owed.inspect(|(wake, _)| wake()).is_some() && !declines.load(std::sync::atomic::Ordering::Acquire)
         }));
+        let budget_changes = std::cell::Cell::new(display.handle.changes());
         let memory = Self {
             display,
             samples: samples.report_to(|| factory.memory_owner(Kind::DecodedSamples)),
             raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }),
             staging: Owner::new(factory, Kind::Staging, MemoryReport { pinned_gpu_bytes: working, demand_gpu_bytes: working, ..Default::default() }),
-            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), wake, resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
+            demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), wake, resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
             unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(),
         };
         samples.set_demand(SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES);
@@ -264,6 +266,12 @@ impl Memory {
     pub fn working_limit(&self) -> u64 { self.demand.get().floor }
     pub(crate) fn unit(&self) -> u64 { self.demand.get().unit() }
     pub fn invalidate_limits(&self) { self.limits_dirty.set(true); }
+    fn flush_external_reports(&self) {
+        let seen = self.display.handle.changes();
+        if self.budget_changes.get() == seen { return; }
+        self.display.handle.flush();
+        self.budget_changes.set(seen);
+    }
     pub(crate) fn evictable_paint(&self,walk:impl FnOnce()->u64)->u64 {
         let Some(known)=self.pass_evictable.get() else {return walk();};
         let bytes=known.unwrap_or_else(walk);
@@ -506,6 +514,7 @@ impl WgpuRasterizer {
         let reclaim=self.memory.display.handle.reclaim_epoch();
         self.settle_reclaim(scene.as_deref(),cache.as_deref());
         self.retire_victims(scene.as_deref_mut(),encoder);
+        self.memory.flush_external_reports();
         if !self.memory.apply_limits(self.memory.grants()) && !self.memory.overdrawn() && !self.retention_above_grant() {self.answer_reclaim(reclaim,None,encoder,scene.as_deref(),cache.as_deref());return;}
         let composition=self.composition_with(scene.as_deref(),cache.as_deref());
         self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));
@@ -520,10 +529,8 @@ impl WgpuRasterizer {
         self.device.source_samples.set_limit(ram.min(usize::MAX as u64) as usize);
         self.device.source_samples.trim_unused(SOURCE_SLOTS);
         self.source_tiles.get_mut().admit_limits(uploads);
-        let upload_bytes=self.uploads.memory_bytes()[0];let restore_bytes=self.restore_uploads.memory_bytes()[0];
-        let retained_uploads=upload_bytes.saturating_add(restore_bytes);
-        let upload_limit=if retained_uploads==0 {0}else {((u128::from(uploads)*u128::from(upload_bytes))/u128::from(retained_uploads)) as u64};
-        self.uploads.trim_unused(upload_limit);self.restore_uploads.trim_unused(uploads.saturating_sub(upload_limit));
+        let (_, _, [upload_limit, restore_limit]) = self.staging_limits(uploads);
+        self.uploads.trim_unused(upload_limit);self.restore_uploads.trim_unused(restore_limit);
         self.memory.sync_report(Kind::Staging,self.staging_memory_report());
         self.evict_raster(self.raster_excess(),&[],&[],encoder);
         let trimmed=self.trim_display_to_grant(scene.as_deref());
@@ -552,6 +559,7 @@ impl WgpuRasterizer {
         self.memory.reclaim_unanswered() && self.memory.reclaiming.borrow().as_ref().is_none_or(|(epoch,batch)|*epoch<self.memory.display.handle.reclaim_epoch() || !batch.pending_with(self.preparation_wake.as_ref()))
     }
     fn memory_pass_due(&self)->bool {
+        self.memory.flush_external_reports();
         let display=&self.scene_tiers.display;
         display.heap().pending()!=0 || self.victims_marked() || self.memory.retired.get()!=Some([display.heap().epoch(),display.floor()])
             || self.memory.limits_changed() || self.memory.overdrawn() || self.retention_above_grant() || self.reclaim_due()
@@ -706,7 +714,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn preparation_memory(&self, bytes: u64) {
         let before = self.memory.preparation.replace(if bytes == 0 { 0 } else { bytes.saturating_add(self.memory.working_limit()) });
-        if before != self.memory.preparation.get() { self.publish_memory(); }
+        if before != self.memory.preparation.get() { self.memory.invalidate_limits(); self.publish_memory(); }
     }
     pub(super) fn paint_memory_bytes(&self) -> u64 {
         self.raster_tiers.paint.used()
@@ -793,24 +801,54 @@ impl WgpuRasterizer {
     fn composition_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>)->[u64;2] {
         [0,self.scene_tiers.windows.used().saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
     }
-    pub(super) fn publish_memory(&self) {self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref());}
-    fn publish_memory_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>) {
-        self.memory.display.publish(self.display_memory_report(scene,self.composition_with(scene,cache)));
-        self.memory.raster.publish(self.raster_memory_report());
-        self.memory.staging.publish(self.staging_memory_report());
+    pub(super) fn publish_memory(&self) { let _ = self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref()); }
+    fn publish_memory_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>) -> bool {
+        let display_report = self.display_memory_report(scene,self.composition_with(scene,cache));
+        if display_report.pinned_gpu_bytes < self.memory.display.published.get().pinned_gpu_bytes {
+            self.memory.trimmed.set(None);
+        }
+        let display = self.memory.display.publish(display_report);
+        let raster = self.memory.raster.publish(self.raster_memory_report());
+        let staging = self.memory.staging.publish(self.staging_memory_report());
+        display || raster || staging
+    }
+    fn raster_trimmable(&self) -> bool {
+        self.raster_excess() != 0 && self.raster_tiers.raster.used() > self.raster_pins()
+    }
+    fn staging_limits(&self, grant: u64) -> ([u64; 2], [u64; 2], [u64; 2]) {
+        let uploads = self.uploads.memory_bytes();
+        let restore = self.restore_uploads.memory_bytes();
+        let retained = uploads[0].saturating_add(restore[0]);
+        let upload_limit = if retained == 0 { 0 } else { ((u128::from(grant) * u128::from(uploads[0])) / u128::from(retained)) as u64 };
+        (uploads, restore, [upload_limit, grant.saturating_sub(upload_limit)])
+    }
+    fn staging_trimmable(&self) -> bool {
+        let grant = self.memory.staging_grant();
+        let (uploads, restore, [upload_limit, restore_limit]) = self.staging_limits(grant);
+        uploads[0].saturating_add(restore[0]) > grant
+            && ((uploads[0] > upload_limit && uploads[1] == 0) || (restore[0] > restore_limit && restore[1] == 0))
+    }
+    fn sample_demand(&self) -> [u64; 2] {
+        if self.warm.is_some() { [0; 2] } else { [SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES] }
     }
     pub(crate) fn publish_sample_demand(&self) {
-        let [floor, demand] = if self.warm.is_some() { [0; 2] } else { [SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES] };
+        let [floor, demand] = self.sample_demand();
         self.device.source_samples.set_demand(floor, demand);
     }
     pub fn after_present(&mut self) {
         if !self.memory.idle.load(std::sync::atomic::Ordering::Acquire)
             || self.startup.as_ref().is_some_and(|startup| !startup.compiler.is_idle()) { return; }
-        if self.restore_preparation().is_none() && !self.bake_preflight.as_ref().is_some_and(|state|state.pending()) { self.memory.preparation.set(0); }
+        if self.restore_preparation().is_none() && !self.bake_preflight.as_ref().is_some_and(|state| state.pending()) {
+            self.preparation_memory(0);
+        }
         self.memory_pass(|r| {
-            r.publish_memory();
-            r.publish_sample_demand();
-            r.memory.invalidate_limits();r.refresh_memory_limits();
+            let published = r.publish_memory_with(r.scene.as_deref(), r.scale_display.as_ref());
+            let [floor, demand] = r.sample_demand();
+            r.device.source_samples.maintain_demand(floor, demand, SOURCE_SLOTS);
+            if published || r.raster_trimmable() || r.staging_trimmable() {
+                r.memory.invalidate_limits();
+            }
+            r.refresh_memory_limits();
             r.publish_memory();
         });
     }

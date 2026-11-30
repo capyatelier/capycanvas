@@ -69,9 +69,7 @@ impl DecodedTileCache {
         if let Some(owner) = self.owner.get() { owner.report_ram(&self.reported); }
     }
 
-    pub fn set_limit(&self, limit_bytes: usize) { self.state.lock().unwrap().stats.limit_bytes = limit_bytes; }
-    pub fn trim_unused(&self, max_entries: usize) -> usize {
-        let mut state = self.state.lock().unwrap();
+    fn trim_state(state: &mut State, max_entries: usize) -> usize {
         state.reap(max_entries);
         let (held, mut freed) = (state.retired_bytes, 0);
         for _ in 0..max_entries {
@@ -80,8 +78,22 @@ impl DecodedTileCache {
                 .min_by_key(|(_,entry)|(entry.tile.strong_count()!=0,entry.used)).map(|(&key,_)|key) else { break; };
             freed += state.remove(key).samples.capacity();
         }
+        freed
+    }
+    pub fn set_limit(&self, limit_bytes: usize) { self.state.lock().unwrap().stats.limit_bytes = limit_bytes; }
+    pub fn trim_unused(&self, max_entries: usize) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let freed = Self::trim_state(&mut state, max_entries);
         self.report(state);
         freed
+    }
+    pub fn maintain_demand(&self, floor: u64, demand: u64, max_entries: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.demand = [floor, demand];
+        if !state.retired.is_empty() || state.physical() > state.stats.limit_bytes {
+            Self::trim_state(&mut state, max_entries);
+        }
+        self.report(state);
     }
     pub fn stats(&self) -> DecodedTileCacheStats {
         let mut state = self.state.lock().unwrap();
