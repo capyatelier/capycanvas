@@ -37,6 +37,10 @@ CPU simulations; none were measured on a device.
   the Tool panel's settings, and pen dynamics shown by input. Each brush keeps its
   author's default; your changes are kept, marked per setting and reset to that
   default.
+- **Brush library.** Your own and imported brushes become records in the
+  workspace store with stable IDs, the author's default, your changes and their
+  images stored once by content. A pack imports as one Tool Set; identical
+  re-imports add nothing; export can hold every set for a new device.
 - **Out of scope.** Physical media (wet paint, watercolour flow) stay in the
   contact engine and its existing work.
 
@@ -61,13 +65,18 @@ goal does not.
 
 ## Streams
 
+Start with the [desired end state](stamp-brush-research/00-end-state.md): what
+the work delivers and how it will be checked.
+
 | # | Stream | File |
 | --- | --- | --- |
+| 0 | Desired end state and how we will know | [00-end-state.md](stamp-brush-research/00-end-state.md) |
 | 1 | How the four apps' stamp engines work, feature matrix and conflicts | [01-app-engines.md](stamp-brush-research/01-app-engines.md) |
 | 2 | Brush files: structure, edge cases, and what to add, approximate or reject | [02-brush-files.md](stamp-brush-research/02-brush-files.md) |
 | 3 | GPU design, cost model, simulations and colour mixing | [03-gpu-design.md](stamp-brush-research/03-gpu-design.md) |
 | 4 | Brush editor and brush management | [04-brush-editor.md](stamp-brush-research/04-brush-editor.md) |
 | 5 | Confidence, open questions and legal checks | [05-open-questions.md](stamp-brush-research/05-open-questions.md) |
+| 6 | End to end: getting, keeping and moving brushes, and where painters trip up | [06-end-to-end.md](stamp-brush-research/06-end-to-end.md) |
 
 ## Licensing of the research itself
 

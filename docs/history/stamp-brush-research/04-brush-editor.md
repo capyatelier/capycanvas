@@ -103,10 +103,14 @@ built-in brushes, the file for imported ones, and you for your own.
   Layers.
 - Recent and pins; Ctrl or Shift selection, or hold one and tap others on touch,
   with the menu acting on all selected brushes.
-- Import from + › Import Brushes…, File › Import, or by dropping files on the
-  window. A single brush goes to the current set; a pack becomes a set.
-- Export a brush, a set, or several selected brushes as one set file in Capy's
-  brush format. Export to other apps' formats is not planned.
+- Import from + › Import Brushes…, File › Import, by dropping files on the
+  window, or from the system's open and share flows. A pack becomes a set and a
+  single brush goes to an Imported set; [end to end](06-end-to-end.md#getting-brushes-in)
+  has the rules for duplicates and the import report.
+- Export a brush, a set, several selected brushes or every set as one file in
+  Capy's brush format. Export to other apps' formats is not planned.
+- Command search finds brushes and sets by name, so large packs need no separate
+  search field.
 
 ## Texture across sizes and poses
 
@@ -173,7 +177,7 @@ and lists what was dropped.
 | Part | Where | Notes |
 | --- | --- | --- |
 | New settings and sections | Shared Rust (`BrushSnapshot`, tool settings form) | Rows get a basic level, an in-use test, a stable group ID and search synonyms |
-| Per-brush quick settings | Shared Rust | The eye toggles store a list per brush, seeded from today's family rules |
+| Per-brush quick settings | Shared Rust | The eye toggles edit each brush's existing bubble ring list, which the Tool panel shows in full and a bubble shows up to six of ([end to end](06-end-to-end.md#keeping-brushes)) |
 | Pen dynamics | Shared Rust over `BrushMapping` | Existing sensors, targets and curves, plus fade in steps, initial direction, per-stroke random, a maximum above 100%, and count and texture targets |
 | Brush management | Shared Rust and the workspace store | Author default, per-setting changed state, Duplicate, Save Changes as New Brush, Update Default, sets, Recent, pins, hide and show built-ins, multi-select, editor undo history |
 | Brush Settings frame, sections and search | GTK first, then Web, then the native hosts | A floating panel using the existing panel chrome |
