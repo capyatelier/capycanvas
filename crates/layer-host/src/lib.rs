@@ -202,7 +202,7 @@ pub struct NativeHost {
     last_workspace_model_revision: Option<u64>,
     last_workspace_content_revision: Option<u64>,
     last_camera_revision: Option<u64>,
-    last_color_preview: Option<Value>,
+    last_color_preview: Option<(Vec<u8>, Value)>,
     document_view_revision: u64,
     service_changes: u32,
     header_drag: Option<layer_ui::HeaderDrag>,

@@ -64,6 +64,9 @@ impl Entries for Sections {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {static COLOR_PREVIEW_VALUES: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};}
+
 pub(crate) enum Packet {
     Partial(Vec<u8>),
     Model(Sections),
@@ -228,8 +231,10 @@ impl NativeHost {
             error: self.error.clone(),
         };
         let camera = &self.session.state().camera;
-        let color_preview = serde_json::to_value(self.color_preview()).map_err(serde::ser::Error::custom)?;
-        let color_preview_changed = self.last_color_preview.as_ref() != Some(&color_preview);
+        let color_preview = self.color_preview_update().map_err(serde::ser::Error::custom)?;
+        let changed_preview = color_preview.as_ref().map(|(_, value)| value)
+            .filter(|value| self.last_color_preview.as_ref().is_none_or(|(_, last)| last != *value));
+        let color_preview_changed = changed_preview.is_some();
         let bar_changed = self.last_snapshot.as_ref().is_some_and(|previous| previous.canvas_bar != key.canvas_bar);
         if self.last_workspace_model_revision == Some(self.session.workspace_model_revision())
             && self.last_snapshot.as_ref().is_some_and(|previous| {
@@ -251,10 +256,10 @@ impl NativeHost {
                     camera: (self.last_camera_revision != Some(camera.revision)).then_some(camera),
                     revision: key.revision,
                     workspace_update: bar_changed.then(|| self.session.workspace_update()),
-                    color_preview: color_preview_changed.then_some(&color_preview),
+                    color_preview: changed_preview,
                 }.serialize(serializer)?;
                 self.last_camera_revision = Some(camera.revision);
-                self.last_color_preview = Some(color_preview);
+                if color_preview.is_some() { self.last_color_preview = color_preview; }
                 self.last_snapshot = Some(key);
                 return Ok(Some((snapshot, false)));
             }
@@ -305,12 +310,12 @@ impl NativeHost {
             }
             let snapshot = Motion {
                 workspace_update: &update,
-                color_preview: color_preview_changed.then_some(&color_preview),
+                color_preview: changed_preview,
                 camera: (self.last_camera_revision != Some(camera.revision)).then_some(camera),
             }
             .serialize(serializer)?;
             self.last_camera_revision = Some(camera.revision);
-            self.last_color_preview = Some(color_preview);
+            if color_preview.is_some() { self.last_color_preview = color_preview; }
             self.last_snapshot = Some(key);
             return Ok(Some((snapshot, false)));
         }
@@ -342,7 +347,7 @@ impl NativeHost {
         self.last_workspace_content_revision = Some(update.content_revision);
         self.last_workspace_model_revision = Some(update.model_revision);
         self.last_camera_revision = Some(self.session.state().camera.revision);
-        self.last_color_preview = Some(color_preview);
+        if color_preview.is_some() { self.last_color_preview = color_preview; }
         Ok(Some((snapshot, true)))
     }
 
@@ -370,6 +375,17 @@ impl NativeHost {
             crate::UiColor::Mapped => colors.mapped_swatch(color, self.session.effective_sdr_rendition()),
             crate::UiColor::Tagged(space) => colors.preview_in(color, space),
         }
+    }
+    fn color_preview_update(&self) -> Result<Option<(Vec<u8>, serde_json::Value)>, serde_json::Error> {
+        let mut bytes = Vec::new();
+        self.color_preview().serialize(&mut serde_json::Serializer::with_formatter(&mut bytes, SnapshotFormatter))?;
+        if self.last_color_preview.as_ref().is_some_and(|(last, _)| *last == bytes) {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        COLOR_PREVIEW_VALUES.with(|count| count.set(count.get() + 1));
+        let value = serde_json::from_slice(&bytes)?;
+        Ok(Some((bytes, value)))
     }
     fn color_preview(&self) -> layer_ui::PickerPreview<'_> {
         let state = self.session.state();
@@ -929,6 +945,22 @@ mod tests {
             host.dispatch(UiAction::Invoke { command: CommandId::QuickMask }).unwrap();
             assert_eq!(host.take_value().unwrap()["paint_pair"], temporary);
         }
+    }
+    #[test]
+    fn unchanged_color_previews_publish_nothing_without_building_values() {
+        let mut host = host(Platform::Ios);
+        host.dispatch(UiAction::SetColor { rgba: [0.31, 0.62, 0.17, 0.9] }).unwrap();
+        assert!(update(&mut host)["state"].is_object());
+        let values = || COLOR_PREVIEW_VALUES.with(std::cell::Cell::get);
+        let built = values();
+        for _ in 0..3 {
+            assert!(host.take_update_bytes().unwrap().is_none());
+        }
+        assert_eq!(values(), built, "an unchanged preview is compared as bytes");
+        host.last_color_preview = None;
+        let (_, parsed) = host.color_preview_update().unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), serde_json::to_string(&serde_json::to_value(host.color_preview()).unwrap()).unwrap(),
+            "a preview parsed from its bytes publishes the same packet text as its value");
     }
     fn decoded(bytes: Option<Vec<u8>>) -> Option<Value> {
         bytes.map(|bytes| serde_json::from_slice(&bytes).unwrap())
