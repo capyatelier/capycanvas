@@ -155,6 +155,7 @@ import UIKit
     lazy var bubbles = WorkspaceBubbles(store: self)
     var snapshot: SnapshotProjection { ui.snapshot }
     var state: SnapshotProjection { ui.state }
+    var documentTabs: SnapshotProjection { ui.documentTabs }
     var displayColors: JSON {
         let mask = state["layer_tools"]["mask_editing"]["colors"]
         return mask.isNull ? state["colors"] : mask
@@ -168,7 +169,7 @@ import UIKit
     }
     var paintPair: JSON { snapshot["paint_pair"] }
     var workspaceMotion: WorkspaceMotion { ui.workspace }
-    var drawingIdentity: String { "\(snapshot["document_tabs"]["selected"].uint):\(state["document_file"]["epoch"].uint)" }
+    var drawingIdentity: String { "\(documentTabs["selected"].uint):\(state["document_file"]["epoch"].uint)" }
 
     init(platform: UInt32, scene: String = UUID().uuidString, persistence: EditorPersistence = .shared,
         managedWorkspaces: Bool = true, deferLaunch: Bool = false) {

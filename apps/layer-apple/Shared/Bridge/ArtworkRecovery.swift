@@ -53,7 +53,7 @@ import UIKit
             } }
             return
         }
-        let tabs = store.snapshot["document_tabs"], camera = store.camera.value
+        let tabs = store.snapshot.unobserved["document_tabs"], camera = store.camera.value
         let next = JSON(["stamps": tabs["session_stamps"].raw, "order": tabs["tabs"].array.map { $0["id"].raw },
             "active": tabs["selected"].raw, "camera": ["translation": camera["translation"].raw,
                 "zoom": camera["zoom"].raw, "rotation": camera["rotation"].raw, "flipped": camera["flipped"].raw]]).stableKey

@@ -349,6 +349,8 @@ private enum RustPackets {
             _ = editor.snapshot["bubbles"].raw
             _ = editor.snapshot["main_menu"].raw
             _ = editor.snapshot["display_status"].raw
+            _ = editor.documentTabs["tabs"].array.count
+            _ = editor.documentTabs["selected"].uint
             _ = editor.state["layer_properties"].raw
             _ = editor.state["brush"].raw
             _ = editor.state["camera"].raw
@@ -377,9 +379,27 @@ private enum RustPackets {
         let undoChange = watch { _ = editor.command("undo")["enabled"].bool }
         let propsChange = watch { _ = editor.state["layer_properties"]["epoch"].uint }
         let brushChange = watch { _ = editor.state["brush"]["size"].uint }
-        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20]]}"#) == .update)
-        precondition(undoChange.value == 1 && propsChange.value == 1 && brushChange.value == 1)
-        print("A10X steady hatching sequence passed: 10 lifts left all 23 unchanged view inputs quiet")
+        let tabsCountChange = watch { _ = editor.documentTabs["tabs"].array.count }
+        let tabsSelectedChange = watch { _ = editor.documentTabs["selected"].uint }
+        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]]]}"#) == .update)
+        precondition(undoChange.value == 1 && propsChange.value == 1 && brushChange.value == 1
+            && tabsCountChange.value == 1 && tabsSelectedChange.value == 0
+            && editor.documentTabs["tabs"].array.count == 2)
+
+        let tabCountOverlay = watch { _ = editor.documentTabs["tabs"].array.count }
+        let tabErrorOverlay = watch { _ = editor.documentTabs["storage_error"].raw }
+        precondition(subscriber.send(JSON([
+            "document_tabs": ["selected": 1, "available": true, "storage_error": "full",
+                              "tabs": [["id": 1, "title": "Sketch"], ["id": 2, "title": "Study"]],
+                              "session_stamps": [["id": 1, "stamp": ["checkpoint": 99, "revision": 99]]]]
+        ])) == .presentation)
+        precondition(tabCountOverlay.value == 0 && tabErrorOverlay.value == 1
+            && editor.documentTabs["storage_error"].string == "full")
+        let tabErrorRollback = watch { _ = editor.documentTabs["storage_error"].raw }
+        precondition(subscriber.send(#"{"model_update":[[["state","revision"],120]]}"#) == .update)
+        precondition(tabCountOverlay.value == 0 && tabErrorRollback.value == 1
+            && editor.documentTabs["storage_error"].isNull)
+        print("A10X steady hatching sequence passed: 10 lifts left all unchanged view inputs quiet")
     }
 
     @MainActor private static func checkProjectionCore() throws {
@@ -959,6 +979,12 @@ private enum RustPackets {
 
     #if canImport(SwiftUI)
     @MainActor private static func checkEditorStoreDeliveries() {
+        var languageError: UInt64 = 0
+        let languages = DispatchQueue.global().sync {
+            #"{"saved":"","preferred_languages":["en"]}"#.withCString { capy_apple_prepare_launch($0, &languageError) }
+        }
+        precondition(languages != 0, "Header caption localization failed")
+        capy_apple_launch_free(languages)
         var stream = SnapshotStream()
         stream.restart()
         let store = EditorStore(platform: 0, persistence: EditorPersistence(root: nil), managedWorkspaces: false, deferLaunch: true)
@@ -1042,9 +1068,11 @@ private enum RustPackets {
         let completeGen2 = try! stream.receive(JSON([
             "namespace": 1,
             "state": ["revision": 1, "document_file": ["revision": 1, "epoch": 1, "close_ready": false],
+                      "tabs": [["title": "Sketch", "width": 800, "height": 600]],
                       "camera": ["zoom": 1, "revision": 1], "commands": [], "requests": [], "notice": NSNull()],
             "panels": [], "application_menus": [],
-            "document_tabs": tabs(NSNull()),
+            "document_tabs": ["selected": 1, "storage_error": NSNull(), "tabs": [["id": 1, "title": "Sketch"]],
+                              "session_stamps": [["id": 1, "stamp": ["checkpoint": 1, "revision": 1]]]],
             "workspace_update": ["revision": 1, "model_revision": 1, "content_revision": 1, "drag": NSNull()]
         ]))
         store.receive(.snapshot(completeGen2), nil)
@@ -1062,6 +1090,30 @@ private enum RustPackets {
         let closeCleared = try! stream.receive(decoded(#"{"model_update":[[["state","document_file","close_ready"],false],[["state","revision"],4]]}"#))
         store.receive(.snapshot(closeCleared), nil)
         precondition(projectFilePublishes == 2 && !store.projectFiles.blocksEditor)
+        precondition(store.drawingTabs.selectedDescription.contains("800")
+            && store.drawingTabs.selectedDescription.contains("600"))
+        let headerTitleWatch = watch {
+            _ = store.documentTabs["tabs"].array.count
+            _ = store.drawingTabs.selectedDescription
+        }
+        let steadyStampLift = try! stream.receive(decoded(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],5],[["document_tabs","session_stamps","0","stamp","revision"],5],[["state","document_file","revision"],5],[["state","revision"],5]]}"#))
+        store.receive(.snapshot(steadyStampLift), nil)
+        precondition(headerTitleWatch.value == 0,
+            "Steady stroke updates must not wake single-drawing header title metrics")
+        let sizeOnlyResize = try! stream.receive(decoded(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],6],[["document_tabs","session_stamps","0","stamp","revision"],6],[["state","tabs","0","width"],4000],[["state","tabs","0","height"],3000],[["state","revision"],6]]}"#))
+        store.receive(.snapshot(sizeOnlyResize), nil)
+        precondition(headerTitleWatch.value == 1
+            && store.drawingTabs.selectedDescription.contains("4000")
+            && store.drawingTabs.selectedDescription.contains("3000"),
+            "Updating tabs[0] size with session_stamps must wake single-drawing header title metrics")
+        let headerQuietAfterResize = watch {
+            _ = store.documentTabs["tabs"].array.count
+            _ = store.drawingTabs.selectedDescription
+        }
+        let postResizeLift = try! stream.receive(decoded(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],7],[["document_tabs","session_stamps","0","stamp","revision"],7],[["state","document_file","revision"],7],[["state","revision"],7]]}"#))
+        store.receive(.snapshot(postResizeLift), nil)
+        precondition(headerQuietAfterResize.value == 0,
+            "Steady stroke updates after resize must keep header title metrics quiet")
         let settledWakes = wakes
         store.receive(.snapshot(completeGen1), nil)
         store.receive(.snapshot(completeGen1), "retired failure")

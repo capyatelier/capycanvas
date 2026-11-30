@@ -10,6 +10,7 @@ enum NativeDelivery: @unchecked Sendable {
 @MainActor final class EditorSnapshotState {
     private let stateFields = SnapshotProjection()
     private let snapshotFields = SnapshotProjection()
+    private let documentTabsFields = SnapshotProjection()
     private let commands = SnapshotProjection()
     private let panels = SnapshotProjection()
     private let menus = SnapshotProjection()
@@ -18,6 +19,7 @@ enum NativeDelivery: @unchecked Sendable {
     let workspace = WorkspaceMotion()
     var state: SnapshotProjection { stateFields }
     var snapshot: SnapshotProjection { snapshotFields }
+    var documentTabs: SnapshotProjection { documentTabsFields }
     func command(_ id: String) -> JSON { commands[id] }
     func panel(_ id: String) -> JSON { panels[id] }
     func applicationMenu(_ id: String) -> JSON { menus[id] }
@@ -78,6 +80,7 @@ enum NativeDelivery: @unchecked Sendable {
             ? nil : Set(delivery.paths.compactMap { $0.first == "state" && $0.count > 1 ? $0[1] : nil })
         var changes = stateFields.stage(nextState, candidates: stateCandidates)
         changes += snapshotFields.stage(model, candidates: snapshotCandidates)
+        changes += stageNested(documentTabsFields, from: model["document_tabs"], prefix: ["document_tabs"], complete: complete, delivery: delivery)
         if complete || delivery.touches(["state", "commands"]) {
             changes += commands.stage(SnapshotProjection.indexed(nextState["commands"]))
         }
@@ -92,5 +95,22 @@ enum NativeDelivery: @unchecked Sendable {
         }
         changes.forEach { $0.publish() }
         return delivery.update
+    }
+
+    private func stageNested(
+        _ projection: SnapshotProjection,
+        from value: JSON,
+        prefix: [String],
+        complete: Bool,
+        delivery: SnapshotDelivery
+    ) -> [SnapshotSignal] {
+        guard complete || delivery.touches(prefix) else { return [] }
+        let full = complete || delivery.paths.contains { path in
+            path.count <= prefix.count && prefix.starts(with: path)
+        }
+        let candidates: Set<String>? = full ? nil : Set(delivery.paths.compactMap { path in
+            path.count > prefix.count && path.starts(with: prefix) ? path[prefix.count] : nil
+        })
+        return projection.stage(value, candidates: candidates)
     }
 }

@@ -49,7 +49,7 @@ import SwiftUI
             var width = tile
             switch kind {
             case "document_title":
-                let drawings = store.snapshot["document_tabs"]["tabs"].array.count
+                let drawings = store.documentTabs["tabs"].array.count
                 if drawings > 1 { width = max(180, min(600, Double(drawings) * 180)) }
                 else { width = max(tile, ceil(EditorTextMetrics.width(store.drawingTabs.selectedDescription, size: textSize, weight: .semibold) + 16)) }
             case "workspaces":
@@ -68,7 +68,7 @@ import SwiftUI
         guard let inset = store.headerLeadingInset else { return JSON() }
         let size = requestedSize
         return JSON(["model":model.raw, "editing":editing, "height":size["height"].number + (editing ? editorHeight : 0),
-            "request":["op":"geometry", "model":model.raw, "editing":editing, "documents":store.snapshot["document_tabs"]["tabs"].array.count, "width":store.snapshot["layout"]["viewport"][0].number,
+            "request":["op":"geometry", "model":model.raw, "editing":editing, "documents":store.documentTabs["tabs"].array.count, "width":store.snapshot["layout"]["viewport"][0].number,
                 "insets":[inset + (recoveryMenu ? size["tile"].number + size["item_gap"].number : 0), 0], "metrics":metrics]])
     }
     private var controls: some View {

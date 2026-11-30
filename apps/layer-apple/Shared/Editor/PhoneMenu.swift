@@ -224,7 +224,7 @@ struct PhoneMenu: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var palette: EditorPalette { EditorPalette(source: store.state["palette"]) }
     private var key: String {
-        let tabs = store.snapshot["document_tabs"]
+        let tabs = store.documentTabs
         return JSON([store.snapshot["layout"]["phone"].raw, store.state["phone"].raw, store.snapshot["header"]["primary_menu"].raw,
             store.state["commands"].raw, store.state["settings"].raw, store.snapshot["workspace_menu"].raw,
             tabs["tabs"].raw, tabs["selected"].raw, store.interfaceLanguage]).stableKey

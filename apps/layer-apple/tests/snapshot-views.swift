@@ -47,6 +47,8 @@ private struct EditorReadouts: View {
                 Readout(name: "other-group", probe: probe) { model.workspace.position(8).stableKey }
                 Readout(name: "tab-visible", probe: probe) { model.workspace.tabIdentity.stableKey }
                 Readout(name: "preview", probe: probe) { model.workspace.tab.stableKey }
+                Readout(name: "header-tabs", probe: probe) { String(model.documentTabs["tabs"].array.count) }
+                Readout(name: "tab-selected", probe: probe) { String(model.documentTabs["selected"].uint) }
             }
         }
     }
@@ -135,10 +137,108 @@ private struct EditorReadouts: View {
         let beforeSteady = probe.bodies
         subscriber.send(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],8],[["document_tabs","session_stamps","0","stamp","revision"],8],[["state","document_file","revision"],8],[["state","layer_tools","editing_layer","paint_revision"],8],[["state","layers","0","paint_revision"],8],[["state","revision"],20],[["workspace_update","content_revision"],12],[["workspace_update","model_revision"],12],[["workspace_update","revision"],12]]}"#)
         try await settle()
-        for name in ["undo", "color", "menu", "layout", "camera", "group", "other-group", "tab-visible", "preview"] {
+        for name in ["undo", "color", "menu", "layout", "camera", "group", "other-group", "tab-visible", "preview", "header-tabs", "tab-selected"] {
             precondition(probe.bodies[name] == beforeSteady[name], "Steady lift rebuilt \(name)")
         }
+        subscriber.send(#"{"model_update":[[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]]]}"#)
+        try await wait("header-tabs", "2")
+        precondition(probe.bodies["header-tabs"]! > beforeSteady["header-tabs"]!)
+        let beforeSwitch = probe.bodies
+        subscriber.send(#"{"model_update":[[["document_tabs","selected"],2]]}"#)
+        try await wait("tab-selected", "2")
+        precondition(probe.bodies["tab-selected"]! > beforeSwitch["tab-selected"]!
+            && probe.bodies["header-tabs"] == beforeSwitch["header-tabs"])
+        try await checkEditorHeaderRemeasure()
         print("SwiftUI snapshot views passed: initial publication, command/menu changes, unchanged bodies, camera patches, steady lifts and no-op snapshots")
         print("SwiftUI workspace motion passed: ten rendered movements without rebuilding controls, other groups or tab visibility")
+    }
+
+    @MainActor private static func checkEditorHeaderRemeasure() async throws {
+        var languageError: UInt64 = 0
+        let languages = DispatchQueue.global().sync {
+            #"{"saved":"","preferred_languages":["en"]}"#.withCString { capy_apple_prepare_launch($0, &languageError) }
+        }
+        precondition(languages != 0, "Header caption localization failed")
+        capy_apple_launch_free(languages)
+        let store = EditorStore(platform: 0, persistence: EditorPersistence(root: nil), managedWorkspaces: false, deferLaunch: true)
+        store.headerLeadingInset = 0
+        var stream = SnapshotStream()
+        stream.restart()
+        let launch = SnapshotDelivery(kind: .presentation, update: .ignored, generation: stream.generation,
+            model: JSON(), paths: [], motion: nil,
+            packet: JSON(["bootstrap": ["active_tag": "en"], "catalog": ["text_size_pt": 11, "canvas_bar_reappear_ms": 250]]))
+        store.receive(.snapshot(launch), nil)
+        let initial = try stream.receive(JSON([
+            "namespace": 0,
+            "state": [
+                "revision": 1, "platform": "ipad", "fullscreen": false,
+                "tabs": [["title": "Sketch", "width": 800, "height": 600]],
+                "document_file": ["revision": 1, "epoch": 1, "close_ready": false],
+                "camera": ["zoom": 1, "revision": 1], "commands": [], "requests": [], "notice": NSNull()
+            ],
+            "header": [
+                "editing": false, "items": [], "components": [],
+                "capy": ["icon": "capy", "enabled": true, "label": "Zen", "tooltip": ""],
+                "sizes": [["id": "small", "height": 48, "tile": 36, "gap": 6, "item_gap": 6, "icon": 18, "capy_icon": 20]],
+                "model": ["size": "small", "zones": [[], [["id": 1, "item": ["kind": "document_title"]]], []]]
+            ],
+            "layout": ["viewport": [1024, 768]],
+            "application_menus": [],
+            "document_tabs": ["selected": 1, "tabs": [["id": 1, "title": "Sketch"]],
+                              "session_stamps": [["id": 1, "stamp": ["checkpoint": 1, "revision": 1]]]],
+            "workspace_update": ["revision": 1, "model_revision": 1, "content_revision": 1, "drag": NSNull()]
+        ]))
+        store.receive(.snapshot(initial), nil)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 60),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: EditorHeader(store: store).frame(width: 1024, height: 60))
+        defer { window.contentView = nil; window.close() }
+        func settle() async throws {
+            for _ in 0..<8 {
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        func measuredTitleWidth() throws -> Double? {
+            guard !store.header.layoutKey.isEmpty else { return nil }
+            let spec = try JSON.decode(store.header.layoutKey)
+            return spec["request"]["metrics"].array.first { $0["id"].uint == 1 }?["width"].number
+        }
+        func waitLayout(_ label: String, until predicate: () throws -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !(try predicate()) {
+                guard Date() < deadline else { throw NSError(domain: label, code: 1) }
+                try await settle()
+            }
+            try await settle()
+        }
+        try await waitLayout("Header initial measurement") { try measuredTitleWidth() != nil }
+        let initialKey = store.header.layoutKey
+        let initialWidth = try measuredTitleWidth()!
+        let steadyLift = try stream.receive(try JSON.decode(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],2],[["document_tabs","session_stamps","0","stamp","revision"],2],[["state","document_file","revision"],2],[["state","revision"],2]]}"#))
+        store.receive(.snapshot(steadyLift), nil)
+        try await settle()
+        precondition(store.header.layoutKey == initialKey, "Steady stroke lift must not change header layout specification")
+        let resize = try stream.receive(try JSON.decode(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],3],[["document_tabs","session_stamps","0","stamp","revision"],3],[["state","tabs","0","width"],4000],[["state","tabs","0","height"],3000],[["state","revision"],3]]}"#))
+        store.receive(.snapshot(resize), nil)
+        try await waitLayout("Header did not re-measure after tabs[0] size change") { store.header.layoutKey != initialKey }
+        let resizedKey = store.header.layoutKey
+        let resizedWidth = try measuredTitleWidth()!
+        precondition(resizedWidth > initialWidth, "Single-drawing title slot must grow after resize (\(initialWidth) -> \(resizedWidth))")
+        let undoResize = try stream.receive(try JSON.decode(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],4],[["document_tabs","session_stamps","0","stamp","revision"],4],[["state","tabs","0","width"],800],[["state","tabs","0","height"],600],[["state","revision"],4]]}"#))
+        store.receive(.snapshot(undoResize), nil)
+        try await waitLayout("Header did not re-measure after undo resize") { store.header.layoutKey != resizedKey }
+        let undoneWidth = try measuredTitleWidth()
+        precondition(undoneWidth == initialWidth)
+        let redoResize = try stream.receive(try JSON.decode(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],5],[["document_tabs","session_stamps","0","stamp","revision"],5],[["state","tabs","0","width"],4000],[["state","tabs","0","height"],3000],[["state","revision"],5]]}"#))
+        store.receive(.snapshot(redoResize), nil)
+        try await waitLayout("Header did not re-measure after redo resize") { store.header.layoutKey == resizedKey }
+        let redoneWidth = try measuredTitleWidth()
+        precondition(redoneWidth == resizedWidth)
+        let postResizeLift = try stream.receive(try JSON.decode(#"{"model_update":[[["document_tabs","session_stamps","0","stamp","checkpoint"],6],[["document_tabs","session_stamps","0","stamp","revision"],6],[["state","document_file","revision"],6],[["state","revision"],6]]}"#))
+        store.receive(.snapshot(postResizeLift), nil)
+        try await settle()
+        precondition(store.header.layoutKey == resizedKey, "Steady stroke after resize must keep header layout quiet")
     }
 }

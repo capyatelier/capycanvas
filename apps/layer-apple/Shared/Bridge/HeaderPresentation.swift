@@ -16,7 +16,7 @@ import SwiftUI
     var overflowSources: [String: HeaderSource] = [:] { didSet { if contact.target != nil { contact.validate() } } }
     private weak var store: EditorStore?
     private var layout = JSON()
-    private var layoutKey = ""
+    private(set) var layoutKey = ""
     private var measurementKey = ""
     let popup = UUID()
     private var menuRequest = UUID()

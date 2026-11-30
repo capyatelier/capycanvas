@@ -25,18 +25,28 @@ private func titleBarTabDragMovesWindow(_ translation: CGPoint) -> Bool {
     var rows: [JSON] { view["tabs"].array }
     func showsStrip(width: CGFloat) -> Bool { rows.count > 1 && width / CGFloat(rows.count) >= 140 }
     var selected: UInt64 { view["selected"].uint }
-    @Published private(set) var selectedDescription = ""
+    private let selectedDescriptionSignal = SnapshotSignal()
+    private var selectedDescriptionValue = ""
+    var selectedDescription: String {
+        selectedDescriptionSignal.read()
+        return selectedDescriptionValue
+    }
     private var descriptionKey: [String] = []
     func receive() {
         guard let store else { return }
-        let tab = store.state["tabs"][0]
-        let key = [store.interfaceLanguage, tab["title"].string, String(tab["width"].uint), String(tab["height"].uint)]
+        let tab = store.state.unobserved["tabs"][0]
+        let key = [store.interfaceLanguage, tab.isNull ? "null" : "tab", tab["title"].string, String(tab["width"].uint), String(tab["height"].uint)]
         if key != descriptionKey {
             descriptionKey = key
-            selectedDescription = tab.isNull ? "" : NativeTextContext.caption(["type": "drawing_title", "title": tab["title"].string,
+            let nextDescription = tab.isNull ? "" : NativeTextContext.caption(["type": "drawing_title", "title": tab["title"].string,
                 "width": tab["width"].uint, "height": tab["height"].uint], language: store.interfaceLanguage)
+            if nextDescription != selectedDescriptionValue {
+                objectWillChange.send()
+                selectedDescriptionValue = nextDescription
+                selectedDescriptionSignal.publish()
+            }
         }
-        let next = store.snapshot["document_tabs"].replacing("session_stamps", with: JSON())
+        let next = store.snapshot.unobserved["document_tabs"].replacing("session_stamps", with: JSON())
         if captionLanguage != store.interfaceLanguage || !SnapshotProjection.equal(view.raw, next.raw) {
             if captionLanguage != store.interfaceLanguage { closeTitles = [:]; captionLanguage = store.interfaceLanguage }
             view = next
