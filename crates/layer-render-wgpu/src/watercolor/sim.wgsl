@@ -227,8 +227,11 @@ fn edge_flags(local: vec2<i32>) -> u32 {
         | select(0u, 4u, local.x < EDGE_REACH) | select(0u, 8u, local.y < EDGE_REACH);
 }
 
+var<workgroup> wettest: atomic<u32>;
+var<workgroup> spreading: atomic<u32>;
+
 @compute @workgroup_size(16, 16)
-fn step(@builtin(global_invocation_id) id: vec3<u32>) {
+fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
     let h = home(index);
@@ -305,8 +308,14 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(pops_out, at, populations);
         textureStore(dep_out, at, settled);
     }
-    if w2 > 0.0 { atomicMax(&activity[index * ACTIVITY], bitcast<u32>(w2)); }
-    if w2 > WET { atomicOr(&activity[index * ACTIVITY + 1u], edge_flags(local)); }
+    if w2 > 0.0 { atomicMax(&wettest, bitcast<u32>(w2)); }
+    if w2 > WET { atomicOr(&spreading, edge_flags(local)); }
+    workgroupBarrier();
+    if lane != 0u { return; }
+    let water = atomicLoad(&wettest);
+    if water != 0u { atomicMax(&activity[index * ACTIVITY], water); }
+    let near_edges = atomicLoad(&spreading);
+    if near_edges != 0u { atomicOr(&activity[index * ACTIVITY + 1u], near_edges); }
 }
 
 fn grown_pixel(word: u32, pixel: vec2<i32>, global: vec2<i32>, c: f32, wx: f32, wy: f32, height: f32, scale: f32) -> u32 {

@@ -1,4 +1,4 @@
-use super::{Dab, Look, Phase, Timeline, WetLayer, SLOT_CELLS, TILE_PIXELS};
+use super::{Dab, Look, Phase, Timeline, WetLayer, SAMPLES, SLOT_CELLS, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
@@ -9,7 +9,6 @@ const SETTLE: f32 = 0.012;
 const SETTLED_PAPER: u64 = 180;
 const FORCED_PAPER: u64 = 20 * 360;
 const LOOKAHEAD_NS: u64 = 4_000_000;
-const SAMPLES: usize = 4;
 const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const EDGES: [[i64; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
@@ -246,8 +245,6 @@ pub(crate) struct Wet {
     tickets: u64,
     flat_paper: Option<wgpu::TextureView>,
     zero: Option<wgpu::TextureView>,
-    staging: BTreeMap<u64, u64>,
-    charge: Option<crate::residency::Charge>,
     sender: mpsc::Sender<Activity>,
     receiver: mpsc::Receiver<Activity>,
     dropped: Vec<(SourceTarget, StrokeId)>,
@@ -261,7 +258,7 @@ impl Default for Wet {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None, zero: None,
-            staging: BTreeMap::new(), charge: None, sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0 }
+            sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0 }
     }
 }
 
@@ -349,8 +346,6 @@ impl Wet {
         for wet in self.state.targets.values_mut() {
             if wet.charge.bytes() != wet.bytes() { wet.charge = Arc::new(tier.charge(wet.bytes())); }
         }
-        let bytes = self.staging.values().sum::<u64>();
-        if self.charge.as_ref().is_none_or(|charge| charge.bytes() != bytes) { self.charge = Some(tier.charge(bytes)); }
     }
     pub(crate) fn abandon(&mut self) {
         let Some(snapshot) = self.staged.take() else { return };
@@ -527,24 +522,16 @@ impl Wet {
         self.tickets += 1;
         let ticket = self.tickets;
         let wet = self.state.targets.get_mut(&target).unwrap();
-        let activity = wet.layer.activity();
-        let size = activity.size();
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Watercolor activity readback"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(activity, 0, &staging, 0, size);
-        encoder.clear_buffer(activity, 0, None);
+        let (readback, size) = wet.layer.sample(encoder);
         wet.samples.push_back(Sample { ticket, paper, epoch: wet.epoch, slots: wet.layer.residents().into(), words: None });
-        self.staging.insert(ticket, size);
         let (session, sender) = (wet.session, self.sender.clone());
-        crate::raster::map_then(device, Some(encoder), &staging, size,
+        crate::raster::map_then(device, Some(encoder), &readback, size,
             |bytes| Ok(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Arc<[u32]>>()),
             move |words| { let _ = sender.send(Activity { target, session, ticket, words: words.ok() }); });
     }
 
     pub(crate) fn receive(&mut self) -> Vec<SourceTarget> {
         while let Ok(activity) = self.receiver.try_recv() {
-            self.staging.remove(&activity.ticket);
             let Some(wet) = self.state.targets.get_mut(&activity.target).filter(|wet| wet.session == activity.session) else { continue };
             let Some(sample) = wet.samples.iter_mut().find(|sample| sample.ticket == activity.ticket) else { continue };
             sample.words = Some(activity.words);

@@ -168,8 +168,7 @@ impl WgpuRasterizer {
             }
             let added = wash.added.len();
             let atlas = |tiles: usize| if tiles == 0 { 0 } else { current.map_or_else(|| WetLayer::atlas_bytes(tiles), |wet| wet.layer.growth_bytes(tiles)) };
-            let steps = wash.injected || current.is_some_and(|wet| !wet.frozen);
-            plan.bytes += atlas(added) + PAGE_BYTES * added as u64 + if steps { WetLayer::readback_bytes(held.len() + growth.len()) } else { 0 };
+            plan.bytes += atlas(added) + PAGE_BYTES * added as u64;
             plan.growth += atlas(added + growth.len()).saturating_sub(atlas(added)) + PAGE_BYTES * growth.len() as u64;
             outputs.extend(tiles.iter().chain(&unread).chain(&growth).chain(&wash.added).map(|&tile| (target, tile)));
             plan.writes.insert(target, Writes { tiles, capture, reset, growth });

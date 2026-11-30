@@ -25,6 +25,7 @@ const PAPER_WIDTH: u32 = ATLAS_SLOTS * SLOT_CELLS * CELL_PIXELS;
 const ACTIVITY_BYTES: u64 = 16;
 const SLOT_BYTES: usize = 48;
 const MISSING: u32 = u32::MAX;
+pub(crate) const SAMPLES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Rate { Thirty, FortyFive, Sixty, Ninety, OneTwenty }
@@ -255,7 +256,7 @@ const AXIS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
 
 #[derive(Clone)]
-pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32> }
+pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize }
 
 #[derive(Clone)]
 pub(crate) struct WetLayer {
@@ -273,6 +274,8 @@ pub(crate) struct WetLayer {
     word_parity: usize,
     slots: wgpu::Buffer,
     activity: wgpu::Buffer,
+    readbacks: Vec<wgpu::Buffer>,
+    sampled: usize,
     zeros: wgpu::Buffer,
     topology_changed: bool,
     fresh: BTreeSet<u32>,
@@ -295,6 +298,8 @@ impl WetLayer {
             max_rows: limit / PITCH,
             slots: Self::slot_buffer(device, capacity),
             activity: Self::activity_buffer(device, capacity),
+            readbacks: Self::readback_ring(device, capacity),
+            sampled: 0,
             zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: u64::from(SLOT_CELLS * SLOT_CELLS * 16),
                 usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
             atlas,
@@ -319,17 +324,16 @@ impl WetLayer {
     }
     pub(crate) fn extent(&self) -> [u32; 2] { self.extent }
     pub(crate) fn phase(&self) -> Phase {
-        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh.clone() }
+        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh.clone(), sampled: self.sampled }
     }
     pub(crate) fn set_phase(&mut self, phase: Phase) {
-        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh } = phase;
+        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh, sampled: self.sampled } = phase;
     }
     const ROW_BYTES: u64 = (ATLAS_SLOTS * PITCH * PITCH) as u64 * 108 + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 20
-        + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES + SLOT_BYTES as u64);
+        + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64);
     pub(crate) fn atlas_bytes(tiles: usize) -> u64 { u64::from(tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32) * Self::ROW_BYTES }
-    pub(crate) fn readback_bytes(tiles: usize) -> u64 { u64::from(tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32 * ATLAS_SLOTS) * ACTIVITY_BYTES }
     pub(crate) fn bytes(&self) -> u64 {
-        self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>() + self.activity.size() + self.slots.size()
+        self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>() + self.activity.size() * (1 + SAMPLES as u64) + self.slots.size()
     }
     pub(crate) fn growth_bytes(&self, tiles: usize) -> u64 {
         let free = self.occupants.iter().filter(|occupant| occupant.is_none()).count();
@@ -347,6 +351,19 @@ impl WetLayer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
     }
     pub(crate) fn slot(&self, tile: [u32; 2]) -> Option<u32> { self.tiles.get(&tile).copied() }
+    fn readback_ring(device: &PipelineDevice, capacity: u32) -> Vec<wgpu::Buffer> {
+        (0..SAMPLES).map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor activity readback"), size: u64::from(capacity) * ACTIVITY_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })).collect()
+    }
+    pub(crate) fn sample(&mut self, encoder: &mut CommandEncoder) -> (wgpu::Buffer, u64) {
+        let span = u64::from(self.tiles.values().max().map_or(1, |&slot| slot + 1)) * ACTIVITY_BYTES;
+        let readback = self.readbacks[self.sampled % SAMPLES].clone();
+        self.sampled += 1;
+        encoder.copy_buffer_to_buffer(&self.activity, 0, &readback, 0, span);
+        encoder.clear_buffer(&self.activity, 0, Some(span));
+        (readback, span)
+    }
+    #[cfg(test)]
     pub(crate) fn activity(&self) -> &wgpu::Buffer { &self.activity }
     pub(crate) fn tiles(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.tiles.keys().copied() }
     pub(crate) fn residents(&self) -> Vec<(u32, [u32; 2], u32)> {
@@ -391,6 +408,7 @@ impl WetLayer {
         encoder.copy_buffer_to_buffer(&self.activity, 0, &activity, 0, self.activity.size());
         self.atlas = atlas;
         self.activity = activity;
+        self.readbacks = Self::readback_ring(&self.device, capacity);
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
         self.generations.resize(capacity as usize, 0);
