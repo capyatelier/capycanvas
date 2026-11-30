@@ -1,0 +1,239 @@
+diff --git a/wgpu-core/src/command/compute.rs b/wgpu-core/src/command/compute.rs
+index 298e09e7d..49869490e 100644
+--- a/wgpu-core/src/command/compute.rs
++++ b/wgpu-core/src/command/compute.rs
+@@ -993,6 +993,16 @@ pub(super) fn encode_compute_pass(
+     // Stop the current command encoder.
+     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+ 
++    if pending_discard_init_fixups.is_empty() {
++        return CommandEncoder::insert_pre_pass_barriers_from_tracker(
++            parent_state.raw_encoder,
++            parent_state.tracker,
++            &intermediate_trackers,
++            parent_state.snatch_guard,
++        )
++        .map_pass_err(pass_scope);
++    }
++
+     // Create a new command encoder, which we will insert _before_ the body of the compute pass.
+     //
+     // Use that buffer to insert barriers and clear discarded images.
+diff --git a/wgpu-core/src/command/mod.rs b/wgpu-core/src/command/mod.rs
+index 158f9f472..1f7fa45b4 100644
+--- a/wgpu-core/src/command/mod.rs
++++ b/wgpu-core/src/command/mod.rs
+@@ -1078,6 +1078,67 @@ impl CommandEncoder {
+         }
+     }
+ 
++    pub(crate) fn insert_pre_pass_barriers_from_tracker(
++        encoder: &mut InnerCommandEncoder,
++        base: &mut Tracker,
++        head: &Tracker,
++        snatch_guard: &SnatchGuard,
++    ) -> Result<(), DeviceError> {
++        profiling::scope!("insert_barriers");
++
++        base.buffers.set_from_tracker(&head.buffers);
++        base.textures.set_from_tracker(&head.textures);
++
++        Self::drain_pre_pass_barriers(encoder, base, snatch_guard)
++    }
++
++    pub(crate) fn insert_pre_pass_barriers_from_scope(
++        encoder: &mut InnerCommandEncoder,
++        base: &mut Tracker,
++        head: &UsageScope,
++        snatch_guard: &SnatchGuard,
++    ) -> Result<(), DeviceError> {
++        profiling::scope!("insert_barriers");
++
++        base.buffers.set_from_usage_scope(&head.buffers);
++        base.textures.set_from_usage_scope(&head.textures);
++
++        Self::drain_pre_pass_barriers(encoder, base, snatch_guard)
++    }
++
++    fn drain_pre_pass_barriers(
++        encoder: &mut InnerCommandEncoder,
++        base: &mut Tracker,
++        snatch_guard: &SnatchGuard,
++    ) -> Result<(), DeviceError> {
++        profiling::scope!("drain_barriers");
++
++        let buffer_barriers = base
++            .buffers
++            .drain_transitions(snatch_guard)
++            .collect::<Vec<_>>();
++        let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
++        let texture_barriers = transitions
++            .into_iter()
++            .enumerate()
++            .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
++            .collect::<Vec<_>>();
++
++        if buffer_barriers.is_empty() && texture_barriers.is_empty() {
++            return Ok(());
++        }
++
++        let transit = encoder.open_pass(hal_label(
++            Some("(wgpu internal) Pre Pass"),
++            encoder.device.instance_flags,
++        ))?;
++        unsafe {
++            transit.transition_buffers(&buffer_barriers);
++            transit.transition_textures(&texture_barriers);
++        }
++        encoder.close_and_swap()
++    }
++
+     pub(crate) fn insert_barriers_from_device_tracker(
+         raw: &mut dyn hal::DynCommandEncoder,
+         base: &mut DeviceTracker,
+diff --git a/wgpu-core/src/command/plain_pass_tests.rs b/wgpu-core/src/command/plain_pass_tests.rs
+index 6e0180d42..f325d5853 100644
+--- a/wgpu-core/src/command/plain_pass_tests.rs
++++ b/wgpu-core/src/command/plain_pass_tests.rs
+@@ -3,6 +3,7 @@ use core::{any::Any, ops::Range, sync::atomic::{AtomicBool, AtomicU64, Ordering}
+ use parking_lot::Mutex;
+ 
+ use crate::{
++    binding_model::{BindGroupEntry, BindGroupLayoutDescriptor, PipelineLayoutDescriptor, ResolvedBindGroupDescriptor, ResolvedBindingResource},
+     command::{
+         ArcCommand, ArcComputeCommand, ArcRenderCommand, ArcRenderPassColorAttachment, BasePass,
+         CommandBufferMutable, CommandEncoder, CommandEncoderStatus, ComputeCommand, DrawCommandFamily,
+@@ -434,6 +435,107 @@ fn metal_in_place_strict_events_sticky_bit_and_query_resolves() {
+     assert!(pos(&exp, Event::Compute(Some("a".into()))) < pos(&exp, Event::CopyBuf) && pos(&exp, Event::CopyBuf) < pos(&exp, Event::Compute(Some("b".into()))));
+ }
+ 
++fn img_compute_pipe(d: &Arc<Device>, storage: bool, view: &Arc<TextureView>) -> (Arc<crate::pipeline::ComputePipeline>, Arc<crate::binding_model::BindGroup>) {
++    let class = if storage {
++        naga::ImageClass::Storage { format: naga::StorageFormat::Rgba8Unorm, access: naga::StorageAccess::STORE }
++    } else {
++        naga::ImageClass::Sampled { kind: naga::ScalarKind::Float, multi: false }
++    };
++    let mut m = naga::Module::default();
++    let ty = m.types.insert(naga::Type { name: None, inner: naga::TypeInner::Image { dim: naga::ImageDimension::D2, arrayed: false, class } }, naga::Span::UNDEFINED);
++    let var = m.global_variables.append(naga::GlobalVariable {
++        name: Some("t".into()), space: naga::AddressSpace::Handle,
++        binding: Some(naga::ResourceBinding { group: 0, binding: 0 }), ty, init: None, memory_decorations: naga::MemoryDecorations::empty(),
++    }, naga::Span::UNDEFINED);
++    let mut f = naga::Function::default();
++    let e = f.expressions.append(naga::Expression::GlobalVariable(var), naga::Span::UNDEFINED);
++    let q = f.expressions.append(naga::Expression::ImageQuery { image: e, query: naga::ImageQuery::Size { level: None } }, naga::Span::UNDEFINED);
++    f.body.push(naga::Statement::Emit(naga::Range::new_from_bounds(q, q)), naga::Span::UNDEFINED);
++    m.entry_points.push(naga::EntryPoint {
++        name: "main".into(), stage: naga::ShaderStage::Compute, early_depth_test: None,
++        workgroup_size: [1, 1, 1], workgroup_size_overrides: None, function: f, mesh_info: None, task_payload: None, incoming_ray_payload: None,
++    });
++    let bty = if storage {
++        wgt::BindingType::StorageTexture { access: wgt::StorageTextureAccess::WriteOnly, format: wgt::TextureFormat::Rgba8Unorm, view_dimension: wgt::TextureViewDimension::D2 }
++    } else {
++        wgt::BindingType::Texture { sample_type: wgt::TextureSampleType::Float { filterable: true }, view_dimension: wgt::TextureViewDimension::D2, multisampled: false }
++    };
++    let (bgl, e1) = d.create_bind_group_layout(&BindGroupLayoutDescriptor { label: None, entries: Cow::Borrowed(&[wgt::BindGroupLayoutEntry { binding: 0, visibility: wgt::ShaderStages::COMPUTE, ty: bty, count: None }]) });
++    assert!(e1.is_none(), "{e1:?}");
++    let (pl, e2) = d.create_pipeline_layout(&PipelineLayoutDescriptor { label: None, bind_group_layouts: Cow::Borrowed(&[Some(bgl.clone())]), immediate_size: 0 });
++    assert!(e2.is_none(), "{e2:?}");
++    let sm = d.create_shader_module(&ShaderModuleDescriptor { label: None, runtime_checks: Default::default() }, ShaderModuleSource::Naga(Cow::Owned(m))).unwrap();
++    let (p, err) = d.create_compute_pipeline(ComputePipelineDescriptor {
++        label: None, layout: Some(pl), stage: ProgrammableStageDescriptor { module: sm, entry_point: Some(Cow::Borrowed("main")), constants: Default::default(), zero_initialize_workgroup_memory: false }, cache: None,
++    });
++    assert!(err.is_none(), "{err:?}");
++    let bg = d.create_bind_group(ResolvedBindGroupDescriptor { label: None, layout: bgl, entries: Cow::Owned(vec![BindGroupEntry { binding: 0, resource: ResolvedBindingResource::TextureView(view.clone()) }]) }).unwrap();
++    (p, bg)
++}
++
++#[test]
++fn non_metal_empty_pre_pass_ordering_and_closed_fallback() {
++    for backend in [wgt::Backend::Vulkan, wgt::Backend::Dx12] {
++        let (dev, _q, relay) = test_device(backend, wgt::Features::empty());
++        let (cp, rp) = (empty_compute_pipe(&dev), empty_render_pipe(&dev));
++        let (s, d) = (buf(&dev, wgt::BufferUsages::COPY_SRC), buf(&dev, wgt::BufferUsages::COPY_DST));
++        let (_pt, pv) = tex(&dev, wgt::TextureUsages::RENDER_ATTACHMENT, 1);
++
++        let closed = cbs(&encode_recorded(&dev, &relay, "closed", vec![
++            cpass("c", vec![ArcComputeCommand::SetPipeline(cp), ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]),
++            ArcCommand::CopyBufferToBuffer { src: s.clone(), src_offset: 0, dst: d.clone(), dst_offset: 0, size: Some(64) },
++        ]));
++        assert_eq!((closed.len(), closed[0].0.as_deref(), closed[1].0.as_deref()), (2, Some("c"), Some("closed")));
++        assert_eq!(cbs(&encode_recorded(&dev, &relay, "r1", vec![
++            rpass("r", pv, StoreOp::Store, vec![ArcRenderCommand::SetPipeline(rp.clone()), ArcRenderCommand::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }]),
++        ])).len(), 1);
++
++        let (_dt, dv) = tex(&dev, wgt::TextureUsages::RENDER_ATTACHMENT | wgt::TextureUsages::TEXTURE_BINDING, 1);
++        let (sp, sbg) = img_compute_pipe(&dev, false, &dv);
++        let disc = cbs(&encode_recorded(&dev, &relay, "disc", vec![
++            rpass("dr", dv, StoreOp::Discard, vec![ArcRenderCommand::SetPipeline(rp), ArcRenderCommand::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }]),
++            cpass("sr", vec![ArcComputeCommand::SetPipeline(sp), ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(sbg) }, ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]),
++        ]));
++        let sr_i = disc.iter().position(|c| c.1.contains(&Event::Compute(Some("sr".into())))).unwrap();
++        let pre = &disc[sr_i - 1];
++        assert_eq!(pre.0.as_deref(), Some("(wgpu internal) Pre Pass"));
++        let clear_i = pre.1.iter().position(|e| matches!(e, Event::Render(_) | Event::CopyBufToTex)).unwrap();
++        let bar_i = pre.1.iter().rposition(|e| matches!(e, Event::TexBarriers(ts) if ts.iter().any(|(_, to)| *to == wgt::TextureUses::RESOURCE))).unwrap();
++        assert!(clear_i < bar_i, "{backend:?}: {pre:?}");
++
++        let (_st, sv) = tex(&dev, wgt::TextureUsages::STORAGE_BINDING, 1);
++        let (wp, wbg) = img_compute_pipe(&dev, true, &sv);
++        let wo = cbs(&encode_recorded(&dev, &relay, "wo", vec![
++            cpass("w1", vec![ArcComputeCommand::SetPipeline(wp.clone()), ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg.clone()) }, ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]),
++            cpass("w2", vec![ArcComputeCommand::SetPipeline(wp), ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(wbg) }, ArcComputeCommand::DispatchWorkgroups([1, 1, 1])]),
++        ]));
++        assert_eq!((wo.len(), wo[1].0.as_deref()), (3, Some("(wgpu internal) Pre Pass")));
++        assert!(wo[1].1.iter().any(|e| matches!(e, Event::TexBarriers(ts) if ts.contains(&(wgt::TextureUses::STORAGE_WRITE_ONLY, wgt::TextureUses::STORAGE_WRITE_ONLY)))));
++
++        let (mt, mv1) = tex(&dev, wgt::TextureUsages::COPY_DST | wgt::TextureUsages::STORAGE_BINDING | wgt::TextureUsages::TEXTURE_BINDING, 2);
++        let (msrc, _) = tex(&dev, wgt::TextureUsages::COPY_SRC, 1);
++        let ((mwp, mwbg), (mrp, mrbg)) = (img_compute_pipe(&dev, true, &mv1), img_compute_pipe(&dev, false, &mv1));
++        let mip_b = encode_recorded(&dev, &relay, "mip", vec![
++            ArcCommand::CopyTextureToTexture {
++                src: wgt::TexelCopyTextureInfo { texture: msrc.clone(), mip_level: 0, origin: wgt::Origin3d::ZERO, aspect: wgt::TextureAspect::All },
++                dst: wgt::TexelCopyTextureInfo { texture: mt.clone(), mip_level: 0, origin: wgt::Origin3d::ZERO, aspect: wgt::TextureAspect::All },
++                size: wgt::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
++            },
++            cpass("m1", vec![
++                ArcComputeCommand::SetPipeline(mwp), ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(mwbg) }, ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++                ArcComputeCommand::SetPipeline(mrp), ArcComputeCommand::SetBindGroup { index: 0, num_dynamic_offsets: 0, bind_group: Some(mrbg) }, ArcComputeCommand::DispatchWorkgroups([1, 1, 1]),
++            ]),
++        ]);
++        assert_eq!(cbs(&mip_b).len(), 2);
++        let mut sub = crate::track::DeviceTextureTracker::new(dev.ordered_texture_usages);
++        sub.insert_single(&msrc, wgt::TextureUses::UNINITIALIZED);
++        sub.insert_single(&mt, wgt::TextureUses::UNINITIALIZED);
++        let g = dev.snatchable_lock.read();
++        let entering: Vec<_> = sub.set_from_tracker_and_drain_transitions(&mip_b.trackers.textures, &g).filter(|b| b.range.base_mip_level == 1).map(|b| b.usage.to).collect();
++        assert_eq!(entering, [wgt::TextureUses::STORAGE_WRITE_ONLY]);
++    }
++}
++
+ #[cfg(metal)]
+ #[test]
+ fn metal_hardware_plain_passes_coalesce_into_one_native_cb_before_submit() {
+diff --git a/wgpu-core/src/command/render.rs b/wgpu-core/src/command/render.rs
+index b1fb7f90f..a5ab851ac 100644
+--- a/wgpu-core/src/command/render.rs
++++ b/wgpu-core/src/command/render.rs
+@@ -2833,6 +2833,21 @@ pub(super) fn encode_render_pass(
+         return Ok(());
+     }
+ 
++    let has_indirect_validation =
++        device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty();
++    if pending_discard_init_fixups.is_empty()
++        && pending_query_resets.is_empty()
++        && !has_indirect_validation
++    {
++        return CommandEncoder::insert_pre_pass_barriers_from_scope(
++            encoder,
++            tracker,
++            &scope,
++            parent_state.snatch_guard,
++        )
++        .map_pass_err(pass_scope);
++    }
++
+     {
+         let transit = encoder
+             .open_pass(hal_label(

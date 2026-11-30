@@ -489,6 +489,16 @@ cargo test --offline --manifest-path vendor/wgpu-core/Cargo.toml --features wgsl
   --config 'patch.crates-io.wgpu-hal.path="vendor/wgpu-hal"' command::plain_pass_tests
 ```
 
+`wgpu-skip-empty-pre-pass.patch` keeps non-in-place compute and render pass
+bodies closed and skips opening an empty `(wgpu internal) Pre Pass` command
+buffer on every backend when a pass has no pending discard-init fixups, query
+resets, indirect draw validation batches, or drained barriers. Prefix work is
+checked before mutating the parent tracker so discard clears still precede
+transitions to shader usages, first-use mips retain their entering state, and
+consecutive write-only storage passes still emit barriers. Remove this patch
+when upstream `wgpu-core` elides empty pre-pass command buffers. Checked by
+`non_metal_empty_pre_pass_ordering_and_closed_fallback` in the command above.
+
 The Vulkan HAL adds `SharedDemandRefresh`, advertised only by Android surfaces
 with shared-image color-attachment support and present fences. It acquires one
 image once, retains `SHARED_PRESENT_KHR` layout, retires a bounded pool of present

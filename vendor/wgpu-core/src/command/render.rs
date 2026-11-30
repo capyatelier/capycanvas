@@ -2833,6 +2833,21 @@ pub(super) fn encode_render_pass(
         return Ok(());
     }
 
+    let has_indirect_validation =
+        device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty();
+    if pending_discard_init_fixups.is_empty()
+        && pending_query_resets.is_empty()
+        && !has_indirect_validation
+    {
+        return CommandEncoder::insert_pre_pass_barriers_from_scope(
+            encoder,
+            tracker,
+            &scope,
+            parent_state.snatch_guard,
+        )
+        .map_pass_err(pass_scope);
+    }
+
     {
         let transit = encoder
             .open_pass(hal_label(

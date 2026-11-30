@@ -1078,6 +1078,67 @@ impl CommandEncoder {
         }
     }
 
+    pub(crate) fn insert_pre_pass_barriers_from_tracker(
+        encoder: &mut InnerCommandEncoder,
+        base: &mut Tracker,
+        head: &Tracker,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<(), DeviceError> {
+        profiling::scope!("insert_barriers");
+
+        base.buffers.set_from_tracker(&head.buffers);
+        base.textures.set_from_tracker(&head.textures);
+
+        Self::drain_pre_pass_barriers(encoder, base, snatch_guard)
+    }
+
+    pub(crate) fn insert_pre_pass_barriers_from_scope(
+        encoder: &mut InnerCommandEncoder,
+        base: &mut Tracker,
+        head: &UsageScope,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<(), DeviceError> {
+        profiling::scope!("insert_barriers");
+
+        base.buffers.set_from_usage_scope(&head.buffers);
+        base.textures.set_from_usage_scope(&head.textures);
+
+        Self::drain_pre_pass_barriers(encoder, base, snatch_guard)
+    }
+
+    fn drain_pre_pass_barriers(
+        encoder: &mut InnerCommandEncoder,
+        base: &mut Tracker,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<(), DeviceError> {
+        profiling::scope!("drain_barriers");
+
+        let buffer_barriers = base
+            .buffers
+            .drain_transitions(snatch_guard)
+            .collect::<Vec<_>>();
+        let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
+        let texture_barriers = transitions
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
+            .collect::<Vec<_>>();
+
+        if buffer_barriers.is_empty() && texture_barriers.is_empty() {
+            return Ok(());
+        }
+
+        let transit = encoder.open_pass(hal_label(
+            Some("(wgpu internal) Pre Pass"),
+            encoder.device.instance_flags,
+        ))?;
+        unsafe {
+            transit.transition_buffers(&buffer_barriers);
+            transit.transition_textures(&texture_barriers);
+        }
+        encoder.close_and_swap()
+    }
+
     pub(crate) fn insert_barriers_from_device_tracker(
         raw: &mut dyn hal::DynCommandEncoder,
         base: &mut DeviceTracker,
