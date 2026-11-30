@@ -5344,8 +5344,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.sync_retouch_points();
         }
         for color in self.engine.take_used_colors() {
-            self.state.color_library.record_use(color);
-            changed |= regions::BRUSH;
+            if self.state.color_library.record_use(color) {
+                changed |= regions::BRUSH;
+            }
         }
         self.input_pending = self.engine.has_pending_input();
         if !command_activity.0 && self.canvas_idle() {

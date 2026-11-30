@@ -162,14 +162,15 @@ impl ColorLibrary {
             .unwrap_or(&self.palettes[0])
     }
     /// Only successful artwork operations call this, never picker actions.
-    pub(crate) fn record_use(&mut self, color: RgbColor) {
+    pub(crate) fn record_use(&mut self, color: RgbColor) -> bool {
         if color.rgba[3] == 0. || self.history.first() == Some(&color) {
-            return;
+            return false;
         }
         self.fresh_default = false;
         self.history.retain(|c| *c != color);
         self.history.insert(0, color);
         self.history.truncate(Self::MAX_HISTORY);
+        true
     }
     pub fn hex_preview(color: RgbColor) -> String {
         let rgba = color.encoded_in(RgbSpace::Srgb).expect("validated color");
