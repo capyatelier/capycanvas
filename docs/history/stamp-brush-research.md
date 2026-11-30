@@ -7,8 +7,9 @@ Research date: **2026-11-29**, source baseline **`323445218`**.
 This record holds the research and decisions for a stamp brush engine that
 imports Clip Studio Paint, Procreate and Photoshop brushes, and Krita brushes on
 a best-effort basis, and for the brush editor built on it. It describes intended
-work, not implemented capabilities. Speed figures come from complexity models and
-CPU simulations; none were measured on a device.
+work, not implemented capabilities. Speed figures were first modelled, then
+measured with a standalone GPU prototype on Mali-G52, Mali-G57 and Adreno 735
+tablets; the measurements replace the model where they disagree.
 
 ## Decisions
 
@@ -21,12 +22,14 @@ CPU simulations; none were measured on a device.
   each accumulation rule stays exact. The loop writes a pooled 16-bit unorm
   stroke buffer. Composition resolves that buffer live and the layer is written
   once at pen-up. Three paths sit beside it:
-  - a **sweep** (a prefix-summed tip table, two taps per pixel per segment) for
-    smooth brushes;
   - a **super-dab**, which accumulates a frame's dabs at the tip image's own
     resolution, for large magnified tips;
   - a **stamp mixing path**, a pickup pass and then the normal deposit, for
-    colour-mixing brushes.
+    colour-mixing brushes;
+  - a **ribbon** path for tips drawn along the stroke as a strip.
+
+  A swept-integral fast path was dropped after device measurements showed it
+  slower and less accurate.
 
   Previews of stamp strokes evaluate at display resolution when zoomed out.
 - **Imports.** Clip Studio first, then Procreate and Photoshop, Krita best effort.
@@ -44,24 +47,26 @@ CPU simulations; none were measured on a device.
 - **Out of scope.** Physical media (wet paint, watercolour flow) stay in the
   contact engine and its existing work.
 
-## Expected speed
+## Measured speed
 
-Brush pass alone, per frame, on the low tier (Mali-G52 MC2, 60 fps) with a
-9000 px/s stroke and a bitmap tip with paper grain. Two independent models; one
-takes the largest of the bandwidth, texture and arithmetic times, the other adds
-them.
+GPU time per frame on the prototype, 1024 px chalk tip with paper grain at 2%
+spacing and 9000 px/s, measured 2026-11-29 (details in
+[the GPU design](stamp-brush-research/03-gpu-design.md#device-measurements)):
 
-| Brush | Today | Recommended | Speed-up |
+| GPU | Today's kernel shape | Micro-tiles | Super-dab |
 | --- | --- | --- | --- |
-| 30 px, 2% spacing | 1.5–3.7 ms | 0.19 ms | 8–20× |
-| 1024 px, 2% spacing | 11–20 ms | 2.4–2.9 ms | 4.6–7× |
-| 1024 px, 10% spacing | 6.7–12.8 ms | 1.9–2.5 ms | 3.5–5× |
-| 2048 px, 2% spacing | 26–52 ms | 6.2–14.9 ms | 3.5–4.2× |
+| Mali-G52 MC2 (low tier) | 17.4 ms | 11.8 ms | 3.6 ms |
+| Mali-G57 MC2 | 16.3 ms | 18.2 ms | 3.0 ms |
+| Adreno 735 (top tier) | 11.2 ms | 8.3 ms | 1.2 ms |
 
-At Fit zoom, every guaranteed brush size in
-[`PERFORMANCE_TARGETS.md`](../PERFORMANCE_TARGETS.md) fits half of its tier's GPU
-budget once stroke previews evaluate at display resolution. The low tier's 2048 px
-goal does not.
+- The super-dab is 2–9× faster than today. It keeps magnified brushes up to
+  1024 px within the low tier's 6 ms half budget; 2048 px takes 10 ms.
+- Micro-tiles, which most real brushes need, are only 0.8–1.5× faster at large
+  sizes (2.3–4.1× at 30 px). The kernel is bound by reloading dab records, and
+  fixing that is the open item that decides the low tier's 1024 px guarantee for
+  crisp tips.
+- The cost models overestimated device throughput by about 3× on Mali-G52 and 27×
+  on Adreno 735 for micro-tiles; they are being recalibrated to these rows.
 
 ## Streams
 

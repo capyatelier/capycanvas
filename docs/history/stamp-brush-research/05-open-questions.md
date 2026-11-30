@@ -7,20 +7,23 @@
 | Area | Basis |
 | --- | --- |
 | Feature coverage | Every feature found in 300+ real brush files is classed as add, approximate or reject, and the model includes the additions |
-| Rendering approach | Two independent cost models agree on about 3.5–8× at 1024–2048 px; simulations check each fast path against exact stamping |
+| Accuracy | On three tablet GPUs, micro-tiles stayed within 0.3/255 and the super-dab within 1.1/255 of exact stamping |
+| Super-dab speed | Measured 2–9× faster than today's kernel shape at 1024–2048 px |
+| Sub-designs | Edges, ribbons, paint-like mixing, preview consistency and dense sprays each have a simulated algorithm |
 | Today's costs | Uncropped page dispatch, per-dab grain and single-level tips were confirmed in code |
 | Editor model | It extends the shared tool form, which every host already renders |
 
 ## Open, highest risk first
 
-1. **Device speed.** Nothing has been measured. Register pressure on the
-   Mali-G52 across shader variants, storage-buffer versus texture locality for the
-   tile pool, pen-up merge latency, the live resolve in composition, and
-   display-resolution previews at Fit are all unproven. Only a prototype on the
-   tier devices settles them.
-2. **How often brushes qualify for the fast paths.** The speed-ups assume many
-   brushes take the sweep or super-dab. Running the corpus through the path choice
-   and cost model gives the real distribution.
+1. **Micro-tile speed.** Most real brushes need ordered micro-tiles, and on
+   devices they gained only 0.8–1.5× at 1024–2048 px. The kernel is load/store
+   bound at 50% occupancy. Load-efficient variants and a recalibrated model come
+   next; until they pass on devices, the low tier's 1024 px guarantee for crisp
+   tips is unproven. Merge latency, the live resolve in composition and
+   display-resolution previews at Fit are still unmeasured.
+2. **Fast-path reach.** Only about 3% of real brushes qualify for the super-dab,
+   so the engine's speed rests on micro-tiles (see
+   [which path real brushes take](03-gpu-design.md#which-path-real-brushes-take)).
 3. **Behaviour only the apps can show.**
    - Clip Studio: the Outline texture maths and texture mode numbering, Auto gap
      values, thickness above 100% with the vertical flag, millimetre sizes at
@@ -29,14 +32,11 @@
      wet edges, Grade and Blur.
    - Photoshop: wet edges, texture depth polarity per mode, hardness falloff, the
      Build-up rate, Mixer load depletion.
-4. **Sub-designs not yet written.** Ribbon brushes, watercolor and burnt edge
-   passes, Capy's own paint-like mixing model, how far display-resolution previews
-   of textured or colour-jittered stamps differ from the committed stroke, and
-   sprays with up to 100 particles per dab.
-5. **Fitting into the engine.** The stroke buffer and pen-up merge must keep taper
-   hold, prediction tails, late sensor corrections, undo, session recovery,
-   selection clipping, alpha lock, Linear and Perceptual documents and HDR. This
-   needs a written spec reviewed before code.
+4. **Sub-designs on devices.** The edge, ribbon, mixing, preview and spray designs
+   are simulated, and their costs are uncalibrated model numbers.
+5. **Fitting into the engine.** The invariants the stroke buffer and merge must
+   keep are listed in [the GPU design](03-gpu-design.md#sub-designs); they need a
+   written spec reviewed before code.
 6. **Saved data.** Extending `BrushSnapshot` under the
    [saved-state rules](../../ui/settings.md#saving-and-loading), and a Capy brush
    file for export.
