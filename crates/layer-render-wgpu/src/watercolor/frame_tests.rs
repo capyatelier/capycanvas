@@ -1,5 +1,5 @@
 use super::frame::WRITES_PER_FRAME;
-use super::wet::Watermark;
+use super::wet::{Watermark, EPSILON, STALEST};
 use crate::layer_tests::{batch, dab, placement::{paint, paint_document, paint_mut, set_source, target}};
 use crate::test_support::{float_pixels, packet, submit_ready};
 use crate::WgpuRasterizer;
@@ -143,11 +143,11 @@ fn trail(layer: &Document, id: u64, points: &[[f32; 2]], radius: f32) -> (Vec<la
     (dabs, stroke)
 }
 
-fn wide_wash(r: &mut WgpuRasterizer, layer: &Document) -> SourceTarget {
+fn wide_wash(r: &mut WgpuRasterizer, layer: &Document) -> (SourceTarget, Vec<layer_render::Dab>) {
     let points: Vec<_> = (0..16).map(|i| [128. + 230. * (i % 8) as f32, 800. + 400. * (i / 8) as f32]).collect();
     let (dabs, stroke) = trail(layer, 1, &points, 100.);
     submit_ready(r, FramePacket { dabs: &dabs, dab_batches: &[stroke], ..packet(layer.scene(), WIDE) }).unwrap();
-    target(layer)
+    (target(layer), dabs)
 }
 
 #[test]
@@ -170,23 +170,99 @@ fn a_wash_writes_its_layer_and_keeps_changing_it_after_pen_up() {
 fn inked_tiles_are_written_in_their_frame_and_the_rest_catch_up_within_the_share() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let layer = paint_document(WIDE, "paced wash");
-    let target = wide_wash(&mut r, &layer);
+    let (target, dabs) = wide_wash(&mut r, &layer);
     let tiles = r.wet.target(target).unwrap().layer.tiles().count();
     assert!(tiles > WRITES_PER_FRAME + 8, "the trail spans more tiles than one frame writes: {tiles}");
-    let inked = r.wet.target(target).unwrap().pigment.clone();
-    assert!(inked.iter().all(|tile| r.wet.target(target).unwrap().current(*tile)), "every inked tile is written in its frame");
+    let wet = r.wet.target(target).unwrap();
+    assert!(layer_render::watercolor_footprint(&dabs, false, wet.tiles()).all(|tile| wet.current(tile)), "every inked tile is written in its frame");
+    let centres: Vec<_> = dabs.iter().map(|dab| [dab.center.x as u32, dab.center.y as u32]).collect();
+    assert!(centres.iter().all(|&centre| at(&live_pixels(&r, target, centre.map(|v| v / crate::PAGE_SIZE)), centre)[3] > 0.), "every dab shows its paint in its frame");
     std::thread::sleep(Duration::from_millis(40));
     idle_in(&mut r, &layer, WIDE);
     let written = current(&r, target);
     assert!(written > 0 && written <= WRITES_PER_FRAME, "a stepping frame writes at most its share: {written}");
-    until_in(&mut r, &layer, WIDE, "the frozen wash catches up", |r| frozen(r, target) && stale(r, target) == 0);
+    until_in(&mut r, &layer, WIDE, "the frozen wash catches up", |r| settled(r, target));
+}
+
+fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Document, SourceTarget) {
+    let mut layer = paint_document(EXTENT, name);
+    paint_mut(&mut layer).color_mode = mode;
+    draw(r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
+    let target = target(&layer);
+    until(r, &layer, "the wash settles", |r| settled(r, target));
+    (layer, target)
+}
+
+fn step_with(r: &mut WgpuRasterizer, layer: &Document, target: SourceTarget, sampled: bool, change: impl Fn([u32; 2]) -> (f32, u32)) {
+    r.wet.advance(target, 1);
+    if sampled { r.wet.sample(target, change); }
+    idle(r, layer);
+}
+
+fn only(tile: [u32; 2], change: f32, borders: u32) -> impl Fn([u32; 2]) -> (f32, u32) { move |at| if at == tile { (change, borders) } else { (0., 0) } }
+
+fn written(r: &WgpuRasterizer, target: SourceTarget, tile: [u32; 2]) -> bool { r.wet.target(target).unwrap().current(tile) }
+
+#[test]
+fn a_tile_changed_below_epsilon_is_skipped_and_written_within_the_staleness_cap() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (layer, target) = settled_wash(&mut r, "sub-epsilon change", LayerColorMode::FullColor);
+    let tile = [0, 0];
+    step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
+    assert!(written(&r, target, tile), "a change of epsilon is written in its frame");
+    let frames: Vec<bool> = (0..STALEST).map(|_| { step_with(&mut r, &layer, target, true, only(tile, EPSILON / 64., 0)); written(&r, target, tile) }).collect();
+    assert!(!frames[0] && frames.contains(&true), "a change below epsilon waits and is written within the cap: {frames:?}");
+}
+
+#[test]
+fn a_change_at_a_tile_border_writes_the_neighbour_it_reaches() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (layer, target) = settled_wash(&mut r, "border change", LayerColorMode::FullColor);
+    step_with(&mut r, &layer, target, true, |_| (EPSILON, 0));
+    step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 1));
+    assert!(written(&r, target, [0, 0]) && written(&r, target, [1, 0]), "the east border flag writes the east neighbour");
+    assert!(!written(&r, target, [0, 1]) && !written(&r, target, [1, 1]), "unflagged neighbours wait");
+}
+
+#[test]
+fn steps_not_yet_sampled_count_toward_a_tiles_change() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (layer, target) = settled_wash(&mut r, "unsampled steps", LayerColorMode::FullColor);
+    let tile = [0, 0];
+    step_with(&mut r, &layer, target, true, only(tile, EPSILON, 0));
+    step_with(&mut r, &layer, target, true, only(tile, EPSILON / 2., 0));
+    assert!(!written(&r, target, tile), "half of epsilon waits");
+    step_with(&mut r, &layer, target, false, only(tile, 0., 0));
+    assert!(written(&r, target, tile), "an unsampled step counts at the tile's last sampled rate");
+}
+
+#[test]
+fn a_capture_after_skipped_writes_saves_the_exact_projection() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (mut layer, target) = settled_wash(&mut r, "capture after skips", LayerColorMode::FullColor);
+    step_with(&mut r, &layer, target, true, only([0, 0], EPSILON, 0));
+    step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
+    assert!(!written(&r, target, [0, 0]), "the gate skips a change below epsilon");
+    paint_mut(&mut layer).raster = RasterRevision::pending();
+    let root = paint(&layer).raster.clone();
+    idle(&mut r, &layer);
+    assert!(r.wet.flushed(target, &root) && stale(&r, target) == 0, "the capture writes every tile at the projection");
+    holds_its_wash(&layer, EXTENT, &wet_pixels(&r, target));
+}
+
+#[test]
+fn a_two_tone_layer_writes_every_changed_tile() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (layer, target) = settled_wash(&mut r, "two-tone changes", LayerColorMode::TwoTone);
+    step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
+    assert_eq!(stale(&r, target), 0, "a two-tone wash writes every tile its step changed");
 }
 
 #[test]
 fn a_capture_writes_every_tile_before_it_reads_the_layer_and_later_steps_leave_its_root() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(WIDE, "captured wash");
-    let target = wide_wash(&mut r, &layer);
+    let (target, _) = wide_wash(&mut r, &layer);
     std::thread::sleep(Duration::from_millis(40));
     idle_in(&mut r, &layer, WIDE);
     assert!(stale(&r, target) > 0, "the paced wash lags");
@@ -252,7 +328,7 @@ fn a_display_reset_keeps_the_wash_and_rewrites_it_in_the_reset_frame() {
     let start = DabBatch { stroke_end: false, ..stroke_of(&layer, drying(), 1, &first) };
     let continuing = |dab: &layer_render::Dab, at: u32, ordinal: u64| DabBatch { stroke_start: false, stroke_end: false, first_dab: at, first_stroke_dab: ordinal, ..stroke_of(&layer, drying(), 1, dab) };
     submit_ready(&mut r, FramePacket { dabs: &[first], dab_batches: std::slice::from_ref(&start), ..packet(layer.scene(), EXTENT) }).unwrap();
-    until(&mut r, &layer, "the wash freezes and catches up", |r| frozen(r, target) && stale(r, target) == 0);
+    until(&mut r, &layer, "the wash freezes and catches up", |r| settled(r, target));
     let (session, settled) = (r.wet.target(target).unwrap().session, wet_pixels(&r, target));
     submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(r.wet.target(target).is_some_and(|wet| wet.session == session), "a display reset keeps the wash");
@@ -525,7 +601,7 @@ fn a_wash_pins_its_live_pages_after_its_capture_and_releases_them_when_dropped()
     let mut layer = paint_document(EXTENT, "pinned pages");
     draw(&mut r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
-    until(&mut r, &layer, "the wash freezes and catches up", |r| frozen(r, target) && stale(r, target) == 0);
+    until(&mut r, &layer, "the wash freezes and catches up", |r| settled(r, target));
     paint_mut(&mut layer).raster = RasterRevision::pending();
     idle(&mut r, &layer);
     backed(&layer);
@@ -821,16 +897,17 @@ fn a_discarded_settlement_keeps_the_saved_wetness_and_a_restore_with_the_first_d
 }
 
 #[test]
-fn a_step_marks_the_allocated_neighbours_it_can_reach_before_any_readback() {
+fn a_step_rewrites_the_allocated_neighbours_it_can_reach_before_any_readback() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "conservative pigment");
     draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 40.), false);
     let target = target(&layer);
-    let wet = r.wet.target(target).unwrap();
-    assert!(wet.layer.slot([1, 0]).is_some() && !wet.pigment.contains(&[1, 0]), "the margin tile is allocated without pigment");
+    assert!(r.wet.owns(target, [1, 0]) && live_pixels(&r, target, [1, 0]).iter().all(|pixel| pixel[3] == 0.), "the margin tile is allocated without pigment");
+    let version = r.current_raster_version(target, RasterPlane::Color, [1, 0]).unwrap();
     std::thread::sleep(Duration::from_millis(40));
     idle(&mut r, &layer);
-    assert!(r.wet.target(target).unwrap().pigment.contains(&[1, 0]), "an encoded step counts the reachable neighbour as able to hold pigment");
+    assert!(r.current_raster_version(target, RasterPlane::Color, [1, 0]).unwrap().matches(&version) != Some(true) && r.wet.target(target).unwrap().current([1, 0]),
+        "an encoded step rewrites the reachable neighbour");
 }
 
 #[test]

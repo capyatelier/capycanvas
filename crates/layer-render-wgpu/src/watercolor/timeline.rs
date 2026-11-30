@@ -1,6 +1,6 @@
 use super::Rate;
 
-const MAX_STEPS_PER_FRAME: u64 = 2;
+pub(crate) const MAX_STEPS_PER_FRAME: u64 = 2;
 const SECOND_NS: u64 = 1_000_000_000;
 const PAPER_UNITS_PER_SECOND: u64 = 360;
 const GROWTH_UNITS: u64 = PAPER_UNITS_PER_SECOND / 15;

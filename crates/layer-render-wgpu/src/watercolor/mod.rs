@@ -114,7 +114,8 @@ const ENTRIES: [(&str, &[Binding], bool); 11] = [
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut], true),
     ("step", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words,
         Binding::Link, Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::Activity, Binding::GatherSampler], false),
-    ("grow", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::Paper, Binding::WordsOut], true),
+    ("grow", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::Paper, Binding::WordsOut,
+        Binding::Activity], true),
     ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Words, Binding::Paper,
         Binding::StateOut, Binding::PopsOut, Binding::WordsOut, Binding::Dabs], true),
     ("bake", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper,
@@ -548,6 +549,7 @@ impl WetLayer {
             self.dispatch(encoder, Entry::Grow, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), input.state.resource(), words.resource(),
                 self.atlas.link.resource(), self.atlas.paper.resource(), self.atlas.fields[1 - self.word_parity].words.resource(),
+                self.activity.as_entire_binding(),
             ], groups);
         }
         self.dispatch(encoder, Entry::Step, &[

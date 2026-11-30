@@ -17,6 +17,8 @@ const LIFT: f32 = 1.5;
 const SETTLE: f32 = 0.012;
 const GAIN_CAP: f32 = 16.0;
 const WET_DARKENING: f32 = 0.35;
+const K_W: f32 = WET_DARKENING / CAP;
+const NOTICED: f32 = 1.0 / 16384.0;
 const EDGE_REACH: i32 = 8;
 const ACTIVITY: u32 = 4u;
 
@@ -227,8 +229,39 @@ fn edge_flags(local: vec2<i32>) -> u32 {
         | select(0u, 4u, local.x < EDGE_REACH) | select(0u, 8u, local.y < EDGE_REACH);
 }
 
+fn border_flags(local: vec2<i32>) -> u32 {
+    let r = rim(local);
+    let corner = select(select(3u, 2u, r.x < 0), select(0u, 1u, r.x < 0), r.y > 0);
+    return select(0u, 1u, r.x > 0) | select(0u, 2u, r.y > 0) | select(0u, 4u, r.x < 0) | select(0u, 8u, r.y < 0)
+        | select(0u, 16u << corner, all(r != vec2<i32>(0)));
+}
+
+fn largest(v: vec4<f32>) -> f32 { return max(max(v.x, v.y), max(v.z, v.w)); }
+
 var<workgroup> wettest: atomic<u32>;
-var<workgroup> spreading: atomic<u32>;
+var<workgroup> changed: atomic<u32>;
+var<workgroup> flags: atomic<u32>;
+
+fn note(water: f32, edges: u32, change: f32, borders: u32) {
+    if water > 0.0 { atomicMax(&wettest, bitcast<u32>(water)); }
+    if change > 0.0 { atomicMax(&changed, bitcast<u32>(change)); }
+    let packed = edges | (borders << 8u);
+    if packed != 0u { atomicOr(&flags, packed); }
+}
+
+fn report_change(index: u32, packed: u32) {
+    let change = atomicLoad(&changed);
+    if change != 0u { atomicMax(&activity[index * ACTIVITY + 2u], change); }
+    if (packed >> 8u) != 0u { atomicOr(&activity[index * ACTIVITY + 3u], packed >> 8u); }
+}
+
+fn report(index: u32) {
+    let water = atomicLoad(&wettest);
+    if water != 0u { atomicMax(&activity[index * ACTIVITY], water); }
+    let packed = atomicLoad(&flags);
+    if (packed & 255u) != 0u { atomicOr(&activity[index * ACTIVITY + 1u], packed & 255u); }
+    report_change(index, packed);
+}
 
 @compute @workgroup_size(16, 16)
 fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -308,14 +341,10 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         textureStore(pops_out, at, populations);
         textureStore(dep_out, at, settled);
     }
-    if w2 > 0.0 { atomicMax(&wettest, bitcast<u32>(w2)); }
-    if w2 > WET { atomicOr(&spreading, edge_flags(local)); }
+    let change = max(largest(abs(state - c) * vec4<f32>(K_W, 1.0, 1.0, 1.0)), largest(abs(settled - deposit)));
+    note(w2, select(0u, edge_flags(local), w2 > WET), change, select(0u, border_flags(local), change > NOTICED));
     workgroupBarrier();
-    if lane != 0u { return; }
-    let water = atomicLoad(&wettest);
-    if water != 0u { atomicMax(&activity[index * ACTIVITY], water); }
-    let near_edges = atomicLoad(&spreading);
-    if near_edges != 0u { atomicOr(&activity[index * ACTIVITY + 1u], near_edges); }
+    if lane == 0u { report(index); }
 }
 
 fn grown_pixel(word: u32, pixel: vec2<i32>, global: vec2<i32>, c: f32, wx: f32, wy: f32, height: f32, scale: f32) -> u32 {
@@ -328,7 +357,7 @@ fn grown_pixel(word: u32, pixel: vec2<i32>, global: vec2<i32>, c: f32, wx: f32, 
 }
 
 @compute @workgroup_size(16, 16)
-fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
+fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
     let h = home(index);
@@ -356,6 +385,13 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var copy = 0; copy < 4; copy += 1) {
         if reaches(edges, copy) { textureStore(words_out, copy_at(index, local, edges, copy), vec4<u32>(out, 0u, 0u, 0u)); }
     }
+    if out != word {
+        atomicMax(&changed, bitcast<u32>(1.0));
+        let borders = border_flags(local);
+        if borders != 0u { atomicOr(&flags, borders << 8u); }
+    }
+    workgroupBarrier();
+    if lane == 0u { report_change(index, atomicLoad(&flags)); }
 }
 
 fn coverage_at(d: Dab, point: vec2<f32>, height: f32) -> f32 {

@@ -289,9 +289,50 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
     h.set_tile(&layer, [0, 0], |[x, _]| Cell { word: 0, ..prewet(if x < 32 { 0.75 } else { 0. }, 0.) });
     h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: false }, TRANSPORT));
     assert!(h.words(&layer, [0, 0]).iter().all(|&w| w == 0));
+    assert!(f32::from_bits(h.activity(&layer, 0)[2]) < 1., "a step that grows nothing reports only its own change");
     h.run(|encoder| layer.step(encoder, Tick { rate: Rate::Sixty, grow: true }, TRANSPORT));
+    assert_eq!(f32::from_bits(h.activity(&layer, 0)[2]), 1., "growth reports its tile as changed");
     let words = h.words(&layer, [0, 0]);
     assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
+}
+
+#[test]
+fn the_step_reports_its_largest_change_and_the_borders_it_reaches() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    for &tile in &tiles { h.set_tile(&layer, tile, |cell| if cell == [63, 63] { prewet(0.6, 0.2) } else { prewet(0.5, 0.) }); }
+    let fields = |layer: &WetLayer, tile| h.tile_rgba(layer, 0, tile).into_iter().zip(h.tile_rgba(layer, 2, tile)).collect::<Vec<_>>();
+    let before: Vec<_> = tiles.iter().map(|&tile| fields(&layer, tile)).collect();
+    h.steps(&mut layer, 0..1, Rate::Sixty, TRANSPORT);
+    for ((&tile, before), borders) in tiles.iter().zip(before).zip([1 | 2 | 16, 4 | 2 | 32, 1 | 8 | 128, 0]) {
+        let largest = fields(&layer, tile).into_iter().zip(before).map(|((state, deposit), (was, deposited))| {
+            (0..4).map(|c| (state[c] - was[c]).abs() * if c == 0 { 0.35 / 0.3 } else { 1. }).chain((0..4).map(|c| (deposit[c] - deposited[c]).abs())).fold(0f32, f32::max)
+        }).fold(0f32, f32::max);
+        let [_, _, change, flags] = h.activity(&layer, layer.slot(tile).unwrap());
+        assert_eq!((f32::from_bits(change), flags), (largest, borders), "tile {tile:?}");
+    }
+}
+
+#[test]
+fn an_epsilon_change_moves_the_bake_by_at_most_half_an_8_bit_step() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let baked = |change: f32| {
+        let mut layer = h.layer(&tiles);
+        for &tile in &tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let mut cell = painted(x as i32, y as i32);
+                cell.state[0] += change * 0.3 / 0.35;
+                for v in cell.state[1..].iter_mut().chain(&mut cell.deposit[..3]) { *v += change; }
+                cell
+            });
+        }
+        tiles.map(|tile| bake_page(&h, &mut layer, tile))
+    };
+    let (before, after) = (baked(0.), baked(super::wet::EPSILON));
+    let moved = before.iter().flatten().zip(after.iter().flatten()).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0f32, f32::max);
+    assert!(moved * 255. <= 0.5, "an epsilon change moved the bake by {} 8-bit steps", moved * 255.);
 }
 
 fn front(h: &Harness, layer: &WetLayer, tiles: &[[u32; 2]]) -> f32 {
