@@ -509,6 +509,21 @@ fn an_empty_or_excluded_neighbour_does_not_change_the_baked_paint() {
 }
 
 #[test]
+fn a_released_neighbour_leaves_its_seam_as_an_empty_edge_does() {
+    let h = Harness::new(true);
+    let half_wet = |[x, _]: [u32; 2]| Cell { word: 0, ..prewet(if x < 32 { 0.6 } else { 0. }, 0.3) };
+    let mut alone = h.layer(&[[0, 0]]);
+    let mut released = h.layer(&[[0, 0], [1, 0]]);
+    h.set_tile(&alone, [0, 0], half_wet);
+    h.set_tile(&released, [0, 0], half_wet);
+    h.set_tile(&released, [1, 0], |_| prewet(0.75, 0.3));
+    bake_page(&h, &mut released, [0, 0]);
+    released.release([1, 0]);
+    for layer in [&mut alone, &mut released] { h.steps(layer, 0..8, Rate::Sixty, TRANSPORT); }
+    for field in 0..4 { assert_eq!(h.tile_field(&alone, field, [0, 0]), h.tile_field(&released, field, [0, 0]), "field {field}"); }
+}
+
+#[test]
 fn a_closed_gate_keeps_pigment_and_an_open_one_takes_its_share() {
     for (sum_word, open) in [(0x6AAu32, false), (0xAAA, true)] {
         let h = Harness::new(true);

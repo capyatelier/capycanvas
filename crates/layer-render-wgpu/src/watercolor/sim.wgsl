@@ -1,7 +1,10 @@
 const SLOT: i32 = 64;
+const SIDE: i32 = SLOT + 2;
+const RING: u32 = u32(4 * SIDE - 4);
 const ATLAS_SLOTS: u32 = 32u;
 const MISSING: u32 = 0xffffffffu;
 const CLOSED_LINK: u32 = 63u;
+const CLOSED_AXES: u32 = (CLOSED_LINK << 8u) | (CLOSED_LINK << 14u) | (CLOSED_LINK << 20u) | (CLOSED_LINK << 26u);
 
 const CAP: f32 = 0.3;
 const WET: f32 = 0.002;
@@ -17,7 +20,7 @@ const WET_DARKENING: f32 = 0.35;
 const EDGE_REACH: i32 = 8;
 const ACTIVITY: u32 = 4u;
 
-struct Slot { tile: vec2<i32>, pad: vec2<u32>, axis: vec4<u32>, diagonal: vec4<u32> }
+struct Slot { tile: vec2<i32>, present: u32, pad: u32, axis: vec4<u32>, diagonal: vec4<u32> }
 
 struct Params {
     dt: f32,
@@ -60,27 +63,85 @@ struct Dab { center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>, hardness:
 @group(0) @binding(18) var paint_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(19) var paper_source: texture_2d<f32>;
 @group(0) @binding(20) var paper_sampler: sampler;
+@group(0) @binding(21) var gather_sampler: sampler;
 
-fn origin(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i32(index / ATLAS_SLOTS)) * SLOT; }
+fn place(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i32(index / ATLAS_SLOTS)); }
+fn origin(index: u32) -> vec2<i32> { return place(index) * SLOT; }
+fn padded(index: u32) -> vec2<i32> { return place(index) * PITCH + 1; }
 fn global_cell(index: u32, local: vec2<i32>) -> vec2<i32> { return slots[index].tile * SLOT + local; }
 fn in_document(pixel: vec2<i32>) -> bool { return all(pixel >= vec2<i32>(0)) && all(pixel < vec2<i32>(params.extent)); }
 fn selected_level(pixel: vec2<i32>) -> u32 { return u32(floor(clamp(brush_selection_at(vec2<f32>(pixel) + 0.5), 0.0, 1.0) * 3.0)); }
 
-fn neighbour(slot: Slot, step: vec2<i32>) -> u32 {
-    if step.y == 0 { return select(slot.axis.z, slot.axis.x, step.x > 0); }
-    if step.x == 0 { return select(slot.axis.w, slot.axis.y, step.y > 0); }
-    if step.y > 0 { return select(slot.diagonal.y, slot.diagonal.x, step.x > 0); }
-    return select(slot.diagonal.z, slot.diagonal.w, step.x > 0);
+fn neighbour(index: u32, step: vec2<i32>) -> u32 {
+    if step.x == 0 || step.y == 0 { return slots[index].axis[select(select(1u, 3u, step.y < 0), select(0u, 2u, step.x < 0), step.x != 0)]; }
+    return slots[index].diagonal[select(select(3u, 2u, step.x < 0), select(0u, 1u, step.x < 0), step.y > 0)];
 }
 
+struct Source { slot: u32, local: vec2<i32>, inside: bool }
+
+fn source(index: u32, local: vec2<i32>) -> Source {
+    let step = vec2<i32>(select(0, -1, local.x < 0) + select(0, 1, local.x >= SLOT), select(0, -1, local.y < 0) + select(0, 1, local.y >= SLOT));
+    if all(step == vec2<i32>(0)) { return Source(index, local, true); }
+    let other = neighbour(index, step);
+    if other == MISSING { return Source(index, clamp(local, vec2<i32>(0), vec2<i32>(SLOT - 1)), false); }
+    return Source(other, local - step * SLOT, true);
+}
+
+struct Home { at: vec2<i32>, present: u32 }
 struct Cell { at: vec2<i32>, inside: bool }
 
-fn cell(index: u32, local: vec2<i32>) -> Cell {
-    let step = vec2<i32>(select(0, -1, local.x < 0) + select(0, 1, local.x >= SLOT), select(0, -1, local.y < 0) + select(0, 1, local.y >= SLOT));
-    if all(step == vec2<i32>(0)) { return Cell(origin(index) + local, true); }
-    let other = neighbour(slots[index], step);
-    if other == MISSING { return Cell(origin(index) + clamp(local, vec2<i32>(0), vec2<i32>(SLOT - 1)), false); }
-    return Cell(origin(other) + local - step * SLOT, true);
+fn home(index: u32) -> Home { return Home(padded(index), slots[index].present); }
+fn cell(home: Home, local: vec2<i32>) -> Cell {
+    let side = vec2<u32>(local >= vec2<i32>(0)) + vec2<u32>(local >= vec2<i32>(SLOT));
+    return Cell(home.at + local, ((home.present >> (side.y * 3u + side.x)) & 1u) != 0u);
+}
+
+fn ring(t: u32) -> vec2<i32> {
+    let i = i32(t);
+    if i < SIDE { return vec2<i32>(i - 1, -1); }
+    if i < 2 * SIDE { return vec2<i32>(i - SIDE - 1, SLOT); }
+    if i < 2 * SIDE + SLOT { return vec2<i32>(-1, i - 2 * SIDE); }
+    return vec2<i32>(SLOT, i - 2 * SIDE - SLOT);
+}
+
+@compute @workgroup_size(64)
+fn border_values(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= RING { return; }
+    let index = dispatch[id.z];
+    let edge = source(index, ring(id.x));
+    textureStore(state_out, vec2<u32>(id.x, index), textureLoad(state_in, padded(edge.slot) + edge.local, 0));
+}
+
+@compute @workgroup_size(64)
+fn halo_values(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= RING { return; }
+    let index = dispatch[id.z];
+    textureStore(state_out, padded(index) + ring(id.x), textureLoad(state_in, vec2<u32>(id.x, index), 0));
+}
+
+@compute @workgroup_size(64)
+fn border_words(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= RING { return; }
+    let index = dispatch[id.z];
+    let edge = source(index, ring(id.x));
+    textureStore(words_out, vec2<u32>(id.x, index), textureLoad(words_in, padded(edge.slot) + edge.local, 0));
+}
+
+@compute @workgroup_size(64)
+fn halo_words(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= RING { return; }
+    let index = dispatch[id.z];
+    textureStore(words_out, padded(index) + ring(id.x), textureLoad(words_in, vec2<u32>(id.x, index), 0));
+}
+
+fn rim(local: vec2<i32>) -> vec2<i32> { return vec2<i32>(local == vec2<i32>(SLOT - 1)) - vec2<i32>(local == vec2<i32>(0)); }
+fn reaches(rim: vec2<i32>, copy: i32) -> bool { return all(vec2<i32>(copy & 1, copy >> 1) <= abs(rim)); }
+fn copy_at(index: u32, local: vec2<i32>, rim: vec2<i32>, copy: i32) -> vec2<i32> {
+    let toward = rim * vec2<i32>(copy & 1, copy >> 1);
+    if all(toward == vec2<i32>(0)) { return padded(index) + local; }
+    let other = neighbour(index, toward);
+    if other == MISSING { return padded(index) + local + toward; }
+    return padded(other) + local - toward * SLOT;
 }
 
 fn covered(word: u32) -> u32 { return countOneBits(word & 0x55555555u) + 2u * countOneBits(word & 0xAAAAAAAAu); }
@@ -125,24 +186,27 @@ fn excluded(global: vec2<i32>) -> bool {
     }
     return true;
 }
-fn paper_code(c: Cell) -> u32 { return u32(round((1.0 - cell_paper_mean(c.at)) * 255.0)); }
+fn paper_code(at: vec2<i32>) -> u32 { return u32(round((1.0 - cell_paper_mean(at)) * 255.0)); }
 fn neighbour_code(index: u32, local: vec2<i32>, offset: vec2<i32>) -> u32 {
-    let c = cell(index, local + offset);
+    let c = source(index, local + offset);
     if !c.inside || excluded(global_cell(index, local) + offset) { return CLOSED_LINK; }
-    return blocking_code(paper_code(c));
+    return blocking_code(paper_code(origin(c.slot) + c.local));
 }
 
 @compute @workgroup_size(16, 16)
 fn links(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
-    let own = cell(index, local);
-    var word = paper_code(own);
-    word |= neighbour_code(index, local, vec2<i32>(1, 0)) << 8u;
-    word |= neighbour_code(index, local, vec2<i32>(0, 1)) << 14u;
-    word |= neighbour_code(index, local, vec2<i32>(-1, 0)) << 20u;
-    word |= neighbour_code(index, local, vec2<i32>(0, -1)) << 26u;
-    textureStore(link_out, own.at, vec4<u32>(word, 0u, 0u, 0u));
+    var word = paper_code(origin(index) + local);
+    if excluded(global_cell(index, local)) {
+        word |= CLOSED_AXES;
+    } else {
+        word |= neighbour_code(index, local, vec2<i32>(1, 0)) << 8u;
+        word |= neighbour_code(index, local, vec2<i32>(0, 1)) << 14u;
+        word |= neighbour_code(index, local, vec2<i32>(-1, 0)) << 20u;
+        word |= neighbour_code(index, local, vec2<i32>(0, -1)) << 26u;
+    }
+    textureStore(link_out, padded(index) + local, vec4<u32>(word, 0u, 0u, 0u));
 }
 
 struct Neighbour { state: vec4<f32>, inside: bool }
@@ -158,12 +222,6 @@ fn send_back(n: Neighbour, open: bool, outgoing: f32, k_receiver: f32) -> f32 {
     return select(k_receiver, 1.0 - params.wick, !(n.state.x > WET) && outgoing <= params.pin / 6.0) * outgoing;
 }
 
-fn dry_count(e: Neighbour, n: Neighbour, w: Neighbour, s: Neighbour) -> f32 {
-    let wet = vec4<f32>(select(0.0, 1.0, e.inside && e.state.x > WET), select(0.0, 1.0, n.inside && n.state.x > WET),
-        select(0.0, 1.0, w.inside && w.state.x > WET), select(0.0, 1.0, s.inside && s.state.x > WET));
-    return dot(vec4<f32>(1.0) - wet, vec4<f32>(1.0));
-}
-
 fn edge_flags(local: vec2<i32>) -> u32 {
     return select(0u, 1u, local.x >= SLOT - EDGE_REACH) | select(0u, 2u, local.y >= SLOT - EDGE_REACH)
         | select(0u, 4u, local.x < EDGE_REACH) | select(0u, 8u, local.y < EDGE_REACH);
@@ -173,52 +231,58 @@ fn edge_flags(local: vec2<i32>) -> u32 {
 fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
-    let me = cell(index, local);
+    let h = home(index);
+    let me = cell(h, local);
     let c = textureLoad(state_in, me.at, 0);
     let own = textureLoad(pops_in, me.at, 0);
     let word = textureLoad(link, me.at, 0).x;
-    let ce = cell(index, local + vec2<i32>(1, 0));
-    let cn = cell(index, local + vec2<i32>(0, 1));
-    let cw = cell(index, local - vec2<i32>(1, 0));
-    let cs = cell(index, local - vec2<i32>(0, 1));
-    let e = neighbour_state(ce);
-    let n = neighbour_state(cn);
-    let w = neighbour_state(cw);
-    let s = neighbour_state(cs);
-    let pe = textureLoad(pops_in, ce.at, 0).z;
-    let pn = textureLoad(pops_in, cn.at, 0).w;
-    let pw = textureLoad(pops_in, cw.at, 0).x;
-    let ps = textureLoad(pops_in, cs.at, 0).y;
-    let gates = vec4<f32>(gate_of(textureLoad(words_in, ce.at, 0).x), gate_of(textureLoad(words_in, cn.at, 0).x),
-        gate_of(textureLoad(words_in, cw.at, 0).x), gate_of(textureLoad(words_in, cs.at, 0).x));
-    let own_gate = gate_of(textureLoad(words_in, me.at, 0).x);
-    let open = (vec4<u32>(link_code(word, 0u), link_code(word, 1u), link_code(word, 2u), link_code(word, 3u)) != vec4<u32>(CLOSED_LINK))
-        & vec4<bool>(!excluded(global_cell(index, local)));
+    let open = vec4<u32>(link_code(word, 0u), link_code(word, 1u), link_code(word, 2u), link_code(word, 3u)) != vec4<u32>(CLOSED_LINK);
     let wet = c.x > WET;
     let k = kappa(blocking_code(own_code(word)));
-    let m1 = select(0.0, receive(wet, pw, k), w.inside && open.z);
-    let m2 = select(0.0, receive(wet, ps, k), s.inside && open.w);
-    let m3 = select(0.0, receive(wet, pe, k), e.inside && open.x);
-    let m4 = select(0.0, receive(wet, pn, k), n.inside && open.y);
-    let b1 = send_back(e, open.x, own.x, kappa(link_code(word, 0u)));
-    let b2 = send_back(n, open.y, own.y, kappa(link_code(word, 1u)));
+    let cw = cell(h, local - vec2<i32>(1, 0));
+    let w = neighbour_state(cw);
+    let m1 = select(0.0, receive(wet, textureLoad(pops_in, cw.at, 0).x, k), w.inside && open.z);
     let b3 = send_back(w, open.z, own.z, kappa(link_code(word, 2u)));
+    let wet_w = select(0.0, 1.0, w.inside && w.state.x > WET);
+    let conc_w = conc_of(w.state);
+    let cs = cell(h, local - vec2<i32>(0, 1));
+    let s = neighbour_state(cs);
+    let m2 = select(0.0, receive(wet, textureLoad(pops_in, cs.at, 0).y, k), s.inside && open.w);
     let b4 = send_back(s, open.w, own.w, kappa(link_code(word, 3u)));
+    let wet_s = select(0.0, 1.0, s.inside && s.state.x > WET);
+    let conc_s = conc_of(s.state);
+    let ce = cell(h, local + vec2<i32>(1, 0));
+    let e = neighbour_state(ce);
+    let m3 = select(0.0, receive(wet, textureLoad(pops_in, ce.at, 0).z, k), e.inside && open.x);
+    let b1 = send_back(e, open.x, own.x, kappa(link_code(word, 0u)));
+    let wet_e = select(0.0, 1.0, e.inside && e.state.x > WET);
+    let conc_e = conc_of(e.state);
+    let cn = cell(h, local + vec2<i32>(0, 1));
+    let n = neighbour_state(cn);
+    let m4 = select(0.0, receive(wet, textureLoad(pops_in, cn.at, 0).w, k), n.inside && open.y);
+    let b2 = send_back(n, open.y, own.y, kappa(link_code(word, 1u)));
+    let wet_n = select(0.0, 1.0, n.inside && n.state.x > WET);
+    let conc_n = conc_of(n.state);
+    let size = vec2<f32>(textureDimensions(words_in));
+    let low = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at) / size);
+    let high = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at + 1) / size);
+    let gates = vec4<f32>(gate_of(high.z), gate_of(high.x), gate_of(low.x), gate_of(low.z));
+    let own_gate = gate_of(low.y);
     let rest = c.x - dot(own, vec4<f32>(1.0));
     let sent = dot(own - vec4<f32>(b1, b2, b3, b4), gates);
-    let arriving = m1 * conc_of(w.state) + m2 * conc_of(s.state) + m3 * conc_of(e.state) + m4 * conc_of(n.state);
+    let arriving = m1 * conc_w + m2 * conc_s + m3 * conc_e + m4 * conc_n;
     let transport = own_gate * arriving - sent * conc_of(c);
-    let pigment = max(c.yzw + transport, vec3<f32>(0.0));
     let g = vec4<f32>(m1 + b3, m2 + b4, m3 + b1, m4 + b2);
     let streamed = rest + dot(g, vec4<f32>(1.0));
     var u = vec2<f32>(g.x - g.z, g.y - g.w) / max(streamed, 1e-5);
     let speed = length(u);
     if speed > 0.3 { u *= 0.3 / max(speed, 1e-9); }
+    let pigment = max(c.yzw + transport, vec3<f32>(0.0));
     let pops = (streamed / 6.0) * (vec4<f32>(1.0) + 3.0 * vec4<f32>(u.x, u.y, -u.x, -u.y));
-
+    let dry = dot(vec4<f32>(1.0) - vec4<f32>(wet_e, wet_n, wet_w, wet_s), vec4<f32>(1.0));
     let deposit = textureLoad(dep_in, me.at, 0);
     let paper_height = height_of(word);
-    let edge = select(0.0, dry_count(e, n, w, s) / 4.0, streamed > WET);
+    let edge = select(0.0, dry / 4.0, streamed > WET);
     let w2 = max(streamed - params.dt * params.evaporation * EVAPORATION * (1.0 + EDGE_EVAPORATION * edge), 0.0);
     let cap = capacity(paper_height);
     let film = max(w2 - cap, 0.0);
@@ -233,9 +297,14 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     let state = max(vec4<f32>(w2, c.yzw + suspended), vec4<f32>(0.0));
     let populations = select(vec4<f32>(0.0), pops * (w2 / max(streamed, 1e-30)), w2 >= MOBILE);
     let settled = max(deposit + vec4<f32>(moved - lift, arrival - decayed), vec4<f32>(0.0));
-    textureStore(state_out, me.at, state);
-    textureStore(pops_out, me.at, populations);
-    textureStore(dep_out, me.at, settled);
+    let edges = rim(local);
+    for (var copy = 0; copy < 4; copy += 1) {
+        if !reaches(edges, copy) { continue; }
+        let at = copy_at(index, local, edges, copy);
+        textureStore(state_out, at, state);
+        textureStore(pops_out, at, populations);
+        textureStore(dep_out, at, settled);
+    }
     if w2 > 0.0 { atomicMax(&activity[index * ACTIVITY], bitcast<u32>(w2)); }
     if w2 > WET { atomicOr(&activity[index * ACTIVITY + 1u], edge_flags(local)); }
 }
@@ -253,19 +322,20 @@ fn grown_pixel(word: u32, pixel: vec2<i32>, global: vec2<i32>, c: f32, wx: f32, 
 fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
-    let me = cell(index, local);
+    let h = home(index);
+    let me = cell(h, local);
     let word = textureLoad(words_in, me.at, 0).x;
     let c = textureLoad(state_in, me.at, 0).x;
-    let e = textureLoad(state_in, cell(index, local + vec2<i32>(1, 0)).at, 0).x;
-    let n = textureLoad(state_in, cell(index, local + vec2<i32>(0, 1)).at, 0).x;
-    let w = textureLoad(state_in, cell(index, local - vec2<i32>(1, 0)).at, 0).x;
-    let s = textureLoad(state_in, cell(index, local - vec2<i32>(0, 1)).at, 0).x;
+    let e = textureLoad(state_in, cell(h, local + vec2<i32>(1, 0)).at, 0).x;
+    let n = textureLoad(state_in, cell(h, local + vec2<i32>(0, 1)).at, 0).x;
+    let w = textureLoad(state_in, cell(h, local - vec2<i32>(1, 0)).at, 0).x;
+    let s = textureLoad(state_in, cell(h, local - vec2<i32>(0, 1)).at, 0).x;
     let scale = 1.0 / (0.7 * capacity(height_of(textureLoad(link, me.at, 0).x)));
     let global = global_cell(index, local);
     var out = word;
     if word != 0xFFFFFFFFu && max(c, max(max(e, n), max(w, s))) * scale + 0.25 > 1.0 {
         for (var y = 0; y < 4; y += 1) {
-            let row = paper_row(me.at, y);
+            let row = paper_row(origin(index) + local, y);
             let wy = select(s, n, y >= 2);
             out = grown_pixel(out, vec2<i32>(0, y), global, c, w, wy, row.x, scale);
             out = grown_pixel(out, vec2<i32>(1, y), global, c, w, wy, row.y, scale);
@@ -273,7 +343,10 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>) {
             out = grown_pixel(out, vec2<i32>(3, y), global, c, e, wy, row.w, scale);
         }
     }
-    textureStore(words_out, me.at, vec4<u32>(out, 0u, 0u, 0u));
+    let edges = rim(local);
+    for (var copy = 0; copy < 4; copy += 1) {
+        if reaches(edges, copy) { textureStore(words_out, copy_at(index, local, edges, copy), vec4<u32>(out, 0u, 0u, 0u)); }
+    }
 }
 
 fn coverage_at(d: Dab, point: vec2<f32>, height: f32) -> f32 {
@@ -290,7 +363,7 @@ fn coverage_at(d: Dab, point: vec2<f32>, height: f32) -> f32 {
 fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatch[id.z];
     let local = vec2<i32>(id.xy);
-    let at = origin(index) + local;
+    let at = padded(index) + local;
     var state = textureLoad(state_in, at, 0);
     let pops = textureLoad(pops_in, at, 0);
     var word = textureLoad(words_in, at, 0).x;
@@ -303,7 +376,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
         if d.flow <= 0.0 || length(corner + 2.0 - d.center) > max(d.radii.x, d.radii.y) * 1.07 + 4.0 { continue; }
         var sum = 0.0;
         for (var y = 0; y < 4; y += 1) {
-            let row = paper_row(at, y);
+            let row = paper_row(origin(index) + local, y);
             for (var x = 0; x < 4; x += 1) {
                 let pixel = global * 4 + vec2<i32>(x, y);
                 let level = select(0.0, min(coverage_at(d, corner + vec2<f32>(f32(x), f32(y)) + 0.5, row[x]), f32(selected_level(pixel)) / 3.0), in_document(pixel));
@@ -323,21 +396,26 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let carried = select(vec4<f32>(state.x / 6.0), pops * (state.x / max(first, MOBILE)), kept);
     let populations = select(vec4<f32>(0.0), carried, state.x >= MOBILE);
-    textureStore(state_out, at, state);
-    textureStore(pops_out, at, populations);
-    textureStore(words_out, at, vec4<u32>(word, 0u, 0u, 0u));
+    let edges = rim(local);
+    for (var copy = 0; copy < 4; copy += 1) {
+        if !reaches(edges, copy) { continue; }
+        let written = copy_at(index, local, edges, copy);
+        textureStore(state_out, written, state);
+        textureStore(pops_out, written, populations);
+        textureStore(words_out, written, vec4<u32>(word, 0u, 0u, 0u));
+    }
 }
 
 struct Values { state: vec4<f32>, deposit: vec3<f32>, gran_c: f32, norm: f32 }
 
-fn bilinear(index: u32, pixel: vec2<f32>) -> Values {
+fn bilinear(h: Home, pixel: vec2<f32>) -> Values {
     let position = (pixel + 0.5) / 4.0 - 0.5;
     let o = vec2<i32>(floor(position));
     let f = position - vec2<f32>(o);
-    let c00 = cell(index, o);
-    let c10 = cell(index, o + vec2<i32>(1, 0));
-    let c01 = cell(index, o + vec2<i32>(0, 1));
-    let c11 = cell(index, o + vec2<i32>(1, 1));
+    let c00 = cell(h, o);
+    let c10 = cell(h, o + vec2<i32>(1, 0));
+    let c01 = cell(h, o + vec2<i32>(0, 1));
+    let c11 = cell(h, o + vec2<i32>(1, 1));
     let weights = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y)
         * vec4<f32>(vec4<bool>(c00.inside, c10.inside, c01.inside, c11.inside));
     let state = weights.x * textureLoad(state_in, c00.at, 0) + weights.y * textureLoad(state_in, c10.at, 0)
@@ -368,11 +446,11 @@ fn bake(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatch[0];
     let pixel = vec2<i32>(id.xy);
     let local = pixel / 4;
-    let me = cell(index, local);
-    let v = bilinear(index, vec2<f32>(pixel));
+    let h = home(index);
+    let v = bilinear(h, vec2<f32>(pixel));
     let within = pixel - local * 4;
-    let mask = f32(level_at(textureLoad(words_in, me.at, 0).x, within)) / 3.0;
-    let t = exp(-absorbance(v, mask, paper_pixel(me.at, within)));
+    let mask = f32(level_at(textureLoad(words_in, h.at + local, 0).x, within)) / 3.0;
+    let t = exp(-absorbance(v, mask, paper_pixel(origin(index) + local, within)));
     let under = textureLoad(base, pixel, 0);
     var paint = laid(under, t, min(t.r, min(t.g, t.b)));
     if params.finish.z != 0.0 { paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a); }
