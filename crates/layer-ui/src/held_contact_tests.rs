@@ -758,3 +758,33 @@ fn an_update_queued_behind_its_held_original_applies_and_stale_ones_have_no_side
     let raw = records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.flags.contains(SampleFlags::CORRECTION))).count();
     assert_eq!(raw, 3, "every delivered update is recorded once");
 }
+
+#[test]
+fn a_deferred_edit_wakes_on_the_first_poll_when_the_backend_scan_publishes_its_raster_root() {
+    use layer_render::FrameDemand;
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    assert_eq!(s.frame_demand(), FrameDemand::Wait);
+    let layer = s.engine.document().working.occurrence.unwrap();
+    let before = s.engine.document().scene().occurrence(layer).unwrap().opacity;
+    s.renderer_mut().pending_root_publishes_on_scan.set(true);
+    assert!(s.engine.raster_backing_pending());
+    s.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.5 }).unwrap();
+    assert_eq!(s.deferred_edits.len(), 1);
+    assert_eq!(s.engine.document().scene().occurrence(layer).unwrap().opacity, before);
+    s.set_window_hidden(true);
+    assert_eq!(s.frame_demand(), FrameDemand::Wait, "a hidden window skips both checks");
+    assert!(s.renderer_mut().pending_root_publishes_on_scan.get(), "a hidden window does not scan the backend");
+    s.set_window_hidden(false);
+    assert_eq!(s.frame_demand(), FrameDemand::Work, "a deferred edit whose raster root publishes during next_frame must request Work on the first poll");
+    assert!(!s.renderer_mut().pending_root_publishes_on_scan.get());
+    s.frame(2, 2).unwrap();
+    assert!(s.deferred_edits.is_empty());
+    assert_eq!(s.engine.document().scene().occurrence(layer).unwrap().opacity, 0.5);
+    s.renderer_mut().showing_drawing = true;
+    s.begin_canvas_transition();
+    s.frame(1_000_000_000, 1_000_000_000).unwrap();
+    s.renderer_mut().pending_root_publishes_on_scan.set(true);
+    assert_eq!(s.frame_demand(), FrameDemand::Animate, "UI animation keeps its shortcut");
+    assert!(s.renderer_mut().pending_root_publishes_on_scan.get(), "UI animation skips scanning the engine");
+}

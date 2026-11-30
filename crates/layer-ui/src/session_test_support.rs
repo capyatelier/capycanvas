@@ -20,6 +20,7 @@ pub(crate) struct Recorder {
     pub(crate) analysis_retained: Vec<Vec<OccurrenceHandle>>,
     pub(crate) clipping_previews: Vec<(bool,bool)>,
     pub(crate) settling: bool,
+    pub(crate) pending_root_publishes_on_scan: std::cell::Cell<bool>,
     pub(crate) refining: bool,
     pub(crate) shader_inputs: usize,
     pub(crate) shader_idle: (bool, bool),
@@ -125,9 +126,12 @@ impl CanvasRenderer for Recorder {
         self.motion_path_updates += usize::from(paths.is_some());
         self.vector_motion_paths = paths;
     }
-    fn has_pending_submission(&self) -> bool { self.settling }
+    fn has_pending_submission(&self) -> bool { self.settling || self.pending_root_publishes_on_scan.get() }
     fn paint_ready(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { !self.painting_unready }
-    fn next_frame(&self) -> layer_render::FrameDemand { if self.refining || self.settling { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Wait } }
+    fn next_frame(&self) -> layer_render::FrameDemand {
+        self.pending_root_publishes_on_scan.set(false);
+        if self.refining || self.settling { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Wait }
+    }
     fn shader_input(&mut self) { self.shader_inputs += 1; }
     fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { self.shader_idle = (idle, speculative_idle); }
     fn preparation_key(&self, document: &Document) -> Option<std::sync::Arc<dyn layer_render::PreparationKey>> {

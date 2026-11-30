@@ -5235,17 +5235,23 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn input_ui_pending(&self)->bool {self.pressure_meter_changed || self.tilt_meter_changed}
 
+    fn ui_animating(&self) -> bool {
+        self.canvas_transition.running() || self.edge_catching_up() || self.interaction.axes.active() || self.paper_preview.active()
+    }
     pub fn frame_demand(&self) -> FrameDemand {
         if self.window_hidden { return FrameDemand::Wait; }
-        self.ui_demand().sooner(self.engine.frame_demand())
+        if self.ui_animating() { return FrameDemand::Animate; }
+        let engine = self.engine.frame_demand();
+        engine.sooner(self.ui_work_demand())
     }
     pub(crate) fn ui_demand(&self) -> FrameDemand {
-        let animate = self.canvas_transition.running() || self.edge_catching_up() || self.interaction.axes.active() || self.paper_preview.active();
+        if self.ui_animating() { FrameDemand::Animate } else { self.ui_work_demand() }
+    }
+    fn ui_work_demand(&self) -> FrameDemand {
+        if self.ui_work_pending() { return FrameDemand::Work; }
         let timers = [self.touch_repeat_pending().then(|| self.interaction.gestures.repeat_deadline()),
             self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline())];
-        if animate { FrameDemand::Animate }
-        else if self.ui_work_pending() { FrameDemand::Work }
-        else { timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline))) }
+        timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
     fn deadline(&self, deadline_ns: Option<u64>) -> FrameDemand {
         match (deadline_ns, self.frame_clock) {
