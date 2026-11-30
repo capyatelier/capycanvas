@@ -1,7 +1,6 @@
 use super::{NEXT_PUBLICATION, Ordering, RasterPlane, RasterTile, TileKey};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::task::Waker;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicUsize};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -44,7 +43,6 @@ pub struct CanonicalName {
     before: ContentVersion,
     after: ContentName,
     outcome: AtomicU8,
-    wakers: Mutex<Vec<Waker>>,
 }
 
 #[derive(Debug)]
@@ -64,37 +62,16 @@ impl Drop for CanonicalWriter {
 
 impl CanonicalName {
     fn new(before: impl Into<ContentVersion>) -> Arc<Self> {
-        Arc::new(Self { before: before.into(), after: ContentName::fresh(), outcome: AtomicU8::new(0), wakers: Mutex::new(Vec::new()) })
+        Arc::new(Self { before: before.into(), after: ContentName::fresh(), outcome: AtomicU8::new(0) })
     }
 
     pub fn version(self: &Arc<Self>) -> ContentVersion {
         ContentVersion { identity: self.after.stamp(), pending: Some(PendingVersion::Canonical(self.clone())) }
     }
 
-    fn register_waker(&self, waker: &Waker) -> bool {
-        match self.outcome.load(Ordering::Acquire) {
-            1 => return self.before.register_waker(waker),
-            2 => return false,
-            _ => {},
-        }
-        let registration = waker.clone();
-        let mut wakers = self.wakers.lock().unwrap();
-        match self.outcome.load(Ordering::Acquire) {
-            0 => {
-                if !wakers.iter().any(|registered| registered.will_wake(waker)) { wakers.push(registration); }
-                true
-            }
-            1 => { drop(wakers); self.before.register_waker(waker) }
-            _ => false,
-        }
-    }
-
     fn resolve(&self, changed: bool) -> Result<(), &'static str> {
         self.outcome.compare_exchange(0, if changed { 2 } else { 1 }, Ordering::Release, Ordering::Relaxed)
-            .map_err(|_| "Canonical content name was already resolved")?;
-        let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
-        for waker in wakers { waker.wake(); }
-        Ok(())
+            .map(drop).map_err(|_| "Canonical content name was already resolved")
     }
 }
 
@@ -144,21 +121,6 @@ impl ContentVersion {
         }
     }
 
-    /// Registers one unresolved canonical dependency and returns whether it subscribed.
-    pub fn register_waker(&self, waker: &Waker) -> bool {
-        match &self.pending {
-            None => false,
-            Some(PendingVersion::Canonical(name)) => name.register_waker(waker),
-            Some(PendingVersion::Derived(version)) => {
-                if version.resolved.get().is_some() { return false; }
-                if version.inputs.iter().any(|input| input.register_waker(waker)) { return true; }
-                let _ = self.resolved();
-                false
-            }
-            Some(PendingVersion::Cell(node, level)) => node.register_waker(*level, waker),
-        }
-    }
-
     pub fn matches(&self, expected: &Self) -> Option<bool> {
         if self.identity == expected.identity { return Some(true); }
         self.resolved().zip(expected.resolved()).map(|(a, b)| a == b)
@@ -204,20 +166,6 @@ impl Node {
             Kind::Version(version) => version.authored(),
             Kind::PendingBranch(branch) => branch.authored,
             _ => self.stamp,
-        }
-    }
-
-    fn register_waker(&self, level: u32, waker: &Waker) -> bool {
-        match &self.kind {
-            Kind::Canonical(name) => name.register_waker(waker),
-            Kind::Version(version) => version.register_waker(waker),
-            Kind::PendingBranch(branch) => {
-                if branch.resolved.get().is_some() { return false; }
-                if branch.children.iter().flatten().any(|child| child.register_waker(level - 1, waker)) { return true; }
-                let _ = self.resolved_stamp(level);
-                false
-            }
-            _ => false,
         }
     }
 
@@ -782,17 +730,13 @@ mod tests {
     }
 
     #[test]
-    fn an_abandoned_comparison_writer_declines_its_predecessor_and_wakes_its_readers() {
-        struct Woken(AtomicUsize);
-        impl std::task::Wake for Woken { fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); } }
+    fn an_abandoned_comparison_writer_declines_its_predecessor() {
         let before = ContentName::fresh();
         let descriptor = crate::color::DocumentColor::default().paint_descriptor();
         let (tile, writer) = RasterTile::pending_from_live(descriptor, before.into());
         let reader = tile.content_version();
-        let woken = Arc::new(Woken(AtomicUsize::new(0)));
-        assert!(reader.register_waker(&Waker::from(woken.clone())));
+        assert_eq!(reader.resolved(), None);
         drop(writer);
-        assert_eq!(woken.0.load(Ordering::Relaxed), 1, "readers of an abandoned comparison are woken");
         assert_eq!(reader.resolved(), Some(reader.identity()), "an abandoned comparison resolves to its fresh name");
         assert_eq!(reader.matches(&before.into()), Some(false), "an abandoned comparison never claims equality");
     }
@@ -843,113 +787,6 @@ mod tests {
         assert_eq!(second.version().resolved(), None);
         first.resolve(false).unwrap();
         assert_eq!(second.version().matches(&before.into()), Some(true));
-    }
-    #[derive(Default)]
-    struct PackingWake(AtomicUsize);
-    impl std::task::Wake for PackingWake {
-        fn wake(self: Arc<Self>) { self.wake_by_ref(); }
-        fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
-    }
-
-    #[test]
-    fn canonical_name_subscriptions_wake_once_after_resolution() {
-        for changed in [false, true] {
-            let name = CanonicalName::new(ContentName::fresh());
-            let count = Arc::new(PackingWake::default());
-            let waker = Waker::from(count.clone());
-            let version = name.version();
-            assert!(version.register_waker(&waker));
-            assert!(version.register_waker(&waker.clone()));
-            assert_eq!(name.wakers.lock().unwrap().len(), 1);
-            name.resolve(changed).unwrap();
-            assert_eq!(count.0.load(Ordering::Relaxed), 1);
-            assert!(!version.register_waker(&waker));
-            assert!(name.wakers.lock().unwrap().is_empty());
-            assert!(name.resolve(!changed).is_err());
-            assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        }
-    }
-
-    #[test]
-    fn canonical_name_subscriptions_follow_unchanged_nested_cell_inputs() {
-        let first = CanonicalName::new(ContentName::fresh());
-        let second = CanonicalName::new(first.version());
-        second.resolve(false).unwrap();
-        let mut tree = ContentTree::default();
-        tree.set_version([17, 42], second.version());
-        let count = Arc::new(PackingWake::default());
-        let waker = Waker::from(count.clone());
-        let mut versions = vec![tree.region_version([0, 0, 128, 128])];
-        versions.extend((0..=DEPTH).map(|level| tree.version([17 >> level, 42 >> level], level).unwrap()));
-        for version in &versions { assert!(version.register_waker(&waker)); }
-        assert_eq!(first.wakers.lock().unwrap().len(), 1);
-        assert!(second.wakers.lock().unwrap().is_empty());
-        first.resolve(false).unwrap();
-        assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        for version in versions {
-            assert!(!version.register_waker(&waker));
-            assert!(version.resolved().is_some());
-        }
-    }
-
-    #[test]
-    fn canonical_name_subscriptions_watch_only_one_unresolved_input_per_query() {
-        let first = CanonicalName::new(ContentName::fresh());
-        let second = CanonicalName::new(ContentName::fresh());
-        let version = ContentVersion::derive(17, &[first.version(), second.version()]);
-        let count = Arc::new(PackingWake::default());
-        let waker = Waker::from(count.clone());
-        assert!(version.register_waker(&waker));
-        assert_eq!(first.wakers.lock().unwrap().len(), 1);
-        assert!(second.wakers.lock().unwrap().is_empty());
-        first.resolve(false).unwrap();
-        assert_eq!(count.0.load(Ordering::Relaxed), 1);
-        assert!(version.register_waker(&waker));
-        assert_eq!(second.wakers.lock().unwrap().len(), 1);
-        second.resolve(true).unwrap();
-        assert_eq!(count.0.load(Ordering::Relaxed), 2);
-        assert!(!version.register_waker(&waker));
-        assert!(version.resolved().is_some());
-    }
-
-    #[test]
-    fn canonical_name_subscriptions_racing_resolution_never_lose_a_wake() {
-        for subscribed_first in [false, true] { for _ in 0..64 {
-            let name = CanonicalName::new(ContentName::fresh());
-            let count = Arc::new(PackingWake::default());
-            let waker = Waker::from(count.clone());
-            if subscribed_first { assert!(name.version().register_waker(&waker)); }
-            let barrier = std::sync::Barrier::new(2);
-            let registered = std::thread::scope(|scope| {
-                let producer = scope.spawn(|| { barrier.wait(); name.resolve(false).unwrap(); });
-                barrier.wait();
-                let registered = name.version().register_waker(&waker);
-                producer.join().unwrap();
-                registered
-            });
-            assert_eq!(count.0.load(Ordering::Relaxed), usize::from(subscribed_first || registered));
-            assert!(!name.version().register_waker(&waker));
-            assert!(name.wakers.lock().unwrap().is_empty());
-        }}
-    }
-
-    #[test]
-    fn canonical_name_subscriptions_notify_without_holding_the_subscription_lock() {
-        struct UnlockedWake { name: std::sync::Weak<CanonicalName>, count: AtomicUsize }
-        impl std::task::Wake for UnlockedWake {
-            fn wake(self: Arc<Self>) { self.wake_by_ref(); }
-            fn wake_by_ref(self: &Arc<Self>) {
-                let name = self.name.upgrade().unwrap();
-                assert!(name.wakers.try_lock().is_ok());
-                assert!(name.version().resolved().is_some());
-                self.count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let name = CanonicalName::new(ContentName::fresh());
-        let wake = Arc::new(UnlockedWake { name: Arc::downgrade(&name), count: AtomicUsize::new(0) });
-        assert!(name.version().register_waker(&Waker::from(wake.clone())));
-        name.resolve(false).unwrap();
-        assert_eq!(wake.count.load(Ordering::Relaxed), 1);
     }
 
 }

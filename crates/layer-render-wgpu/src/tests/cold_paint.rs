@@ -569,7 +569,7 @@ fn native_cache_keeps_prepared_brush_pages() {
         assert_eq!(bounded.restore_preflight.as_ref().unwrap().dependencies(), required, "{execution:?}");
         assert_eq!(bounded.staged_restore_bytes(), prepared, "{execution:?}: pressure keeps the pages prepared for the pending frame");
         drop(import);
-        crate::test_support::submit_published(&mut bounded, frame);
+        crate::test_support::submit_settled(&mut bounded, frame);
         crate::test_support::submit_published(&mut resident, FramePacket {scene: a.scene(), ..frame});
         complete(&bounded);
         complete(&resident);
@@ -659,7 +659,7 @@ fn strokes_over_restored_pages_author_the_codes_strokes_over_resident_pages_auth
                 let batch = DabBatch { stroke_id: layer_core::StrokeId(stroke), dab_count: 2, ..crate::test_support::dab_batch(id, style.clone(), damage) };
                 for (r, p) in [(&mut resident, &mut a), (&mut evicting, &mut b)] {
                     paint_mut(p).raster = RasterRevision::pending();
-                    r.submit(FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(p, false) }).unwrap();
+                    settle(r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..packet(p, false) });
                     complete(r);
                     paint(p).raster.wait_data().unwrap();
                 }
@@ -758,7 +758,7 @@ fn native_cache_keeps_dither_originals_after_publication_and_revisits() {
             stroke_end: phase == 2, ..crate::test_support::dab_batch(id, style.clone(), dab.bounds()) };
         for (r, p) in [(&mut resident, &mut a), (&mut bounded, &mut b)] {
             paint_mut(p).raster = RasterRevision::pending();
-            r.submit(FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(p, false) }).unwrap();
+            settle(r, FramePacket { dabs: &[dab], dab_batches: std::slice::from_ref(&batch), ..packet(p, false) });
             complete(r);
             paint(p).raster.wait_data().unwrap();
             r.trim();
@@ -835,10 +835,7 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
         paint_mut(&mut a).raster = RasterRevision::pending();
         paint_mut(&mut b).raster = RasterRevision::pending();
         for (r, p) in [(&mut resident, &a), (&mut bounded, &b)] {
-            r.submit(FramePacket {
-                dab_batches: std::slice::from_ref(&batch),
-                ..packet(p, false)
-            }).unwrap();
+            settle(r, FramePacket { dab_batches: std::slice::from_ref(&batch), ..packet(p, false) });
         }
         retire_scratch(&mut bounded, 0, &[], &[]);
         close(&image(&bounded), &image(&resident));

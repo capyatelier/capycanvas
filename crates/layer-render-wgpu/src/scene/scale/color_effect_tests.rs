@@ -388,7 +388,7 @@ fn an_adjustment_layers_opacity_blend_and_mask_default_each_change_its_pixels_na
         let cache = r.scale_display.as_ref().unwrap();
         let key = cache.page_key(cache.graph.root.clone().unwrap(), cache.plan.bounds);
         let frame = cache.pages.lock().unwrap().expected().cloned().unwrap();
-        let name = frame.expected_key(&key, cache.plan.bounds, cache.required_input_level()).unwrap().into_version().identity();
+        let name = frame.expected_key(&key, cache.plan.bounds, cache.required_input_level()).unwrap().identity();
         (display_pixels(&r)[(extent[0] * extent[1] / 2 + extent[0] / 2) as usize][0], name, frame.authored_revision(&key.expression).unwrap())
     };
     let base = observe(&doc);

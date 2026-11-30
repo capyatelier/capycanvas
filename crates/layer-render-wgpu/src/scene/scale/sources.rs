@@ -282,7 +282,7 @@ impl Cache {
         native:super::super::sources::Inputs,scratch:[usize;2],plan:display_mips::Plan,tiled:bool,class:Class,objects:Class,allowance:crate::frame_demand::Allowance,
         closed:Option<&crate::residency::Blocked>,mut stream:Stream,_encoder:&mut submission::CommandEncoder,
     )->Result<Result<pages::Accepted,Option<crate::residency::Blocked>>,GpuRasterError> {
-        let Some(acceptance)=self.pages.lock().unwrap().accept_version(&interest)? else {return Ok(Err(None));};
+        let acceptance=self.pages.lock().unwrap().accept_version(&interest)?;
         let native=native.for_unit(acceptance.input_unit())?;
         if self.pages.lock().unwrap().holds(&acceptance,&native,&areas) {
             if !stream.pending() && self.pages.lock().unwrap().held_refusal(&acceptance).is_none() {return Ok(Ok(acceptance));}

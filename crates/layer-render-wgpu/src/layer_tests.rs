@@ -26,7 +26,7 @@ pub(crate) mod placement;
 #[path = "placement_material_tests.rs"]
 mod placement_material;
 #[path = "erase_tests.rs"]
-mod erase;
+pub(crate) mod erase;
 #[path = "../tests/support/wet_fixture.rs"]
 pub(crate) mod wet_fixture;
 #[path = "liquify_tests.rs"]

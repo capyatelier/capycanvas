@@ -244,7 +244,7 @@ fn authored(document: &Document) -> Authored {
     (data.watercolor, data.tiles.iter().map(|(key, tile)| (*key, tile.wait_backing().unwrap().decode_on_worker().unwrap())).collect())
 }
 
-fn saved(document: &Document) -> Result<Document, String> {
+pub(crate) fn saved(document: &Document) -> Result<Document, String> {
     use layer_core::package::{ImmutableBacking, codec::{OpenOutcome, PreparedPackage, open}};
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut bytes = Vec::new();

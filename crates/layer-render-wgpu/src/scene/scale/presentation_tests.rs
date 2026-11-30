@@ -949,7 +949,7 @@ fn published_preview_survives_a_gated_persistent_composite_handoff() {
     let idle=FramePacket {scene:changed.scene(),dabs:&[],dab_batches:&[],composite_all:false,..frame};
     for _ in 0..3 {
         let cache=r.scale_display.as_ref().unwrap();let coverage=cache.coverage_snapshot();
-        assert!(pages::Coverage::covers(&coverage.written,region),"gated replacement must retain written preview pixels");
+        assert!(coverage.written.covers(region),"gated replacement must retain written preview pixels");
         assert!(!coverage.ready(region,pages::Accuracy::Display),"the closed source must prevent a current persistent composite");
         close(&shown,&present(&r,&mut presenter,v));
         crate::test_support::submit_ready(&mut r,idle).unwrap();crate::test_support::complete(&r);

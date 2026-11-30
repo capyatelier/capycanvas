@@ -538,7 +538,8 @@ impl WgpuRasterizer {
     pub fn set_raster_preparation_wake(&mut self,wake:Arc<dyn Fn()+Send+Sync>) {
         *self.raster.get_or_insert_with(Default::default).preparation_wake.callback.lock().unwrap()=Some(wake);
     }
-    pub(crate) fn raster_name_waker(&self)->Option<std::task::Waker> {
+    #[cfg(test)]
+    pub(crate) fn raster_declaration_waker(&self)->Option<std::task::Waker> {
         self.raster.as_ref().map(|runtime|std::task::Waker::from(runtime.preparation_wake.clone()))
     }
     pub(crate) fn raster_declarations(&self)->u64 {

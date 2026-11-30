@@ -37,11 +37,11 @@ fn display_level_updates_and_dirty_regions_batch_compute_passes() {
     scene.scale_sources.prepare(&r, frame, &[]);
     assert_eq!(cache.plan.level, 2);
     let before=cache.coverage_snapshot();
-    for coordinate in [[0,0],[7,7]] {assert!(pages::Coverage::covers(&before.matching,page_rect(coordinate)));}
+    for coordinate in [[0,0],[7,7]] {assert!(before.matching.covers(page_rect(coordinate)));}
     evict_composite_pages(&cache,&[[0,0],[7,7]].map(page_rect));
     let stale=cache.coverage_snapshot();
     assert!(cache.pixels.committed_root().is_some());
-    for coordinate in [[0,0],[7,7]] {assert!(!pages::Coverage::covers(&stale.matching,page_rect(coordinate)));}
+    for coordinate in [[0,0],[7,7]] {assert!(!stale.matching.covers(page_rect(coordinate)));}
     r.metrics.frame_composited_pages.clear();
     let mut commands = RegionRecords::new(&r);
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
@@ -594,19 +594,19 @@ fn settled_composition_reuses_every_zoom_and_refines_only_changed_pages() {
     let view = frame.view;
     doc.apply(layer_core::Edit::SetRaster { target, revision: layer_core::raster::RasterRevision::pending() }).unwrap();
     frame = FramePacket { view, composite_all: false, ..packet(doc.scene(), extent) };
+    let work = r.metrics.composited_pixels;
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+    let drawn=r.metrics.composited_pixels-work;
     exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     exact.test.reference = true;
     submit_published(&mut exact, frame);
     assert_eq!(r.scale_display.as_ref().unwrap().texture(), &drawing_target, "drawing updates the resident level");
-    let touched=crate::pixel_rect::pixel_rect(dab.bounds(),extent);
+    assert!(drawn>0 && drawn<=u64::from(PAGE_SIZE).pow(2),"the capture frame redoes the one touched page and nothing else: {drawn} texels");
     let cells=r.scale_display.as_ref().unwrap().exact_cells();
-    assert!(cells.len()>1 && cells.iter().all(|(cell,exact)|*exact==cell.intersect(touched).is_empty()),"only the display cell under the dab loses exactness: {cells:?}");
+    assert!(cells.len()>1 && cells.iter().all(|(_,exact)|*exact),"the capture frame leaves every cell exact: {cells:?}");
     let work = r.metrics.composited_pixels;
     assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-    let repaired=r.metrics.composited_pixels-work;
-    assert!(repaired>0 && repaired<=u64::from(PAGE_SIZE).pow(2),"idle repair redoes the one touched page and nothing else: {repaired} texels");
-    assert!(r.scale_display.as_ref().unwrap().exact_cells().iter().all(|(_,exact)|*exact),"the repaired view is exact again");
+    assert_eq!(r.metrics.composited_pixels,work,"idle settling has nothing left to repair");
     assert_eq!(r.scale_display.as_ref().unwrap().texture(), &drawing_target, "dirty repair preserves the presentation binding");
     frame.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
     crate::test_support::submit_ready(&mut r, frame).unwrap();
@@ -1020,7 +1020,7 @@ fn a_refused_refinement_takes_no_idle_frames_and_one_release_wakes_it() {
     r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
     let mut frame=packet(doc.scene(),extent);frame.composite_all=false;
     frame.view.document_to_surface=[0.125,0.,0.,0.125,0.,0.];
-    let needs_exact=|r:&WgpuRasterizer|r.scale_display.as_ref().is_some_and(|cache|cache.coverage_snapshot().needs(cache.plan.bounds,pages::Accuracy::Exact));
+    let needs_exact=|r:&WgpuRasterizer|r.scale_display.as_ref().is_some_and(|cache|!cache.coverage_snapshot().ready(cache.plan.bounds,pages::Accuracy::Exact));
     r.begin_frame_memory(frame);
     submit_published(&mut r,frame);
     crate::test_support::complete(&r);
@@ -1714,4 +1714,29 @@ fn a_level_one_pivot_half_keeps_its_sibling_and_parks_under_tight_room() {
         cache.pages.lock().unwrap().release_undemanded(0);
     }
     assert_eq!(built_halves(&r).len(), 0, "forced grant shrink must trim refinement halves");
+}
+
+#[test]
+fn a_pivot_cell_whose_exact_halves_are_current_but_not_held_stays_runnable() {
+    use crate::frame_demand::Outstanding;
+    let extent=[512,256];let mut doc=document_at(extent);
+    let below=translucent_layers(&mut doc,extent,18);
+    let top=paint_occurrence(&mut doc,"Top",Some(rgba8_source(extent,|x,y|[(y%251) as u8,90,(x%239) as u8,160])));
+    set_root_entries(&mut doc,std::iter::once(top).chain(below).collect());
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    layer_render::CanvasRenderer::set_working_layer(&mut r,Some(top));
+    settle_refinement(&mut r,&doc,extent,"open");
+    let index=doc.scene().order().iter().position(|&handle|handle==top).unwrap();
+    paint_mut(&mut doc,index).base=Some(layer_core::authored::PaintBase::new(rgba8_source(extent,|x,y|[(x%233) as u8,(y%229) as u8,40,200]).into()));
+    settle_refinement(&mut r,&doc,extent,"edit");
+    r.scale_display.as_mut().unwrap().pivot_pending=true;
+    let cache=r.scale_display.as_ref().unwrap();
+    let cell=pages::bounds([0,0],cache.plan.level,cache.plan.extent).intersect(cache.plan.bounds);
+    let half=cache.pivot_halves()[0].clone();
+    let exact=pages::Key {expression:half.clone(),..cache.refinement_interest(cache.plan.level,cell).key};
+    assert!(cache.pivot_edited() && cache.half_cells(cell)==[cell] && cache.pages.lock().unwrap().get(&exact,cell,pages::Accuracy::Exact,0,crate::residency::Class::Refinement).is_some());
+    assert_eq!(cache.outstanding(&r),Some(Outstanding::Runnable),"the pivot's pending input is runnable");
+    pages::unproven_exact_page(cache,&cache.page_key(half,cell));
+    assert!(cache.half_cells(cell).is_empty(),"the display half no longer holds the cell");
+    assert_eq!(cache.outstanding(&r),Some(Outstanding::Runnable),"a cell whose exact halves are current waits for no name");
 }

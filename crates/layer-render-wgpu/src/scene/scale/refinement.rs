@@ -170,7 +170,6 @@ impl Cache {
         self.graph.parts.iter().flat_map(|parts|[&parts.nodes[0],&parts.nodes[2]]).filter(|node|!graph::Expression::is_clear(node) && self.graph.caches(node)).cloned().collect()
     }
     fn pivot_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
-        use crate::frame_demand::Outstanding::Blocked;
         if !refining(r) || self.gesture.is_some() || self.graph.parts.is_none() {return None;}
         let waiting=||Some(asleep(self.pivot_waiting.as_ref(),r));
         let flying=self.pivot_halves();
@@ -180,7 +179,6 @@ impl Cache {
         if halves.is_empty() {return self.pivot_input(r);}
         let held=self.half_cells(self.plan.bounds);
         let settles=self.settles_at_view();
-        let mut naming=false;
         for coordinate in pages::coordinates(self.plan.bounds,self.plan.level) {
             let region=pages::bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);
             if held.contains(&region) || self.refusals_hold(r) && self.refused(r,region) {continue;}
@@ -191,9 +189,7 @@ impl Cache {
                 self.pages.lock().unwrap().refinement_frontier(&pages::Key {expression:half.clone(),..cell.clone()},&mut frontier);
                 if !frontier.is_empty() {return waiting();}
             }
-            naming=true;
         }
-        if naming {return Some(Blocked(crate::frame_demand::Input::Name));}
         self.pivot_input(r)
     }
     fn pivot_input(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {self.pivot_pending.then(||asleep(self.pivot_waiting.as_ref(),r))}

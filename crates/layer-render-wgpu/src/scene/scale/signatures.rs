@@ -5,7 +5,6 @@ use crate::{IdMap, IdSet};
 
 #[derive(Clone, Default)]
 pub(crate) struct Declared {
-    pub name_wake:Option<std::task::Waker>,
     pub declarations:u64,
     pub rasters: IdMap<SourceTarget, raster::contents::Versions>,
     pub captures: IdMap<SourceTarget, Capture>,
@@ -222,7 +221,6 @@ pub(crate) struct Prepared {
     snapshot: Arc<Snapshot>,
     memo: Mutex<Keys>,
     authored: Mutex<IdMap<Expression,Authored>>,
-    name_wake:Option<std::task::Waker>,
     declarations:u64,
 }
 #[derive(Clone)]
@@ -233,15 +231,8 @@ fn read_together(reads:&mut Arc<[SourceTarget]>,child:&Arc<[SourceTarget]>) {
         let mut union=reads.iter().chain(child.iter()).copied().collect::<Vec<_>>();union.sort();union.dedup();*reads=union.into();
     }
 }
-pub(super) struct PackingWake(ContentVersion);
-pub(super) enum ExpectedKey { Ready(ContentVersion), Unresolved(PackingWake) }
-impl ExpectedKey {
-    pub fn version(&self)->&ContentVersion {match self {Self::Ready(version)=>version,Self::Unresolved(wait)=>&wait.0}}
-    pub(super) fn into_version(self)->ContentVersion {match self {Self::Ready(version)=>version,Self::Unresolved(wait)=>wait.0}}
-}
 impl Prepared {
     pub fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,mut declared:Declared)->Result<Self,GpuRasterError> {
-        declared.name_wake=r.raster_name_waker();
         declared.declarations=r.raster_declarations();
         let reads=Reads::of(packet)?;
         for target in &reads.targets {
@@ -334,11 +325,11 @@ impl Prepared {
         });
         let mut prepared=Self::from_snapshot(Arc::new(Snapshot {scene:packet.scene.snapshot(),rasters:declared.rasters,captures:declared.captures,
             preview,vector_preview,vector_motion,effects,moving:None,watercolor,context:context.0}));
-        (prepared.name_wake,prepared.declarations)=(declared.name_wake,declared.declarations);Ok(prepared)
+        prepared.declarations=declared.declarations;Ok(prepared)
     }
     #[cfg(test)]
     pub fn snapshot(&self)->Arc<Snapshot> {self.snapshot.clone()}
-    pub fn from_snapshot(snapshot:Arc<Snapshot>)->Self {Self {snapshot,memo:Mutex::new(Keys::default()),authored:Mutex::new(IdMap::default()),name_wake:None,declarations:0}}
+    pub fn from_snapshot(snapshot:Arc<Snapshot>)->Self {Self {snapshot,memo:Mutex::new(Keys::default()),authored:Mutex::new(IdMap::default()),declarations:0}}
     pub(super) fn declarations(&self)->u64 {self.declarations}
     pub(super) fn carry(&self,previous:&Self)->Option<Vec<(u32,DocRect)>> {
         let mut keys=std::mem::take(&mut *previous.memo.lock().unwrap());
@@ -431,7 +422,7 @@ impl Prepared {
     pub(super) fn composed(&self,target:SourceTarget,versions:raster::contents::Versions)->Self {self.advanced(target,versions,None)}
     pub(super) fn advanced(&self,target:SourceTarget,versions:raster::contents::Versions,preview:Option<Arc<PreviewDeclaration>>)->Self {
         let mut snapshot=(*self.snapshot).clone();snapshot.rasters.insert(target,versions);snapshot.preview=preview;
-        Self {name_wake:self.name_wake.clone(),declarations:self.declarations,..Self::from_snapshot(Arc::new(snapshot))}
+        Self {declarations:self.declarations,..Self::from_snapshot(Arc::new(snapshot))}
     }
     fn versions(&self,target:SourceTarget)->Option<&raster::contents::Versions> {self.snapshot.rasters.get(&target)}
     pub(super) fn target_versions(&self,target:SourceTarget)->Option<raster::contents::Versions> {self.versions(target).cloned()}
@@ -443,25 +434,13 @@ impl Prepared {
     pub(super) fn source_level(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:u32,moving:bool)->u32 {
         self.snapshot.source_level(id,frame,extent,Some(region),input_level,moving)
     }
-    pub(super) fn expected_key(&self,key:&pages::Key,region:PixelRect,input_level:u32)->Result<ExpectedKey,GpuRasterError> {
+    pub(super) fn expected_key(&self,key:&pages::Key,region:PixelRect,input_level:u32)->Result<ContentVersion,GpuRasterError> {
         #[cfg(test)]
         crate::test_support::PassCounts {expected_keys:1,..Default::default()}.record();
         let version=if key.source.is_some() {self.expected_source(&key.expression,region.into(),key.level,input_level)?}
             else {self.expected(&key.expression,region.into(),key.level,input_level)?};
         let mut context=Recipe::new();context.add(&(key.color,key.format));context.tag(&key.blend_space);
-        let version=ContentVersion::derive(context.0,&[version]);
-        if version.resolved().is_some() {return Ok(ExpectedKey::Ready(version));}
-        if let Some(wake)=self.packing_wake(&version) {return Ok(ExpectedKey::Unresolved(wake));}
-        if version.resolved().is_some() {Ok(ExpectedKey::Ready(version))}else {Err(GpuRasterError::NotReady)}
-    }
-    fn packing_wake(&self,version:&ContentVersion)->Option<PackingWake> {
-        let wake=self.name_wake.as_ref()?;
-        version.register_waker(wake).then(||PackingWake(version.clone()))
-    }
-    pub(super) fn matches(&self,recorded:&ContentVersion,expected:&ExpectedKey)->Option<bool> {
-        if let Some(matches)=recorded.matches(expected.version()) {return Some(matches);}
-        if matches!(expected,ExpectedKey::Unresolved(_)) || self.packing_wake(recorded).is_some() {None}
-        else {recorded.matches(expected.version()).or(Some(false))}
+        Ok(ContentVersion::derive(context.0,&[version]))
     }
     pub(super) fn scene(&self)->SceneView<'_> {self.snapshot.scene.view()}
     pub(super) fn authored_revision(&self,node:&graph::Node)->Result<ContentStamp,GpuRasterError> {Ok(self.authored_version(node)?.authored())}

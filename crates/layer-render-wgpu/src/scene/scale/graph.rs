@@ -467,9 +467,6 @@ impl Evaluator<'_> {
             self.unit.reads.push(image.clone());
             return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
         }
-        if !self.cache.pages.lock().unwrap().coverage(&key,region,required_input_level).needs(region,presented) {
-            return Err(GpuRasterError::NotReady);
-        }
         let reduction=self.cache.pages.lock().unwrap().reduction(&key,required_input_level,self.class)
             .map(|(inputs,accuracy)|(inputs,if exact_at_view {pages::Accuracy::Display}else {accuracy}))
             .filter(|(_,accuracy)|*accuracy==pages::Accuracy::Exact || presented==pages::Accuracy::Display);

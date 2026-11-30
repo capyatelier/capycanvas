@@ -16,16 +16,15 @@ impl Outstanding {
 pub(crate) enum Allowance { Fresh, Spent }
 
 #[derive(Clone)]
-pub(crate) enum Producer { Compile(Arc<compile::Needs>), Texture(AssetId), Name(layer_core::raster::ContentVersion), Declaration(u64), Gpu(submission::Submission), Decode(Arc<[crate::object_image_mips::DecodeKey]>), Class(Input) }
+pub(crate) enum Producer { Compile(Arc<compile::Needs>), Texture(AssetId), Declaration(u64), Gpu(submission::Submission), Decode(Arc<[crate::object_image_mips::DecodeKey]>), Class(Input) }
 impl Producer {
     fn input(&self) -> Input {
-        match self { Self::Compile(_) | Self::Texture(_) => Input::Compile, Self::Name(_) | Self::Declaration(_) => Input::Name, Self::Gpu(_) => Input::Gpu, Self::Decode(_) => Input::Decode, Self::Class(input) => *input }
+        match self { Self::Compile(_) | Self::Texture(_) => Input::Compile, Self::Declaration(_) => Input::Name, Self::Gpu(_) => Input::Gpu, Self::Decode(_) => Input::Decode, Self::Class(input) => *input }
     }
     fn pending(&self, r: &WgpuRasterizer) -> bool {
         match self {
             Self::Compile(needs) => !needs.ready() && r.compilation.check().is_ok(),
             Self::Texture(id) => r.texture_pending(id),
-            Self::Name(name) => name.resolved().is_none(),
             Self::Declaration(published) => r.raster_declarations() == *published,
             Self::Gpu(submission) => {
                 if let Some(wake) = &r.preparation_wake { r.device.on_next_completion(wake); }
@@ -41,7 +40,6 @@ impl PartialEq for Producer {
         match (self, other) {
             (Self::Compile(first), Self::Compile(second)) => Arc::ptr_eq(first, second),
             (Self::Texture(first), Self::Texture(second)) => first == second,
-            (Self::Name(first), Self::Name(second)) => first.identity() == second.identity(),
             (Self::Declaration(first), Self::Declaration(second)) => first == second,
             (Self::Gpu(first), Self::Gpu(second)) => first.same(second),
             (Self::Decode(first), Self::Decode(second)) => Arc::ptr_eq(first, second),
@@ -89,7 +87,7 @@ impl UnitWait {
     pub(crate) fn pending(error: &GpuRasterError, producer: Producer) -> Self {
         match error { GpuRasterError::Waiting(waiting) => Self::parked(waiting.need().clone(), Allowance::Fresh), _ => Self::input(producer) }
     }
-    pub(crate) fn naming(&self) -> bool { matches!(self, Self::Input(Producer::Name(_) | Producer::Declaration(_), _)) }
+    pub(crate) fn naming(&self) -> bool { matches!(self, Self::Input(Producer::Declaration(_), _)) }
     pub(crate) fn refusing(&self) -> bool { matches!(self, Self::Reclaim(..) | Self::Parked(_) | Self::End(_)) }
     pub(crate) fn need(&self) -> Option<&crate::residency::Blocked> { match self { Self::Reclaim(need, _) | Self::Parked(need) => Some(need), _ => None } }
     pub(crate) fn ended(&self) -> Option<GpuRasterError> {
@@ -184,8 +182,7 @@ impl WgpuRasterizer {
                 gated(retouch.pending()).map(|state| if retouch.compiled() { state } else { Blocked(Input::Compile) })))),
             ("navigator", self.navigator.outstanding(self).map(|state| match objects { Some(Blocked(input)) => Blocked(input), _ => state })),
             ("floor", crate::scene::scale::Floor::demand(self)),
-            ("canonical names", (self.navigator.waiting_for_name()
-                || self.scale_display.as_ref().is_some_and(|cache| cache.waiting_for_name(self))).then_some(Blocked(Input::Name))),
+            ("raster names", self.scale_display.as_ref().is_some_and(|cache| cache.waiting_for_name(self)).then_some(Blocked(Input::Name))),
             ("transform sources", self.transform_preview.as_ref().and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self))),
             ("transform standby", self.moving_pixels.as_ref().filter(|_| self.transform_preview.is_none())
                 .and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self))),

@@ -249,7 +249,7 @@ impl Cache {
             Some(shown) if shown.submission.discarded()=>false,
             Some(shown) if shown.exact && !cell.queued=>cell.current && shown.recorded.as_ref().is_some_and(|recorded| {
                 recorded.key.level==self.plan.level && recorded.written.intersect(area)==area
-                    && recorded.matches(frame,self.required_input_level())==Some(true)
+                    && recorded.matches(frame,self.required_input_level())
             }),
             Some(shown)=>cell.pending() && (!shown.exact || !cell.current),
             None=>cell.queued && cell.pending(),
@@ -276,7 +276,7 @@ impl Cache {
         let level=self.required_input_level();
         cells.cells.iter().zip(coordinates(self.plan.bounds,self.plan.level))
             .filter(|(cell,_)|!cell.derived && cell.current && !cell.queued
-                && cell.shown.as_ref().and_then(|shown|shown.recorded.as_ref()).is_some_and(|recorded|recorded.matches(&frame,level)==Some(false)))
+                && cell.shown.as_ref().and_then(|shown|shown.recorded.as_ref()).is_some_and(|recorded|!recorded.matches(&frame,level)))
             .map(|(_,coordinate)|coordinate).collect()
     }
     #[cfg(test)]
@@ -295,7 +295,7 @@ impl Cache {
             let cell=&cells.cells[index];
             cell.current && cell.written() && cell.shown.as_ref().is_some_and(|shown| {
                 !shown.submission.discarded() && match &shown.recorded {
-                    Some(recorded)=>recorded.key.level==level && recorded.matches(frame,self.required_input_level())!=Some(false),
+                    Some(recorded)=>recorded.key.level==level && recorded.matches(frame,self.required_input_level()),
                     None=>self.gesture.is_some() && (!shown.exact || self.contact_proves(shown.witness.as_ref())),
                 }
             })
@@ -394,6 +394,7 @@ impl std::ops::Deref for PageSet {
 }
 impl PageSet {
     fn new(level:u32)->Self {Self {level,entries:Default::default()}}
+    pub(super) fn covers(&self,area:PixelRect)->bool {coordinates(area,self.level).all(|coordinate|self.contains(&coordinate))}
     #[cfg(test)]
     pub(super) fn regions(&self,area:PixelRect)->Vec<PixelRect> {
         let side=1<<self.level;
@@ -402,33 +403,25 @@ impl PageSet {
             region.min_x()*side,region.min_y()*side,region.max_x()*side,region.max_y()*side).intersect(area)).collect()
     }
 }
+#[cfg(test)]
 #[derive(Clone,Default)]
 pub(in crate::scene) struct Coverage {
     pub written:PageSet,
     pub matching:PageSet,
     pub exact:PageSet,
-    pending:PageSet,
 }
+#[cfg(test)]
 impl Coverage {
-    pub(super) fn new(level:u32)->Self {Self {written:PageSet::new(level),matching:PageSet::new(level),exact:PageSet::new(level),pending:PageSet::new(level)}}
-    pub fn covers(pages:&PageSet,area:PixelRect)->bool {coordinates(area,pages.level).all(|coordinate|pages.contains(&coordinate))}
-    #[cfg(test)]
+    pub(super) fn new(level:u32)->Self {Self {written:PageSet::new(level),matching:PageSet::new(level),exact:PageSet::new(level)}}
     pub fn ready(&self,area:PixelRect,accuracy:Accuracy)->bool {
         coordinates(area,self.matching.level).all(|coordinate|self.matching.contains(&coordinate) && (accuracy==Accuracy::Display || self.exact.contains(&coordinate)))
     }
-    fn include(&mut self,coordinate:[u32;2],matches:Option<bool>,exact:bool) {
-        match matches {
-            Some(true)=>{self.matching.entries.insert(coordinate);if exact {self.exact.entries.insert(coordinate);}},
-            None=>{self.pending.entries.insert(coordinate);},Some(false)=>{}
-        }
-    }
-    pub fn needs(&self,area:PixelRect,accuracy:Accuracy)->bool {
-        coordinates(area,self.matching.level).any(|coordinate|!self.pending.contains(&coordinate)
-            && (!self.matching.contains(&coordinate) || accuracy==Accuracy::Exact && !self.exact.contains(&coordinate)))
+    fn include(&mut self,coordinate:[u32;2],matches:bool,exact:bool) {
+        if matches {self.matching.entries.insert(coordinate);if exact {self.exact.entries.insert(coordinate);}}
     }
 }
 fn materialize(frame:&SignatureFrame,key:&Key,region:PixelRect,input_level:u32)->Result<Recorded,GpuRasterError> {
-    let version=frame.expected_key(key,region,input_level)?.into_version();let authored=frame.authored_revision(&key.expression)?;
+    let version=frame.expected_key(key,region,input_level)?;let authored=frame.authored_revision(&key.expression)?;
     Ok(Recorded {key:key.clone(),region,written:region,input_level,version,authored})
 }
 #[derive(Clone)]
@@ -445,23 +438,22 @@ impl Recorded {
         let written=self.written.intersect(area);
         (!written.is_empty()).then(||Self {written,..self.clone()})
     }
-    fn matches(&self,frame:&SignatureFrame,required_input_level:u32)->Option<bool> {self.matches_as(frame,&self.key.expression,required_input_level)}
-    fn matches_as(&self,frame:&SignatureFrame,expression:&graph::Node,required_input_level:u32)->Option<bool> {
-        if self.input_level>required_input_level {return Some(false);}
+    fn matches(&self,frame:&SignatureFrame,required_input_level:u32)->bool {self.matches_as(frame,&self.key.expression,required_input_level)}
+    fn matches_as(&self,frame:&SignatureFrame,expression:&graph::Node,required_input_level:u32)->bool {
+        if self.input_level>required_input_level {return false;}
         let key=Key {expression:expression.clone(),..self.key.clone()};
-        let expected=match frame.expected_key(&key,self.region,self.input_level) {Ok(expected)=>expected,Err(_)=>return Some(false)};
-        if self.version.authored()!=expected.version().authored() {return Some(false);}
-        frame.matches(&self.version,&expected)
+        frame.expected_key(&key,self.region,self.input_level)
+            .is_ok_and(|expected|self.version.authored()==expected.authored() && self.version.matches(&expected)==Some(true))
     }
 }
-fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32)->Option<bool> {
-    let mut missing=vec![area];let mut pending=false;
+fn recorded_matches(records:&[Recorded],frame:&SignatureFrame,area:PixelRect,required_input_level:u32)->bool {
+    let mut missing=vec![area];
     for recorded in records {
         if recorded.written.intersect(area).is_empty() {continue;}
-        match recorded.matches(frame,required_input_level) {Some(false)=>return Some(false),None=>pending=true,Some(true)=>{}}
+        if !recorded.matches(frame,required_input_level) {return false;}
         missing=missing.into_iter().flat_map(|part|part.subtract(recorded.written)).filter(|part|!part.is_empty()).collect();
     }
-    if !missing.is_empty() {Some(false)}else {(!pending).then_some(true)}
+    missing.is_empty()
 }
 fn authored_matches(records:&[Recorded],frame:&SignatureFrame,authored:layer_core::raster::ContentStamp,area:PixelRect)->bool {
     let mut missing=vec![area];
@@ -470,20 +462,18 @@ fn authored_matches(records:&[Recorded],frame:&SignatureFrame,authored:layer_cor
         if recorded.authored!=authored {
             if frame.authored_revision(&recorded.key.expression).ok()!=Some(authored) {return false;}
             let Ok(expected)=frame.expected_key(&recorded.key,recorded.region,recorded.input_level) else {return false;};
-            if recorded.version.authored()!=expected.version().authored() {return false;}
+            if recorded.version.authored()!=expected.authored() {return false;}
         }
         missing=missing.into_iter().flat_map(|part|part.subtract(recorded.written)).filter(|part|!part.is_empty()).collect();
     }
     missing.is_empty()
 }
-fn publication_matches(frame:&SignatureFrame,key:&Key,area:PixelRect,input_level:u32,held:Option<(layer_core::raster::ContentStamp,&[Recorded])>)->Option<bool> {
-    let Ok(authored)=frame.authored_revision(&key.expression) else {return Some(false);};
+fn publication_matches(frame:&SignatureFrame,key:&Key,area:PixelRect,input_level:u32,held:Option<(layer_core::raster::ContentStamp,&[Recorded])>)->bool {
+    let Ok(authored)=frame.authored_revision(&key.expression) else {return false;};
     match held {
-        Some((previous,records)) if previous==authored=> {
-            if records.iter().any(|record|record.key.level>key.level && !record.written.intersect(area).is_empty()) {return Some(false);}
-            recorded_matches(records,frame,area,input_level)
-        },
-        _=>Some(false),
+        Some((previous,records)) if previous==authored=>
+            !records.iter().any(|record|record.key.level>key.level && !record.written.intersect(area).is_empty()) && recorded_matches(records,frame,area,input_level),
+        _=>false,
     }
 }
 #[derive(Clone)]
@@ -515,6 +505,7 @@ impl WrittenCoverage {
         }
     }
     fn valid(&self,coordinate:&[u32;2])->bool {self.written.contains(coordinate) && self.submissions.get(coordinate).is_none_or(|submission|!submission.discarded())}
+    #[cfg(test)]
     fn valid_written(&self)->impl Iterator<Item=&[u32;2]> {self.written.iter().filter(|coordinate|self.valid(coordinate))}
     fn covers(&self,area:PixelRect)->bool {coordinates(area,self.written.level).all(|coordinate|self.valid(&coordinate))}
 }
@@ -551,15 +542,13 @@ impl Page {
     fn hold(&mut self,tier:&Arc<crate::residency::Tier>)->Held {Held {image:self.image.clone(),pin:self.pin(tier),written_at:self.written_at}}
     fn pinned(&self)->bool {self.pin.strong_count()!=0}
     fn unwanted(&self)->bool {self.coverage.written.is_empty() && !self.pinned()}
-    fn matches(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->Option<bool> {
-        if area.intersect(self.image.plan.bounds)!=area || !self.coverage.covers(area) {return Some(false);}
-        let Some(frame)=frame else {return Some(false);};let mut pending=false;
-        for coordinate in coordinates(area,self.coverage.written.level) {
+    fn matches(&self,frame:Option<&SignatureFrame>,area:PixelRect,required_input_level:u32)->bool {
+        if area.intersect(self.image.plan.bounds)!=area || !self.coverage.covers(area) {return false;}
+        let Some(frame)=frame else {return false;};
+        coordinates(area,self.coverage.written.level).all(|coordinate| {
             let cell=bounds(coordinate,self.coverage.written.level,self.image.plan.extent).intersect(area);
-            let Some(recorded)=self.versions.get(&coordinate).filter(|recorded|recorded.written.intersect(cell)==cell) else {return Some(false);};
-            match recorded.matches(frame,required_input_level) {Some(false)=>return Some(false),None=>pending=true,Some(true)=>{}}
-        }
-        (!pending).then_some(true)
+            self.versions.get(&coordinate).filter(|recorded|recorded.written.intersect(cell)==cell).is_some_and(|recorded|recorded.matches(frame,required_input_level))
+        })
     }
 }
 struct Inputs {
@@ -613,6 +602,7 @@ impl Index {
         if columns.is_empty() {self.allocated-=tree_entry_bytes::<(u32,Columns)>();levels.remove(&key.level);}
         if levels.is_empty() {self.owners.remove(&owner);}
     }
+    #[cfg(test)]
     fn overlapping<'a>(&'a self,key:&Key,area:PixelRect,levels:std::ops::RangeInclusive<u32>)->impl Iterator<Item=&'a Key>+'a {
         self.owners.get(&(key.source,key.extent)).into_iter().flat_map(move|owned|owned.range(levels.clone()))
             .flat_map(move|(level,columns)| {
@@ -815,23 +805,21 @@ impl Store {
     }
     pub(super) fn superseded(&self,key:&Key,view:&wgpu::TextureView,region:PixelRect,input_level:u32)->Option<(&SignatureFrame,bool)> {
         let (page,previous)=(self.pages.get(key)?,self.previous.as_deref()?);
-        (page.image.view==*view && page.matches(Some(previous),region,input_level)==Some(true)).then(||(previous,Coverage::covers(&page.coverage.exact,region)))
+        (page.image.view==*view && page.matches(Some(previous),region,input_level)).then(||(previous,page.coverage.exact.covers(region)))
     }
     pub(in crate::scene) fn advance_epoch(&mut self) {self.victims.epoch+=1;}
     fn capture(&self,key:&Key,region:PixelRect,input_level:u32)->Result<Accepted,GpuRasterError> {
         let frame=self.expected.as_ref().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?.clone();
         Ok(Accepted {recorded:materialize(&frame,key,region,input_level)?,frame})
     }
-    pub(super) fn accept_version(&mut self,interest:&Interest)->Result<Option<Accepted>,GpuRasterError> {
+    pub(super) fn accept_version(&mut self,interest:&Interest)->Result<Accepted,GpuRasterError> {
         let Interest {key,region,input_level,..}=interest;let (region,input_level)=(*region,*input_level);
         let frame=self.expected.as_ref().ok_or(GpuRasterError::Invariant("signature frame is missing or inconsistent"))?;
         if let Some(inputs)=self.inputs.get_mut(key) {
-            inputs.retain(|input|!input.at(region,input_level) || input.accepted.recorded.matches(frame,input_level)!=Some(false));
-            if let Some(input)=inputs.iter().find(|input|input.at(region,input_level)) {
-                return Ok(input.accepted.recorded.matches(frame,input_level).map(|_|input.accepted.clone()));
-            }
+            inputs.retain(|input|!input.at(region,input_level) || input.accepted.recorded.matches(frame,input_level));
+            if let Some(input)=inputs.iter().find(|input|input.at(region,input_level)) {return Ok(input.accepted.clone());}
         }
-        self.capture(key,region,input_level).map(Some)
+        self.capture(key,region,input_level)
     }
     pub(super) fn prepare_write(&self,key:Key,region:PixelRect,accuracy:Accuracy,input_level:u32)->Result<Write,GpuRasterError> {
         #[cfg(test)]
@@ -850,21 +838,24 @@ impl Store {
         if let Some(page)=self.pages.get_mut(key) {for coordinate in coordinates(region,page.coverage.written.level) {page.versions.remove(&coordinate);}}
     }
     pub(super) fn materialize_source(&mut self,key:&Key,region:PixelRect,input_level:u32,frame:&SignatureFrame) {
-        let Some(page)=self.pages.get_mut(key).filter(|page|Coverage::covers(&page.coverage.written,region)) else {return;};
+        let Some(page)=self.pages.get_mut(key).filter(|page|page.coverage.written.covers(region)) else {return;};
         let Some(coordinate)=coordinates(region,page.coverage.written.level).next() else {return;};
         if let Ok(recorded)=materialize(frame,key,region,input_level) {page.versions.insert(coordinate,recorded);}
     }
+    #[cfg(test)]
     pub(super) fn coverage(&self,key:&Key,area:PixelRect,required_input_level:u32)->Coverage {
         let mut coverage=Coverage::new(key.level);
         coverage.written=self.written(key,area);
         self.include_matching(key,area,required_input_level,&mut coverage);
         coverage
     }
+    #[cfg(test)]
     fn present<'a>(&'a self,key:&'a Key,area:PixelRect,levels:std::ops::RangeInclusive<u32>)->impl Iterator<Item=(&'a Key,&'a Page)>+'a {
         self.index.overlapping(key,area,levels).map(|candidate|(candidate,&self.pages[candidate])).filter(move|(candidate,page)|candidate.source==key.source && candidate.extent==key.extent
             && !candidate.plan().bounds.intersect(area).is_empty()
             && (!page.optional || candidate.expression==key.expression))
     }
+    #[cfg(test)]
     fn include_matching(&self,key:&Key,area:PixelRect,required_input_level:u32,coverage:&mut Coverage) {
         for (candidate,page) in self.present(key,area,key.level..=key.level) {
             if candidate.expression!=key.expression || candidate.color!=key.color || candidate.blend_space!=key.blend_space
@@ -872,10 +863,11 @@ impl Store {
             for coordinate in coordinates(candidate.plan().bounds.intersect(area),coverage.matching.level) {
                 let region=bounds(coordinate,coverage.matching.level,key.extent).intersect(area);
                 coverage.include(coordinate,page.matches(self.expected.as_deref(),region,required_input_level),
-                    Coverage::covers(&page.coverage.exact,region));
+                    page.coverage.exact.covers(region));
             }
         }
     }
+    #[cfg(test)]
     pub(super) fn written(&self,key:&Key,area:PixelRect)->PageSet {
         let mut written:Vec<_>=(0..=display_mips::MAX_LEVEL).map(PageSet::new).collect();
         for (candidate,page) in self.present(key,area,0..=display_mips::MAX_LEVEL) {
@@ -897,7 +889,7 @@ impl Store {
     }
     pub(super) fn evaluated_from(&self,view:&wgpu::TextureView,bounds:PixelRect,frame:&SignatureFrame,required_input_level:u32)->Option<BTreeSet<[u32;2]>> {
         let page=self.pages.values().find(|page|page.image.view==*view)?;
-        Some(page_coordinates(bounds).filter(|coordinate|page.matches(Some(frame),page_rect(*coordinate).intersect(bounds),required_input_level)==Some(true)).collect())
+        Some(page_coordinates(bounds).filter(|coordinate|page.matches(Some(frame),page_rect(*coordinate).intersect(bounds),required_input_level)).collect())
     }
     pub(super) fn set_optional(&mut self,key:&Key) {let page=self.pages.get_mut(key).unwrap();page.set_optional(true);self.victims.touch(page);self.victims.compact(&self.pages);self.touch(key);}
     pub(super) fn set_optional_content(&mut self,expression:&graph::Node) {
@@ -945,7 +937,7 @@ impl Store {
     pub(super) fn touch_siblings(&mut self,siblings:&[(Key,PixelRect)],required_input_level:u32,class:Class,visible:bool) {
         let mut changed=false;
         for (key,area) in siblings {
-            if self.pages.get(key).is_none_or(|page|page.matches(self.expected.as_deref(),*area,required_input_level)!=Some(true)) {continue;}
+            if self.pages.get(key).is_none_or(|page|!page.matches(self.expected.as_deref(),*area,required_input_level)) {continue;}
             if visible {self.set_visible(key);}
             if let Some(page)=self.pages.get_mut(key) {self.victims.used(&mut self.clock,page,class);changed=true;}
         }
@@ -955,7 +947,7 @@ impl Store {
         let expected=self.expected.as_deref();
         let mut spare=self.pages.iter()
             .filter(|(key,page)|page.optional && !page.pinned()
-                && !siblings.iter().any(|(sibling,area)|sibling==*key && page.matches(expected,*area,required_input_level)==Some(true)))
+                && !siblings.iter().any(|(sibling,area)|sibling==*key && page.matches(expected,*area,required_input_level)))
             .map(|(key,page)|(rank(page),key.clone())).collect::<Vec<_>>();
         spare.sort_by(|a,b|a.0.cmp(&b.0));
         let (mut recycled,mut covered)=(Vec::new(),0);
@@ -984,18 +976,18 @@ impl Store {
     }
     pub(super) fn has(&self,key:&Key,area:PixelRect,accuracy:Accuracy,required_input_level:u32)->bool {
         let exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};
-        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|Coverage::covers(&page.coverage.exact,area)) {&exact}else{key};
-        self.pages.get(key).is_some_and(|page|page.matches(self.expected.as_deref(),area,required_input_level)==Some(true)
-            && (accuracy==Accuracy::Display || Coverage::covers(&page.coverage.exact,area)))
+        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area)) {&exact}else{key};
+        self.pages.get(key).is_some_and(|page|page.matches(self.expected.as_deref(),area,required_input_level)
+            && (accuracy==Accuracy::Display || page.coverage.exact.covers(area)))
     }
     pub(super) fn get(&mut self,key:&Key,area:PixelRect,accuracy:Accuracy,required_input_level:u32,class:Class)->Option<Held> {
         #[cfg(test)]
         crate::test_support::PassCounts {store_gets:1,..Default::default()}.record();
         let exact=Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()};
-        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|Coverage::covers(&page.coverage.exact,area)) {&exact}else{key};
+        let key=if accuracy==Accuracy::Exact && !self.pages.get(key).is_some_and(|page|page.coverage.exact.covers(area)) {&exact}else{key};
         let page=self.pages.get_mut(key)?;
-        if page.matches(self.expected.as_deref(),area,required_input_level)!=Some(true)
-            || accuracy==Accuracy::Exact && !Coverage::covers(&page.coverage.exact,area) {return None;}
+        if !page.matches(self.expected.as_deref(),area,required_input_level)
+            || accuracy==Accuracy::Exact && !page.coverage.exact.covers(area) {return None;}
         self.victims.used(&mut self.clock,page,class);let held=page.hold(&self.pinned);self.victims.compact(&self.pages);Some(held)
     }
     fn presented(&mut self,key:&Key,area:PixelRect,class:Class)->Option<Held> {
@@ -1022,7 +1014,7 @@ impl Store {
     }
     pub(super) fn streaming(&mut self,interest:&Interest)->Result<Option<Accepted>,GpuRasterError> {
         if !self.accepted(&interest.key,interest.region,interest.input_level) {return Ok(None);}
-        let Some(held)=self.accept_version(interest)? else {return Ok(None);};
+        let held=self.accept_version(interest)?;
         Ok(self.held_mut(&held).ok().filter(|input|input.stream.pending()).map(|_|held))
     }
     pub(super) fn selects(&mut self,accepted:&Accepted,selection:&super::sources::Selection)->bool {self.held_mut(accepted).is_ok_and(|held|held.stream.selects(selection))}
@@ -1034,7 +1026,7 @@ impl Store {
     pub(super) fn take_stream(&mut self,accepted:&Accepted)->Result<super::sources::Stream,GpuRasterError> {Ok(std::mem::take(&mut self.held_mut(accepted)?.stream))}
     pub(super) fn hold_stream(&mut self,accepted:&Accepted,stream:super::sources::Stream)->Result<(),GpuRasterError> {self.held_mut(accepted)?.stream=stream;Ok(())}
     pub(super) fn holds(&self,accepted:&Accepted,native:&crate::scene::sources::Inputs,areas:&[(Key,PixelRect)])->bool {
-        self.expected.as_ref().is_some_and(|frame|accepted.recorded.matches(frame,accepted.input_level())==Some(true)) && self.inputs.get(accepted.key()).is_some_and(|inputs|inputs.iter().any(|held|
+        self.expected.as_ref().is_some_and(|frame|accepted.recorded.matches(frame,accepted.input_level())) && self.inputs.get(accepted.key()).is_some_and(|inputs|inputs.iter().any(|held|
             held.at(accepted.region(),accepted.input_level()) && held.accepted.recorded.version.identity()==accepted.recorded.version.identity()
             && held.sources.unit()==Some(accepted.input_unit()) && held.sources.contains(native) && held.pages.len()==areas.len()
             && areas.iter().all(|(key,area)|held.pages.iter().any(|(held,region,_)|held==key && region==area))))
@@ -1067,7 +1059,7 @@ impl Store {
     pub(super) fn accept(&mut self,interest:&Interest,images:Vec<(Key,PixelRect,Held)>,accepted:Accepted)->Result<(),GpuRasterError> {
         let Interest {key,region,evaluation,input_level}=interest;let (region,evaluation)=(*region,*evaluation);
         debug_assert!(accepted.recorded.key==*key && accepted.recorded.region==region && accepted.recorded.input_level==*input_level);
-        if self.expected.as_ref().is_none_or(|frame|accepted.recorded.matches(frame,accepted.recorded.input_level)==Some(false)) {return Err(GpuRasterError::Invariant("signature frame is missing or inconsistent"));}
+        if self.expected.as_ref().is_none_or(|frame|!accepted.recorded.matches(frame,accepted.recorded.input_level)) {return Err(GpuRasterError::Invariant("signature frame is missing or inconsistent"));}
         let inputs=self.inputs.entry(key.clone()).or_default();
         if let Some(held)=inputs.iter_mut().find(|held|held.at(region,*input_level)) {held.pages=images;debug_assert_eq!(held.accepted.recorded.version.identity(),accepted.recorded.version.identity());}
         else {let pin=self.pages.get_mut(key).map(|page|page.pin(&self.pinned));inputs.push(Inputs {region,evaluation,pages:images,sources:Default::default(),accepted,pin,stream:Default::default()});}
@@ -1107,7 +1099,7 @@ impl Store {
         let expected=self.expected.clone();
         for inputs in self.inputs.values_mut() {
             inputs.retain(|input| {
-                let matches=expected.as_ref().is_some_and(|frame|input.accepted.recorded.matches(frame,input.accepted.recorded.input_level)!=Some(false));
+                let matches=expected.as_ref().is_some_and(|frame|input.accepted.recorded.matches(frame,input.accepted.recorded.input_level));
                 let interest=input.interest();
                 let retained=matches && windows.iter().any(|wanted|wanted.contains(&interest));
                 debug_assert!(retained || !matches || expected.as_ref().is_none_or(|frame|!Arc::ptr_eq(frame,&input.accepted.frame)),
@@ -1173,7 +1165,7 @@ impl Store {
         page.versions.remove(&coordinate);
         if let Some(Accepted {recorded,..})=accepted {
             assert!(recorded.key==key && recorded.region==area);
-            debug_assert!(self.expected.as_ref().is_some_and(|frame|recorded.matches(frame,recorded.input_level)==Some(true)),"a committed unit matches its frame");
+            debug_assert!(self.expected.as_ref().is_some_and(|frame|recorded.matches(frame,recorded.input_level)),"a committed unit matches its frame");
             let before=page.versions.capacity();page.versions.insert(coordinate,recorded);
             self.version_slots+=(page.versions.capacity()-before) as u64;
         }
@@ -1227,8 +1219,7 @@ impl Store {
         for (window,victim) in pinned {self.victims.windows.entry(window).or_default().heap.push(victim);}
     }
     pub(super) fn refinement_frontier(&mut self,key:&Key,pages:&mut Vec<Key>) {
-        if self.get(key,key.plan().bounds,Accuracy::Exact,0,Class::Refinement).is_some()
-            || self.pages.get(key).is_some_and(|page|page.matches(self.expected.as_deref(),key.plan().bounds,0).is_none()) {return;}
+        if self.get(key,key.plan().bounds,Accuracy::Exact,0,Class::Refinement).is_some() {return;}
         if !pages.contains(key) {pages.push(key.clone());}
     }
     pub(super) fn reduction(&mut self,key:&Key,required_input_level:u32,class:Class)->Option<(Vec<(Key,Held)>,Accuracy)> {
@@ -1242,8 +1233,8 @@ impl Store {
                 else if let Some(image)=self.presented(&child,area,class) {(image,child)}
                 else {(self.presented(&full,area,class)?,full)};
             let coverage=&self.pages[&selected].coverage;
-            if !Coverage::covers(&coverage.exact,area) {accuracy=Accuracy::Display;}
-            if self.pages[&selected].matches(self.expected.as_deref(),area,required_input_level)!=Some(true) {return None;}
+            if !coverage.exact.covers(area) {accuracy=Accuracy::Display;}
+            if !self.pages[&selected].matches(self.expected.as_deref(),area,required_input_level) {return None;}
             images.push((selected,image));
         }
         (!images.is_empty()).then_some((images,accuracy))
@@ -1258,7 +1249,7 @@ fn fixture_store(packet:FramePacket<'_>)->Store {
 #[cfg(test)]
 pub(super) fn accept_fixture_inputs(store:&mut Store,key:&Key,region:PixelRect,evaluation:Evaluation,images:Vec<(Key,PixelRect,Held)>,input_level:u32) {
     let interest=Interest::new(key.clone(),evaluation,region,input_level);
-    let accepted=store.accept_version(&interest).unwrap().unwrap();
+    let accepted=store.accept_version(&interest).unwrap();
     store.accept(&interest,images,accepted).unwrap();
     let handle=store.fixture_handle(key,region,input_level);
     let held=store.inputs.get_mut(key).unwrap().iter_mut().find(|held|held.at(region,input_level)).unwrap();
@@ -1268,7 +1259,7 @@ pub(super) fn accept_fixture_inputs(store:&mut Store,key:&Key,region:PixelRect,e
 pub(super) fn hold_fixture_inputs(store:&mut Store,key:&Key,region:PixelRect,evaluation:Evaluation,sources:crate::scene::sources::AcceptedInputs,input_level:u32) {
     if !store.inputs.get(key).is_some_and(|inputs|inputs.iter().any(|held|held.at(region,input_level))) {
         let interest=Interest::new(key.clone(),evaluation,region,input_level);
-        let accepted=store.accept_version(&interest).unwrap().unwrap();
+        let accepted=store.accept_version(&interest).unwrap();
         store.accept(&interest,Vec::new(),accepted).unwrap();
     }
     let handle=store.fixture_handle(key,region,input_level);
@@ -1282,6 +1273,11 @@ pub(super) fn evict_composite_pages_where(cache:&Cache,areas:&[PixelRect],evicte
     let keys=store.retained_pages().into_iter().filter(|page|page.key.source.is_none() && evicted(&page.key)
         && areas.iter().any(|area|!page.key.plan().bounds.intersect(*area).is_empty())).map(|page|page.key).collect::<Vec<_>>();
     for key in keys {store.remove(&key);}
+}
+#[cfg(test)]
+pub(super) fn unproven_exact_page(cache:&Cache,key:&Key) {
+    let mut store=cache.pages.lock().unwrap();let page=store.pages.get_mut(key).unwrap();
+    page.versions.clear();page.coverage.exact=page.coverage.written.clone();
 }
 
 #[cfg(test)]
@@ -1557,7 +1553,7 @@ mod tests {
         let bounds=PixelRect::full([2*PAGE_SIZE,PAGE_SIZE]);
         fn written(coverage:&mut Coverage,area:PixelRect,accuracy:Accuracy) {
             for coordinate in coordinates(area,coverage.written.level) {
-                coverage.written.entries.insert(coordinate);coverage.include(coordinate,Some(true),accuracy==Accuracy::Exact);
+                coverage.written.entries.insert(coordinate);coverage.include(coordinate,true,accuracy==Accuracy::Exact);
             }
         }
         let mut fine=Coverage::new(0);
@@ -1574,7 +1570,7 @@ mod tests {
         written(&mut fine,PixelRect::new(PAGE_SIZE,0,2*PAGE_SIZE,PAGE_SIZE),Accuracy::Exact);
         assert!(fine.ready(bounds,Accuracy::Exact));
         assert!(fine.matching.entries.remove(&[0,0]));
-        assert!(Coverage::covers(&fine.written,bounds));
+        assert!(fine.written.covers(bounds));
         assert!(!fine.ready(bounds,Accuracy::Display));
         assert!(!fine.ready(bounds,Accuracy::Exact));
     }
@@ -1804,23 +1800,22 @@ impl RegionRecords {
 impl Cache {
     pub(super) fn required_input_level(&self)->u32 {if self.evaluation==Evaluation::Native {0}else {self.plan.level}}
     pub(crate) fn waiting_for_name(&self,r:&WgpuRasterizer)->bool {
-        self.waiting_cells(r) || self.presented_matches_expected().is_none()
-            || self.overview.as_ref().is_some_and(|overview|overview.waiting_for_name(r))
+        self.waiting_cells(r) || self.overview.as_ref().is_some_and(|overview|overview.waiting_for_name(r))
     }
-    pub(super) fn presented_matches_expected(&self)->Option<bool> {
-        if self.gesture.is_some() {return Some(self.cells.lock().unwrap().cells.iter().all(|cell|cell.derived || !cell.queued));}
-        let Some(frame)=self.pages.lock().unwrap().expected().cloned() else {return Some(false);};
+    pub(super) fn presented_matches_expected(&self)->bool {
+        if self.gesture.is_some() {return self.cells.lock().unwrap().cells.iter().all(|cell|cell.derived || !cell.queued);}
+        let Some(frame)=self.pages.lock().unwrap().expected().cloned() else {return false;};
         self.presents(&frame)
     }
-    fn presents(&self,frame:&Arc<SignatureFrame>)->Option<bool> {
-        let Some(expression)=self.graph.content.as_ref().or(self.graph.root.as_ref()) else {return Some(false);};
+    fn presents(&self,frame:&Arc<SignatureFrame>)->bool {
+        let Some(expression)=self.graph.content.as_ref().or(self.graph.root.as_ref()) else {return false;};
         let key=self.page_key(expression.clone(),self.plan.bounds);
-        if let Some(matches)=self.pixels.committed_root().and_then(|root|root.current_at(frame,&key)) {return Some(matches);}
+        if let Some(matches)=self.pixels.committed_root().and_then(|root|root.current_at(frame,&key)) {return matches;}
         let held=self.pixels.committed_root().and_then(|root|root.authored.map(|authored|(authored,root.versions.as_slice())));
         publication_matches(frame,&key,self.plan.bounds,self.required_input_level(),held)
     }
     pub(super) fn hold_current(&mut self,frame:&Arc<SignatureFrame>) {
-        if self.presents(frame)==Some(true) {self.pixels.hold_current(frame);}
+        if self.presents(frame) {self.pixels.hold_current(frame);}
     }
     pub(super) fn page_key(&self, expression: graph::Node, region: PixelRect) -> Key {
         let span=PAGE_SIZE<<self.plan.level;
@@ -1892,13 +1887,12 @@ impl Cache {
             let hold=(!region.intersect(visible).is_empty()).then_some(index);
             let key=Key {coordinate,..template.clone()};
             let expected=frame.expected_key(&key,region,input_level);
-            if let Ok(expected)=&expected {cells.cells[index].select(expected.version());}
+            if let Ok(expected)=&expected {cells.cells[index].select(expected);}
             if cells.cells[index].refused(r) {selection.held=selection.held.or(hold);continue;}
             if cells.cells[index].sleeping() {for (lease,_) in &cells.cells[index].waits {lease.stamp(class(region));}selection.held=selection.held.or(hold);continue;}
             let cell=&mut cells.cells[index];
             match expected {
-                Ok(expected) if expected.version().resolved().is_some()=>if cell.wait.as_ref().is_some_and(|wait|!wait.refusing()) {cell.wait=None;},
-                Ok(expected)=>{cell.wait=Some(crate::frame_demand::UnitWait::input(crate::frame_demand::Producer::Name(expected.into_version())));selection.held=selection.held.or(hold);continue;},
+                Ok(_)=>if cell.wait.as_ref().is_some_and(|wait|!wait.refusing()) {cell.wait=None;},
                 Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)))=>{
                     cell.wait=Some(crate::frame_demand::UnitWait::pending(&error,crate::frame_demand::Producer::Declaration(frame.declarations())));
                     selection.held=selection.held.or(hold);continue;
@@ -1906,8 +1900,8 @@ impl Cache {
                 Err(error)=>return Err(error),
             }
             let current=cell.shown.as_ref().filter(|shown|shown.recorded.as_ref().is_some_and(|recorded|Key {expression:key.expression.clone(),format:key.format,..recorded.key.clone()}==key
-                && recorded.matches_as(&frame,&key.expression,input_level)==Some(true))).map(|shown|shown.exact);
-            let exact_key=if store.pages.get(&key).is_some_and(|page|Coverage::covers(&page.coverage.exact,region)) {key.clone()}
+                && recorded.matches_as(&frame,&key.expression,input_level))).map(|shown|shown.exact);
+            let exact_key=if store.pages.get(&key).is_some_and(|page|page.coverage.exact.covers(region)) {key.clone()}
                 else {Key {format:wgpu::TextureFormat::Rgba32Float,..key.clone()}};
             let exact=(current!=Some(true)).then(||store.get(&exact_key,region,Accuracy::Exact,input_level,class(region)).map(|image|(exact_key.clone(),image,true))).flatten();
             let page=exact.or_else(||(current.is_none() && presented==Accuracy::Display).then(||store.get(&key,region,Accuracy::Display,input_level,class(region))
@@ -2018,7 +2012,7 @@ impl Cache {
         for cell in &mut cells.cells {
             let Some(shown)=cell.shown.as_mut().filter(|shown|shown.direct && !shown.submission.discarded()) else {continue;};
             let Some(recorded)=&shown.recorded else {continue;};
-            if recorded.region!=recorded.key.plan().bounds || recorded.matches(&frame,recorded.input_level)!=Some(true) {continue;}
+            if recorded.region!=recorded.key.plan().bounds || !recorded.matches(&frame,recorded.input_level) {continue;}
             let tier=self.pages.lock().unwrap().tier();
             let Ok(mut reservation)=r.admit_tier(Some(scene),&tier,Class::Visible,recorded.key.bytes(),crate::frame_demand::Allowance::Fresh) else {continue;};
             let mut store=self.pages.lock().unwrap();
@@ -2067,7 +2061,7 @@ impl Cache {
             let Some(shown)=cell.shown.as_ref().filter(|shown|!shown.submission.discarded()) else {continue;};
             if !cell.queued && cell.current {
                 let matches=shown.recorded.as_ref().filter(|recorded|recorded.written.intersect(area)==area)
-                    .and_then(|recorded|recorded.matches(frame,self.required_input_level()));
+                    .is_some_and(|recorded|recorded.matches(frame,self.required_input_level()));
                 coverage.include(coordinate,matches,shown.exact);
             }
         }
@@ -2079,7 +2073,7 @@ impl Cache {
         let Some((store,_cells,template))=self.cells() else {return coverage;};
         for coordinate in coordinates(self.plan.bounds,self.plan.level) {
             let region=bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);let key=Key {coordinate,..template.clone()};
-            if Coverage::covers(&store.written(&key,region),region) {coverage.written.entries.insert(coordinate);}
+            if store.written(&key,region).covers(region) {coverage.written.entries.insert(coordinate);}
             store.include_matching(&key,region,self.required_input_level(),&mut coverage);
         }
         coverage
@@ -2087,7 +2081,7 @@ impl Cache {
     pub(super) fn coverage_complete(&self)->bool {
         self.cells().is_some_and(|(_,cells,_)|cells.cells.iter().all(Cell::written))
     }
-    pub(crate) fn published(&self)->bool {self.presented_matches_expected()==Some(true) && self.coverage_complete()}
+    pub(crate) fn published(&self)->bool {self.presented_matches_expected() && self.coverage_complete()}
     pub(crate) fn refused_bytes(&self)->u64 {
         let mut refusals:Vec<crate::residency::Blocked>=Vec::new();
         self.collect_refusals(&mut refusals);
@@ -2190,7 +2184,7 @@ impl Cache {
         page_coordinates(bounds).filter(|coordinate| {
             let page=page_rect(*coordinate).intersect(bounds);
             Cells::reached(self.plan,page).into_iter().all(|index|cells.cells[index].keyed(page)
-                .is_some_and(|recorded|recorded.matches_as(frame,&template.expression,input_level)==Some(true)))
+                .is_some_and(|recorded|recorded.matches_as(frame,&template.expression,input_level)))
         }).collect()
     }
     #[cfg(test)]
@@ -2377,8 +2371,8 @@ impl Cache {
         [self.pixels.committed_root(),self.pixels.committed_next()].into_iter().flatten().filter(|window|window.image.plan.level<=reader.plan.level)
             .filter_map(|window|match window.current_at(frame,&key) {
                 Some(true)=>Some((window,window.current.clone().map(|current|Current {derived:true,..current}))),
-                _=>(publication_matches(frame,&key,reader.plan.bounds,reader.required_input_level(),
-                    window.authored.map(|authored|(authored,window.versions.as_slice())))==Some(true)).then_some((window,None)),
+                _=>publication_matches(frame,&key,reader.plan.bounds,reader.required_input_level(),
+                    window.authored.map(|authored|(authored,window.versions.as_slice()))).then_some((window,None)),
             })
             .max_by_key(|(window,_)|window.image.plan.level)
             .map(|(window,current)|WindowSource {image:window.image.clone(),versions:window.versions.clone(),current,authored:window.authored})
@@ -3057,14 +3051,14 @@ pub(super) mod query_tests {
             for pending in &read.pending {scene.enqueue_source_decode(pending.clone());}
             let mut unit=Unit {sources,..Default::default()};
             assert!(!unit.ready(&mut scene,&mut renderer,&mut encoder,0,Class::Visible).unwrap(),"the Display attempt must wait on a real decode");
-            let accepted=store.accept_version(&display).unwrap().unwrap();
+            let accepted=store.accept_version(&display).unwrap();
             store.accept(&display,vec![(key.clone(),region,image.clone())],accepted).unwrap();
             store.hold_inputs(&store.fixture_handle(&key,region,4),unit.sources).unwrap();
             scene.discard_unencoded_jobs();
             if pressure {crate::test_support::evict_sources(&mut renderer);}
             let exact=Interest::new(key.clone(),Evaluation::Display,region,0);
             let write=store.prepare_write(key.clone(),region,Accuracy::Exact,0).unwrap();drop(write);
-            let accepted=store.accept_version(&exact).unwrap().unwrap();
+            let accepted=store.accept_version(&exact).unwrap();
             store.accept(&exact,vec![(key.clone(),region,image.clone())],accepted).unwrap();
             let mut requested=crate::scene::sources::Inputs::default();requested.image(&fine,[0;2],renderer.device.working_space());
             let requested=requested.for_unit(crate::scene::sources::InputUnit::new(region,0)).unwrap();
@@ -3819,7 +3813,7 @@ pub(super) mod query_tests {
             let key=cache.page_key(cache.graph.root.clone().unwrap(),region);
             let store=cache.pages.lock().unwrap();
             let page=store.pages.get(&key).expect("each window page must have written fallback pixels");
-            assert!(Coverage::covers(&page.coverage.written,region));
+            assert!(page.coverage.written.covers(region));
             assert!(page.versions.is_empty() && page.coverage.exact.is_empty());
         }
         assert!(cache.presentation().is_some());assert!(!cache.retained_ready() && !cache.output_complete());
@@ -3858,7 +3852,7 @@ pub(super) mod query_tests {
         assert!(!cache.copy_level(&scene,&mut renderer,&mut encoder,&mut commands).unwrap().is_empty());
         assert_eq!(encoder.pass_count(),1,"eight retained inputs must share one projection pass");
         let coverage=cache.coverage_snapshot();
-        assert!(Coverage::covers(&coverage.written,cache.plan.bounds));
+        assert!(coverage.written.covers(cache.plan.bounds));
         assert!(coverage.exact.is_empty(),"finer display fallbacks cannot grant exact permission");
         assert_eq!(coverage.written.regions(cache.plan.bounds).iter().map(|region|region.area()).sum::<u64>(),before);
         assert!(cache.presentation().is_some());
@@ -4309,7 +4303,7 @@ pub(super) mod query_tests {
         crate::scene::scale::tests::prepare_fixture_frame(&r,frame,&scene);
         let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},document.scene().order().len());
         cache.prepare_graph(&r,frame,&scene).unwrap();
-        let publish=r.raster_name_waker().expect("the raster runtime publishes declarations");
+        let publish=r.raster_declaration_waker().expect("the raster runtime publishes declarations");
         cache.block(cache.plan.bounds,Some(UnitWait::input(Producer::Declaration(r.raster_declarations()))));
         assert_eq!(cache.cells_demand(&r,true),Some(Outstanding::Blocked(Input::Name)),"the cell sleeps until a declaration is published");
         publish.wake_by_ref();
@@ -4611,7 +4605,7 @@ impl Store {
         self.pages.iter().filter(|(_,page)|page.coverage.written.is_empty() || page.coverage.valid_written().next().is_some())
             .map(|(key,page)|RetainedPage {key:key.clone(),texture:page.image.texture.clone(),
                 written:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().collect()},current:PageSet {level:page.coverage.written.level,entries:page.coverage.valid_written().copied().filter(|coordinate|
-                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level)==Some(true)).collect()},exact:page.coverage.exact.clone()}).collect()
+                    page.matches(self.expected.as_deref(),bounds(*coordinate,page.coverage.written.level,key.extent),key.level)).collect()},exact:page.coverage.exact.clone()}).collect()
     }
 }
 
@@ -4725,13 +4719,7 @@ mod freshness_tests {
     }
     fn frame(document:&Document)->Arc<SignatureFrame> {
         Arc::new(SignatureFrame::from_scene(crate::test_support::packet(document.scene(),document.composition().size),
-            Declared {name_wake:Some(std::task::Waker::from(Arc::new(PackingNotification::default()))),..Default::default()}).unwrap())
-    }
-    #[derive(Default)]
-    struct PackingNotification(std::sync::atomic::AtomicUsize);
-    impl std::task::Wake for PackingNotification {
-        fn wake(self:Arc<Self>) {self.wake_by_ref();}
-        fn wake_by_ref(self:&Arc<Self>) {self.0.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+            Declared::default()).unwrap())
     }
     fn key(target:SourceTarget)->Key {
         Key {source:None,expression:Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0}),
@@ -4782,10 +4770,10 @@ mod freshness_tests {
             let after=frame(&document);let authored=after.authored_revision(&key.expression).unwrap();
             assert_ne!(written.authored,authored,"{kind}: the selected model actually moved");
             let expected=after.expected_key(&key,key.plan().bounds,0).unwrap();
-            if written.version.matches(expected.version())!=Some(false) {failures.push(format!("{kind}: old spatial pixel recipe still matches after selected move"));}
-            if written.matches(&after,0)!=Some(false) {failures.push(format!("{kind}: recorded page is incorrectly current"));}
+            if written.version.matches(&expected)!=Some(false) {failures.push(format!("{kind}: old spatial pixel recipe still matches after selected move"));}
+            if written.matches(&after,0) {failures.push(format!("{kind}: recorded page is incorrectly current"));}
             if authored_matches(std::slice::from_ref(&written),&after,authored,key.plan().bounds) {failures.push(format!("{kind}: old pixels acquired the new authored witness"));}
-            if let Some(raw)=raw {assert_eq!(raw.matches(&after,0),Some(true),"unchanged local source pixels remain reusable");}
+            if let Some(raw)=raw {assert!(raw.matches(&after,0),"unchanged local source pixels remain reusable");}
         }
         assert!(failures.is_empty(),"{}",failures.join("\n"));
     }
@@ -4795,9 +4783,9 @@ mod freshness_tests {
         install(&mut document,target,RasterTile::pending(descriptor));let before=frame(&document);let key=key(target);
         let mut store=Store::default();store.set_expected(before.clone());let written=accepted(&store,&key);
         install(&mut document,target,RasterTile::pending(descriptor));let after=frame(&document);store.set_expected(after.clone());
-        assert_eq!(written.matches(&after,0),Some(false));
-        assert!(coverage(&written,&after).needs(key.plan().bounds,Accuracy::Display));
-        store.set_expected(before.clone());assert_eq!(written.matches(store.expected().unwrap(),0),Some(true));
+        assert!(!written.matches(&after,0));
+        assert!(!coverage(&written,&after).ready(key.plan().bounds,Accuracy::Display));
+        store.set_expected(before.clone());assert!(written.matches(store.expected().unwrap(),0));
         assert!(coverage(&written,&before).ready(key.plan().bounds,Accuracy::Exact));
     }
     #[test]
@@ -4807,54 +4795,35 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(frame(&document));
         hold_fixture_inputs(&mut store,&source,region,Evaluation::Display,Default::default(),0);
         install(&mut document,target,RasterTile::pending(descriptor));let after=frame(&document);store.set_expected(after.clone());
-        assert_eq!(store.fixture_handle(&source,region,0).recorded.matches(&after,0),Some(false),"the held acceptance belongs to the earlier frame");
-        assert_eq!(accepted(&store,&source).matches(&after,0),Some(true),"a write records the version its frame expects, not a held earlier one");
+        assert!(!store.fixture_handle(&source,region,0).recorded.matches(&after,0),"the held acceptance belongs to the earlier frame");
+        assert!(accepted(&store,&source).matches(&after,0),"a write records the version its frame expects, not a held earlier one");
     }
     #[test]
-    fn undeclared_expected_inputs_need_preparation_instead_of_waiting_for_packing() {
+    fn undeclared_expected_inputs_need_preparation() {
         let (mut document,target)=fixture();let before=frame(&document);let key=key(target);
         let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);
         let SourceTarget::Paint(handle)=target else {unreachable!()};
         document.artwork.paint.get_mut(handle).unwrap().raster=RasterRevision::pending();
         let expected=frame(&document);
         assert!(matches!(expected.expected_key(&key,key.plan().bounds,0),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
-        let coverage=coverage(&written,&expected);
-        assert!(coverage.pending.is_empty(),"missing expected inputs are not an in-flight packing comparison");
-        assert!(coverage.needs(key.plan().bounds,Accuracy::Display));
+        assert!(!coverage(&written,&expected).ready(key.plan().bounds,Accuracy::Display));
     }
     #[test]
-    fn unresolved_packing_neither_requests_recomposition_nor_relabels_written_pixels() {
-        let (mut document,target)=fixture();let tile=RasterTile::pending(RasterPlane::Color.descriptor(Default::default()));
-        install(&mut document,target,tile.clone());let before=frame(&document);let key=key(target);
-        let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);let identity=written.version.identity();
-        let (canonical,comparison)=RasterTile::pending_from_live(tile.descriptor(),tile.content_version());
-        install(&mut document,target,canonical);let packing=frame(&document);
-        assert_eq!(written.matches(&packing,0),None);let pending=coverage(&written,&packing);
-        assert!(Coverage::covers(&pending.written,key.plan().bounds));
-        assert!(!pending.ready(key.plan().bounds,Accuracy::Display));assert!(!pending.needs(key.plan().bounds,Accuracy::Exact));
-        comparison.resolve(false).unwrap();assert_eq!(written.matches(&packing,0),Some(true));
-        assert!(coverage(&written,&packing).ready(key.plan().bounds,Accuracy::Exact));assert_eq!(written.version.identity(),identity);
-    }
-    #[test]
-    fn packing_is_pending_only_after_subscribing_to_its_comparison() {
-        let (mut document,target)=fixture();let tile=RasterTile::pending(RasterPlane::Color.descriptor(Default::default()));
-        install(&mut document,target,tile.clone());let before=frame(&document);let key=key(target);
-        let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);
-        let (canonical,comparison)=RasterTile::pending_from_live(tile.descriptor(),tile.content_version());
-        install(&mut document,target,canonical);
-        let packet=crate::test_support::packet(document.scene(),document.composition().size);
-        let unregistered=SignatureFrame::from_scene(packet,Declared::default()).unwrap();
-        assert_eq!(written.matches(&unregistered,0),Some(false));
-        assert!(coverage(&written,&unregistered).needs(key.plan().bounds,Accuracy::Display));
-        let notification=Arc::new(PackingNotification::default());
-        let registered=SignatureFrame::from_scene(packet,Declared {
-            name_wake:Some(std::task::Waker::from(notification.clone())),..Default::default()
-        }).unwrap();
-        assert_eq!(written.matches(&registered,0),None);
-        assert!(!coverage(&written,&registered).needs(key.plan().bounds,Accuracy::Display));
-        comparison.resolve(false).unwrap();
-        assert_eq!(notification.0.load(std::sync::atomic::Ordering::Relaxed),1);
-        assert_eq!(written.matches(&registered,0),Some(true));
+    fn an_unresolved_packing_needs_recomposition_and_pixels_written_under_its_name_stay_current_either_way() {
+        for changed in [false,true] {
+            let (mut document,target)=fixture();let tile=RasterTile::pending(RasterPlane::Color.descriptor(Default::default()));
+            install(&mut document,target,tile.clone());let before=frame(&document);let key=key(target);
+            let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);let identity=written.version.identity();
+            let (canonical,comparison)=RasterTile::pending_from_live(tile.descriptor(),tile.content_version());
+            install(&mut document,target,canonical);let packing=frame(&document);
+            assert!(!written.matches(&packing,0) && !coverage(&written,&packing).ready(key.plan().bounds,Accuracy::Exact),"live pixels are not canonical until the comparison proves it");
+            store.set_expected(packing.clone());let packed=accepted(&store,&key);
+            assert!(packed.matches(&packing,0) && coverage(&packed,&packing).ready(key.plan().bounds,Accuracy::Exact),"pixels composed under the pending name are current");
+            comparison.resolve(changed).unwrap();
+            assert!(packed.matches(&packing,0) && coverage(&packed,&packing).ready(key.plan().bounds,Accuracy::Exact),"changed={changed}: they stay current after the comparison");
+            assert_eq!(written.matches(&packing,0),!changed,"an identical packing proves the live pixels canonical");
+            assert_eq!(written.version.identity(),identity,"written pixels keep their name");
+        }
     }
     #[test]
     fn quantized_packing_is_realization_work_and_keeps_the_authored_origin() {
@@ -4863,8 +4832,8 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);
         let (canonical,comparison)=RasterTile::pending_from_live(tile.descriptor(),tile.content_version());
         install(&mut document,target,canonical);let packing=frame(&document);comparison.resolve(true).unwrap();
-        assert_eq!(written.matches(&packing,0),Some(false));assert!(coverage(&written,&packing).needs(key.plan().bounds,Accuracy::Display));
-        assert_eq!(written.version.authored(),packing.expected_key(&key,key.plan().bounds,0).unwrap().version().authored());
+        assert!(!written.matches(&packing,0));assert!(!coverage(&written,&packing).ready(key.plan().bounds,Accuracy::Display));
+        assert_eq!(written.version.authored(),packing.expected_key(&key,key.plan().bounds,0).unwrap().authored());
     }
     #[test]
     fn a_coarser_reader_publishes_a_derived_finer_window_and_a_target_level_producer() {
@@ -4872,15 +4841,15 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(frame.clone());let written=accepted(&store,&source);
         let output=Key {level:1,..source.clone()};let area=source.plan().bounds;
         let authored=frame.authored_revision(&output.expression).unwrap();
-        assert_eq!(written.matches(&frame,2),Some(true));
-        assert_eq!(publication_matches(&frame,&output,area,2,Some((authored,std::slice::from_ref(&written)))),Some(true),
+        assert!(written.matches(&frame,2));
+        assert!(publication_matches(&frame,&output,area,2,Some((authored,std::slice::from_ref(&written)))),
             "a coarser reader derived from a current finer window publishes its records");
         let coarser=Recorded {key:Key {level:2,..source.clone()},..written.clone()};
-        assert_eq!(publication_matches(&frame,&output,area,2,Some((authored,&[coarser]))),Some(false),
+        assert!(!publication_matches(&frame,&output,area,2,Some((authored,&[coarser]))),
             "a coarser record never publishes a finer reader");
         let same_level=accepted(&store,&output);
         assert_eq!(same_level.input_level,0);
-        assert_eq!(publication_matches(&frame,&output,area,2,Some((authored,&[same_level]))),Some(true),
+        assert!(publication_matches(&frame,&output,area,2,Some((authored,&[same_level]))),
             "a target-level producer may retain finer exact inputs");
     }
 
@@ -4891,17 +4860,17 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(frame.clone());let written=accepted(&store,&key);
         let authored=frame.authored_revision(&key.expression).unwrap();
         let next=Key {expression:Arc::new(graph::Expression::Opacity {input:key.expression.clone(),opacity:0.25f32.to_bits()}),..key.clone()};
-        assert_eq!(written.matches(&frame,0),Some(true));
-        assert_eq!(publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))),Some(true));
-        assert_eq!(publication_matches(&frame,&next,next.plan().bounds,0,Some((authored,&[written]))),Some(false));
+        assert!(written.matches(&frame,0));
+        assert!(publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))));
+        assert!(!publication_matches(&frame,&next,next.plan().bounds,0,Some((authored,&[written]))));
     }
     #[test]
     fn clipped_copies_keep_the_input_footprint_without_claiming_unwritten_window_pixels() {
         let (document,target)=fixture();let frame=frame(&document);let key=key(target);
         let mut store=Store::default();store.set_expected(frame.clone());let written=accepted(&store,&key);
         let clipped=written.clipped(PixelRect::new(0,0,128,256)).unwrap();assert_eq!(clipped.region,written.region);
-        assert_eq!(recorded_matches(std::slice::from_ref(&clipped),&frame,clipped.written,0),Some(true));
-        assert_eq!(recorded_matches(&[clipped],&frame,key.plan().bounds,0),Some(false));
+        assert!(recorded_matches(std::slice::from_ref(&clipped),&frame,clipped.written,0));
+        assert!(!recorded_matches(&[clipped],&frame,key.plan().bounds,0));
     }
     #[test]
     fn a_new_authored_input_is_needed_even_while_its_canonical_comparison_is_unresolved() {
@@ -4910,10 +4879,10 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(before.clone());let old=accepted(&store,&key);
         let next=RasterTile::pending(descriptor);let (canonical,_comparison)=RasterTile::pending_from_live(descriptor,next.content_version());
         install(&mut document,target,canonical);let pending=frame(&document);
-        assert!(matches!(pending.expected_key(&key,key.plan().bounds,0).unwrap(),signatures::ExpectedKey::Unresolved(_)));
-        assert_eq!(old.matches(&pending,0),Some(false));assert!(coverage(&old,&pending).needs(key.plan().bounds,Accuracy::Display));
+        assert!(pending.expected_key(&key,key.plan().bounds,0).unwrap().resolved().is_none());
+        assert!(!old.matches(&pending,0));assert!(!coverage(&old,&pending).ready(key.plan().bounds,Accuracy::Display));
         let authored=before.authored_revision(&key.expression).unwrap();
-        assert_eq!(publication_matches(&pending,&key,key.plan().bounds,0,Some((authored,&[old]))),Some(false));
+        assert!(!publication_matches(&pending,&key,key.plan().bounds,0,Some((authored,&[old]))));
     }
     #[test]
     fn current_required_quality_is_not_inferred_from_a_historical_coarse_witness() {
@@ -4921,9 +4890,9 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(frame.clone());
         let written=store.prepare_write(key.clone(),key.plan().bounds,Accuracy::Display,2).unwrap().accepted.unwrap().recorded;
         let authored=frame.authored_revision(&key.expression).unwrap();
-        assert_eq!(written.matches(&frame,2),Some(true));assert_eq!(written.matches(&frame,0),Some(false));
-        assert_eq!(publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))),Some(false));
-        assert_eq!(publication_matches(&frame,&key,key.plan().bounds,2,Some((authored,&[written]))),Some(true));
+        assert!(written.matches(&frame,2));assert!(!written.matches(&frame,0));
+        assert!(!publication_matches(&frame,&key,key.plan().bounds,0,Some((authored,std::slice::from_ref(&written)))));
+        assert!(publication_matches(&frame,&key,key.plan().bounds,2,Some((authored,&[written]))));
     }
 
     #[test]
@@ -4946,10 +4915,10 @@ mod freshness_tests {
         let mut store=Store::default();store.set_expected(before);let written=accepted(&store,&key);
         let (canonical,comparison)=RasterTile::pending_from_live(tile.descriptor(),tile.content_version());
         install(&mut document,target,canonical);let packing=frame(&document);let authored=packing.authored_revision(&key.expression).unwrap();
-        assert_eq!(written.matches(&packing,0),None);
+        assert!(!written.matches(&packing,0));
         assert!(authored_matches(std::slice::from_ref(&written),&packing,authored,key.plan().bounds));
         comparison.resolve(true).unwrap();
-        assert_eq!(written.matches(&packing,0),Some(false));
+        assert!(!written.matches(&packing,0));
         assert!(authored_matches(&[written],&packing,authored,key.plan().bounds));
     }
 }

@@ -88,7 +88,7 @@ impl Pages {
                 "a pending input must not hold independent ready page units: {coordinate:?}");
         }
         assert!(!coverage.ready(page_rect([0,0]),pages::Accuracy::Display) && !self.cache.displays(page_rect([0,0])),"the held page must remain invalid");
-        assert!(!pages::Coverage::covers(&coverage.written,page_rect([0,0])),"an unready page must not commit a composite prefix");
+        assert!(!coverage.written.covers(page_rect([0,0])),"an unready page must not commit a composite prefix");
         let window=pixels(&self.r,self.cache.texture());
         let back=[31.,67.,113.].map(|code|layer_core::color::RgbSpace::Srgb.decode(code/255.) as f32);
         let alpha=193./255.;

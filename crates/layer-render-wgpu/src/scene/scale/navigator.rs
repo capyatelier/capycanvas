@@ -19,8 +19,8 @@ pub(crate) struct Navigator {
 
 impl Navigator {
     pub fn pending(&self) -> bool {
-        self.stale || self.cache.as_ref().is_some_and(|cache| cache.presented_matches_expected().is_some_and(|matches|
-            !matches || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire))))
+        self.stale || self.cache.as_ref().is_some_and(|cache| !cache.presented_matches_expected()
+            || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire)))
     }
     fn held(&self,r:&WgpuRasterizer)->bool {self.view().is_some() && self.cache.as_ref().is_some_and(|cache|cache.held(r))}
     fn behind_contact(&self,display:&Cache)->bool {self.view().is_some() && !self.follows(display) && display.holds_advanced_frame()}
@@ -32,16 +32,13 @@ impl Navigator {
     fn awaits_producer(&self,r:&WgpuRasterizer)->bool {
         self.cache.as_ref().is_some_and(|cache|r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref())).any(|window|window.produces_for(cache)))
     }
-    pub fn waiting_for_name(&self)->bool {
-        self.cache.as_ref().is_some_and(|cache|cache.presented_matches_expected().is_none())
-    }
     pub fn view(&self) -> Option<&wgpu::TextureView> {
         self.cache.as_ref().filter(|c| c.submission_valid.as_ref()
             .is_none_or(|v| v.load(std::sync::atomic::Ordering::Acquire)))
             .and_then(|c| c.pixels.committed_root()).map(pages::CommittedImage::view)
     }
     pub(crate) fn content_revision(&self)->Option<(u64,u64)> {
-        let cache=self.cache.as_ref().filter(|cache|!self.stale && self.view().is_some() && cache.presented_matches_expected()==Some(true))?;
+        let cache=self.cache.as_ref().filter(|cache|!self.stale && self.view().is_some() && cache.presented_matches_expected())?;
         let store=cache.pages.lock().unwrap();let scene=store.expected()?.scene();
         Some((scene.owner(),scene.revision()))
     }
@@ -97,7 +94,7 @@ impl Navigator {
             let pages=display.pages.clone();
             self.prepare(r,packet,r.scene.as_ref().unwrap(),pages,false)?;
             let cache=self.cache.as_mut().unwrap();
-            let Some(matches)=cache.presented_matches_expected() else {return Ok(());};
+            let matches=cache.presented_matches_expected();
             let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
             if matches && valid || deferred {return Ok(());}
             let cache=self.cache.as_ref().unwrap();
@@ -138,7 +135,7 @@ impl Navigator {
             },
             result=>result?,
         };
-        if !follows && cache.presented_matches_expected()!=Some(true) {
+        if !follows && !cache.presented_matches_expected() {
             scene_write.track(encoder);
             return Ok(());
         }
@@ -1181,7 +1178,7 @@ mod tests {
             woke+=1;crate::test_support::submit_ready(&mut r,next).unwrap();crate::test_support::complete(&r);
             if woke==1 {
                 let cache=r.scale_display.as_ref().unwrap();approximate=!cache.output_complete();
-                assert_eq!(cache.presented_matches_expected(),Some(true),"the decode's completion presents the new revision in its first frame");
+                assert!(cache.presented_matches_expected(),"the decode's completion presents the new revision in its first frame");
             }
             assert!(std::time::Instant::now()<deadline,"the woken display settles");
         }

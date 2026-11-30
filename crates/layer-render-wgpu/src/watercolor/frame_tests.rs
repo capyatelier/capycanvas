@@ -563,6 +563,33 @@ fn a_capture_writes_every_tile_before_it_reads_the_layer_and_later_steps_leave_i
 }
 
 #[test]
+fn a_lifted_wash_shows_its_capture_before_the_comparisons_read_back_and_save_and_redo_show_the_same_pixels() {
+    use crate::scene::scale::tests::display_pixels;
+    let bits = |pixels: Vec<[f32; 4]>| pixels.into_iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>();
+    let differing = |a: &[[u32; 4]], b: &[[u32; 4]]| a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|(a, b)| a != b).count();
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(EXTENT, "lifted wash");
+    let before = layer.clone();
+    draw(&mut r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
+    let reading = r.prioritize_raster_presentation();
+    draw(&mut r, &mut layer, wash(), 1, blue([300., 260.], 60.), true);
+    let captured = paint(&layer).raster.try_data().unwrap().unwrap();
+    assert!(captured.tiles.values().all(|tile| tile.try_backing().is_none() && tile.content_version().resolved().is_none()),
+        "the capture's comparisons are still reading back");
+    let shown = bits(display_pixels(&r));
+    drop(reading);
+    let mut reopened = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let saved = crate::layer_tests::erase::saved(&layer).unwrap();
+    crate::test_support::submit_settled(&mut reopened, packet(saved.scene(), EXTENT));
+    assert_eq!(differing(&bits(display_pixels(&reopened)), &shown), 0, "the capture frame shows the pixels Save reopens");
+    let target = target(&layer);
+    for revision in [&before, &layer] {
+        crate::test_support::submit_settled(&mut r, FramePacket { restore_rasters: &[(target, paint(revision).raster.clone())], ..packet(revision.scene(), EXTENT) });
+    }
+    assert_eq!(differing(&bits(display_pixels(&r)), &shown), 0, "the capture frame shows the pixels Redo restores");
+}
+
+#[test]
 fn a_nonfinal_slice_injects_but_leaves_steps_and_the_capture_to_the_final_slice() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "sliced capture");

@@ -607,8 +607,8 @@ fn a_stroke_that_fits_keeps_its_passes_and_dispatches() {
     };
     let fit=frames(0.25);
     assert_eq!(fit.iter().map(|frame|frame[1]).collect::<Vec<_>>(),[12,12,18,12,18,22,14],"every Fit frame retains its Liquify dispatch count");
-    assert_eq!(&fit[1..],[[5,12],[6,18],[5,12],[5,18],[5,22],[3,14]],"Fit continuation frames retain their passes and dispatches");
-    assert_eq!(frames(1.),[[7,16],[6,16],[7,20],[6,16],[6,24],[6,20],[3,8]],"native frames retain their passes and dispatches");
+    assert_eq!(&fit[1..],[[5,12],[6,18],[5,12],[5,18],[5,22],[15,14]],"Fit continuation frames retain their passes and dispatches");
+    assert_eq!(frames(1.),[[7,16],[6,16],[7,20],[6,16],[6,24],[6,20],[5,8]],"native frames retain their passes and dispatches");
 }
 
 #[test]

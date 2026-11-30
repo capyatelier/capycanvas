@@ -26,7 +26,7 @@ pub(in crate::scene::scale) fn assert_cached_keys_are_exact(cache:&Cache,frame:&
     let fresh=SignatureFrame::from_snapshot(frame.snapshot());
     for region in cells.keys() {
         let key=cache.page_key(cache.graph.root.clone().unwrap(),cell(*region));
-        let [cached,uncached]=[frame,&fresh].map(|frame|frame.expected_key(&key,cell(*region),cache.required_input_level()).unwrap().into_version().identity());
+        let [cached,uncached]=[frame,&fresh].map(|frame|frame.expected_key(&key,cell(*region),cache.required_input_level()).unwrap().identity());
         assert_eq!(cached,uncached,"the cached key of {region:?} equals an uncached evaluation");
     }
 }
@@ -192,7 +192,7 @@ fn fresh_render(hardware:&WgpuRasterizer,document:&Document)->BTreeMap<[u32;2],C
     assert_eq!((cache.plan.level,cache.plan.bounds),(0,PixelRect::full(extent)),"a fresh render shows the whole drawing at full size");
     pages::coordinates(cache.plan.bounds,cache.plan.level).map(|coordinate| {
         let region=pages::bounds(coordinate,cache.plan.level,cache.plan.extent);
-        let name=names.expected_key(&cache.page_key(cache.graph.root.clone().unwrap(),region),region,cache.required_input_level()).unwrap().into_version();
+        let name=names.expected_key(&cache.page_key(cache.graph.root.clone().unwrap(),region),region,cache.required_input_level()).unwrap();
         let pixels=(region.min_y()..region.max_y()).flat_map(|y|shown[(y*extent[0]+region.min_x()) as usize..(y*extent[0]+region.max_x()) as usize].iter().map(|pixel|pixel.map(f32::to_bits))).collect();
         (coordinate,Cell {name,pixels})
     }).collect()

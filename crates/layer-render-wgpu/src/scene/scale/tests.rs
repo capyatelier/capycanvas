@@ -3156,7 +3156,7 @@ fn pending_color_tile(doc:&mut Document,coordinate:[u32;2])->layer_core::raster:
 fn publish_clear(r:&WgpuRasterizer,doc:&Document,tile:&layer_core::raster::RasterTile) {
     let descriptor=doc.composition().color.paint_descriptor();
     tile.publish(Ok(layer_core::raster::TileBlob::encode(descriptor,&vec![0;256*256*descriptor.bytes_per_pixel().unwrap()]).unwrap())).unwrap();
-    r.raster_name_waker().unwrap().wake_by_ref();
+    r.raster_declaration_waker().unwrap().wake_by_ref();
 }
 
 #[test]

@@ -629,7 +629,7 @@ fn pen_up_keeps_the_cells_shown_earlier_in_the_contact_without_composing_or_copy
         let cell=pages::bounds(*coordinate,plan.level,plan.extent).intersect(plan.bounds);
         assert!(cache.displays(cell) && !cache.keyless(cell),"pen-up keeps and names the cell {coordinate:?} shown earlier in the contact");
     }
-    assert_eq!(cache.presented_matches_expected(),Some(true),"every cell of the window carries a record that matches the frame after pen-up");
+    assert!(cache.presented_matches_expected(),"every cell of the window carries a record that matches the frame after pen-up");
     let view_cells=pages::coordinates(plan.bounds,plan.level).count() as u64;
     assert_eq!(counts.written_back,0,"pen-up copies no cell into the Store: {counts:?}");
     assert!(counts.expected_keys<=6*view_cells,"pen-up keys stay bounded by the view, not the contact: {} keys for {view_cells} cells",counts.expected_keys);
