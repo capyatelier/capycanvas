@@ -3282,6 +3282,54 @@ mod tests {
         }
     }
     #[test]
+    fn stroke_publication_matches_the_full_model_delta_without_reparsing_the_model() {
+        use layer_ui::{CommandId, LayerAction, UiAction};
+        let platform = layer_ui::Platform::Ios;
+        let (_reference, mut host) = gpu_host(platform, [1024, 768]);
+        let clock = std::cell::Cell::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let settle = |host: &mut NativeHost| while !host.startup.brush_ready || host.session.holding_input()
+            || host.session.engine().frame_demand() != layer_render::FrameDemand::Wait
+            || host.session.engine().has_pending_document_edits() { frame_step(host, &clock, deadline); };
+        settle(&mut host);
+        let extension = |host: &NativeHost| serde_json::to_vec(&json!({"host_status": host.session.state().revision})).unwrap();
+        let mut full = ModelUpdates::default();
+        let mut publish = |host: &mut NativeHost, context: &str| -> Vec<Value> {
+            let mut models = Vec::new();
+            loop {
+                let splits = model_update::MODEL_SPLITS.with(std::cell::Cell::get);
+                let Some(packet) = host.take_model_update_with(ModelLayout::Inline, |host, _| Ok(extension(host))).unwrap() else { return models };
+                assert_eq!(model_update::MODEL_SPLITS.with(std::cell::Cell::get), splits, "{context}: publication re-parsed the whole model");
+                let value: Value = serde_json::from_slice(&packet).unwrap();
+                if value.get("state").is_none() && value.get("model_update").is_none() { continue; }
+                let expected = full.publish(extend_update(host.snapshot_bytes().unwrap(), &extension(host))).unwrap();
+                assert_eq!(String::from_utf8(packet).unwrap(), String::from_utf8(expected).unwrap(), "{context}");
+                models.push(value);
+            }
+        };
+        assert!(publish(&mut host, "initial")[0]["state"].is_object());
+        for index in 0..3 {
+            stroke(&mut host, clock.get()).unwrap();
+            settle(&mut host);
+            let models = publish(&mut host, &format!("stroke {index}"));
+            assert!(models.iter().any(|model| model["model_update"].as_array().unwrap().iter()
+                .any(|change| change[0][0] == "state" && change[0][1] == "layers")), "stroke {index}: {models:?}");
+        }
+        let layer = layer_ui::occurrence_token(host.session.engine().document().working.occurrence.unwrap());
+        for (context, action) in [
+            ("undo", UiAction::Invoke { command: CommandId::Undo }),
+            ("rename", UiAction::Layer { action: LayerAction::Rename { id: layer, name: "Hatching".into() } }),
+            ("tool", UiAction::Invoke { command: CommandId::Eraser }),
+            ("workspace", UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState {
+                layout: layer_ui::WorkspacePreset::Painter.layout(platform), ..Default::default() }) }),
+        ] {
+            host.dispatch(action).unwrap();
+            settle(&mut host);
+            assert!(!publish(&mut host, context).is_empty(), "{context} publishes a model");
+        }
+        assert_eq!(host.session.state().layers.iter().filter(|row| row.label == "Hatching").count(), 1);
+    }
+    #[test]
     fn a_ready_brush_never_reports_preparing_after_its_strokes() {
         use layer_core::DefaultBrushPreset as D;
         let extent = [1024, 768];

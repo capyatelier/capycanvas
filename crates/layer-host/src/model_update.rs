@@ -15,44 +15,55 @@ struct Update<'a> {
 
 fn difference<'a>(
     previous: &str,
-    next: &'a RawValue,
+    next: &'a str,
     path: &mut Vec<String>,
     update: &mut Update<'a>,
 ) -> Result<(), serde_json::Error> {
-    if previous == next.get() {
+    if previous == next {
         return Ok(());
     }
-    if previous.starts_with('{') && next.get().starts_with('{') {
+    if previous.starts_with('{') && next.starts_with('{') {
         // Borrow raw fields: unchanged catalogs are compared as bytes, without
         // allocating or traversing their nested values on the render owner.
         let previous: Fields = serde_json::from_str(previous)?;
-        let fields: Fields = serde_json::from_str(next.get())?;
+        let fields: Fields = serde_json::from_str(next)?;
         if previous.len() != fields.len() || previous.keys().any(|key| !fields.contains_key(key)) {
-            update.model_update.push((path.clone(), next));
-            return Ok(());
+            return replace(next, path, update);
         }
         for (&key, &value) in &fields {
             path.push(key.to_owned());
-            difference(previous[key].get(), value, path, update)?;
+            difference(previous[key].get(), value.get(), path, update)?;
             path.pop();
         }
-    } else if previous.starts_with('[') && next.get().starts_with('[') {
+    } else if previous.starts_with('[') && next.starts_with('[') {
         let previous: Vec<&RawValue> = serde_json::from_str(previous)?;
-        let items: Vec<&'a RawValue> = serde_json::from_str(next.get())?;
+        let items: Vec<&'a RawValue> = serde_json::from_str(next)?;
         if previous.len() != items.len() {
-            update.model_update.push((path.clone(), next));
-            return Ok(());
+            return replace(next, path, update);
         }
         for (index, (old, value)) in previous.into_iter().zip(items).enumerate() {
             path.push(index.to_string());
-            difference(old.get(), value, path, update)?;
+            difference(old.get(), value.get(), path, update)?;
             path.pop();
         }
     } else {
-        update.model_update.push((path.clone(), next));
+        return replace(next, path, update);
     }
     Ok(())
 }
+
+fn replace<'a>(next: &'a str, path: &[String], update: &mut Update<'a>) -> Result<(), serde_json::Error> {
+    update.model_update.push((path.to_vec(), serde_json::from_str(next)?));
+    Ok(())
+}
+
+fn span(text: &str, value: &RawValue) -> std::ops::Range<usize> {
+    let start = value.get().as_ptr() as usize - text.as_ptr() as usize;
+    start..start + value.get().len()
+}
+
+#[cfg(test)]
+std::thread_local! {pub(crate) static MODEL_SPLITS: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};}
 
 /// The last full model and the byte range of each top-level field, so the next
 /// update splits only the new model.
@@ -75,32 +86,51 @@ impl ModelUpdates {
     }
     pub fn publish_without(&mut self, next: Vec<u8>, field: Option<&str>) -> Result<(Vec<u8>, Option<Box<RawValue>>), serde_json::Error> {
         let text = String::from_utf8(next).map_err(serde::de::Error::custom)?;
+        #[cfg(test)]
+        MODEL_SPLITS.with(|count| count.set(count.get() + 1));
         let mut fields: Fields = serde_json::from_str(&text)?;
         if let Some(value) = field.and_then(|key| fields.remove(key)) {
             let rest = serde_json::to_vec(&fields)?;
             return Ok((self.publish(rest)?, Some(value.to_owned())));
         }
-        if !fields.contains_key("state") { return Ok((text.into_bytes(), None)); }
-        let ranges = fields.iter().map(|(&key, value)| {
-            let start = value.get().as_ptr() as usize - text.as_ptr() as usize;
-            (key.to_owned(), start..start + value.get().len())
-        }).collect();
+        let ranges = fields.iter().map(|(&key, value)| (key.to_owned(), span(&text, value))).collect();
+        drop(fields);
+        Ok((self.publish_fields(text, ranges)?, None))
+    }
+
+    pub(crate) fn publish_sections(&mut self, sections: crate::snapshot::Sections, extension: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+        let mut ranges: BTreeMap<String, std::ops::Range<usize>> =
+            sections.fields.into_iter().map(|(key, range)| (key.to_owned(), range)).collect();
+        if extension.len() > 2 {
+            let shift = sections.bytes.len() - 1;
+            let extension = std::str::from_utf8(extension).map_err(serde::de::Error::custom)?;
+            let fields: Fields = serde_json::from_str(extension)?;
+            ranges.extend(fields.iter().map(|(&key, value)| {
+                let range = span(extension, value);
+                (key.to_owned(), range.start + shift..range.end + shift)
+            }));
+        }
+        let text = String::from_utf8(crate::extend_update(sections.bytes, extension)).map_err(serde::de::Error::custom)?;
+        self.publish_fields(text, ranges)
+    }
+
+    fn publish_fields(&mut self, text: String, fields: BTreeMap<String, std::ops::Range<usize>>) -> Result<Vec<u8>, serde_json::Error> {
+        if !fields.contains_key("state") { return Ok(text.into_bytes()); }
         let bytes = match self.baseline.as_ref() {
-            Some(previous) if previous.fields.keys().map(String::as_str).eq(fields.keys().copied()) => {
+            Some(previous) if previous.fields.keys().eq(fields.keys()) => {
                 let mut update = Update::default();
                 let mut path = Vec::new();
-                for (&key, &value) in &fields {
-                    path.push(key.to_owned());
-                    difference(&previous.text[previous.fields[key].clone()], value, &mut path, &mut update)?;
+                for (key, range) in &fields {
+                    path.push(key.clone());
+                    difference(&previous.text[previous.fields[key].clone()], &text[range.clone()], &mut path, &mut update)?;
                     path.pop();
                 }
                 serde_json::to_vec(&update)?
             }
             _ => text.clone().into_bytes(),
         };
-        drop(fields);
-        self.baseline = Some(ModelBaseline { text, fields: ranges });
-        Ok((bytes, None))
+        self.baseline = Some(ModelBaseline { text, fields });
+        Ok(bytes)
     }
 }
 
@@ -129,11 +159,16 @@ impl NativeHost {
         fields: impl FnOnce(&Self, bool) -> Result<Vec<u8>, serde_json::Error>,
     ) -> Result<Option<Vec<u8>>, serde_json::Error> {
         self.model_layout = layout;
-        let Some((packet, complete)) = self.layout_update_bytes()? else {
+        let Some(packet) = self.layout_update()? else {
             return Ok(None);
         };
-        let packet = crate::extend_update(packet, &fields(self, complete)?);
-        Ok(Some(if complete { self.model_updates.publish(packet)? } else { packet }))
+        Ok(Some(match packet {
+            crate::snapshot::Packet::Partial(bytes) => crate::extend_update(bytes, &fields(self, false)?),
+            crate::snapshot::Packet::Model(sections) => {
+                let extension = fields(self, true)?;
+                self.model_updates.publish_sections(sections, &extension)?
+            }
+        }))
     }
 }
 
@@ -401,7 +436,7 @@ mod tests {
         let new_bytes = serde_json::to_vec(next).unwrap();
         difference(
             std::str::from_utf8(&old_bytes).unwrap(),
-            serde_json::from_slice(&new_bytes).unwrap(),
+            std::str::from_utf8(&new_bytes).unwrap(),
             &mut Vec::new(),
             &mut update,
         )
@@ -478,9 +513,8 @@ mod tests {
         let split = r#"{"kind":"split","axis":"vertical","first":{"kind":"tabs","id":44,"panels":["navigator"],"active":"navigator"},"fraction":0.5,"second":{"kind":"tabs","id":45,"panels":["layers"],"active":"layers"}}"#;
         let previous = format!(r#"{{"root":{tabs},"size":1}}"#);
         let next = format!(r#"{{"root":{split},"size":1}}"#);
-        let next: &RawValue = serde_json::from_str(&next).unwrap();
         let mut update = Update::default();
-        difference(&previous, next, &mut Vec::new(), &mut update).unwrap();
+        difference(&previous, &next, &mut Vec::new(), &mut update).unwrap();
         assert_eq!(update.model_update.len(), 1);
         assert_eq!(update.model_update[0].0, ["root"]);
         assert_eq!(update.model_update[0].1.get(), split);

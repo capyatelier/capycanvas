@@ -35,6 +35,40 @@ pub fn extend_update(mut bytes: Vec<u8>, extension: &[u8]) -> Vec<u8> {
 
 pub(crate) type RawFields<'a> = std::collections::BTreeMap<&'a str, &'a serde_json::value::RawValue>;
 
+trait Entries {
+    type Error;
+    fn entry<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), Self::Error>;
+}
+impl<M: SerializeMap> Entries for M {
+    type Error = M::Error;
+    fn entry<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), M::Error> {
+        self.serialize_entry(key, value)
+    }
+}
+
+/// A complete model object and the byte range of each top-level value.
+pub(crate) struct Sections {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) fields: Vec<(&'static str, std::ops::Range<usize>)>,
+}
+impl Entries for Sections {
+    type Error = serde_json::Error;
+    fn entry<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), serde_json::Error> {
+        if !self.fields.is_empty() { self.bytes.push(b','); }
+        serde_json::to_writer(&mut self.bytes, key)?;
+        self.bytes.push(b':');
+        let start = self.bytes.len();
+        value.serialize(&mut serde_json::Serializer::with_formatter(&mut self.bytes, SnapshotFormatter))?;
+        self.fields.push((key, start..self.bytes.len()));
+        Ok(())
+    }
+}
+
+pub(crate) enum Packet {
+    Partial(Vec<u8>),
+    Model(Sections),
+}
+
 pub struct SnapshotFields<'a> {
     bytes: &'a [u8],
     fields: RawFields<'a>,
@@ -128,15 +162,21 @@ impl NativeHost {
     pub fn take_layout_update_bytes(&mut self) -> Result<Option<Vec<u8>>, serde_json::Error> {
         self.model_layout = crate::ModelLayout::Inline;
         self.model_updates = crate::ModelUpdates::default();
-        Ok(self.layout_update_bytes()?.map(|(bytes, _)| bytes))
+        Ok(self.layout_update()?.map(|packet| match packet {
+            Packet::Partial(bytes) => bytes,
+            Packet::Model(sections) => sections.bytes,
+        }))
     }
 
-    pub(super) fn layout_update_bytes(&mut self) -> Result<Option<(Vec<u8>, bool)>, serde_json::Error> {
+    pub(super) fn layout_update(&mut self) -> Result<Option<Packet>, serde_json::Error> {
         let mut bytes = Vec::new();
-        let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, SnapshotFormatter);
-        Ok(self
-            .take_snapshot_with(&mut serializer, true)?
-            .map(|(_, complete)| (bytes, complete)))
+        let mut sections = None;
+        let taken = self.take_snapshot_using(&mut serde_json::Serializer::with_formatter(&mut bytes, SnapshotFormatter), true,
+            |host, _, update| {
+                sections = Some(host.snapshot_sections(update, host.model_layout)?);
+                Ok(())
+            })?;
+        Ok(taken.map(|_| sections.map_or(Packet::Partial(bytes), Packet::Model)))
     }
 
     /// Painting is reported ready only once a contact would paint: the brush
@@ -161,6 +201,15 @@ impl NativeHost {
         &mut self,
         serializer: S,
         layout: bool,
+    ) -> Result<Option<(S::Ok, bool)>, S::Error> {
+        self.take_snapshot_using(serializer, layout, |host, serializer, update| host.serialize_snapshot(serializer, update, host.model_layout))
+    }
+
+    fn take_snapshot_using<S: Serializer>(
+        &mut self,
+        serializer: S,
+        layout: bool,
+        model: impl FnOnce(&Self, S, &layer_ui::WorkspaceUpdate) -> Result<S::Ok, S::Error>,
     ) -> Result<Option<(S::Ok, bool)>, S::Error> {
         let key = SnapshotKey {
             revision: self.session.state().revision,
@@ -287,7 +336,7 @@ impl NativeHost {
             self.last_camera_revision = Some(camera.revision);
             return Ok(Some((snapshot, false)));
         }
-        let snapshot = self.serialize_snapshot(serializer, &update,self.model_layout)?;
+        let snapshot = model(self, serializer, &update)?;
         // A serializer failure cannot acknowledge an update that was not sent.
         self.last_snapshot = Some(key);
         self.last_workspace_content_revision = Some(update.content_revision);
@@ -335,6 +384,22 @@ impl NativeHost {
         update: &layer_ui::WorkspaceUpdate,
         representation: crate::ModelLayout,
     ) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        self.snapshot_entries(&mut map, update, representation)?;
+        map.end()
+    }
+    fn snapshot_sections(&self, update: &layer_ui::WorkspaceUpdate, representation: crate::ModelLayout) -> Result<Sections, serde_json::Error> {
+        let mut sections = Sections { bytes: vec![b'{'], fields: Vec::new() };
+        self.snapshot_entries(&mut sections, update, representation)?;
+        sections.bytes.push(b'}');
+        Ok(sections)
+    }
+    fn snapshot_entries<E: Entries>(
+        &self,
+        map: &mut E,
+        update: &layer_ui::WorkspaceUpdate,
+        representation: crate::ModelLayout,
+    ) -> Result<(), E::Error> {
         let mut layout = self.session.layout(self.logical);
         if representation == crate::ModelLayout::Packed {
             layout=self.vector_layout(layout);
@@ -382,45 +447,44 @@ impl NativeHost {
             label: id.localized_label(self.session.localization()),
             model: self.session.application_menu(id),
         });
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("workspace_update", update)?;
-        map.serialize_entry("state", state)?;
-        map.serialize_entry("presented_layer_rows", &state.layer_tools.presented_rows(&state.layers))?;
-        map.serialize_entry("layout", &layout)?;
+        map.entry("workspace_update", update)?;
+        map.entry("state", state)?;
+        map.entry("presented_layer_rows", &state.layer_tools.presented_rows(&state.layers))?;
+        map.entry("layout", &layout)?;
         if layout.phone.is_some() {
-            map.serialize_entry("phone_tools", &state.phone_tools())?;
-            map.serialize_entry("phone_settings", &state.phone_settings())?;
-            map.serialize_entry("phone_sliders", &layer_ui::PhoneLayout::SLIDERS.map(|control| state.toolbar_component(control)))?;
-            map.serialize_entry("capy_caption", &self.session.capy_caption(self.logical))?;
+            map.entry("phone_tools", &state.phone_tools())?;
+            map.entry("phone_settings", &state.phone_settings())?;
+            map.entry("phone_sliders", &layer_ui::PhoneLayout::SLIDERS.map(|control| state.toolbar_component(control)))?;
+            map.entry("capy_caption", &self.session.capy_caption(self.logical))?;
         }
-        map.serialize_entry("panels", &panels)?;
-        map.serialize_entry("bubbles", &bubbles)?;
-        map.serialize_entry(
+        map.entry("panels", &panels)?;
+        map.entry("bubbles", &bubbles)?;
+        map.entry(
             "filter_preview_revision",
             &self.session.filter_preview_revision(),
         )?;
-        map.serialize_entry("application_menus", &menus)?;
-        map.serialize_entry("header", &self.session.header_view_with((representation == crate::ModelLayout::Inline).then(|| self.session.application_menu_from(
+        map.entry("application_menus", &menus)?;
+        map.entry("header", &self.session.header_view_with((representation == crate::ModelLayout::Inline).then(|| self.session.application_menu_from(
             layer_ui::ApplicationMenu::Primary,
             |id| menus.iter().find(|menu| menu.id == id).map(|menu| menu.model.sections.clone()).unwrap_or_default(),
         ))))?;
-        map.serialize_entry("proof_panel", &layer_ui::color_management::proof_view(&self.session))?;
-        map.serialize_entry("color_preview", &self.color_preview())?;
+        map.entry("proof_panel", &layer_ui::color_management::proof_view(&self.session))?;
+        map.entry("color_preview", &self.color_preview())?;
         let colors = state.display_colors();
-        map.serialize_entry("color_panel", &self.color_view(colors))?;
-        map.serialize_entry("color_edit_context", &self.session.color_edit_context())?;
-        map.serialize_entry("color_wheel_context", &self.session.color_wheel_context())?;
+        map.entry("color_panel", &self.color_view(colors))?;
+        map.entry("color_edit_context", &self.session.color_edit_context())?;
+        map.entry("color_wheel_context", &self.session.color_wheel_context())?;
         let (display, rendition) = match self.ui_color {
             crate::UiColor::Mapped => (layer_core::color::RgbSpace::Srgb, Some(self.session.effective_sdr_rendition())),
             crate::UiColor::Tagged(space) => (space, None),
         };
-        map.serialize_entry("paint_pair", &colors.paint_pair(display, rendition))?;
-        map.serialize_entry(
+        map.entry("paint_pair", &colors.paint_pair(display, rendition))?;
+        map.entry(
             "palette_panel",
             &self.palette_panel(""),
         )?;
         let document_spec = layer_ui::new_document_spec(self.session.localization());
-        map.serialize_entry("document_options", &json!({
+        map.entry("document_options", &json!({
             "dialog": document_spec.dialog, "unsaved_description": document_spec.unsaved_description, "discard_label": document_spec.discard,
             "cancel_label": document_spec.cancel,
             "save_label": layer_ui::DocumentRequest::ConfirmClose { title: String::new() }.accept_label(self.session.localization()),
@@ -428,36 +492,36 @@ impl NativeHost {
             "filter_label": layer_ui::DocumentRequest::Open.filter(self.session.localization()).0,
             "extension": layer_ui::DocumentRequest::Open.filter(self.session.localization()).1,
             "photo_extensions": layer_color::photo::extensions().collect::<Vec<_>>()}))?;
-        map.serialize_entry("preferences", &self.session.preferences())?;
-        map.serialize_entry("picker", &self.session.tool_picker())?;
-        map.serialize_entry("workspace_menu", &self.session.workspace_menu())?;
-        map.serialize_entry("toolbar_prompt", &self.session.toolbar_prompt())?;
-        map.serialize_entry("toolbar_manager", &self.session.toolbar_manager())?;
-        map.serialize_entry("panel_measurements", &state.workspace.layout.measurements)?;
-        map.serialize_entry("titlebar_insets", &state.workspace.layout.titlebar_insets)?;
-        map.serialize_entry("header_presentation", &state.workspace.layout.header_presentation)?;
-        map.serialize_entry(
+        map.entry("preferences", &self.session.preferences())?;
+        map.entry("picker", &self.session.tool_picker())?;
+        map.entry("workspace_menu", &self.session.workspace_menu())?;
+        map.entry("toolbar_prompt", &self.session.toolbar_prompt())?;
+        map.entry("toolbar_manager", &self.session.toolbar_manager())?;
+        map.entry("panel_measurements", &state.workspace.layout.measurements)?;
+        map.entry("titlebar_insets", &state.workspace.layout.titlebar_insets)?;
+        map.entry("header_presentation", &state.workspace.layout.header_presentation)?;
+        map.entry(
             "header_presentation_height",
             &state.workspace.layout.header_presentation.height,
         )?;
-        map.serialize_entry(
+        map.entry(
             "workspace_bottom_inset",
             &state.workspace.layout.bottom_inset,
         )?;
-        map.serialize_entry("chrome_hidden", &self.chrome_hidden)?;
+        map.entry("chrome_hidden", &self.chrome_hidden)?;
         let gpu_ready = self.session.engine().backend().0.is_some();
-        map.serialize_entry("gpu_ready", &gpu_ready)?;
-        map.serialize_entry("keep_zen_button", &self.keep_zen_button)?;
-        map.serialize_entry("pan_cursor", &(self.session.navigation_mode() == Some(layer_ui::NavigationMode::Pan)))?;
-        map.serialize_entry("navigation_cursor", &self.session.navigation_mode())?;
+        map.entry("gpu_ready", &gpu_ready)?;
+        map.entry("keep_zen_button", &self.keep_zen_button)?;
+        map.entry("pan_cursor", &(self.session.navigation_mode() == Some(layer_ui::NavigationMode::Pan)))?;
+        map.entry("navigation_cursor", &self.session.navigation_mode())?;
         let progress = self.shader_progress();
-        map.serialize_entry("canvas_ready", &(gpu_ready && progress.canvas_ready))?;
-        map.serialize_entry("brush_ready", &(gpu_ready && progress.brush_ready))?;
-        map.serialize_entry("canvas_notice", &self.canvas_notice())?;
-        map.serialize_entry("launch", &self.launch_state())?;
-        map.serialize_entry("shaders_ready", &(gpu_ready && progress.complete))?;
-        map.serialize_entry("error", &self.error)?;
-        map.end()
+        map.entry("canvas_ready", &(gpu_ready && progress.canvas_ready))?;
+        map.entry("brush_ready", &(gpu_ready && progress.brush_ready))?;
+        map.entry("canvas_notice", &self.canvas_notice())?;
+        map.entry("launch", &self.launch_state())?;
+        map.entry("shaders_ready", &(gpu_ready && progress.complete))?;
+        map.entry("error", &self.error)?;
+        Ok(())
     }
 }
 
