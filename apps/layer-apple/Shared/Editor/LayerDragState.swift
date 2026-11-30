@@ -10,8 +10,8 @@ struct LayerRowInputs: Equatable, Sendable {
     let rows: [String]
     let dragRevision: UInt64?
 
-    @MainActor static func read(state: SnapshotProjection, swiped: UInt64?, dragging: Bool) -> LayerRowInputs {
-        let rows = state["layers"].array.map { row in
+    @MainActor static func read(layers: [JSON], state: SnapshotProjection, swiped: UInt64?, dragging: Bool) -> LayerRowInputs {
+        let rows = layers.map { row in
             let id = row["id"].uint
             let key = "\(id):\(row["can_drop_below"].bool):\(row["drag_from_handle"].bool):\(row["drag_from_body"].stableKey)"
             return swiped == id ? key + ":\(row["swipe_actions"].stableKey):\(row["right_swipe"].isNull)" : key

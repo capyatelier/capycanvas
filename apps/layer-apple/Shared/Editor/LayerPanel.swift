@@ -16,7 +16,7 @@ struct LayerPanel: View {
     private var view: SnapshotProjection { store.layerTools }
     private var current: SnapshotProjection { store.editingLayer }
     private var editingTarget: String { JSON([store.documentFile["epoch"].raw, current["id"].raw]).stableKey }
-    private var layers: [JSON] { store.state["layers"].array }
+    private var layers: [JSON] { store.layerRows }
     private var rows: [LayerPanelRow] {
         layers.map { LayerPanelRow(layer: $0) }
     }
@@ -232,7 +232,7 @@ private struct LayerConnections: View {
     let frames: [UInt64: LayerRowFrame]
     var body: some View {
         GeometryReader { allocation in
-            let rows = store.state["layers"].array
+            let rows = store.layerRows
             let connections = store.layerTools["connections"].array
             let palette = EditorPalette(source: store.state["palette"])
             let order = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($0.element["id"].uint, $0.offset) })

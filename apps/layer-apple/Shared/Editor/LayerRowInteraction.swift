@@ -112,7 +112,7 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
     @Published private(set) var menu = JSON()
     @Published private(set) var menuSource: LayerMenuSource?
     private var menuRequest = UUID()
-    private var layers: [JSON] { store?.state["layers"].array ?? [] }
+    private var layers: [JSON] { store?.layerRows ?? [] }
     private var epoch: UInt64 { store?.documentFile["epoch"].uint ?? 0 }
     private var dragRevision: UInt64 { store?.state.unobserved["revision"].uint ?? 0 }
     private var renaming: UInt64? { store?.layerTools["rename_layer"].optionalUInt }
@@ -251,7 +251,7 @@ enum LayerMenuSource: Equatable { case row(UInt64), footer }
     func closeMenu() { menuRequest = UUID(); if menuSource != nil { menuSource = nil }; if !menu.isNull { menu = JSON() } }
     var inputs: LayerRowInputs {
         guard let store else { return LayerRowInputs(rows: [], dragRevision: nil) }
-        return LayerRowInputs.read(state: store.state, swiped: store.layerSwipe.layer, dragging: drag != nil)
+        return LayerRowInputs.read(layers: store.layerRows, state: store.state, swiped: store.layerSwipe.layer, dragging: drag != nil)
     }
     func validate() {
         // A document edit can remove the source while the pointer is stationary.

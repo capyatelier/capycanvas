@@ -17,6 +17,9 @@ enum NativeDelivery: @unchecked Sendable {
     private let commands = SnapshotProjection()
     private let panels = SnapshotProjection()
     private let menus = SnapshotProjection()
+    private let layerRowsSignal = SnapshotSignal()
+    private var layerRowsValue = JSON()
+    private var layerRowsArray: [JSON] = []
     private var generation: UInt64?
     private var newest: UInt64?
     let workspace = WorkspaceMotion()
@@ -26,6 +29,7 @@ enum NativeDelivery: @unchecked Sendable {
     var documentTabs: SnapshotProjection { documentTabsFields }
     var layerTools: SnapshotProjection { layerToolsFields }
     var editingLayer: SnapshotProjection { editingLayerFields }
+    var layerRows: [JSON] { layerRowsSignal.read(); return layerRowsArray }
     func command(_ id: String) -> JSON { commands[id] }
     func panel(_ id: String) -> JSON { panels[id] }
     func applicationMenu(_ id: String) -> JSON { menus[id] }
@@ -90,6 +94,13 @@ enum NativeDelivery: @unchecked Sendable {
         changes += stageNested(documentTabsFields, from: model["document_tabs"], prefix: ["document_tabs"], complete: complete, delivery: delivery)
         changes += stageNested(layerToolsFields, from: nextState["layer_tools"], prefix: ["state", "layer_tools"], complete: complete, delivery: delivery)
         changes += stageNested(editingLayerFields, from: nextState["layer_tools"]["editing_layer"], prefix: ["state", "layer_tools", "editing_layer"], complete: complete, delivery: delivery)
+        if complete || delivery.touches(["state", "layers"]) {
+            let nextLayers = nextState["layers"]
+            let changed = !Self.sameLayerRows(layerRowsValue.raw, nextLayers.raw)
+            layerRowsValue = nextLayers
+            layerRowsArray = nextLayers.array
+            if changed { changes.append(layerRowsSignal) }
+        }
         if complete || delivery.touches(["state", "commands"]) {
             changes += commands.stage(SnapshotProjection.indexed(nextState["commands"]))
         }
@@ -121,5 +132,41 @@ enum NativeDelivery: @unchecked Sendable {
             path.count > prefix.count && path.starts(with: prefix) ? path[prefix.count] : nil
         })
         return projection.stage(value, candidates: candidates)
+    }
+
+    private static let ignoredLayerFields: Set<String> = ["paint_revision", "mask_revision"]
+
+    private static func sameLayerRows(_ left: Any, _ right: Any) -> Bool {
+        guard let a = left as? NSArray, let b = right as? NSArray else {
+            return SnapshotProjection.equal(left, right)
+        }
+        if a === b { return true }
+        guard a.count == b.count else { return false }
+        for index in 0..<a.count {
+            guard sameLayerRow(a[index], b[index]) else { return false }
+        }
+        return true
+    }
+
+    private static func sameLayerRow(_ left: Any, _ right: Any) -> Bool {
+        guard let a = left as? NSDictionary, let b = right as? NSDictionary else {
+            return SnapshotProjection.equal(left, right)
+        }
+        if a === b { return true }
+        var aCount = 0
+        for key in a.allKeys {
+            guard let name = key as? String else { return false }
+            if ignoredLayerFields.contains(name) { continue }
+            aCount += 1
+            guard let leftValue = a[name], let rightValue = b[name],
+                  SnapshotProjection.equal(leftValue, rightValue) else { return false }
+        }
+        var bCount = 0
+        for key in b.allKeys {
+            guard let name = key as? String else { return false }
+            if ignoredLayerFields.contains(name) { continue }
+            bCount += 1
+        }
+        return aCount == bCount
     }
 }

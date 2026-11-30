@@ -42,7 +42,7 @@ import CoreGraphics
     private func desired() -> [String: Version] {
         var result: [String: Version] = [:]
         let ids = Set(visible.values)
-        for layer in store?.state["layers"].array ?? [] {
+        for layer in store?.state.unobserved["layers"].array ?? [] {
             guard ids.contains(layer["id"].uint) else { continue }
             for mask in [false, true] {
                 if mask ? !layer["has_mask"].bool : !layer["has_thumbnail"].bool { continue }
@@ -64,7 +64,7 @@ import CoreGraphics
             if completed[key] == version || pending.values.contains(where: { $0.key == key }) { continue }
             next &+= 1; requests[next] = Request(key: key, version: version)
         }
-        let ids = Set(store.state["layers"].array.map { String($0["id"].uint) })
+        let ids = Set(store.state.unobserved["layers"].array.map { String($0["id"].uint) })
         let obsolete = images.keys.filter { !ids.contains(String($0.split(separator: ":")[0])) }
         for key in obsolete { images.removeValue(forKey: key); completed.removeValue(forKey: key) }
         guard !requests.isEmpty || !pending.isEmpty else { return nil }

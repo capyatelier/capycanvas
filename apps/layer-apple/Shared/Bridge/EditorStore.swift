@@ -159,6 +159,7 @@ import UIKit
     var documentTabs: SnapshotProjection { ui.documentTabs }
     var layerTools: SnapshotProjection { ui.layerTools }
     var editingLayer: SnapshotProjection { ui.editingLayer }
+    var layerRows: [JSON] { ui.layerRows }
     var displayColors: JSON {
         let mask = layerTools["mask_editing"]["colors"]
         return mask.isNull ? state["colors"] : mask

@@ -309,7 +309,7 @@ private enum RustPackets {
             "state": [
                 "revision": 100,
                 "document_file": ["revision": 10, "epoch": 1, "modified": true, "close_ready": false],
-                "layers": [["id": 1, "name": "Ink", "paint_revision": 10], ["id": 2, "name": "Paper", "paint_revision": 1]],
+                "layers": [["id": 1, "name": "Ink", "paint_revision": 10, "mask_revision": 0], ["id": 2, "name": "Paper", "paint_revision": 1, "mask_revision": 0]],
                 "layer_tools": ["editing_layer": ["id": 1, "mask_selected": false, "paint_revision": 10], "tool": "brush",
                                 "mask_editing": NSNull(), "canvas_size": NSNull()],
                 "layer_properties": ["epoch": 3, "controls": [["id": "opacity"]]],
@@ -358,6 +358,8 @@ private enum RustPackets {
             _ = editor.layerTools["canvas_size"].raw
             _ = editor.editingLayer["id"].uint
             _ = editor.editingLayer["mask_selected"].bool
+            _ = editor.layerRows.count
+            _ = LayerRowInputs.read(layers: editor.layerRows, state: editor.state, swiped: nil, dragging: false)
             _ = editor.state["layer_properties"].raw
             _ = editor.state["brush"].raw
             _ = editor.state["camera"].raw
@@ -383,6 +385,10 @@ private enum RustPackets {
         }
         precondition(unchanged.value == 0, "Steady hatching lifts must not re-evaluate unchanged views")
 
+        let maskQuiet = watch { _ = editor.layerRows }
+        precondition(subscriber.send(#"{"model_update":[[["state","layers","0","mask_revision"],1]]}"#) == .update)
+        precondition(maskQuiet.value == 0, "Mask revision updates must not wake layerRows")
+
         let undoChange = watch { _ = editor.command("undo")["enabled"].bool }
         let propsChange = watch { _ = editor.state["layer_properties"]["epoch"].uint }
         let brushChange = watch { _ = editor.state["brush"]["size"].uint }
@@ -394,12 +400,14 @@ private enum RustPackets {
         let canvasSizeChange = watch { _ = editor.layerTools["canvas_size"].raw }
         let editingIDChange = watch { _ = editor.editingLayer["id"].uint }
         let editingMaskChange = watch { _ = editor.editingLayer["mask_selected"].bool }
-        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2],[["state","layer_tools","tool"],"pick_visible"],[["state","layer_tools","editing_layer","id"],2]]}"#) == .update)
+        let layerRowsChange = watch { _ = editor.layerRows }
+        precondition(subscriber.send(#"{"model_update":[[["state","commands","0","enabled"],false],[["state","layer_properties","epoch"],4],[["state","brush","size"],20],[["document_tabs","tabs"],[{"id":1,"title":"Sketch"},{"id":2,"title":"Study"}]],[["state","document_file","epoch"],2],[["state","layer_tools","tool"],"pick_visible"],[["state","layer_tools","editing_layer","id"],2],[["state","layers","0","name"],"Linework"]]}"#) == .update)
         precondition(undoChange.value == 1 && propsChange.value == 1 && brushChange.value == 1
             && tabsCountChange.value == 1 && tabsSelectedChange.value == 0
             && epochChange.value == 1 && modifiedChange.value == 0
             && toolChange.value == 1 && canvasSizeChange.value == 0
             && editingIDChange.value == 1 && editingMaskChange.value == 0
+            && layerRowsChange.value == 1 && editor.layerRows[0]["name"].string == "Linework"
             && editor.documentTabs["tabs"].array.count == 2 && editor.documentFile["epoch"].uint == 2
             && editor.layerTools["tool"].string == "pick_visible" && editor.editingLayer["id"].uint == 2)
 
@@ -422,6 +430,20 @@ private enum RustPackets {
         precondition(subscriber.send(#"{"model_update":[[["state","revision"],120]]}"#) == .update)
         precondition(tabCountOverlay.value == 0 && tabErrorRollback.value == 1
             && editor.documentTabs["storage_error"].isNull)
+
+        let completeLayerQuiet = watch { _ = editor.layerRows }
+        var restaged = editor.snapshot.unobserved
+        var restagedState = restaged["state"].object
+        var restagedLayers = editor.state.unobserved["layers"].array.map(\.object)
+        restagedLayers[0]["paint_revision"] = 999
+        restagedState["layers"] = restagedLayers
+        restaged = restaged.replacing("state", with: JSON(restagedState))
+        precondition(subscriber.full(restaged) == .full)
+        precondition(completeLayerQuiet.value == 0 && editor.state.unobserved["layers"][0]["paint_revision"].uint == 999)
+        let completeLayerDrop = watch { _ = editor.layerRows }
+        restagedState["layers"] = [restagedLayers[0]]
+        precondition(subscriber.full(restaged.replacing("state", with: JSON(restagedState))) == .full)
+        precondition(completeLayerDrop.value == 1 && editor.layerRows.count == 1)
         print("A10X steady hatching sequence passed: 10 lifts left all unchanged view inputs quiet")
     }
 
@@ -955,7 +977,7 @@ private enum RustPackets {
         ])) == .full)
 
         var idleInputs = LayerRowInputs(rows: [], dragRevision: nil)
-        let idleWatch = watch { idleInputs = LayerRowInputs.read(state: editor.state, swiped: nil, dragging: false) }
+        let idleWatch = watch { idleInputs = LayerRowInputs.read(layers: editor.layerRows, state: editor.state, swiped: nil, dragging: false) }
         precondition(idleInputs.dragRevision == nil)
         precondition(subscriber.send(#"{"model_update":[[["state","revision"],11]]}"#) == .update)
         precondition(idleWatch.value == 0, "Idle layer row inputs must not observe state.revision")
@@ -964,7 +986,7 @@ private enum RustPackets {
         var preview = LayerDropPreview(id: 1, revision: 11)
         let firstRequest = preview.prepare(hit: hitGroup, revision: 11, refresh: false)!
         var dragInputsBefore = LayerRowInputs(rows: [], dragRevision: nil)
-        let dragWatch = watch { dragInputsBefore = LayerRowInputs.read(state: editor.state, swiped: nil, dragging: true) }
+        let dragWatch = watch { dragInputsBefore = LayerRowInputs.read(layers: editor.layerRows, state: editor.state, swiped: nil, dragging: true) }
         precondition(preview.apply(JSON(["epoch": 1, "target": 2, "position": "into"]),
             request: firstRequest, expectedEpoch: 1, currentEpoch: 1,
             expectedRevision: 11, currentRevision: 11, layers: editor.state["layers"].array))
@@ -972,7 +994,7 @@ private enum RustPackets {
         precondition(!preview.needsRevalidation(currentRevision: 11, currentHit: hitGroup))
 
         precondition(subscriber.send(#"{"model_update":[[["state","layers","1","selected"],true],[["state","revision"],12]]}"#) == .update)
-        let dragInputsAfter = LayerRowInputs.read(state: editor.state, swiped: nil, dragging: true)
+        let dragInputsAfter = LayerRowInputs.read(layers: editor.layerRows, state: editor.state, swiped: nil, dragging: true)
         precondition(dragWatch.value == 1 && dragInputsAfter != dragInputsBefore,
             "Adding the destination group to selection must invalidate active drag inputs")
         precondition(preview.needsRevalidation(currentRevision: 12, currentHit: hitGroup),

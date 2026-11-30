@@ -57,7 +57,7 @@ struct PanelConfiguration: View {
         case "navigator": NavigatorPanel(store: store).frame(height: 240)
         case "adjustments": AdjustmentPanel(store: store).frame(height: 280)
         case "layers":
-            let layers = store.state["layers"].array
+            let layers = store.layerRows
             EditorChoice(label: item["label"].string, options: layers.map { $0["label"].string },
                 selected: layers.firstIndex { $0["selected"].bool } ?? 0,
                 identifier: "configuration-layer", background: palette.controlFill, height: store.panelMetrics.height) {
