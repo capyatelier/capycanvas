@@ -483,8 +483,13 @@ traversal keeps its direction until a traversal completes. Discarded submissions
 that defer release their abandoned native scratch slots and material-page
 bindings before the next attempt. Completed GPU commands retain their resources;
 the reusable scratch pool does not grow with the number of cold retries.
-Retained pixels remain charged through GPU completion. Web worker completion wakes the
-host when a tile is available; native hosts retain paced pending-work polling.
+Retained pixels remain charged through GPU completion. Frame demand settles
+early on the first eligible operation that needs a frame, keeping held-frame
+and restore ordering; before sleeping, the renderer checks that each eligible
+blocked operation has a wake and uses the earliest presentation or wash
+deadline. A host with a decode-completion callback can sleep until the result
+arrives, while work without a wake still polls; a full submission slot with a
+wake parks new submissions while eligible settlement can continue.
 
 Eight-bit canvas surfaces use deterministic triangular dithering after resampling
 and display color mapping. The noise uses logical screen coordinates and the

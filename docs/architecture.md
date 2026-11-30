@@ -174,7 +174,11 @@ threads or shared memory.
 
 Frame work is incremental. New samples produce new contacts, unchanged layer
 results can be reused, and camera movement can redraw the viewport without
-rasterizing the artwork again. UI notifications separately identify affected sections of editor state, such as
+rasterizing the artwork again. UI demand skips the engine check only when UI
+animation already needs a frame, while the renderer stops its own scan at the
+first eligible operation that needs one; wake, submission-slot and deadline
+rules live in
+[Rendering and composition](internals/rendering.md#image-object-layers). UI notifications separately identify affected sections of editor state, such as
 the layer list or tool settings. These are not pixel rectangles: they tell hosts
 which controls need refreshing.
 

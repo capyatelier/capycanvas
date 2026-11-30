@@ -3424,6 +3424,30 @@ mod tests {
     }
 
     #[test]
+    fn a_root_published_during_the_backend_scan_wakes_pending_inventory_on_the_first_poll() {
+        let (_input, mut engine) = engine("Published root during scan", 64, 64);
+        engine.render_frame().unwrap();
+        let handle = engine.document().working.occurrence.unwrap();
+        let mut occurrence = engine.document().artwork.occurrences.get(handle).unwrap().clone();
+        occurrence.name = "Pending inventory".into();
+        let edit = Edit::Occurrence(layer_core::RecordChange::replace(
+            &engine.document().artwork.occurrences, handle, Some(occurrence)).unwrap());
+        engine.editor.perform(edit).unwrap();
+        let root = layer_core::raster::RasterRevision::pending();
+        engine.backend_mut().publish_root_in_next_frame = Some(root.clone());
+        assert!(engine.editor.memory_report_pending());
+        assert!(engine.backend().has_pending_submission());
+        assert!(!engine.can_park());
+        assert!(!engine.waits_on_backend());
+        let before = engine.backend().next_frame_calls.get();
+        let demand = engine.frame_demand();
+        assert_eq!(engine.backend().next_frame_calls.get() - before, 1);
+        assert!(root.try_data().is_some());
+        assert!(engine.can_park());
+        assert_eq!(demand, layer_render::FrameDemand::Work, "a root published during the backend scan must wake pending inventory on the first poll");
+    }
+
+    #[test]
     fn inventory_reports_wake_an_idle_frame_and_yield_to_active_input() {
         let (mut input, mut engine) = engine("Inventory idle", 64, 64);
         engine.render_frame().unwrap();
@@ -4084,6 +4108,7 @@ mod tests {
         open_slot_in_next_frame: bool,
         slot_opened: std::cell::Cell<bool>,
         next_frame_calls: std::cell::Cell<usize>,
+        publish_root_in_next_frame: Option<layer_core::raster::RasterRevision>,
         unrelated_submission: bool,
         time_seconds: f32,
         phases: Vec<(layer_core::authored::EffectHandle, f32)>,
@@ -4161,11 +4186,22 @@ mod tests {
             Err(BackendError(MEMORY_REFUSED))
         }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.refusals.is_empty()).then(|| self.refusals.remove(0)) }
-        fn has_pending_submission(&self) -> bool { self.unrelated_submission }
+        fn has_pending_submission(&self) -> bool {
+            self.unrelated_submission || self.publish_root_in_next_frame.as_ref().is_some_and(|root| root.try_data().is_none())
+        }
         fn next_frame(&self) -> layer_render::FrameDemand {
             self.next_frame_calls.set(self.next_frame_calls.get() + 1);
             if self.open_slot_in_next_frame { self.slot_opened.set(true); }
-            layer_render::FrameDemand::Wait
+            if let Some(root) = &self.publish_root_in_next_frame {
+                if root.try_data().is_none() {
+                    publish_backed(root, layer_core::raster::RasterPlane::Color, self.color);
+                }
+            }
+            if self.publish_root_in_next_frame.as_ref().is_some_and(|root| root.try_data().is_none()) {
+                layer_render::FrameDemand::Work
+            } else {
+                layer_render::FrameDemand::Wait
+            }
         }
         fn can_submit(&self) -> bool { !(self.slot_full && !self.slot_opened.get()) }
         fn waits_for_frame_slot(&self) -> bool { self.slot_full && !self.slot_opened.get() }

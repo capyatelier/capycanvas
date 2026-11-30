@@ -146,58 +146,74 @@ impl<T> Delivery<T> {
 impl WgpuRasterizer {
     #[cfg(test)]
     pub(crate) fn outstanding_terms(&self) -> Vec<(&'static str, Outstanding)> {
-        self.outstanding().into_iter().filter_map(|(term, state)| state.map(|state| (term, state))).collect()
+        let mut terms = Vec::new();
+        self.visit_outstanding(|term, state| { terms.push((term, state)); std::ops::ControlFlow::Continue(()) });
+        terms
     }
-    fn outstanding(&self) -> [(&'static str, Option<Outstanding>); 29] {
-        let held = self.held_frame.is_some();
-        let restoring = self.restore_preparation().is_some();
-        self.terms().map(|(term, state)| (term, state.filter(|state| if held {
-            *state != Outstanding::Runnable || matches!(term, "held frame" | "display selection" | "settling" | "display retention" | "startup" | "regions")
-        } else {
-            !restoring || matches!(term, "restore preparation" | "display selection" | "settling" | "display retention")
-        })))
-    }
-    fn terms(&self) -> [(&'static str, Option<Outstanding>); 29] {
+    fn visit_outstanding(&self, mut visit: impl FnMut(&'static str, Outstanding) -> std::ops::ControlFlow<()>) -> bool {
+        use std::ops::ControlFlow;
         use Outstanding::{Blocked, Runnable};
-        let decode = self.image_decode_waiting();
-        let gated = |pending: bool| pending.then_some(if decode { Blocked(Input::Decode) } else { Runnable });
-        let objects = self.scene.as_deref().and_then(|scene| scene.objects_outstanding(self));
-        [
-            ("held frame", self.held_frame.as_ref().and_then(|wait| wait.demand(self))),
-            ("display selection", self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self))),
-            ("selection previews", self.selection_previews_outstanding()),
-            ("fill preview", self.fill_preview_outstanding()),
-            ("held decode results", self.held_result_ready().then_some(Runnable)),
-            ("fill edges", self.fill_edges_preflight.as_ref().and_then(|state| state.demand(self))),
-            ("bake preflight", self.bake_preflight.as_ref().filter(|state| state.pending())
-                .map(|state| if state.waiting() { Blocked(Input::Decode) } else { Runnable })),
-            ("restore preparation", self.restore_preparation()),
-            ("effect analysis", self.analysis_dirty.then_some(Runnable)),
-            ("transform damage", (!self.transform_damage.is_empty()).then_some(Runnable)),
-            ("document damage", (!self.document_damage.is_empty()).then_some(Runnable)),
-            ("settling", self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
-                else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
-                else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), self.restore_preparation()).unwrap_or(Runnable) })),
-            ("retouch sources", self.retouch.as_ref().and_then(|retouch| Outstanding::either(retouch.refused_room(self),
-                gated(retouch.pending()).map(|state| if retouch.compiled() { state } else { Blocked(Input::Compile) })))),
-            ("navigator", self.navigator.outstanding(self).map(|state| match objects { Some(Blocked(input)) => Blocked(input), _ => state })),
-            ("floor", crate::scene::scale::Floor::demand(self)),
-            ("raster names", self.scale_display.as_ref().is_some_and(|cache| cache.waiting_for_name(self)).then_some(Blocked(Input::Name))),
-            ("transform sources", self.transform_preview.as_ref().and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self))),
-            ("transform standby", self.moving_pixels.as_ref().filter(|_| self.transform_preview.is_none())
-                .and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self))),
-            ("moving images", self.moving_images_outstanding()),
-            ("decodes", gated(self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending()))),
-            ("objects", objects.filter(|_| self.moving_layer.is_none())),
-            ("display", self.scale_display.as_ref().and_then(|cache| cache.outstanding(self))),
-            ("display retention", if self.retention_above_grant() || self.reclaim_due() || self.victims_marked() { Some(Runnable) } else { self.memory.reclaim_unanswered().then_some(Blocked(Input::Residency)) }),
-            ("paper shade", self.paper_shade_work_pending().then_some(Runnable)),
-            ("startup", self.startup_outstanding()),
-            ("regions", self.regions_outstanding()),
-            ("pen-down tiles", self.pen_down_warm_due().then_some(Runnable)),
-            ("liquify sources", self.liquify_sources_due().then_some(Runnable)),
-            ("watercolor", self.wet.demand()),
-        ]
+        let held = self.held_frame.is_some();
+        let restore = self.restore_preparation();
+        let display_selection = || self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self));
+        let settling = || self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
+            else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
+            else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), restore).unwrap_or(Runnable) });
+        let display_retention = || if self.retention_above_grant() || self.reclaim_due() || self.victims_marked() { Some(Runnable) }
+            else { self.memory.reclaim_unanswered().then_some(Blocked(Input::Residency)) };
+        let mut emit = |term: &'static str, state: Option<Outstanding>| -> ControlFlow<()> {
+            let Some(state) = state else { return ControlFlow::Continue(()); };
+            let allowed = !held || state != Runnable || matches!(term, "held frame" | "display selection" | "settling" | "display retention" | "startup" | "regions");
+            if allowed { visit(term, state) } else { ControlFlow::Continue(()) }
+        };
+        if !held && restore.is_some() {
+            return (|| -> ControlFlow<()> {
+                emit("display selection", display_selection())?;
+                emit("restore preparation", restore)?;
+                emit("settling", settling())?;
+                emit("display retention", display_retention())
+            })().is_break();
+        }
+        let mut decode_waiting = None;
+        let mut gated = |pending: bool| pending.then(|| {
+            if *decode_waiting.get_or_insert_with(|| self.image_decode_waiting()) { Blocked(Input::Decode) } else { Runnable }
+        });
+        let mut objects = None;
+        let mut scene_objects = || *objects.get_or_insert_with(|| self.scene.as_deref().and_then(|scene| scene.objects_outstanding(self)));
+        (|| -> ControlFlow<()> {
+            emit("held frame", self.held_frame.as_ref().and_then(|wait| wait.demand(self)))?;
+            emit("display selection", display_selection())?;
+            emit("selection previews", self.selection_previews_outstanding())?;
+            emit("fill preview", self.fill_preview_outstanding())?;
+            emit("held decode results", self.held_result_ready().then_some(Runnable))?;
+            emit("fill edges", self.fill_edges_preflight.as_ref().and_then(|state| state.demand(self)))?;
+            emit("bake preflight", self.bake_preflight.as_ref().filter(|state| state.pending())
+                .map(|state| if state.waiting() { Blocked(Input::Decode) } else { Runnable }))?;
+            emit("restore preparation", restore)?;
+            emit("effect analysis", self.analysis_dirty.then_some(Runnable))?;
+            emit("transform damage", (!self.transform_damage.is_empty()).then_some(Runnable))?;
+            emit("document damage", (!self.document_damage.is_empty()).then_some(Runnable))?;
+            emit("settling", settling())?;
+            emit("retouch sources", self.retouch.as_ref().and_then(|retouch| Outstanding::either(retouch.refused_room(self),
+                gated(retouch.pending()).map(|state| if retouch.compiled() { state } else { Blocked(Input::Compile) }))))?;
+            emit("navigator", self.navigator.outstanding(self).map(|state| match scene_objects() { Some(Blocked(input)) => Blocked(input), _ => state }))?;
+            emit("floor", crate::scene::scale::Floor::demand(self))?;
+            emit("raster names", self.scale_display.as_ref().is_some_and(|cache| cache.waiting_for_name(self)).then_some(Blocked(Input::Name)))?;
+            emit("transform sources", self.transform_preview.as_ref().and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
+            emit("transform standby", self.moving_pixels.as_ref().filter(|_| self.transform_preview.is_none())
+                .and(self.transform_sources.as_ref()).and_then(|wait| wait.demand(self)))?;
+            emit("moving images", self.moving_images_outstanding())?;
+            emit("decodes", gated(self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending())))?;
+            emit("objects", if self.moving_layer.is_none() { scene_objects() } else { None })?;
+            emit("display", self.scale_display.as_ref().and_then(|cache| cache.outstanding(self)))?;
+            emit("display retention", display_retention())?;
+            emit("paper shade", self.paper_shade_work_pending().then_some(Runnable))?;
+            emit("startup", self.startup_outstanding())?;
+            emit("regions", self.regions_outstanding())?;
+            emit("pen-down tiles", self.pen_down_warm_due().then_some(Runnable))?;
+            emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
+            emit("watercolor", self.wet.demand())
+        })().is_break()
     }
     pub(crate) fn moving_images_outstanding(&self) -> Option<Outstanding> {
         let images = &self.moving_images;
@@ -234,14 +250,26 @@ impl WgpuRasterizer {
         self.gpu_results_pending() || self.restore_awaits_gpu() || self.fill_edges_preflight.as_ref().is_some_and(scene::fill_edges::FillEdgesPreflight::awaits_gpu)
     }
     pub(crate) fn frame_slot_blocked(&self) -> bool { !self.can_submit() && self.wakes(Input::FrameSlot) }
-    fn unwoken(&self) -> impl Iterator<Item = (&'static str, Outstanding)> + '_ {
-        let slot = self.frame_slot_blocked();
-        self.outstanding().into_iter().filter_map(move |(term, state)| match state? {
-            Outstanding::Runnable => (!slot || term == "settling").then_some((term, Outstanding::Runnable)),
-            Outstanding::Blocked(input) => (!self.wakes(input)).then_some((term, Outstanding::Blocked(input))),
-        })
+    fn term_unwoken(&self, slot: bool, term: &'static str, state: Outstanding) -> bool {
+        match state {
+            Outstanding::Runnable => !slot || term == "settling",
+            Outstanding::Blocked(input) => !self.wakes(input),
+        }
     }
-    pub(crate) fn frame_work(&self) -> bool { self.unwoken().next().is_some() }
+    #[cfg(test)]
+    fn unwoken(&self) -> Vec<(&'static str, Outstanding)> {
+        let slot = self.frame_slot_blocked();
+        let mut terms = Vec::new();
+        self.visit_outstanding(|term, state| {
+            if self.term_unwoken(slot, term, state) { terms.push((term, state)); }
+            std::ops::ControlFlow::Continue(())
+        });
+        terms
+    }
+    pub(crate) fn frame_work(&self) -> bool {
+        let slot = self.frame_slot_blocked();
+        self.visit_outstanding(|term, state| if self.term_unwoken(slot, term, state) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) })
+    }
     fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };
         self.device.on_next_completion(wake) != self.observed_completions.load(std::sync::atomic::Ordering::Acquire) && self.frame_results_ready()
@@ -262,15 +290,20 @@ impl WgpuRasterizer {
         let decodes = self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending())
             || self.bake_preflight.as_ref().is_some_and(|state| state.waiting()) || !self.source_results.is_empty();
         let gpu = self.gpu_awaited();
-        let lost: Vec<_> = self.outstanding().into_iter().filter(|(_, state)| match state {
-            Some(Outstanding::Blocked(Input::Decode)) => !decodes,
-            Some(Outstanding::Blocked(Input::Gpu)) => !gpu,
-            _ => false,
-        }).collect();
+        let mut lost = Vec::new();
+        self.visit_outstanding(|term, state| {
+            let missing = match state {
+                Outstanding::Blocked(Input::Decode) => !decodes,
+                Outstanding::Blocked(Input::Gpu) => !gpu,
+                _ => false,
+            };
+            if missing { lost.push((term, state)); }
+            std::ops::ControlFlow::Continue(())
+        });
         debug_assert!(lost.is_empty(), "an idle renderer waits on inputs that are not outstanding: {lost:?}");
     }
     pub fn frame_preparation_pending(&self) -> bool {
-        self.region_step_runnable() || self.outstanding().iter().any(|(_, state)| state.is_some())
+        self.region_step_runnable() || self.visit_outstanding(|_, _| std::ops::ControlFlow::Break(()))
     }
     pub fn settled(&self) -> bool { self.can_submit() && !self.frame_preparation_pending() }
 }
@@ -281,7 +314,7 @@ pub(crate) struct DemandAudit {terms:Vec<(&'static str,Outstanding)>,counts:Opti
 #[cfg(test)]
 impl DemandAudit {
     pub(crate) fn begin(&mut self,r:&WgpuRasterizer) {
-        self.terms=r.unwoken().collect();
+        self.terms=r.unwoken();
         self.counts=Some(crate::test_support::PassCounts::snapshot());self.submissions=r.metrics.submissions;
     }
     pub(crate) fn end(&mut self,r:&WgpuRasterizer,context:std::fmt::Arguments<'_>) {
