@@ -16,6 +16,10 @@ pub trait DynQueue: DynResource {
     ) -> Result<(), DeviceError>;
     fn supports_nonblocking_present(&self, _surface: &dyn DynSurface) -> bool { false }
 
+    fn uses_strict_event_sync(&self) -> bool {
+        false
+    }
+
     unsafe fn try_present(
         &self,
         _surface: &dyn DynSurface,
@@ -51,6 +55,10 @@ impl<Q: Queue + DynResource> DynQueue for Q {
 
     fn supports_nonblocking_present(&self, surface: &dyn DynSurface) -> bool {
         Q::supports_nonblocking_present(self, surface.expect_downcast_ref())
+    }
+
+    fn uses_strict_event_sync(&self) -> bool {
+        Q::uses_strict_event_sync(self)
     }
 
     unsafe fn try_present(

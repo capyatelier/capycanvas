@@ -1296,6 +1296,10 @@ pub trait Queue: WasmNotSendSync {
     ) -> Result<(), DeviceError>;
     fn supports_nonblocking_present(&self, _surface: &<Self::A as Api>::Surface) -> bool { false }
 
+    fn uses_strict_event_sync(&self) -> bool {
+        false
+    }
+
     /// Attempt presentation without consuming the texture on backpressure.
     ///
     /// # Safety

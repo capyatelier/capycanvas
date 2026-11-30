@@ -620,6 +620,10 @@ pub(crate) struct InnerCommandEncoder {
     /// [`wgpu_hal::CommandEncoder`]: hal::CommandEncoder
     pub(crate) is_open: bool,
 
+    pub(crate) open_cb_allows_in_place: bool,
+
+    pub(crate) open_cb_has_in_place_pass: bool,
+
     /// Tracks which API is being used to encode commands.
     ///
     /// Mixing the wgpu encoding API with access to the raw hal encoder via
@@ -705,6 +709,8 @@ impl InnerCommandEncoder {
     pub(crate) fn close_and_insert_at(&mut self, index: usize) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        self.open_cb_allows_in_place = true;
+        self.open_cb_has_in_place_pass = false;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -726,6 +732,8 @@ impl InnerCommandEncoder {
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {
         assert!(self.is_open);
         self.is_open = false;
+        self.open_cb_allows_in_place = true;
+        self.open_cb_has_in_place_pass = false;
 
         let cmd_buf =
             unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
@@ -747,6 +755,8 @@ impl InnerCommandEncoder {
     fn close_if_open(&mut self) -> Result<(), DeviceError> {
         if self.is_open {
             self.is_open = false;
+            self.open_cb_allows_in_place = true;
+            self.open_cb_has_in_place_pass = false;
             let cmd_buf =
                 unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
             self.list.push(cmd_buf);
@@ -925,6 +935,8 @@ impl CommandEncoder {
                         list: Vec::new(),
                         device: device.clone(),
                         is_open: false,
+                        open_cb_allows_in_place: true,
+                        open_cb_has_in_place_pass: false,
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                     },
@@ -1202,6 +1214,11 @@ impl CommandEncoder {
                         destination,
                         destination_offset,
                     } => {
+                        if state.raw_encoder.open_cb_has_in_place_pass
+                            && device.requires_per_pass_command_buffers()
+                        {
+                            state.raw_encoder.close_if_open()?;
+                        }
                         query::resolve_query_set(
                             &mut state,
                             query_set,
@@ -1210,10 +1227,27 @@ impl CommandEncoder {
                             destination,
                             destination_offset,
                         )?;
+                        if state.raw_encoder.is_open {
+                            state.raw_encoder.open_cb_allows_in_place = false;
+                        }
                     }
                     _ => unreachable!(),
                 }
             } else {
+                if cmd_buf_data.encoder.open_cb_has_in_place_pass
+                    && device.requires_per_pass_command_buffers()
+                {
+                    cmd_buf_data.encoder.close_if_open()?;
+                }
+                let disallow_in_place = matches!(
+                    command,
+                    ArcCommand::WriteTimestamp { .. }
+                        | ArcCommand::PushDebugGroup(_)
+                        | ArcCommand::PopDebugGroup
+                        | ArcCommand::InsertDebugMarker(_)
+                        | ArcCommand::BuildAccelerationStructures { .. }
+                        | ArcCommand::TransitionResources { .. }
+                );
                 // All the other non-pass encoding routines assume the
                 // encoder is open, so open it if necessary. This state
                 // object holds an `&mut dyn hal::DynCommandEncoder`. By
@@ -1298,6 +1332,9 @@ impl CommandEncoder {
                     | ArcCommand::ResolveQuerySet { .. } => {
                         unreachable!()
                     }
+                }
+                if disallow_in_place {
+                    cmd_buf_data.encoder.open_cb_allows_in_place = false;
                 }
             }
         }
@@ -2129,3 +2166,6 @@ impl WebGpuError for PassStateError {
         inner.webgpu_error_type()
     }
 }
+
+#[cfg(test)]
+mod plain_pass_tests;

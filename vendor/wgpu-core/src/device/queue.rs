@@ -4,7 +4,7 @@ use core::{
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -49,6 +49,7 @@ use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
 pub struct Queue {
     raw: Box<dyn hal::DynQueue>,
+    hal_exposed: AtomicBool,
     pub(crate) pending_writes: Mutex<PendingWrites>,
     life_tracker: Mutex<LifetimeTracker>,
     // The device needs to be dropped last (`Device.zero_buffer` might be referenced by the encoder in pending writes).
@@ -103,6 +104,7 @@ impl Queue {
 
         Ok(Queue {
             raw,
+            hal_exposed: AtomicBool::new(false),
             device,
             pending_writes: Mutex::new(rank::QUEUE_PENDING_WRITES, pending_writes),
             life_tracker: Mutex::new(rank::QUEUE_LIFE_TRACKER, LifetimeTracker::new()),
@@ -111,6 +113,14 @@ impl Queue {
 
     pub(crate) fn raw(&self) -> &dyn hal::DynQueue {
         self.raw.as_ref()
+    }
+
+    pub(crate) fn mark_hal_exposed(&self) {
+        self.hal_exposed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn requires_per_pass_command_buffers(&self) -> bool {
+        self.hal_exposed.load(Ordering::Acquire) || self.raw.uses_strict_event_sync()
     }
 
     #[track_caller]
@@ -467,6 +477,8 @@ impl PendingWrites {
                     list: vec![cmd_buf],
                     device: device.clone(),
                     is_open: false,
+                    open_cb_allows_in_place: true,
+                    open_cb_has_in_place_pass: false,
                     api: crate::command::EncodingApi::InternalUse,
                     label: "(wgpu internal) PendingWrites command encoder".into(),
                 },

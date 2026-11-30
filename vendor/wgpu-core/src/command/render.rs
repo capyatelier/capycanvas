@@ -2285,6 +2285,87 @@ impl Global {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_encode_plain_metal_render_pass<R: super::ReferenceType>(
+    backend: wgt::Backend,
+    api: super::EncodingApi,
+    open_cb_allows_in_place: bool,
+    requires_per_pass_command_buffers: bool,
+    has_discards: bool,
+    debug_scope_depth: u32,
+    has_timestamp_writes: bool,
+    has_occlusion_query: bool,
+    has_multiview: bool,
+    has_resolve_target: bool,
+    has_discard_attachment: bool,
+    commands: &[super::RenderCommand<R>],
+) -> bool {
+    backend == wgt::Backend::Metal
+        && api != super::EncodingApi::Raw
+        && open_cb_allows_in_place
+        && !requires_per_pass_command_buffers
+        && !has_discards
+        && debug_scope_depth == 0
+        && !has_timestamp_writes
+        && !has_occlusion_query
+        && !has_multiview
+        && !has_resolve_target
+        && !has_discard_attachment
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                super::RenderCommand::SetBindGroup { .. }
+                    | super::RenderCommand::SetPipeline(_)
+                    | super::RenderCommand::SetIndexBuffer { .. }
+                    | super::RenderCommand::SetVertexBuffer { .. }
+                    | super::RenderCommand::SetBlendConstant(_)
+                    | super::RenderCommand::SetStencilReference(_)
+                    | super::RenderCommand::SetViewport { .. }
+                    | super::RenderCommand::SetImmediate { .. }
+                    | super::RenderCommand::SetScissor(_)
+                    | super::RenderCommand::Draw { .. }
+                    | super::RenderCommand::DrawIndexed { .. }
+            )
+        })
+}
+
+fn is_plain_metal_render_pass(
+    parent_state: &EncodingState<InnerCommandEncoder>,
+    base: &BasePass<ArcRenderCommand, Infallible>,
+    color_attachments: &ColorAttachments<Arc<TextureView>>,
+    depth_stencil_attachment: &Option<ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    timestamp_writes: &Option<ArcPassTimestampWrites>,
+    occlusion_query_set: &Option<Arc<QuerySet>>,
+    multiview_mask: Option<NonZeroU32>,
+) -> bool {
+    let has_resolve_target = color_attachments
+        .iter()
+        .flatten()
+        .any(|attachment| attachment.resolve_target.is_some());
+    let has_discard_attachment = color_attachments
+        .iter()
+        .flatten()
+        .any(|attachment| attachment.store_op == StoreOp::Discard)
+        || depth_stencil_attachment.as_ref().is_some_and(|attachment| {
+            attachment.depth.store_op() == StoreOp::Discard
+                || attachment.stencil.store_op() == StoreOp::Discard
+        });
+    can_encode_plain_metal_render_pass(
+        parent_state.device.backend(),
+        parent_state.raw_encoder.api,
+        parent_state.raw_encoder.open_cb_allows_in_place,
+        parent_state.device.requires_per_pass_command_buffers(),
+        parent_state.texture_memory_actions.has_discards(),
+        *parent_state.debug_scope_depth,
+        timestamp_writes.is_some(),
+        occlusion_query_set.is_some(),
+        multiview_mask.is_some(),
+        has_resolve_target,
+        has_discard_attachment,
+        &base.commands,
+    )
+}
+
 pub(super) fn encode_render_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcRenderCommand, Infallible>,
@@ -2301,18 +2382,31 @@ pub(super) fn encode_render_pass(
     let device = parent_state.device;
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
+    let in_place = is_plain_metal_render_pass(
+        parent_state,
+        &base,
+        &color_attachments,
+        &depth_stencil_attachment,
+        &timestamp_writes,
+        &occlusion_query_set,
+        multiview_mask,
+    );
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder = if in_place {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2713,12 +2807,31 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        if !in_place {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    if in_place {
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        debug_assert!(pending_query_resets.is_empty());
+        debug_assert!(indirect_draw_validation_batcher.is_empty());
+        encoder.open_cb_has_in_place_pass = true;
+        CommandEncoder::insert_barriers_from_scope(
+            encoder.raw.as_mut(),
+            tracker,
+            &scope,
+            parent_state.snatch_guard,
+        );
+        if device.requires_per_pass_command_buffers() {
+            encoder.close().map_pass_err(pass_scope)?;
+        }
+        return Ok(());
+    }
 
     {
         let transit = encoder

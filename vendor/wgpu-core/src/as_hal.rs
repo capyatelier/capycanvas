@@ -307,6 +307,7 @@ impl Global {
         profiling::scope!("Queue::as_hal");
 
         let queue = self.hub.queues.get(id);
+        queue.mark_hal_exposed();
 
         SimpleResourceGuard::new(queue, move |queue| queue.raw().as_any().downcast_ref())
     }

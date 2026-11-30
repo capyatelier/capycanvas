@@ -461,6 +461,34 @@ cargo test --offline --manifest-path vendor/wgpu-core/Cargo.toml --lib \
   --config 'patch.crates-io.wgpu-hal.path="vendor/wgpu-hal"' a_level_a_pass_writes_then_samples
 ```
 
+`wgpu-metal-in-place-plain-passes.patch` encodes plain Metal compute and render
+passes directly into the open HAL command buffer instead of closing the buffer
+and inserting a separate `(wgpu internal) Pre Pass` command buffer around every
+pass. Metal tracks resource hazards automatically for tracked allocations within
+a command buffer, while committing each `MTLCommandBuffer` carries its own
+completion and driver overhead. Plain Metal passes require a non-raw encoder
+with no pending texture discards, no active debug scope, no pass
+timestamp/occlusion/multiview/resolve/`StoreOp::Discard` options, only direct
+binding/draw/dispatch commands, an open command buffer that has not recorded
+timestamps, query resolves, debug markers, acceleration-structure builds, or
+explicit transitions (copies and clears preserve that bit, and `ResolveQuerySet`
+clears it on whichever command buffer is open on return), and a queue whose
+strict Metal event-synchronization mode is neither active
+(`hal::Queue::uses_strict_event_sync`) nor exposed via `Queue::as_hal`. If
+strict event synchronization becomes active or possible after an in-place pass
+opens a command buffer, that buffer closes before the next pass or non-pass
+command so each subsequent native buffer captures the current relay value. After
+each in-place pass, tracker transitions are merged and drained. Remove this
+patch when upstream `wgpu` avoids per-pass command-buffer splits on Metal.
+Regression tests live in `vendor/wgpu-core/src/command/plain_pass_tests.rs`
+(add `--features metal` on macOS for the hardware Metal test):
+
+```sh
+cargo test --offline --manifest-path vendor/wgpu-core/Cargo.toml --features wgsl --lib \
+  --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"' \
+  --config 'patch.crates-io.wgpu-hal.path="vendor/wgpu-hal"' command::plain_pass_tests
+```
+
 The Vulkan HAL adds `SharedDemandRefresh`, advertised only by Android surfaces
 with shared-image color-attachment support and present fences. It acquires one
 image once, retains `SHARED_PRESENT_KHR` layout, retires a bounded pool of present

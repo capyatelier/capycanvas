@@ -838,6 +838,10 @@ impl crate::Queue for Queue {
         });
         Ok(())
     }
+
+    fn uses_strict_event_sync(&self) -> bool {
+        self.shared.relay.get().is_some()
+    }
 }
 
 #[derive(Debug)]

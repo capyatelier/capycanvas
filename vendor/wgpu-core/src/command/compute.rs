@@ -654,6 +654,52 @@ impl Global {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn can_encode_plain_metal_compute_pass<R: super::ReferenceType>(
+    backend: wgt::Backend,
+    api: super::EncodingApi,
+    open_cb_allows_in_place: bool,
+    requires_per_pass_command_buffers: bool,
+    has_discards: bool,
+    debug_scope_depth: u32,
+    has_timestamp_writes: bool,
+    commands: &[super::ComputeCommand<R>],
+) -> bool {
+    backend == wgt::Backend::Metal
+        && api != super::EncodingApi::Raw
+        && open_cb_allows_in_place
+        && !requires_per_pass_command_buffers
+        && !has_discards
+        && debug_scope_depth == 0
+        && !has_timestamp_writes
+        && commands.iter().all(|command| {
+            matches!(
+                command,
+                super::ComputeCommand::SetBindGroup { .. }
+                    | super::ComputeCommand::SetPipeline(_)
+                    | super::ComputeCommand::SetImmediate { .. }
+                    | super::ComputeCommand::DispatchWorkgroups(_)
+            )
+        })
+}
+
+fn is_plain_metal_compute_pass(
+    parent_state: &EncodingState<InnerCommandEncoder>,
+    base: &BasePass<ArcComputeCommand, Infallible>,
+    timestamp_writes: &Option<ArcPassTimestampWrites>,
+) -> bool {
+    can_encode_plain_metal_compute_pass(
+        parent_state.device.backend(),
+        parent_state.raw_encoder.api,
+        parent_state.raw_encoder.open_cb_allows_in_place,
+        parent_state.device.requires_per_pass_command_buffers(),
+        parent_state.texture_memory_actions.has_discards(),
+        *parent_state.debug_scope_depth,
+        timestamp_writes.is_some(),
+        &base.commands,
+    )
+}
+
 pub(super) fn encode_compute_pass(
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcComputeCommand, Infallible>,
@@ -662,18 +708,23 @@ pub(super) fn encode_compute_pass(
     let pass_scope = PassErrorScope::Pass;
 
     let device = parent_state.device;
+    let in_place = is_plain_metal_compute_pass(parent_state, &base, &timestamp_writes);
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder = if in_place {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let mut debug_scope_depth = 0;
 
@@ -923,6 +974,21 @@ pub(super) fn encode_compute_pass(
         intermediate_trackers,
         ..
     } = state;
+
+    if in_place {
+        debug_assert!(pending_discard_init_fixups.is_empty());
+        parent_state.raw_encoder.open_cb_has_in_place_pass = true;
+        CommandEncoder::insert_barriers_from_tracker(
+            parent_state.raw_encoder.raw.as_mut(),
+            parent_state.tracker,
+            &intermediate_trackers,
+            parent_state.snatch_guard,
+        );
+        if device.requires_per_pass_command_buffers() {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
+        return Ok(());
+    }
 
     // Stop the current command encoder.
     parent_state.raw_encoder.close().map_pass_err(pass_scope)?;

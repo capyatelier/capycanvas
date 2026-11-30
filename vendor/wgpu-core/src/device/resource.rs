@@ -667,6 +667,11 @@ impl Device {
         self.adapter.backend()
     }
 
+    pub(crate) fn requires_per_pass_command_buffers(&self) -> bool {
+        self.get_queue()
+            .is_none_or(|queue| queue.requires_per_pass_command_buffers())
+    }
+
     pub fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
