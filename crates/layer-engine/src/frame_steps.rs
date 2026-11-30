@@ -60,7 +60,7 @@ impl FrameSteps {
         let mut end = self.batch;
         while let Some(batch) = batches.get(end).filter(|batch| !matches!(batch.kind, DabBatchKind::RasterOperation(_))) {
             let more = material_page_jobs(std::slice::from_ref(batch));
-            if end > self.batch && jobs + more > MATERIAL_PAGE_JOBS_PER_FRAME && !same_watercolor_update(&batches[end - 1], batch) {
+            if end > self.batch && jobs + more > MATERIAL_PAGE_JOBS_PER_FRAME {
                 break;
             }
             jobs += more;
@@ -73,7 +73,7 @@ impl FrameSteps {
 pub(super) fn material_page_jobs(batches: &[DabBatch]) -> u32 {
     batches
         .iter()
-        .filter(|batch| batch.kind == DabBatchKind::Persistent && batch.style.execution != BrushExecution::Dry
+        .filter(|batch| batch.kind == DabBatchKind::Persistent && !matches!(batch.style.execution, BrushExecution::Dry | BrushExecution::Watercolor)
             && !batch.style.execution.retouches())
         .map(|batch| covered_tiles(batch.damage).saturating_mul(if batch.style.execution == BrushExecution::Smudge
             && batch.style.blender.kind == layer_core::BlenderKind::Dither {
@@ -89,13 +89,4 @@ pub(super) fn covered_tiles(rect: Rect) -> u32 {
     let tile = layer_core::raster::TILE_SIZE as f32;
     let span = |min: f32, max: f32| ((max / tile).ceil() - (min.max(0.) / tile).floor()).max(0.) as u32;
     span(rect.min.x, rect.max.x) * span(rect.min.y, rect.max.y)
-}
-
-fn same_watercolor_update(earlier: &DabBatch, later: &DabBatch) -> bool {
-    earlier.style.execution == BrushExecution::Watercolor
-        && later.style.execution == BrushExecution::Watercolor
-        && earlier.kind == later.kind
-        && earlier.stroke_id == later.stroke_id
-        && earlier.target == later.target
-        && earlier.material_update == later.material_update
 }

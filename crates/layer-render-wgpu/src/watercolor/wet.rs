@@ -1,0 +1,620 @@
+use super::{Dab, Look, Phase, Timeline, WetLayer, SLOT_CELLS, TILE_PIXELS};
+use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
+use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId};
+use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Weak};
+
+const SETTLE: f32 = 0.012;
+const SETTLED_PAPER: u64 = 180;
+const FORCED_PAPER: u64 = 20 * 360;
+const LOOKAHEAD_NS: u64 = 4_000_000;
+const SAMPLES: usize = 4;
+const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
+const EDGES: [[i64; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
+
+pub(crate) fn simulates(style: &DabStyle) -> bool { style.execution == BrushExecution::Watercolor && style.mode == DabMode::Paint }
+
+pub(crate) fn simulated(batch: &DabBatch) -> bool {
+    simulates(&batch.style) && matches!(batch.target, SourceTarget::Paint(_)) && !matches!(batch.kind, DabBatchKind::RasterOperation(_))
+}
+
+pub(crate) fn painting<'a>(packet: FramePacket<'a>) -> impl Iterator<Item = &'a DabBatch> {
+    packet.dab_batches.iter().filter(|batch| batch.kind == DabBatchKind::Persistent && simulated(batch))
+}
+
+fn transport(style: &DabStyle) -> [f32; 4] {
+    style.transport.as_ref().map_or([0.52, 0.16, 26., 0.86], |t| [t.wet_flow, t.dry_flow, t.distance, t.water_load])
+}
+
+impl Look {
+    pub(crate) fn of(style: &DabStyle) -> Self {
+        let [wet_flow, dry_flow, distance, _] = transport(style);
+        Self {
+            spread: 2f32.powf(2. * (wet_flow - 0.5)),
+            drying: 2f32.powf((27. - distance) / 24.),
+            deposit: 1.,
+            wet_edge: 5.5 * style.rendering.wet_edge,
+            rim_seconds: (style.rendering.edge_width / 1200.).max(1. / 120.),
+            rewet_lift: 33. * style.rendering.burnt_edge,
+            pin: 0.3125 * dry_flow,
+            wick: 0.125 * dry_flow,
+        }
+    }
+}
+
+impl Dab {
+    pub(crate) fn of(dab: &layer_render::Dab, style: &DabStyle) -> Self {
+        let [r, g, b, alpha] = dab.color_rgba_linear;
+        let load = alpha * style.opacity * style.wet_mix.amount_of_paint * (1. - style.wet_mix.dilution);
+        Self {
+            center: [dab.center.x, dab.center.y],
+            radii: dab.radii,
+            rotation: dab.rotation,
+            hardness: dab.hardness,
+            water: 0.25 + 0.5 * transport(style)[3],
+            absorbance: [r, g, b].map(|c| -c.clamp((-5f32).exp(), 1.).ln() * load),
+            pickup: style.wet_mix.pull,
+            flow: dab.flow,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Context { pub paper: Option<PaperBinding>, pub selection: Option<Arc<Selection>>, pub alpha_locked: bool }
+impl Context {
+    pub(crate) fn of(style: &DabStyle) -> Self {
+        Self { paper: style.paper.clone(), selection: style.selection.clone(), alpha_locked: style.alpha_locked }
+    }
+}
+
+pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_ceil(TILE_PIXELS)) }
+
+pub(crate) use layer_render::watercolor_footprint as footprint;
+
+pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(crate::scene::Settlement), Inject { batch: usize, skip: usize } }
+
+#[derive(Default)]
+pub(crate) struct Writes { pub tiles: BTreeSet<[u32; 2]>, pub capture: Option<RasterRevision>, pub reset: bool, pub growth: Vec<[u32; 2]> }
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub ready: bool,
+    pub settling: bool,
+    pub failure: Option<GpuRasterError>,
+    pub ops: VecDeque<(usize, Op)>,
+    pub writes: BTreeMap<SourceTarget, Writes>,
+    pub outputs: Vec<(SourceTarget, [u32; 2])>,
+    pub required: Vec<(SourceTarget, [u32; 2])>,
+    pub bytes: u64,
+    pub growth: u64,
+}
+
+#[derive(Clone)]
+struct Sample { ticket: u64, paper: u64, epoch: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<Arc<[u32]>>> }
+
+#[derive(Clone)]
+pub(crate) struct WetTarget {
+    pub layer: WetLayer,
+    pub look: Look,
+    pub context: Context,
+    pub bases: BTreeMap<[u32; 2], Option<wgpu::TextureView>>,
+    pub pigment: BTreeSet<[u32; 2]>,
+    pub frozen: bool,
+    pub ending: Option<RasterIdentity>,
+    pub ended: bool,
+    pub stroke: StrokeId,
+    pub projection: u64,
+    pub written: BTreeMap<[u32; 2], u64>,
+    pub fresh: BTreeSet<[u32; 2]>,
+    pub captured: Option<RasterIdentity>,
+    pub freeze: u64,
+    pub inked: u64,
+    pub selection: Option<Arc<crate::selection_clip::SelectionClip>>,
+    pub charge: Arc<crate::residency::Charge>,
+    pub session: u64,
+    requests: BTreeSet<[u32; 2]>,
+    epoch: u64,
+    dry_since: Option<u64>,
+    samples: VecDeque<Sample>,
+}
+
+impl WetTarget {
+    pub(crate) fn tiles(&self) -> [u32; 2] { tile_grid(self.layer.extent()) }
+    fn neighbour(&self, tile: [u32; 2], [dx, dy]: [i64; 2]) -> Option<[u32; 2]> {
+        let at = [i64::from(tile[0]) + dx, i64::from(tile[1]) + dy];
+        let inside = |v: i64, n: u32| u32::try_from(v).ok().filter(|v| *v < n);
+        let grid = self.tiles();
+        Some([inside(at[0], grid[0])?, inside(at[1], grid[1])?])
+    }
+    pub(crate) fn requested(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.requests.iter().copied().filter(|_| !self.frozen && !self.ended) }
+    fn allocate(&mut self, encoder: &mut CommandEncoder, tiles: impl IntoIterator<Item = [u32; 2]>) -> Result<bool, GpuRasterError> {
+        let mut allocated = false;
+        for tile in tiles {
+            if self.layer.slot(tile).is_some() { continue; }
+            self.layer.allocate(encoder, tile).ok_or(GpuRasterError::StrokeMemory)?;
+            self.epoch += 1;
+            allocated = true;
+        }
+        Ok(allocated)
+    }
+    pub(crate) fn unread(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.bases.contains_key(tile)) }
+    pub(crate) fn stale(&self) -> impl Iterator<Item = ([u32; 2], u64)> + '_ {
+        self.layer.tiles().map(|tile| (tile, self.written.get(&tile).copied().unwrap_or(0))).filter(|(_, written)| *written != self.projection)
+    }
+    pub(crate) fn current(&self, tile: [u32; 2]) -> bool { self.written.get(&tile) == Some(&self.projection) }
+    pub(crate) fn bytes(&self) -> u64 { self.layer.bytes() + self.bases.values().flatten().count() as u64 * PAGE_BYTES }
+    fn spread(&mut self, ticks: u64) -> Vec<[u32; 2]> {
+        let mut added = Vec::new();
+        for _ in 0..ticks.div_ceil(u64::from(SLOT_CELLS)) {
+            let reached: BTreeSet<_> = self.pigment.iter().flat_map(|&[x, y]| (-1i64..=1).flat_map(move |dy| (-1i64..=1).map(move |dx| [i64::from(x) + dx, i64::from(y) + dy])))
+                .filter_map(|[x, y]| Some([u32::try_from(x).ok()?, u32::try_from(y).ok()?])).filter(|tile| self.layer.slot(*tile).is_some() && !self.pigment.contains(tile)).collect();
+            if reached.is_empty() { break; }
+            self.pigment.extend(&reached);
+            added.extend(reached);
+        }
+        added
+    }
+}
+
+#[derive(Clone)]
+struct Step {
+    phase: Phase,
+    projection: u64,
+    written: BTreeMap<[u32; 2], u64>,
+    fresh: BTreeSet<[u32; 2]>,
+    captured: Option<RasterIdentity>,
+    ended: bool,
+    frozen: (bool, u64),
+    pigment: Vec<[u32; 2]>,
+    samples: usize,
+}
+impl Step {
+    fn of(wet: &WetTarget) -> Self {
+        Self { phase: wet.layer.phase(), projection: wet.projection, written: wet.written.clone(), fresh: wet.fresh.clone(), captured: wet.captured,
+            ended: wet.ended, frozen: (wet.frozen, wet.freeze), pigment: Vec::new(), samples: wet.samples.len() }
+    }
+    fn undo(self, wet: &mut WetTarget) {
+        wet.layer.set_phase(self.phase);
+        (wet.projection, wet.written, wet.fresh, wet.captured, wet.ended) = (self.projection, self.written, self.fresh, self.captured, self.ended);
+        (wet.frozen, wet.freeze) = self.frozen;
+        for tile in self.pigment { wet.pigment.remove(&tile); }
+        wet.samples.truncate(self.samples);
+    }
+}
+
+enum Prior { Absent, Whole(Box<WetTarget>), Stepped(Step) }
+
+struct Activity { target: SourceTarget, session: u64, ticket: u64, words: Option<Arc<[u32]>> }
+
+#[derive(Clone)]
+struct Capture { target: SourceTarget, revision: RasterRevision, session: u64, projection: u64 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Watermark { pub stroke: StrokeId, pub accepted: u64, pub closed: bool }
+impl Watermark {
+    fn start(stroke: StrokeId) -> Self { Self { stroke, accepted: 0, closed: false } }
+    pub(crate) fn admit(mark: Option<Self>, batch: &DabBatch) -> Result<(usize, Self), GpuRasterError> {
+        let count = u64::from(batch.dab_count);
+        let through = batch.first_stroke_dab + count;
+        let mark = match mark {
+            Some(mark) if mark.stroke > batch.stroke_id => return Ok((count as usize, mark)),
+            Some(mark) if mark.stroke == batch.stroke_id => mark,
+            _ => Self::start(batch.stroke_id),
+        };
+        if batch.first_stroke_dab > mark.accepted { return Err(GpuRasterError::Invariant("a watercolor batch skips dabs its wash never received")); }
+        if mark.closed && through > mark.accepted { return Err(GpuRasterError::Invariant("a watercolor batch extends a stroke after its wash ended")); }
+        let skip = mark.accepted.saturating_sub(batch.first_stroke_dab).min(count) as usize;
+        Ok((skip, Self { accepted: mark.accepted.max(through), closed: mark.closed || batch.stroke_end, ..mark }))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WetState {
+    pub timeline: Timeline,
+    pub targets: BTreeMap<SourceTarget, WetTarget>,
+    projection: u64,
+    sessions: u64,
+    freezes: u64,
+    captures: Vec<Capture>,
+    ordinals: BTreeMap<SourceTarget, Watermark>,
+}
+
+struct Snapshot {
+    timeline: Timeline,
+    projection: u64,
+    sessions: u64,
+    freezes: u64,
+    captures: Option<Vec<Capture>>,
+    targets: BTreeMap<SourceTarget, Prior>,
+    ordinals: BTreeMap<SourceTarget, Option<Watermark>>,
+    reports: [usize; 2],
+}
+
+struct LeaseState { targets: BTreeSet<SourceTarget>, cancelled: AtomicBool }
+
+pub(crate) struct Lease(Arc<LeaseState>);
+impl Lease {
+    pub(crate) fn cancelled(&self) -> bool { self.0.cancelled.load(Ordering::Acquire) }
+}
+
+pub(crate) struct Wet {
+    state: WetState,
+    staged: Option<Snapshot>,
+    origin: web_time::Instant,
+    tickets: u64,
+    flat_paper: Option<wgpu::TextureView>,
+    zero: Option<wgpu::TextureView>,
+    staging: BTreeMap<u64, u64>,
+    charge: Option<crate::residency::Charge>,
+    sender: mpsc::Sender<Activity>,
+    receiver: mpsc::Receiver<Activity>,
+    dropped: Vec<(SourceTarget, StrokeId)>,
+    unowned: Vec<SourceTarget>,
+    quiet: BTreeMap<SourceTarget, (u64, web_time::Instant)>,
+    leases: std::sync::Mutex<Vec<Weak<LeaseState>>>,
+    writes: u64,
+}
+
+impl Default for Wet {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None, zero: None,
+            staging: BTreeMap::new(), charge: None, sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0 }
+    }
+}
+
+impl Wet {
+    pub(crate) fn targets(&self) -> &BTreeMap<SourceTarget, WetTarget> { &self.state.targets }
+    pub(crate) fn target(&self, target: SourceTarget) -> Option<&WetTarget> { self.state.targets.get(&target) }
+    pub(crate) fn target_mut(&mut self, target: SourceTarget) -> Option<&mut WetTarget> {
+        self.touch(target);
+        self.state.targets.get_mut(&target)
+    }
+    pub(crate) fn owns(&self, target: SourceTarget, tile: [u32; 2]) -> bool { self.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some()) }
+    pub(crate) fn watermark(&self, target: SourceTarget) -> Option<Watermark> { self.state.ordinals.get(&target).copied() }
+    pub(crate) fn flowing(&self) -> bool { self.state.targets.values().any(|wet| !wet.ended && (!wet.frozen || !wet.samples.is_empty())) }
+    pub(crate) fn writing(&self) -> bool {
+        self.flowing() || self.state.targets.iter().any(|(&target, wet)| !wet.ended && !self.leased(target) && wet.stale().next().is_some())
+    }
+    pub(crate) fn demand(&self) -> Option<Outstanding> {
+        if self.writing() { return Some(Outstanding::Runnable); }
+        (!self.state.captures.is_empty()).then_some(Outstanding::Blocked(Input::Name))
+    }
+    fn still(&self) -> impl Iterator<Item = (SourceTarget, u64)> + '_ {
+        self.state.targets.iter().filter(|(_, wet)| wet.frozen && !wet.ended).map(|(&target, wet)| (target, wet.freeze)).filter(|(target, _)| !self.capturing(*target))
+    }
+    pub(crate) fn quiet_due(&self) -> Option<web_time::Instant> {
+        self.still().filter_map(|(target, freeze)| self.quiet.get(&target).filter(|(quiet, _)| *quiet == freeze).map(|(_, at)| *at + QUIET_REPEAT)).min()
+    }
+    fn capturing(&self, target: SourceTarget) -> bool { self.state.captures.iter().any(|capture| capture.target == target) }
+    pub(crate) fn marked(&self) -> impl Iterator<Item = SourceTarget> + '_ { self.state.ordinals.keys().copied() }
+
+    pub(crate) fn flat_paper(&mut self, device: &PipelineDevice, queue: &wgpu::Queue) -> wgpu::TextureView {
+        self.flat_paper.get_or_insert_with(|| {
+            use wgpu::util::DeviceExt;
+            device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
+                label: Some("Watercolor flat paper"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }, wgpu::util::TextureDataOrder::LayerMajor, &[128]).create_view(&Default::default())
+        }).clone()
+    }
+    pub(crate) fn zero(&mut self, page: &wgpu::Texture) -> wgpu::TextureView {
+        self.zero.get_or_insert_with(|| page.create_view(&Default::default())).clone()
+    }
+
+    pub(crate) fn begin(&mut self) {
+        if self.staged.is_some() { return; }
+        let state = &self.state;
+        self.staged = Some(Snapshot { timeline: state.timeline, projection: state.projection, sessions: state.sessions, freezes: state.freezes, captures: None,
+            targets: BTreeMap::new(), ordinals: BTreeMap::new(), reports: [self.dropped.len(), self.unowned.len()] });
+    }
+    fn touch(&mut self, target: SourceTarget) {
+        let Some(staged) = &mut self.staged else { return };
+        let current = self.state.targets.get(&target);
+        if let (Some(Prior::Stepped(step)), Some(wet)) = (staged.targets.get(&target), current) {
+            let mut whole = wet.clone();
+            step.clone().undo(&mut whole);
+            staged.targets.insert(target, Prior::Whole(Box::new(whole)));
+        }
+        staged.targets.entry(target).or_insert_with(|| current.map_or(Prior::Absent, |wet| Prior::Whole(Box::new(wet.clone()))));
+    }
+    fn touch_step(&mut self, target: SourceTarget) {
+        let (Some(staged), Some(wet)) = (&mut self.staged, self.state.targets.get(&target)) else { return };
+        staged.targets.entry(target).or_insert_with(|| Prior::Stepped(Step::of(wet)));
+    }
+    pub(crate) fn stepping_mut(&mut self, target: SourceTarget) -> Option<&mut WetTarget> {
+        self.touch_step(target);
+        self.state.targets.get_mut(&target)
+    }
+    fn note_captures(&mut self) {
+        if let Some(staged) = &mut self.staged { staged.captures.get_or_insert_with(|| self.state.captures.clone()); }
+    }
+    fn mark(&mut self, target: SourceTarget, mark: Option<Watermark>) {
+        if let Some(staged) = &mut self.staged { staged.ordinals.entry(target).or_insert_with(|| self.state.ordinals.get(&target).copied()); }
+        match mark {
+            Some(mark) => { self.state.ordinals.insert(target, mark); }
+            None => { self.state.ordinals.remove(&target); }
+        }
+    }
+    pub(crate) fn accept(&mut self, tier: &Arc<crate::residency::Tier>) {
+        if self.staged.take().is_none() { return; }
+        for wet in self.state.targets.values_mut() {
+            if wet.charge.bytes() != wet.bytes() { wet.charge = Arc::new(tier.charge(wet.bytes())); }
+        }
+        let bytes = self.staging.values().sum::<u64>();
+        if self.charge.as_ref().is_none_or(|charge| charge.bytes() != bytes) { self.charge = Some(tier.charge(bytes)); }
+    }
+    pub(crate) fn abandon(&mut self) {
+        let Some(snapshot) = self.staged.take() else { return };
+        self.state.timeline = snapshot.timeline;
+        self.state.projection = snapshot.projection;
+        self.state.sessions = snapshot.sessions;
+        self.state.freezes = snapshot.freezes;
+        if let Some(captures) = snapshot.captures { self.state.captures = captures; }
+        for (target, prior) in snapshot.targets {
+            match prior {
+                Prior::Absent => { self.state.targets.remove(&target); }
+                Prior::Whole(wet) => { self.state.targets.insert(target, *wet); }
+                Prior::Stepped(step) => if let Some(wet) = self.state.targets.get_mut(&target) { step.undo(wet); },
+            }
+        }
+        for (target, ordinal) in snapshot.ordinals {
+            match ordinal { Some(ordinal) => { self.state.ordinals.insert(target, ordinal); } None => { self.state.ordinals.remove(&target); } }
+        }
+        self.dropped.truncate(snapshot.reports[0]);
+        self.unowned.truncate(snapshot.reports[1]);
+    }
+
+    fn changed(&mut self, target: SourceTarget) {
+        self.state.projection += 1;
+        let projection = self.state.projection;
+        if let Some(wet) = self.stepping_mut(target) { wet.projection = projection; }
+    }
+    pub(crate) fn writes(&self) -> u64 { self.writes }
+    #[cfg(test)]
+    pub(crate) fn timeline_mut(&mut self) -> &mut Timeline { &mut self.state.timeline }
+    #[cfg(test)]
+    pub(crate) fn request(&mut self, target: SourceTarget, tile: [u32; 2]) {
+        if let Some(wet) = self.state.targets.get_mut(&target) { wet.requests.insert(tile); }
+    }
+    pub(crate) fn wrote(&mut self, target: SourceTarget, tile: [u32; 2]) {
+        self.writes += 1;
+        let Some(wet) = self.stepping_mut(target) else { return };
+        wet.written.insert(tile, wet.projection);
+        wet.fresh.remove(&tile);
+    }
+    pub(crate) fn reset(&mut self, target: SourceTarget) {
+        if let Some(wet) = self.stepping_mut(target).filter(|wet| !wet.ended) { wet.written.clear(); }
+    }
+
+    pub(crate) fn end_at(&mut self, target: SourceTarget, pending: RasterIdentity) {
+        if let Some(wet) = self.state.targets.get_mut(&target).filter(|wet| !wet.ended) { wet.ending = Some(pending); }
+    }
+    pub(crate) fn capture(&mut self, target: SourceTarget, revision: &RasterRevision) {
+        let identity = revision.identity();
+        let Some(wet) = self.stepping_mut(target) else { return };
+        wet.captured = Some(identity);
+        if wet.ending == Some(identity) { wet.ended = true; }
+        let (session, projection) = (wet.session, wet.projection);
+        self.note_captures();
+        self.state.captures.push(Capture { target, revision: revision.clone(), session, projection });
+    }
+    pub(crate) fn flushed(&self, target: SourceTarget, revision: &RasterRevision) -> bool {
+        self.target(target).is_some_and(|wet| wet.captured == Some(revision.identity()))
+    }
+
+    pub(crate) fn forget(&mut self, target: SourceTarget) {
+        self.mark(target, None);
+        self.retire(target);
+    }
+    pub(crate) fn close(&mut self, target: SourceTarget) {
+        let closed = self.watermark(target).map(|mark| Watermark { closed: true, ..mark });
+        self.mark(target, closed);
+        self.retire(target);
+    }
+    pub(crate) fn disown(&mut self, target: SourceTarget) {
+        self.unowned.push(target);
+        self.close(target);
+    }
+    fn retire(&mut self, target: SourceTarget) {
+        self.touch(target);
+        if let Some(wet) = self.state.targets.remove(&target) { self.dropped.push((target, wet.stroke)); }
+        if self.capturing(target) {
+            self.note_captures();
+            self.state.captures.retain(|capture| capture.target != target);
+        }
+        self.stop_when_dry();
+    }
+
+    pub(crate) fn lease(&self, targets: impl IntoIterator<Item = SourceTarget>) -> Lease {
+        let lease = Arc::new(LeaseState { targets: targets.into_iter().collect(), cancelled: AtomicBool::new(false) });
+        let mut leases = self.leases.lock().unwrap();
+        leases.retain(|held| held.strong_count() > 0);
+        leases.push(Arc::downgrade(&lease));
+        Lease(lease)
+    }
+    fn leases(&self, target: SourceTarget) -> Vec<Arc<LeaseState>> {
+        self.leases.lock().unwrap().iter().filter_map(Weak::upgrade).filter(|lease| lease.targets.contains(&target)).collect()
+    }
+    pub(crate) fn leased(&self, target: SourceTarget) -> bool { !self.leases(target).is_empty() }
+    pub(crate) fn invalidate(&self, target: SourceTarget) {
+        for lease in self.leases(target) { lease.cancelled.store(true, Ordering::Release); }
+    }
+
+    pub(crate) fn create(&mut self, target: SourceTarget, layer: WetLayer, context: Context, charge: crate::residency::Charge) -> &mut WetTarget {
+        self.touch(target);
+        self.state.sessions += 1;
+        let session = self.state.sessions;
+        self.state.targets.entry(target).or_insert(WetTarget {
+            layer, look: Look::default(), context, bases: BTreeMap::new(), pigment: BTreeSet::new(), frozen: false, ending: None, ended: false,
+            stroke: StrokeId(0), projection: 0, written: BTreeMap::new(), fresh: BTreeSet::new(), captured: None, freeze: 0, inked: 0, selection: None,
+            charge: Arc::new(charge), session, requests: BTreeSet::new(), epoch: 0, dry_since: None, samples: VecDeque::new(),
+        })
+    }
+
+    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, batch: &DabBatch, skip: usize, source: &[layer_render::Dab], now: web_time::Instant)
+        -> Result<(), GpuRasterError> {
+        let (_, mark) = Watermark::admit(self.watermark(batch.target), batch)?;
+        self.mark(batch.target, Some(mark));
+        let source = source.get(skip..).unwrap_or_default();
+        if source.is_empty() { return Ok(()); }
+        let (serial, paper) = (self.state.timeline.tick().serial, self.state.timeline.paper());
+        let wet = self.target_mut(batch.target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
+        let grid = wet.tiles();
+        wet.allocate(encoder, footprint(source, true, grid).collect::<Vec<_>>())?;
+        wet.pigment.extend(footprint(source, false, grid));
+        let fresh: Vec<_> = footprint(source, false, grid).filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+        wet.fresh.extend(fresh);
+        let dabs: Vec<_> = source.iter().map(|dab| Dab::of(dab, &batch.style)).collect();
+        wet.layer.inject(encoder, serial, &dabs);
+        wet.look = Look::of(&batch.style);
+        wet.stroke = wet.stroke.max(batch.stroke_id);
+        wet.frozen = false;
+        wet.dry_since = None;
+        wet.epoch += 1;
+        wet.inked = paper;
+        self.changed(batch.target);
+        self.state.timeline.start(now.saturating_duration_since(self.origin).as_nanos() as u64);
+        Ok(())
+    }
+
+    pub(crate) fn admit_requests(&mut self, encoder: &mut CommandEncoder, target: SourceTarget, admitted: &[[u32; 2]]) -> Result<(), GpuRasterError> {
+        if self.target(target).is_none_or(|wet| wet.requests.is_empty() && admitted.is_empty()) { return Ok(()); }
+        let wet = self.target_mut(target).unwrap();
+        wet.requests.clear();
+        if wet.allocate(encoder, admitted.iter().copied())? {
+            wet.pigment.extend(admitted);
+            self.changed(target);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, now: web_time::Instant) {
+        let stepping: Vec<_> = self.state.targets.iter().filter(|(_, wet)| !wet.frozen && !wet.ended).map(|(&target, _)| target).collect();
+        let due = if stepping.is_empty() { 0 } else {
+            self.state.timeline.due(now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS)
+        };
+        if due == 0 { self.stop_when_dry(); return; }
+        for &target in &stepping { self.touch_step(target); }
+        for _ in 0..due {
+            let tick = self.state.timeline.tick();
+            for &target in &stepping {
+                let wet = self.state.targets.get_mut(&target).unwrap();
+                wet.layer.step(encoder, tick, wet.look);
+                self.changed(target);
+            }
+            self.state.timeline.advance();
+        }
+        let paper = self.state.timeline.paper();
+        for target in stepping {
+            let wet = self.state.targets.get_mut(&target).unwrap();
+            if paper.saturating_sub(wet.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
+            let spread = wet.spread(due);
+            if let Some(Prior::Stepped(step)) = self.staged.as_mut().and_then(|staged| staged.targets.get_mut(&target)) { step.pigment.extend(spread); }
+            if self.state.targets[&target].samples.len() < SAMPLES { self.read_activity(device, encoder, target, paper); }
+        }
+    }
+
+    fn read_activity(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, target: SourceTarget, paper: u64) {
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let wet = self.state.targets.get_mut(&target).unwrap();
+        let activity = wet.layer.activity();
+        let size = activity.size();
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Watercolor activity readback"), size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(activity, 0, &staging, 0, size);
+        encoder.clear_buffer(activity, 0, None);
+        wet.samples.push_back(Sample { ticket, paper, epoch: wet.epoch, slots: wet.layer.residents().into(), words: None });
+        self.staging.insert(ticket, size);
+        let (session, sender) = (wet.session, self.sender.clone());
+        crate::raster::map_then(device, Some(encoder), &staging, size,
+            |bytes| Ok(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Arc<[u32]>>()),
+            move |words| { let _ = sender.send(Activity { target, session, ticket, words: words.ok() }); });
+    }
+
+    pub(crate) fn receive(&mut self) -> Vec<SourceTarget> {
+        while let Ok(activity) = self.receiver.try_recv() {
+            self.staging.remove(&activity.ticket);
+            let Some(wet) = self.state.targets.get_mut(&activity.target).filter(|wet| wet.session == activity.session) else { continue };
+            let Some(sample) = wet.samples.iter_mut().find(|sample| sample.ticket == activity.ticket) else { continue };
+            sample.words = Some(activity.words);
+        }
+        let freezes = &mut self.state.freezes;
+        for wet in self.state.targets.values_mut() {
+            while wet.samples.front().is_some_and(|sample| sample.words.is_some()) {
+                let sample = wet.samples.pop_front().unwrap();
+                observe(wet, sample, freezes);
+            }
+        }
+        let mut settled = Vec::new();
+        let targets = &self.state.targets;
+        self.state.captures.retain(|capture| {
+            let wash = targets.get(&capture.target).filter(|wet| wet.session == capture.session);
+            if capture.revision.failed() {
+                if wash.is_some_and(|wet| wet.ended && wet.ending == Some(capture.revision.identity())) { settled.push(capture.target); }
+                return false;
+            }
+            if !capture.revision.host_backed() { return true; }
+            if wash.is_some_and(|wet| wet.projection == capture.projection && (wet.frozen || wet.ended)) {
+                settled.push(capture.target);
+            }
+            false
+        });
+        settled
+    }
+
+    pub(crate) fn status(&mut self) -> WetStatus {
+        let now = web_time::Instant::now();
+        let quiet: Vec<_> = self.still()
+            .filter(|(target, freeze)| self.quiet.get(target).is_none_or(|(quiet, at)| quiet != freeze || now.saturating_duration_since(*at) >= QUIET_REPEAT))
+            .collect();
+        for &(target, freeze) in &quiet { self.quiet.insert(target, (freeze, now)); }
+        let targets = &self.state.targets;
+        self.quiet.retain(|target, _| targets.contains_key(target));
+        WetStatus {
+            wet: targets.iter().map(|(&target, wash)| (target, wash.stroke)).collect(), dropped: std::mem::take(&mut self.dropped), quiet,
+            unowned: std::mem::take(&mut self.unowned),
+        }
+    }
+
+    fn stop_when_dry(&mut self) {
+        if self.state.targets.values().all(|wet| wet.frozen || wet.ended) { self.state.timeline.stop(); }
+    }
+}
+
+fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64) {
+    let Some(Some(words)) = sample.words else { wet.dry_since = None; return };
+    let mut wettest = 0f32;
+    for &(slot, tile, generation) in sample.slots.iter() {
+        let Some([water, edges]) = words.get(slot as usize * 4..slot as usize * 4 + 2).map(|w| [w[0], w[1]]) else { continue };
+        if wet.layer.resident(slot) != Some((tile, generation)) { continue; }
+        let water = f32::from_bits(water);
+        wettest = wettest.max(water);
+        if water > 0. { wet.pigment.insert(tile); }
+        let neighbours: Vec<_> = (0..EDGES.len()).filter(|bit| edges & (1 << bit) != 0).filter_map(|bit| wet.neighbour(tile, EDGES[bit])).collect();
+        for neighbour in neighbours {
+            if wet.layer.slot(neighbour).is_some() { wet.pigment.insert(neighbour); } else if !wet.frozen && !wet.ended { wet.requests.insert(neighbour); }
+        }
+    }
+    if wet.frozen || wet.ended || sample.epoch != wet.epoch { return; }
+    if wettest >= SETTLE { wet.dry_since = None; return; }
+    let since = *wet.dry_since.get_or_insert(sample.paper);
+    if sample.paper.saturating_sub(since) >= SETTLED_PAPER { freeze(wet, freezes); }
+}
+
+fn freeze(wet: &mut WetTarget, freezes: &mut u64) {
+    *freezes += 1;
+    wet.frozen = true;
+    wet.freeze = *freezes;
+    wet.requests.clear();
+}

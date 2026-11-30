@@ -313,6 +313,7 @@ impl CapyApple {
                     && !app.host.session.engine().has_pending_document_edits());
             Ok(i32::from(
                 !renderer_ready || app.host.session.engine().has_pending_input()
+                    || app.host.session.capture_waiting()
                     || app.host.session.capture_artwork().is_err(),
             ))
         })

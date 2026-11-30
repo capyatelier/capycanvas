@@ -11,8 +11,8 @@ Painterly brushes extend the existing incremental wgpu material pass. They are
 not a second renderer and have no CPU pixel implementation. `layer-engine`
 computes sequential input, dynamics, contact placement, stroke distance, and
 explicit stroke start/end boundaries. `layer-render-wgpu` owns every canvas
-sample, transfer, coverage update, reservoir exchange, watercolor wetness write,
-and edge operation.
+sample, transfer, coverage update, reservoir exchange, watercolor wash step and
+write, and edge operation.
 
 The renderer implements these bounded kinds of state:
 
@@ -20,11 +20,12 @@ The renderer implements these bounded kinds of state:
 | --- | --- | --- | --- |
 | Stroke coverage | two sparse R32Float 256×256 pages per touched color page | keyed to layer + stroke ID | uniform accumulation |
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch |
-| Watercolor wetness | one logical sparse R32Float channel, ping-ponged during updates; saved as U8/U16 tiles | persistent until merge | localized transport, material identity, and live edges |
+| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow and deposit, extent words, links and paper | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
+| Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
 | Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils/gouache |
 
-Other wet brushes keep their state in the reservoir; only watercolor leaves
-wetness on the canvas. Watercolor does not use the reservoir. A wetness value at
+Other wet brushes keep their state in the reservoir; only saved watercolor
+layers keep wetness on the canvas. Watercolor does not use the reservoir. A wetness value at
 or above the 2/255 floor marks watercolor paint and the amount above it is
 localized water, independent of pigment alpha. Every positive region remains wet until the user merges the
 result and continues on a new layer. Untouched dry media on the same raster
@@ -103,56 +104,74 @@ immediate one-contact destination ordering.
 
 ## Layer-wide watercolor
 
-Watercolor is a dedicated execution class within the same material shader. The
-paint layer's premultiplied RGBA stores flattened pigment while a sparse R32Float
-channel stores water/membership. It never reads the composite or another layer
-and does not allocate a brush reservoir. Drying is explicit: merge the wet
-layer down and continue on a fresh layer.
+A Watercolor stroke paints a wash that the renderer simulates on its layer. Only
+accepted dabs paint: each persistent dab injects water and pigment in the frame
+that carries it, a replayed batch skips the dabs its stroke has already
+injected, and predicted dabs neither inject nor draw. A dab is an ellipse shaped
+by its hardness, its water and the paper height; it does not read the brush tip.
+The wash keeps flowing, spreading and drying after pen-up. It keeps each 256×256
+tile it reaches as a slot of 64×64 cells, 4×4 pixels each, in the layer's atlas:
+water moves by a five-direction lattice Boltzmann flow whose links the layer's
+Paper blocks, an extent mask grows into wet cells 15 times a second of paper
+time, and a rim darkens the wash's edge. The selection closes the links of the
+cells it excludes. The wash steps on its own clock of paper time, at most two
+steps a frame, with blocking calibrated per step rate so fronts move alike. It
+freezes once its wettest cell has stayed settled for half a second of paper
+time, or once 20 seconds of paper time have passed since its last ink. A frozen
+wash stops stepping and growing but keeps its atlas: the engine then ends it
+with a capture, whose frame writes every tile that trails the wash, and the
+renderer releases the atlas once that capture is backed.
 
-Each stroke retains accumulated coverage, so overlapping contacts contribute
-only the increment permitted by the stroke's Opacity ceiling. Strength changes
-pigment application without lowering that ceiling. One motion-directed
-backtrace samples the same layer as newly covered pixels arrive, mixes straight
-color in the brush's Color mixing space, preserves existing alpha, then deposits
-selected pigment. This gives same-layer wet interaction without alpha holes or
-carried silhouettes, while repeated passes build pigment within the ceiling.
+The wash writes into its layer's own live pages. A write bakes the layer's
+pixels from before the wash under the wash's paint, as an ordinary raster write
+with its intent and receipt, so dry paint under a wash keeps its color. Tiles
+that take fresh ink are written in their frame, and the rest of the wash's
+changes are paced into the layer a few tiles a frame. A reader that spans
+frames, such as a region request, a fill edge, a retouch reference, an effect
+input gather or a thumbnail, leases the layers it reads, and the wash writes no
+paced tile on them until the lease ends.
 
-The built-in watercolor tip has a pinhole-free but deliberately varied
-low-frequency interior and a ragged perimeter. Deterministic random rotation
-and small symmetric size jitter remain contact settings for stamped brushes.
-Swept dry media bypass both variations.
-The tip/texture contract remains general enough for a later contact compiler to
+The engine keeps a moving wash durable without adding Undo steps. At each
+boundary that reads or keeps the drawing (Save, Export, a command or transform
+that reads the layer, parking and quit) it captures the wash as the layer's root
+with `refresh_raster`, once the input queued before the request has been drawn.
+An action that writes a wet layer first hands it over with an ending capture,
+and the wash ends at that root.
+
+Tool Settings shows four Watercolor controls: Water load sets each dab's water,
+Wet bleed how far water spreads, Bleed distance how slowly the wash dries, and
+Edge strength how dark its rim becomes. Edge width, Dry bleed, Paint, Pull and
+Dilution are left out of the panel but still apply: Edge width sets how long
+arriving water keeps darkening the rim, Dry bleed how a front pins and wicks at
+dry paper, Paint and Dilution the pigment a dab carries, and Pull the suspended
+pigment it lifts. Saved bubble rings and toolbar bindings keep editing them.
+Watercolor has no brush reservoir, and Tool Settings hides its Color mixing
+choice, which the wash does not read.
+
+Deterministic random rotation and small symmetric size jitter remain contact
+settings for stamped brushes. Swept dry media bypass both variations. The
+tip/texture contract remains general enough for a later contact compiler to
 select masks or transforms from direction, direction change, speed, pressure,
 tilt, or twist without changing the raster interface.
 
-### Instant capillary transport
+### Saved transport settings
 
-`BrushTransport` adds a brush-owned, document-anchored conductance texture plus
+`BrushTransport` saves a brush-owned, document-anchored conductance texture plus
 scale, contrast, maximum distance, water load, wet-to-wet flow, and wet-to-dry
 flow. Four built-in seamless fields cover long/short and broad/narrow fibers.
-Watercolor defaults favor wet-to-wet mixing; an ink preset can use the same
-kernel with a larger dry-flow coefficient.
+The wash reads water load, wet-to-wet flow (Wet bleed), wet-to-dry flow (Dry
+bleed) and maximum distance (Bleed distance). The layer's Paper shapes the flow,
+so the conductance texture, scale and contrast are kept but not read.
 
-Each visible stroke update first deposits pigment and nonuniform wetness. One
-logical exchange runs after internal deposition microbatches and consists of
-three GPU-only coarse-to-fine stages. Each stage gathers water and
-premultiplied pigment from wetter neighbors. Fresh deposition recharges prior
-water from the stroke's absolute uniform coverage, so a new mark creates a
-strong differential without accumulating individual dabs. The shader derives a
-local fiber tangent from the scalar conductance gradient on fiber shoulders and
-its curvature at ridge crests, then uses a shorter normal pair to reach nearby
-fibers. The update's unioned expanded dab damage is the hard work/effect bound.
-Wet watercolor destinations select `wet_flow`; empty destinations select
-`dry_flow`. A weaker local pigment relaxation mixes colors that have already
-reached similar wetness.
+### Saved wetness
 
-The field stores the persistent `WATERCOLOR_FLOOR` of 2/255 plus water above that
-floor. Excess water decays toward the floor on each input update, while the floor
-remains until merge so edges and material identity do not disappear. The two
-physical surfaces are ping-pong storage for this one logical channel.
-Only stage one synchronizes them; later stages overwrite the same scissor.
-There is no provenance, direction channel, second material mask, background
-step, document-owned paper texture, or Gaussian blur.
+A layer saved with watercolor wetness keeps it. Its pigment is flattened
+premultiplied RGBA, and a sparse R32Float channel stores the persistent
+`WATERCOLOR_FLOOR` of 2/255 plus water above that floor, in one surface per
+saved page. The layer composes its live edge from them and transforms and saves
+both. The floor keeps edges and material identity until the layer is merged
+down, or until a Watercolor dab on it settles the wetness into the layer's
+pixels. Strokes never write wetness.
 
 ## Uniform coverage and edges
 
@@ -184,47 +203,31 @@ coverage neighborhood. The edge strength is derived from the local coverage
 gradient and applies the configured wet/burnt edge to the copied destination
 color. Brushes that opt out never encode this pass.
 
-Watercolor does not use that pen-up operation. Its normal layer-composition
-shader samples pigment plus a sparse 3×3 wetness neighborhood and derives two
-bounded binary morphology bands from the unioned mask. It displays a darker,
-denser immediate rim, a slightly lighter inner band, and a faint outer bleed in
-every frame without mutating stored paint. Outer boundaries and interior holes
-follow the same rule; overlapping wet strokes create no internal edge, pigment
-alpha changes do not move the edge, and lifting the pen causes no visual change.
+Neither Watercolor nor saved wetness uses that pen-up operation. A layer with
+saved wetness composes through a shader that samples pigment plus a sparse 3×3
+wetness neighborhood and derives two bounded binary morphology bands from the
+unioned mask. It displays a darker, denser immediate rim, a slightly lighter
+inner band, and a faint outer bleed in every frame without mutating stored
+paint. Outer boundaries and interior holes follow the same rule; overlapping wet
+regions create no internal edge, and pigment alpha changes do not move the edge.
 
-Each R32Float wetness surface costs 256 KiB per touched 256×256 page. The
-ping-pong pair costs 512 KiB per page, or 128 MiB for a fully covered 4096×4096
-layer. Predicted watercolor uses recyclable private pairs and cannot mutate committed
-wetness.
-
-Pigment remains flattened RGBA. Watercolor drawn directly over dry paint on the
-same raster layer may sample that underlying color inside the new wet contact;
-strictly separating the optical interaction of co-located materials would
-require internal pigment planes and is outside this minimal model.
+Each R32Float wetness surface costs 256 KiB per saved 256×256 page, or 64 MiB
+for a fully covered 4096×4096 layer.
 
 ## Feature-specialized GPU work
 
-The material shader has one semantic implementation and at most three prepared
+The material shader has one semantic implementation and at most two prepared
 page kernels per operation, selected once per batch:
 
 | Enabled output | Storage written |
 | --- | --- |
 | Color only | color |
 | Uniform coverage | color + coverage |
-| Watercolor | color + coverage + watercolor wetness |
 
 This is deliberately a small finite pipeline set. It keeps disabled-feature
 bandwidth out of the fast path without generating a pipeline for every preset.
 Color and coverage use source/destination ping-pong textures to obey portable
 WebGPU read/write rules; each page kernel writes its whole inactive page.
-Watercolor wetness ping-pongs because transport must read the pre-update value
-while writing all deposition from that submitted update. The first microbatch
-to reach a page writes its whole inactive surface, the pre-update wetness
-where none of its contacts deposit; every microbatch stores `prior + (1-prior)·charge`
-only where its contacts deposit, and the update swaps only pages it wrote. Charge grows with
-the stroke's coverage, which never decreases across one update's microbatches,
-and a locked transparent pixel keeps its prior water, so a later store never
-lowers an earlier one and a plain store equals the maximum over the update.
 
 ## Painter presets and benchmark proof
 
@@ -239,16 +242,16 @@ pipeline outside the timing window, and aggregates all frames rather than
 choosing a favorable repetition. Coverage-only, wet-reservoir,
 and smudge-advection brushes measure each primitive independently. Combined
 brushes exercise attachment composition. The legacy optional after-stroke edge
-kernel is reported in pen-up timing; watercolor's live edge is included in
-ordinary move-frame composition.
+kernel is reported in pen-up timing; the Watercolor wash's steps and layer
+writes are included in ordinary move-frame work.
 
 - `artifacts/benchmarks/painter-brushes-4k.md`
 - `artifacts/benchmarks/gpu-4k-paint-state-regression.md`
 - `artifacts/benchmarks/complex-brush-interactions-4k.md`
 - `artifacts/brush-validation/destination/contact-sheet.png`
-- `artifacts/brush-validation/watercolor-v4-capillary-relaxation/contact-sheet.png`
-- `artifacts/benchmarks/watercolor-relaxation-4k.md`
-- `artifacts/brush-validation/watercolor-transport-v3-relaxation/contact-sheet.png`
+- `artifacts/brush-validation/watercolor-v4-capillary-relaxation/contact-sheet.png` (historical conductance transport)
+- `artifacts/benchmarks/watercolor-relaxation-4k.md` (historical conductance transport)
+- `artifacts/brush-validation/watercolor-transport-v3-relaxation/contact-sheet.png` (historical conductance transport)
 
 These measurements demonstrate the required workload on the recorded GPU; they
 do not prove a globally optimal implementation or replace input-to-present
@@ -258,16 +261,17 @@ for diagnosing host/GPU scheduling noise.
 
 The functional galleries are separate from that timing composition. The
 general two-phase gallery checks isolated continuity and destination
-interaction. The watercolor gallery separately checks pressure, opacity, size,
+interaction. The watercolor gallery, which checks pressure, opacity, size,
 glazing, same-layer two/three-pigment interaction, interior boundaries, dynamic
-curves, and lower-layer isolation. The transport matrix separately varies
-long/short and broad/narrow conductance, rate, and 16–88 px distance. See the
-`artifacts/brush-validation/README.md`.
+curves, and lower-layer isolation, and the transport matrix, which varies
+long/short and broad/narrow conductance, rate, and 16–88 px distance, are
+historical: they record the event-driven conductance transport that the
+simulated wash replaced. See the `artifacts/brush-validation/README.md`.
 
 ## Future physical paint boundary
 
-A later physical prototype may add timed drying, pigment load, paper
-absorption, height, or bristle state. It should preserve this ownership:
+A later physical prototype may add pigment load, paper absorption, height, or
+bristle state. It should preserve this ownership:
 
 - add versioned sparse material channels behind `layer-render-wgpu`;
 - sample them in feature-specific GPU passes, never on the CPU;
@@ -278,5 +282,6 @@ absorption, height, or bristle state. It should preserve this ownership:
 - retain the current dry, uniform, bounded smudge, ordered liquify, and bounded wet
   reservoir paths for brushes that do not request the more expensive simulation.
 
-No time-evolving relaxation or checkpoint system is added until artist tests
-identify the smallest physical behavior that materially improves painting.
+The Watercolor wash already changes with time. It keeps predictions out of its
+state and makes its pixels durable through raster captures rather than material
+checkpoints; see [layer-wide watercolor](#layer-wide-watercolor).

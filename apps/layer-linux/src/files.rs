@@ -72,7 +72,7 @@ impl Workspace {
                 }
                 w.documents.exit_flushing.set(true);
                 glib::spawn_future_local(glib::clone!(#[weak] w, async move {
-                    while w.restart.busy() {glib::timeout_future(std::time::Duration::from_millis(10)).await;}
+                    while w.restart.busy() || w.gpu.borrow().as_ref().is_some_and(|gpu|gpu.session.capture_waiting()) {glib::timeout_future(std::time::Duration::from_millis(10)).await;}
                     let result=w.restart.checkpoint(&w,true).await;
                     w.documents.exit_flushing.set(false);
                     match result {

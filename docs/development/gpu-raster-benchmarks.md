@@ -254,19 +254,19 @@ coral/indigo/gold/teal palette over localized color swatches:
 | Pastel Block | advanced dry build-up with dense paper grain |
 | Transparent Glaze | stroke-uniform coverage |
 | Opaque Gouache | spatial reservoir |
-| Watercolor Wash | coverage + wetness + capillary transport + live edge |
-| Wet Watercolor | coverage + stronger wet transport + wetness live edge |
+| Watercolor Wash | wash injection, flow and paced layer writes |
+| Wet Watercolor | wetter wash injection, flow and paced layer writes |
 | Loaded Oil Mixer | spatial reservoir |
 | Palette Knife | spatial reservoir |
 | Natural Blender | ordered smudge advection |
 | Dither Blender | three 512 px strokes redistributing the same layer's RGBA samples |
 
 This gives every new state primitive an independent path: coverage-only,
-spatial reservoir, same-layer watercolor advection, and smudge
-advection are timed directly. The watercolor cases also time the bounded
-conductance-gated transport pass. Watercolor's edge is part of ordinary
-composition; the older optional post-stroke edge remains in the pen-up
-distribution only for non-watercolor brushes that request it.
+spatial reservoir, the simulated Watercolor wash, and smudge advection are
+timed directly. The watercolor cases time the wash's dab injection, steps and
+paced layer writes in the frames they measure; the optional post-stroke edge
+remains in the pen-up distribution only for non-watercolor brushes that request
+it.
 
 ## Run
 

@@ -142,7 +142,7 @@ fn a_ready_display_page_commits_during_continuous_input_without_an_idle_frame() 
         let mut dab=crate::tests::test_dab([(extent[0]-PAGE_SIZE) as f32+112.+index as f32,128.],[0.9,0.02,0.1,0.8],1.);
         dab.radii=[8.;2];
         let mut batch=dab_batch(targets[0],crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds());
-        batch.stroke_id=layer_core::StrokeId(1);batch.stroke_start=index==0;batch.stroke_end=false;batch.material_update=index;
+        batch.stroke_id=layer_core::StrokeId(1);batch.stroke_start=index==0;batch.stroke_end=false;
         let mut input=FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),composite_all:false,
             ..frame(&attempt.doc,0)};
         if held {input.view.document_to_surface=[0.9,0.,0.,0.9,-16.,8.];}

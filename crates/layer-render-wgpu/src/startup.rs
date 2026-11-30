@@ -187,7 +187,7 @@ impl Needs {
             let plan = BrushPassPlan::for_device(&style, &r.device);
             if pointwise(&style) && plan.direct.is_none() {
                 for extra in reach.any_size().batch_variants(&style).filter(|&extra| !reach.required_variants(&style).any(|required| required == extra)) {
-                    for coverage in [Some(plan.state.coverage), plan.state.coverage.then_some(false)].into_iter().flatten() {
+                    for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
                         self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra).clone());
                     }
                 }
@@ -287,6 +287,10 @@ impl Needs {
             self.render.push(r.layer_masks.brush[layer_masks::MaskRenderer::brush_index(style)].clone());
             return;
         }
+        if watercolor::simulates(style) {
+            self.compute.extend(watercolor::pipelines(&r.device).kernels().iter().cloned());
+            return;
+        }
         if style.execution == BrushExecution::Liquify {
             let pipelines = r.recipes.liquify.get_or_init(|| Arc::new(liquify::Pipelines::new(r)));
             self.compute.push(pipelines.update(style).clone());
@@ -296,8 +300,8 @@ impl Needs {
         if pointwise(style) && plan.direct.is_none() {
             let pipelines = &r.pipelines.dry_material;
             for extra in reach.required_variants(style) {
-                self.compute.push(pipelines.selected_kernel(style, plan.material, plan.state.coverage, extra).clone());
-                if preview && plan.state.coverage {
+                self.compute.push(pipelines.selected_kernel(style, plan.material, plan.coverage, extra).clone());
+                if preview && plan.coverage {
                     self.compute.push(pipelines.selected_kernel(style, plan.material, false, extra).clone());
                 }
             }
@@ -321,7 +325,7 @@ impl Needs {
         if style.selection.is_some() {
             self.compute.extend(r.selection_clip.pipelines().map(Clone::clone));
         }
-        if mask { return; }
+        if mask || watercolor::simulates(style) { return; }
         if style.execution == BrushExecution::Liquify {
             let pipelines = r.recipes.liquify.get().unwrap();
             let reconstruct = style.liquify.as_ref().map_or(&pipelines.reconstruct[..], |context| std::slice::from_ref(pipelines.reconstruct_for(context.current.domain)));
@@ -333,9 +337,9 @@ impl Needs {
             let pipelines = &r.pipelines.dry_material;
             if preview && pipelines.in_place() {
                 self.compute.push(pipelines.copy_kernel(false).clone());
-                if plan.state.coverage { self.compute.push(pipelines.copy_kernel(true).clone()); }
+                if plan.coverage { self.compute.push(pipelines.copy_kernel(true).clone()); }
             } else if plan.material == MaterialOperation::Deposit && dry_material::dry_flow(style)
-                && (preview || (!pipelines.in_place() && !plan.state.coverage)) {
+                && (preview || (!pipelines.in_place() && !plan.coverage)) {
                 self.compute.push(pipelines.copy_kernel(false).clone());
             }
             if preview && style.rendering.blend_mode == BrushBlendMode::Normal {
@@ -343,11 +347,6 @@ impl Needs {
             }
         }
         if plan.stroke_edge { self.render.push(r.pipelines.stroke_edge.clone()); }
-        if plan.state.watercolor_wetness {
-            self.compute.push(r.pipelines.watercolor_compute.1.clone());
-            self.compute.extend(r.pipelines.watercolor_transport.iter().cloned());
-            self.render.push(r.pipelines.watercolor_composite.clone());
-        }
     }
 }
 pub(super) struct Startup {
@@ -385,7 +384,7 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
     let mask = target.is_some_and(SourceTarget::is_coverage);
     style.alpha_locked = !mask && target.and_then(|t| document.target_owner(t)).and_then(|h| document.scene().occurrence(h)).is_some_and(|o| o.alpha_locked);
     style.blend_space = if mask { layer_core::BlendSpace::Linear } else { document.composition().blend };
-    style.paper = style.grain.and(target).map(|target| document.paper_binding(target));
+    style.paper = target.filter(|_| style.grain.is_some() || style.execution == BrushExecution::Watercolor).map(|target| document.paper_binding(target));
     style
 }
 impl ShaderBrushKey {
@@ -576,13 +575,13 @@ impl WgpuRasterizer {
         }
         for style in &styles {
             strokes.style_helpers(self, style, mask, true);
-            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_device(style, &self.device)).filter(|_| !mask) { startup.compiler.warm(far, ANTICIPATED, generation); }
+            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_device(style, &self.device)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, ANTICIPATED, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
         startup.papers.clear();
         for style in &styles {
             startup.masks.style(&startup.compiler, style, BRUSH);
-            if let Some(binding) = style.grain.and(style.paper.as_ref()) {
+            if let Some(binding) = &style.paper {
                 startup.papers.push((binding.clone(),self.papers.require(&self.device, Some(&startup.compiler), binding, BRUSH)?));
             }
         }
@@ -1547,7 +1546,7 @@ mod gpu_tests {
                 .selected_kernel(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), MaterialOperation::Coverage, coverage,0).ready(),
                 "G-Pen commit and prediction kernels must be ready before input is enabled");
         }
-        let unselected = [layer_core::DefaultBrushPreset::WatercolorWash,
+        let unselected = [layer_core::DefaultBrushPreset::WetRound,
             layer_core::DefaultBrushPreset::CloneStamp, layer_core::DefaultBrushPreset::LiquifyPush]
             .map(|preset| {
                 let brush = layer_core::default_brush(preset);
@@ -1824,7 +1823,7 @@ mod gpu_tests {
             assert!(plan.direct.is_none() && plan.material==MaterialOperation::Deposit);
             let p=&renderer.pipelines.dry_material;
             for extra in dry_material::Reach::of(&brush).required_variants(&style) {
-                assert!(p.selected_kernel(&style,plan.material,plan.state.coverage,extra).ready(),"{preset:?} commit variant {extra:#x} is ready");
+                assert!(p.selected_kernel(&style,plan.material,plan.coverage,extra).ready(),"{preset:?} commit variant {extra:#x} is ready");
                 assert!(p.selected_kernel(&style,plan.material,false,extra).ready(),"{preset:?} prediction variant {extra:#x} is ready");
             }
             assert!(p.gather_kernel().ready(),"{preset:?} display input gather is ready");
@@ -1924,9 +1923,9 @@ mod gpu_tests {
                     required.style(&r,&style,reach,false,true);
                     let plan=BrushPassPlan::for_device(&style,&r.device);
                     assert!(plan.direct.is_none());
-                    let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.state.coverage)} else {usize::from(flow && plan.material==MaterialOperation::Deposit)};
+                    let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.coverage)} else {usize::from(flow && plan.material==MaterialOperation::Deposit)};
                     let auxiliary=1+copies;
-                    assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.state.coverage)),"{preset:?} {accumulation:?} {diameter}: one kernel per tip class and entry");
+                    assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.coverage)),"{preset:?} {accumulation:?} {diameter}: one kernel per tip class and entry");
                     if flow {
                         let dabs=[crate::layer_tests::dab([0.1,0.2,0.3,1.]),crate::layer_tests::dab([0.4,0.5,0.6,1.])];
                         let coarse_dabs=[AGGREGATE,0].into_iter().flat_map(|pigment|[(tip!=0).then_some(pigment|FINE_TIP|COMPLETION),Some(pigment|COMPLETION)]).flatten().collect::<Vec<_>>();

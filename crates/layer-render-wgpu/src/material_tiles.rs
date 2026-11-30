@@ -20,11 +20,6 @@ impl WgpuRasterizer {
                     pages.iter_mut().find(|page|page.matches(publication.coordinate,&batch.style)).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.state=Some(state);
                 },
                 MaterialOutputKind::Reservoir=>self.reservoir.state=Some(state),
-                MaterialOutputKind::Wetness=> {
-                    let pages=if publication.preview.is_some() {&mut self.preview_watercolor_wetness_pages}else {
-                        &mut self.paint_layers.iter_mut().find(|layer|layer.id==batch.target).ok_or(GpuRasterError::MissingPaintLayer(batch.target))?.watercolor_wetness_pages};
-                    pages.iter_mut().find(|page|page.coordinate==publication.coordinate).ok_or(GpuRasterError::Invariant("prepared publish material state is inconsistent"))?.pending=Some((state,written,publication.preview));
-                },
             }
         }
         Ok(())
@@ -74,16 +69,13 @@ impl WgpuRasterizer {
 
         let mut jobs = mem::take(&mut self.material_jobs);
         let mut add_job = |coordinate, local, dabs| -> Result<(), GpuRasterError> {
-            if !from_persistent && plan.state.coverage {
+            if !from_persistent && plan.coverage {
                 let output=if preview {RasterOutput::PreviewCoverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))}
                     else {RasterOutput::Coverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))};
                 self.accepted_raster_output(batch.target,output)?;
             }
             if !in_place && !from_persistent {
                 self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewCompanion(coordinate)}else {RasterOutput::Companion(coordinate)})?;
-            }
-            if plan.state.watercolor_wetness {
-                self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewWetness(coordinate)}else {RasterOutput::Wetness(coordinate)})?;
             }
             let (pages, coverage_pages) = if preview {
                 (&self.preview_pages, &self.preview_coverage_pages)
@@ -95,7 +87,7 @@ impl WgpuRasterizer {
             };
             let page_index = prepared_raster_output(pages.iter().position(|p| p.coordinate == coordinate))?;
             let page = &pages[page_index];
-            let coverage_index = if !from_persistent && plan.state.coverage {
+            let coverage_index = if !from_persistent && plan.coverage {
                 Some(prepared_raster_output(coverage_pages.iter().position(|p| p.matches(coordinate, &batch.style)))?)
             } else { None };
             let coverage = coverage_index.map(|i| &coverage_pages[i]);

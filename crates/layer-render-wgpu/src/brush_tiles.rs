@@ -16,7 +16,7 @@ pub(super) fn plan_packet(packet:FramePacket<'_>,extent:impl Fn(SourceTarget)->[
                     return Err(GpuRasterError::InvalidDabRange);
                 }
             }
-        Ok(plan(batch,dabs,extent(batch.target),packet.scene.color_mode(batch.target)))
+        Ok(if crate::watercolor::simulated(batch) {Vec::new()} else {plan(batch,dabs,extent(batch.target),packet.scene.color_mode(batch.target))})
     }).collect()
 }
 
@@ -896,7 +896,6 @@ mod tests {
             };
             let batch = DabBatch {
                 preview_end: None,
-                material_update: 0,
                 stroke_id: StrokeId(1),
                 target: SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
                 kind: DabBatchKind::Persistent,
@@ -904,6 +903,7 @@ mod tests {
                 stroke_end: false,
                 first_dab: 0,
                 dab_count: 1,
+                first_stroke_dab: 0,
                 style: style.clone(),
                 damage: layer_core::Rect {
                     min: layer_core::Point { x: 0., y: 0. },

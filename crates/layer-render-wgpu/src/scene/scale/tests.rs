@@ -511,7 +511,7 @@ fn overview_derives_direct_compose_after_copy_cells_not_ready() {
         r.scale_display.as_ref().unwrap().evict_window(PixelRect::new(1024,0,1280,256));
         let paused=r.compilation.batch();
         let compiled_project=std::mem::replace(&mut r.scene_pipelines.scale.half.project,Pipelines::new(&r.device).half.project);
-        r.submit_frame(frame_a,None).unwrap();
+        r.submit_frame(frame_a,None,false).unwrap();
         crate::test_support::complete(&r);
 
         let mut scene=r.scene.take().unwrap();
@@ -2818,7 +2818,7 @@ mod batch_failure;
 fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
     let extent=[600,300];
     let photo=|width:u32|rgba8_source([width,extent[1]],|x,y|[(x*7) as u8,(y*5) as u8,90,201]);
-    for name in ["decoded","absent","placed-integer","group","pass-through","mask","effect","resident-preview","brush-dry","brush-wet","brush-watercolor","brush-preview","brush-watercolor-preview"] {
+    for name in ["decoded","absent","placed-integer","group","pass-through","mask","effect","resident-preview","brush-dry","brush-wet","brush-preview"] {
         let mut doc=document_at(extent);
         let ink=doc.scene().order()[0];
         match name {
@@ -2848,7 +2848,6 @@ fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
         let preset=match name {
             "brush-dry"=>layer_core::DefaultBrushPreset::Paintbrush,
             "brush-wet"|"brush-preview"=>layer_core::DefaultBrushPreset::WetRound,
-            "brush-watercolor"|"brush-watercolor-preview"=>layer_core::DefaultBrushPreset::WatercolorWash,
             _=>layer_core::DefaultBrushPreset::GPen,
         };
         let style=crate::layer_tests::preset_style(preset);
@@ -2867,7 +2866,7 @@ fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
             crate::scene::sources::Inputs::begin_accepted_reads();
             if name.starts_with("brush-") {
                 let mut contacts=[dab;2];contacts[1].center.x+=8.;
-                if matches!(name,"brush-preview"|"brush-watercolor-preview") {
+                if name=="brush-preview" {
                     let persistent=layer_render::DabBatch {stroke_id:layer_core::StrokeId(step as u64+1),stroke_end:false,
                         ..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
                     crate::test_support::submit_ready(&mut r,FramePacket {dabs:&[dab],dab_batches:&[persistent],..frame})
@@ -2875,8 +2874,8 @@ fn each_traversal_reads_only_the_inputs_its_declaration_recorded() {
                 }
                 let batches:Vec<_>=contacts.iter().enumerate().map(|(index,dab)|layer_render::DabBatch {
                     first_dab:index as u32,stroke_id:layer_core::StrokeId(step as u64+1),
-                    stroke_start:index==0 && !matches!(name,"brush-preview"|"brush-watercolor-preview"),stroke_end:false,
-                    kind:if matches!(name,"brush-preview"|"brush-watercolor-preview") {layer_render::DabBatchKind::Preview}else {layer_render::DabBatchKind::Persistent},
+                    stroke_start:index==0 && name!="brush-preview",stroke_end:false,
+                    kind:if name=="brush-preview" {layer_render::DabBatchKind::Preview}else {layer_render::DabBatchKind::Persistent},
                     ..crate::test_support::dab_batch(target,style.clone(),dab.bounds())}).collect();
                 crate::test_support::submit_ready(&mut r,FramePacket {dabs:&contacts,dab_batches:&batches,..frame})
                     .unwrap_or_else(|error|panic!("{name} at scale {scale}: {error:?}"));

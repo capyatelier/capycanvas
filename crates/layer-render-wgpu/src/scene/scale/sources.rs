@@ -85,7 +85,7 @@ impl Sources {
                 if wanted.insert(id) { self.update(r, packet, handle, false); }
                 let source = self.entries.get_mut(&id).unwrap();
                 source.raster = packet.scene.paint_source(handle).unwrap().raster.identity();
-                let watercolor = r.watercolor_style(id, packet.dab_batches);
+                let watercolor = r.watercolor_style(id);
                 source.watercolor = watercolor;
                 source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id).flat_map(|(batch,tiles)|tiles.iter()
                     .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region)))
@@ -479,7 +479,7 @@ impl Cache {
         });
         let (phase,material)=(source.phase,source.watercolor.is_some() && source.raw_material);
         let scratch=if derived.is_some() {[0,0]}else if matches!(id,SourceTarget::Coverage(_)) {[0,usize::from(phase!=[0;2])]}
-            else {[usize::from(phase!=[0;2])*2+usize::from(source.watercolor.is_some())+usize::from(material)*12,0]};
+            else {[usize::from(phase!=[0;2])*2+usize::from(source.watercolor.is_some())*(1+super::super::WATERCOLOR_STENCIL.len())+usize::from(material)*12,0]};
         let mut native=super::super::sources::Inputs::default();
         native.source_placement(id,scene.reduced_placement(packet,id,phase))?;
         if derived.is_none() {
@@ -671,7 +671,7 @@ impl Scene {
         let phased = geometry.packet(packet);
         let mut changed = PixelRect::EMPTY;
         for &tile in missing {
-            if placement.is_none() && phase != [0; 2] && r.watercolor_style(id, packet.dab_batches).is_none()
+            if placement.is_none() && phase != [0; 2] && r.watercolor_style(id).is_none()
                 && let Some((region, reads)) = self.reduce_shifted_page(r, packet.scene, id, plan, output, tile, phase, shift, extent, blend_space, stale.get(&tile).copied(), accepted)? {
                 changed = changed.union(region);
                 r.metrics.display_reduction_reads += reads;
@@ -679,14 +679,13 @@ impl Scene {
             }
             let entry = &self.scale_sources.entries[&id];
             let mut scratch = [None; 2];
-            let preview = r.preview_layer_id == Some(id) && !r.preview_damage.intersect(page_rect(tile)).is_empty();
             let wet_nearby = entry.watercolor.is_some() && !entry.raw_material
-                && Self::watercolor_nearby(r, packet, id, r.paint_layers.iter().find(|layer| layer.id == id), tile, preview);
+                && Self::watercolor_nearby(r, packet, id, r.paint_layers.iter().find(|layer| layer.id == id), tile);
             let (source, base, input_level, over, empty) = if placement.is_some() || phase != [0; 2] || wet_nearby
                 || (r.preview_contribution && r.preview_layer_id==Some(id)) {
                 let (color, flow, pigment) = match &placement {
                     Some(_) => { let (page, pigment) = self.placed_material_inputs(r, packet, handle, geometry, tile, accepted)?; (page, None, pigment) }
-                    None if phase != [0; 2] && r.watercolor_style(id, packet.dab_batches).is_some() =>
+                    None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
                         (self.paint_tile(r, phased, handle, geometry, tile, accepted)?, None, r.empty_view.clone()),
                     None if phase != [0; 2] => { let (color, flow) = self.placed_color(r, packet.scene, id, geometry, tile, accepted)?; (color, flow, r.empty_view.clone()) }
                     None => (self.local_color_tile(r, packet, handle, tile, accepted)?, None, r.empty_view.clone()),
@@ -1044,7 +1043,7 @@ mod replacement_tests {
                 let data=if mask {document.artwork.coverage.get(match id {SourceTarget::Coverage(id)=>id,_=>unreachable!()}).unwrap().raster.wait_data().unwrap()}else {document.scene().paint_source(handle).unwrap().raster.wait_data().unwrap()};
                 renderer.publish_cold_raster(id,&data).unwrap();
                 assert!(renderer.native_backing(id).is_some());
-                if material {assert!(renderer.watercolor_style(id,&[]).is_some());}
+                if material {assert!(renderer.watercolor_style(id).is_some());}
             }
             let mut frame=crate::test_support::packet(document.scene(),extent);
             crate::memory::memory_tests::legacy_scene_frame(&mut renderer,frame);

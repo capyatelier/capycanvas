@@ -2227,21 +2227,21 @@ class AndroidRasterTest {
                 val ink = native { state(it).array("layers").objects().first { row -> !row.getBoolean("object") && !row.getBoolean("group") && row.isNull("fill_color") } }
                 action(obj("type" to "layer", "action" to obj("op" to "select", "id" to ink.getLong("id"), "mask" to false)))
                 invoke("brush")
-                action(obj("type" to "select_brush", "id" to 21))
+                action(obj("type" to "select_brush", "id" to 1))
                 action(obj("type" to "set_brush_size", "value" to 180.0))
                 compose.waitUntil(60_000) { host.snapshot?.optBoolean("brush_ready") == true }
                 stroke(0.0)
-                var retained = manifest(save("$theme-watercolor.capy"))
+                var retained = manifest(save("$theme-dry-paint.capy"))
                 val owner = retained.occurrenceRecords().objects().first { it.getJSONObject("data").optString("name") == ink.getString("label") }.getString("id")
                 fun ownerRaster(project: JSONObject) = project.paintData(owner)
-                fun assertMaterial(project: JSONObject) {
+                fun assertDryPaint(project: JSONObject) {
                     val raster = ownerRaster(project)
-                    assertFalse("$theme: watercolor style remains stored", raster.optJSONObject("material")?.isNull("watercolor") != false)
                     val planes = raster.array("tiles").objects().map { it.getString("plane") }
                     assertTrue("$theme: native pigment remains stored", "color" in planes)
-                    assertTrue("$theme: native wetness remains stored", "watercolor_wetness" in planes)
+                    assertFalse("$theme: fresh Dry paint has no watercolor style", raster.optJSONObject("material")?.isNull("watercolor") == false)
+                    assertFalse("$theme: fresh Dry paint has no wetness plane", "watercolor_wetness" in planes)
                 }
-                assertMaterial(retained)
+                assertDryPaint(retained)
                 fun ownerProperties(project: JSONObject) = project.occurrenceRecords().objects().first { it.getString("id") == owner }.getJSONObject("data")
                 fun published() = host.snapshot!!.getJSONObject("state")
                 fun setting(id: String) = published().array("tool_settings").objects().first { it.getString("id") == id }.getDouble("value")
@@ -2335,7 +2335,7 @@ class AndroidRasterTest {
                     assertEquals("Pencil accepts the rotation and becomes active", "pencil", published().getJSONObject("brush").getString("tool"))
                 }
                 val rotated = manifest(save("$theme-rotated-paint.capy"))
-                assertMaterial(rotated)
+                assertDryPaint(rotated)
                 assertNotEquals("$theme: rotation commits new paint pixels", backing(retained), backing(rotated))
                 assertEquals("$theme: placed images keep their sources", identity, rotated.objectImageIdentity())
                 invoke("undo")
@@ -2400,12 +2400,12 @@ class AndroidRasterTest {
                     press("apply_transform")
                     compose.waitUntil(120_000) { tick(); native { state(it).isNull("canvas_bar") } }
                     val committed = manifest(save("$theme-$mode-$split.capy"))
-                    assertMaterial(committed)
+                    assertDryPaint(committed)
                     assertFalse("$theme: paint keeps no retained placement", ownerProperties(committed).has("placement"))
                     assertNotEquals("$theme: $mode commits pixels once", backing(retained), backing(committed))
                     open(File(files, "$theme-$mode-$split.capy"))
                     val reopened = manifest(save("$theme-$mode-$split-reopened.capy"))
-                    assertEquals(backing(committed), backing(reopened)); assertMaterial(reopened)
+                    assertEquals(backing(committed), backing(reopened)); assertDryPaint(reopened)
                     retained = reopened
                 }
                 val strokeEvents = org.json.JSONArray()
@@ -2477,7 +2477,108 @@ class AndroidRasterTest {
         } finally { action(obj("type" to "set_theme", "theme" to originalTheme)) }
         File(activity.getExternalFilesDir(null), "validation/pixel-bake/motion-3mp.json").apply { parentFile!!.mkdirs() }.writeText(motions.toString(2))
         assertNull(host.failure)
-        println("Android image placement: image-object batch Apply/Cancel, fit, exact sources, one-step history, reopen, Original Size, malformed/cancelled/stale requests; light/dark paint watercolor rotate/nudge/Transform Again/distort/warp commits, paint, Liquify, exact undo and reopen passed")
+        println("Android image placement: image-object batch Apply/Cancel, fit, exact sources, one-step history, reopen, Original Size, malformed/cancelled/stale requests; light/dark Dry paint rotate/nudge/Transform Again/distort/warp commits, paint, Liquify, exact undo and reopen passed")
+    }
+
+    @Test fun restoredWatercolorTransformsPreserveMaterial() {
+        val fixture = File(files, "layer-color-modes.capy")
+        instrumentation.context.assets.open("layer-color-modes.capy").use { input ->
+            fixture.outputStream().use { input.copyTo(it) }
+        }
+        val original = manifest(fixture.readBytes())
+        val owners = original.occurrenceRecords().objects().mapNotNull { record ->
+            val source = record.getJSONObject("data").getJSONObject("content").optJSONObject("paint") ?: return@mapNotNull null
+            val suffix = source.getString("ref").takeLast(2)
+            if (suffix in listOf("0a", "0b")) suffix to record.getString("id") else null
+        }.toMap()
+        assertEquals(setOf("0a", "0b"), owners.keys)
+        val untouched = owners.getValue("0a")
+        val owner = owners.getValue("0b")
+        val layerName = original.packageData(owner).getString("name")
+        fun assertMaterial(project: JSONObject) {
+            for (occurrence in owners.values) {
+                val raster = project.paintData(occurrence)
+                val expected = original.paintData(occurrence).getJSONObject("material").getJSONObject("watercolor")
+                assertFalse("Watercolor style remains stored", raster.optJSONObject("material")?.isNull("watercolor") != false)
+                val style = raster.getJSONObject("material").getJSONObject("watercolor")
+                for (key in listOf("wet_edge", "burnt_edge", "edge_width")) {
+                    assertEquals("Watercolor $key is preserved", expected.getDouble(key), style.getDouble(key), 0.0)
+                }
+                val planes = raster.array("tiles").objects().map { it.getString("plane") }
+                assertTrue("Native pigment remains stored", "color" in planes)
+                assertTrue("Native wetness remains stored", "watercolor_wetness" in planes)
+            }
+        }
+        fun backing(project: JSONObject, occurrence: String): List<String> {
+            val resources = project.rasterResources().objects().associateBy { it.getString("id") }
+            return project.paintData(occurrence).array("tiles").objects().map { tile ->
+                val resource = resources.getValue(tile.getJSONObject("resource").getString("ref"))
+                "${tile.getString("plane")}:${tile.getJSONArray("coordinate")}:$resource"
+            }.sorted()
+        }
+        fun published() = host.snapshot!!.getJSONObject("state")
+        fun invokeCommand(command: String) = action(obj("type" to "invoke", "command" to command))
+        fun setting(id: String) = published().array("tool_settings").objects().first { it.getString("id") == id }.getDouble("value")
+        fun ready(command: String? = null) = host.awaitMain("Restored wet layer transform ready", 120_000,
+            { obj("canvas_bar" to published().opt("canvas_bar"), "brush_ready" to host.snapshot?.opt("brush_ready"),
+                "canvas_ready" to host.snapshot?.opt("canvas_ready"), "failure" to host.failure,
+                "action_error" to host.actionError?.toString()).toString() }, compose) {
+            val bar = published().optJSONObject("canvas_bar")
+            host.snapshot?.optBoolean("brush_ready") == true && bar?.optJSONObject("context")?.optString("kind") == "transform"
+                && if (command != null) published().array("commands").objects().any { it.getString("id") == command && it.getBoolean("selected") }
+                else bar.array("items").objects().any { it.getJSONObject("option").optJSONObject("Choice")?.optString("id") == "transform-mode" }
+        }
+        for (theme in listOf("light", "dark")) {
+            for (mode in listOf("rotate", "distort")) {
+                open(fixture)
+                action(obj("type" to "set_theme", "theme" to theme))
+                val layer = native { state(it).array("layers").objects().single { row -> row.getString("label") == layerName }.getLong("id") }
+                action(obj("type" to "layer", "action" to obj("op" to "select", "id" to layer, "mask" to false)))
+                host.awaitMain("Restored wet layer selected", 30_000,
+                    { obj("layers" to published().opt("layers"), "failure" to host.failure, "action_error" to host.actionError?.toString()).toString() }, compose) {
+                    published().array("layers").objects().any { row -> row.getLong("id") == layer && row.getBoolean("content_selected") && !row.getBoolean("mask_selected") }
+                }
+                invokeCommand("fit_canvas")
+                val before = manifest(save("$theme-$mode-restored-wet.capy"))
+                assertEquals(original.compositionSize().toString(), before.compositionSize().toString())
+                assertMaterial(before)
+                invokeCommand("scale_rotate")
+                ready()
+                if (mode == "rotate") {
+                    val angle = Math.toRadians(30.0)
+                    action(obj("type" to "set_tool_setting", "id" to "transform_angle", "value" to angle))
+                    host.awaitMain("Restored wet layer rotation", 30_000,
+                        { obj("angle" to setting("transform_angle"), "action_error" to host.actionError?.toString(), "failure" to host.failure).toString() }, compose) {
+                        kotlin.math.abs(setting("transform_angle") - angle) < .001
+                    }
+                } else {
+                    invokeCommand("transform_distort")
+                    ready("transform_distort")
+                    val hull = published().getJSONObject("canvas_bar").getJSONArray("anchor")
+                    val zoom = published().getJSONObject("camera").getDouble("zoom")
+                    val reference = setting("transform_x") to setting("transform_y")
+                    val handle = hull.getDouble(2) to hull.getDouble(3) - 20.0 / zoom
+                    motion(android.view.MotionEvent.TOOL_TYPE_STYLUS, 30, handle)
+                    compose.waitUntil(120_000) {
+                        kotlin.math.abs(setting("transform_x") - reference.first) + kotlin.math.abs(setting("transform_y") - reference.second) > 1.0 / zoom
+                    }
+                }
+                pressCanvasBar("apply_transform", 120_000)
+                compose.waitUntil(120_000) { tick(); native { state(it).isNull("canvas_bar") } }
+                val name = "$theme-$mode-wet.capy"
+                val committed = manifest(save(name))
+                assertMaterial(committed)
+                assertFalse("$theme: paint keeps no retained placement", committed.packageData(owner).has("placement"))
+                assertNotEquals("$theme: $mode commits new native planes", backing(before, owner), backing(committed, owner))
+                assertEquals("$theme: $mode leaves the other wet source untouched", backing(before, untouched), backing(committed, untouched))
+                open(File(files, name))
+                val reopened = manifest(save("$theme-$mode-wet-reopened.capy"))
+                assertMaterial(reopened)
+                assertEquals("$theme: $mode wet backing reopens exactly", backing(committed, owner), backing(reopened, owner))
+                assertEquals("$theme: untouched wet backing reopens exactly", backing(committed, untouched), backing(reopened, untouched))
+            }
+        }
+        assertNull(host.failure)
     }
 
     @Test fun imagePlacementSystemPickerAndExternalDrag() {

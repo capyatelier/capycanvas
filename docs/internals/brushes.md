@@ -200,8 +200,8 @@ gray; in a Linear light document they build up in linear light. Brush blend
 modes use the layer formulas in the same space, and erasing is the same in both.
 See [rendering](rendering.md#brushes-and-healing).
 
-Brushes that mix paint (Smudge, the blenders except Dither, and the wet oil,
-gouache and watercolor brushes) show a **Color mixing** choice in Tool Options,
+Brushes that mix paint (Smudge, the blenders except Dither, and the wet oil and
+gouache brushes) show a **Color mixing** choice in Tool Options,
 from shared Rust on every host:
 
 - **Oklab mixing**, the default of every built-in mixing brush, blends evenly as
@@ -334,8 +334,9 @@ Paint load and Color pickup as primary controls; it lays its color under firm
 pressure and only blends under a light touch. Wet painting brushes keep the
 remaining pickup controls in Mixing.
 
-Watercolor uses its own pigment and wetness behavior. It is not a general physical
-fluid simulation, and not every brush uses the same state or passes. The
+Watercolor paints a simulated wash with its own state and passes, and keeps a
+saved Color mixing choice without showing or reading it. Not every brush uses
+the same state or passes. The
 [painterly paint-state reference](../reference/painterly-paint-state.md) explains
 those distinctions in detail.
 
@@ -509,8 +510,8 @@ The main reason to put pixel work on the GPU is the cost of brushes that interac
 with existing paint. Simple stamps can be efficient on a CPU. Smearing, blending,
 liquify and painterly models require more sampling and state updates per contact,
 and larger tips multiply that work. More detailed fluid and paint simulations
-would increase the cost further; the current watercolor model uses bounded,
-localized transport.
+would increase the cost further; the Watercolor wash simulates only the tiles it
+reaches.
 
 The engine keeps sequential input and placement on the CPU, batches the resolved
 contacts and leaves layer pixels and paint state in GPU resources. The renderer
@@ -518,8 +519,8 @@ runs pixel work in parallel while retaining the ordering that each brush require
 Sparse pages and changed-region bounds limit the affected area. Specialized paths
 avoid allocating or updating material state that a brush does not use.
 
-Smudge, wet and watercolor evaluate one page job per page their contact batch
-touches, each writing its whole page. Consecutive batches and watercolor transport
+Smudge and wet brushes evaluate one page job per page their contact batch
+touches, each writing its whole page. Consecutive batches
 share one compute pass, so a large brush or a long frame adds no page copies or
 passes per page or batch; only preparing decoded source tiles, a page's
 starting paint, a pen-up edge or healing ends it. Dry, clone and healing
@@ -528,12 +529,12 @@ GPU time per update on the MovinkPad 11. A frame's commands and bindings stay al
 A frame therefore consumes input only until its committed contacts reach 512
 page jobs; Dither charges its larger batches as equivalent six-contact groups.
 A slower device keeps the rest of the input queued
-for the next frame instead of building one frame from its whole backlog. Watercolor
-transport runs once per frame, so a device that falls behind now runs it as often
-as one that keeps up. A replay that repaints a whole stroke, after a late sensor
-correction, a taper repair or a renderer rebuild, is submitted in windows of at most
-512 page jobs that never split one watercolor update; the layer is captured once,
-after the last window, so the result matches a single-frame replay.
+for the next frame instead of building one frame from its whole backlog. A
+Watercolor wash runs at most two steps a frame, so a device that falls behind
+drops the steps it cannot catch up instead of piling them up. A replay that
+repaints a whole stroke, after a taper repair or a renderer rebuild, is
+submitted in windows of at most 512 page jobs; the layer is captured once, after
+the last window, so the result matches a single-frame replay.
 
 Liquify composes eight-dab chunks into retained displacement and footprint maps,
 then reconstructs changed color from the original source. At Fit zoom, a cached

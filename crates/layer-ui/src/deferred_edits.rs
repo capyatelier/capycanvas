@@ -6,6 +6,13 @@ mod tests;
 
 const HELD_SAMPLES: usize = 4096;
 
+fn stopped_copy(cause: &layer_engine::WetCaptureError) -> Option<DocumentHostErrorCopy> {
+    (*cause == layer_engine::WetCaptureError::RendererStopped).then(|| {
+        eprintln!("Wet capture: {cause}");
+        DocumentHostErrorCopy::Document(DocumentHostError::CanvasStopped)
+    })
+}
+
 enum EditInput {
     Action(UiAction),
     Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve },
@@ -13,6 +20,14 @@ enum EditInput {
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
     input: EditInput,
+    capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
+}
+
+#[derive(Default)]
+pub(super) struct WetWaits {
+    pub(super) captured: bool,
+    parking: Option<(Option<layer_engine::WetCapture>, u64)>,
+    pub(super) closing: Option<layer_engine::WetCapture>,
 }
 
 /// Keeps a drawing switch open. Contacts that start while one is open belong
@@ -36,6 +51,15 @@ pub(super) struct SwitchContacts {
 
 fn real(event: &PenEvent) -> bool {
     !event.flags.contains(layer_engine::SampleFlags::PREDICTED) && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+}
+fn drop_contact(deferred: &mut std::collections::VecDeque<DeferredEdit>, start: &PenEvent) -> bool {
+    let mut ended = real(start) && matches!(start.phase, PenPhase::Up | PenPhase::Cancel);
+    deferred.retain(|queued| {
+        let dropped = !ended && matches!(&queued.input, EditInput::Pen { event, .. } if event.device_id == start.device_id);
+        if dropped && let EditInput::Pen { event, .. } = &queued.input { ended = real(event) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel); }
+        !dropped
+    });
+    ended
 }
 fn starts_contact(event: &PenEvent) -> bool {
     event.phase == PenPhase::Down && real(event)
@@ -63,6 +87,87 @@ fn configures_transform(action: &UiAction) -> bool {
         UiAction::Invoke { command } => matches!(transform_choice(*command), Some(TransformChoice::Mode(..) | TransformChoice::Cells(_))),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WetUse { Reads, Writes }
+
+fn wet_use(action: &UiAction) -> Option<WetUse> {
+    use CommandId::*;
+    use WetUse::*;
+    match action {
+        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => wet_use(action),
+        UiAction::Invoke { command: Copy | CopyMerged | CopyPixels | FlatAllAreas | StampVisible | CopySelectionToLayer } => Some(Reads),
+        UiAction::Invoke { command } => (matches!(command, RasterizeLayer | ConvertToObject | Crop | CropFitContent | StraightenToGuide)
+            || super::command_catalog::document_action(*command) && !matches!(command, SdrRendition | PreviewSdr | SoftProofSetup | SoftProof
+                | DocumentProperties | ImportImage | PasteImage | PasteAsNewImage | PasteInPlace | PasteAtView | PasteAtCursor | PasteInto
+                | NewDocument | OpenDocument | ExportDocument | ExportAgain | UseReferenceBelow | SelectAll | Deselect | InvertSelection
+                | GrowSelection | ShrinkSelection | FeatherSelection | BorderSelection | SmoothSelection | TransformSelectionOutline
+                | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
+                | LayerMaskEnabled | FrequencySeparation | CanvasSize | ImageSize)).then_some(Writes),
+        UiAction::Layer { action } => match action {
+            LayerAction::DuplicateSelected { .. } | LayerAction::Duplicate { .. } => Some(Reads),
+            LayerAction::Flatten { .. } | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
+                | LayerAction::ApplyMask { .. } | LayerAction::FillSelection { .. } | LayerAction::RepairSourceProfile { .. }
+                | LayerAction::DeleteSelected { .. } | LayerAction::Delete { .. } => Some(Writes),
+            LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector { .. } | LayerAction::NewBelow { .. }
+                | LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
+                | LayerAction::BeginRename { .. } | LayerAction::CancelRename { .. } | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected { .. }
+                | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }
+                | LayerAction::ShowAll { .. } | LayerAction::SoloSelected { .. } | LayerAction::CopyMask { .. }
+                | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection { .. } | LayerAction::Rename { .. }
+                | LayerAction::ToggleAlphaLock { .. } | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
+                | LayerAction::Clip { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
+                | LayerAction::Reference { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::EnableMask { .. }
+                | LayerAction::LinkMask { .. } | LayerAction::ShowMask { .. } | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. }
+                | LayerAction::Tool { .. } | LayerAction::MoveLayer { .. } | LayerAction::Deselect { .. } | LayerAction::InvertSelection { .. }
+                | LayerAction::Collapse { .. } | LayerAction::Reparent { .. } | LayerAction::Drop { .. } => None,
+        },
+        UiAction::Effect { action } => match action {
+            EffectAction::AutoLevels { .. } | EffectAction::TargetCurve { .. } | EffectAction::Calibrate { .. } => Some(Reads),
+            EffectAction::ImportLookup { .. } | EffectAction::LookupPreset { .. } | EffectAction::SelectPage { .. } | EffectAction::CurveSelectPoint { .. }
+                | EffectAction::CurveRemoveAt { .. } | EffectAction::CurveContact { .. } | EffectAction::CurveKey { .. } | EffectAction::CurveNumber { .. }
+                | EffectAction::CancelFilter { .. } | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
+                | EffectAction::InsertAttached { .. } | EffectAction::LayerOpacity { .. } | EffectAction::Set { .. } | EffectAction::Reset { .. }
+                | EffectAction::Number { .. } | EffectAction::CurvePoint { .. } | EffectAction::Gradient { .. } | EffectAction::ImportPaper { .. }
+                | EffectAction::AddPaper { .. } | EffectAction::RenamePaper { .. } | EffectAction::DeletePaper { .. } => None,
+        },
+        UiAction::Selection { action } => match action {
+            SelectionAction::BeginRefine { .. } | SelectionAction::LoadLayer { .. } | SelectionAction::LoadThumbnail { .. } => Some(Reads),
+            SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. } | SelectionAction::NewLayer { .. }
+                | SelectionAction::LoadCoverage { .. } | SelectionAction::ReplaceLayer { .. } | SelectionAction::InvertLayer { .. }
+                | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } => None,
+        },
+        UiAction::CanvasSize { action } => matches!(action, CanvasSizeAction::Apply).then_some(Writes),
+        UiAction::ImageSize { action } => matches!(action, ImageSizeAction::Apply).then_some(Writes),
+        UiAction::FrequencySeparation { action } => matches!(action, FrequencySeparationAction::Apply).then_some(Reads),
+        UiAction::Tonal { .. } => Some(Reads),
+        _ => None,
+    }
+}
+
+fn wet_writes(document: &layer_core::Document, action: &UiAction) -> Option<Vec<SourceTarget>> {
+    use CommandId::*;
+    let merged = |kind| {
+        let mut targets = std::collections::BTreeSet::new();
+        if let Ok(plan) = document.merge_plan(kind) { layer_engine::written_paint(&layer_core::Edit::Batch(plan.edits), &mut targets); }
+        Some(targets.into_iter().collect())
+    };
+    let (active, selected) = (document.working.occurrence.into_iter(), document.working.layer_selection.iter().copied());
+    let layers: Vec<_> = match action {
+        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => return wet_writes(document, action),
+        UiAction::Invoke { command: command @ (MergeDown | MergeGroup | MergeVisible | FlattenImage) } => return merged(super::merges::merge_kind(*command)?),
+        UiAction::Layer { action: LayerAction::Flatten } => return merged(layer_core::MergeKind::Flatten),
+        UiAction::Invoke { command: Cut } => active.chain(selected).collect(),
+        UiAction::Invoke { command: ClearLayer | FillSelection | ClearSelected | ClearOutside | CutSelectionToLayer | DiscardPaintEdits | LiquifyAdjust | LiquifyReset
+            | ApplyLayerMask | RasterizeLayer | ConvertToObject | RasterizeSource | RepairSourceProfile } | UiAction::Layer { action: LayerAction::FillSelection } => active.collect(),
+        UiAction::Layer { action: LayerAction::DeleteSelected } => selected.collect(),
+        UiAction::Layer { action: LayerAction::Clear { id } | LayerAction::RasterizeSource { id } | LayerAction::ColorMode { id, .. } | LayerAction::ApplyMask { id }
+            | LayerAction::RepairSourceProfile { id } | LayerAction::Delete { id } } => vec![occurrence_handle(*id).ok()?],
+        _ => return None,
+    };
+    let scene = document.scene();
+    Some(document.layer_subtrees(&layers).into_iter().filter_map(|layer| scene.source_target(layer)).filter(|target| matches!(target, SourceTarget::Paint(_))).collect())
 }
 
 fn mode_command(action: &UiAction) -> Option<CommandId> {
@@ -140,10 +245,106 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     fn defer_edit(&mut self, input: EditInput) {
+        self.defer_captured(input, None);
+    }
+    fn defer_captured(&mut self, input: EditInput, capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>) {
         self.deferred_edits.push_back(DeferredEdit {
             drawing: (self.engine.document().owner, self.state.document_file.epoch),
             input,
+            capture,
         });
+    }
+    fn pen_edit(&self, event: PenEvent) -> EditInput {
+        EditInput::Pen { event, camera: self.state.camera.clone(), pressure: self.engine.configured_pressure_curve().clone(), tilt: self.engine.configured_tilt_curve().clone() }
+    }
+    fn release_deferred(&mut self, edit: &DeferredEdit) {
+        if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
+    }
+    pub(super) fn wet_capture_for(&mut self, targets: Option<&[SourceTarget]>) -> Result<Option<layer_engine::WetCapture>, String> {
+        if self.wet_waits.captured || self.rendering_suspended { return Ok(None); }
+        self.engine.request_wet_capture(targets, None).map_err(error)
+    }
+    pub(super) fn handoff_for(&mut self, writes: Option<&[SourceTarget]>, reads: &[SourceTarget]) -> Result<Option<layer_engine::WetCapture>, String> {
+        if self.wet_waits.captured || self.rendering_suspended { return Ok(None); }
+        self.engine.request_ending_capture(writes, reads).map_err(error)
+    }
+    pub(super) fn wet_capture_failure(&self, cause: layer_engine::WetCaptureError) -> String {
+        stopped_copy(&cause).map_or_else(|| cause.to_string(), |copy| copy.message(self.localization()))
+    }
+    pub(super) fn report_wet_capture_failure(&mut self, cause: layer_engine::WetCaptureError) {
+        match stopped_copy(&cause) {
+            Some(copy) => self.set_host_error_copy(Some(copy)),
+            None => self.set_host_error(Some(cause.to_string())),
+        }
+    }
+    pub(super) fn with_wet_capture<T>(&mut self, capture: layer_engine::WetCapture, run: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.engine.take_wet_capture(capture).unwrap_or(Ok(None)).map_err(|cause| self.wet_capture_failure(cause))?;
+        let captured = std::mem::replace(&mut self.wet_waits.captured, true);
+        let result = run(self);
+        self.wet_waits.captured = captured;
+        result
+    }
+    pub(super) fn parking_capture_fresh(&self) -> bool {
+        !self.engine.is_wet() || self.wet_waits.parking.is_some_and(|(capture, generation)|
+            generation == self.engine.wet_generation() && capture.is_none_or(|capture| self.engine.wet_capture(capture) == Some(Ok(()))))
+    }
+    pub fn prepare_parking(&mut self) -> Result<(), String> {
+        if self.rendering_suspended || self.state.document_file.close_ready { self.finish_parking_capture(); return Ok(()); }
+        let current = self.wet_waits.parking.filter(|(_, generation)| *generation == self.engine.wet_generation());
+        match current.and_then(|(capture, _)| capture).map(|capture| self.engine.wet_capture(capture)) {
+            Some(Some(Err(cause))) => { self.finish_parking_capture(); return Err(self.wet_capture_failure(cause)); }
+            Some(None) => return Ok(()),
+            _ => {}
+        }
+        if !self.engine.is_wet() { self.finish_parking_capture(); return Ok(()); }
+        if current.is_some() { return Ok(()); }
+        self.finish_parking_capture();
+        let generation = self.engine.wet_generation();
+        self.wet_waits.parking = Some((self.engine.request_ending_capture(None, &[]).map_err(error)?, generation));
+        Ok(())
+    }
+    pub(super) fn poll_parking(&mut self) -> u32 {
+        if self.switch_contacts.request.strong_count() == 0 { return 0; }
+        let Err(cause) = self.prepare_parking() else { return 0 };
+        self.notify(cause);
+        regions::COMMANDS
+    }
+    pub(super) fn poll_wet_refusals(&mut self) -> u32 {
+        let refused = self.engine.take_wet_refusals();
+        if refused.is_empty() { return 0; }
+        let moved = self.transform_target().into_iter().chain(self.bounds_targets()).any(|target| refused.contains(&target));
+        if moved && self.operation.transforming() && let Err(cause) = self.cancel_transform() { self.notify(cause); }
+        self.notify(self.localization().text(MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE).to_string());
+        regions::DOCUMENT | regions::COMMANDS
+    }
+    pub(super) fn finish_parking_capture(&mut self) {
+        if let Some((Some(capture), _)) = self.wet_waits.parking.take() { self.engine.cancel_wet_capture(capture); }
+    }
+    pub(super) fn finish_closing_capture(&mut self) {
+        if let Some(capture) = self.wet_waits.closing.take() { self.engine.cancel_wet_capture(capture); }
+    }
+    pub fn capture_waiting(&self) -> bool {
+        self.engine.wet_refresh_pending()
+    }
+    fn region_tap_capture(&mut self, event: &PenEvent) -> Result<Option<layer_engine::WetCapture>, String> {
+        let Some((true, source, _)) = self.layer_interaction.tool.region() else { return Ok(None) };
+        let doc = self.engine.document();
+        let Some(destination) = doc.drawing_content().filter(|_| starts_contact(event) && self.engine.is_wet()) else { return Ok(None) };
+        let scene = doc.scene();
+        let mut reads = Vec::new();
+        reads.extend(doc.drawing_target().or(doc.active_target()));
+        reads.extend(self.selection_masks.artwork().and_then(|mask| scene.source_target(mask)));
+        match self.lines_from(source) {
+            RegionSource::Reference => reads.extend(scene.reference_leaves().into_iter().filter_map(|leaf| scene.source_target(leaf))),
+            RegionSource::Editing => {}
+            _ => reads.extend(scene.order().iter().filter(|leaf| scene.visible(**leaf)).filter_map(|leaf| scene.source_target(*leaf))),
+        }
+        self.handoff_for(Some(&[destination]), &reads)
+    }
+    fn cancel_held_taps(&mut self) {
+        while let Some(index) = self.deferred_edits.iter().position(|edit| matches!(edit.capture, Some((_, Some(_))))) {
+            self.discard_held_contact(index);
+        }
     }
     fn defer_pen(&mut self, event: PenEvent) {
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED) { return; }
@@ -154,7 +355,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let holding = self.holding_input();
         let contact_end = self.contact_end(&event);
-        self.defer_edit(EditInput::Pen { event, camera: self.state.camera.clone(), pressure:self.engine.configured_pressure_curve().clone(), tilt:self.engine.configured_tilt_curve().clone() });
+        self.defer_edit(self.pen_edit(event));
         if let Some(position) = contact_end.filter(|position| *position + 1 < self.deferred_edits.len()) {
             let edit = self.deferred_edits.pop_back().unwrap();
             self.deferred_edits.insert(position, edit);
@@ -173,7 +374,22 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             if event.phase != PenPhase::Down || !real(&event) { return; }
         }
+        if starts_contact(&event) && self.state.document_file.close_ready {
+            self.discarded_contacts.push(event.device_id);
+            return;
+        }
         let held = starts_contact(&event) && !self.paint_ready();
+        if !held && self.deferred_edits.is_empty() {
+            match self.region_tap_capture(&event) {
+                Ok(Some(capture)) => {
+                    self.defer_captured(self.pen_edit(event), Some((capture, Some(self.layer_interaction.tool))));
+                    self.refresh_commands();
+                    return;
+                }
+                Ok(None) => {}
+                Err(cause) => { self.notify(cause); return; }
+            }
+        }
         if !held && (self.deferred_edits.is_empty() || self.contact_end(&event) == Some(0)) {
             if let Err(event) = self.pen_ready(event) { self.defer_pen(event); }
             return;
@@ -222,14 +438,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let EditInput::Pen { event, .. } = &self.deferred_edits[index].input else { return true };
         let id = event.device_id;
         let (mut position, mut ended) = (0, false);
+        let mut released = Vec::new();
         self.deferred_edits.retain(|edit| {
             let discarded = position >= index && !ended && matches!(&edit.input, EditInput::Pen { event, .. } if event.device_id == id);
             if discarded && let EditInput::Pen { event, .. } = &edit.input {
                 ended = real(event) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel);
+                released.extend(edit.capture.map(|(capture, _)| capture));
             }
             position += 1;
             !discarded
         });
+        for capture in released { self.engine.cancel_wet_capture(capture); }
         self.refresh_commands();
         ended
     }
@@ -264,7 +483,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn mode_apply_pending(&self) -> bool {
         self.applying_mode() || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(action) if mode_command(action) == Some(CommandId::ApplyTransform)))
     }
-    pub(super) fn discard_mode_actions(&mut self) { self.deferred_edits.clear(); }
+    pub(super) fn discard_mode_actions(&mut self) {
+        for edit in std::mem::take(&mut self.deferred_edits) { self.release_deferred(&edit); }
+    }
     fn deferrable(&self, action: &UiAction) -> bool {
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         let configures_brush = configures_brush(action);
@@ -293,17 +514,36 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (self.engine.raster_backing_pending() && !held_actions::selects_tool(action) && !configures_brush(action)
                 && !(configures_transform(action) && self.files.pending.is_none() && !self.region_tools.publishing_edit()))
             || (self.engine.has_pending_input() && !held_actions::selects_tool(action) && !configures_brush(action))
+            || (history && self.engine.wet_refresh_pending())
+            || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
     }
     pub fn defers(&self, action: &UiAction) -> bool {
         self.deferrable(action) && self.edits_pending(action)
     }
     pub(super) fn defer_document_action(&mut self, action: &UiAction) -> bool {
+        if held_actions::selects_tool(action) { self.cancel_held_taps(); }
         if !self.deferrable(action) { return false; }
         if !configures_brush(action) { self.cancel_selection_contact(); }
-        if !self.edits_pending(action) { return false; }
-        self.defer_edit(EditInput::Action(action.clone()));
+        let pending = self.edits_pending(action);
+        let capture = match if pending { Ok(None) } else { self.action_capture(action) } {
+            Ok(capture) => capture,
+            Err(cause) => { self.notify(cause); return true; }
+        };
+        if !pending && capture.is_none() { return false; }
+        self.defer_captured(EditInput::Action(action.clone()), capture.map(|capture| (capture, None)));
         self.refresh_commands();
         true
+    }
+    fn action_capture(&mut self, action: &UiAction) -> Result<Option<layer_engine::WetCapture>, String> {
+        if let Some(command @ (CommandId::Undo | CommandId::Redo)) = mode_command(action) {
+            let targets = self.engine.history_handoff(command == CommandId::Redo);
+            return if targets.is_empty() { Ok(None) } else { self.handoff_for(Some(&targets), &[]) };
+        }
+        match wet_use(action) {
+            None => Ok(None),
+            Some(WetUse::Reads) => self.wet_capture_for(None),
+            Some(WetUse::Writes) => self.handoff_for(wet_writes(self.engine.document(), action).as_deref(), &[]),
+        }
     }
     fn deferred_edit_retired(&self, edit: &DeferredEdit) -> bool {
         self.state.document_file.close_ready || self.rendering_suspended
@@ -315,6 +555,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
             || matches!(&edit.input,EditInput::Action(_)) && self.fill_waits_for_commit()
             || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && !self.paint_ready() || self.contact_waits_for_raster_backing(event))
+            || edit.capture.is_some_and(|(capture, _)| self.engine.wet_capture(capture).is_none())
+            || matches!(&edit.input, EditInput::Action(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.wet_refresh_pending())
             || (matches!(&edit.input, EditInput::Action(action) if !configures_brush(action))
                 && (self.pen_contact || self.painted_selections.busy() || self.region_tools.publishing_edit()
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))
@@ -327,7 +569,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut deferred = std::mem::take(&mut self.deferred_edits);
         while let Some(edit) = deferred.front() {
             if self.deferred_edit_retired(edit) {
-                deferred.pop_front();
+                if let Some(edit) = deferred.pop_front() { self.release_deferred(&edit); }
                 continue;
             }
             if self.deferred_edit_waits(edit) {
@@ -336,13 +578,46 @@ impl<R: CanvasRenderer> UiSession<R> {
             let edit = deferred.pop_front().unwrap();
             match edit.input {
                 EditInput::Action(action) => {
+                    let capture = match edit.capture {
+                        Some((capture, _)) => Some(capture),
+                        None => match self.action_capture(&action) {
+                            Ok(Some(capture)) => {
+                                deferred.push_front(DeferredEdit { input: EditInput::Action(action), capture: Some((capture, None)), ..edit });
+                                break;
+                            }
+                            Ok(None) => None,
+                            Err(cause) => { self.notify(cause); changed |= regions::COMMANDS; continue; }
+                        },
+                    };
                     let applying = mode_command(&action) == Some(CommandId::ApplyTransform);
-                    match self.dispatch(action) {
+                    let result = match capture {
+                        Some(capture) => self.with_wet_capture(capture, |session| session.dispatch(action)),
+                        None => self.dispatch(action),
+                    };
+                    match result {
                         Ok(change) => changed |= change.regions,
                         Err(error) => { if applying { self.deferred_edits.append(&mut deferred); self.discard_mode_actions(); } self.notify(error); changed |= regions::COMMANDS; }
                     }
                 },
                 EditInput::Pen { event, camera, pressure, tilt } => {
+                    let refused = match edit.capture {
+                        Some((capture, tool)) if tool != Some(self.layer_interaction.tool) => Some((Some(capture), None)),
+                        Some((capture, _)) => self.engine.wet_capture(capture).and_then(Result::err).map(|cause| (Some(capture), Some(self.wet_capture_failure(cause)))),
+                        None => match self.region_tap_capture(&event) {
+                            Ok(Some(capture)) => {
+                                deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt }, capture: Some((capture, Some(self.layer_interaction.tool))), ..edit });
+                                break;
+                            }
+                            Ok(None) => None,
+                            Err(cause) => Some((None, Some(cause))),
+                        },
+                    };
+                    if let Some((capture, cause)) = refused {
+                        if let Some(capture) = capture { self.engine.cancel_wet_capture(capture); }
+                        if let Some(cause) = cause { self.notify(cause); changed |= regions::COMMANDS; }
+                        if !drop_contact(&mut deferred, &event) { self.discarded_contacts.push(event.device_id); }
+                        continue;
+                    }
                     let current_pressure=self.engine.configured_pressure_curve().clone();
                     let current_tilt=self.engine.configured_tilt_curve().clone();
                     self.engine.set_pressure_curve(pressure.clone());self.engine.set_tilt_curve(tilt.clone());
@@ -356,6 +631,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         deferred.push_front(DeferredEdit { input: EditInput::Pen { event, camera, pressure, tilt }, ..edit });
                         break;
                     }
+                    if let Some((capture, _)) = edit.capture { self.engine.cancel_wet_capture(capture); }
                 }
             }
             if !self.deferred_edits.is_empty() { break; }

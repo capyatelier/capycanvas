@@ -1,0 +1,570 @@
+use super::*;
+use crate::test_support::{float_pixels, page_texture, upload_page};
+use crate::PAGE_SIZE;
+use crate::WgpuRasterizer;
+use layer_core::color::f16;
+
+fn half(value: f32) -> f32 { f16::from_f32(value).to_f32() }
+
+fn texel(x: f32, y: f32) -> u8 {
+    let v = 0.5 + 0.22 * (x * 0.37 + y * 0.11).sin() * (y * 0.29 - x * 0.07).cos() + 0.12 * ((x * 1.7).sin() * (y * 1.3).cos());
+    (v.clamp(0., 1.) * 255.).round() as u8
+}
+
+struct Harness { r: WgpuRasterizer, paper: wgpu::Texture }
+
+struct Cell { state: [f32; 4], pops: [f32; 4], deposit: [f32; 4], word: u32 }
+
+fn prewet(water: f32, dye: f32) -> Cell {
+    Cell { state: [water, dye, dye, dye], pops: [water / 6.; 4], deposit: [0.; 4], word: u32::MAX }
+}
+
+const TRANSPORT: Look = Look { spread: 1., drying: 0., deposit: 0., wet_edge: 0., rim_seconds: 1. / 120., rewet_lift: 0., pin: 0.05, wick: 0.02 };
+
+impl Harness {
+    fn new(flat: bool) -> Self {
+        Self::with_paper([64, 64], |x, y| if flat { 128 } else { texel(x as f32, y as f32) })
+    }
+    fn with_paper(size: [u32; 2], height: impl Fn(u32, u32) -> u8) -> Self {
+        let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        pollster::block_on(r.device.compilation().unwrap().prepare_all(pipelines(&r.device).kernels())).unwrap();
+        let bytes: Vec<u8> = (0..size[0] * size[1]).map(|i| height(i % size[0], i / size[0])).collect();
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let paper = r.device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        r.queue.write_texture(paper.as_image_copy(), &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0]), rows_per_image: Some(size[1]) }, extent);
+        Self { r, paper }
+    }
+    fn run<T>(&self, record: impl FnOnce(&mut CommandEncoder) -> T) -> T {
+        let mut encoder = CommandEncoder::new(&self.r.device, &Default::default());
+        let value = record(&mut encoder);
+        encoder.submit(&self.r.queue);
+        crate::test_support::complete_device(&self.r.device);
+        value
+    }
+    fn layer_in(&self, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer {
+        let grain = Grain { tile: [self.paper.width() as f32, self.paper.height() as f32, 0., 0.], axes: Grain::FLAT.axes };
+        let mut layer = WetLayer::new(&self.r.device, self.paper.create_view(&Default::default()), grain, extent).unwrap();
+        self.add(&mut layer, tiles);
+        layer
+    }
+    fn layer(&self, tiles: &[[u32; 2]]) -> WetLayer { self.layer_in(tiles, [1 << 16; 2]) }
+    fn add(&self, layer: &mut WetLayer, tiles: &[[u32; 2]]) {
+        self.run(|encoder| for &tile in tiles { layer.allocate(encoder, tile).unwrap(); });
+    }
+    fn steps(&self, layer: &mut WetLayer, serials: std::ops::Range<u64>, rate: Rate, look: Look) {
+        self.run(|encoder| for serial in serials { layer.step(encoder, tick(serial, rate), look); });
+    }
+    fn tile_field(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<u8> {
+        self.read_region(slot_copy(layer.fields()[field], layer.slot(tile).unwrap()), SLOT_EXTENT)
+    }
+    fn read_region(&self, source: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) -> Vec<u8> {
+        let row = size.width * source.texture.format().block_copy_size(None).unwrap();
+        let stride = row.div_ceil(256) * 256;
+        let buffer = self.r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(stride * size.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        self.run(|encoder| encoder.copy_texture_to_buffer(source,
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(size.height) } },
+            size));
+        crate::raster::unpadded_rows(&self.mapped(&buffer), stride, row)
+    }
+    fn regions(&self, layer: &WetLayer, slot: u32) -> Vec<Vec<u8>> {
+        layer.slot_regions(slot).into_iter().map(|(source, size)| self.read_region(source, size)).collect()
+    }
+    fn link_codes(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u32> {
+        let (source, size) = layer.slot_regions(layer.slot(tile).unwrap())[8];
+        self.read_region(source, size).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    }
+    fn mapped(&self, buffer: &wgpu::Buffer) -> Vec<u8> {
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        crate::test_support::complete_device(&self.r.device);
+        buffer.slice(..).get_mapped_range().unwrap().to_vec()
+    }
+    fn activity(&self, layer: &WetLayer, slot: u32) -> [u32; 4] {
+        let buffer = self.r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ACTIVITY_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        self.run(|encoder| encoder.copy_buffer_to_buffer(layer.activity(), u64::from(slot) * ACTIVITY_BYTES, &buffer, 0, ACTIVITY_BYTES));
+        let bytes = self.mapped(&buffer);
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
+    fn tile_rgba(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<[f32; 4]> {
+        self.tile_field(layer, field, tile).as_chunks::<8>().0.iter()
+            .map(|t| std::array::from_fn(|i| f16::from_bits(u16::from_le_bytes([t[i * 2], t[i * 2 + 1]])).to_f32())).collect()
+    }
+    fn words(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u32> {
+        self.tile_field(layer, 3, tile).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+    }
+    fn set_tile(&self, layer: &WetLayer, tile: [u32; 2], cell: impl Fn([u32; 2]) -> Cell) {
+        let slot = layer.slot(tile).unwrap();
+        let mut fields: [Vec<u8>; 4] = Default::default();
+        for y in 0..SLOT_CELLS {
+            for x in 0..SLOT_CELLS {
+                let c = cell([tile[0] * SLOT_CELLS + x, tile[1] * SLOT_CELLS + y]);
+                for (field, values) in [c.state, c.pops, c.deposit].iter().enumerate() {
+                    fields[field].extend(values.iter().flat_map(|v| f16::from_f32(*v).to_bits().to_le_bytes()));
+                }
+                fields[3].extend(c.word.to_le_bytes());
+            }
+        }
+        for (texture, bytes) in layer.fields().into_iter().zip(&fields) {
+            let row = SLOT_CELLS * texture.format().block_copy_size(None).unwrap();
+            self.r.queue.write_texture(slot_copy(texture, slot), bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SLOT_CELLS) }, SLOT_EXTENT);
+        }
+    }
+    fn totals(&self, layer: &WetLayer, tiles: &[[u32; 2]]) -> [f64; 4] {
+        tiles.iter().flat_map(|&t| self.tile_rgba(layer, 0, t).into_iter().zip(self.tile_rgba(layer, 2, t))).fold([0.; 4], |mut sum, (s, d)| {
+            sum[0] += f64::from(s[0]);
+            for c in 1..4 { sum[c] += f64::from(s[c] + d[c - 1]); }
+            sum
+        })
+    }
+    fn assert_mobile_water_fits(&self, layer: &WetLayer, tiles: &[[u32; 2]]) {
+        for &t in tiles {
+            for (i, (s, p)) in self.tile_rgba(layer, 0, t).into_iter().zip(self.tile_rgba(layer, 1, t)).enumerate() {
+                assert!(p.iter().all(|v| *v >= 0.) && p.iter().sum::<f32>() <= s[0], "tile {t:?} cell {i}: W {} pops {p:?}", s[0]);
+            }
+        }
+    }
+}
+
+fn tick(serial: u64, rate: Rate) -> Tick {
+    Tick { serial, rate, grow: serial % u64::from(rate.per_second() / 15) == 0 }
+}
+
+fn wash(center: [f32; 2], radius: f32) -> Dab {
+    Dab { center, radii: [radius; 2], rotation: [1., 0.], hardness: 1., water: 0.55, absorbance: [0.9, 0.5, 0.2], pickup: 1., flow: 0.6 }
+}
+
+fn stroke(from: [f32; 2], to: [f32; 2], radius: f32) -> Vec<Dab> {
+    (0..=24).map(|i| {
+        let t = i as f32 / 24.;
+        wash([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t], radius)
+    }).collect()
+}
+
+#[test]
+fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]];
+    let mut ordered = h.layer(&tiles);
+    let mut shuffled = h.layer(&[[7, 7], [8, 8], [2, 1], [0, 1], [1, 1], [9, 9], [2, 0], [1, 0], [0, 0]]);
+    let painted = shuffled.slot([7, 7]).unwrap();
+    h.run(|encoder| shuffled.inject(encoder, 0, &[wash([7. * 256. + 250., 7. * 256. + 128.], 60.)]));
+    h.steps(&mut shuffled, 0..4, Rate::Sixty, Look::default());
+    assert_ne!(h.activity(&shuffled, painted), [0; 4]);
+    for tile in [[7, 7], [9, 9], [8, 8]] { shuffled.release(tile); }
+    assert_ne!(ordered.slot([0, 0]), shuffled.slot([0, 0]));
+    let dabs = stroke([40., 250.], [700., 270.], 70.);
+    for layer in [&mut ordered, &mut shuffled] {
+        h.run(|encoder| layer.inject(encoder, 0, &dabs[..12]));
+        h.steps(layer, 0..31, Rate::Sixty, Look::default());
+    }
+    let live: Vec<u32> = tiles.iter().map(|&t| shuffled.slot(t).unwrap()).collect();
+    let before: Vec<_> = live.iter().map(|&slot| (h.regions(&shuffled, slot), h.activity(&shuffled, slot))).collect();
+    h.add(&mut shuffled, &(0..30).map(|i| [20 + i, 20]).collect::<Vec<_>>());
+    assert_eq!(live.iter().map(|&slot| (h.regions(&shuffled, slot), h.activity(&shuffled, slot))).collect::<Vec<_>>(), before);
+    assert_eq!(shuffled.slot([20, 20]), Some(painted));
+    assert_eq!(h.activity(&shuffled, painted), [0; 4]);
+    assert!(h.words(&shuffled, [20, 20]).iter().all(|&w| w == 0));
+    assert!(shuffled.slot([49, 20]).unwrap() >= ATLAS_SLOTS);
+    for layer in [&mut ordered, &mut shuffled] {
+        h.run(|encoder| layer.inject(encoder, 31, &dabs[12..]));
+        h.steps(layer, 31..60, Rate::Sixty, Look::default());
+    }
+    for tile in tiles {
+        for field in 0..4 {
+            assert_eq!(h.tile_field(&ordered, field, tile), h.tile_field(&shuffled, field, tile), "tile {tile:?} field {field}");
+        }
+    }
+}
+
+#[test]
+fn dye_crosses_a_seam_as_it_crosses_the_interior() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let profile = |from: u32| {
+        let mut layer = h.layer(&tiles);
+        for &tile in &tiles { h.set_tile(&layer, tile, |[x, _]| prewet(0.5, if (from..from + 8).contains(&x) { 0.5 } else { 0. })); }
+        h.steps(&mut layer, 0..60, Rate::Sixty, TRANSPORT);
+        let cells: Vec<[f32; 4]> = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).collect();
+        let row = 20 * 64;
+        (0..32).map(|d| { let x = from + 4 + d - 16; cells[(x / 64) as usize * 4096 + row + (x % 64) as usize][1] }).collect::<Vec<_>>()
+    };
+    let (seam, interior) = (profile(56), profile(24));
+    assert!(seam[22] > 0.01, "{seam:?}");
+    for (a, b) in seam.iter().zip(&interior) { assert!((a - b).abs() <= 2e-3, "{seam:?}\n{interior:?}"); }
+}
+
+#[test]
+fn a_dab_on_a_four_tile_corner_spreads_symmetrically() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    h.run(|encoder| layer.inject(encoder, 0, &[Dab { center: [256., 256.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [0.8, 0.8, 0.8], pickup: 1., flow: 0.6 }]));
+    h.steps(&mut layer, 0..45, Rate::Sixty, Look::default());
+    let mut grid = vec![[0f32; 4]; 128 * 128];
+    for tile in tiles {
+        for (i, (state, deposit)) in h.tile_rgba(&layer, 0, tile).into_iter().zip(h.tile_rgba(&layer, 2, tile)).enumerate() {
+            grid[(tile[1] as usize * 64 + i / 64) * 128 + tile[0] as usize * 64 + i % 64] =
+                [state[0], state[1] + deposit[0], state[2] + deposit[1], state[3] + deposit[2]];
+        }
+    }
+    let grid = &grid;
+    let worst = (0..128 * 128).map(|i| {
+        let (x, y) = (i % 128, i / 128);
+        [grid[y * 128 + 127 - x], grid[(127 - y) * 128 + x], grid[x * 128 + y]].into_iter()
+            .flat_map(|b| (0..4).map(move |c| (grid[i][c] - b[c]).abs())).fold(0f32, f32::max)
+    }).fold(0f32, f32::max);
+    let peak = grid.iter().map(|v| v[0]).fold(0f32, f32::max);
+    assert!(peak > 0.1, "{peak}");
+    assert!(worst <= 1e-2, "asymmetry {worst}");
+}
+
+#[test]
+fn a_closed_domain_conserves_water_and_pigment_and_keeps_moving_water_within_each_cell() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    h.run(|encoder| layer.inject(encoder, 0, &stroke([60., 60.], [450., 420.], 60.)));
+    h.assert_mobile_water_fits(&layer, &tiles);
+    let before = h.totals(&layer, &tiles);
+    h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., rewet_lift: 0., ..Look::default() });
+    let after = h.totals(&layer, &tiles);
+    h.assert_mobile_water_fits(&layer, &tiles);
+    for c in 0..4 {
+        assert!(before[c] > 100.);
+        assert!(((after[c] - before[c]) / before[c]).abs() < 5e-4, "channel {c}: {before:?} -> {after:?}");
+    }
+}
+
+#[test]
+fn water_stops_at_the_document_edge() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [260, 256]);
+    h.set_tile(&layer, [1, 0], |[x, _]| if x == 64 { prewet(0.6, 0.3) } else { prewet(0., 0.) });
+    h.steps(&mut layer, 0..60, Rate::Sixty, TRANSPORT);
+    let cells = h.tile_rgba(&layer, 0, [1, 0]);
+    assert!(cells.iter().enumerate().all(|(i, c)| i % 64 == 0 || c[0] == 0.), "water left the document");
+    let total: f32 = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).map(|c| c[0]).sum();
+    assert!((total - 0.6 * 64.).abs() < 0.02, "{total}");
+    assert!(h.tile_rgba(&layer, 0, [0, 0]).iter().any(|c| c[0] > 0.01));
+}
+
+#[test]
+fn injection_scales_each_population_with_the_water() {
+    let h = Harness::new(true);
+    let mut layer = h.layer(&[[0, 0]]);
+    let moving = [0.1, 0.05, 0.02, 0.06];
+    h.set_tile(&layer, [0, 0], |[x, _]| if x < 48 { Cell { state: [0.4, 0., 0., 0.], pops: moving, deposit: [0.; 4], word: 0 } } else { prewet(0., 0.) });
+    let centre = |layer: &WetLayer, x: usize| (h.tile_rgba(layer, 0, [0, 0])[32 * 64 + x], h.tile_rgba(layer, 1, [0, 0])[32 * 64 + x]);
+    for water in [0.6f32, 0.45] {
+        let before = centre(&layer, 30);
+        h.run(|encoder| layer.inject(encoder, 0, &[Dab { center: [130., 130.], radii: [90.; 2], rotation: [1., 0.], hardness: 1., water, absorbance: [0.5; 3], pickup: 1., flow: 1. }]));
+        let (state, pops) = centre(&layer, 30);
+        assert!((state[0] - water).abs() < 2e-3, "{state:?}");
+        for (p, q) in pops.iter().zip(before.1) { assert!((p - q * half(water) / before.0[0]).abs() < 1e-3, "{pops:?} from {before:?}"); }
+        let (dry_state, dry_pops) = centre(&layer, 50);
+        assert!((dry_state[0] - water).abs() < 2e-3 && dry_pops.iter().all(|p| (p - dry_state[0] / 6.).abs() < 1e-3), "{dry_state:?} {dry_pops:?}");
+    }
+}
+
+#[test]
+fn a_dab_without_flow_or_covered_pixels_leaves_no_water_pigment_or_extent() {
+    let h = Harness::new(true);
+    let mut layer = h.layer(&[[0, 0]]);
+    h.run(|encoder| layer.inject(encoder, 0, &[
+        Dab { center: [100., 100.], radii: [0.3; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [3.; 3], pickup: 1., flow: 1. },
+        Dab { center: [100., 100.], radii: [60.; 2], rotation: [1., 0.], hardness: 1., water: 0.6, absorbance: [3.; 3], pickup: 1., flow: 0. },
+    ]));
+    assert!(h.tile_field(&layer, 0, [0, 0]).iter().all(|&b| b == 0));
+    assert!(h.words(&layer, [0, 0]).iter().all(|&w| w == 0));
+}
+
+#[test]
+fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
+    let h = Harness::new(true);
+    let mut layer = h.layer(&[[0, 0]]);
+    h.set_tile(&layer, [0, 0], |[x, _]| Cell { word: 0, ..prewet(if x < 32 { 0.75 } else { 0. }, 0.) });
+    h.run(|encoder| layer.step(encoder, Tick { serial: 1, rate: Rate::Sixty, grow: false }, TRANSPORT));
+    assert!(h.words(&layer, [0, 0]).iter().all(|&w| w == 0));
+    h.run(|encoder| layer.step(encoder, Tick { serial: 2, rate: Rate::Sixty, grow: true }, TRANSPORT));
+    let words = h.words(&layer, [0, 0]);
+    assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
+}
+
+fn front(h: &Harness, layer: &WetLayer, tiles: &[[u32; 2]]) -> f32 {
+    let mut columns = vec![0f32; tiles.len() * 64];
+    for (i, &tile) in tiles.iter().enumerate() {
+        for (j, v) in h.tile_rgba(layer, 0, tile).into_iter().enumerate() { columns[i * 64 + j % 64] += v[1] / v[0].max(1e-5) / 64.; }
+    }
+    (columns.iter().rposition(|&c| c > 0.1).unwrap_or(0) as f32 + 0.5) * 4. - 160.
+}
+
+#[test]
+fn every_rate_moves_the_dye_front_as_the_calibrated_prototype_does() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [2, 0]];
+    let oracle = [(Rate::Sixty, [6., 6., 10., 18.]), (Rate::Thirty, [6., 6., 10., 18.]), (Rate::FortyFive, [6., 6., 10., 18.]),
+        (Rate::Ninety, [6., 6., 10., 18.]), (Rate::OneTwenty, [6., 6., 10., 14.])];
+    for (rate, expected) in oracle {
+        let mut layer = h.layer(&tiles);
+        for &tile in &tiles { h.set_tile(&layer, tile, |[x, _]| if x < 40 { prewet(0.75, 0.75) } else { prewet(0.45, 0.) }); }
+        let mut done = 0;
+        let seen: Vec<f32> = [0.25f32, 0.5, 1., 2.].iter().map(|seconds| {
+            let target = (seconds * rate.per_second() as f32).round() as u64;
+            h.steps(&mut layer, done..target, rate, TRANSPORT);
+            done = target;
+            front(&h, &layer, &tiles)
+        }).collect();
+        for (a, b) in seen.iter().zip(expected) { assert!((a - b).abs() <= 4., "{rate:?}: {seen:?} vs {expected:?}"); }
+    }
+}
+
+#[test]
+fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
+    let ms = 1_000_000u64;
+    let mut timeline = Timeline::default();
+    timeline.set_display_rate(120.);
+    assert_eq!(timeline.rate(), Rate::OneTwenty);
+    assert_eq!(timeline.due(5_000 * ms), 0);
+    timeline.start(1_000 * ms);
+    timeline.start(1_003 * ms);
+    timeline.set_display_rate(60.);
+    assert_eq!(timeline.rate(), Rate::OneTwenty);
+    assert_eq!(timeline.seal(), Some(1_000 * ms));
+    assert_eq!(timeline.due(1_008 * ms), 0);
+    assert_eq!(timeline.next_due(), Some(1_000 * ms + 8_333_334));
+    assert_eq!({ timeline }.due(1_000 * ms + 8_333_333), 0);
+    assert_eq!(timeline.due(1_017 * ms), 2);
+    for serial in 0..2 {
+        assert_eq!(timeline.tick(), Tick { serial, rate: Rate::OneTwenty, grow: serial == 0 });
+        timeline.advance();
+    }
+    assert_eq!(timeline.seal(), Some(1_016_666_667));
+    assert_eq!(timeline.due(1_017 * ms), 0);
+    assert_eq!(timeline.due(2_000 * ms), 2);
+    assert_eq!(timeline.seal(), Some(1_983_333_334));
+    timeline.advance();
+    timeline.advance();
+    assert_eq!(timeline.due(2_000 * ms), 0);
+    assert_eq!(timeline.tick().serial, 4);
+    timeline.stop();
+    timeline.set_display_rate(90.);
+    timeline.start(3_000 * ms);
+    assert_eq!(timeline.tick(), Tick { serial: 4, rate: Rate::Ninety, grow: false });
+    assert_eq!(timeline.due(3_012 * ms), 1);
+}
+
+#[test]
+fn each_step_is_due_at_the_instant_the_timeline_names() {
+    for rate in [Rate::Thirty, Rate::FortyFive, Rate::Sixty, Rate::Ninety, Rate::OneTwenty] {
+        let mut timeline = Timeline::default();
+        timeline.switch_rate(rate);
+        timeline.start(7);
+        for _ in 0..rate.per_second() {
+            let due = timeline.next_due().unwrap();
+            assert_eq!({ timeline }.due(due - 1), 0, "{rate:?}");
+            assert_eq!(timeline.due(due), 1, "{rate:?}");
+            timeline.advance();
+        }
+        assert_eq!(timeline.seal(), Some(1_000_000_007));
+    }
+}
+
+#[test]
+fn switching_rate_keeps_the_serial_and_the_growth_schedule() {
+    let mut timeline = Timeline::default();
+    timeline.start(0);
+    assert_eq!(timeline.due(34_000_000), 2);
+    for _ in 0..2 { timeline.advance(); }
+    let unchanged = timeline;
+    timeline.switch_rate(Rate::Sixty);
+    assert_eq!(timeline, unchanged);
+    timeline.switch_rate(Rate::Thirty);
+    assert_eq!(timeline.seal(), Some(33_333_334));
+    let ticks: Vec<Tick> = (0..3).map(|_| { let tick = timeline.tick(); timeline.advance(); tick }).collect();
+    assert_eq!(ticks.iter().map(|t| (t.serial, t.rate, t.grow)).collect::<Vec<_>>(),
+        [(2, Rate::Thirty, false), (3, Rate::Thirty, true), (4, Rate::Thirty, false)]);
+    assert_eq!(timeline.next_due(), Some(33_333_334 + 133_333_334));
+}
+
+#[test]
+fn growth_comes_every_fifteenth_of_a_second_of_paper_time_at_every_rate() {
+    for (hertz, rate) in [(60., Rate::Sixty), (90., Rate::Ninety), (120., Rate::OneTwenty)] {
+        let mut timeline = Timeline::default();
+        timeline.set_display_rate(hertz);
+        let grown: Vec<u64> = (0..rate.per_second()).filter_map(|_| { let t = timeline.tick(); timeline.advance(); t.grow.then_some(t.serial) }).collect();
+        let interval = u64::from(rate.per_second() / 15);
+        assert_eq!(grown, (0..15).map(|i| i * interval).collect::<Vec<_>>(), "{rate:?}");
+    }
+}
+
+struct Scene<'a> { cells: &'a dyn Fn(i32, i32) -> Cell, codes: &'a dyn Fn(i32, i32) -> u32, paper: &'a dyn Fn(i32, i32) -> f32, size: [i32; 2] }
+
+fn paint_oracle(scene: &Scene, pixel: [i32; 2], base: [f32; 4]) -> [f32; 4] {
+    let position = [(pixel[0] as f32 + 0.5) / 4. - 0.5, (pixel[1] as f32 + 0.5) / 4. - 0.5];
+    let o = position.map(f32::floor);
+    let f = [position[0] - o[0], position[1] - o[1]];
+    let (mut state, mut deposit, mut norm, mut heights) = ([0f32; 4], [0f32; 3], 0f32, 0f32);
+    for (dx, dy, weight) in [(0, 0, (1. - f[0]) * (1. - f[1])), (1, 0, f[0] * (1. - f[1])), (0, 1, (1. - f[0]) * f[1]), (1, 1, f[0] * f[1])] {
+        let (x, y) = (o[0] as i32 + dx, o[1] as i32 + dy);
+        if !(0..scene.size[0]).contains(&x) || !(0..scene.size[1]).contains(&y) { continue; }
+        let c = (scene.cells)(x, y);
+        for i in 0..4 { state[i] += weight * half(c.state[i]); }
+        for i in 0..3 { deposit[i] += weight * half(c.deposit[i]); }
+        let cover = weight * (c.word.count_ones() + (c.word & 0xAAAA_AAAA).count_ones()) as f32 / 48.;
+        norm += cover;
+        heights += cover * (1. - ((scene.codes)(x, y) & 255) as f32 / 255.);
+    }
+    let gran_cell = 1. + 0.7 * (0.5 - heights / norm.max(1e-6));
+    let gran_pixel = 1. + 0.7 * (0.5 - (scene.paper)(pixel[0], pixel[1]));
+    let own = (scene.cells)(pixel[0] / 4, pixel[1] / 4).word;
+    let mask = ((own >> (2 * ((pixel[1] % 4) * 4 + pixel[0] % 4))) & 3) as f32 / 3.;
+    let gain = (mask / norm.max(0.05)).clamp(0., 16.);
+    let t: [f32; 3] = std::array::from_fn(|i| (-(deposit[i] * gain * gran_pixel / gran_cell.max(1e-3)
+        + state[i + 1] * gain * (1. + 0.35 * (state[0] / 0.3).clamp(0., 1.)))).exp());
+    let minimum = t[0].min(t[1]).min(t[2]);
+    let clear = 1. - base[3];
+    [base[0] * t[0] + clear * (t[0] - minimum), base[1] * t[1] + clear * (t[1] - minimum), base[2] * t[2] + clear * (t[2] - minimum), base[3] + clear * (1. - minimum)]
+}
+
+fn painted(x: i32, y: i32) -> Cell {
+    Cell {
+        state: [0.05 + 0.04 * ((x * 7 + y * 3) % 11) as f32, 0.02 * (x % 5) as f32, 0.03 * (y % 4) as f32, 0.01 * ((x + y) % 7) as f32],
+        pops: [0.; 4],
+        deposit: [0.05 * ((x * 3 + y) % 9) as f32, 0.02 * ((y * 5) % 7) as f32, 0.04 * (x % 3) as f32, 0.],
+        word: [u32::MAX, 0x5555_5555, 0, 0xAAAA_0F0F][((x + 2 * y) % 4) as usize],
+    }
+}
+
+fn base_of(x: u32, y: u32) -> [f32; 4] { let a = ((x * 13 + y * 7) % 17) as f32 / 16.; [0.3 * a, 0.5 * a, 0.2 * a, a] }
+
+fn bake_page(h: &Harness, layer: &mut WetLayer, tile: [u32; 2]) -> Vec<[f32; 4]> {
+    let base = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    upload_page(&h.r, &base, &(0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| base_of(i % PAGE_SIZE, i / PAGE_SIZE)).flat_map(f32::to_le_bytes).collect::<Vec<u8>>());
+    let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    h.run(|encoder| layer.bake(encoder, tile, &base.create_view(&Default::default()), &out.create_view(&Default::default()), Finish::default()));
+    float_pixels(&h.r, &out)
+}
+
+#[test]
+fn the_bake_lays_the_paint_function_over_the_layer_across_seams_on_varying_paper() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    for &tile in &tiles { h.set_tile(&layer, tile, |[x, y]| painted(x as i32, y as i32)); }
+    let pages: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&tile| bake_page(&h, &mut layer, tile)).collect();
+    let codes: Vec<Vec<u32>> = tiles.iter().map(|&tile| h.link_codes(&layer, tile)).collect();
+    for (codes, tile) in codes.iter().zip(tiles) {
+        for (i, code) in codes.iter().enumerate() {
+            let (x, y) = (tile[0] * 64 + i as u32 % 64, tile[1] * 64 + i as u32 / 64);
+            let sum: u32 = (0..16).map(|p| u32::from(texel(((x * 4 + p % 4) % 64) as f32, ((y * 4 + p / 4) % 64) as f32))).sum();
+            let exact = 255. - sum as f32 / 16.;
+            let accepted = if exact.fract() == 0.5 { [exact.floor(), exact.ceil()] } else { [exact.round(); 2] };
+            assert!(accepted.contains(&((code & 255) as f32)), "cell {x},{y}: code {} for {exact}", code & 255);
+        }
+    }
+    let scene = Scene {
+        cells: &painted,
+        codes: &|x, y| codes[(y / 64 * 2 + x / 64) as usize][((y % 64) * 64 + x % 64) as usize],
+        paper: &|x, y| f32::from(texel((x % 64) as f32, (y % 64) as f32)) / 255.,
+        size: [128, 128],
+    };
+    for (page, tile) in pages.iter().zip(tiles) {
+        for y in [0u32, 1, 3, 101, 254, 255] {
+            for x in [0u32, 1, 2, 5, 130, 254, 255] {
+                let expected = paint_oracle(&scene, [(tile[0] * 256 + x) as i32, (tile[1] * 256 + y) as i32], base_of(x, y));
+                let got = page[(y * PAGE_SIZE + x) as usize];
+                for c in 0..4 { assert!((got[c] - expected[c]).abs() < 2e-4, "tile {tile:?} pixel {x},{y}: {got:?} vs {expected:?}"); }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_or_excluded_neighbour_does_not_change_the_baked_paint() {
+    let h = Harness::with_paper([512, 256], |x, _| if x < 256 { 255 } else { 0 });
+    let edge = |[x, _]: [u32; 2]| if x == 63 { Cell { deposit: [1.; 4], ..prewet(0.2, 0.1) } } else { Cell { word: 0, ..prewet(0., 0.) } };
+    let mut alone = h.layer(&[[0, 0]]);
+    h.set_tile(&alone, [0, 0], edge);
+    let before = bake_page(&h, &mut alone, [0, 0]);
+    h.add(&mut alone, &[[1, 0]]);
+    assert_eq!(bake_page(&h, &mut alone, [0, 0]), before);
+
+    let white = Harness::with_paper([64, 64], |_, _| 255);
+    let column = |x: i32, _: i32| if x == 64 { Cell { deposit: [1.; 4], ..prewet(0.2, 0.1) } } else { Cell { word: 0, ..prewet(0., 0.) } };
+    let scene = Scene { cells: &column, codes: &|_, _| 0, paper: &|_, _| 1., size: [128, 64] };
+    for extent in [[260, 256], [1 << 16, 256]] {
+        let mut layer = white.layer_in(&[[0, 0], [1, 0]], extent);
+        white.set_tile(&layer, [1, 0], |[x, y]| column(x as i32, y as i32));
+        let page = bake_page(&white, &mut layer, [1, 0]);
+        for x in [0u32, 2, 3, 4] {
+            let expected = paint_oracle(&scene, [256 + x as i32, 7], base_of(x, 7));
+            let got = page[(7 * PAGE_SIZE + x) as usize];
+            for c in 0..4 { assert!((got[c] - expected[c]).abs() < 2e-4, "extent {extent:?} pixel {x}: {got:?} vs {expected:?}"); }
+        }
+    }
+}
+
+#[test]
+fn a_closed_gate_keeps_pigment_and_an_open_one_takes_its_share() {
+    for (sum_word, open) in [(0x6AAu32, false), (0xAAA, true)] {
+        let h = Harness::new(true);
+        let mut layer = h.layer(&[[0, 0]]);
+        h.set_tile(&layer, [0, 0], |[x, y]| match (x, y) {
+            (32, 32) => prewet(0.5, 0.5),
+            (33, 32) => Cell { word: sum_word, ..prewet(0.5, 0.) },
+            _ => prewet(0.5, 0.),
+        });
+        h.steps(&mut layer, 0..1, Rate::Sixty, TRANSPORT);
+        let cells = h.tile_rgba(&layer, 0, [0, 0]);
+        let kappa = 0.75 * (0.7 + 0.6 * (127 >> 2) as f32 / 63.);
+        let share = (1. - kappa) * half(0.5 / 6.);
+        let received = cells[32 * 64 + 33][1];
+        assert!(if open { (received - share).abs() < 2e-4 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
+        let total: f32 = cells.iter().map(|c| c[1]).sum();
+        assert!((total - 0.5).abs() < 1e-3, "{total}");
+    }
+}
+
+#[test]
+fn repeated_injection_never_lets_moving_water_exceed_the_water() {
+    let h = Harness::with_paper([64, 64], |_, _| 255);
+    let mut layer = h.layer(&[[0, 0]]);
+    h.set_tile(&layer, [0, 0], |_| Cell { state: [0.125, 0., 0., 0.], pops: [0.0395813, 0.02082825, 0.00208282, 0.02082825], deposit: [0.; 4], word: u32::MAX });
+    let dab = Dab { center: [128., 128.], radii: [400.; 2], rotation: [1., 0.], hardness: 1., water: 0.125 + 15. / 16. * 2f32.powi(-13), absorbance: [0.; 3], pickup: 1., flow: 1. };
+    h.run(|encoder| for _ in 0..700 { layer.inject(encoder, 17, &[dab]); });
+    h.assert_mobile_water_fits(&layer, &[[0, 0]]);
+}
+
+#[test]
+fn a_tiny_deposit_onto_heavy_paint_is_kept_on_average() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    let suspended = 4.7e-5;
+    for &tile in &tiles { h.set_tile(&layer, tile, |_| Cell { state: [0.1875, suspended, suspended, suspended], pops: [0.03125; 4], deposit: [8., 8., 8., 0.], word: u32::MAX }); }
+    let before = h.totals(&layer, &tiles);
+    h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., wet_edge: 0., rewet_lift: 0., ..Look::default() });
+    let after = h.totals(&layer, &tiles);
+    let moved: f64 = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 0, t)).map(|c| f64::from(half(suspended) - c[1])).sum();
+    assert!(moved > 0.5, "{moved}");
+    for c in 1..4 { assert!((after[c] - before[c]).abs() < 0.35, "channel {c}: {before:?} -> {after:?}, moved {moved}"); }
+}
+
+#[test]
+fn a_transfer_far_below_one_rounding_step_still_reaches_the_deposit() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer(&tiles);
+    let suspended = 2f32.powi(-18);
+    for &tile in &tiles { h.set_tile(&layer, tile, |_| Cell { state: [0.1875, suspended, 0., 0.], pops: [0.03125; 4], deposit: [8., 0., 0., 0.], word: u32::MAX }); }
+    h.steps(&mut layer, 0..600, Rate::Sixty, Look { drying: 0., wet_edge: 0., rewet_lift: 0., ..Look::default() });
+    let raised = tiles.iter().flat_map(|&t| h.tile_rgba(&layer, 2, t)).filter(|d| d[0] > 8.).count();
+    assert!((1..30).contains(&raised), "{raised} deposits rose by one step");
+}

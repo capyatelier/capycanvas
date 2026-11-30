@@ -93,17 +93,21 @@ impl ProjectLimits {
     }
 }
 
-impl Document {
-    pub fn saved_tiles(&self)->usize{
-        let mut roots=RootInventory::default();roots.document(self);
+impl SceneView<'_> {
+    pub fn saved_tiles(self)->usize{
+        let mut roots=RootInventory::default();roots.artwork(self.artwork());
         let mut owners=BTreeSet::new();
         let sources=roots.sources.iter().filter(|source|owners.insert(Arc::as_ptr(source) as usize)).map(|source|source.tiles.len()).sum::<usize>();
-        self.scene().targets().filter(|target|!matches!(target,SourceTarget::Selection(_))).filter_map(|target|{
-            let domain=self.scene().target_extent(target).map(|side|side.div_ceil(raster::TILE_SIZE) as usize);
+        self.targets().filter(|target|!matches!(target,SourceTarget::Selection(_))).filter_map(|target|{
+            let domain=self.target_extent(target).map(|side|side.div_ceil(raster::TILE_SIZE) as usize);
             let planes=if matches!(target,SourceTarget::Coverage(_)) {1} else {2};
-            Some(self.scene().raster(target)?.tile_bound(domain[0].saturating_mul(domain[1]).saturating_mul(planes)))
+            Some(self.raster(target)?.tile_bound(domain[0].saturating_mul(domain[1]).saturating_mul(planes)))
         }).fold(sources,usize::saturating_add)
     }
+}
+
+impl Document {
+    pub fn saved_tiles(&self)->usize{self.scene().saved_tiles()}
     pub fn admit_saved_tiles(&self,before:usize)->Result<(),DocumentError>{
         let tiles=self.saved_tiles();
         if tiles>before && tiles>ProjectLimits::default().tile_capacity() {return Err(DocumentError::InvalidLayerOperation(crate::SAVE_CAPACITY_EXCEEDED));}

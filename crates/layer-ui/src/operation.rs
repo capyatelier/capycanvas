@@ -345,6 +345,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) && doc.working.selection.is_none()
     }
+    fn transform_writes_wet(&self) -> bool {
+        let wet = self.engine.wet_washes();
+        !self.wet_waits.captured && self.transform_target().into_iter().chain(self.bounds_targets()).any(|target| wet.iter().any(|(washed, _)| *washed == target))
+    }
     pub(super) fn transform_target(&self) -> Option<SourceTarget> {
         let doc = self.engine.document();
         if !self.layer_transforming() { return doc.active_target(); }
@@ -377,7 +381,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let previous = self.layer_interaction.tool;
         self.cancel_layer_gesture()?;
-        if self.measured_target_bounds().is_none() {
+        if self.transform_writes_wet() || self.measured_target_bounds().is_none() {
             return self.request_content_bounds(super::image_geometry::ContentUse::Transform);
         }
         let mut t = self.pixel_transaction()?;
@@ -427,7 +431,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.layer_interaction.path = vec![press];
             return self.update_transform();
         }
-        if self.measured_target_bounds().is_none() {
+        if self.transform_writes_wet() || self.measured_target_bounds().is_none() {
             self.content_bounds.moving = Some(super::image_geometry::PendingMove { press: p, latest: None, keep_source });
             let result = self.request_content_bounds(super::image_geometry::ContentUse::Move);
             if result.is_err() { self.content_bounds.moving = None; }

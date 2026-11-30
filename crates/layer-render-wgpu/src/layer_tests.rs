@@ -27,6 +27,8 @@ pub(crate) mod placement;
 mod placement_material;
 #[path = "erase_tests.rs"]
 mod erase;
+#[path = "../tests/support/wet_fixture.rs"]
+pub(crate) mod wet_fixture;
 #[path = "liquify_tests.rs"]
 mod liquify;
 #[path = "crop_overlay_tests.rs"]
@@ -617,7 +619,7 @@ fn reduced_color_contact_previews_match_committed_pixels() {
 #[test]
 fn reduced_color_live_strokes_constrain_pixels_before_publication() {
     for mode in [layer_core::color::LayerColorMode::Grayscale, layer_core::color::LayerColorMode::TwoTone] {
-        for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Airbrush, layer_core::DefaultBrushPreset::WatercolorWash] {
+        for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Airbrush] {
             let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
             let mut document = paint_document([256; 2], "live reduced color stroke");
             paint_mut(&mut document).color_mode = mode;

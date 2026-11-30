@@ -261,6 +261,8 @@ A save captures a particular document checkpoint. If painting continues during
 the write, completion marks only that checkpoint as saved. Later edits remain
 unsaved. Undoing back to a saved state can clear the modified indicator; comparing
 only a monotonically increasing revision number would get that case wrong.
+Saving during a stroke on a wet Watercolor layer waits for that pen-up and saves
+the whole stroke with the checkpoint after it.
 
 Opening first validates the project and prepares its GPU dependencies. The host
 must preserve the existing document if that work fails. Closing coordinates Save,

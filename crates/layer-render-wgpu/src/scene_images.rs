@@ -33,6 +33,7 @@ struct InputGather {
     transform_damage: Vec<(SourceTarget,PixelRect)>,
     pages: std::collections::BTreeSet<[u32; 2]>,
     sources:Option<sources::AcceptedInputs>,
+    lease: crate::watercolor::Lease,
 }
 #[derive(Default)]
 pub(super) struct ImageStages {
@@ -542,18 +543,20 @@ impl Scene {
                     ));
                 } else {
                     let time = order.iter().any(|h| scene.visible(*h) && scene.effect(*h).is_some_and(|effect| effect.animated())).then_some(packet.time_seconds.to_bits());
-                    let raster_roots=|handle|[scene.source_target(handle),scene.mask(handle).map(|(mask,_)|SourceTarget::Coverage(mask.source))]
-                        .map(|target|target.and_then(|target|scene.raster(target)).map(layer_core::raster::RasterRevision::identity));
+                    let targets=|handle|[scene.source_target(handle),scene.mask(handle).map(|(mask,_)|SourceTarget::Coverage(mask.source))];
+                    let raster_roots=|handle|targets(handle).map(|target|target.and_then(|target|scene.raster(target)).map(layer_core::raster::RasterRevision::identity));
+                    let reads:Vec<_>=dependencies.iter().flat_map(|&handle|targets(handle)).flatten().collect();
+                    let read_damage:Vec<_>=r.transform_damage.iter().filter(|(target,_)|reads.contains(target)).copied().collect();
                     if reset || input_scope_changed || cached.input_gather.as_ref().is_none_or(|gather| gather.revision != scene.revision() || gather.time != time
                         || gather.blend_space != packet.blend_space || gather.moving != r.moving_layer || gather.preview != r.preview_layer_id
-                        || gather.transform!=r.transform_preview || gather.transform_damage!=r.transform_damage
+                        || gather.transform!=r.transform_preview || gather.transform_damage!=read_damage || gather.lease.cancelled()
                         || gather.inputs.len()!=dependencies.len() || gather.inputs.iter().zip(&dependencies).any(|((old,value,roots),next)|old!=next||value!=&metadata[next]||*roots!=raster_roots(*next)))
                         || !packet.dabs.is_empty() || !packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty() {
                         cached.input_gather = Some(InputGather { revision: scene.revision(), time, blend_space: packet.blend_space,
                             moving: r.moving_layer, preview: r.preview_layer_id,
                             inputs:dependencies.iter().map(|handle|(*handle,metadata[handle].clone(),raster_roots(*handle))).collect(),
-                            transform:r.transform_preview.clone(),transform_damage:r.transform_damage.clone(),
-                            sources:None,pages: input_dirty.pages().into_iter().collect() });
+                            transform:r.transform_preview.clone(),transform_damage:read_damage,
+                            sources:None,pages: input_dirty.pages().into_iter().collect(),lease:r.wet.lease(reads) });
                     }
                     cached.valid = false;
                     let mut next = cached.input_gather.as_ref().unwrap().pages.first().copied();

@@ -2402,6 +2402,50 @@ fn rings_saved_with_a_taper_type_setting_id_show_the_taper_row() {
 }
 
 #[test]
+fn a_restored_watercolor_ring_keeps_editing_the_settings_its_panel_hides() {
+    let wash = DefaultBrushPreset::WatercolorWash as u32;
+    let saved = ["water_load", "edge_width", "dry_flow", "paint", "pull", "dilution"];
+    let mut s = desk();
+    let id = take(&mut s, brush(DefaultBrushPreset::WatercolorWash), FAR);
+    tap(&mut s, id);
+    tap(&mut s, id);
+    let mut capture = s.capture_workspace().unwrap();
+    capture.history.head.current.layout.bubbles.set_ring(wash, saved.map(String::from).to_vec());
+    let capture = serde_json::from_str(&serde_json::to_string(&capture).unwrap()).unwrap();
+    let mut restored = desk();
+    restored.restore_editing(s.editing_state()).unwrap();
+    restored.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+    tap(&mut restored, id);
+    let ring = |s: &UiSession<Recorder>| view(s, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>();
+    let rows = |s: &UiSession<Recorder>| s.context_menu(ContextTarget::Bubble { id }).unwrap().sections.into_iter().flatten()
+        .filter_map(|item| match item.action {
+            Some(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { setting, .. } }) => Some((setting, item.selected == Some(true))),
+            _ => None,
+        }).collect::<Vec<_>>();
+    assert_eq!(ring(&restored), saved, "every saved setting the brush applies has an arc");
+    let mut checked: Vec<_> = rows(&restored).into_iter().filter_map(|(setting, on)| on.then_some(setting)).collect();
+    checked.sort_unstable();
+    let mut expected = saved.map(String::from);
+    expected.sort_unstable();
+    assert_eq!(checked, expected, "the hold menu checks every arc");
+    let width = |s: &UiSession<Recorder>| s.engine.configured_brush().rendering.edge_width;
+    let default = width(&restored);
+    let arc = view(&restored, id).rings.into_iter().find(|r| r.setting == "edge_width").unwrap().arc;
+    for phase in [ContactPhase::Down, ContactPhase::Up] {
+        act(&mut restored, BubbleAction::Ring { id, phase, position: arc.point(0.9) }).unwrap();
+    }
+    assert_ne!(width(&restored), default, "the Edge width arc edits the brush");
+    act(&mut restored, BubbleAction::ResetRing { id, position: arc.point(0.5) }).unwrap();
+    assert_eq!(width(&restored), default, "a double tap resets it");
+    let toggle = |s: &mut UiSession<Recorder>, setting: &str| act(s, BubbleAction::ToggleRingSetting { brush: wash, setting: setting.into() });
+    assert!(toggle(&mut restored, "wet_edge").is_err(), "six arcs fill the ring");
+    toggle(&mut restored, "edge_width").unwrap();
+    toggle(&mut restored, "wet_edge").unwrap();
+    assert_eq!(ring(&restored), ["water_load", "dry_flow", "paint", "pull", "dilution", "wet_edge"]);
+    assert!(!rows(&restored).iter().any(|(setting, _)| setting == "edge_width"), "a removed hidden setting leaves the menu");
+}
+
+#[test]
 fn taper_arcs_preview_a_fitted_tapered_line_while_dabs_keep_canvas_scale() {
     let mut s = desk();
     let id = take(&mut s, brush(DefaultBrushPreset::GPen), FAR);

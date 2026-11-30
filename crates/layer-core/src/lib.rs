@@ -439,9 +439,6 @@ pub enum BrushExecution {
     Dry,
     Smudge,
     Wet,
-    /// Layer-wide wet watercolor. Pigment interacts only with color already
-    /// present on the same paint layer; its live edge is derived at composite
-    /// time rather than baked into layer pixels.
     Watercolor,
     Liquify,
     /// Copies the stroke's retouching source through its offset instead of
@@ -907,12 +904,7 @@ pub struct BrushBounds {
     pub maximum_opacity: f32,
 }
 
-/// Event-driven capillary transport owned by a brush preset.
-///
-/// The conductance texture is tiled in document space. Each submitted input
-/// update deposits watercolor wetness and runs one bounded GPU exchange over
-/// the new dabs' affected neighborhoods; there is no frame-driven fluid
-/// simulation.
+/// Watercolor transport settings saved with a brush preset.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushTransport {
     pub conductance: AssetId,
@@ -1375,10 +1367,6 @@ pub struct Stroke {
     pub brush: BrushSnapshot,
     pub points: Arc<[StrokePoint]>,
     pub pen_up: bool,
-    /// Exclusive point ends of material updates. Watercolor transports pigment
-    /// after each update, so replay must preserve these boundaries, not merge
-    /// an entire stroke into one transport step. Empty means one update.
-    pub material_updates: Arc<[u32]>,
     pub taper_cuts: Arc<[u32]>,
     pub rests: Arc<[(u32, u32)]>,
     pub bounds: Rect,
@@ -1438,7 +1426,6 @@ impl Stroke {
             brush,
             points,
             pen_up: true,
-            material_updates: Arc::default(),
             taper_cuts: Arc::default(),
             rests: Arc::default(),
             bounds,
@@ -2419,9 +2406,12 @@ pub struct Editor {
     ledger: std::sync::Mutex<history_budget::VectorLedger>,
     memory_dirty: bool,
     amends: Vec<Amend>,
+    refreshes: Vec<Refresh>,
 }
 #[derive(Debug)]
 struct Amend { inverse: Edit, from: u64, to: u64 }
+#[derive(Debug)]
+struct Refresh { target: SourceTarget, pending: raster::RasterRevision, predecessor: raster::RasterRevision }
 pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -2503,6 +2493,7 @@ impl Editor {
             ledger: Default::default(),
             memory_dirty: false,
             amends: Vec::new(),
+            refreshes: Vec::new(),
         };
         if !editor.document.memory.initialized() { editor.report_memory(); }
         editor
@@ -2549,9 +2540,19 @@ impl Editor {
     pub fn capture(
         &self,
         session_generation: u64,
-        mut context: EvaluationContext,
+        context: EvaluationContext,
     ) -> Result<ArtworkCapture, DocumentError> {
-        context.retain_effects(&self.document.artwork);
+        self.capture_from(session_generation, context, &self.document, self.checkpoint)
+    }
+    pub fn capture_from(
+        &self,
+        session_generation: u64,
+        mut context: EvaluationContext,
+        document: &Document,
+        edit_checkpoint: u64,
+    ) -> Result<ArtworkCapture, DocumentError> {
+        let mut artwork = document.artwork.clone();
+        context.retain_effects(&artwork);
         if !context.elapsed.is_finite()
             || context
                 .phases
@@ -2562,7 +2563,6 @@ impl Editor {
                 "Invalid capture context",
             ));
         }
-        let mut artwork = self.document.artwork.clone();
         artwork
             .outputs
             .get_mut(artwork.default_output)
@@ -2571,14 +2571,14 @@ impl Editor {
         let mut capture = artwork
             .capture(CaptureCheckpoint {
                 document: artwork.id,
-                owner: self.document.owner,
+                owner: document.owner,
                 session_generation,
-                artwork_generation: self.document.revision,
-                working_generation: self.document.working.generation,
-                edit_checkpoint: self.checkpoint,
+                artwork_generation: document.revision,
+                working_generation: document.working.generation,
+                edit_checkpoint,
             })
             .map_err(DocumentError::InvalidLayerOperation)?;
-        capture.memory = Some(self.document.memory.capture(&self.document));
+        capture.memory = Some(self.document.memory.capture(document));
         Ok(capture)
     }
     pub fn perform(&mut self, edit: Edit) -> Result<(), DocumentError> {
@@ -2697,6 +2697,7 @@ impl Editor {
         let mut ledger = self.ledger.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ledger.sync(document);
         let mut accounting = history_budget::Accounting::with_ledger(document, &ledger, true);
+        accounting.hold(self.refreshes.iter().map(|refresh| &refresh.predecessor));
         let bytes = accounting.charge(entry);
         let walked = accounting.walked;
         ledger.walked += walked;
@@ -2706,6 +2707,7 @@ impl Editor {
         let ledger = self.ledger.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         ledger.sync(&self.document);
         let mut accounting = history_budget::Accounting::with_ledger(&self.document, ledger, false);
+        accounting.hold(self.refreshes.iter().map(|refresh| &refresh.predecessor));
         let bytes = self.undo.iter().rev().chain(self.redo.iter().rev()).fold(0usize, |bytes, entry| bytes.saturating_add(accounting.charge(entry)));
         let mut walked = accounting.walked;
         if bytes > budget {
@@ -2717,6 +2719,7 @@ impl Editor {
             }
         }
         let mut accounting = history_budget::Accounting::with_ledger(&self.document, ledger, false);
+        accounting.hold(self.refreshes.iter().map(|refresh| &refresh.predecessor));
         let mut bytes = 0usize;
         for history in [&mut self.undo, &mut self.redo] {
             let mut keep = 0;
@@ -2820,12 +2823,47 @@ impl Editor {
         }
         Ok(entry)
     }
+    pub fn refresh_raster(&mut self, target: SourceTarget, expected: raster::RasterIdentity, revision: raster::RasterRevision) -> Result<(), DocumentError> {
+        self.settle_refreshes()?;
+        let current = self.document.target_raster(target).ok_or(DocumentError::MissingTarget(target))?;
+        if current.identity() != expected {
+            return Err(DocumentError::InvalidLayerOperation("The layer changed before it was refreshed"));
+        }
+        if !current.host_backed() || self.refreshes.iter().any(|refresh| refresh.target == target) {
+            return Err(DocumentError::InvalidLayerOperation("Wait for the layer's previous capture"));
+        }
+        let Edit::SetRaster { revision: predecessor, .. } = self.document.apply(Edit::SetRaster { target, revision: revision.clone() })? else {
+            return Err(DocumentError::InvalidLayerOperation("A raster refresh must replace one raster"));
+        };
+        self.refreshes.push(Refresh { target, pending: revision, predecessor });
+        self.update_memory();
+        Ok(())
+    }
+    pub fn settle_refreshes(&mut self) -> Result<(), DocumentError> {
+        let (mut settled, mut failure) = (false, None);
+        for refresh in std::mem::take(&mut self.refreshes) {
+            if refresh.pending.host_backed() { settled = true; continue; }
+            if !refresh.pending.failed() { self.refreshes.push(refresh); continue; }
+            settled = true;
+            if self.document.target_raster(refresh.target).is_some_and(|root| root.identity() == refresh.pending.identity())
+                && let Err(error) = self.document.apply(Edit::SetRaster { target: refresh.target, revision: refresh.predecessor.clone() }) {
+                failure.get_or_insert(error);
+                self.refreshes.push(refresh);
+            }
+        }
+        if settled {
+            self.trim_history(history_budget::BYTE_BUDGET);
+            self.update_memory();
+        }
+        failure.map_or(Ok(()), Err)
+    }
     pub fn recover_failed_rasters(&mut self) -> Result<usize, DocumentError> {
         fn failed(d: &Document) -> bool {
             let mut roots = RootInventory::default();
             roots.document(d);
             roots.rasters.iter().any(|r| r.failed())
         }
+        self.settle_refreshes()?;
         if !failed(&self.document) {
             self.prune_failed_raster_history();
             return Ok(0);
@@ -2958,6 +2996,8 @@ pub enum DocumentError {
     EmptyStroke,
     NonFiniteStroke,
     InvalidBrush(BrushError),
+    WetLayer(SourceTarget),
+    RendererStopped,
 }
 impl fmt::Display for DocumentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2972,6 +3012,8 @@ impl fmt::Display for DocumentError {
             Self::EmptyStroke => f.write_str("a stroke needs at least one point"),
             Self::NonFiniteStroke => f.write_str("stroke contains non-finite input"),
             Self::InvalidBrush(e) => write!(f, "invalid stroke brush: {e}"),
+            Self::WetLayer(_) => f.write_str("The layer was still wet; try again"),
+            Self::RendererStopped => f.write_str("Renderer stopped before raster submission"),
         }
     }
 }

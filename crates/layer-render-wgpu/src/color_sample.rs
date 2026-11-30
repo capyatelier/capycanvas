@@ -11,6 +11,7 @@ pub(super) struct ColorSampler {
     rx: Option<crate::frame_demand::Delivery<ColorSample>>,
     waiting: Option<(ColorSampleRequest, Option<Arc<artwork::Frame>>)>,
     charge: crate::residency::Charge,
+    lease: Option<crate::watercolor::Lease>,
 }
 impl ColorSampler {
     pub(super) fn storage_bytes(&self) -> u64 {
@@ -27,11 +28,12 @@ impl ColorSampler {
             buffer: None,
             rx: None,
             waiting: None,
+            lease: None,
         }
     }
     pub fn take(&mut self) -> Option<Result<ColorSample, GpuRasterError>> {
         let result = self.rx.as_ref()?.take()?;
-        self.rx = None;
+        (self.rx, self.lease) = (None, None);
         Some(result)
     }
 }
@@ -51,12 +53,20 @@ impl WgpuRasterizer {
             return Ok(false);
         }
         let frame=self.artwork_frame.clone();
-        self.encode_color_sample(request, frame)
+        let sampled: Vec<_> = match request.source {
+            ColorSampleSource::Source(id) => vec![id],
+            ColorSampleSource::Composite => frame.iter().flat_map(|frame| frame.scene.view().targets().collect::<Vec<_>>()).collect(),
+        };
+        self.color_sampler.lease = Some(self.wet.lease(sampled));
+        let encoded = self.encode_color_sample(request, frame);
+        if encoded.is_err() { self.color_sampler.lease = None; }
+        encoded
     }
 
     pub(super) fn poll_color_sample(&mut self) -> Option<Result<ColorSample, GpuRasterError>> {
         if let Some((request, frame)) = self.color_sampler.waiting.take()
             && let Err(error) = self.encode_color_sample(request, frame) {
+            self.color_sampler.lease = None;
             return Some(Err(error));
         }
         self.color_sampler.take()

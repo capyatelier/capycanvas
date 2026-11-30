@@ -202,6 +202,7 @@ impl Editor {
         let selection_count=roots.selections.len();let mesh_count=roots.meshes.len();let profile_count=roots.profiles.len();let program_count=roots.programs.len();
         let mut authored_metadata=metadata_bytes;
         for entry in self.undo.iter().chain(&self.redo) {entry.edit.roots(&mut roots);metadata_bytes=metadata_bytes.saturating_add(entry.metadata_bytes);}
+        roots.rasters.extend(self.refreshes.iter().map(|refresh| &refresh.predecessor));
         let states: Vec<_> = roots.rasters.iter().filter_map(|r| r.liquify()).collect();
         for state in &states { roots.paint(&state.original); }
         let mut seen=HashSet::new();

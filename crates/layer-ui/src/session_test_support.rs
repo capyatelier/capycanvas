@@ -98,9 +98,18 @@ pub(crate) struct Recorder {
     pub(crate) memory_refusals: Vec<layer_render::Refusal>,
     pub(crate) filter_limits: [u64; 2],
     pub(crate) capture_failure: Option<&'static str>,
+    pub(crate) wet: layer_render::WetStatus,
+    pub(crate) ended: Vec<(layer_core::authored::SourceTarget, layer_core::raster::RasterIdentity)>,
 }
 const MEMORY_REFUSAL: &str = "Not enough memory to finish this edit";
 impl CanvasRenderer for Recorder {
+    fn wet_status(&mut self) -> layer_render::WetStatus {
+        layer_render::WetStatus {
+            wet: self.wet.wet.clone(), dropped: std::mem::take(&mut self.wet.dropped), quiet: std::mem::take(&mut self.wet.quiet),
+            unowned: std::mem::take(&mut self.wet.unowned),
+        }
+    }
+    fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
     type Error = BackendError;
     fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSAL }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.memory_refusals.is_empty()).then(|| self.memory_refusals.remove(0)) }
@@ -390,6 +399,8 @@ impl StampRecorder {
     }
 }
 impl CanvasRenderer for StampRecorder {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
     type Error=layer_render::BackendError;
     fn resize_surface(&mut self,w:u32,h:u32)->Result<(),Self::Error>{self.inner.resize_surface(w,h)}
     fn prepare_asset(&mut self,id:&AssetId,image:layer_render::HostImage<'_>)->Result<(),Self::Error>{self.inner.prepare_asset(id,image)}

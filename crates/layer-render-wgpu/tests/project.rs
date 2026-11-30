@@ -35,6 +35,7 @@ fn engine_at_scale(document: &Document, scale: f32) -> (Engine, InputProducer<Pe
     )
     .unwrap();
     engine.render_frame_at(0).unwrap();
+    support::submit_raster_backing(&mut engine);
     (engine, producer)
 }
 
@@ -135,6 +136,18 @@ fn every_brush_preset_paints_survives_save_reopen_and_exact_undo_redo() {
     }
 }
 
+fn dried(engine: &mut Engine, mut time: u64) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    support::settle(engine, time);
+    while engine.is_wet() || engine.wet_refresh_pending() {
+        assert!(std::time::Instant::now() < deadline, "the wash settles into stored paint");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        time += 16_000_000;
+        support::settle(engine, time);
+    }
+    time
+}
+
 fn preset_history(masked: bool) {
     let mut initial = fixture();
     if masked {
@@ -158,8 +171,9 @@ fn preset_history(masked: bool) {
         LoadedOil, PaletteKnife, Smudge, NaturalBlender, LiquifyPush, LiquifyTwirl,
         LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyCrystals,
     ]);
+    let mut time = 0;
     for (index, preset) in presets.enumerate() {
-        let time = (index as u64 + 1) * 100_000_000;
+        time += 100_000_000;
         draw(
             &mut live,
             &mut input,
@@ -168,13 +182,14 @@ fn preset_history(masked: bool) {
             40. + (index % 4) as f32 * 52.,
             time,
         );
-        let expected = image(&mut live, time + 80_000_000);
+        time = dried(&mut live, time + 80_000_000);
+        let expected = image(&mut live, time);
         assert!(before != expected, "{preset:?} must leave a visible mark, masked={masked}");
         let archive = support::package_bytes(live.document());
         let decoded = support::reopen(&archive);
         let (mut reopened, _) = engine(&decoded);
         assert_eq!(
-            image(&mut reopened, time + 80_000_000),
+            image(&mut reopened, time),
             expected,
             "{preset:?}: archive roundtrip"
         );

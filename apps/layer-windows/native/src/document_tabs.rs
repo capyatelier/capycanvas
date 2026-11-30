@@ -368,7 +368,7 @@ impl DocumentService {
             && !host.session.state().document_file.busy && !host.session.state().document_file.close_ready {
             self.closing_drawings = false;
         }
-        if self.close_window && !self.window.documents.trim_in_flight() && self.idle() && host.session.can_park_document() && !host.session.state().document_file.busy && !host.session.state().document_file.close_ready {
+        if self.close_window && !self.window.documents.trim_in_flight() && self.idle() && host.session.can_close_session() && !host.session.state().document_file.busy && !host.session.state().document_file.close_ready {
             if self.quit_pending {
                 let previous=host.session.state().revision;let change=host.session.request_session_close()?;self.quit_pending=false;host.apply_change(previous,change);
             }else{self.close_window=false;}

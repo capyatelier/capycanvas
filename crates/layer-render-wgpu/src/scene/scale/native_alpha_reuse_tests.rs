@@ -488,7 +488,7 @@ fn native_alpha_reuse_real_unchanged_stores_leave_gpu_flags_clear() {
                 let page=r.preview_page([0,0]).expect("real enabled prediction must remain live");
                 let read=prediction_color(r,target,[0,0]);let written=read.value();
                 assert_eq!(written.preview.get(),Some((target,[0,0])));assert!(!page.active_secondary);
-                written.material.output.get((r.style_buffer.clone(),written.view.clone(),[None, None],Some(flags.clone())),
+                written.material.output.get((r.style_buffer.clone(),written.view.clone(),None,Some(flags.clone())),
                     |_|panic!("real warm Engine prediction must execute actual tracked display output"));
                 let bytes = pollster::block_on(crate::local_tone::read_buffer_async(&r.device, &r.queue, flags)).unwrap();
                 let changed = bytes[16..].as_chunks::<4>().0.iter().filter(|cell| u32::from_le_bytes(**cell) != 0).count();
@@ -1039,7 +1039,7 @@ fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() 
         batch.stroke_id = layer_core::StrokeId(17); batch.stroke_end = false;
         for (step, position) in [[125.5, 126.5], [901.5, 387.5]].into_iter().enumerate() {
             dab.center = layer_core::Point { x: position[0], y: position[1] };
-            batch.damage = dab.bounds(); batch.stroke_start = step == 0; batch.material_update = step as u32;
+            batch.damage = dab.bounds(); batch.stroke_start = step == 0;
             for mut r in [&mut cached, &mut native] {
                 crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
             }
@@ -1051,7 +1051,7 @@ fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() 
             pixels(r, &read.value().texture)
         };
         let source_before = earlier_source(&cached);
-        batch.stroke_start = false; batch.stroke_end = true; batch.dab_count = 0; batch.material_update += 1;
+        batch.stroke_start = false; batch.stroke_end = true; batch.dab_count = 0;
         batch.damage = Default::default();
         let terminal = FramePacket { dab_batches: std::slice::from_ref(&batch), ..frame };
         crate::test_support::submit_ready(&mut cached, terminal).unwrap(); crate::test_support::submit_ready(&mut native, terminal).unwrap();
@@ -1118,7 +1118,7 @@ fn fused_prediction_tracks_actual_warm_primary_and_forces_relocated_pages() {
             let flags=cells.buffer(target,coordinate).unwrap();
             let tracked=step==1 || step==2 || step==3;
             let expected=if tracked {flags.clone()} else {cells.disabled.clone()};
-            written.material.output.get((r.style_buffer.clone(),written.view.clone(),[None, None],Some(expected)),
+            written.material.output.get((r.style_buffer.clone(),written.view.clone(),None,Some(expected)),
                 |_|panic!("{name} {blend:?} level{level} step{step}: actual kernel/output binding must have expected tracking"));
             let data=pollster::block_on(crate::local_tone::read_buffer_async(&r.device,&r.queue,flags)).unwrap();
             let dirty=data[16..].as_chunks::<4>().0.iter().filter(|v|u32::from_le_bytes(**v)!=0).count();

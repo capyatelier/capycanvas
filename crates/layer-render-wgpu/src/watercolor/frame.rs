@@ -1,0 +1,413 @@
+use super::wet::{footprint, painting, simulated, tile_grid, Context, Op, Plan, Watermark, Writes, PAGE_BYTES};
+use super::{Finish, WetLayer};
+use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::CommandEncoder, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
+use layer_core::{raster::{RasterPlane, TileKey, MAX_PUBLICATION_BYTES}, ProjectLimits, SceneView, SourceTarget, StrokeId};
+use layer_render::{DabBatch, DabBatchKind, DabStyle, FramePacket};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const PAGE: wgpu::Extent3d = wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 };
+pub(crate) const WRITES_PER_FRAME: usize = 12;
+
+fn contacts<'a>(packet: FramePacket<'a>, batch: &DabBatch) -> &'a [layer_render::Dab] {
+    packet.dabs.get(batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct Wash { context: Option<Context>, existing: bool, added: BTreeSet<[u32; 2]>, fresh: BTreeSet<[u32; 2]>, injected: bool }
+
+pub(crate) struct Room { tiles: usize, pub bytes: u64, durable: BTreeSet<(SourceTarget, [u32; 2])>, captured: BTreeSet<(SourceTarget, TileKey)> }
+impl Room {
+    pub(crate) fn admits(&mut self, target: SourceTarget, tile: [u32; 2], bytes: u64) -> bool {
+        let key = (target, TileKey { plane: RasterPlane::Color, coordinate: tile });
+        let tiles = usize::from(!self.durable.contains(&(target, tile)));
+        let bytes = if self.captured.contains(&key) { 0 } else { bytes };
+        if tiles > self.tiles || bytes > self.bytes { return false; }
+        (self.tiles, self.bytes) = (self.tiles - tiles, self.bytes - bytes);
+        self.durable.insert((target, tile));
+        self.captured.insert(key);
+        true
+    }
+}
+
+pub(crate) struct Legacy {
+    target: SourceTarget,
+    style: Option<crate::WatercolorLayerStyle>,
+    wetness: Vec<crate::WatercolorWetnessPage>,
+    coverage: Vec<([u32; 2], Option<StrokeId>, Option<crate::MaterialState>)>,
+}
+
+impl WgpuRasterizer {
+    fn restart_at(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<Op> {
+        if packet.restore_rasters.iter().any(|(restored, _)| *restored == target) { return Some(Op::Drop(target)); }
+        let live = self.wet.target(target).is_some_and(|wet| !wet.ended) && !self.resets(packet);
+        self.root_changed(packet.scene, target).then_some(if live { Op::Disown(target) } else { Op::Drop(target) })
+    }
+
+    fn resets(&self, packet: FramePacket<'_>) -> bool { packet.reset_layers || packet.document_extent != self.document_extent }
+
+    fn legacy_at(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<crate::scene::Settlement> {
+        let extent = packet.scene.target_extent(target);
+        let Some(data) = self.installed_raster(packet, target) else {
+            return self.paint_layers.iter().any(|layer| layer.id == target && layer.watercolor.is_some())
+                .then(|| crate::scene::Scene::legacy_settlement(self, target, extent));
+        };
+        let wetness = data.tiles.keys().filter(|key| key.plane == RasterPlane::WatercolorWetness).map(|key| key.coordinate);
+        data.watercolor.is_some().then(|| crate::scene::Settlement::of(target, wetness, extent))
+    }
+
+    fn held(&self, target: SourceTarget, wash: &Wash) -> BTreeSet<[u32; 2]> {
+        let existing = self.wet.target(target).filter(|_| wash.existing).into_iter().flat_map(|wet| wet.layer.tiles());
+        existing.chain(wash.added.iter().copied()).collect()
+    }
+
+    fn holds(&self, target: SourceTarget, wash: &Wash, tile: [u32; 2]) -> bool {
+        wash.added.contains(&tile) || wash.existing && self.wet.owns(target, tile)
+    }
+
+    pub(crate) fn growth_room(&self, packet: FramePacket<'_>, held: &BTreeMap<SourceTarget, BTreeSet<[u32; 2]>>) -> Room {
+        let scene = packet.scene;
+        let wash = held.iter().flat_map(|(&target, tiles)| tiles.iter().map(move |&coordinate| (target, TileKey { plane: RasterPlane::Color, coordinate })));
+        let written = packet.dab_batches.iter().filter(|batch| batch.kind != DabBatchKind::Preview && !simulated(batch)).flat_map(|batch| {
+            let plane = if batch.target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
+            crate::page_coordinates(crate::batch_pixel_rect(batch, scene.target_extent(batch.target))).map(move |coordinate| (batch.target, TileKey { plane, coordinate }))
+        });
+        let reached: BTreeSet<_> = wash.chain(written).collect();
+        let mut stored = BTreeSet::new();
+        for target in reached.iter().map(|&(target, _)| target).collect::<BTreeSet<_>>() {
+            let data = scene.raster(target).and_then(|root| root.try_data()).and_then(Result::ok).or_else(|| self.native_backing(target).cloned());
+            stored.extend(data.iter().flat_map(|data| data.tiles.keys()).map(|&key| (target, key)));
+        }
+        let used = scene.saved_tiles().saturating_add(reached.difference(&stored).count());
+        let durable = stored.iter().chain(&reached).filter(|(_, key)| key.plane == RasterPlane::Color).map(|&(target, key)| (target, key.coordinate)).collect();
+        let mut roots = source_access::pending_roots(scene);
+        for &target in held.keys() { roots.entry(target).or_insert(scene); }
+        let captured = self.native_output_keys(&roots, reached.iter().copied());
+        let bytes = self.native_output_bytes(&roots, &captured).map_or(0, |(bytes, _)| MAX_PUBLICATION_BYTES.saturating_sub(bytes));
+        Room { tiles: ProjectLimits::default().tile_capacity().saturating_sub(used), bytes, durable, captured }
+    }
+
+    pub(crate) fn plan_wet(&self, packet: FramePacket<'_>, settling: bool) -> Plan {
+        let mut plan = Plan { ready: true, settling, ..Default::default() };
+        if settling { return plan; }
+        let (mut outputs, mut required) = (BTreeSet::new(), BTreeSet::new());
+        let restarts: BTreeMap<_, _> = self.wet.targets().keys().copied().chain(self.wet.marked()).filter_map(|target| Some((target, self.restart_at(packet, target)?))).collect();
+        let restarted: BTreeSet<_> = restarts.keys().copied().collect();
+        let mut marks: BTreeMap<SourceTarget, Option<Watermark>> = restarts.iter()
+            .map(|(&target, op)| (target, self.wet.watermark(target).filter(|_| matches!(op, Op::Disown(_))).map(|mark| Watermark { closed: true, ..mark }))).collect();
+        plan.ops.extend(restarts.into_values().map(|op| (0, op)));
+        let (mut washes, mut ended) = (BTreeMap::new(), BTreeSet::new());
+        for (&target, wet) in self.wet.targets().iter().filter(|(target, _)| !restarted.contains(*target)) {
+            if wet.ended { ended.insert(target); continue; }
+            washes.insert(target, Wash { context: Some(wet.context.clone()), existing: true, ..Default::default() });
+        }
+        let backstop = |plan: &mut Plan, outputs: &mut BTreeSet<_>, marks: &mut BTreeMap<_, Option<Watermark>>, washes: &mut BTreeMap<SourceTarget, Wash>, position: usize, target: SourceTarget| {
+            let Some(wash) = washes.remove(&target) else { return };
+            outputs.extend(self.held(target, &wash).into_iter().map(|tile| (target, tile)));
+            plan.ops.push_back((position, Op::Backstop(target)));
+            let mark = marks.entry(target).or_insert_with(|| self.wet.watermark(target));
+            *mark = mark.map(|mark| Watermark { closed: true, ..mark });
+        };
+        let moved = self.transform_preview.iter().flat_map(|preview| [Some(preview.target), preview.companion(packet.scene).map(|companion| companion.target)]).flatten();
+        for target in moved.collect::<Vec<_>>() { backstop(&mut plan, &mut outputs, &mut marks, &mut washes, 0, target); }
+        let mut legacy = BTreeSet::new();
+        for (index, batch) in packet.dab_batches.iter().enumerate() {
+            let target = batch.target;
+            if !simulated(batch) {
+                if batch.kind != DabBatchKind::Preview { backstop(&mut plan, &mut outputs, &mut marks, &mut washes, index, target); }
+                continue;
+            }
+            if batch.kind != DabBatchKind::Persistent { continue; }
+            let context = Context::of(&batch.style);
+            let prior = marks.get(&target).copied().unwrap_or_else(|| self.wet.watermark(target));
+            let writes = Watermark::admit(prior, batch).is_ok_and(|(skip, _)| contacts(packet, batch).len() > skip);
+            if writes && washes.get(&target).is_some_and(|wash: &Wash| wash.context.as_ref() != Some(&context)) {
+                backstop(&mut plan, &mut outputs, &mut marks, &mut washes, index, target);
+            }
+            if writes && ended.remove(&target) { plan.ops.push_back((index, Op::Close(target))); }
+            if legacy.insert(target) && let Some(settlement) = self.legacy_at(packet, target) {
+                outputs.extend(settlement.outputs().iter().map(|&tile| (target, tile)));
+                required.extend(settlement.reads().iter().map(|&tile| (target, tile)));
+                plan.ops.push_back((index, Op::Settle(settlement)));
+            }
+            let mark = marks.entry(target).or_insert_with(|| self.wet.watermark(target));
+            let skip = match Watermark::admit(*mark, batch) {
+                Ok((skip, next)) => { *mark = Some(next); skip }
+                Err(error) => { plan.failure.get_or_insert(error); continue; }
+            };
+            let dabs = contacts(packet, batch).get(skip..).unwrap_or_default();
+            let wash = washes.entry(target).or_insert_with(|| Wash { context: Some(context), ..Default::default() });
+            wash.injected |= !dabs.is_empty();
+            let grid = tile_grid(packet.scene.target_extent(target));
+            let fresh: Vec<_> = footprint(dabs, true, grid).filter(|tile| !self.holds(target, wash, *tile)).collect();
+            wash.added.extend(fresh);
+            wash.fresh.extend(footprint(dabs, false, grid));
+            plan.ops.push_back((index, Op::Inject { batch: index, skip }));
+        }
+        let pending = if washes.is_empty() { BTreeMap::new() } else { source_access::pending_roots(packet.scene) };
+        let (mut paced, mut fresh, mut room) = (Vec::new(), 0, None);
+        let holding: BTreeMap<_, _> = washes.iter().map(|(&target, wash)| (target, self.held(target, wash))).collect();
+        for (target, wash) in washes {
+            let current = self.wet.target(target).filter(|_| wash.existing);
+            let held = &holding[&target];
+            let unread: Vec<_> = current.into_iter().flat_map(|wet| wet.unread()).collect();
+            let mut growth: Vec<_> = current.filter(|_| packet.commit_rasters).into_iter().flat_map(|wet| wet.requested()).filter(|tile| !held.contains(tile)).collect();
+            if !growth.is_empty() {
+                let room = room.get_or_insert_with(|| self.growth_room(packet, &holding));
+                growth.retain(|&tile| room.admits(target, tile, self.native_key_bytes(packet.scene, target, TileKey { plane: RasterPlane::Color, coordinate: tile })));
+            }
+            let capture = pending.get(&target).filter(|_| packet.commit_rasters).and_then(|scene| scene.raster(target)).filter(|root| !self.wet.flushed(target, root)).cloned();
+            let reset = self.resets(packet) && current.is_some();
+            let inked: BTreeSet<_> = wash.fresh.intersection(&held).copied().collect();
+            let tiles = if reset || capture.is_some() { held.clone() } else { inked.clone() };
+            fresh += inked.len();
+            if tiles.len() < held.len() && packet.commit_rasters && !self.wet.leased(target) {
+                let flowing = wash.injected || current.is_some_and(|wet| !wet.frozen);
+                paced.extend(held.iter().filter(|tile| !inked.contains(*tile) && (flowing || current.is_none_or(|wet| !wet.current(**tile))))
+                    .map(|&tile| (current.and_then(|wet| wet.written.get(&tile)).copied().unwrap_or(0), target, tile)));
+            }
+            let added = wash.added.len();
+            let atlas = |tiles: usize| if tiles == 0 { 0 } else { current.map_or_else(|| WetLayer::atlas_bytes(tiles), |wet| wet.layer.growth_bytes(tiles)) };
+            let steps = wash.injected || current.is_some_and(|wet| !wet.frozen);
+            plan.bytes += atlas(added) + PAGE_BYTES * added as u64 + if steps { WetLayer::readback_bytes(held.len() + growth.len()) } else { 0 };
+            plan.growth += atlas(added + growth.len()).saturating_sub(atlas(added)) + PAGE_BYTES * growth.len() as u64;
+            outputs.extend(tiles.iter().chain(&unread).chain(&growth).chain(&wash.added).map(|&tile| (target, tile)));
+            plan.writes.insert(target, Writes { tiles, capture, reset, growth });
+        }
+        paced.sort_unstable();
+        for (_, target, tile) in paced.into_iter().take(WRITES_PER_FRAME.saturating_sub(fresh)) {
+            plan.writes.get_mut(&target).unwrap().tiles.insert(tile);
+            outputs.insert((target, tile));
+        }
+        plan.outputs = outputs.into_iter().collect();
+        plan.required = required.into_iter().collect();
+        plan
+    }
+
+    pub(crate) fn reserve_wet(&mut self) -> bool {
+        let (bytes, growth) = (self.wet_plan.bytes, self.wet_plan.growth);
+        if bytes + growth == 0 || self.wet_reservation.as_ref().is_some_and(|held| held.bytes() >= bytes + growth) { return true; }
+        self.wet_reservation = None;
+        let mut admitted = self.admit_raster_working(bytes + growth, frame_demand::Allowance::Fresh);
+        if admitted.is_err() && growth > 0 {
+            self.clip_wet_growth();
+            if bytes == 0 { return true; }
+            admitted = self.admit_raster_working(bytes, frame_demand::Allowance::Fresh);
+        }
+        self.note_restore_admission(&admitted);
+        self.wet_reservation = admitted.ok();
+        self.wet_reservation.is_some()
+    }
+
+    fn clip_wet_growth(&mut self) {
+        let plan = &mut self.wet_plan;
+        let refused: BTreeSet<_> = plan.writes.iter_mut().flat_map(|(&target, writes)| std::mem::take(&mut writes.growth).into_iter().map(move |tile| (target, tile))).collect();
+        let kept: BTreeSet<_> = plan.writes.iter().flat_map(|(&target, writes)| writes.tiles.iter().map(move |&tile| (target, tile))).collect();
+        plan.outputs.retain(|key| !refused.contains(key) || kept.contains(key));
+        plan.growth = 0;
+    }
+
+    pub(crate) fn watercolor_wait(&mut self, packet: FramePacket<'_>) -> Option<frame_demand::UnitWait> {
+        let painting: Vec<_> = painting(packet).collect();
+        if painting.is_empty() { return None; }
+        let mut compiling = crate::compile::Needs::default();
+        self.require_brush(super::pipelines(&self.device).kernels(), &mut compiling.compute);
+        if painting.iter().any(|batch| batch.style.selection.is_some()) { self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute); }
+        if !compiling.compute.is_empty() {
+            return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));
+        }
+        for binding in painting.iter().filter_map(|batch| batch.style.paper.clone()) {
+            if let Err(error) = self.prepare_paper_binding(&binding, crate::startup::BRUSH) { self.wet_plan.failure = Some(error); return None; }
+            if let Some(id) = paper::PaperTile::id_for(&binding).filter(|id| self.papers.view(id).is_none()) {
+                return Some(frame_demand::UnitWait::input(frame_demand::Producer::Texture(id)));
+            }
+        }
+        None
+    }
+
+    fn wet_paper(&mut self, style: &DabStyle) -> Result<(wgpu::TextureView, paper::Grain), GpuRasterError> {
+        let Some(binding) = &style.paper else { return Ok((self.wet.flat_paper(&self.device, &self.queue), paper::Grain::FLAT)) };
+        self.prepare_paper_binding(binding, crate::startup::BRUSH)?;
+        let tile = paper::PaperTile::new(&binding.surface)?;
+        let view = paper::PaperTile::id_for(binding).and_then(|id| self.papers.view(&id)).ok_or(GpuRasterError::NotReady)?;
+        Ok((view.clone(), tile.grain(binding)))
+    }
+
+    fn create_wash(&mut self, batch: &DabBatch, extent: [u32; 2], encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        let (paper, grain) = self.wet_paper(&batch.style)?;
+        let mut layer = WetLayer::new(&self.device, paper, grain, extent)?;
+        let selection = batch.style.selection.as_ref().map(|geometry| {
+            let mut clip = self.selection_clip.sharing(&self.raster_tiers.paint);
+            clip.prepare(&self.device, encoder, extent, geometry).map(|()| Arc::new(clip))
+        }).transpose()?;
+        layer.select(selection.as_ref().and_then(|clip| clip.buffer.as_ref()));
+        let charge = self.raster_tiers.paint.charge(0);
+        self.wet.create(batch.target, layer, Context::of(&batch.style), charge).selection = selection;
+        Ok(())
+    }
+
+    pub(crate) fn begin_wet(&mut self, packet: FramePacket<'_>, settling: bool) {
+        if !self.wet_plan.ready || self.wet_plan.settling != settling { self.wet_plan = self.plan_wet(packet, settling); }
+        if settling { return; }
+        self.wet.begin();
+        let gone: Vec<_> = self.wet.targets().iter()
+            .filter(|(target, wet)| !self.paint_layers.iter().any(|layer| layer.id == **target) || wet.layer.extent() != packet.scene.target_extent(**target))
+            .map(|(&target, _)| target).collect();
+        for target in gone { self.wet.forget(target); }
+        if self.resets(packet) {
+            let washes: Vec<_> = self.wet.targets().keys().copied().collect();
+            for target in washes { self.wet.reset(target); }
+        }
+    }
+
+    pub(crate) fn run_wet(&mut self, position: usize, packet: FramePacket<'_>, now: web_time::Instant, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        if self.wet_plan.settling { return Ok(()); }
+        while self.wet_plan.ops.front().is_some_and(|(at, _)| *at <= position) {
+            let Some((_, op)) = self.wet_plan.ops.pop_front() else { break };
+            match op {
+                Op::Drop(target) => self.wet.forget(target),
+                Op::Disown(target) => {
+                    self.wet.disown(target);
+                    debug_assert!(false, "a replaced root reached {target:?} before its wash was handed off");
+                }
+                Op::Close(target) => self.wet.close(target),
+                Op::Backstop(target) => {
+                    if self.wet.target(target).is_none() { continue; }
+                    self.flush_wash(target, packet.scene, encoder)?;
+                    self.wet.disown(target);
+                    debug_assert!(false, "a foreign write reached {target:?} before its wash was handed off");
+                }
+                Op::Settle(settlement) => {
+                    self.stage_legacy(settlement.target);
+                    let mut scene = self.scene.take().map(Ok).unwrap_or_else(|| crate::scene::Scene::new(self))?;
+                    let settled = scene.settle_legacy(self, packet, &settlement, encoder);
+                    self.scene = Some(scene);
+                    settled?;
+                }
+                Op::Inject { batch, skip } => self.inject_batch(packet, &packet.dab_batches[batch], skip, now, encoder)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_legacy(&mut self, target: SourceTarget) {
+        if self.wet_legacy.iter().any(|staged| staged.target == target) { return; }
+        let Some(layer) = self.paint_layers.iter().find(|layer| layer.id == target) else { return };
+        let wetness = layer.watercolor_wetness_pages.iter()
+            .map(|page| crate::WatercolorWetnessPage { coordinate: page.coordinate, surface: page.surface.shared_storage(), needs_clear: page.needs_clear }).collect();
+        let coverage = layer.coverage_pages.iter().map(|page| (page.coordinate, page.owner, page.state.clone())).collect();
+        self.wet_legacy.push(Legacy { target, style: layer.watercolor, wetness, coverage });
+    }
+
+    fn inject_batch(&mut self, packet: FramePacket<'_>, batch: &DabBatch, skip: usize, now: web_time::Instant, encoder: &mut CommandEncoder)
+        -> Result<(), GpuRasterError> {
+        let dabs = contacts(packet, batch);
+        if !self.paint_layers.iter().any(|layer| layer.id == batch.target) { return Ok(()); }
+        if dabs.len() > skip && self.wet.target(batch.target).is_none() { self.create_wash(batch, packet.scene.target_extent(batch.target), encoder)?; }
+        self.wet.inject(encoder, batch, skip, dabs, now)?;
+        self.read_bases(batch.target, encoder)
+    }
+
+    pub(crate) fn finish_wet(&mut self, packet: FramePacket<'_>, now: web_time::Instant, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        if self.wet_plan.settling { return Ok(()); }
+        let writes = std::mem::take(&mut self.wet_plan.writes);
+        for (&target, planned) in &writes {
+            if self.wet.target(target).is_some_and(|wet| !wet.ended) { self.wet.admit_requests(encoder, target, &planned.growth)?; }
+        }
+        let targets: Vec<_> = self.wet.targets().keys().copied().collect();
+        for &target in &targets { self.read_bases(target, encoder)?; }
+        if packet.commit_rasters { self.wet.step(&self.device, encoder, now); }
+        for (target, planned) in writes {
+            let Some(wet) = self.wet.target(target).filter(|wet| !wet.ended) else { continue };
+            let flush = planned.reset || planned.capture.is_some();
+            let leased = self.wet.leased(target);
+            if flush || !wet.fresh.is_empty() { self.wet.invalidate(target); }
+            let tiles: Vec<_> = if flush { wet.layer.tiles().collect() } else {
+                planned.tiles.iter().copied().filter(|_| !leased).chain(wet.fresh.iter().copied()).collect()
+            };
+            for tile in tiles {
+                if self.wet.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some() && !wet.current(tile)) { self.write_wash(target, tile, packet.scene, encoder)?; }
+            }
+            if let Some(root) = &planned.capture { self.wet.capture(target, root); }
+        }
+        if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
+        Ok(())
+    }
+
+    fn flush_wash(&mut self, target: SourceTarget, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        self.wet.invalidate(target);
+        let stale: Vec<_> = self.wet.target(target).map_or_else(Vec::new, |wet| wet.stale().map(|(tile, _)| tile).collect());
+        for tile in stale { self.write_wash(target, tile, scene, encoder)?; }
+        Ok(())
+    }
+
+    fn write_wash(&mut self, target: SourceTarget, tile: [u32; 2], scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        self.accepted_raster_output(target, RasterOutput::Color(tile))?;
+        let zero = self.wet.zero(&self.zero_pages[0]);
+        let [mode, threshold, ..] = crate::layer_color_parameters(scene.color_mode(target), self.document_color);
+        let luma = self.document_color.space.to_xyz()[1].map(|v| v as f32);
+        let receipt = encoder.submission();
+        let intent = self.raster_intent(target, RasterPlane::Color, tile)?;
+        let layer = self.paint_layers.iter_mut().find(|layer| layer.id == target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
+        let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
+        let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
+        let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
+        let finish = Finish { mode, threshold, alpha_locked: wet.context.alpha_locked, luma };
+        let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref().unwrap_or(&zero);
+        write.value().preview.set(None);
+        wet.layer.bake(encoder, tile, base, &write.value().view, finish);
+        let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))
+            .publish(&encoder.submission());
+        self.record_raster_write(target, written)?;
+        self.wet.wrote(target, tile);
+        self.transform_damage.push((target, crate::page_rect(tile)));
+        if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, crate::page_rect(tile))]); }
+        Ok(())
+    }
+
+    fn read_bases(&mut self, target: SourceTarget, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
+        let unread: Vec<_> = self.wet.target(target).map_or_else(Vec::new, |wet| wet.unread().collect());
+        for tile in unread {
+            let base = self.wet_base(target, tile, encoder)?;
+            self.wet.target_mut(target).unwrap().bases.insert(tile, base);
+        }
+        Ok(())
+    }
+
+    fn wet_base(&mut self, target: SourceTarget, tile: [u32; 2], encoder: &mut CommandEncoder) -> Result<Option<wgpu::TextureView>, GpuRasterError> {
+        const UNADMITTED: GpuRasterError = GpuRasterError::Invariant("a wet base was not admitted before its dab");
+        let empty = crate::raster::contents::empty_page(self.wet.target(target).map_or([0; 2], |wet| wet.layer.extent()), RasterPlane::Color, tile);
+        let version = self.current_raster_version(target, RasterPlane::Color, tile)?;
+        if version.matches(&empty) == Some(true) { return Ok(None); }
+        let read = self.read_layer_color(target, tile, &version, Some(&encoder.submission())).ok_or(UNADMITTED)?;
+        if !read.complete() { return Err(UNADMITTED); }
+        let texture = read.value().texture.clone();
+        let copy = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Watercolor base"), size: PAGE, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: self.device.working_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        encoder.copy_texture_to_texture(texture.as_image_copy(), copy.as_image_copy(), PAGE);
+        Ok(Some(copy.create_view(&Default::default())))
+    }
+
+    pub(crate) fn accept_wet(&mut self) {
+        self.wet.accept(&self.raster_tiers.paint);
+        self.wet_legacy.clear();
+    }
+
+    pub(crate) fn abandon_wet(&mut self) {
+        for staged in std::mem::take(&mut self.wet_legacy) {
+            let Some(layer) = self.paint_layers.iter_mut().find(|layer| layer.id == staged.target) else { continue };
+            layer.watercolor = staged.style;
+            layer.watercolor_wetness_pages = staged.wetness;
+            for (page, (coordinate, owner, state)) in layer.coverage_pages.iter_mut().zip(staged.coverage) {
+                if page.coordinate == coordinate { (page.owner, page.state) = (owner, state); }
+            }
+        }
+        self.wet.abandon();
+    }
+
+    pub(crate) fn receive_wet(&mut self) {
+        for target in self.wet.receive() { self.wet.close(target); }
+    }
+}

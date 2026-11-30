@@ -289,7 +289,7 @@ impl Prepared {
         for target in needed {snapshot.rasters.remove(&target);snapshot.captures.remove(&target);}
         for target in reads.targets {
             if r.transforms.as_ref().is_some_and(|transforms|transforms.display_source(target)) && !snapshot.captures.contains_key(&target) {snapshot.rasters.remove(&target);}
-            if let Some(style)=r.watercolor_style(target,packet.dab_batches) {snapshot.watercolor.insert(target,style);}
+            if let Some(style)=r.watercolor_style(target) {snapshot.watercolor.insert(target,style);}
         }
         Ok(prepared)
     }
@@ -490,7 +490,6 @@ impl Prepared {
         }
         if let Some(preview)=&s.preview && preview.target()==id && preview.affects(local) {
             inputs.push(preview.region_version(source_plane(id),local,PreviewStage::Final)?);
-            if watercolor.is_some() {inputs.push(preview.region_version(RasterPlane::WatercolorWetness,local,PreviewStage::Final)?);}
         }
         Ok((ContentVersion::derive(name.0,&inputs),local))
     }
@@ -660,7 +659,7 @@ fn preview_version(packet:FramePacket<'_>,batch:&DabBatch,captured:Option<&Conte
     if let Some(selection)=&style.selection {inputs.push(selection.content_version());}
     if let Some(paper)=&style.paper {inputs.push(ContentVersion::derive(recipe(&(paper.surface.mapping.0.map(f64::to_bits),paper.target_offset)),&[texture_version(&paper.surface.texture)?]));}
     let dabs=packet.dabs.get(batch.first_dab as usize..(batch.first_dab+batch.dab_count) as usize).ok_or(GpuRasterError::InvalidDabRange)?;
-    let mut name=Recipe::new();name.add(&(batch.material_update,batch.preview_end,batch.stroke_id,batch.target,batch.stroke_start,batch.stroke_end));name.style(style);name.add(&dabs.len());
+    let mut name=Recipe::new();name.add(&(batch.preview_end,batch.stroke_id,batch.target,batch.stroke_start,batch.stroke_end));name.style(style);name.add(&dabs.len());
     for dab in dabs {
         name.floats([dab.center.x,dab.center.y]);name.floats(dab.radii);name.floats(dab.rotation);name.floats(dab.motion);name.floats(dab.color_rgba_linear);
         name.floats([dab.flow,dab.hardness]);name.floats(dab.texture_sign);name.floats(dab.material);name.floats(dab.previous);name.floats(dab.contact);name.floats(dab.previous_contact);
@@ -726,7 +725,6 @@ impl Recipe {
         self.tag(&style.mode);self.tag(&style.execution);self.tag(&style.blend_space);self.add(&style.grain.map(|grain|grain.depth.to_bits()));
         let r=style.rendering;self.tag(&r.blend_mode);self.tag(&r.accumulation);self.floats([r.alpha_threshold,r.wet_edge,r.burnt_edge,r.edge_width]);self.add(&r.edge_after_stroke);
         let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.wetness,w.average,w.refill,w.stretch]);
-        self.add(&style.transport.is_some());if let Some(t)=&style.transport {self.add(&t.conductance);self.floats([t.scale,t.rotation_radians,t.contrast,t.wet_flow,t.dry_flow,t.distance,t.water_load]);}
         let d=style.deform;self.tag(&d.mode);self.floats([d.strength,d.pressure,d.momentum,d.distortion]);
         let b=style.blender;self.tag(&b.kind);self.floats([b.reach,b.rate,b.character,b.scale,b.cell_size,b.pressure_gain,b.engagement,b.recess,b.lift]);
         self.add(&style.contact.is_some());if let Some(c)=style.contact {
@@ -748,7 +746,7 @@ pub(crate) struct PreviewQuality { pub level:u32, pub contribution:bool, pub req
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum PreviewStage { Seed, BeforeBatch(usize), AfterBatch(usize), BeforeFill, Final }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(crate) enum PreviewPass { Color, Coverage, Wetness, Transport, StrokeStart, Reservoir }
+pub(crate) enum PreviewPass { Color, Coverage, Donors, StrokeStart, Reservoir }
 #[derive(Clone)]
 pub(crate) struct PreviewVersion {
     declaration:Arc<PreviewDeclaration>,
@@ -758,7 +756,6 @@ pub(crate) struct PreviewVersion {
     coordinate:[u32;2],
     stage:PreviewStage,
     pass:PreviewPass,
-    step:Option<(PreviewPass,u32)>,
     complete:bool,
 }
 impl PreviewVersion {
@@ -770,10 +767,6 @@ impl PreviewVersion {
         self.complete=complete;self
     }
     pub fn same_declaration(&self,declaration:&Arc<PreviewDeclaration>)->bool {Arc::ptr_eq(&self.declaration.accepted,&declaration.accepted)}
-    pub fn intermediate(&self,pass:PreviewPass,step:u32)->Self {
-        if !matches!(self.plane,RasterPlane::Color|RasterPlane::WatercolorWetness) || !self.declaration.transport_output(self.coordinate,self.stage) {return self.clone();}
-        Self {version:ContentVersion::derive(recipe(&(pass,step)),std::slice::from_ref(&self.version)),step:Some((pass,step)),..self.clone()}
-    }
 }
 #[derive(Clone)]
 struct PreviewCommand {index:usize,batch:DabBatch,dabs:Vec<Dab>,outputs:std::collections::BTreeSet<[u32;2]>,definition:Option<ContentVersion>}
@@ -794,8 +787,6 @@ pub(crate) struct PreviewDeclaration {
     commands:Vec<PreviewCommand>,
     fill:Option<PreviewFill>,
     quality:PreviewQuality,
-    wetness_before:IdMap<usize,usize>,
-    transport_outputs:IdMap<usize,std::collections::BTreeSet<[u32;2]>>,
     seed_inputs:IdMap<AcceptedKey,(ContentVersion,bool)>,
     reservoir_seed:Option<(layer_core::StrokeId,ContentVersion)>,
     selection:Option<raster::contents::Intent>,
@@ -863,17 +854,8 @@ impl PreviewDeclaration {
             let coverage=match raster::contents::declared_coverage_versions(&operation.coverage.source) {Ok(versions)=>Some(versions),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>None,Err(error)=>return Err(error)};
             Ok(PreviewFill {operation,definition,coverage})
         }).transpose()?;
-        let mut wetness_before=IdMap::default();let mut first=0;
-        for (index,batch) in packet.dab_batches.iter().enumerate() {
-            if index==0 || !same_material_update(batch,&packet.dab_batches[index-1]) {first=index;}
-            if batch.kind==DabBatchKind::Preview && batch.style.execution==BrushExecution::Watercolor {wetness_before.insert(index,first);}
-        }
-        let transport_outputs=commands.iter().filter(|command|command.batch.style.execution==BrushExecution::Watercolor && command.batch.style.transport.as_ref().is_some_and(|transport|transport.distance>=1. && (transport.wet_flow>0. || transport.dry_flow>0.)) && is_last_watercolor_update_batch(packet.dab_batches,command.index,packet.scene.target_extent(command.batch.target))).map(|command| {
-            let outputs=commands.iter().filter(|other|same_material_update(&other.batch,&command.batch) && wetness_before.get(&other.index)==wetness_before.get(&command.index)).flat_map(|other|other.outputs.iter().copied()).collect();
-            (command.index,outputs)
-        }).collect();
         let mut context=Recipe::new();context.add(&(packet.document_extent,packet.scene.composition().color,packet.scene.color_mode(target)));context.tag(&packet.blend_space);
-        Ok(Some(Self {source:packet.scene.snapshot(),target,versions,inputs,commands,fill,quality,wetness_before,transport_outputs,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
+        Ok(Some(Self {source:packet.scene.snapshot(),target,versions,inputs,commands,fill,quality,seed_inputs:IdMap::default(),reservoir_seed:None,selection:None,context:context.0,accepted:Arc::default(),reservoir_inputs:Arc::default(),memo:Arc::default(),
             stamps:stamps.map(|stamps|(stamps,layer_core::raster::ContentName::fresh().stamp())),incomplete:Arc::default()}))
     }
     pub fn captured_version(pass:PreviewPass,versions:&[ContentVersion])->ContentVersion {
@@ -882,7 +864,6 @@ impl PreviewDeclaration {
     }
     pub fn matches_metadata(&self,candidate:&Self)->Result<bool,GpuRasterError> {
         if self.target!=candidate.target || self.quality!=candidate.quality || self.inputs.len()!=candidate.inputs.len()
-            || self.wetness_before!=candidate.wetness_before || self.transport_outputs!=candidate.transport_outputs
             || !self.commands.iter().map(|command|(command.index,&command.outputs))
                 .eq(candidate.commands.iter().map(|command|(command.index,&command.outputs))) {return Ok(false);}
         if !self.selection.as_ref().zip(candidate.selection.as_ref()).is_some_and(|(held,current)|held.same_selection(current)) {return Ok(false);}
@@ -907,12 +888,12 @@ impl PreviewDeclaration {
     pub fn in_contact(&self)->bool {self.stamps.is_some()}
     pub fn finishes(&self,ticket:&PreviewVersion,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->bool {
         if target!=self.target || !Arc::ptr_eq(&ticket.declaration.accepted,&self.accepted) || !ticket.complete || ticket.plane!=plane || ticket.coordinate!=coordinate
-            || ticket.pass!=plane_pass(plane) || ticket.step.is_some() {return false;}
+            || ticket.pass!=PreviewPass::Color {return false;}
         match ticket.stage {
             PreviewStage::Final=>true,
             PreviewStage::Seed=>self.fill.is_none() && {
-                let footprint=self.footprint(page_rect(coordinate).intersect(PixelRect::full(self.source.view().target_extent(target))),PreviewStage::Final);
-                !self.commands.iter().any(|command|command.intersects(footprint))
+                let region=page_rect(coordinate).intersect(PixelRect::full(self.source.view().target_extent(target)));
+                !self.commands.iter().any(|command|command.intersects(region))
             },
             PreviewStage::AfterBatch(index)=>self.stamps.is_some() && self.fill.is_none() && self.commands.iter().map(|command|command.index).max()==Some(index),
             PreviewStage::BeforeBatch(_)|PreviewStage::BeforeFill=>false,
@@ -926,7 +907,7 @@ impl PreviewDeclaration {
         let mut keys=std::collections::BTreeSet::new();
         if !self.target.is_coverage() {for command in &self.commands {
             let style=&command.batch.style;let plan=BrushPassPlan::for_style(style);
-            let roles=[(plan.state.coverage,PreviewPass::Coverage),(WgpuRasterizer::tracks_stroke_start(&command.batch),PreviewPass::StrokeStart)];
+            let roles=[(plan.coverage,PreviewPass::Coverage),(WgpuRasterizer::tracks_stroke_start(&command.batch),PreviewPass::StrokeStart)];
             for (needed,pass) in roles {if needed {for coordinate in &command.outputs {keys.insert((raster::contents::index(RasterPlane::Color),*coordinate,pass));}}}
         }}
         keys.into_iter().map(|(plane,coordinate,pass)|([RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness][plane],coordinate,pass)).collect()
@@ -934,7 +915,7 @@ impl PreviewDeclaration {
     pub fn seed_stage(&self,plane:RasterPlane,coordinate:[u32;2],pass:PreviewPass)->Option<PreviewStage> {
         if plane!=RasterPlane::Color {return None;}
         self.commands.iter().find(|command|command.outputs.contains(&coordinate) && match pass {
-            PreviewPass::Coverage=>BrushPassPlan::for_style(&command.batch.style).state.coverage,
+            PreviewPass::Coverage=>BrushPassPlan::for_style(&command.batch.style).coverage,
             PreviewPass::StrokeStart=>WgpuRasterizer::tracks_stroke_start(&command.batch),
             _=>false,
         }).map(|command|PreviewStage::BeforeBatch(command.index))
@@ -997,7 +978,7 @@ impl PreviewDeclaration {
         let mut pages=std::collections::BTreeMap::new();
         for donor in donors {pages.entry(donor.page).or_insert_with(||donor.proofs.iter().map(|input|input.version().clone()).collect::<Vec<_>>());}
         let named=pages.into_iter().map(|(page,versions)|ContentVersion::derive(recipe(&(self.target,raster::contents::index(RasterPlane::Color),page,stage)),&versions)).collect::<Vec<_>>();
-        ContentVersion::derive(recipe(&(PreviewPass::Transport,stage)),&named)
+        ContentVersion::derive(recipe(&(PreviewPass::Donors,stage)),&named)
     }
     pub fn accept_reservoir_inputs(&self,index:usize,donors:Vec<Donor>)->Result<(),GpuRasterError> {
         let version=self.donor_version(PreviewStage::BeforeBatch(index),&donors);
@@ -1007,19 +988,7 @@ impl PreviewDeclaration {
         } else {accepted.insert(index,CapturedInputs {_proofs:donors.into_iter().flat_map(|donor|donor.proofs).collect(),version});}
         Ok(())
     }
-    fn transport_output(&self,coordinate:[u32;2],stage:PreviewStage)->bool {
-        match stage {PreviewStage::AfterBatch(index)=>self.transport_outputs.get(&index).is_some_and(|outputs|outputs.contains(&coordinate)),_=>false}
-    }
-    pub fn deposition_stage(&self,coordinate:[u32;2],index:usize)->PreviewStage {
-        let update=self.wetness_before.get(&index);
-        self.commands.iter().filter(|command|command.index<=index && self.wetness_before.get(&command.index)==update && command.outputs.contains(&coordinate))
-            .map(|command|command.index).max().map_or(PreviewStage::AfterBatch(index),PreviewStage::AfterBatch)
-    }
-    pub fn source_stage(&self,plane:RasterPlane,index:usize)->PreviewStage {
-        PreviewStage::BeforeBatch(if plane==RasterPlane::WatercolorWetness {self.wetness_before.get(&index).copied().unwrap_or(index)}else {index})
-    }
-    fn page_stage(&self,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage)->PreviewStage {
-        let stage=if let PreviewStage::BeforeBatch(index)=stage {self.source_stage(plane,index)}else {stage};
+    fn page_stage(&self,coordinate:[u32;2],stage:PreviewStage)->PreviewStage {
         if stage==PreviewStage::Seed || stage==PreviewStage::Final && self.fill.is_some() {return stage;}
         self.commands.iter().filter(|command|command.outputs.contains(&coordinate) && match stage {
             PreviewStage::Seed=>false,PreviewStage::BeforeBatch(index)=>command.index<index,PreviewStage::AfterBatch(index)=>command.index<=index,PreviewStage::BeforeFill|PreviewStage::Final=>true,
@@ -1035,7 +1004,7 @@ impl PreviewDeclaration {
         let versions=proofs.iter().map(|input|input.version().clone()).collect::<Vec<_>>();
         let local=Self::captured_version(pass,&versions);
         let version=if donors.is_empty() {local} else {ContentVersion::derive(recipe(&pass),&[local,self.donor_version(stage,donors)])};
-        let key=AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:self.page_stage(plane,coordinate,stage),pass};
+        let key=AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:self.page_stage(coordinate,stage),pass};
         if key.stage==PreviewStage::Seed && let Some((wanted,_))=self.seed_inputs.get(&key) && wanted.matches(&version)!=Some(true) {return Err(GpuRasterError::Effect("Preview seed proof differs from its declaration".into()));}
         let mut accepted=self.accepted.lock().unwrap();
         if let Some(existing)=accepted.get(&key) {
@@ -1044,59 +1013,50 @@ impl PreviewDeclaration {
         Ok(())
     }
     pub fn version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage)->Result<ContentVersion,GpuRasterError> {
-        self.version_for(target,plane,coordinate,stage,plane_pass(plane))
+        self.version_for(target,plane,coordinate,stage,PreviewPass::Color)
     }
     pub fn version_for(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass)->Result<ContentVersion,GpuRasterError> {
         if target!=self.target {return Err(GpuRasterError::MissingPaintLayer(target));}
         self.region_version_for(plane,page_rect(coordinate).intersect(PixelRect::full(self.source.view().target_extent(target))),stage,pass)
     }
     pub fn ticket(self:&Arc<Self>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,input:raster::contents::Intent)->Result<PreviewVersion,GpuRasterError> {
-        Ok(PreviewVersion {declaration:self.clone(),version:self.version(target,plane,coordinate,stage)?,input,plane,coordinate,stage,pass:plane_pass(plane),step:None,complete:false})
+        Ok(PreviewVersion {declaration:self.clone(),version:self.version(target,plane,coordinate,stage)?,input,plane,coordinate,stage,pass:PreviewPass::Color,complete:false})
     }
     pub fn ticket_for_accepted(self:&Arc<Self>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,input:raster::contents::Intent)->Result<PreviewVersion,GpuRasterError> {
-        Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,step:None,complete:false})
+        Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,complete:false})
     }
     pub fn ticket_for(self:&Arc<Self>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,input:raster::contents::Intent,proofs:Vec<resident::Input>)->Result<PreviewVersion,GpuRasterError> {
         self.accept_inputs(target,plane,coordinate,stage,pass,proofs)?;
-        Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,step:None,complete:false})
+        Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,complete:false})
     }
-    pub fn region_version(&self,plane:RasterPlane,region:PixelRect,stage:PreviewStage)->Result<ContentVersion,GpuRasterError> {self.region_version_for(plane,region,stage,plane_pass(plane))}
-    fn written_stage(&self,region:PixelRect,stage:PreviewStage,pass:PreviewPass)->PreviewStage {
+    pub fn region_version(&self,plane:RasterPlane,region:PixelRect,stage:PreviewStage)->Result<ContentVersion,GpuRasterError> {self.region_version_for(plane,region,stage,PreviewPass::Color)}
+    fn written_stage(&self,region:PixelRect,stage:PreviewStage)->PreviewStage {
         if stage==PreviewStage::Seed || self.fill.is_some() && matches!(stage,PreviewStage::BeforeFill|PreviewStage::Final) {return stage;}
-        let Some(last)=self.commands.iter().filter(|command|included_stage(stage,command.index) && command.intersects(region)).map(|command|command.index).max() else {return stage;};
-        if !matches!(pass,PreviewPass::Color|PreviewPass::Wetness) {return PreviewStage::AfterBatch(last);}
-        PreviewStage::AfterBatch(self.transport_outputs.iter().filter(|(index,outputs)|**index>=last && included_stage(stage,**index)
-            && outputs.iter().any(|coordinate|!page_rect(*coordinate).intersect(region).is_empty())).map(|(index,_)|*index).min().unwrap_or(last))
+        self.commands.iter().filter(|command|included_stage(stage,command.index) && command.intersects(region)).map(|command|command.index).max()
+            .map_or(stage,PreviewStage::AfterBatch)
     }
     fn region_version_for(&self,plane:RasterPlane,region:PixelRect,stage:PreviewStage,pass:PreviewPass)->Result<ContentVersion,GpuRasterError> {
-        let stage=self.written_stage(region,if let PreviewStage::BeforeBatch(index)=stage {self.source_stage(plane,index)}else {stage},pass);
+        let stage=self.written_stage(region,stage);
         let key=PreviewRequest {plane:raster::contents::index(plane),bounds:region_bounds(region),stage,pass};
         if let Some(version)=self.memo.lock().unwrap().get(&key) {return Ok(version.clone());}
-        #[cfg(test)] crate::test_support::record_preview_region((key.plane,key.bounds,key.stage,key.pass));
-        let footprint=self.footprint(region,stage);
-        let version=match self.stamped(plane,region,footprint,stage,pass) {Some(version)=>version,None=>self.compute_region(plane,region,footprint,stage,pass)?};
+        let version=match self.stamped(plane,region,stage,pass) {Some(version)=>version,None=>self.compute_region(plane,region,stage,pass)?};
         self.memo.lock().unwrap().insert(key,version.clone());Ok(version)
     }
-    fn footprint(&self,region:PixelRect,stage:PreviewStage)->PixelRect {
-        let extent=self.source.view().target_extent(self.target);
-        self.transport_outputs.iter().filter(|(index,outputs)|included_stage(stage,**index) && outputs.iter().any(|coordinate|!page_rect(*coordinate).intersect(region).is_empty()))
-            .fold(region,|footprint,_|footprint.union(region.expand(PAGE_SIZE*WATERCOLOR_TRANSPORT_STEPS,extent)))
-    }
-    fn stamped(&self,plane:RasterPlane,region:PixelRect,footprint:PixelRect,stage:PreviewStage,pass:PreviewPass)->Option<ContentVersion> {
+    fn stamped(&self,plane:RasterPlane,region:PixelRect,stage:PreviewStage,pass:PreviewPass)->Option<ContentVersion> {
         let (_,frame)=self.stamps.as_ref().filter(|_|self.fill.is_none())?;
-        let last=self.commands.iter().filter(|command|included_stage(stage,command.index) && command.intersects(footprint)).map(|command|command.index).max()?;
-        Some(ContentVersion::derive(recipe(&(*frame,self.target,raster::contents::index(plane),self.quality,pass,last,region_bounds(region),region_bounds(footprint))),&[]))
+        let last=self.commands.iter().filter(|command|included_stage(stage,command.index) && command.intersects(region)).map(|command|command.index).max()?;
+        Some(ContentVersion::derive(recipe(&(*frame,self.target,raster::contents::index(plane),self.quality,pass,last,region_bounds(region))),&[]))
     }
-    fn compute_region(&self,plane:RasterPlane,region:PixelRect,footprint:PixelRect,stage:PreviewStage,pass:PreviewPass)->Result<ContentVersion,GpuRasterError> {
-        #[cfg(test)] if self.commands.iter().any(|command|included_stage(stage,command.index) && command.intersects(footprint)) {crate::test_support::PassCounts {preview_computations:1,..Default::default()}.record();}
+    fn compute_region(&self,plane:RasterPlane,region:PixelRect,stage:PreviewStage,pass:PreviewPass)->Result<ContentVersion,GpuRasterError> {
+        #[cfg(test)] if self.commands.iter().any(|command|included_stage(stage,command.index) && command.intersects(region)) {crate::test_support::PassCounts {preview_computations:1,..Default::default()}.record();}
         let mut name=Recipe::new();name.add(&(self.context,self.target,raster::contents::index(plane),self.quality,pass));let mut inputs=Vec::new();
         let extent=self.source.view().target_extent(self.target);
-        if (self.quality.requires_base || self.fill.is_some()) && matches!(pass,PreviewPass::Color|PreviewPass::Wetness) {inputs.push(self.versions.region(plane,region));}
+        if (self.quality.requires_base || self.fill.is_some()) && pass==PreviewPass::Color {inputs.push(self.versions.region(plane,region));}
         for command in &self.commands {
-            if !included_stage(stage,command.index) || !command.intersects(footprint) {continue;}
+            if !included_stage(stage,command.index) || !command.intersects(region) {continue;}
             inputs.push(command.definition.clone().ok_or(GpuRasterError::NotReady)?);
             if self.quality.requires_base || !pointwise(&command.batch.style) {
-                let needed=command.coordinates(footprint).fold(PixelRect::EMPTY,|needed,coordinate|needed.union(pixel_rect(material_sources::sample_rect(&command.batch,&command.dabs,coordinate),extent)));
+                let needed=command.coordinates(region).fold(PixelRect::EMPTY,|needed,coordinate|needed.union(pixel_rect(material_sources::sample_rect(&command.batch,&command.dabs,coordinate),extent)));
                 let needed=if pointwise(&command.batch.style) {needed}else {needed.expand(PAGE_SIZE,extent)};
                 inputs.push(self.versions.region(source_plane(self.target),needed));
                 if !self.target.is_coverage() {inputs.push(self.versions.region(RasterPlane::WatercolorWetness,needed));}
@@ -1111,12 +1071,12 @@ impl PreviewDeclaration {
         let mut contact=IdSet::default();
         for command in &self.commands {
             let plan=BrushPassPlan::for_style(&command.batch.style);
-            if !self.target.is_coverage() && included_stage(stage,command.index) && (plan.state.coverage || WgpuRasterizer::tracks_stroke_start(&command.batch) || matches!(command.batch.style.execution,BrushExecution::Smudge|BrushExecution::Wet|BrushExecution::Watercolor)) {
-                for coordinate in command.coordinates(footprint) {contact.insert(AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:PreviewStage::AfterBatch(command.index),pass});}
+            if !self.target.is_coverage() && included_stage(stage,command.index) && (plan.coverage || WgpuRasterizer::tracks_stroke_start(&command.batch) || matches!(command.batch.style.execution,BrushExecution::Smudge|BrushExecution::Wet)) {
+                for coordinate in command.coordinates(region) {contact.insert(AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:PreviewStage::AfterBatch(command.index),pass});}
             }
         }
         if matches!(pass,PreviewPass::Coverage|PreviewPass::StrokeStart) {for coordinate in page_coordinates(region) {
-            contact.insert(AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:self.page_stage(plane,coordinate,stage),pass});
+            contact.insert(AcceptedKey {plane:raster::contents::index(plane),coordinate,stage:self.page_stage(coordinate,stage),pass});
         }}
         let mut contact=contact.into_iter().collect::<Vec<_>>();contact.sort_by_key(|key|(key.coordinate,match key.stage {PreviewStage::AfterBatch(index)=>Some(index),_=>None}));
         let accepted=self.accepted.lock().unwrap();for key in contact {
@@ -1148,7 +1108,6 @@ impl PreviewDeclaration {
     }
 }
 fn included_stage(stage:PreviewStage,index:usize)->bool {match stage {PreviewStage::Seed=>false,PreviewStage::BeforeBatch(before)=>index<before,PreviewStage::AfterBatch(after)=>index<=after,PreviewStage::BeforeFill|PreviewStage::Final=>true}}
-fn plane_pass(plane:RasterPlane)->PreviewPass {if plane==RasterPlane::WatercolorWetness {PreviewPass::Wetness}else {PreviewPass::Color}}
 fn region_bounds(region:PixelRect)->[u32;4] {[region.min_x(),region.min_y(),region.max_x(),region.max_y()]}
 fn operation_version(operation:&layer_core::RasterOperation,captured:Option<&Input>)->Result<ContentVersion,GpuRasterError> {
     use layer_core::RasterOperationKind as O;
@@ -1617,33 +1576,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn output_participation_uses_the_existing_tile_plan_without_visual_halo_pages() {
-        let (document,target)=document();let mut style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);style.execution=BrushExecution::Watercolor;
-        let mut batch=dab_batch(target,style,PixelRect::new(240,16,255,48).to_rect());batch.kind=DabBatchKind::Preview;
-        let program=declaration(&document,&[batch.clone()],&[preview_dab(250.)],None);
-        let planned=brush_tiles::plan(&batch,&[preview_dab(250.)],document.scene().target_extent(target),Default::default());
-        assert_eq!(program.commands[0].outputs,planned.into_iter().map(|tile|tile.coordinate).collect());
-        assert!(program.affects(page_rect([0;2])));assert!(!program.affects(page_rect([1,0])));
-        assert!(matches!(program.page_stage(RasterPlane::Color,[1,0],PreviewStage::Final),PreviewStage::Seed));
-        assert!(!program.transport_output([1,0],PreviewStage::AfterBatch(0)));
-    }
-
-    #[test]
-    fn transport_intermediates_only_rename_actual_group_outputs_including_earlier_batches() {
-        let (document,target)=document();let mut style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);style.execution=BrushExecution::Watercolor;
-        style.transport=Some(layer_core::BrushTransport {conductance:layer_core::AssetId("test".into()),scale:1.,rotation_radians:0.,contrast:0.,wet_flow:1.,dry_flow:0.,distance:1.,water_load:1.});
-        let mut first=dab_batch(target,style,PixelRect::new(0,0,64,64).to_rect());first.kind=DabBatchKind::Preview;
-        let second=DabBatch {first_dab:1,damage:PixelRect::new(256,0,320,64).to_rect(),..first.clone()};
-        let program=Arc::new(declaration(&document,&[first,second],&[preview_dab(32.),preview_dab(288.)],None));
-        let contents=raster::contents::Contents::new(Arc::new(RasterData::default()));let version=ContentVersion::derive(12,&[]);
-        for coordinate in [[0,0],[1,0],[2,0]] {
-            let ticket=PreviewVersion {declaration:program.clone(),input:contents.intent(TileKey {plane:RasterPlane::Color,coordinate}),version:version.clone(),plane:RasterPlane::Color,coordinate,stage:PreviewStage::AfterBatch(1),pass:PreviewPass::Color,step:None,complete:false};
-            assert_eq!(ticket.intermediate(PreviewPass::Transport,0).version().matches(ticket.version()),Some(coordinate==[2,0]));
-        }
-        assert!(!program.transport_output([0,0],PreviewStage::AfterBatch(0)));
-    }
-
-    #[test]
     fn a_continued_wet_prediction_waits_for_its_stroke_reservoir() {
         let (document,target)=document();
         let mut wet=dab_batch(target,crate::tests::test_style(BrushExecution::Wet),PixelRect::new(0,0,64,64).to_rect());
@@ -1686,18 +1618,6 @@ pub(super) mod tests {
         assert!(matches!(program.version(target,RasterPlane::Color,[0;2],PreviewStage::Final),Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))));
         assert!(program.memo.lock().unwrap().is_empty());
         assert!(program.version(target,RasterPlane::Color,[0;2],PreviewStage::Seed).is_ok());
-    }
-
-    #[test]
-    fn wetness_source_stage_holds_the_active_input_until_the_material_update_group_finishes() {
-        let (document,target)=document();let mut style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);style.execution=BrushExecution::Watercolor;
-        let persistent=dab_batch(target,style.clone(),layer_core::Rect::EMPTY);
-        let mut first=DabBatch {first_dab:1,..persistent.clone()};first.kind=DabBatchKind::Preview;
-        let second=DabBatch {first_dab:2,..first.clone()};let third=DabBatch {first_dab:3,material_update:1,..first.clone()};
-        let program=declaration(&document,&[persistent,first,second,third],&[preview_dab(32.);4],None);
-        assert!(matches!(program.source_stage(RasterPlane::Color,2),PreviewStage::BeforeBatch(2)));
-        assert!(matches!(program.source_stage(RasterPlane::WatercolorWetness,2),PreviewStage::BeforeBatch(1)));
-        assert!(matches!(program.source_stage(RasterPlane::WatercolorWetness,3),PreviewStage::BeforeBatch(3)));
     }
 
     #[test]

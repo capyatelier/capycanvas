@@ -405,7 +405,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 halo_arcs(settings.len())
                     .into_iter()
                     .zip(settings)
-                    .map(|(arc, setting)| self.ring_view(bubble.id, arc, setting, setting.numeric.clone()))
+                    .map(|(arc, setting)| self.ring_view(bubble.id, arc, &setting, setting.numeric.clone()))
                     .collect()
             }
             _ => Vec::new(),
@@ -495,10 +495,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    fn ring_ids(&self, brush: u32, snapshot: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
+    fn ring_settings(&self, brush: u32, snapshot: &BrushSnapshot, controls: &[ToolSetting], applicable: impl Fn(&str) -> Option<ToolSetting>) -> Vec<ToolSetting> {
         match self.saved_ring(brush) {
-            Some(saved) => saved.iter().filter_map(|id| controls.iter().find(|c| c.id == id)).map(|c| c.id).collect(),
-            None => tool_settings::ring_defaults(brush, snapshot, controls),
+            Some(saved) => saved.iter().filter_map(|id| applicable(id)).collect(),
+            None => tool_settings::ring_defaults(brush, snapshot, controls).into_iter().filter_map(|id| tool_settings::shown(controls, id).cloned()).collect(),
         }
     }
 
@@ -506,13 +506,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubble_state.ring.is_some_and(|ring| tool_settings::shapes_taper(ring.setting))
     }
 
-    fn halo_settings(&self) -> Vec<&ToolSetting> {
-        if self.state.layer_tools.tool != LayerCanvasTool::Paint {
-            return self.state.tool_settings.iter().filter(|c| c.id == "grain_depth").collect();
-        }
+    fn halo_settings(&self) -> Vec<ToolSetting> {
         let controls = &self.state.tool_settings;
-        let ids = self.ring_ids(self.state.brush.preset, self.engine.configured_brush(), controls);
-        ids.into_iter().filter_map(|id| controls.iter().find(|c| c.id == id)).collect()
+        if self.state.layer_tools.tool != LayerCanvasTool::Paint {
+            return controls.iter().filter(|c| c.id == "grain_depth").cloned().collect();
+        }
+        let bound = std::cell::OnceCell::new();
+        self.ring_settings(self.state.brush.preset, self.engine.configured_brush(), controls,
+            |id| tool_settings::shown(controls, id).or_else(|| tool_settings::shown(bound.get_or_init(|| self.bound_brush_settings()), id)).cloned())
     }
 
     fn bubble_has_sliders(&self) -> bool {
@@ -852,8 +853,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let snapshot = self.tools.brush(preset);
                 let controls = tool_settings::controls(brush, &snapshot, self.localization());
                 let mut shown = self.saved_ring(brush)
-                    .unwrap_or_else(|| self.ring_ids(brush, &snapshot, &controls).into_iter().map(str::to_owned).collect());
-                let setting = tool_settings::shown(&controls, &setting).ok_or("This setting is not used by the brush")?.id;
+                    .unwrap_or_else(|| tool_settings::ring_defaults(brush, &snapshot, &controls).into_iter().map(str::to_owned).collect());
+                let applicable = tool_settings::applicable(brush, &snapshot, self.localization());
+                let setting = tool_settings::shown(&applicable, &setting).ok_or("This setting is not used by the brush")?.id;
                 if let Some(index) = shown.iter().position(|id| *id == setting) {
                     shown.remove(index);
                 } else if shown.len() < MAX_RING_SETTINGS {
@@ -1073,7 +1075,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let binding = self.ring_binding(&bubble, setting);
         let field = match binding {
             Some(binding) => binding.field(&self.state).ok_or("This slider is unavailable")?,
-            None => self.state.tool_settings.iter().find(|s| s.id == setting).ok_or("This setting is not used by the selected tool")?.clone(),
+            None => self.halo_settings().into_iter().find(|s| s.id == setting).ok_or("This setting is not used by the selected tool")?,
         };
         let before = match self.bubble_state.ring {
             Some(ring) if phase != ContactPhase::Down => ring.before,
@@ -1481,10 +1483,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn ring_menu(&self, brush: u32) -> Option<Vec<ContextMenuItem>> {
         let snapshot = self.tools.brush(tools::preset(brush).ok()?);
         let controls = tool_settings::controls(brush, &snapshot, self.localization());
-        let shown = self.ring_ids(brush, &snapshot, &controls);
+        let applicable = tool_settings::applicable(brush, &snapshot, self.localization());
+        let shown: Vec<_> = self.ring_settings(brush, &snapshot, &controls, |id| tool_settings::shown(&applicable, id).cloned()).into_iter().map(|c| c.id).collect();
         let count = self.saved_ring(brush).map_or(shown.len(), |saved| saved.len());
-        let rows = controls
+        let rows = applicable
             .iter()
+            .filter(|c| shown.contains(&c.id) || tool_settings::shown(&controls, c.id).is_some())
             .map(|c| {
                 let on = shown.contains(&c.id);
                 let mut item = ContextMenuItem::command(

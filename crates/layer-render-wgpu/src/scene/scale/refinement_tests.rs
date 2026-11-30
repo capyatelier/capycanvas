@@ -58,64 +58,6 @@ fn display_level_updates_and_dirty_regions_batch_compute_passes() {
 }
 
 #[test]
-fn first_watercolor_contact_on_empty_layer_batches_source_reduction() {
-    use layer_engine::{CanvasEngine, PenPhase, SampleFlags, ViewTransform, input_queue};
-    let mut doc = document_at([2048; 2]);
-    let ink = paint_occurrence(&mut doc, "ink", None);
-    insert_occurrence(&mut doc, ink, 0);
-    doc.working.occurrence = Some(ink);
-    doc.working.target = Some(source_at(&doc, 0));
-    let mut view = crate::test_support::view([256; 2]);
-    view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
-    let (mut input, consumer) = input_queue(64);
-    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-    let mut engine = CanvasEngine::new(renderer, doc, consumer, view,
-        ViewTransform { revision: 0, surface_to_document: [8., 0., 0., 8., 0., 0.] }).unwrap();
-    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
-    brush.diameter = 50.;
-    let mut required=crate::compile::Needs::default();
-    let style=layer_render::DabStyle::for_brush(&brush,layer_core::StrokeTool::Brush);
-    for preview in [false,true] {required.style(engine.backend(),&style,crate::dry_material::Reach::of(&brush),false,preview);}
-    pollster::block_on(required.prepare(&engine.backend().compilation)).unwrap();
-    engine.set_brush(brush).unwrap();
-    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
-        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
-        loop {
-            engine.render_frame().unwrap();
-            engine.backend_mut().wait_idle().unwrap();
-            if !engine.has_pending_input() && !engine.has_pending_document_edits() && engine.backend().next_frame()!=layer_render::FrameDemand::Work { break; }
-            assert!(std::time::Instant::now() < deadline);
-        }
-    };
-    settle(&mut engine);
-    let original = display_pixels(engine.backend());
-    for contact in 0..2 {
-        let before = [engine.backend().metrics.dabs, engine.backend().metrics.command_passes];
-        input.push(crate::test_support::pen(contact * 2 + 1, PenPhase::Down, [96.; 2], SampleFlags::PRIMARY)).unwrap();
-        engine.render_frame().unwrap();
-        engine.backend_mut().wait_idle().unwrap();
-        let metrics = &engine.backend().metrics;
-        assert!(metrics.dabs > before[0]);
-        let passes = metrics.command_passes - before[1];
-        assert!(passes <= 64, "first watercolor contact {contact} must batch cold source pages: {passes} passes");
-        let painted = display_pixels(engine.backend());
-        assert_ne!(painted, original);
-        assert_eq!(painted.last(), original.last(), "distant photo pixels stay unchanged");
-        input.push(crate::test_support::pen(contact * 2 + 2, PenPhase::Up, [96.; 2], SampleFlags::PRIMARY)).unwrap();
-        settle(&mut engine);
-        let mut exact = WgpuRasterizer::new_native_headless(engine.document().composition().color).unwrap();
-        exact.test.reference = true;
-        submit_published(&mut exact, packet(engine.document().scene(), [2048; 2]));
-        let expected = pixels(&exact, crate::test_support::document_texture(&exact));
-        let error = quality(&display_pixels(engine.backend()), &expected, engine.backend().scale_display.as_ref().unwrap().plan, engine.backend().scale_display.as_ref().unwrap().texture().format());
-        assert!(error[2] < 2e-5, "committed watercolor: {error:?}");
-        engine.undo().unwrap();
-        settle(&mut engine);
-        assert!(crate::test_support::max_error(&display_pixels(engine.backend()), &original) < 2e-5);
-    }
-}
-
-#[test]
 fn strokes_and_replays_repair_only_touched_pages() {
     use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase,
         SampleFlags, ViewTransform, input_queue};
@@ -829,46 +771,6 @@ fn native_filter_windows_share_display_storage_and_preserve_halos_during_navigat
             if camera.replace(frame.view) == Some(frame.view) {
                 assert!(visible_pixels(&r, frame.view) == published, "{context}: exact refinement changed the picture the opacity change had published");
             }
-            assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-        }
-    }
-}
-
-#[test]
-fn watercolor_uses_the_display_graph_across_preview_commit_and_zoom() {
-    for space in layer_core::BlendSpace::ALL {
-        let doc = document();
-        let extent = doc.composition().size;
-        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        let mut exact = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        exact.test.reference = true;
-        let mut frame = packet(doc.scene(), extent);
-        frame.blend_space = space;
-        frame.composite_all = false;
-        frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
-        for renderer in [&mut r, &mut exact] { crate::test_support::submit_published(renderer, frame); }
-        for (step, kind) in [DabBatchKind::Persistent, DabBatchKind::Preview, DabBatchKind::Persistent].into_iter().enumerate() {
-            let mut dab = crate::tests::test_dab([252. + step as f32 * 20., 128.], [0.2, 0.3, 0.8, 0.8], 0.8);
-            dab.radii = [90.; 2];
-            dab.material = [0.5, 0.8, 1., 0.8];
-            let mut batch = dab_batch(source_at(&doc, 0), crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash), dab.bounds());
-            batch.kind = kind;
-            batch.stroke_start = step == 0;
-            batch.stroke_end = step == 2;
-            let stroke = FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame };
-            for renderer in [&mut r, &mut exact] { crate::test_support::submit_published(renderer, stroke); }
-            assert!(r.paint_layers[0].watercolor.is_some());
-            assert!(r.scale_display.is_some(), "watercolor stays in the common display cache");
-            let error = quality(&display_pixels(&r), &pixels(&exact, crate::test_support::document_texture(&exact)), r.scale_display.as_ref().unwrap().plan, r.scale_display.as_ref().unwrap().texture().format());
-            assert!(error[0] < 0.002 && error[1] < 0.015, "watercolor {space:?} {kind:?}: {error:?}");
-            if kind == DabBatchKind::Preview {
-                for renderer in [&mut r, &mut exact] { crate::test_support::submit_published(renderer, frame); }
-            }
-            assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
-        }
-        for zoom in [1., 0.5, 0.125] {
-            frame.view.document_to_surface = [zoom, 0., 0., zoom, 0., 0.];
-            for renderer in [&mut r, &mut exact] { crate::test_support::submit_published(renderer, frame); }
             assert_settled(&mut r, frame, &pixels(&exact, crate::test_support::document_texture(&exact)));
         }
     }

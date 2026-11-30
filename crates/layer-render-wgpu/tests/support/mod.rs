@@ -10,6 +10,7 @@ use layer_render::ViewState;
 use layer_render_wgpu::WgpuRasterizer;
 
 pub(crate) mod dry_fixture;
+pub(crate) mod wet_fixture;
 
 pub type Engine = CanvasEngine<WgpuRasterizer>;
 pub const SIZE: [u32; 2] = [384, 256];

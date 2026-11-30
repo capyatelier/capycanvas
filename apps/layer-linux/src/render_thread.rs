@@ -393,7 +393,11 @@ struct Frame {
 #[derive(Default)]
 struct PendingRasters(Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>);
 impl Drop for PendingRasters {
-    fn drop(&mut self) { self.fail("GPU worker stopped before raster capture", |_| true); }
+    fn drop(&mut self) {
+        for (raster, _) in self.0.drain(..).filter(|(raster, _)| raster.try_data().is_none()) {
+            let _ = raster.fail(layer_core::raster::RasterFailure::Stopped("GPU worker stopped before raster capture".into()));
+        }
+    }
 }
 impl PendingRasters {
     fn fail(&mut self, cause: &str, owned: impl Fn(layer_core::StrokeId) -> bool) {
@@ -583,6 +587,7 @@ enum Command {
     MovingPixels(Option<(SourceTarget, layer_core::Selection)>),
     Retouch(Option<layer_render::RetouchPreparation>),
     Liquify(Option<SourceTarget>),
+    EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     Regions(Option<layer_render::RegionPreparation>),
     RetireStrokeSources,
     Startup(
@@ -648,6 +653,7 @@ struct FrameReport {
     paper_drawn: std::sync::atomic::AtomicU64,
     showing_drawing: AtomicBool,
     showing_navigator: AtomicBool,
+    wet: std::sync::Mutex<layer_render::WetStatus>,
 }
 #[derive(Clone, Copy)]
 struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, steps: bool }
@@ -1320,6 +1326,16 @@ impl Drop for RenderWorker {
     }
 }
 impl CanvasRenderer for RenderWorker {
+    fn wet_status(&mut self) -> layer_render::WetStatus {
+        let mut status = self.report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        layer_render::WetStatus {
+            wet: status.wet.clone(), dropped: std::mem::take(&mut status.dropped), quiet: std::mem::take(&mut status.quiet),
+            unowned: std::mem::take(&mut status.unowned),
+        }
+    }
+    fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) {
+        let _ = self.send(Command::EndWash(target, pending));
+    }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
     fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
@@ -2270,6 +2286,7 @@ impl Worker {
                 Command::MovingPixels(pixels) => self.renderer.prepare_moving_pixels(pixels),
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
                 Command::Liquify(target) => self.renderer.prepare_liquify(target),
+                Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
                 Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
                 Command::Startup(generation, inputs) => {
@@ -2563,6 +2580,15 @@ impl Worker {
         if let Some(stroke) = self.renderer.take_retouch_miss() {
             report.retouch_miss.store(stroke.0, Ordering::Release);
         }
+        let layer_render::WetStatus { wet, dropped, quiet, unowned } = self.renderer.wet_status();
+        let mut status = report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = status.wet != wet || !dropped.is_empty() || !quiet.is_empty() || !unowned.is_empty();
+        status.wet = wet;
+        status.dropped.extend(dropped);
+        status.quiet.extend(quiet);
+        status.unowned.extend(unowned);
+        drop(status);
+        if changed { wake_canvas(&self.area, &self.presented_chrome); }
         if let Some(state) = &self.overlays && let Some(overlay) = &state.paper
             && self.renderer.paper_overlay_ready(&overlay.paper) {
             report.paper_drawn.store(state.paper_generation, Ordering::Release);

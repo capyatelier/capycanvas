@@ -93,7 +93,10 @@ after `prepare_document_switch` is held until the returned `DocumentSwitch` is
 dropped, then drawn into the drawing active then, or dropped if that drawing
 is still suspended. `hold_document_switch` opens the same hold before the
 drawing can switch, so a selection that waits for document work keeps the
-contacts that follow it. Hosts forward
+contacts that follow it. A host waiting to park calls `prepare_parking`,
+which renews a stale Watercolor capture and returns a failed one once. After
+`request_session_close`, hosts write the quit checkpoint only once
+`capture_waiting` is false. Hosts forward
 Undo and Redo without waiting for raster capture themselves.
 An accepted ready raster replacement updates any queued history restore for its
 target. Pending raster operations retain the earlier revision they need to replay.

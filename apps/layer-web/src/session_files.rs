@@ -58,6 +58,14 @@ impl WebApp {
     pub fn session_current(&self,id:u64)->Result<bool,JsValue> {
         Ok(self.stores.is_current(id,&self.document_session(id)?.session_stamp()))
     }
+    pub fn session_durable(&self,id:u64)->Result<bool,JsValue> {
+        let session=self.document_session(id)?;
+        Ok(session.recovery_settled()&&self.stores.is_current(id,&session.session_stamp()))
+    }
+    pub fn session_wet(&self,id:u64)->Result<bool,JsValue> {
+        let session=self.document_session(id)?;
+        Ok(session.session_stamp().wet||session.capture_waiting())
+    }
     pub fn finish_session_package(&self,id:u64)->Result<js_sys::Promise,JsValue> {
         let reply=self.stores.finish_package(id).map_err(js)?;
         Ok(future_to_promise(async move {reply.await.map_err(js)?;Ok(JsValue::UNDEFINED)}))

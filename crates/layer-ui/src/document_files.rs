@@ -6,7 +6,7 @@ use layer_core::{Document, authored::{ArtworkCapture, CaptureCheckpoint, Occurre
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileFailure { InvalidLocation, EditedLocation, Busy, UnknownRequest, SaveNotCaptured, NotExportRequest, InvalidSaveRequest, RespondClose, NoSavedSnapshot, NotCloseRequest, SelectionCapture, CanvasOperation }
 impl FileFailure {
-    fn message(self, localization: &Localizer) -> String {
+    pub(super) fn message(self, localization: &Localizer) -> String {
         localization.text(match self {
             Self::InvalidLocation => MessageId::DOCUMENTS_ERROR_INVALID_LOCATION,
             Self::EditedLocation => MessageId::DOCUMENTS_ERROR_EDITED_LOCATION,
@@ -74,7 +74,7 @@ impl DocumentHostErrorCopy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocumentHostError {
-    NewWindowUnavailable, DrawingTabsUnavailable, ChooseDeviceFile, ChooseFilename, ProjectWriterFailed, NoDrawingToOpen, LookupImportFailed,
+    NewWindowUnavailable, DrawingTabsUnavailable, ChooseDeviceFile, ChooseFilename, ProjectWriterFailed, NoDrawingToOpen, LookupImportFailed, CanvasStopped,
 }
 impl DocumentHostError {
     pub fn message(self, localization: &Localizer) -> String {
@@ -86,6 +86,7 @@ impl DocumentHostError {
             Self::ProjectWriterFailed => MessageId::DOCUMENTS_ERROR_PROJECT_WRITER,
             Self::NoDrawingToOpen => MessageId::DOCUMENTS_ERROR_NO_DRAWING,
             Self::LookupImportFailed => MessageId::RESOURCES_LOOKUP_FAILED,
+            Self::CanvasStopped => MessageId::COMMON_CANVAS_STOPPED,
         }).to_string()
     }
 }
@@ -302,10 +303,93 @@ enum DocumentRequestCopy {
     Close(Option<String>),
 }
 
+pub(super) const EXACT_JSON_INTEGER: u64 = (1 << 53) - 1;
+
+fn rasters_content<'a>(rasters: impl Iterator<Item = (PortableId, &'a layer_core::raster::RasterRevision)>) -> Option<u64> {
+    let mut rasters: Vec<_> = rasters.map(|(id, raster)| Some((id, raster.content_fingerprint()?))).collect::<Option<_>>()?;
+    rasters.sort_unstable();
+    let hash = rasters.iter().flat_map(|(id, content)| id.bytes().into_iter().chain(content.to_le_bytes()))
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    Some((hash & EXACT_JSON_INTEGER).max(1))
+}
+
+#[derive(Default)]
+enum SavedState {
+    #[default]
+    Legacy,
+    Unknown,
+    Content(u64),
+    Roots(Vec<(PortableId, layer_core::raster::RasterRevision)>),
+}
+
+#[derive(Default)]
+pub(super) struct SavedRasters {
+    state: SavedState,
+    checked: Option<(u64, bool)>,
+}
+impl SavedRasters {
+    pub(super) fn of(artwork: &layer_core::authored::Artwork) -> Self {
+        let state = match rasters_content(artwork.paint.iter().map(|(_, id, source)| (id, &source.raster))) {
+            Some(content) => SavedState::Content(content),
+            None => SavedState::Roots(artwork.paint.iter().map(|(_, id, source)| (id, source.raster.clone())).collect()),
+        };
+        Self { state, checked: None }
+    }
+    pub(super) fn restored(persisted: Option<u64>, document: &Document, saved_checkpoint: u64, checkpoint: u64) -> Self {
+        match persisted {
+            None if checkpoint == saved_checkpoint => Self::of(&document.artwork),
+            None | Some(0) => Self { state: SavedState::Unknown, ..Default::default() },
+            Some(content) => Self { state: SavedState::Content(content), ..Default::default() },
+        }
+    }
+    pub(super) fn persisted(&self) -> Option<u64> {
+        match &self.state {
+            SavedState::Legacy => None,
+            SavedState::Unknown => Some(0),
+            SavedState::Content(content) => Some(*content),
+            SavedState::Roots(roots) => Some(rasters_content(roots.iter().map(|(id, raster)| (*id, raster))).unwrap_or(0)),
+        }
+    }
+    fn settle(&mut self) {
+        let SavedState::Roots(roots) = &self.state else { return };
+        if let Some(content) = rasters_content(roots.iter().map(|(id, raster)| (*id, raster))) {
+            self.state = SavedState::Content(content);
+            self.checked = None;
+        }
+    }
+    fn changed(&mut self, document: &Document) -> bool {
+        self.settle();
+        if let Some((revision, changed)) = self.checked && revision == document.revision { return changed; }
+        let paint = || document.artwork.paint.iter();
+        let changed = match &self.state {
+            SavedState::Legacy => false,
+            SavedState::Unknown => true,
+            SavedState::Roots(roots) => !paint().map(|(_, id, source)| (id, source.raster.identity())).eq(roots.iter().map(|(id, raster)| (*id, raster.identity()))),
+            SavedState::Content(content) => {
+                let Some(current) = rasters_content(paint().map(|(_, id, source)| (id, &source.raster))) else { return true };
+                current != *content
+            }
+        };
+        self.checked = Some((document.revision, changed));
+        changed
+    }
+}
+
+struct FileBoundary {
+    id: u32,
+    request: DocumentRequest,
+    capture: layer_engine::WetCapture,
+}
+
 #[derive(Default)]
 pub(super) struct DocumentFiles {
     pub(super) startup: bool,
     pub(super) saved_checkpoint: u64,
+    pub(super) saved_rasters: SavedRasters,
+    captured_rasters: Option<SavedRasters>,
+    boundary: Option<FileBoundary>,
+    pinned: Option<(u32, ArtworkCapture)>,
+    closing_save: bool,
     pub(super) unpublished: bool,
     pub(super) destination: Option<super::session_recovery::DestinationFingerprint>,
     pub(super) check_destination: bool,
@@ -324,10 +408,11 @@ pub(super) struct DocumentFiles {
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,unpublished,destination,last_export,pending_export:_,export_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
-            unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export)}
+            unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
+            saved_rasters:saved_rasters.persisted()}
     }
 }
 
@@ -464,11 +549,50 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn refresh_file_state(&mut self) {
         self.state.document_file.revision = self.engine.document().revision;
-        self.state.document_file.modified = self.files.unpublished
+        self.state.document_file.modified = self.files_modified();
+        self.state.document_file.busy = self.files.pending.is_some();
+    }
+    fn files_modified(&mut self) -> bool {
+        self.files.unpublished
             || self.input_pending
             || self.engine.has_active_stroke()
-            || self.engine.checkpoint() != self.files.saved_checkpoint;
-        self.state.document_file.busy = self.files.pending.is_some();
+            || self.engine.checkpoint() != self.files.saved_checkpoint
+            || self.files.saved_rasters.changed(self.engine.document())
+    }
+    pub(super) fn refresh_flowing_wet(&mut self) -> Result<(), String> {
+        let held = self.files.close_after || self.state.document_file.close_ready || self.files.pending.is_some() || !self.deferred_edits.is_empty()
+            || self.region_tools.busy() || self.content_bounds.busy() || self.conversion_busy() || self.auto_levels.is_some() || self.targeted_curve_busy();
+        self.engine.hold_wet_refreshes(held);
+        if !held && !self.rendering_suspended && self.canvas_idle() && self.deferred_edits.is_empty() {
+            self.engine.refresh_flowing_wet(std::time::Duration::from_millis(crate::CHECKPOINT_INTERVAL_MS)).map_err(error)?;
+        }
+        Ok(())
+    }
+    pub(super) fn poll_file_boundary(&mut self) -> u32 {
+        let Some(result) = self.files.boundary.as_ref().and_then(|boundary| self.engine.take_wet_capture(boundary.capture)) else { return 0 };
+        let boundary = self.files.boundary.take().unwrap();
+        match result {
+            Ok(Some(capture)) => {
+                self.files.pinned = Some((boundary.id, capture));
+                self.queue_host_request(boundary.id, HostRequestKind::Document { request: boundary.request });
+            }
+            failed => {
+                self.files.pending = None;
+                self.files.pending_copy = None;
+                self.files.close_after = false;
+                self.files.closing_save = false;
+                match failed {
+                    Err(cause) => self.report_wet_capture_failure(cause),
+                    Ok(_) => self.set_host_error(Some(FileFailure::SaveNotCaptured.message(self.localization()))),
+                }
+            }
+        }
+        self.refresh_file_state();
+        self.refresh_commands();
+        regions::DOCUMENT | regions::COMMANDS | regions::HOST
+    }
+    pub(super) fn file_boundary_pending(&self) -> bool {
+        self.files.boundary.is_some()
     }
 
     pub fn request_file_drop(&mut self, intent: ImportIntent) -> Result<(u32, UiChange), String> {
@@ -491,6 +615,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.files.pending.is_some() {
             return Err(FileFailure::Busy.message(self.localization()));
         }
+        let capture = if !self.rendering_suspended && matches!(request, DocumentRequest::Save { .. } | DocumentRequest::Export { .. }) {
+            self.engine.request_wet_capture(None, Some(self.state.document_file.epoch)).map_err(error)?
+        } else { None };
         let pending_copy = if self.state.document_file.location.is_none() && self.state.document_file.unsaved_name.is_none() {
             match &request {
                 DocumentRequest::Save { .. } => Some(DocumentRequestCopy::Filename("capy")),
@@ -498,7 +625,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => None,
             }
         } else { None };
-        self.queue_host_request(id, HostRequestKind::Document { request });
+        match capture {
+            Some(capture) => self.files.boundary = Some(FileBoundary { id, request, capture }),
+            None => self.queue_host_request(id, HostRequestKind::Document { request }),
+        }
         self.files.pending_copy = pending_copy;
         self.set_host_error(None);
         self.files.pending = Some((id, None));
@@ -554,6 +684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     /// A cancelled application termination can keep an already approved window.
     pub fn reset_document_close(&mut self) {
+        self.finish_closing_capture();
         self.state.document_file.close_ready = false;
         self.files.close_after = false;
         self.files.replace_after = None;
@@ -609,8 +740,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !matches!(self.document_request(id)?, DocumentRequest::Export { owner, epoch, .. } if *owner == self.engine.document().owner && *epoch == self.state.document_file.epoch) {
             return Err(FileFailure::NotExportRequest.message(self.localization()));
         }
-        self.require_document_idle()?;
-        let capture = self.capture_artwork()?;
+        let capture = match self.files.pinned.as_ref().filter(|(pinned, _)| *pinned == id) {
+            Some((_, capture)) => capture.clone(),
+            None => { self.require_document_idle()?; self.capture_artwork()? }
+        };
         let time = capture.artwork.outputs.get(capture.artwork.default_output).expect("captured output").context.elapsed;
         Ok(DocumentExport {
             capture,
@@ -676,15 +809,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         id: u32,
         location: DocumentLocation,
     ) -> Result<ArtworkCapture, String> {
-        self.require_raster_snapshot()?;
+        let pinned = self.files.pinned.as_ref().is_some_and(|(pinned, _)| *pinned == id);
+        if !pinned { self.require_raster_snapshot()?; }
         location.validate().map_err(|error| error.message(self.localization()))?;
         if !matches!(self.document_request(id)?, DocumentRequest::Save { .. })
             || self.files.pending.as_ref().is_some_and(|p| p.1.is_some())
         {
             return Err(FileFailure::InvalidSaveRequest.message(self.localization()));
         }
-        let capture = self.capture_artwork()?;
+        let capture = match self.files.pinned.take_if(|(pinned, _)| *pinned == id) {
+            Some((_, capture)) => capture,
+            None => self.capture_artwork()?,
+        };
         self.files.pending.as_mut().unwrap().1 = Some((capture.checkpoint, location));
+        self.files.captured_rasters = Some(SavedRasters::of(&capture.artwork));
         Ok(capture)
     }
 
@@ -741,6 +879,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err(FileFailure::UnknownRequest.message(self.localization()));
         }
         let (_, snapshot) = self.files.pending.take().unwrap();
+        self.files.pinned = None;
+        let captured = self.files.captured_rasters.take();
         self.files.export_dialog=None;
         self.files.pending_copy = None;
         self.state.requests.retain(|r| r.id != id);
@@ -762,6 +902,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && let Some((checkpoint, location)) = snapshot
         {
             self.files.saved_checkpoint = checkpoint.edit_checkpoint;
+            if let Some(captured) = captured { self.files.saved_rasters = captured; }
             self.files.unpublished = false;
             self.state.document_file.location = Some(location);
             self.state.document_file.recovered = false;
@@ -770,6 +911,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.refresh_file_state();
         self.files.close_after &= success;
+        self.files.closing_save &= self.files.close_after;
         if !success {
             self.files.replace_after = None;
         }
@@ -793,7 +935,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.require_document_snapshot_idle().is_ok()
         {
             self.files.close_after = false;
-            if let Err(error) = self.request_document_close() {
+            let saved = std::mem::take(&mut self.files.closing_save);
+            if let Err(error) = self.request_close(saved) {
                 self.set_host_error(Some(error));
             }
             regions::DOCUMENT | regions::COMMANDS | regions::HOST
@@ -807,14 +950,19 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn request_document_close(&mut self) -> Result<UiChange, String> {
+        self.request_close(false)
+    }
+
+    fn request_close(&mut self, saved: bool) -> Result<UiChange, String> {
         self.require_document_snapshot_idle()?;
         if self.opening_drawing() {
             return Err(FileFailure::Busy.message(self.localization()));
         }
         self.refresh_file_state();
+        let modified = if saved { self.files_modified() } else { self.state.document_file.modified };
         if self.files.pending.is_some() {
             self.files.close_after = true;
-        } else if self.state.document_file.modified {
+        } else if modified {
             self.request_document(DocumentRequest::ConfirmClose {
                 title: {
                     let mut args = FluentArgs::new();
@@ -854,6 +1002,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CloseDecision::Save => {
                 self.request_save(false)?;
                 self.files.close_after = true;
+                self.files.closing_save = true;
             }
         }
         self.refresh_file_state();
@@ -1186,6 +1335,118 @@ mod localization_tests {
 mod capture_tests {
     use super::*;
     use crate::session::test_support::{session, invoke, Recorder};
+
+    #[test]
+    fn saving_during_a_wet_contact_saves_the_refreshed_wash_and_reads_modified_until_undo_returns_to_it() {
+        use crate::session::test_support::pen_at;
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        let target = s.engine.document().working.target.unwrap();
+        let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+        let request = |s: &UiSession<Recorder>| s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).map(|r| r.id);
+        let mut now = 0;
+        let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; s.frame(now, now).unwrap(); };
+        for (sequence, phase, point) in [(1, PenPhase::Down, [100., 100.]), (2, PenPhase::Move, [200., 200.])] {
+            pen_at(&mut s, sequence, phase, point);
+            frame(&mut s);
+        }
+        assert!(s.engine.is_wet() && s.engine.has_active_stroke());
+        let before = root(&s);
+        invoke(&mut s, CommandId::SaveDocument);
+        for _ in 0..4 { frame(&mut s); }
+        assert!(s.state.document_file.busy && request(&s).is_none(), "Save waits for the accepted Watercolor contact");
+        pen_at(&mut s, 3, PenPhase::Up, [200., 200.]);
+        pen_at(&mut s, 4, PenPhase::Down, [300., 300.]);
+        let mut stroke = before;
+        for _ in 0..60 {
+            if request(&s).is_some() { break; }
+            if root(&s) != before && stroke == before { stroke = root(&s); }
+            assert!(stroke == before || !s.engine.has_active_stroke(), "a contact on the wet layer after the request waits for its capture");
+            frame(&mut s);
+        }
+        let id = request(&s).expect("the save reaches the host after its capture");
+        let refreshed = root(&s);
+        assert!(refreshed != before && refreshed != stroke, "Save captures the wash after the contact's own capture");
+        let project = s.capture_project_save(id, DocumentLocation { uri: "file:///wet.capy".into(), name: "wet.capy".into() }).unwrap();
+        let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+        assert_eq!(project.artwork.paint.get(paint).unwrap().raster.identity(), refreshed, "the file holds the pinned refresh");
+        frame(&mut s);
+        assert!(s.engine.has_active_stroke(), "the waiting contact starts once the capture is pinned");
+        pen_at(&mut s, 5, PenPhase::Up, [300., 300.]);
+        for _ in 0..30 { frame(&mut s); }
+        s.complete_document_request(id, Ok(true)).unwrap();
+        assert!(s.state.document_file.modified, "the later contact is newer than the saved capture");
+        invoke(&mut s, CommandId::Undo);
+        for _ in 0..6 { frame(&mut s); }
+        assert_eq!((root(&s), s.engine.checkpoint()), (refreshed, s.files.saved_checkpoint), "Undo of the later contact returns to the saved capture");
+        assert!(!s.engine.is_wet() && !s.state.document_file.modified, "the handed-over layer shows exactly the saved capture");
+        invoke(&mut s, CommandId::Redo);
+        for _ in 0..3 { frame(&mut s); }
+        assert!(s.engine.checkpoint() != s.files.saved_checkpoint && s.state.document_file.modified, "Redo of the later contact reads as modified");
+    }
+
+    #[test]
+    fn saving_waits_for_watercolor_input_queued_before_it() {
+        use crate::session::test_support::pen_at;
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        let target = s.engine.document().working.target.unwrap();
+        let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+        let request = |s: &UiSession<Recorder>| s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).map(|r| r.id);
+        let mut now = 0;
+        let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; s.frame(now, now).unwrap(); };
+        frame(&mut s);
+        let empty = root(&s);
+        pen_at(&mut s, 1, PenPhase::Down, [100., 100.]);
+        pen_at(&mut s, 2, PenPhase::Move, [200., 200.]);
+        invoke(&mut s, CommandId::SaveDocument);
+        assert!(request(&s).is_none(), "Save waits for the Watercolor input queued before it");
+        pen_at(&mut s, 3, PenPhase::Up, [200., 200.]);
+        for _ in 0..60 { if request(&s).is_some() { break; } frame(&mut s); }
+        let id = request(&s).expect("the save reaches the host after its capture");
+        let project = s.capture_project_save(id, DocumentLocation { uri: "file:///queued.capy".into(), name: "queued.capy".into() }).unwrap();
+        let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+        let saved = project.artwork.paint.get(paint).unwrap().raster.identity();
+        assert!(saved != empty && saved == root(&s), "the file holds the queued wash");
+        assert_eq!(project.checkpoint.edit_checkpoint, s.engine.checkpoint());
+        s.complete_document_request(id, Ok(true)).unwrap();
+        assert_eq!(s.files.saved_checkpoint, s.engine.checkpoint());
+    }
+
+    #[test]
+    fn a_saved_wash_reads_modified_once_its_layer_changes_after_the_save() {
+        use crate::session::test_support::pen_at;
+        for frozen in [false, true] {
+            let mut s = session(Platform::Gtk);
+            s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+            let target = s.engine.document().working.target.unwrap();
+            let request = |s: &UiSession<Recorder>| s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).map(|r| r.id);
+            let mut now = 0;
+            let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; s.frame(now, now).unwrap(); };
+            for (sequence, phase, point) in [(1, PenPhase::Down, [100., 100.]), (2, PenPhase::Move, [200., 200.]), (3, PenPhase::Up, [200., 200.])] {
+                pen_at(&mut s, sequence, phase, point);
+                frame(&mut s);
+            }
+            for _ in 0..30 { frame(&mut s); }
+            if frozen { s.renderer_mut().wet.quiet.push((target, 1)); }
+            for _ in 0..3 { frame(&mut s); }
+            let save = |s: &mut UiSession<Recorder>, frame: &mut dyn FnMut(&mut UiSession<Recorder>)| {
+                invoke(s, CommandId::SaveDocument);
+                for _ in 0..30 { if request(s).is_some() { break; } frame(s); }
+                let id = request(s).expect("the save reaches the host after its capture");
+                s.capture_project_save(id, DocumentLocation { uri: "file:///flow.capy".into(), name: "flow.capy".into() }).unwrap();
+                s.complete_document_request(id, Ok(true)).unwrap();
+            };
+            save(&mut s, &mut frame);
+            assert!(!s.state.document_file.modified, "a saved wash with no paint accepted after its capture is not modified");
+            if frozen { continue; }
+            s.renderer_mut().wet.quiet.push((target, 1));
+            for _ in 0..3 { frame(&mut s); }
+            assert!(!s.engine.is_wet() && s.state.document_file.modified, "the ended wash differs from the saved capture");
+            save(&mut s, &mut frame);
+            assert!(!s.state.document_file.modified, "a save after the wash ended holds what the layer shows");
+        }
+    }
 
     #[test]
     fn failed_renderer_source_only_save_acknowledges_the_durable_capture() {

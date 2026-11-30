@@ -43,13 +43,13 @@ impl CommitPage {
         }
     }
     fn read(&self,receipt:Option<&submission::Submission>)->Option<resident::Read<'_,PageSurface>> {
-        match self {Self::Color {page,version,..}=>page.active().read(version,receipt),Self::Wetness {page,version,..}=>page.active().read(version,receipt)}
+        match self {Self::Color {page,version,..}=>page.active().read(version,receipt),Self::Wetness {page,version,..}=>page.surface.read(version,receipt)}
     }
     fn preparation_bytes(&self,known:&mut RetainedTextures)->u64 {
         let account=|page:&resident::Resident<PageSurface>,known:&mut RetainedTextures|if page.account_texture(known) {page.storage_bytes()}else {0};
         match self {
             Self::Color {page,..}=>account(&page.primary,known)+page.secondary.as_ref().map_or(0,|page|account(page,known)),
-            Self::Wetness {page,..}=>account(&page.primary,known)+account(&page.secondary,known),
+            Self::Wetness {page,..}=>account(&page.surface,known),
         }
     }
 }
@@ -90,7 +90,7 @@ impl PreparedTransformCommit {
             let layer=r.paint_layers.iter_mut().find(|layer|layer.id==target).ok_or(GpuRasterError::Invariant("prepared adopt state is inconsistent"))?;
             match page {
                 CommitPage::Color {mut page,..}=>{page.derived=None;page.stroke_start=None;layer.pages.retain(|page|page.coordinate!=coordinate);layer.pages.push(page);}
-                CommitPage::Wetness {mut page,..}=>{page.derived=None;page.pending=None;layer.watercolor_wetness_pages.retain(|page|page.coordinate!=coordinate);layer.watercolor_wetness_pages.push(page);}
+                CommitPage::Wetness {page,..}=>{layer.watercolor_wetness_pages.retain(|page|page.coordinate!=coordinate);layer.watercolor_wetness_pages.push(page);}
             }
         }
         Ok(self.requests.into_iter().map(|(target,index,_)|(target,index)).collect())
@@ -215,8 +215,7 @@ impl PaintTransforms {
     pub fn require_frame(&self, r: &WgpuRasterizer, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>, required: &mut compile::Needs) {
         let mut require = |target: SourceTarget, transform: &layer_core::ImageTransform, taps| {
             let state = &self.0[0];
-            let wet = packet.dab_batches.iter().any(|batch|batch.target==target && batch.style.execution==BrushExecution::Watercolor)
-                    || r.paint_layers.iter().any(|layer| layer.id == target && !layer.watercolor_wetness_pages.is_empty())
+            let wet = r.paint_layers.iter().any(|layer| layer.id == target && !layer.watercolor_wetness_pages.is_empty())
                     || r.native_backing(target).is_some_and(|data| data.has_plane(layer_core::raster::RasterPlane::WatercolorWetness))
                     || packet.scene.raster(target).and_then(|raster| raster.try_data()).and_then(Result::ok).is_some_and(|data| data.has_plane(layer_core::raster::RasterPlane::WatercolorWetness));
             state.extend_pipelines(target,transform,taps,wet,required);
@@ -299,7 +298,7 @@ impl PaintTransforms {
         let mut result=PreparedTransformCommit {owner:packet.scene.owner(),revision:packet.scene.revision(),extent:packet.document_extent,
             colour:r.document_color(),requests:Vec::new(),sources:Vec::new(),pages:Vec::new()};
         for (state,(target,index)) in states.into_iter().zip(matches) {
-            let Some(capture)=state.capture.as_ref() else {return Ok(None)};
+            let Some(capture)=state.capture.as_ref().filter(|_|r.wet.target(target).is_none_or(|wet|wet.ended)) else {return Ok(None)};
             if !capture.matches_context(packet.scene) {return Ok(None);}
             let current=r.current_raster_versions(target)?;
             if [RasterPlane::Color,RasterPlane::WatercolorWetness].into_iter().any(|plane|capture.matches_source(plane,&current)!=Some(true)) {return Ok(None);}
@@ -320,10 +319,8 @@ impl PaintTransforms {
                             primary_needs_clear:page.primary_needs_clear,stroke_start:None,derived:None}});
                     } else {
                         let Some(page)=layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate) else {return Ok(None)};
-                        if page.active().read(&version,None).is_none() {return Ok(None);}
-                        result.pages.push(CommitPage::Wetness {target,version,page:WatercolorWetnessPage {coordinate,primary:page.primary.shared_storage(),
-                            secondary:page.secondary.shared_storage(),active_secondary:page.active_secondary,primary_needs_clear:page.primary_needs_clear,
-                            secondary_needs_clear:page.secondary_needs_clear,pending:None,derived:None}});
+                        if page.surface.read(&version,None).is_none() {return Ok(None);}
+                        result.pages.push(CommitPage::Wetness {target,version,page:WatercolorWetnessPage {coordinate,surface:page.surface.shared_storage(),needs_clear:page.needs_clear}});
                     }
                 }
             }
@@ -942,7 +939,7 @@ impl PreviewPages {
             .iter()
             .map(|p| p.primary.storage_bytes() + p.secondary.as_ref().map_or(0, |surface|surface.storage_bytes()))
             .sum::<u64>()
-            + self.watercolor.iter().map(|p| p.primary.storage_bytes() + p.secondary.storage_bytes()).sum::<u64>()
+            + self.watercolor.iter().map(|p| p.surface.storage_bytes()).sum::<u64>()
             + self.masks.iter().map(layer_masks::MaskPage::storage_bytes).sum::<u64>()
     }
 }
@@ -1443,16 +1440,14 @@ impl ImageTransformState {
             if self.sources[1].is_some() && support[1].iter().any(|bounds|!bounds.page_local(coordinate).is_empty())
                 && !r.paint_layers[index].watercolor_wetness_pages.iter().any(|page|page.coordinate==coordinate) {
                 let mut page=self.spares.watercolor.pop().unwrap_or_else(||WatercolorWetnessPage {coordinate,
-                    primary:resident::Resident::unwritten(r.create_scalar_page_surface(&r.raster_tiers.paint,"transformed watercolor wetness A")),
-                    secondary:resident::Resident::unwritten(r.create_scalar_page_surface(&r.raster_tiers.paint,"transformed watercolor wetness B")),
-                    active_secondary:false,primary_needs_clear:false,secondary_needs_clear:true,pending:None,derived:None});
-                page.coordinate=coordinate;page.active_secondary=false;page.pending=None;page.derived=None;
+                    surface:resident::Resident::unwritten(r.create_scalar_page_surface(&r.raster_tiers.paint,"transformed watercolor wetness")),needs_clear:false});
+                page.coordinate=coordinate;
                 if !full[1].contains(&coordinate) {
                     let version:layer_core::raster::ContentVersion=layer_core::raster::ContentName::fresh().into();
-                    let write=page.primary.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
+                    let write=page.surface.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
                     write.value().clear(&r.zero_pages,encoder);write.publish(&version);cleared[1].insert(coordinate,version);
                 }
-                page.primary_needs_clear=false;r.paint_layers[index].watercolor_wetness_pages.push(page);
+                page.needs_clear=false;r.paint_layers[index].watercolor_wetness_pages.push(page);
             }
         }
         for (channel,ChannelPlan {pages,windows:planned}) in channels.into_iter().enumerate() {
@@ -1479,7 +1474,7 @@ impl ImageTransformState {
                 };
                 if matches!(scope,TransformWrite::Restore(_)) && name.matches(input.version())!=Some(true) {return Err(GpuRasterError::Invariant("prepared draw source state is inconsistent"));}
                 let surface=if channel==0 {r.paint_layers[index].pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap().active_mut()}
-                    else {let page=r.paint_layers[index].watercolor_wetness_pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap();page.surface_mut(page.active_secondary)};
+                    else {&mut r.paint_layers[index].watercolor_wetness_pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap().surface};
                 let write=if full.contains(&coordinate) {surface.overwrite(&receipt)}else {surface.revise(&existing,&receipt)}.ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
                 let texture=write.value().texture.clone();let encoding=write.encoded(name);
                 self.capture_destination(r,encoder,channel,coordinate,&texture)?;
@@ -1499,7 +1494,6 @@ impl ImageTransformState {
                     r.record_raster_write(layer,surface.read(written.version(),Some(written.submission())).ok_or(GpuRasterError::Invariant("accepted input is not readable"))?.replace(&output.input,written.submission()))?;
                 }
                 if channel==0 {r.paint_layers[index].pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap().derived=None;}
-                else {let page=r.paint_layers[index].watercolor_wetness_pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap();page.derived=None;page.pending=None;}
             }
         }
         // The next stroke establishes fresh stroke-scoped accumulation. Keep
@@ -2433,7 +2427,7 @@ fn destination(r:&WgpuRasterizer,id:SourceTarget,channel:usize,mask:bool,coordin
     if mask {return None;}
     let layer=r.paint_layers.iter().find(|layer|layer.id==id)?;
     match channel {0=>Some(layer.pages.iter().find(|page|page.coordinate==coordinate)?.active()),
-        _=>Some(layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)?.active())}
+        _=>Some(&layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)?.surface)}
 }
 
 type TexturePages = [Vec<([u32; 2], snapshot::SnapshotPage)>; 2];
@@ -2459,10 +2453,10 @@ fn source_pages(
             result[0].extend(layer.pages.iter().filter(|p|unchanged(p.coordinate,RasterPlane::Color))
                 .map(|p|capture(p.coordinate,RasterPlane::Color,p.active(),Some(data))).collect::<Result<Vec<_>,_>>()?);
             result[1].extend(layer.watercolor_wetness_pages.iter().filter(|p|unchanged(p.coordinate,RasterPlane::WatercolorWetness))
-                .map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,p.active(),Some(data))).collect::<Result<Vec<_>,_>>()?);
+                .map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,&p.surface,Some(data))).collect::<Result<Vec<_>,_>>()?);
         }
         result[0].extend(pages.colors.iter().map(|p|capture(p.coordinate,RasterPlane::Color,p.active(),Some(data))).collect::<Result<Vec<_>,_>>()?);
-        result[1].extend(pages.wetness.iter().map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,p.active(),Some(data))).collect::<Result<Vec<_>,_>>()?);
+        result[1].extend(pages.wetness.iter().map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,&p.surface,Some(data))).collect::<Result<Vec<_>,_>>()?);
         return Ok((None,result.map(|pages|pages.into_iter().collect())));
     }
     if let Some(mask) = r.layer_masks.definitions.get(&id) {
@@ -2496,7 +2490,7 @@ fn source_pages(
                 .collect::<Result<Vec<_>,_>>()?,
             l.watercolor_wetness_pages
                 .iter()
-                .map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,p.active(),None))
+                .map(|p|capture(p.coordinate,RasterPlane::WatercolorWetness,&p.surface,None))
                 .collect::<Result<Vec<_>,_>>()?,
         ],
     ))

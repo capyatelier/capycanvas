@@ -91,6 +91,12 @@ pub struct SessionDocumentState {
     pub destination: Option<DestinationFingerprint>,
     #[serde(deserialize_with="deserialize_last_export")]
     pub last_export: Option<SessionExport>,
+    #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="deserialize_saved_rasters")]
+    pub saved_rasters: Option<u64>,
+}
+fn deserialize_saved_rasters<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<u64>,D::Error> {
+    let value=serde_json::Value::deserialize(deserializer)?;
+    Ok(Some(value.as_u64().filter(|content|*content<=super::document_files::EXACT_JSON_INTEGER).unwrap_or(0)))
 }
 fn deserialize_last_export<'de,D:serde::Deserializer<'de>>(deserializer:D)->Result<Option<SessionExport>,D::Error> {
     Option::<SessionExport>::deserialize(deserializer)
@@ -121,10 +127,12 @@ pub struct SessionStamp {
     pub working_generation:u64,
     pub checkpoint:u64,
     pub state:SessionDocumentState,
+    #[serde(default)]
+    pub wet:bool,
 }
 impl SessionStamp {
     pub fn same_editor(&self,other:&Self)->bool {
-        let Self {artwork,camera_navigation:_,epoch,revision,working_generation,checkpoint,state:_}=self;
+        let Self {artwork,camera_navigation:_,epoch,revision,working_generation,checkpoint,state:_,wet:_}=self;
         *artwork==other.artwork && *epoch==other.epoch && *revision==other.revision && *working_generation==other.working_generation && *checkpoint==other.checkpoint
     }
 }
@@ -199,7 +207,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     }
     pub fn session_stamp(&self)->SessionStamp {
         SessionStamp {artwork:self.engine.document().artwork.id,camera_navigation:self.camera_navigation_revision(),epoch:self.state.document_file.epoch,revision:self.engine.document().revision,
-            working_generation:self.engine.document().working.generation,checkpoint:self.engine.checkpoint(),state:self.session_document_state()}
+            working_generation:self.engine.document().working.generation,checkpoint:self.engine.checkpoint(),state:self.session_document_state(),wet:self.engine.is_wet()}
     }
     pub fn capture_session(&self)->Result<SessionCapture,String> {
         let Self {asset_writer:_,bubble_state:_,color_history:_,zen_peek:_,pressure_calibration:_,pressure_meter_changed:_,engine,state,files:_,screen_headroom:_,histogram_captions:_,histogram:_,effect_analyses:_,
@@ -207,7 +215,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             panel_measurements:_,panel_copy:_,customization_copy:_,command_search:_,last_toolbar_context:_,frame_commands_pending:_,published_idle:_,brush_stamps:_,canvas_bar:_,notices:_,
             pen:_,pen_input:_,finger:_,input_pending:_,host_requests_changed:_,pen_contact:_,discarded_contacts:_,rendering_suspended:_,window_hidden:_,frame_clock:_,storage_activity:_,drawing_switch_pending:_,launch_finished:_,launch_revealing:_,workspace_attention:_,host_attention:_,touch:_,navigation:_,navigator_drag:_,
             effect_gesture:_,preview_target:_,paper_preview:_,papers:_,object_motion:_,property_editor:_,sdr_gesture:_,last_proof_mode:_,proof_setup_pending:_,filter_previews:_,
-            eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,deferred_edits:_,switch_contacts:_,selection_masks:_,
+            eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,deferred_edits:_,wet_waits:_,switch_contacts:_,selection_masks:_,
             canvas_size:_,image_size:_,frequency_separation:_,content_bounds:_,conversion:_,rulers:_,retouch:_,operation:_,objects:_,
             system_theme:_,system_accent:_,platform_prediction_available:_,logical_viewport:_,initial_fit:_,restored_view:_,preparation_context:_,toolbar_brushes:_,
             automatic_camera_revision:_,workspace_view_revision:_,divider_drag:_,edge_contacts:_,floating_resize:_,floating_auto_fit:_,workspace_drag:_,workspace_tab_drag:_,
@@ -216,6 +224,11 @@ impl<R:CanvasRenderer> UiSession<R> {
             cursor:_,next_request:_,layer_interaction:_,layer_preview_revisions:_,effect_catalog:_,pending_filters:_,
             tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,new_drawing_order:_,canvas_transition:_}=self;
         self.require_raster_snapshot()?;
+        match self.wet_waits.closing.map(|capture|engine.wet_capture(capture)) {
+            Some(None)=>return Err(super::document_files::FileFailure::CanvasOperation.message(self.localization())),
+            Some(Some(Err(cause)))=>return Err(self.wet_capture_failure(cause)),
+            _=>{},
+        }
         let profiles=self.files.last_export.as_ref().and_then(|last|match &last.recipe.profile.profile {layer_core::color::ColorProfile::Icc(bytes)=>Some(layer_core::color::ColorProfile::Icc(bytes.clone())),_=>None}).into_iter().collect();
         Ok(SessionCapture {editor:engine.capture_session(state.document_file.epoch).map_err(error)?,state:self.session_document_state(),profiles})
     }
@@ -225,6 +238,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         restore.editor.validate_checkpoint(restore.state.saved_checkpoint).map_err(error)?;
         let camera=restore.state.camera.restore(&self.state.camera)?;
         self.engine.restore_editor(restore.editor).map_err(error)?;
+        self.files.saved_rasters=super::document_files::SavedRasters::restored(restore.state.saved_rasters,self.engine.document(),restore.state.saved_checkpoint,self.engine.checkpoint());
         self.state.camera=camera;
         self.initial_fit=false;
         self.restored_view=Some((restore.state.camera.clone(),self.camera_navigation_revision()));
@@ -253,6 +267,8 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub fn request_session_close(&mut self)->Result<UiChange,String> {
         self.require_document_snapshot_idle()?;
         if self.files.pending.is_some() {return Err("Wait for the current file operation".into());}
+        self.finish_closing_capture();
+        if !self.rendering_suspended {self.wet_waits.closing=self.engine.request_ending_capture(None,&[]).map_err(error)?;}
         self.state.document_file.close_ready=true;
         self.refresh_commands();
         Ok(self.changed(regions::DOCUMENT|regions::COMMANDS|regions::HOST,false))
@@ -551,6 +567,28 @@ pub(crate) mod tests {
         }
         source.files.destination=None;let no_expected=restore_observed(&checkpoint(&source),Some(expected));assert!(no_expected.state.document_file.modified);
         let mut blank=session(Platform::Gtk);blank.frame(0,0).unwrap();assert!(!restore_observed(&checkpoint(&blank),None).state.document_file.modified);
+    }
+    fn restored_baseline(value:Option<serde_json::Value>)->UiSession<Recorder> {
+        let mut source=session(Platform::Gtk);source.frame(0,0).unwrap();
+        layer(&mut source,LayerAction::New{group:false,clipped:false});source.frame(1,1).unwrap();save(&mut source,true);
+        let mut restore=checkpoint(&source).load();let mut state=serde_json::to_value(&restore.state).unwrap();
+        match value {Some(value)=>state["saved_rasters"]=value,None=>{state.as_object_mut().unwrap().remove("saved_rasters");}}
+        restore.state=serde_json::from_value(state).expect("an unreadable optional baseline defaults locally");
+        let mut session=UiSession::from_project(Recorder::default(),restore.document().clone(),None,[500,400],Platform::Gtk).unwrap();
+        session.frame(0,0).unwrap();let observed=restore.state.destination.clone();session.restore_session(restore,false,observed).unwrap();session
+    }
+    #[test]
+    fn an_unreadable_raster_baseline_restores_as_modified() {
+        for value in [serde_json::json!("text"),serde_json::json!(-1),serde_json::json!({}),serde_json::json!(1u64<<53),serde_json::json!(0),serde_json::Value::Null] {
+            let session=restored_baseline(Some(value.clone()));
+            assert!(session.state.document_file.modified && session.files.saved_rasters.persisted()==Some(0),"{value} restores an unknown baseline as modified");
+        }
+    }
+    #[test]
+    fn a_missing_raster_baseline_at_the_saved_checkpoint_comes_from_the_restored_roots() {
+        let legacy=restored_baseline(None);
+        assert!(!legacy.state.document_file.modified,"a missing baseline at the saved checkpoint matches the restored roots");
+        assert!(legacy.files.saved_rasters.persisted().is_some_and(|content|content!=0),"the next recovery records that baseline");
     }
     #[test]
     fn restored_export_again_retains_recipe_target_and_saved_checkpoint() {

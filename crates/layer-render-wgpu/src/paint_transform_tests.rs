@@ -352,11 +352,7 @@ fn an_unplannable_preview_keeps_the_last_pose_without_stopping_the_canvas() {
     assert!(r.readback_srgb_rgba8().unwrap() == original, "cancel restores the layer");
 }
 
-/// Previews of each map of a selection's `source` over paint and wetness,
-/// cutting the source or keeping it, match replaying it as an operation,
-/// cancelling restores the layer, and applying the last keeps its preview.
 fn live_previews_match_replay(maps: fn(Rect) -> Vec<LayerPlacement>, keep_source: bool) {
-    use layer_core::DefaultBrushPreset::*;
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let extent = [640, 384];
@@ -364,88 +360,86 @@ fn live_previews_match_replay(maps: fn(Rect) -> Vec<LayerPlacement>, keep_source
         min: Point { x: 60., y: 60. },
         max: Point { x: 300., y: 300. },
     };
-    for preset in [GPen, WatercolorWash] {
-        let mut layer = paint_document(extent, "live transform");
-        occurrence_mut(&mut layer).offset = [5, 7];
-        let mut b = batch(target(&layer));
-        b.style = preset_style(preset);
-        b.damage = Rect {
-            min: Point { x: 70., y: 70. },
-            max: Point { x: 280., y: 280. },
+    let mut layer = paint_document(extent, "live transform");
+    occurrence_mut(&mut layer).offset = [5, 7];
+    let mut b = batch(target(&layer));
+    b.style = preset_style(layer_core::DefaultBrushPreset::GPen);
+    b.damage = Rect {
+        min: Point { x: 70., y: 70. },
+        max: Point { x: 280., y: 280. },
+    };
+    let mut d = dab([0.8, 0.1, 0.6, 0.7]);
+    d.center = Point { x: 175., y: 175. };
+    d.radii = [100.; 2];
+    d.material = [0.5, 0.8, 1., 0.8];
+    let layers = layer.scene();
+    frame(&mut r, layers, extent, &[d], &[b.clone()], true);
+    let original = r.readback_srgb_rgba8().unwrap();
+    let selection = Selection::polygon(vec![
+        Point { x: 60., y: 60. },
+        Point { x: 300., y: 60. },
+        Point { x: 300., y: 300. },
+        Point { x: 60., y: 300. },
+    ])
+    .unwrap();
+    let mut preview = layer_render::TransformPreview {
+        transaction: 1,
+        moving: false,
+        target: target(&layer),
+        selection: Some(selection.clone()),
+        transform: ImageTransform::default(),
+    };
+    for (n, map) in maps(source).into_iter().enumerate() {
+        preview.transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Linear, ..map },
+            keep_source,
+            source_from_owner: None,
+            source_base: None,
         };
-        let mut d = dab([0.8, 0.1, 0.6, 0.7]);
-        d.center = Point { x: 175., y: 175. };
-        d.radii = [100.; 2];
-        d.material = [0.5, 0.8, 1., 0.8];
-        let layers = layer.scene();
-        frame(&mut r, layers, extent, &[d], &[b.clone()], true);
-        let original = r.readback_srgb_rgba8().unwrap();
-        let selection = Selection::polygon(vec![
-            Point { x: 60., y: 60. },
-            Point { x: 300., y: 60. },
-            Point { x: 300., y: 300. },
-            Point { x: 60., y: 300. },
-        ])
-        .unwrap();
-        let mut preview = layer_render::TransformPreview {
-            transaction: 1,
-            moving: false,
-            target: target(&layer),
-            selection: Some(selection.clone()),
-            transform: ImageTransform::default(),
-        };
-        for (n, map) in maps(source).into_iter().enumerate() {
-            preview.transform = ImageTransform { placement: layer_core::LayerPlacement { interpolation: Interpolation::Linear, ..map },
-                keep_source,
-                source_from_owner: None,
-                source_base: None,
-            };
-            r.set_transform_preview(Some(&preview)).unwrap();
-            frame(&mut r, layers, extent, &[], &[], false);
-            assert_ne!(r.readback_srgb_rgba8().unwrap(), original, "{preset:?} map {n} moves pixels");
-            let mut expected = layer.clone();
-            let mut op = operation(extent, Affine::IDENTITY, Some(selection.clone()));
-            op.kind = RasterOperationKind::Transform(preview.transform.clone());
-            Arc::make_mut(&mut paint_mut(&mut expected).operations).push(op.clone());
-            let operation = DabBatch {
-                damage: op.bounds(extent),
-                ..op_batch(target(&layer), 0, &op)
-            };
-            frame(&mut reference, expected.scene(), extent, &[d], &[b.clone(), operation], true);
-            assert_eq!(
-                r.readback_srgb_rgba8().unwrap(),
-                reference.readback_srgb_rgba8().unwrap(),
-                "{preset:?} map {n}"
-            );
-        }
-        r.set_transform_preview(None).unwrap();
-        frame(&mut r, layers, extent, &[], &[], false);
-        assert_eq!(r.readback_srgb_rgba8().unwrap(), original, "{preset:?} cancel");
-        preview.transaction += 1;
         r.set_transform_preview(Some(&preview)).unwrap();
         frame(&mut r, layers, extent, &[], &[], false);
-        let before_commit = r.readback_srgb_rgba8().unwrap();
-        let captures = r.test.source_captures.get();
-        let mut op = operation(extent, Affine::IDENTITY, preview.selection.clone());
+        assert_ne!(r.readback_srgb_rgba8().unwrap(), original, "map {n} moves pixels");
+        let mut expected = layer.clone();
+        let mut op = operation(extent, Affine::IDENTITY, Some(selection.clone()));
         op.kind = RasterOperationKind::Transform(preview.transform.clone());
+        Arc::make_mut(&mut paint_mut(&mut expected).operations).push(op.clone());
         let operation = DabBatch {
             damage: op.bounds(extent),
             ..op_batch(target(&layer), 0, &op)
         };
-        Arc::make_mut(&mut paint_mut(&mut layer).operations).push(op);
-        r.set_transform_preview(None).unwrap();
-        frame(&mut r, layer.scene(), extent, &[], &[operation], false);
+        frame(&mut reference, expected.scene(), extent, &[d], &[b.clone(), operation], true);
         assert_eq!(
             r.readback_srgb_rgba8().unwrap(),
-            before_commit,
-            "{preset:?} apply must not jump"
-        );
-        assert_eq!(
-            r.test.source_captures.get(),
-            captures,
-            "apply reuses the matching preview result"
+            reference.readback_srgb_rgba8().unwrap(),
+            "map {n}"
         );
     }
+    r.set_transform_preview(None).unwrap();
+    frame(&mut r, layers, extent, &[], &[], false);
+    assert_eq!(r.readback_srgb_rgba8().unwrap(), original, "cancel");
+    preview.transaction += 1;
+    r.set_transform_preview(Some(&preview)).unwrap();
+    frame(&mut r, layers, extent, &[], &[], false);
+    let before_commit = r.readback_srgb_rgba8().unwrap();
+    let captures = r.test.source_captures.get();
+    let mut op = operation(extent, Affine::IDENTITY, preview.selection.clone());
+    op.kind = RasterOperationKind::Transform(preview.transform.clone());
+    let operation = DabBatch {
+        damage: op.bounds(extent),
+        ..op_batch(target(&layer), 0, &op)
+    };
+    Arc::make_mut(&mut paint_mut(&mut layer).operations).push(op);
+    r.set_transform_preview(None).unwrap();
+    frame(&mut r, layer.scene(), extent, &[], &[operation], false);
+    assert_eq!(
+        r.readback_srgb_rgba8().unwrap(),
+        before_commit,
+        "apply must not jump"
+    );
+    assert_eq!(
+        r.test.source_captures.get(),
+        captures,
+        "apply reuses the matching preview result"
+    );
 }
 
 #[test]

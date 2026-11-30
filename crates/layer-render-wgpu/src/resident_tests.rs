@@ -319,19 +319,6 @@ fn deferred_output_names_follow_the_encoder_that_actually_records_the_write() {
 }
 
 #[test]
-fn continuing_a_batched_channel_keeps_its_original_selected_write_authority() {
-    let mut owner=contents();let selected=owner.version(key());let submitted=receipt(SubmissionState::Submitted);
-    let mut page=Resident::unwritten(29u32);page.initialize(&submitted).unwrap().publish(&selected);
-    let encoding=receipt(SubmissionState::Encoding);let first=ContentName::fresh();let final_name=ContentName::fresh();
-    let first=page.write(&owner.intent(key()),&encoding).unwrap().publish(first);
-    assert_eq!(owner.version(key()).matches(&selected),Some(true));
-    let output=page.continue_written(&first,&encoding).unwrap().publish(final_name);
-    assert!(owner.written(output));
-    assert_eq!(owner.version(key()).matches(&final_name.into()),Some(true));
-    assert!(page.continue_written(&first,&encoding).is_none());
-}
-
-#[test]
 fn selecting_the_same_backing_still_restores_a_live_fork_before_publication() {
     let tile=layer_core::raster::RasterTile::pending(layer_core::color::DocumentColor::default().paint_descriptor());
     let neighbor=TileKey {coordinate:[1,0],..key()};
@@ -366,7 +353,6 @@ fn preview_expected_and_producer_share_write_once_captured_contact_inputs() {
     let mut original=Contents::new(Arc::new(RasterData::default()));original.configure(document.scene(),target);let input=original.intent(key());
     let ticket=declaration.ticket_for_accepted(target,RasterPlane::Color,[0;2],PreviewStage::AfterBatch(0),PreviewPass::Color,input).unwrap();
     assert_eq!(final_name.matches(ticket.version()),Some(true));
-    assert_eq!(ticket.intermediate(PreviewPass::Transport,0).version().matches(ticket.version()),Some(true));
     declaration.accept_inputs(target,RasterPlane::Color,[0;2],PreviewStage::AfterBatch(0),PreviewPass::Color,vec![contact.read(&name,Some(&producer)).unwrap().input()]).unwrap();
     let other:layer_core::raster::ContentVersion=ContentName::fresh().into();let mut conflicting=Resident::unwritten(());conflicting.initialize(&producer).unwrap().publish(&other);
     assert!(matches!(declaration.accept_inputs(target,RasterPlane::Color,[0;2],PreviewStage::AfterBatch(0),PreviewPass::Color,vec![conflicting.read(&other,Some(&producer)).unwrap().input()]),Err(crate::GpuRasterError::Effect(_))));

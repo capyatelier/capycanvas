@@ -142,6 +142,14 @@ impl ReferenceKey {
         Ok(Self {input,versions,members:members.clone(),extent,blend_space:frame.blend_space,scene:frame.scene.clone(),
             scope:SceneScope::Members(members.iter().copied().collect::<Vec<_>>().into())})
     }
+    fn current(&self,r:&WgpuRasterizer,scene:SceneView<'_>)->Result<bool,GpuRasterError> {
+        for (target,expected) in &self.versions {
+            let actual=r.raster_versions(scene,*target)?;
+            if [RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness].into_iter()
+                .any(|plane|expected.root(plane).matches(&actual.root(plane))!=Some(true)) {return Ok(false);}
+        }
+        Ok(true)
+    }
     fn matches(&self, frame: &artwork::Frame, members: &BTreeSet<OccurrenceHandle>, extent: [u32; 2]) -> bool {
         let previous=self.scene.view().with_scope(&self.scope);let current=frame.scene.view().with_scope(&self.scope);
         let composition=|scene:SceneView<'_>|scene.order().iter().filter(|&&h|scene.includes(h))
@@ -173,6 +181,7 @@ struct ReferenceCache {
     analysis_job: Option<crate::effect_analysis::Job>,
     analyses: Option<Result<crate::effect_analysis::Candidate, String>>,
     wait: crate::frame_demand::UnitWait,
+    lease: Option<crate::watercolor::Lease>,
 }
 impl ReferenceCache {
     fn validate(&mut self,r:&WgpuRasterizer,frame:&artwork::Frame,members:&Arc<BTreeSet<OccurrenceHandle>>,extent:[u32;2])->Result<(),GpuRasterError> {
@@ -182,14 +191,25 @@ impl ReferenceCache {
             self.frame = Some(Arc::new(current));
             return Ok(());
         }
+        self.rebuild(r,frame,members,extent)
+    }
+    fn rebuild(&mut self,r:&WgpuRasterizer,frame:&artwork::Frame,members:&Arc<BTreeSet<OccurrenceHandle>>,extent:[u32;2])->Result<(),GpuRasterError> {
         let key=ReferenceKey::new(r,frame,members,extent)?;
-        self.analysis_job = None; self.analyses = None;
+        self.analysis_job = None; self.analyses = None; self.lease = None;
         self.key = Some(key);
         self.frame = Some(Arc::new(reference_frame(frame, members)));
         self.pages.clear();
         for slot in &mut self.slots {
             slot.coordinate = None;
         }
+        Ok(())
+    }
+    fn leased(&self)->bool {self.lease.as_ref().is_some_and(|lease|!lease.cancelled())}
+    fn read(&mut self,r:&WgpuRasterizer,frame:&artwork::Frame,members:&Arc<BTreeSet<OccurrenceHandle>>,extent:[u32;2])->Result<(),GpuRasterError> {
+        if self.leased() {return Ok(());}
+        if !self.key.as_ref().is_some_and(|key|key.current(r,frame.scene.view()).unwrap_or(false)) {self.rebuild(r,frame,members,extent)?;}
+        let reference=self.frame.as_ref().ok_or(GpuRasterError::Invariant("a read reference cache has no frame"))?;
+        self.lease=Some(r.wet.lease(source_access::placed_targets(reference.packet(extent).scene)));
         Ok(())
     }
     fn analysis_ready(&mut self, r: &WgpuRasterizer) -> Result<bool, GpuRasterError> {
@@ -407,6 +427,10 @@ impl RetouchSources {
         self.pending || self.missed.is_some()
     }
 
+    fn reading(&self) -> bool {
+        self.live.is_some() || self.waiting.is_some() || self.pending() || self.heal_pending()
+    }
+
     pub fn refused_room(&self, r: &WgpuRasterizer) -> Option<crate::frame_demand::Outstanding> {
         self.cache.wait.refusing().then(|| self.cache.wait.demand(r)).flatten()
     }
@@ -530,12 +554,7 @@ impl RetouchSources {
         }
         if !self.cache.analysis_ready(r)? { return Ok(None); }
         let key=self.cache.key.as_ref().ok_or(GpuRasterError::Invariant("prepared capture reference state is inconsistent"))?;
-        for (target,expected) in &key.versions {
-            let actual=r.raster_versions(frame.scene.view(),*target)?;
-            for plane in [RasterPlane::Color,RasterPlane::Mask,RasterPlane::WatercolorWetness] {
-                if expected.root(plane).matches(&actual.root(plane))!=Some(true) {return Err(GpuRasterError::NotReady);}
-            }
-        }
+        if !key.current(r,frame.scene.view())? {return Err(GpuRasterError::NotReady);}
         let packet = frame.packet(extent);
         let blocking = self.capture.would_block(r, packet, region);
         if blocking && !wait {
@@ -812,6 +831,10 @@ impl RetouchSources {
             return Ok(());
         }
         self.cache.validate(r,frame,&members,r.document_extent)?;
+        let ring = rings(&points, r.document_extent);
+        if self.waiting.is_some() || ring.iter().any(|c| !self.cache.pages.contains_key(c)) {
+            self.cache.read(r,frame,&members,r.document_extent)?;
+        }
         if !self.cache.analysis_ready(r)? { self.pending = true; return Ok(()); }
         if self.cache.wait.eligible(r).is_none() { return Ok(()); }
         if let Some((stroke, pages)) = self.waiting.take() {
@@ -829,7 +852,7 @@ impl RetouchSources {
             self.missed = Some(stroke);
             self.reported = None;
         }
-        let wanted: Vec<_> = rings(&points, r.document_extent)
+        let wanted: Vec<_> = ring
             .into_iter()
             .filter(|c| !self.cache.pages.contains_key(c))
             .collect();
@@ -871,11 +894,14 @@ impl WgpuRasterizer {
         let references = &batch.style.retouch.as_ref().unwrap().references;
         let mut sources = self.retouch_sources();
         let same_stroke = sources.stroke.as_ref().is_some_and(|stroke| stroke.id == batch.stroke_id);
-        if !same_stroke {
+        if !same_stroke || !sources.cache.leased() {
             let frame = artwork::Frame::new(packet, self.evaluation_context());
             if sources.cache.frame.as_ref().is_some_and(|old| old.time != frame.time && old.scene.view().order().iter().any(|h|
                 references.contains(h) && old.scene.view().effect(*h).is_some_and(|effect| effect.animated()))) { sources.cache.key = None; }
-            if sources.cache.validate(self,&frame,references,packet.document_extent).is_err() {self.retouch=Some(sources);return false;}
+            let extent = packet.document_extent;
+            if sources.cache.validate(self,&frame,references,extent).and_then(|()| sources.cache.read(self,&frame,references,extent)).is_err() {
+                self.retouch=Some(sources);return false;
+            }
         }
         let ready = sources.cache.analysis_ready(self).unwrap_or(true);
         self.retouch = Some(sources);
@@ -1043,6 +1069,7 @@ impl WgpuRasterizer {
         let quiet = !moving && retouch.view == Some(frame.view);
         retouch.view = Some(frame.view);
         let result = retouch.prefetch(self, frame, quiet, encoder);
+        if result.is_err() || !retouch.reading() { retouch.cache.lease = None; }
         self.retouch = Some(retouch);
         result
     }

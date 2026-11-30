@@ -61,7 +61,7 @@ fn assert_bindings(r: &mut WgpuRasterizer, frame: FramePacket<'_>, case: &str) {
             }
         }
         assert!(scene.jobs.iter().any(|job| matches!(job, Job::Draw {..} | Job::Effect {..} | Job::Fold(_))), "{case}: exercise a draw, a fold or a fused effect");
-        if matches!(case, "multiply" | "clipped" | "hidden clip" | "offset" | "mask offset" | "masked Flow" | "future masked Flow" | "watercolor" | "batch watercolor" | "omitted clip" | "omitted ancestor") {
+        if matches!(case, "multiply" | "clipped" | "hidden clip" | "offset" | "mask offset" | "masked Flow" | "future masked Flow" | "watercolor" | "omitted clip" | "omitted ancestor") {
             assert!(fragments.contains(&6), "{case}: exercise fallback blending");
         }
         pollster::block_on(scene.prepare_capture_work_async(r)).unwrap();
@@ -79,7 +79,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
     use layer_core::authored::*;
     for omitted in [wgpu::Features::empty(), wgpu::Features::FLOAT32_BLENDABLE] {
         let mut r = WgpuRasterizer::native_headless_without(Default::default(), omitted).unwrap();
-        for case in ["plain", "multiply", "clipped", "hidden clip", "offset", "mask", "mask offset", "masked Flow", "future masked Flow", "watercolor", "batch watercolor", "restored watercolor", "isolated group", "pass-through group", "omitted clip", "omitted ancestor", "image", "vector", "attached effect", "spatial effect"] {
+        for case in ["plain", "multiply", "clipped", "hidden clip", "offset", "mask", "mask offset", "masked Flow", "future masked Flow", "watercolor", "restored watercolor", "isolated group", "pass-through group", "omitted clip", "omitted ancestor", "image", "vector", "attached effect", "spatial effect"] {
             let mut document = document();
             let owner = placement::occurrence_id(&document);
             let mut scope = SceneScope::All;
@@ -154,16 +154,17 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
             crate::test_support::prepare_scene_effects(&mut r, frame);
             let dabs=[crate::tests::test_dab([128.;2],[0.2,0.4,0.6,1.],1.)];
             let mut batches = Vec::new();
-            if matches!(case, "batch watercolor" | "future masked Flow") {
-                let style = crate::tests::test_style(if case == "batch watercolor" {BrushExecution::Watercolor} else {BrushExecution::Dry});
-                let mut batch = crate::test_support::dab_batch(target, style, layer_core::Rect::from_extent([256; 2]));
-                if case == "future masked Flow" { batch.kind = DabBatchKind::Preview; }
+            if case == "future masked Flow" {
+                let mut batch = crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Dry), layer_core::Rect::from_extent([256; 2]));
+                batch.kind = DabBatchKind::Preview;
                 batches.push(batch);
             }
             let frame = FramePacket {scene: document.scene().with_scope(&scope), dabs:&dabs, dab_batches: &batches, ..frame};
             let before: Vec<_> = r.scene_pipelines.for_scene(&r, frame.scene, &batches).map(Deferred::identity).collect();
             if case == "watercolor" {
-                r.paint_layers.iter_mut().find(|layer| layer.id == target).unwrap().watercolor = Some(WatercolorLayerStyle::from_dab_style(&crate::tests::test_style(BrushExecution::Watercolor)));
+                let rendering = layer_core::BrushRendering::default();
+                r.paint_layers.iter_mut().find(|layer| layer.id == target).unwrap().watercolor =
+                    Some(WatercolorLayerStyle { wet_edge: rendering.wet_edge, burnt_edge: rendering.burnt_edge, edge_width: rendering.edge_width });
             }
             if matches!(case, "masked Flow" | "future masked Flow") {
                 let mut batch=frame.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview).cloned()

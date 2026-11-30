@@ -392,6 +392,23 @@ fn checkpoint_due_import_force_and_interval_share_the_committed_batch_clock() {
 }
 
 #[test]
+fn a_wet_stamp_stays_due_at_the_checkpoint_interval_after_an_identical_commit() {
+    let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
+    let wet = SessionStamp { wet: true, ..stamp };
+    let reply = fixture.stores.checkpoint(1, capture, wet.clone(), false).unwrap(); fixture.run();
+    assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+    let binding = fixture.stores.bind(1, None).unwrap();
+    {
+        let mut state = fixture.stores.0.state.lock().unwrap();
+        let drawing = state.drawings.get_mut(binding.key()).unwrap();
+        drawing.committed_at = Some(10_000); drawing.due = None;
+    }
+    let deadline = 10_000 + SessionStores::checkpoint_interval_ms();
+    assert!(!fixture.stores.observe(1, wet.clone(), deadline - 1, false).unwrap());
+    assert!(fixture.stores.observe(1, wet, deadline, false).unwrap(), "a wash that can still move keeps its drawing due");
+}
+
+#[test]
 fn returning_to_the_committed_stamp_supersedes_queued_optional_work() {
     let fixture = Fixture::new(); let (capture, stamp, _, _) = capture();
     let first = fixture.stores.import(1, capture.clone(), stamp.clone()).unwrap(); fixture.run();
@@ -683,6 +700,8 @@ fn stale_optional_work_skips_preparation_and_storage_but_forced_work_runs() {
 struct ReplyWake(AtomicUsize);
 struct Photos(layer_core::color::DocumentColor);
 impl layer_render::CanvasRenderer for Photos {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
     type Error=std::io::Error;
     fn supports_tiled_sources(&self)->bool {true}
     fn document_color(&self)->layer_core::color::DocumentColor {self.0}

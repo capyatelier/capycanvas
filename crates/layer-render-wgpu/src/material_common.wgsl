@@ -5,8 +5,6 @@ const OP_DEPOSIT: u32 = 0u;
 const OP_COVERAGE: u32 = 1u;
 const OP_LIQUIFY: u32 = 2u;
 const OP_SMUDGE: u32 = 3u;
-const OP_WET: u32 = 4u;
-const OP_WATERCOLOR: u32 = 5u;
 const OP_CLONE: u32 = 6u;
 
 struct Target {
@@ -30,10 +28,6 @@ struct Target {
 @group(2) @binding(10) var stroke_coverage_texture: texture_2d<f32>;
 @group(2) @binding(11) var reservoir_texture: texture_2d<f32>;
 struct MaterialSources {
-    // 0: adjacent pages; 1: disjoint gather pages; 2: gathered sample field.
-    // Adjacent pages also provide the ordered dry-contact range in zw. Gather
-    // pages count y pages; z adds the field gathered by earlier chunks. A
-    // watercolor job's w writes the whole wetness page.
     header: vec4<u32>,
     // For page kernels, pages[0] is the local dirty rectangle (min xy, max xy).
     // A clone's pages[1..5] map it to its source, whose 2x2 blocks of target

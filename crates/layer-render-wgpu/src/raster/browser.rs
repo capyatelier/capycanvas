@@ -15,7 +15,7 @@ pub(super) struct CaptureWorker {
     pending: Arc<crate::residency::Tier>,
     landed: std::sync::Mutex<Option<crate::residency::Batch>>,
     pub(super) staging: Arc<crate::residency::Tier>,
-    pub(super) error: Arc<std::sync::Mutex<Option<String>>>,
+    pub(super) error: Arc<std::sync::Mutex<Option<layer_core::raster::RasterFailure>>>,
     wake: Rc<RefCell<Option<Waker>>>,
 }
 impl CaptureWorker {
@@ -39,10 +39,10 @@ impl CaptureWorker {
                 })
                 .await;
                 let Some((_landed, captures, charges)) = captures else { break };
-                if failure.lock().unwrap().is_some() {
-                    drop(captures);
-                } else if let Err(message) = captures.finish_browser(&encoder).await {
-                    *failure.lock().unwrap() = Some(message);
+                let stored = failure.lock().unwrap().clone();
+                match stored {
+                    Some(failed) => captures.fail(&failed),
+                    None => if let Err(failed) = captures.finish_browser(&encoder).await { *failure.lock().unwrap() = Some(failed); },
                 }
                 drop(charges);
                 std::task::Wake::wake_by_ref(&completion);
@@ -88,14 +88,12 @@ impl Drop for CaptureWorker {
 impl RasterCapture {
     #[cfg(test)]
     pub(super) async fn finish_browser(self,encoder:&BrowserRasterEncoder)->Result<(),String> {
-        let pool=self.pool.clone();self.finish_browser_recycling(encoder,move|buffer|pool.put(buffer)).await
+        let pool=self.pool.clone();self.finish_browser_recycling(encoder,move|buffer|pool.put(buffer)).await.map_err(|failure|failure.to_string())
     }
-    pub(super) async fn finish_browser_recycling(mut self,encoder:&BrowserRasterEncoder,recycle:impl Fn(wgpu::Buffer))->Result<(),String> {
-        let result: Result<(), String> = async {
+    pub(super) async fn finish_browser_recycling(mut self,encoder:&BrowserRasterEncoder,recycle:impl Fn(wgpu::Buffer))->Result<(),layer_core::raster::RasterFailure> {
+        let result: Result<(), layer_core::raster::RasterFailure> = async {
             for chunk in &mut self.chunks {
-                (&mut chunk.ready)
-                    .await
-                    .map_err(|_| "Raster mapping was abandoned")??;
+                (&mut chunk.ready).await.unwrap_or_else(|_| Err(super::cause_of(&chunk.loss, "Raster mapping was abandoned".into())))?;
                 let size = chunk.entries.iter().map(|e| e.size).sum::<u64>();
                 let bytes = {
                     let mapped = chunk
@@ -129,8 +127,8 @@ impl RasterCapture {
             Ok(())
         }
         .await;
-        if let Err(message) = &result {
-            self.fail(message);
+        if let Err(failure) = &result {
+            self.fail(failure);
         }
         self.chunks.clear();
         result

@@ -75,8 +75,8 @@ fn startup_declares_stroke_kernels_before_eraser_helpers_and_document_work() {
         let plan = crate::BrushPassPlan::for_device(&style, &renderer.device);
         for extra in crate::dry_material::Reach::of(&brush).required_variants(&style) {
             for coverage in [
-                Some(plan.state.coverage),
-                plan.state.coverage.then_some(false),
+                Some(plan.coverage),
+                plan.coverage.then_some(false),
             ]
             .into_iter()
             .flatten()

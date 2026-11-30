@@ -112,7 +112,7 @@ fn color_mixing_is_the_same_in_both_document_spaces() {
 #[test]
 fn every_mixing_space_shares_one_pass_plan() {
     use layer_core::DefaultBrushPreset as P;
-    for preset in [P::Smudge, P::NaturalBlender, P::WetRound, P::LoadedOil, P::WatercolorWash] {
+    for preset in [P::Smudge, P::NaturalBlender, P::WetRound, P::LoadedOil] {
         let plans = ColorMixSpace::ALL.map(|mix| {
             let mut style = preset_style(preset);
             style.wet_mix.mix_space = mix;

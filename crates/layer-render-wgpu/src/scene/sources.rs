@@ -147,10 +147,7 @@ fn written_choices(r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,pla
         let base=current(layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate)).map(crate::LayerPage::active))?;
         return Some([Some(base),overlay]);
     }
-    let input=match r.preview_wetness_page(target,coordinate) {
-        Some(page)=>finished(r,page.derived.as_ref(),page.active(),target,plane,coordinate,consumer),
-        None=>current(layer.and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)).map(crate::WatercolorWetnessPage::active)),
-    }?;
+    let input=current(layer.and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)).map(|page|&page.surface))?;
     Some([Some(input),None])
 }
 fn resolve(leases:&[Lease],choices:&[Option<Selected>;2])->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
@@ -165,7 +162,7 @@ fn resolve(leases:&[Lease],choices:&[Option<Selected>;2])->Result<[Option<source
     Ok([resolve(&choices[0])?,resolve(&choices[1])?])
 }
 #[derive(Clone)]
-struct RawChoice {preview:Option<(super::PreviewStage,Option<(super::PreviewPass,u32)>)>,expected:Option<crate::raster::contents::Versions>}
+struct RawChoice {preview:Option<super::PreviewStage>,expected:Option<crate::raster::contents::Versions>}
 #[derive(Clone)]
 pub(crate) struct Declaration {
     wanted:Option<Arc<super::SignatureFrame>>,
@@ -182,7 +179,7 @@ impl Declaration {
         Self {authored:true,..Self::scene(wanted,consumer)}
     }
     pub(crate) fn current(consumer:Option<crate::submission::Submission>)->Self {Self {wanted:None,consumer,raw:None,authored:false,failure:None}}
-    pub(crate) fn raw(preview:Option<(super::PreviewStage,Option<(super::PreviewPass,u32)>)>,expected:Option<crate::raster::contents::Versions>,
+    pub(crate) fn raw(preview:Option<super::PreviewStage>,expected:Option<crate::raster::contents::Versions>,
         consumer:Option<crate::submission::Submission>,
     )->Self {Self {wanted:None,consumer,raw:Some(RawChoice {preview,expected}),authored:false,failure:None}}
     pub(crate) fn with_raw_layers(mut self)->Self {self.raw=Some(RawChoice {preview:None,expected:None});self}
@@ -360,21 +357,19 @@ impl Inputs {
         }else {
             let name=framed.map_or_else(||r.current_raster_version(id,plane,coordinate),Ok)?;
             r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate))
-                .and_then(|page|page.active().read(name,consumer)).map(Selected::resident)
+                .and_then(|page|page.surface.read(name,consumer)).map(Selected::resident)
         };
         let selected=if let Some(read)=resident {Some(read)}else if let Some(blob)=r.native_plane_tile(id,plane,coordinate)? {
             let space=r.document_color().space;let key=Key::raster(&blob,space,space);self.raster(blob,space,space);Some(Selected::Decoded(key))
         }else {None};
         self.decisions.insert((id,plane,coordinate),true,[selected,None])
     }
-    fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<(PreviewStage,Option<(PreviewPass,u32)>)>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>)->Result<(),GpuRasterError> {
+    fn raw_color(&mut self,r:&WgpuRasterizer,id:SourceTarget,coordinate:[u32;2],preview:Option<PreviewStage>,expected:Option<&layer_core::raster::ContentVersion>,consumer:Option<&crate::submission::Submission>)->Result<(),GpuRasterError> {
         if let Some(expected)=expected && r.current_raster_version(id,RasterPlane::Color,coordinate)?.matches(expected)!=Some(true) {return Err(GpuRasterError::NotReady);}
         let predicted=preview.filter(|_|r.preview_layer_id==Some(id)).and_then(|_|r.preview_page(coordinate));
         let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
         let resident=if let Some(page)=predicted {
-            let (stage,intermediate)=preview.unwrap();
-            let version=if let Some((pass,step))=intermediate {r.preview_version(id,RasterPlane::Color,coordinate,stage)?.intermediate(pass,step).version().clone()}
-                else {r.preview_expected(id,RasterPlane::Color,coordinate,stage)?};
+            let version=r.preview_expected(id,RasterPlane::Color,coordinate,preview.unwrap())?;
             Some(Selected::resident(page.active().read(version,consumer).ok_or(GpuRasterError::NotReady)?))
         }else if let Some(page)=persistent {
             let version=match expected {Some(version)=>version.clone(),None=>r.current_raster_version(id,RasterPlane::Color,coordinate)?};
@@ -433,10 +428,9 @@ impl Inputs {
     fn scalar(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,declaration:&Declaration,id:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Result<(),GpuRasterError> {
         let (wanted,consumer)=(declaration.wanted.as_deref(),declaration.consumer.as_ref());
         if self.record_capture(r,scene,wanted,consumer,(id,plane,coordinate))? {return Ok(());}
-        let predicted=r.preview_wetness_page(id,coordinate).filter(|_|!declaration.authored);
-        let page=predicted.or_else(||r.paint_layers.iter().find(|layer|layer.id==id)
-            .and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate)));
-        let resident=page.map(|page|r.read_scene_wetness_input(scene,id,page,predicted.is_some(),wanted,consumer))
+        let page=r.paint_layers.iter().find(|layer|layer.id==id)
+            .and_then(|layer|layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate));
+        let resident=page.map(|page|r.read_scene_wetness_input(scene,id,page,wanted,consumer))
             .transpose()?.flatten().map(Selected::resident);
         let input=match resident {Some(read)=>Some(read),None=>self.fallback(r,scene,id,plane,coordinate,SourceUse::Native)?};
         self.decisions.insert((id,plane,coordinate),false,[input,None])
@@ -707,17 +701,12 @@ impl AcceptedInputs {
         Self {brush:Some(residents),brush_state:Some(state),..Default::default()}
     }
     pub(crate) fn brush_color(&mut self,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2],
-        preview:Option<(PreviewStage,Option<(PreviewPass,u32)>)>,receipt:&crate::submission::Submission,
+        preview:Option<PreviewStage>,receipt:&crate::submission::Submission,
     )->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
         self.brush_plane(r,(target,RasterPlane::Color,coordinate),preview,receipt)
     }
-    pub(crate) fn brush_wetness(&mut self,r:&WgpuRasterizer,target:SourceTarget,coordinate:[u32;2],
-        preview:Option<(PreviewStage,Option<(PreviewPass,u32)>)>,receipt:&crate::submission::Submission,
-    )->Result<Option<source_access::Sampled<wgpu::TextureView>>,GpuRasterError> {
-        self.brush_plane(r,(target,RasterPlane::WatercolorWetness,coordinate),preview,receipt).map(|[base,_]|base.map(|read|read.sampled().map(|tile|tile.view)))
-    }
     fn brush_plane(&mut self,r:&WgpuRasterizer,address:Address,
-        preview:Option<(PreviewStage,Option<(PreviewPass,u32)>)>,receipt:&crate::submission::Submission,
+        preview:Option<PreviewStage>,receipt:&crate::submission::Submission,
     )->Result<[Option<source_access::SourceRead>;2],GpuRasterError> {
         let (target,plane,coordinate)=address;
         let inputs=self.brush.as_ref().and_then(|inputs|inputs.get(&address))
@@ -726,9 +715,7 @@ impl AcceptedInputs {
         let family=predicted.and(inputs.preview.as_ref()).unwrap_or(&inputs.persistent);
         let read=if family.is_empty() {None}else {
             let expected=match predicted {
-                Some((stage,Some((pass,step))))=>r.preview_version(target,plane,coordinate,stage)
-                    .map(|version|version.intermediate(pass,step).version().clone()),
-                Some((stage,None))=>r.preview_expected(target,plane,coordinate,stage),
+                Some(stage)=>r.preview_expected(target,plane,coordinate,stage),
                 None=>r.current_raster_version(target,plane,coordinate),
             }.map_err(crate::prepared_brush_error)?;
             Some(family.iter().find_map(|resident|resident.read(&expected,Some(receipt)))

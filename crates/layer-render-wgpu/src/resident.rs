@@ -185,12 +185,6 @@ impl<T> Resident<T> {
         Some(RasterWrite {resident:self,submission,intent:None,complete})
     }
 
-    pub fn continue_written<'a>(&'a mut self,written:&Written,submission:&'a Submission)->Option<RasterWrite<'a,T>> {
-        let intent=written.intent.as_ref()?;
-        let complete=self.read(&written.version.name,Some(submission))?.version.complete;
-        Some(RasterWrite {resident:self,submission,intent:Some(intent.clone()),complete})
-    }
-
     pub fn initialize<'a>(&'a mut self, submission: &'a Submission) -> Option<RasterWrite<'a, T>> {
         let unwritten = self.names.lock().unwrap().held().is_none();
         unwritten.then_some(RasterWrite { resident: self, submission, intent: None, complete: true })

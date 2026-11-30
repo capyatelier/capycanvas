@@ -39,6 +39,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         prepared: PreparedColorTransition,
     ) -> Result<(), EngineError<B::Error>> {
         self.require_color_idle()?;
+        self.require_handed_off(self.document().scene().targets().collect::<Vec<_>>())?;
         let old = self.document().composition().color;
         let target = prepared.document().composition().color;
         let mut brush = self.settings.brush.clone();

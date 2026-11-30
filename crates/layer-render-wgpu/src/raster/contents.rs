@@ -179,19 +179,15 @@ impl WgpuRasterizer {
         let expected=self.frame_version_for(scene,target,RasterPlane::Color,page.coordinate,wanted)?;
         Ok(page.active().read(expected,consumer))
     }
-    pub(crate) fn read_scene_wetness_input<'a>(&'a self,scene:SceneView<'_>,target:SourceTarget,page:&'a WatercolorWetnessPage,predicted:bool,wanted:Option<&scene::SignatureFrame>,consumer:Option<&submission::Submission>)
+    pub(crate) fn read_scene_wetness_input<'a>(&'a self,scene:SceneView<'_>,target:SourceTarget,page:&'a WatercolorWetnessPage,wanted:Option<&scene::SignatureFrame>,consumer:Option<&submission::Submission>)
         ->Result<Option<crate::resident::Read<'a,PageSurface>>,GpuRasterError> {
-        if predicted {
-            let expected=self.preview_input_version(target,RasterPlane::WatercolorWetness,page.coordinate,wanted)?;
-            return page.active().read(expected,consumer).map(Some).ok_or(GpuRasterError::NotReady);
-        }
         let expected=self.frame_version_for(scene,target,RasterPlane::WatercolorWetness,page.coordinate,wanted)?;
-        Ok(page.active().read(expected,consumer))
+        Ok(page.surface.read(expected,consumer))
     }
     pub(crate) fn read_wetness<'a>(&self,target:SourceTarget,page:&'a WatercolorWetnessPage,consumer:Option<&submission::Submission>)
         ->Result<crate::resident::Read<'a,PageSurface>,GpuRasterError> {
         let expected=self.current_raster_version(target,RasterPlane::WatercolorWetness,page.coordinate)?;
-        page.active().read(expected,consumer).ok_or(GpuRasterError::NotReady)
+        page.surface.read(expected,consumer).ok_or(GpuRasterError::NotReady)
     }
     pub(crate) fn read_color_page<'a>(&self,target:SourceTarget,page:&'a LayerPage,preview:bool,consumer:Option<&submission::Submission>)
         ->Result<crate::resident::Read<'a,PageSurface>,GpuRasterError> {

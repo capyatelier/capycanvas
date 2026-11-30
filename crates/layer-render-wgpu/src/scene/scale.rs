@@ -771,7 +771,7 @@ impl Cache {
         self.domains(packet,false)[1].contains(&id)
     }
     pub fn preview_level(&self, r: &WgpuRasterizer, packet: FramePacket<'_>, id: SourceTarget, contribution:bool) -> u32 {
-        if self.evaluation == Evaluation::Native || self.plan.level == 0 { return 0; }
+        if self.evaluation == Evaluation::Native || self.plan.level == 0 || r.watercolor_style(id).is_some() { return 0; }
         if !contribution && self.native_preview_input(packet,id) { return 0; }
         let frame = source_frame(r.scene.as_ref().map(|scene| &scene.scale_sources), packet.scene, id);
         if contribution && frame.phase != [0; 2] { return 0; }
@@ -1762,7 +1762,7 @@ struct Evaluator<'a> {
     class: Class,
 }
 fn mapped_material(r: &WgpuRasterizer, packet: FramePacket<'_>, id: SourceTarget) -> bool {
-    r.watercolor_style(id, packet.dab_batches).is_some() && r.moving_layer == packet.scene.source_owner(id)
+    r.watercolor_style(id).is_some() && r.moving_layer == packet.scene.source_owner(id)
 }
 
 impl Evaluator<'_> {
@@ -1799,7 +1799,7 @@ impl Evaluator<'_> {
             || self.r.transforms.as_ref().is_some_and(|t| t.display_source(id)) { return Ok(value); }
         let placement=self.accepted.placement(id)?;
         let origin = placement.offset;
-        let (bounds, radius) = self.scene.material_coverage(self.r, id, origin, self.packet.dab_batches);
+        let (bounds, radius) = self.scene.material_coverage(self.r, id, origin);
         if bounds.is_empty() { return Ok(value); }
         let material = bounds.expand(radius + 2 * (1 << self.cache.plan.level)).aligned(PAGE_SIZE);
         let region = self.region.aligned(PAGE_SIZE).intersect(material).intersect(self.input.doc_bounds);
@@ -1990,7 +1990,7 @@ impl Evaluator<'_> {
             let tile = [self.region.in_frame(self.packet.document_extent).min_x() / PAGE_SIZE, self.region.in_frame(self.packet.document_extent).min_y() / PAGE_SIZE];
             let slot = if let SourceTarget::Paint(_) = id {
                 let handle = self.packet.scene.source_owner(id).unwrap();
-                if origin == [0; 2] && self.r.watercolor_style(id, self.packet.dab_batches).is_none() {
+                if origin == [0; 2] && self.r.watercolor_style(id).is_none() {
                     let inputs = self.scene.color_inputs(self.r,self.packet.scene,id,tile,self.accepted)?;
                     let (base, preview) = match inputs {
                         [Some(base), preview] => (base, preview.map(|preview| preview.view)),
@@ -1999,7 +1999,7 @@ impl Evaluator<'_> {
                     };
                     return Ok(Value::Image { view: base.view, slot: base.lease.map(Slot::Decoded), opacity: 1., plan: self.working_plan(), preview, encode });
                 }
-                if self.r.watercolor_style(id, self.packet.dab_batches).is_none() {
+                if self.r.watercolor_style(id).is_none() {
                     let (color, flow) = self.scene.placed_color(self.r, self.packet.scene, id, &placement, tile, self.accepted)?;
                     let color = self.scene.own(color);
                     let flow = flow.map(|flow| self.scene.own(flow));

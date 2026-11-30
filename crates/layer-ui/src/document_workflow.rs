@@ -253,6 +253,9 @@ impl ColorWorkflow {
         if self.is_history() {
             return self.transition.take().ok_or_else(|| WorkflowFailure::ConsumedHistory.message(&self.localization));
         }
+        if s.engine().is_wet() || s.engine().wet_refresh_pending() {
+            return Err(WorkflowFailure::StaleCandidate.message(&self.localization));
+        }
         let p = self
             .candidate
             .as_ref()

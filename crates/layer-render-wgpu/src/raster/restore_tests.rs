@@ -40,7 +40,7 @@ fn live_pixels(r:&WgpuRasterizer,selected:&RasterData)->Vec<(RasterPlane,[u32;2]
         crate::layer_tests::page_bytes(r,&restored_color(r,layer.id,selected,page.coordinate).value().texture)))
         .chain(layer.watercolor_wetness_pages.iter().map(|page| {
             let key=TileKey {plane:RasterPlane::WatercolorWetness,coordinate:page.coordinate};
-            let read=page.active().read(selected.tiles[&key].content_version(),None).unwrap();
+            let read=page.surface.read(selected.tiles[&key].content_version(),None).unwrap();
             (key.plane,key.coordinate,crate::layer_tests::page_bytes(r,&read.value().texture))
         })).collect()
 }
@@ -405,7 +405,7 @@ fn replacement_overlap_is_rejected_before_any_private_page_upload() {
     prepare(&mut r,|r|r.restore_raster(source,&RasterData::default(),&first)).unwrap();
     let original=live_pixels(&r,&first);let texture=restored_color(&r,source,&first,[0;2]).value().texture.clone();
     let limit=budget.ram_limit_bytes();
-    let bytes=u64::from(PAGE_SIZE).pow(2)*2*u64::from(r.device.scalar_format().block_copy_size(None).unwrap());
+    let bytes=u64::from(PAGE_SIZE).pow(2)*u64::from(r.device.scalar_format().block_copy_size(None).unwrap());
     assert_eq!(limit%bytes,0);
     let tile=RasterTile::backed(blob(color,RasterPlane::WatercolorWetness,2));
     let candidate=RasterData {tiles:(0..limit/bytes).map(|i|(TileKey {plane:RasterPlane::WatercolorWetness,coordinate:[(i%36) as u32,(i/36) as u32]},tile.clone())).collect(),watercolor:Some(layer_core::raster::RasterWatercolor {wet_edge:0.5,burnt_edge:0.5,edge_width:2.})};

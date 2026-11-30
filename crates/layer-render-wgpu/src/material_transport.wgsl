@@ -63,23 +63,6 @@ fn pulled_position(world: vec2<f32>, dab: Dab) -> vec2<f32> {
     return world - dab.motion * clamp(dab.material.y, 0.0, 1.0);
 }
 
-fn trace_back(trace_coordinate: vec2<f32>, dab: Dab) -> vec2<f32> {
-    let trace_delta = trace_coordinate - dab.center;
-    let trace_local = rotate(trace_delta, dab.rotation.x, -dab.rotation.y)
-        / max(dab.radii, vec2<f32>(0.005));
-    let trace_coverage = analytic_coverage(
-        trace_local,
-        dab.hardness,
-        min(dab.radii.x, dab.radii.y),
-    ) * brush_selection_at(trace_coordinate);
-    if trace_coverage > 0.0 {
-        return trace_coordinate - dab.motion
-            * clamp(dab.material.y, 0.0, 1.0)
-            * trace_coverage;
-    }
-    return trace_coordinate;
-}
-
 fn contact_segment_progress(dab: Dab, world: vec2<f32>) -> f32 {
     let motion_squared = dot(dab.motion, dab.motion);
     if motion_squared <= 0.000001 {
@@ -143,20 +126,6 @@ fn random_unit(value: vec2<f32>) -> f32 {
     return fract(sin(dot(value, vec2<f32>(12.9898, 78.233))) * 43758.5453);
 }
 
-fn transport_conductance(world: vec2<f32>) -> f32 {
-    if style.transport_a.x <= 0.0 {
-        return 1.0;
-    }
-    let coordinate = rotate(
-        world / 256.0,
-        style.transport_a.y,
-        style.transport_a.z,
-    ) * style.transport_a.x;
-    let sampled = textureSampleLevel(transport_texture, brush_sampler, coordinate, 0.0).r;
-    let shaped = pow(clamp(sampled, 0.0, 1.0), 0.72);
-    return mix(1.0, shaped, style.transport_a.w);
-}
-
 fn wet_average() -> f32 {
     return clamp(style.deformation.w, 0.0, 1.0);
 }
@@ -172,96 +141,6 @@ fn reservoir_load(dab: Dab, world: vec2<f32>) -> vec4<f32> {
         size - vec2<i32>(1),
     );
     return textureLoad(reservoir_texture, coordinate, 0);
-}
-
-fn watercolor_fragment(
-    fragment_position: vec2<f32>,
-    world: vec2<f32>,
-    first: u32,
-    count: u32,
-) -> MaterialOutput {
-    let stored = canvas_load(world);
-    let original = working_clamp(stored);
-    let state_coordinate = clamp(
-        vec2<i32>(floor(fragment_position)),
-        vec2<i32>(0),
-        vec2<i32>(255),
-    );
-    var stroke_coverage = dry_coverage(state_coordinate);
-    if style.canvas_opacity.w > 0.5 {
-        stroke_coverage = 0.0;
-    }
-
-    let prior_coverage = stroke_coverage;
-    var pigment_color = dabs[first].color.rgb;
-    var strongest_request = 0.0;
-    let prior_wetness = textureLoad(reservoir_texture, state_coordinate, 0).r;
-    var trace_coordinate = world;
-    let field = contact_field(world);
-    var remaining = count;
-    loop {
-        if remaining == 0u { break; }
-        remaining -= 1u;
-        let dab = dabs[first + remaining];
-        let coverage = contact_coverage_field(dab, world, field);
-        if coverage > 0.0 {
-            let requested = clamp(
-                coverage * dab.flow * dab.color.a * style.material_a.y
-                    * style.material_b.x * dab.material.z,
-                0.0,
-                1.0,
-            );
-            if requested > strongest_request {
-                strongest_request = requested;
-                pigment_color = dab.color.rgb;
-            }
-            stroke_coverage += (1.0 - stroke_coverage) * requested;
-        }
-        trace_coordinate = trace_back(trace_coordinate, dab);
-    }
-    let water_load = select(1.0, style.transport_b.w, style.transport_a.x > 0.0);
-    let water_charge = clamp(
-        stroke_coverage * water_load
-            * (0.38 + 0.62 * transport_conductance(world)),
-        0.0,
-        1.0,
-    );
-    let deposited = strongest_request > 0.0;
-    let deposited_wetness = select(prior_wetness, prior_wetness + (1.0 - prior_wetness) * water_charge,
-        deposited && (style.color.a <= 0.5 || stored.a > 0.0));
-    let coverage_increment = stroke_increment(prior_coverage, stroke_coverage);
-    var result = original;
-    if working_has_color(coverage_increment) && style.operation.w == 0u {
-        let dragged = traced_sample(fragment_position, trace_coordinate);
-        let mixing = clamp(style.material_a.w * coverage_increment, 0.0, 1.0);
-        if working_has_color(original.a) && working_has_color(dragged.a) && working_has_color(mixing) {
-            let original_color = original.rgb / original.a;
-            let dragged_color = dragged.rgb / dragged.a;
-            let mixed_color = mix_color(
-                original_color,
-                dragged_color,
-                mixing * dragged.a,
-            );
-            result = vec4<f32>(mixed_color * original.a, original.a);
-        }
-        let paint_load = mix(0.42, 1.0, style.material_a.x);
-        let prior_pigment = prior_coverage * paint_load;
-        let next_pigment = stroke_coverage * paint_load;
-        let pigment = clamp(
-            stroke_increment(prior_pigment, next_pigment),
-            0.0,
-            1.0,
-        );
-        result = stored_paint(source_over(deposit_paint(result), deposit_color(pigment_color), pigment));
-    }
-    if style.operation.w != 0u {
-        result *= 1.0 - coverage_increment;
-    }
-    return MaterialOutput(
-        result,
-        vec4<f32>(stroke_coverage, 0.0, 0.0, 1.0),
-        vec4<f32>(deposited_wetness, 0.0, 0.0, select(0.0, 1.0, deposited)),
-    );
 }
 
 fn wet_fragment(

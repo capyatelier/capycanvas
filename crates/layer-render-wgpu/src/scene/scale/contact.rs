@@ -115,7 +115,7 @@ impl Guard {
     fn capture(r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,level:&std::sync::OnceLock<u32>)->Option<Self> {
         if let Some(preview)=&r.preview_declaration && (preview.target()!=target || preview.contact_outputs().is_none() || *level.get_or_init(||preview.level())!=preview.level()) {return None;}
         (r.transform_preview.is_none() && r.moving_layer.is_none() && r.vector_preview.is_none() && r.vector_motion.is_none() && r.fill_preview.is_none())
-            .then(||Self {inspect_mask:packet.inspect_mask,clipping:r.clipping_preview,blend_space:packet.blend_space,watercolor:r.watercolor_style(target,packet.dab_batches)})
+            .then(||Self {inspect_mask:packet.inspect_mask,clipping:r.clipping_preview,blend_space:packet.blend_space,watercolor:r.watercolor_style(target)})
     }
 }
 fn reads(node:&graph::Node,target:SourceTarget,tainted:&mut crate::IdSet<usize>)->bool {

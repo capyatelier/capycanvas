@@ -154,6 +154,10 @@ fn external(edges:&layer_core::FillEdges,packet:FramePacket<'_>,preview:Option<&
     edges.lines.iter().map(|line|!crate::snapshot::capture_targets(line.snapshot.view().with_scope(&line.scope),&line.scope).iter()
         .any(|target|edited.contains(target))).collect()
 }
+pub(crate) fn line_reads(operation:&layer_core::RasterOperation)->Vec<SourceTarget> {
+    let RasterOperationKind::Fill {edges:Some(edges),..}=&operation.kind else {return Vec::new();};
+    edges.lines.iter().flat_map(|line|crate::snapshot::capture_targets(line.snapshot.view().with_scope(&line.scope),&line.scope)).collect()
+}
 fn same_edges(a:&layer_core::FillEdges,b:&layer_core::FillEdges)->bool {
     Arc::ptr_eq(&a.snapshot,&b.snapshot) && a.colour_on_solid==b.colour_on_solid && a.translucent_seed==b.translucent_seed && a.position==b.position && a.tolerance==b.tolerance
         && a.lines.len()==b.lines.len() && a.lines.iter().zip(&b.lines).all(|(a,b)|
@@ -271,7 +275,7 @@ pub(crate) struct FillEdgesPreflight {
     owner:u64,color:layer_core::color::DocumentColor,inputs:Vec<Input>,steps:Vec<Step>,next:usize,
     capture:artwork::Capture,scene:Option<Box<Scene>>,seed:Texture,scratch:Vec<Texture>,zero:Texture,line_seeds:Vec<wgpu::Texture>,
     pages:Vec<((usize,[u32;2]),Texture,Texture)>,failure:Option<GpuRasterError>,unadmitted:Option<(u64,usize)>,complete:bool,
-    wait:crate::frame_demand::UnitWait,
+    wait:crate::frame_demand::UnitWait,lease:crate::watercolor::Lease,
 }
 impl FillEdgesPreflight {
     pub fn matches(&self,packet:FramePacket<'_>,color:layer_core::color::DocumentColor)->bool {
@@ -358,7 +362,7 @@ impl WgpuRasterizer {
         if requested.is_empty() {self.fill_edges_preflight=None;return true;}
         let required=requested.iter().any(|(..,committed)|*committed);
         if !self.compilation.require([&self.scene_pipelines.pipeline[fill_line_pipeline(&self.device)]],startup::DOCUMENT) {return false;}
-        let mut state=if let Some(state)=self.fill_edges_preflight.take().filter(|state|requested.iter().all(|(target,operation,_,external,_)|
+        let mut state=if let Some(state)=self.fill_edges_preflight.take().filter(|state|!state.lease.cancelled() && requested.iter().all(|(target,operation,_,external,_)|
             matches!(&operation.kind,RasterOperationKind::Fill {edges:Some(edges),..} if state.input(*target,edges,external,
                 packet.scene.target_extent(*target),packet.scene.target_offset(*target)).is_some()))) {state}else {
             let inputs:Vec<_>=requested.iter().map(|(target,operation,_,external,_)|Input {target:*target,operation:(**operation).clone(),external:external.clone(),
@@ -374,7 +378,8 @@ impl WgpuRasterizer {
             FillEdgesPreflight {owner:packet.scene.owner(),color:self.document_color(),inputs,steps,next:0,capture:Default::default(),scene:None,
                 seed:create_color_target(&self.device,[1;2],"prepared fill seed"),scratch:Vec::new(),
                 zero:create_target(&self.device,[SIDE;2],self.device.scalar_format(),"prepared fill empty cover"),line_seeds,pages:Vec::new(),
-                failure:bytes.is_none().then_some(GpuRasterError::SizeOverflow),unadmitted:bytes.map(|bytes|(bytes,scratch_count)),complete:true,wait:Default::default()}
+                failure:bytes.is_none().then_some(GpuRasterError::SizeOverflow),unadmitted:bytes.map(|bytes|(bytes,scratch_count)),complete:true,wait:Default::default(),
+                lease:self.wet.lease(requested.iter().flat_map(|(_,operation,..)|line_reads(operation)))}
         };
         if state.pending() {
             use crate::frame_demand::{Allowance,Producer,Turn,UnitWait};

@@ -321,6 +321,9 @@ impl<T> InputConsumer<T> {
     pub fn is_empty(&self) -> bool {
         self.inner.borrow().is_empty()
     }
+    pub fn len(&self) -> usize {
+        self.inner.borrow().slots()
+    }
     pub fn pop(&mut self) -> Option<T> {
         self.inner.get_mut().pop().ok()
     }

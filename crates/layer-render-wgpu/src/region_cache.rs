@@ -40,21 +40,7 @@ impl Cache {
             _=>false,
         })
     }
-    pub fn reads(&self,target:SourceTarget)->bool {
-        self.source.sources().iter().any(|source|match source {
-            RegionSource::Scene {snapshot,scope}=>{
-                let scene=snapshot.view();
-                match scope {
-                    SceneScope::Raw(raw)=>*raw==target,
-                    SceneScope::RawObjects(_)=>false,
-                    SceneScope::Members(members)=>dependencies(scene,members).iter().any(|&id|scene.source_target(id)==Some(target)
-                        || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
-                    _=>scene.source_owner(target).is_some(),
-                }
-            },
-            _=>true,
-        })
-    }
+    pub fn reads(&self,target:SourceTarget)->bool {reads(&self.source,self.frame.as_ref().map(|frame|frame.scene.view()),target)}
     pub fn matches(&self,r:&WgpuRasterizer,request:&RegionRequest,source:&RegionSource,enclosed:bool)->bool {
         self.lastwrite.as_ref().is_none_or(|owner|!owner.discarded())
             && self.frame.as_ref().zip(r.artwork_frame.as_ref()).is_none_or(|(old,new)|old.same_evaluation(new.packet(r.document_extent))
@@ -64,6 +50,38 @@ impl Cache {
             && self.source.sources().len()==source.sources().len()
             && self.source.sources().iter().zip(source.sources()).all(|(old,new)|same_source(r,&renewed(old,new,self.dirty.keys().copied()),new))
     }
+}
+fn reads(source:&RegionSource,frame:Option<SceneView<'_>>,target:SourceTarget)->bool {
+    match source {
+        RegionSource::Scene {snapshot,scope}=>{
+            let scene=snapshot.view();
+            match scope {
+                SceneScope::Raw(raw)=>*raw==target,
+                SceneScope::RawObjects(_)=>false,
+                SceneScope::Members(members)=>dependencies(scene,members).iter().any(|&id|scene.source_target(id)==Some(target)
+                    || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
+                _=>scene.source_owner(target).is_some(),
+            }
+        },
+        RegionSource::Intersection(sources)=>sources.iter().any(|source|reads(source,frame,target)),
+        RegionSource::Tonal(tonal)=>reads(&tonal.source,frame,target),
+        RegionSource::Source(read)|RegionSource::Coverage(read)|RegionSource::TransformedSelection {target:read,..}=>*read==target,
+        RegionSource::Objects(owner)|RegionSource::ObjectCoverage(owner)=>frame.is_none_or(|scene|scene.source_owner(target)==Some(*owner)),
+        RegionSource::Selection(_)|RegionSource::Modify(_)=>false,
+        RegionSource::Composite=>true,
+    }
+}
+pub(super) fn read_targets(frame:Option<SceneView<'_>>,source:&RegionSource)->BTreeSet<SourceTarget> {
+    fn scenes<'a>(source:&'a RegionSource,views:&mut Vec<SceneView<'a>>) {
+        match source {
+            RegionSource::Scene {snapshot,..}=>views.push(snapshot.view()),
+            RegionSource::Intersection(sources)=>for source in sources {scenes(source,views);},
+            RegionSource::Tonal(tonal)=>scenes(&tonal.source,views),
+            _=>{},
+        }
+    }
+    let mut views:Vec<_>=frame.into_iter().collect();scenes(source,&mut views);
+    views.iter().flat_map(|scene|scene.targets()).filter(|&target|reads(source,frame,target)).collect()
 }
 fn renewed(old:&RegionSource,new:&RegionSource,targets:impl Iterator<Item=SourceTarget>)->RegionSource {
     let mut result=old.clone();

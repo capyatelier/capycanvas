@@ -57,7 +57,6 @@ pub(crate) struct NativeEdit {
     promoter: Option<Arc<NativePromoter>>,
     colors: Vec<wgpu::Texture>,
     scalars: Vec<wgpu::Texture>,
-    preview_scalars: Vec<wgpu::Buffer>,
 }
 impl NativeEdit {
     fn new(r: &WgpuRasterizer, transfer: NativeTransfer) -> Self {
@@ -83,7 +82,6 @@ impl NativeEdit {
             transfer,
             colors,
             scalars,
-            preview_scalars: Vec::new(),
             color: recipes.color.clone(), scalar: recipes.scalar.clone(),
             promoter: recipes.promoter.clone(),
         }
@@ -129,7 +127,6 @@ impl NativeEdit {
             + self.scalar.storage_bytes()
             + self.colors.iter().map(texture_bytes).sum::<u64>()
             + self.scalars.iter().map(texture_bytes).sum::<u64>()
-            + self.preview_scalars.iter().map(wgpu::Buffer::size).sum::<u64>()
         // Transfer storage is owned/accounted by the shared scene decoder cache.
     }
 
@@ -221,50 +218,6 @@ impl Drop for NativeFrame {
 }
 
 impl WgpuRasterizer {
-    pub(crate) fn canonicalize_preview_watercolor(&mut self, encoder: &mut submission::CommandEncoder) -> Result<(), GpuRasterError> {
-        let depth=self.document_color().depth.coverage();
-        if self.native_edit.is_none() {return Ok(());}
-        let target=self.preview_declaration.as_ref().ok_or(GpuRasterError::Invariant("prepared canonicalize preview watercolor state is inconsistent"))?.target();
-        let coordinates=self.preview_watercolor_wetness_pages.iter().filter(|page|page.derived.is_some() && !self.preview_damage.intersect(page_rect(page.coordinate)).is_empty())
-            .map(|page|page.coordinate).collect::<Vec<_>>();
-        let mut outputs=Vec::with_capacity(coordinates.len());
-        for coordinate in coordinates {
-            let ticket=self.preview_version(target,RasterPlane::WatercolorWetness,coordinate,crate::scene::PreviewStage::Final)?;
-            let receipt=encoder.submission();
-            let page=self.preview_watercolor_wetness_pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap();
-            let active=page.active_secondary;
-            let write=page.surface_mut(active).revise(ticket.version(),&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
-            let ticket=ticket.written(write.complete());
-            let texture=write.value().texture.clone();
-            outputs.push((coordinate,texture,ticket.clone(),write.encoded(ticket.version())));
-        }
-        if outputs.is_empty() {return Ok(());}
-        let native=self.native_edit.as_mut().unwrap();let buffers=&mut native.preview_scalars;
-        while buffers.len()<outputs.len().min(MAX_BATCH_TILES) {
-            buffers.push(self.device.create_buffer(&wgpu::BufferDescriptor {label:Some("watercolor preview native coverage"),
-                size:u64::from(PAGE_SIZE).pow(2)*depth.bytes() as u64,usage:wgpu::BufferUsages::STORAGE,mapped_at_creation:false}));
-        }
-        let mut views=Default::default();
-        for chunk in outputs.chunks(MAX_BATCH_TILES) {
-            let requests=chunk.iter().enumerate().map(|(index,(_,texture,_,_))|NativeScalarRequest {
-                working:texture,encoded:&buffers[index],canonical:native.scalars.get(index).unwrap_or(texture),depth,region:[0,0,PAGE_SIZE,PAGE_SIZE],
-            }).collect::<Vec<_>>();
-            let scalar=native.scalar.prepare(&self.device,&requests,&mut views)?;
-            let promotions=requests.iter().map(|request|NativePromotion {canonical:request.canonical,working:request.working,region:request.region}).collect::<Vec<_>>();
-            let promotions=native.promoter.as_ref().map(|promoter|promoter.prepare(&self.device,&promotions,&mut views)).transpose()?;
-            {let mut pass=encoder.begin_compute_pass(&Default::default());native.scalar.encode(&mut pass,&scalar);}
-            if let (Some(promoter),Some(promotions))=(&native.promoter,promotions) {
-                encoder.reserve_passes(promotions.pass_count());promoter.encode(encoder,&promotions);
-            }
-        }
-        let actual=encoder.submission();
-        for (coordinate,_,ticket,encoding) in outputs {
-            encoding.publish(&actual);
-            self.preview_watercolor_wetness_pages.iter_mut().find(|page|page.coordinate==coordinate).unwrap().derived=Some(ticket);
-        }
-        Ok(())
-    }
-
     /// Admitted display, decoded-source and in-flight upload ceilings in bytes.
     pub fn display_memory_limits(&self) -> [u64; 3] {
         [self.memory.display_grant(), self.scene_tiers.display.limit(), self.source_tiles.borrow().upload_limit()]
@@ -425,19 +378,30 @@ impl WgpuRasterizer {
         })
     }
 
-    fn native_commit_keys(&self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])->Result<(usize,u64,u64),GpuRasterError> {
-        let pending=source_access::pending_roots(scene);
-        let mut keys=BTreeSet::new();
-        for &(target,ref output) in outputs {
-            if !pending.contains_key(&target) {continue;}
-            if let Some(key)=output.native_key() {keys.insert((target,key));}
-        }
-        for (&target,&scene) in &pending {keys.extend(self.native_capture_keys(scene,target,std::iter::empty()).into_iter().map(|key|(target,key)));}
+    pub(crate) fn native_output_keys(&self,targets:&BTreeMap<SourceTarget,SceneView<'_>>,planned:impl IntoIterator<Item=(SourceTarget,TileKey)>)
+        ->BTreeSet<(SourceTarget,TileKey)> {
+        let mut keys:BTreeSet<_>=planned.into_iter().filter(|(target,_)|targets.contains_key(target)).collect();
+        for (&target,&scene) in targets {keys.extend(self.native_capture_keys(scene,target,std::iter::empty()).into_iter().map(|key|(target,key)));}
+        keys
+    }
+
+    pub(crate) fn native_key_bytes(&self,scene:SceneView<'_>,target:SourceTarget,key:TileKey)->u64 {
+        key.plane.descriptor_for(self.document_color(),scene.color_mode(target)).byte_len([PAGE_SIZE;2]).unwrap() as u64
+    }
+
+    pub(crate) fn native_output_bytes(&self,targets:&BTreeMap<SourceTarget,SceneView<'_>>,keys:&BTreeSet<(SourceTarget,TileKey)>)->Result<(u64,u64),GpuRasterError> {
         let mut bytes=0u64;let mut largest=0;
-        for &(target,key) in &keys {
-            let size=key.plane.descriptor_for(self.document_color(),pending[&target].color_mode(target)).byte_len([PAGE_SIZE;2]).unwrap() as u64;
+        for &(target,key) in keys {
+            let size=self.native_key_bytes(targets[&target],target,key);
             bytes=bytes.checked_add(size).ok_or(GpuRasterError::SizeOverflow)?;largest=largest.max(size);
         }
+        Ok((bytes,largest))
+    }
+
+    fn native_commit_keys(&self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])->Result<(usize,u64,u64),GpuRasterError> {
+        let pending=source_access::pending_roots(scene);
+        let keys=self.native_output_keys(&pending,outputs.iter().filter_map(|(target,output)|Some((*target,output.native_key()?))));
+        let (bytes,largest)=self.native_output_bytes(&pending,&keys)?;
         Ok((keys.len(),bytes,largest))
     }
 
@@ -609,7 +573,7 @@ impl WgpuRasterizer {
         let (bytes,largest)=job.remaining();
         let capture=job.frame.capture.as_mut().ok_or(GpuRasterError::Invariant("a native job holds its capture"))?;
         let worker=self.raster.as_ref().and_then(|runtime|runtime.worker.as_ref()).ok_or(GpuRasterError::Invariant("a native capture has a backing worker"))?;
-        if let Some(error)=worker.error.lock().unwrap().clone() {return Err(GpuRasterError::Effect(error));}
+        if let Some(error)=worker.error.lock().unwrap().as_ref() {return Err(GpuRasterError::Effect(error.to_string()));}
         if !capture.outputs.is_empty() {
             if !worker.ready() {return Err(GpuRasterError::NotReady);}
             worker.submit_batch(capture.take_window(Arc::downgrade(&job.returned)))?;
@@ -756,15 +720,13 @@ impl WgpuRasterizer {
         commit: bool,
     ) -> Result<(), GpuRasterError> {
         let runtime = self.raster.as_mut().unwrap();
-        if let Some(capture) = frame.capture.take()
-            && !capture.outputs.is_empty() {
-                runtime
-                    .worker
-                    .as_ref()
-                    .unwrap()
-                    .submit_batch(capture)?;
-            }
+        let refused = frame.capture.take().filter(|capture| !capture.outputs.is_empty())
+            .and_then(|capture| runtime.worker.as_ref().unwrap().submit_batch(capture).err());
         while let Some(publication) = frame.publications.pop() {
+            if let Some(error) = &refused {
+                let _ = publication.revision.publish(Err(error.to_string()));
+                continue;
+            }
             let data = if commit {
                 match publication.revision.publish(Ok(publication.data)) {
                     Err(_) if publication.revision.failed() => continue,

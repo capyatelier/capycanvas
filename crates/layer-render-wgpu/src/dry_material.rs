@@ -158,7 +158,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
             preview,
             "fn material_result(p:vec4<f32>)->MaterialOutput {return pointwise_material_result(p);}"]),
         _ => {
-            let name=match operation {M::Liquify=>unreachable!("liquify reconstructs its original source"),M::Smudge=>"smudge",M::Wet=>"wet",_=>"watercolor"};
+            let name=match operation {M::Smudge=>"smudge",M::Wet=>"wet",_=>unreachable!("liquify reconstructs its original source")};
             let [width,height]=crate::destination_material::workgroup(operation);
             let dither=matches!(entries,Entries::Blend(blender) if blender.kind==layer_core::BlenderKind::Dither);
             let cells=matches!(entries,Entries::Blend(blender) if blender.cells);
@@ -364,11 +364,11 @@ fn storage_entry(binding: u32, format: wgpu::TextureFormat, read_write: bool) ->
 }
 
 /// The style and page outputs of a destination kernel: color, then stroke
-/// coverage, then watercolor wetness. In-place outputs also mark changed cells.
-pub(super) fn output_layouts<const N: usize>(device: &PipelineDevice, in_place: bool) -> [wgpu::BindGroupLayout; N] {
-    std::array::from_fn(|scalars| {
+/// coverage. In-place outputs also mark changed cells.
+pub(super) fn output_layouts(device: &PipelineDevice, in_place: bool) -> [wgpu::BindGroupLayout; 2] {
+    [false, true].map(|coverage| {
         let mut entries = vec![style_entry(), storage_entry(1, wgpu::TextureFormat::Rgba32Float, in_place)];
-        entries.extend((2..2 + scalars as u32).map(|binding| storage_entry(binding, wgpu::TextureFormat::R32Float, false)));
+        entries.extend(coverage.then(|| storage_entry(2, wgpu::TextureFormat::R32Float, false)));
         if in_place {
             entries.push(crate::bindings::buffer(3, wgpu::ShaderStages::COMPUTE,
                 wgpu::BufferBindingType::Storage { read_only: false }, false, NonZeroU64::new(20)));
@@ -386,18 +386,17 @@ pub(super) fn dither_output_layout(device: &PipelineDevice) -> wgpu::BindGroupLa
 /// A page output binding, retained by the coverage page when there is one.
 pub(super) fn output_binding(device:&PipelineDevice,style_buffer:&wgpu::Buffer,layout:&wgpu::BindGroupLayout,
     color:&resident::RasterWrite<'_,PageSurface>,coverage:Option<&resident::RasterWrite<'_,PageSurface>>,
-    wetness:Option<&resident::RasterWrite<'_,PageSurface>>,changed:Option<&wgpu::Buffer>)->wgpu::BindGroup {
-    let color=color.value();let coverage=coverage.map(|write|write.value());let wetness=wetness.map(|write|write.value());
+    changed:Option<&wgpu::Buffer>)->wgpu::BindGroup {
+    let color=color.value();let coverage=coverage.map(|write|write.value());
     let style = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
         buffer: style_buffer, offset: 0, size: NonZeroU64::new(mem::size_of::<StyleGpu>() as u64),
     });
     let entries = [(0, Some(style)), (1, Some(wgpu::BindingResource::TextureView(&color.view))),
-        (2, coverage.map(|page| wgpu::BindingResource::TextureView(&page.view))),
-        (3, wetness.map(|page| wgpu::BindingResource::TextureView(&page.view))), (3, changed.map(wgpu::Buffer::as_entire_binding))]
+        (2, coverage.map(|page| wgpu::BindingResource::TextureView(&page.view))), (3, changed.map(wgpu::Buffer::as_entire_binding))]
         .into_iter().filter_map(|(binding, resource)| resource.map(|resource| wgpu::BindGroupEntry { binding, resource }))
         .collect::<Vec<_>>();
     coverage.unwrap_or(color).material.output.get(
-        (style_buffer.clone(), color.view.clone(), [coverage, wetness].map(|p| p.map(|p| p.view.clone())), changed.cloned()),
+        (style_buffer.clone(), color.view.clone(), coverage.map(|p| p.view.clone()), changed.cloned()),
         |_| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("destination material page output"), layout, entries: &entries }),
     )
 }
@@ -405,7 +404,7 @@ pub(super) fn output_binding(device:&PipelineDevice,style_buffer:&wgpu::Buffer,l
 impl Pipelines {
     /// `shared` holds the target, material source and texture layouts;
     /// `outputs` the write-only output layouts.
-    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], in_place: bool, outputs: &[wgpu::BindGroupLayout; 3]) -> Self {
+    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], in_place: bool, outputs: &[wgpu::BindGroupLayout; 2]) -> Self {
         let layouts = if in_place { output_layouts(device, true) } else { [outputs[0].clone(), outputs[1].clone()] };
         let gather_layout = crate::bindings::layout(device, "dry display inputs", &[style_entry(),
             storage_entry(4, wgpu::TextureFormat::Rgba32Float, false), storage_entry(5, wgpu::TextureFormat::R32Float, false),
@@ -500,7 +499,7 @@ impl Pipelines {
     pub fn gather_layout(&self)->&wgpu::BindGroupLayout {&self.gather_layout}
     pub fn output(&self,device:&PipelineDevice,style:&wgpu::Buffer,color:&resident::RasterWrite<'_,PageSurface>,
         coverage:Option<&resident::RasterWrite<'_,PageSurface>>,changed:Option<&wgpu::Buffer>)->wgpu::BindGroup {
-        output_binding(device,style,&self.layouts[usize::from(coverage.is_some())],color,coverage,None,changed)
+        output_binding(device,style,&self.layouts[usize::from(coverage.is_some())],color,coverage,changed)
     }
 
 }
@@ -520,7 +519,7 @@ impl WgpuRasterizer {
     /// with no stroke coverage has only zero inputs and skips it.
     pub(super) fn dry_display_gathers(&self, batch: &DabBatch) -> bool {
         self.dry_display(batch) && self.dry_material_block(batch) > 1
-            && (!self.compact_preview_contribution(batch) || BrushPassPlan::for_device(&batch.style, &self.device).state.coverage)
+            && (!self.compact_preview_contribution(batch) || BrushPassPlan::for_device(&batch.style, &self.device).coverage)
     }
 
     pub(super) fn dry_material_block(&self, batch: &DabBatch) -> u32 {
@@ -875,12 +874,12 @@ mod tests {
                     if write_only { crate::test_support::write_only_dry_material(&mut r); }
                     let plan = BrushPassPlan::for_device(&style, &r.device);
                     assert!(plan.direct.is_none(), "{case:?}");
-                    assert_eq!(plan.state.coverage, case.coverage || case.accumulation == Uniform && case.opacity == 1., "{case:?}");
+                    assert_eq!(plan.coverage, case.coverage || case.accumulation == Uniform && case.opacity == 1., "{case:?}");
                     let slot = OPERATIONS.iter().position(|&operation| operation == plan.material).unwrap() * 2;
                     let base_flags = contact_flags(style.contact) | if case.accumulation == Uniform { 128 } else { 0 };
                     let mut identities = Vec::new();
                     for &extra in &extras {
-                        for coverage in [false, true].into_iter().filter(|&coverage| !coverage || plan.state.coverage) {
+                        for coverage in [false, true].into_iter().filter(|&coverage| !coverage || plan.coverage) {
                             let p = &r.pipelines.dry_material;
                             let selected_extra = route(&style, extra);
                             let expected = p.selected_kernel(&style, plan.material, coverage, selected_extra).clone();
@@ -926,7 +925,7 @@ mod tests {
                     let painted = if case.preview { &preview } else { &color };
                     assert!(painted.iter().any(|(_, bytes)| bytes.chunks_exact(16)
                         .any(|p| f32::from_le_bytes(p[12..16].try_into().unwrap()) > 0.)), "{case:?}: raw paint must be nonempty");
-                    if plan.state.coverage {
+                    if plan.coverage {
                         assert_eq!(plan.material, MaterialOperation::Coverage, "{case:?}");
                         if case.preview {
                             assert!(coverage.is_empty() && preview_coverage.is_empty(),
@@ -1099,11 +1098,11 @@ mod tests {
                 let plan = BrushPassPlan::for_device(&style, &renderer.device);
                 let ready = |kernels: &Kernels| kernels.iter().filter(|k| k.ready()).count();
                 let blended = p.blended.values().map(ready).sum::<usize>();
-                let copied = if p.in_place() {1+usize::from(plan.state.coverage)}
+                let copied = if p.in_place() {1+usize::from(plan.coverage)}
                     else {usize::from(plan.material == MaterialOperation::Deposit && dry_flow(&style))};
                 println!("{preset:?} {blend:?}: {blended} blend kernels, copy {}", p.copy_kernel(false).ready());
-                assert_eq!(blended, 1 + usize::from(plan.state.coverage), "{preset:?} {blend:?} compiles its commit and prediction kernels");
-                assert!(p.selected_kernel(&style, plan.material, plan.state.coverage, 0).ready() && p.selected_kernel(&style, plan.material, false, 0).ready());
+                assert_eq!(blended, 1 + usize::from(plan.coverage), "{preset:?} {blend:?} compiles its commit and prediction kernels");
+                assert!(p.selected_kernel(&style, plan.material, plan.coverage, 0).ready() && p.selected_kernel(&style, plan.material, false, 0).ready());
                 assert_eq!(ready(&p.kernels) + p.variants.values().map(ready).sum::<usize>() + usize::from(p.gather.ready()), 0,
                     "{preset:?} {blend:?} compiles no normal kernel");
                 assert_eq!(p.copy.iter().filter(|k| k.ready()).count(), copied, "{preset:?} {blend:?} prepares the unchanged-pixel copies its prediction binds");
@@ -1275,7 +1274,7 @@ mod tests {
         let clone = names(&[include_str!("retouch_sample.wgsl"), include_str!("material_clone.wgsl")], &["clone_source_at"]);
         let blend = names(&[include_str!("blend_modes.wgsl")], &["blend"]);
         let pointwise = names(&[include_str!("material_pointwise.wgsl")], &[]);
-        let fragments = ["smudge_fragment", "wet_fragment", "watercolor_fragment"];
+        let fragments = ["smudge_fragment", "wet_fragment"];
         let absent = |present: &BTreeSet<String>, feature: &BTreeSet<String>, what: &str| {
             let found: Vec<_> = present.intersection(feature).collect();
             assert!(found.is_empty(), "{what} reaches {found:?}");
@@ -1303,7 +1302,7 @@ mod tests {
             }
         }
         use crate::destination_material::{self as destination, Entry, Taps};
-        let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "traced_sample", "exchange_pickup", "footprint_tap"]);
+        let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "exchange_pickup", "footprint_tap"]);
         for flags in [0, 128] {for operation in destination::OPERATIONS {for taps in [Taps::Near, Taps::Far] {for &entry in destination::entries(operation, taps) {
             let what = format!("{operation:?} {taps:?} {entry:?} {flags:#x}");
             let present = compiled(destination::module(operation, 0, destination::PLAIN, taps), flags, operation, entry.name());

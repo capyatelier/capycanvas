@@ -37,6 +37,7 @@ struct Prepared {
     pixels: wgpu::Buffer,
     remaining: VecDeque<[u32; 2]>,
     valid: Arc<std::sync::atomic::AtomicBool>,
+    lease: Option<crate::watercolor::Lease>,
 }
 
 pub(super) struct SourceThumbnails {
@@ -275,7 +276,7 @@ impl SourceThumbnails {
         tile_limit: usize,
     ) -> Result<bool, GpuRasterError> {
         self.prepared.retain(|p| p.revision == r.artwork_revision && p.source.strong_count() > 0
-            && p.valid.load(std::sync::atomic::Ordering::Acquire));
+            && p.valid.load(std::sync::atomic::Ordering::Acquire) && p.lease.as_ref().is_none_or(|lease| !lease.cancelled()));
         let cached = self.prepared.iter().position(|p| p.layer == layer
             && p.source.ptr_eq(&overview.source) && p.offset == overview.offset && p.extent == overview.extent);
         let write = crate::submission::CacheWrite::new();
@@ -289,7 +290,7 @@ impl SourceThumbnails {
             coordinates.extend(r.native_color_coordinates(layer));
             Prepared { layer, revision: r.artwork_revision, source: overview.source.clone(), offset: overview.offset, extent: overview.extent,
                 pixels, remaining: coordinates.into_iter().filter(|c| !page_rect(*c)
-                    .intersect(PixelRect::full(overview.extent)).is_empty()).collect(), valid: write.validity() }
+                    .intersect(PixelRect::full(overview.extent)).is_empty()).collect(), valid: write.validity(), lease: Some(r.wet.lease([layer])) }
         };
         let changed = cached.is_none() || (!prepared.remaining.is_empty() && tile_limit > 0);
         let mut pending=None;
@@ -314,6 +315,7 @@ impl SourceThumbnails {
         }
         if changed { write.track(encoder); prepared.valid = write.validity(); }
         let ready = prepared.remaining.is_empty();
+        if ready { prepared.lease = None; }
         self.prepared.push_back(prepared);
         while self.prepared.len() > OVERVIEWS { self.prepared.pop_front(); }
         if let Some(error)=pending {return Err(error);}Ok(ready)

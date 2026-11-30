@@ -20,6 +20,34 @@ fn descriptor(depth: SampleDepth) -> PixelDescriptor {
 }
 
 #[test]
+fn a_readback_a_device_loss_cancels_fails_its_tiles_as_a_stop() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let native = texture(&r, wgpu::TextureFormat::Rgba8Uint);
+    let copies = [TileCapture { source: CaptureSource::Texture(&native), tile: RasterTile::pending(descriptor(SampleDepth::U8)) }];
+    r.device.loss().report("Canvas GPU stopped (Unknown): test".into());
+    r.device.poll_binding().retire_lost(|| {});
+    let capture = r.capture_tiles(&copies).unwrap();
+    assert!(std::thread::spawn(move || capture.finish()).join().unwrap().is_err(), "the lost device cancels the readback");
+    assert!(matches!(copies[0].tile.try_backing_outcome(), Some(Err(RasterFailure::Stopped(_)))),
+        "the cancelled tile records the stop: {:?}", copies[0].tile.try_backing_outcome().map(|outcome| outcome.err()));
+}
+
+#[test]
+fn a_mapping_error_delivered_before_a_device_loss_stays_ordinary() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let native = texture(&r, wgpu::TextureFormat::Rgba8Uint);
+    let copies = [TileCapture { source: CaptureSource::Texture(&native), tile: RasterTile::pending(descriptor(SampleDepth::U8)) }];
+    let mut capture = r.capture_tiles(&copies).unwrap();
+    let (reply, ready) = std::sync::mpsc::channel();
+    capture.chunks[0].ready = ready;
+    let refused = RasterFailure::Failed("Raster mapping was refused".into());
+    reply.send(Err(refused.clone())).unwrap();
+    r.device.loss().report("Canvas GPU stopped (Unknown): test".into());
+    assert!(std::thread::spawn(move || capture.finish()).join().unwrap().is_err());
+    assert_eq!(copies[0].tile.try_backing_outcome().and_then(|outcome| outcome.err()), Some(refused), "the delivered cause is kept");
+}
+
+#[test]
 fn mixed_native_capture_is_exact_across_chunks_and_later_writes() {
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let native8 = texture(&r, wgpu::TextureFormat::Rgba8Uint);

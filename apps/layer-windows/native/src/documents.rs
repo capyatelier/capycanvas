@@ -760,7 +760,7 @@ impl DocumentService {
                 return Ok(());
             }
             self.close_window = true;
-            self.quit_pending=host.session.state().document_file.busy||self.active.is_some()||self.activating||!host.session.can_park_document();
+            self.quit_pending=host.session.state().document_file.busy||self.active.is_some()||self.activating||!host.session.can_close_session();
             if self.quit_pending{return Ok(());}
             let previous = host.session.state().revision;
             let change = host.session.request_session_close()?;

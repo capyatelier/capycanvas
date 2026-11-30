@@ -58,6 +58,7 @@ pub(super) struct RegionRequests {
     rx: Option<frame_demand::Delivery<(RegionResult,u32)>>,
     modify_source: Option<ModifySource>,
     charge: crate::residency::Charge,
+    lease: Option<crate::watercolor::Lease>,
 }
 struct Preparation {request:RegionRequest,enclosed:bool,recipes:Arc<compile::Needs>,wait:frame_demand::UnitWait}
 /// The selection Select › Modify refines, prepared at document resolution,
@@ -121,6 +122,7 @@ impl RegionRequests {
             rx: None,
             modify_source: None,
             charge: r.raster_tiers.paint.charge(0),
+            lease: None,
         })
     }
     /// Drop the request in progress; a readback already in flight is ignored.
@@ -134,6 +136,7 @@ impl RegionRequests {
         self.waiting = None;
         self.areas = None;
         self.running = None;
+        self.lease = None;
         if self.pending.take().is_some() {
             self.rx = None;
             self.readback=None;
@@ -452,11 +455,14 @@ impl RegionRequests {
     }
     fn slot_free(&self)->bool {self.pace.lock().unwrap().in_flight<selection_refine::CHUNKS_IN_FLIGHT}
     pub fn changed(&mut self,packet:FramePacket<'_>,restored:&[(SourceTarget,PixelRect)]) {
-        let Some(cache)=&mut self.cache else {return;};
-        if packet.reset_layers {self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;}
+        if self.cache.is_some() && packet.reset_layers {self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;}
         let mut damage=restored.to_vec();
         damage.extend(packet.dab_batches.iter().filter(|batch|batch.kind!=DabBatchKind::Preview)
             .map(|batch|(batch.target,batch_pixel_rect(batch,packet.scene.target_extent(batch.target)))));
+        self.damaged(packet.scene,packet.document_extent,damage);
+    }
+    pub fn damaged(&mut self,scene:SceneView<'_>,extent:[u32;2],mut damage:Vec<(SourceTarget,PixelRect)>) {
+        let Some(cache)=&mut self.cache else {return;};
         damage.retain(|(target,rect)|cache.reads(*target) && !rect.is_empty());
         if damage.is_empty() {return;}
         self.scope=None;
@@ -466,7 +472,7 @@ impl RegionRequests {
             self.cache=None;self.raw.cancel();self.flood.cancel_lines();return;
         }
         for (target,rect) in damage {
-            let rect=DocRect::from(rect).translated(packet.scene.target_offset(target)).in_frame(packet.document_extent);
+            let rect=DocRect::from(rect).translated(scene.target_offset(target)).in_frame(extent);
             cache.dirty.entry(target).or_default().extend(page_coordinates(rect));
         }
         if !cache.ready && cache.classified {cache.reclassify=true;return;}
@@ -1044,6 +1050,8 @@ impl WgpuRasterizer {
             regions=self.regions.take().unwrap();
         }
         regions.fill_seed=None;regions.footprint=regions.raw.committed();
+        let (request,fill)=match &task {RegionTask::Fill {request,target,..}=>(request,Some(*target)),RegionTask::Mask(request)|RegionTask::FlatAreas(request)=>(request,None)};
+        regions.lease=Some(self.wet.lease(cache::read_targets(self.artwork_frame.as_ref().map(|frame|frame.scene.view()),&request.source).into_iter().chain(fill)));
         let result = match task {
             RegionTask::Fill {request,target,position}=>{
                 regions.fill_seed=Some((target,position,None));
@@ -1061,7 +1069,7 @@ impl WgpuRasterizer {
             let mut regions=self.regions.take().unwrap();
             let mut job=regions.areas.take().unwrap();
             let result=job.advance(self,&mut regions);
-            if matches!(result,Ok(None)) {regions.areas=Some(job);}
+            if matches!(result,Ok(None)) {regions.areas=Some(job);} else {regions.lease=None;}
             if result.is_err() {regions.cancel();}
             self.keep_regions(regions);
             return result.transpose();
@@ -1098,6 +1106,7 @@ impl WgpuRasterizer {
                 &wgpu::CommandEncoderDescriptor { label: Some("refine selection") },
             );
             let result = requests.advance(self, encoder, running);
+            if result.is_err() { requests.lease = None; }
             self.keep_regions(requests);
             if let Err(error) = result {
                 return Some(Err(error));
@@ -1124,6 +1133,7 @@ impl WgpuRasterizer {
             Ok((result,_))=>{requests.cache_request=None;requests.scope=None;Ok(result)},
             Err(error)=>{if let Some(cache)=&mut requests.cache {cache.ready=false;}requests.cache_request=None;requests.scope=None;Err(error)},
         };
+        requests.lease=None;
         if let Ok(result)=&result {self.selection_clip.remember_pixels(&result.pixels,region.coverage.clone());}
         Some(result.map(RegionOutput::Mask))
     }

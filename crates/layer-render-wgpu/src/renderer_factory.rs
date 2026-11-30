@@ -176,7 +176,6 @@ pub(super) struct Recipes {
     pub material_layout: wgpu::BindGroupLayout,
     pub edge_layout: wgpu::BindGroupLayout,
     pub watercolor_layout: wgpu::BindGroupLayout,
-    pub transport_layout: wgpu::BindGroupLayout,
     pub pipelines: Arc<Pipelines>,
     pub scene: scene::Pipelines,
     pub transforms: Arc<paint_transform::Recipes>,
@@ -234,24 +233,16 @@ impl Recipes {
         let edge_layout = fragment_textures_layout(device, 10, "layer post-stroke edge sources");
         let watercolor_layout = bindings::layout(device, "layer watercolor pigment and wetness neighborhood",
             &(0..10).map(|i| bindings::texture(i, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, false)).collect::<Vec<_>>());
-        let transport_layout = bindings::layout(device, "layer watercolor transport sources",
-            &(0..8).map(|i| bindings::texture(i, wgpu::ShaderStages::COMPUTE, false)).chain([
-                bindings::storage_texture(8, wgpu::ShaderStages::COMPUTE, device.working_format(), wgpu::StorageTextureAccess::WriteOnly),
-                bindings::storage_texture(9, wgpu::ShaderStages::COMPUTE, device.scalar_format(), wgpu::StorageTextureAccess::WriteOnly),
-                bindings::buffer(10, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Uniform, true, NonZeroU64::new(160)),
-            ]).collect::<Vec<_>>());
         let pipelines = create_pipelines(
             device,
             PipelineLayouts {
                 style: &style_layout,
-                texture: &texture_layout,
                 float_texture: &float_texture_layout,
                 advanced_texture: &advanced_texture_layout,
                 target: &target_layout,
                 material: &material_layout,
                 edge: &edge_layout,
                 watercolor: &watercolor_layout,
-                transport: &transport_layout,
             },
         );
         let masks = Arc::new(layer_masks::Pipelines::new(device, &style_layout, &target_layout, &texture_layout, &advanced_texture_layout));
@@ -264,7 +255,7 @@ impl Recipes {
         let portable = Arc::new(portable_blend::Pipelines::new(&device.for_recipe()));
         *device.blend_pipelines.lock().unwrap() = Arc::downgrade(&portable);
         Self { sampler, brush_sampler, style_layout, texture_layout, float_texture_layout, advanced_texture_layout, target_layout,
-            material_layout, edge_layout, watercolor_layout, transport_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
+            material_layout, edge_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
     }
 }
 

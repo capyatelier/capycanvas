@@ -148,21 +148,27 @@ fn erase_follows_hard_soft_and_inverted_coverage_and_rewrites_only_covered_pages
     }
 }
 
+pub(super) fn authored_wash(r: &mut WgpuRasterizer, layer: &mut Document, extent: [u32; 2], center: [f32; 2], radius: f32) {
+    crate::test_support::submit_ready(r, packet(layer.scene(), extent)).unwrap();
+    let watercolor = layer_core::raster::RasterWatercolor { wet_edge: 0.72, burnt_edge: 0.18, edge_width: 10. };
+    let mut still = dab([0.; 4]);
+    still.center = Point { x: center[0], y: center[1] };
+    still.radii = [radius + 2. * watercolor.edge_width; 2];
+    still.flow = 0.;
+    paint_mut(layer).raster = RasterRevision::backed(super::wet_fixture::wet_raster(layer.composition().color, watercolor,
+        page_coordinates(pixel_rect(still.bounds(), extent)), [51, 77, 204, 204], 220,
+        |x, y| (x as f32 + 0.5 - center[0]).hypot(y as f32 + 0.5 - center[1]) < radius));
+    crate::test_support::submit_ready(r, FramePacket { restore_rasters: &[(target(layer), paint(layer).raster.clone())], ..packet(layer.scene(), extent) }).unwrap();
+    let edit = DabBatch { stroke_id: StrokeId(u64::MAX), ..crate::test_support::dab_batch(target(layer), crate::tests::unfed_erase_style(), still.bounds()) };
+    crate::test_support::submit_ready(r, FramePacket { dabs: &[still], dab_batches: &[edit], ..packet(layer.scene(), extent) }).unwrap();
+    assert!(r.paint_layers[0].watercolor.is_some());
+}
+
 #[test]
 fn a_whole_layer_erase_settles_watercolor_before_erasing() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "watercolor erase");
-    let mut stroke = batch(target(&layer));
-    stroke.style = preset_style(layer_core::DefaultBrushPreset::WatercolorWash);
-    stroke.damage = Rect { min: Point { x: 40., y: 40. }, max: Point { x: 260., y: 260. } };
-    let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
-    ink.center = Point { x: 150., y: 150. };
-    ink.radii = [100.; 2];
-    ink.material = [0.5, 0.8, 1., 0.8];
-    paint_mut(&mut layer).raster = RasterRevision::pending();
-    frame(&mut r, layer.scene(), &[ink], &[stroke], &[]);
-    paint_mut(&mut layer).raster.wait_data().unwrap();
-    assert!(r.paint_layers[0].watercolor.is_some());
+    authored_wash(&mut r, &mut layer, EXTENT, [150., 150.], 100.);
     let before = image(&mut r);
     let full = Rect { min: Point::default(), max: Point { x: 600., y: 300. } };
     run(&mut r, &mut layer, erase_operation(rectangle([140., 20., 300., 300.]), false), full, &[]);
@@ -191,16 +197,7 @@ fn a_whole_layer_erase_settles_watercolor_pages_in_any_order() {
     let settled = |reverse: bool| {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let mut layer = paint_document(EXTENT, "watercolor erase order");
-        let mut stroke = batch(target(&layer));
-        stroke.style = preset_style(layer_core::DefaultBrushPreset::WatercolorWash);
-        stroke.damage = Rect { min: Point { x: 156., y: 40. }, max: Point { x: 356., y: 240. } };
-        let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
-        ink.center = Point { x: 256., y: 140. };
-        ink.radii = [100.; 2];
-        ink.material = [0.5, 0.8, 1., 0.8];
-        paint_mut(&mut layer).raster = RasterRevision::pending();
-        frame(&mut r, layer.scene(), &[ink], &[stroke], &[]);
-        paint_mut(&mut layer).raster.wait_data().unwrap();
+        authored_wash(&mut r, &mut layer, EXTENT, [256., 140.], 100.);
         if reverse { r.paint_layers[0].pages.reverse(); }
         let full = Rect { min: Point::default(), max: Point { x: 600., y: 300. } };
         run(&mut r, &mut layer, erase_operation(rectangle([560., 260., 600., 300.]), false), full, &[]);
@@ -258,20 +255,6 @@ fn saved(document: &Document) -> Result<Document, String> {
     Document::from_artwork(artwork).map_err(|error| error.to_string())
 }
 
-fn paint_wash(r: &mut WgpuRasterizer, layer: &mut Document, stroke: u64, center: [f32; 2]) {
-    let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
-    ink.center = Point { x: center[0], y: center[1] };
-    ink.radii = [140.; 2];
-    ink.material = [0.5, 0.8, 1., 0.8];
-    let mut wet = batch(target(layer));
-    wet.stroke_id = StrokeId(stroke);
-    wet.style = preset_style(layer_core::DefaultBrushPreset::WatercolorWash);
-    wet.damage = Rect { min: Point { x: center[0] - 140., y: center[1] - 140. }, max: Point { x: center[0] + 140., y: center[1] + 140. } };
-    paint_mut(layer).raster = RasterRevision::pending();
-    frame(r, layer.scene(), &[ink], &[wet], &[]);
-    paint(layer).raster.wait_data().unwrap();
-}
-
 fn restore(r: &mut WgpuRasterizer, layer: &Document) {
     frame(r, layer.scene(), &[], &[], &[(target(layer), paint(layer).raster.clone())]);
 }
@@ -307,7 +290,7 @@ fn a_settled_watercolor_layer_saves_reopens_and_survives_undo_and_redo() {
     for (name, settle) in settles {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let mut layer = paint_document(EXTENT, "settled watercolor");
-        paint_wash(&mut r, &mut layer, 1, [384., 150.]);
+        authored_wash(&mut r, &mut layer, EXTENT, [384., 150.], 320.);
         let (wet, before, painted) = (authored(&layer), layer.clone(), image(&mut r));
         assert!(wet.0.is_some() && wetness(&wet) == 6, "{name}: six wet pages");
         assert!(authored(&saved(&layer).unwrap()) == wet, "{name}: the wet drawing reopened differently");
@@ -350,17 +333,24 @@ fn a_settled_watercolor_layer_saves_reopens_and_survives_undo_and_redo() {
 }
 
 #[test]
-fn a_settled_watercolor_layer_takes_a_new_wash_and_saves() {
+fn a_settled_watercolor_layer_takes_a_new_stroke_and_saves() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut layer = paint_document(EXTENT, "rewetted watercolor");
-    paint_wash(&mut r, &mut layer, 1, [384., 150.]);
-    let full = Rect { min: Point::default(), max: Point { x: 600., y: 300. } };
-    run(&mut r, &mut layer, erase_operation(rectangle([224., 100., 304., 180.]), false), full, &[]);
-    paint_wash(&mut r, &mut layer, 2, [200., 150.]);
-    let wet = authored(&layer);
-    assert!(wet.0.is_some() && wet.1.keys().any(|key| key.plane == RasterPlane::WatercolorWetness));
-    assert!(r.paint_layers[0].watercolor.is_some());
-    assert!(authored(&saved(&layer).unwrap()) == wet);
+    let mut layer = paint_document(EXTENT, "repainted watercolor");
+    authored_wash(&mut r, &mut layer, EXTENT, [384., 150.], 140.);
+    run(&mut r, &mut layer, erase_operation(rectangle([224., 100., 304., 180.]), false), Rect::from_extent(EXTENT), &[]);
+    let (settled, before) = (authored(&layer), image(&mut r));
+    let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
+    ink.center = Point { x: 200., y: 150. };
+    ink.radii = [60.; 2];
+    let mut stroke = batch(target(&layer));
+    stroke.style = DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash), layer_core::StrokeTool::Brush);
+    stroke.damage = ink.bounds();
+    paint_mut(&mut layer).raster = RasterRevision::pending();
+    frame(&mut r, layer.scene(), &[ink], &[stroke], &[]);
+    let painted = authored(&layer);
+    assert!(painted.0.is_none() && painted.1.keys().all(|key| key.plane == RasterPlane::Color), "the new stroke stays dry");
+    assert!(painted != settled && image(&mut r) != before, "the new stroke paints");
+    assert!(authored(&saved(&layer).unwrap()) == painted, "the repainted layer reopens as it was saved");
 }
 
 #[test]
@@ -542,17 +532,7 @@ fn backing(layer: &Document) -> BTreeMap<TileKey, Vec<u8>> {
 fn wash(extent: [u32; 2], center: [f32; 2], radius: f32) -> (WgpuRasterizer, Document) {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(extent, "watercolor wash");
-    let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
-    ink.center = Point { x: center[0], y: center[1] };
-    ink.radii = [radius; 2];
-    ink.material = [0.5, 0.8, 1., 0.8];
-    let mut stroke = batch(target(&layer));
-    stroke.style = preset_style(layer_core::DefaultBrushPreset::WatercolorWash);
-    stroke.damage = Rect { min: Point { x: center[0] - radius, y: center[1] - radius }, max: Point { x: center[0] + radius, y: center[1] + radius } };
-    paint_mut(&mut layer).raster = RasterRevision::pending();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
-    paint(&layer).raster.wait_data().unwrap();
-    assert!(r.paint_layers[0].watercolor.is_some());
+    authored_wash(&mut r, &mut layer, extent, center, radius);
     (r, layer)
 }
 

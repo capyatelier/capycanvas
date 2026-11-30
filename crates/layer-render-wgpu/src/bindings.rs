@@ -37,7 +37,7 @@ impl<K: PartialEq, const N: usize> CachedBinding<K, N> {
 /// stroke coverage and starting paint it binds.
 pub(super) type MaterialKey = ([wgpu::Buffer; 2], [wgpu::TextureView; 11]);
 pub(super) type MaterialOutput =
-    CachedBinding<(wgpu::Buffer, wgpu::TextureView, [Option<wgpu::TextureView>; 2], Option<wgpu::Buffer>)>;
+    CachedBinding<(wgpu::Buffer, wgpu::TextureView, Option<wgpu::TextureView>, Option<wgpu::Buffer>)>;
 
 pub(super) struct MaterialSources {
     pub key: MaterialKey,
@@ -72,7 +72,7 @@ impl MaterialBindings {
         self.input.forget(material);
         self.display.forget(material);
         self.gather.forget(|(style, written)| buffer(style) || written.iter().any(view));
-        self.output.forget(|(style, color, states, changed)| buffer(style) || view(color) || states.iter().flatten().any(view) || changed.as_ref().is_some_and(buffer));
+        self.output.forget(|(style, color, state, changed)| buffer(style) || view(color) || state.as_ref().is_some_and(view) || changed.as_ref().is_some_and(buffer));
     }
 }
 

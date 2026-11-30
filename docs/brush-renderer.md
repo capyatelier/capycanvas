@@ -64,15 +64,11 @@ deformation. Dry flow configuration remains the exact zero-state fast path.
 Full-opacity Uniform contact profiles, Uniform retouching, bristles and wet materials use
 stroke-ID-keyed R32Float coverage. Partial-opacity pointwise paint retains one
 immutable RGBA starting page per touched page; loaded wet paint
-uses the spatial GPU reservoir; and smudge uses ordered backtrace advection. Watercolor uses coverage
-plus same-layer pigment advection, with its edge derived live during composition
-and a separate sparse R32Float wetness channel, but no reservoir or drying
-clock. An optional brush-owned conductance texture triggers one bounded GPU
-exchange per submitted stroke update. Internally that exchange is three coarse-to-fine GPU
-stages that advance water/pigment along the gradient/curvature-derived tangent
-of the scalar field. Independent wet and dry flow rates let watercolor
-favor wet mixing and let a future ink preset favor capillary spread into dry
-paper through the same kernel.
+uses the spatial GPU reservoir; and smudge uses ordered backtrace advection. Watercolor
+injects its accepted dabs into a wash that the GPU keeps simulating on the
+layer's Paper after pen-up, and paces its changes into the layer's own pages; it
+uses no reservoir or stroke coverage. See
+[layer-wide watercolor](reference/painterly-paint-state.md#layer-wide-watercolor).
 The optional after-stroke edge remains only for non-watercolor brushes that
 request it.
 
@@ -85,12 +81,13 @@ request it.
 - Save real samples only; predicted samples remain visual-only.
 - Never perform an implicit GPU readback for drawing or presentation.
 - Capture drawing selection coverage per stroke. It limits stored pigment and
-  water; watercolor capillary transport applies the same coverage to donor
-  wetness and color mixing. Changing the selection does not rewrite old paint.
-- Watercolor edges remain a live effect of the combined wet layer, not of each
-  stroke's past selection. The outside band may extend beyond deposited paint.
-  Use **Mask: reveal selection** for a strict final-appearance boundary; the
-  layer mask clips pigment and its halo without baking or drying either field.
+  water; a Watercolor wash keeps water and pigment out of the cells its stroke's
+  selection excludes. Changing the selection does not rewrite old paint.
+- The edges of saved watercolor wetness remain a live effect of the combined wet
+  layer, not of each stroke's past selection. The outside band may extend beyond
+  deposited paint. Use **Mask: reveal selection** for a strict final-appearance
+  boundary; the layer mask clips pigment and its halo without baking or drying
+  either field.
 
 ## Performance rules
 
@@ -100,19 +97,16 @@ select the material variant for the captured stroke. Startup prepares the brush'
 direct, destination, Liquify and reservoir recipes before input is ready;
 revisiting that style reuses its compiled recipes. Full-opacity Flow contact needs
 no stroke-state page. Destination brushes build small neighborhood bind groups
-for touched sparse pages. Smudge, wet and watercolor brushes dispatch
+for touched sparse pages. Smudge and wet brushes dispatch
 all page jobs of a batch, and a wet batch's reservoir exchange, in one compute
-pass, with color, color-with-coverage and watercolor kernels; pointwise brushes
+pass, with color and color-with-coverage kernels; pointwise brushes
 of every blend mode use dry kernels with color and color-with-coverage entries.
 Both prevent an unused coverage feature from writing its state target. A single pass plan supplies the same attachment decision to page
 allocation, committed rendering, and prediction.
 [Liquify](internals/liquify.md) batches sparse coordinate-map updates and
 reconstructs color from the session's starting pixels, with separate passes for
 the map, first-touch mip reductions and color. Only damaged
-pixels are rasterized and recomposited. Capillary transport uses three
-incommensurate scalar-field-aligned hops rather than iterating one-pixel diffusion
-up to the requested distance. Its first stage writes whole ping-pong pages;
-the following stages overwrite the same region without page copies. Export readback and completed-work waits are explicit cold or benchmark
+pixels are rasterized and recomposited. Export readback and completed-work waits are explicit cold or benchmark
 operations.
 
 The current measured results and exact workload are in

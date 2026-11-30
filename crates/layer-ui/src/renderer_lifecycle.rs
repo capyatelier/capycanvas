@@ -215,15 +215,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn hold_document_switch(&mut self) -> Result<DocumentSwitch, String> {
         self.release_switch_contacts();
         self.prepare_document_action()?;
+        self.prepare_parking()?;
         Ok(self.open_document_switch())
     }
     pub fn can_park_document(&self) -> bool {
         self.can_park_document_after(&[])
     }
     pub fn can_park_document_after(&self, retired: &[u32]) -> bool {
-        let idle = if self.state.document_file.close_ready { self.require_document_snapshot_idle() } else { self.require_document_idle() };
+        self.parkable(retired, self.state.document_file.close_ready)
+    }
+    pub fn can_close_session(&self) -> bool {
+        self.parkable(&[], true)
+    }
+    fn parkable(&self, retired: &[u32], closing: bool) -> bool {
+        let idle = if closing { self.require_document_snapshot_idle() } else { self.require_document_idle() };
         self.document_switch_interaction_idle(self.rendering_suspended, retired) && self.deferred_edits.is_empty()
-            && (self.rendering_suspended || (idle.is_ok() && self.engine.can_park()))
+            && (self.rendering_suspended || (idle.is_ok() && self.engine.can_park() && (closing || self.parking_capture_fresh())))
     }
 
     pub(super) fn discard_render_requests(&mut self) {
@@ -261,6 +268,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.input(UiInput::Blur)?;
         self.end_color_contact();
         self.return_to_artwork()?;
+        self.finish_parking_capture();
         self.release_idle_document_buffers();
         self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
         self.rendering_suspended = true;
@@ -450,6 +458,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let retired_regions = self.input(UiInput::Blur)?.change.regions;
         self.cancel_transform()?;
         self.engine.discard_unsubmitted_input();
+        self.poll_file_boundary();
         self.input_pending = false;
         self.pen_contact = false;
         self.discard_render_requests();
@@ -483,7 +492,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.raise_message_notice(MessageId::DOCUMENTS_PACKAGE_DAMAGED_BODY);
             self.set_host_error(Some(self.localization().text(MessageId::DOCUMENTS_PACKAGE_DAMAGED_BODY).to_string()));
         }else if recovered? > 0 || interrupted {
-            self.set_host_error(Some(self.localization().text(MessageId::COMMON_CANVAS_STOPPED).to_string()));
+            self.set_host_error_copy(Some(DocumentHostErrorCopy::Document(DocumentHostError::CanvasStopped)));
         }
         Ok(damaged)
     }

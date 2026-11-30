@@ -17,8 +17,9 @@ fn omitted_ancestor_masks(scene: SceneView<'_>, layer: OccurrenceHandle) -> impl
     std::iter::successors(parent, move |id| scene.parent(*id)).take_while(move |id| !scene.includes(*id))
         .filter(move |id| scene.mask(*id).is_some_and(|(mask, _)| mask.enabled))
 }
+const WATERCOLOR_STENCIL:[[i32;2];5]=[[0,0],[-1,0],[1,0],[0,-1],[0,1]];
 fn watercolor_stencil(coordinate:[u32;2])->impl Iterator<Item=Option<[u32;2]>> {
-    [[0,0],[-1,0],[1,0],[0,-1],[0,1]].into_iter().map(move |[dx,dy]|coordinate[0].checked_add_signed(dx).zip(coordinate[1].checked_add_signed(dy)).map(|(x,y)|[x,y]))
+    WATERCOLOR_STENCIL.into_iter().map(move |[dx,dy]|coordinate[0].checked_add_signed(dx).zip(coordinate[1].checked_add_signed(dy)).map(|(x,y)|[x,y]))
 }
 fn scratch_page_bytes(format: wgpu::TextureFormat) -> u64 { u64::from(PAGE_SIZE).pow(2) * u64::from(format.block_copy_size(None).unwrap()) }
 fn normal_context(scene: SceneView<'_>, index: OccurrenceHandle) -> bool {
@@ -463,7 +464,31 @@ pub(super) struct Scene {
     edge_binding: wgpu::BindGroup,
 }
 
-pub(super) enum PaintOperation<'a> { Stored(usize),Preview(&'a layer_core::RasterOperation) }
+pub(super) enum PaintOperation<'a> { Stored(usize),Preview(&'a layer_core::RasterOperation),Settle(&'a Settlement) }
+
+#[derive(Clone)]
+pub(crate) struct Settlement {
+    pub(crate) target: SourceTarget,
+    operation: layer_core::RasterOperation,
+    outputs: Vec<[u32;2]>,
+    reads: Vec<[u32;2]>,
+    scratch: usize,
+}
+impl Settlement {
+    pub(crate) fn of(target:SourceTarget,wetness:impl IntoIterator<Item=[u32;2]>,extent:[u32;2])->Self {
+        let inside=|tile:&[u32;2]|!page_rect(*tile).intersect(PixelRect::full(extent)).is_empty();
+        let outputs:std::collections::BTreeSet<_>=wetness.into_iter().flat_map(watercolor_stencil).flatten().filter(inside).collect();
+        let reads:std::collections::BTreeSet<_>=outputs.iter().copied().flat_map(watercolor_stencil).flatten().filter(inside).collect();
+        let mut outputs:Vec<_>=outputs.into_iter().collect();
+        let scratch=scratch::settle(&mut outputs);
+        let operation=layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,kind:RasterOperationKind::ApplyMask,
+            coverage:layer_core::CoverageSnapshot::reveal_all(layer_core::authored::CoverageHandle::from_index(0),extent,[0;2])};
+        Self {target,operation,outputs,reads:reads.into_iter().collect(),scratch}
+    }
+    pub(crate) fn operation(&self)->&layer_core::RasterOperation {&self.operation}
+    pub(crate) fn outputs(&self)->&[[u32;2]] {&self.outputs}
+    pub(crate) fn reads(&self)->&[[u32;2]] {&self.reads}
+}
 
 /// Immutable device resources, compiled before input is enabled and shared by
 /// live composition, captures and recreated scenes. No canvas pixels retained.
@@ -850,6 +875,7 @@ impl Scene {
         self.mask_bindings.forget(|views| views.0.iter().any(|view| retired.contains(view)));
         self.effect_outputs.forget(|(_,views,output)|retired.contains(output) || views.iter().any(|view|retired.contains(view)));
         self.fold_bindings.forget(|(views,_)|views.iter().any(|view|retired.contains(view)));
+        self.watercolor_bindings.forget(|views|views.iter().any(|view|retired.contains(view)));
     }
     fn alloc(&mut self, r: &WgpuRasterizer, color: wgpu::Color) -> Result<usize, GpuRasterError> {
         let id = self.reserve(r)?;
@@ -1069,14 +1095,12 @@ impl Scene {
     }
 
     fn watercolor_nearby(r: &WgpuRasterizer, packet: FramePacket<'_>, target: SourceTarget,
-        stored: Option<&PaintLayer>, c: [u32; 2], preview: bool,
+        stored: Option<&PaintLayer>, c: [u32; 2],
     ) -> bool {
-        stored.is_some_and(|_| r.watercolor_style(target, packet.dab_batches).is_some()
-            && (r.raster_versions(packet.scene,target).map_or(true,|versions| (c[1].saturating_sub(1)..=c[1]+1)
+        stored.is_some_and(|_| r.watercolor_style(target).is_some()
+            && r.raster_versions(packet.scene,target).map_or(true,|versions| (c[1].saturating_sub(1)..=c[1]+1)
                 .flat_map(|y|(c[0].saturating_sub(1)..=c[0]+1).map(move|x|[x,y]))
-                .any(|coordinate|versions.authored(layer_core::raster::RasterPlane::WatercolorWetness,coordinate)))
-                || preview && r.preview_watercolor_wetness_pages.iter()
-                    .any(|page|page.derived.is_some() && page.coordinate[0].abs_diff(c[0])<=1 && page.coordinate[1].abs_diff(c[1])<=1)))
+                .any(|coordinate|versions.authored(layer_core::raster::RasterPlane::WatercolorWetness,coordinate))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1092,10 +1116,8 @@ impl Scene {
         convert: Convert,
      accepted:&mut sources::AcceptedInputs) -> Result<(), GpuRasterError> {
         let target = packet.scene.source_target(handle).unwrap();
-        let preview = r.preview_layer_id == Some(target)
-            && !r.preview_damage.intersect(page_rect(c)).is_empty();
-        if Self::watercolor_nearby(r, packet, target, stored, c, preview) {
-            let views = self.watercolor_views(r,packet.scene,target,c,accepted)?;
+        if Self::watercolor_nearby(r, packet, target, stored, c) {
+            let (views, _composed) = self.watercolor_views(r,packet,target,c,accepted)?;
             // Aligned pages already cover the layer tile. Only a translated
             // or converted page needs an intermediate and placement.
             let page = if rect == [0., 0., 256., 256.] && convert == Convert::None {
@@ -1124,23 +1146,29 @@ impl Scene {
                 self.free(page);
             }
         } else {
-            let [base, flow] = self.color_inputs(r,packet.scene,target,c,accepted)?.map(|input| input.map(|i| i.view));
-            if preview && r.preview_contribution && let Some(flow)=flow.as_ref() {
-                self.draw(r,out,flow.clone(),base,rect,[19.,1.,f32::from(packet.blend_space==layer_core::BlendSpace::Perceptual),0.],true,convert);
-                return Ok(());
+            let inputs = self.color_inputs(r,packet.scene,target,c,accepted)?.map(|input| input.map(|i| i.view));
+            self.draw_color(r, packet.blend_space, target, c, inputs, out, rect, convert);
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_color(&mut self, r: &WgpuRasterizer, blend_space: layer_core::BlendSpace, target: SourceTarget, c: [u32; 2],
+        [base, flow]: [Option<wgpu::TextureView>; 2], out: usize, rect: [f32; 4], convert: Convert) {
+        let preview = r.preview_layer_id == Some(target) && !r.preview_damage.intersect(page_rect(c)).is_empty();
+        if preview && r.preview_contribution && let Some(flow)=flow.as_ref() {
+            self.draw(r,out,flow.clone(),base,rect,[19.,1.,f32::from(blend_space==layer_core::BlendSpace::Perceptual),0.],true,convert);
+            return;
+        }
+        match (base, flow) {
+            (Some(base), Some(flow)) if convert != Convert::None => {
+                self.draw(r, out, flow, Some(base), rect, [14., 1., 0., 0.], true, convert);
             }
-            match (base, flow) {
-                (Some(base), Some(flow)) if convert != Convert::None => {
-                    self.draw(r, out, flow, Some(base), rect, [14., 1., 0., 0.], true, convert);
-                }
-                (base, flow) => {
-                    for view in base.into_iter().chain(flow) {
-                        self.draw(r, out, view, None, rect, [1., 1., 0., 0.], true, convert);
-                    }
+            (base, flow) => {
+                for view in base.into_iter().chain(flow) {
+                    self.draw(r, out, view, None, rect, [1., 1., 0., 0.], true, convert);
                 }
             }
         }
-        Ok(())
     }
     fn color_inputs(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,c:[u32;2],accepted:&mut sources::AcceptedInputs)->Result<[Option<ColorInput>;2],GpuRasterError> {
         Ok(accepted.color(r,scene,target,c)?.map(|read|read.map(|read|ColorInput {view:self.read_input(read).take(&mut self.complete),lease:None})))
@@ -1153,15 +1181,26 @@ impl Scene {
         let read=accepted.mask(r,target,source,c)?;
         Ok(read.map(|read|self.read_input(read).take(&mut self.complete)))
     }
-    fn watercolor_views(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,coordinate:[u32;2],accepted:&mut sources::AcceptedInputs)->Result<Vec<wgpu::TextureView>,GpuRasterError> {
-        let mut views=Vec::with_capacity(10);
-        for plane in [RasterPlane::Color,RasterPlane::WatercolorWetness] {
-            for coordinate in watercolor_stencil(coordinate) {
-                let read=coordinate.map(|c|if plane==RasterPlane::Color {accepted.color(r,scene,target,c).map(|[base,overlay]|overlay.or(base))}else {accepted.scalar(r,scene,target,plane,c)}).transpose()?.flatten();
-                views.push(read.map_or_else(||if plane==RasterPlane::Color {r.empty_view.clone()}else {r.empty_scalar_view.clone()},|read|self.read_input(read).take(&mut self.complete)));
-            }
+    fn watercolor_views(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,coordinate:[u32;2],accepted:&mut sources::AcceptedInputs)
+        ->Result<(Vec<wgpu::TextureView>,Vec<scratch::Lease>),GpuRasterError> {
+        let (mut views,mut composed)=(Vec::with_capacity(10),Vec::new());
+        for c in watercolor_stencil(coordinate) {
+            let inputs=c.map(|c|self.color_inputs(r,packet.scene,target,c,accepted)).transpose()?.map(|inputs|inputs.map(|input|input.map(|i|i.view)));
+            views.push(match (c,inputs) {
+                (Some(c),Some(inputs @ [_,Some(_)]))=> {
+                    let page=self.alloc(r,wgpu::Color::TRANSPARENT)?;composed.push(self.own(page));
+                    self.draw_color(r,packet.blend_space,target,c,inputs,page,[0.,0.,256.,256.],Convert::None);
+                    self.pool[page].view.clone()
+                },
+                (_,Some([Some(base),None]))=>base,
+                _=>r.empty_view.clone(),
+            });
         }
-        Ok(views)
+        for c in watercolor_stencil(coordinate) {
+            let read=c.map(|c|accepted.scalar(r,packet.scene,target,RasterPlane::WatercolorWetness,c)).transpose()?.flatten();
+            views.push(read.map_or_else(||r.empty_scalar_view.clone(),|read|self.read_input(read).take(&mut self.complete)));
+        }
+        Ok((views,composed))
     }
 
     fn effect(
@@ -1614,7 +1653,7 @@ impl Scene {
     fn paint_tile(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, index: OccurrenceHandle, placement:&placement::Placement, tile: [u32; 2], accepted:&mut sources::AcceptedInputs) -> Result<usize, GpuRasterError> {
         let target = packet.scene.source_target(index).unwrap_or_default();
         if placement.offset != [0; 2]
-                && r.watercolor_style(target, packet.dab_batches).is_some() {
+                && r.watercolor_style(target).is_some() {
             return self.placed_material_tile(r, packet, index, placement, tile, accepted);
         }
         let out = self.alloc(r, wgpu::Color::TRANSPARENT)?;
@@ -1636,7 +1675,7 @@ impl Scene {
             }
         }
         if offset==[0; 2]
-            && r.watercolor_style(target,packet.dab_batches).is_none()
+            && r.watercolor_style(target).is_none()
             && let Some(Job::Draw {target:output,source_target,..})=self.jobs.last_mut()
             && *output==self.pool[out].view {
                 *source_target=Some(target);
@@ -1679,7 +1718,7 @@ impl Scene {
             return Ok(true);
         }
         let target = packet.scene.source_target(index).unwrap_or_default();
-        if !normal_paint(packet.scene, index) || r.watercolor_style(target, packet.dab_batches).is_some() { return Ok(false); }
+        if !normal_paint(packet.scene, index) || r.watercolor_style(target).is_some() { return Ok(false); }
         let mask = packet.scene.mask(index).filter(|(mask, _)| mask.enabled);
         let [base,overlay]=accepted.native_color(r,packet.scene,target,tile)?.map(|read|read.map(|read|self.read_input(read).take(&mut self.complete)));
         if overlay.is_some() && mask.is_some() || accepted.level(target,RasterPlane::Color,tile)!=0 {return Ok(false);}
@@ -1744,6 +1783,7 @@ impl Scene {
         let (operation_index,op,preview)=match operation {
             PaintOperation::Stored(index)=>(index,&packet.scene.operations(target).ok_or(GpuRasterError::MissingPaintLayer(target))?[index],false),
             PaintOperation::Preview(operation)=>(u32::MAX as usize,operation,true),
+            PaintOperation::Settle(settlement)=>(u32::MAX as usize-1,settlement.operation(),false),
         };
         let extent = packet.scene.target_extent(target);
         match &op.kind {
@@ -1794,11 +1834,8 @@ impl Scene {
         };
         let stored=&r.paint_layers[stored_index];
         let settles = settles(&op.kind,damage,extent);
-        let mut coordinates: Vec<_> = if preview {&r.preview_pages}else{&stored.pages}
-            .iter()
-            .filter(|p| !damage.page_local(p.coordinate).is_empty())
-            .map(|page|page.coordinate)
-            .collect();
+        let mut coordinates: Vec<_> = if let PaintOperation::Settle(settlement)=operation {settlement.outputs.clone()}
+            else {if preview {&r.preview_pages}else{&stored.pages}.iter().filter(|p| !damage.page_local(p.coordinate).is_empty()).map(|page|page.coordinate).collect()};
         if edge_settings.is_some() {coordinates.sort_unstable_by_key(|coordinate|(coordinate[1],coordinate[0]));}
         for coordinate in &coordinates {
             r.accepted_raster_output(target,if preview {RasterOutput::PreviewColor(*coordinate)}else {RasterOutput::Color(*coordinate)})?;
@@ -1809,7 +1846,11 @@ impl Scene {
         let gradient = if let RasterOperationKind::Gradient {gradient,..}=&op.kind {Some(crate::gradient::texture(r,gradient)?)} else {None};
         let underfill_coverage = layer_masks::underfill_coverage(op);
         let declaration=self.capture_declaration(r,packet)?.with_raw_layers();
-        let pages=if watercolor {scratch::settle(&mut coordinates)}else {coordinates.len().min(1)};
+        let pages=match operation {
+            PaintOperation::Settle(settlement) if watercolor=>settlement.scratch,
+            _ if watercolor=>scratch::settle(&mut coordinates),
+            _=>coordinates.len().min(1),
+        };
         self.hold_operation_scratch(r,pages)?;
         let mut spare=std::mem::take(&mut self.operation_scratch);
         let resolve=record.and_then(|record|spare.pop().map(|page|(page,record)));
@@ -1836,7 +1877,7 @@ impl Scene {
             let inputs=|this:&mut Self,r:&WgpuRasterizer,accepted:&mut sources::AcceptedInputs|->Result<_,GpuRasterError> {
                 let mask=this.command_mask_at(r,&op.coverage,c,(target,operation_index as u32,false),accepted)?;
                 let underfill=underfill_coverage.as_ref().map(|coverage|this.command_mask_at(r,coverage,c,(target,operation_index as u32,true),accepted)).transpose()?;
-                let views=watercolor.then(||this.watercolor_views(r,packet.scene,target,c,accepted)).transpose()?;
+                let views=watercolor.then(||this.watercolor_views(r,packet,target,c,accepted)).transpose()?;
                 Ok((mask,underfill,views))
             };
             let mut accepted=self.accept_capture(r,packet,None,&declaration,|this,r,accepted|inputs(this,r,accepted).map(drop))?;
@@ -1846,7 +1887,7 @@ impl Scene {
             if !complete && let Some(ticket)=ticket {
                 r.preview_pages.iter_mut().find(|page|page.coordinate==c).ok_or(GpuRasterError::Invariant("prepared apply operation state is inconsistent"))?.derived=Some(ticket.written(false));
             }
-            let resolved=views.zip(resolve.as_ref()).map(|(views,(page,record))| {
+            let resolved=views.zip(resolve.as_ref()).map(|((views,_composed),(page,record))| {
                 let view=self.pool[page.index].view.clone();
                 self.jobs.push(Job::Clear(view.clone(),wgpu::Color::TRANSPARENT));
                 self.jobs.push(Job::Watercolor {
@@ -1972,6 +2013,19 @@ impl Scene {
             stored.watercolor=None;
         }
         Ok(())
+    }
+
+    pub(crate) fn legacy_settlement(r:&WgpuRasterizer,target:SourceTarget,extent:[u32;2])->Settlement {
+        let resident=r.paint_layers.iter().filter(|layer|layer.id==target).flat_map(|layer|layer.watercolor_wetness_pages.iter().map(|page|page.coordinate));
+        let stored=r.native_backing(target).into_iter().flat_map(|data|data.tiles.keys()).filter(|key|key.plane==RasterPlane::WatercolorWetness).map(|key|key.coordinate);
+        Settlement::of(target,resident.chain(stored),extent)
+    }
+    pub(crate) fn hold_settlement(&mut self,r:&WgpuRasterizer,settlement:&Settlement)->Result<(),GpuRasterError> {
+        self.hold_operation_scratch(r,settlement.scratch)
+    }
+    pub(crate) fn settle_legacy(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,settlement:&Settlement,encoder:&mut crate::submission::CommandEncoder)->Result<(),GpuRasterError> {
+        let extent=packet.scene.target_extent(settlement.target);
+        self.apply_operation(r,packet,settlement.target,PaintOperation::Settle(settlement),PixelRect::full(extent),encoder)
     }
 
     pub(super) fn object_content_bounds(layers:SceneView<'_>,owner:OccurrenceHandle)->DocRect {
@@ -3149,7 +3203,6 @@ impl Pipelines {
         let [coverage, blend] = composition_pipelines(scene);
         used[2] = coverage;
         used[6] = blend
-            || batches.iter().any(|batch| batch.style.execution == BrushExecution::Watercolor)
             || r.paint_layers.iter().any(|layer| layer.watercolor.is_some() && scene.source_owner(layer.id).is_some_and(|index| scene.visible(index)))
             || scene.order().iter().copied().filter(|&index| scene.visible(index) && scene.mask(index).is_some_and(|(mask, _)| mask.enabled)).any(|index|
                 scene.source_target(index).is_some_and(|target| r.preview_layer_id == Some(target) && !r.preview_requires_base
@@ -3412,7 +3465,6 @@ impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
     }
 }
 pub(super) type ResourceBindingKey<const B: usize, const V: usize> = ([wgpu::Buffer; B], [wgpu::TextureView; V]);
-pub(super) type TransportBindingKey = ResourceBindingKey<1, 10>;
 pub(super) trait ResourceBinding<const B: usize, const V: usize> {
     fn parts(&self) -> ([&wgpu::Buffer; B], [&wgpu::TextureView; V]);
 }

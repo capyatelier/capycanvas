@@ -189,7 +189,7 @@ impl SessionStores {
             if sample {drawing.next_storage_sample=now_ms.saturating_add(Self::checkpoint_interval_ms());}
             drop(state);if sample {self.request_key(&key,Work::SampleStorage)?;}return Ok(false);
         }
-        if drawing.observed.as_ref().zip(drawing.committed.as_ref()).is_some_and(|(a,b)|same_checkpoint(a,b)) {
+        if drawing.observed.as_ref().zip(drawing.committed.as_ref()).is_some_and(|(a,b)|!a.wet && same_checkpoint(a,b)) {
             drawing.due=None;
             drop(state);self.maintain()?;return Ok(false);
         }
@@ -242,7 +242,7 @@ impl SessionStores {
     pub fn checkpoint_due(&self,id:u64,stamp:SessionStamp,force:bool)->Result<bool,String> {
         self.bind(id,None)?;
         let (current,first)={let state=self.0.state.lock().unwrap();let drawing=&state.drawings[&state.aliases[&id]];(drawing.current(&stamp),drawing.committed.is_none())};
-        if current {self.observe(id,stamp,(self.0.clock)(),false)?;return Ok(false);}
+        if current && !stamp.wet {self.observe(id,stamp,(self.0.clock)(),false)?;return Ok(false);}
         if !force {
             let mut state=self.0.state.lock().unwrap();let key=state.aliases[&id].clone();let drawing=state.drawings.get_mut(&key).unwrap();
             if drawing.memory.as_ref().is_some_and(layer_core::DocumentMemory::package_pending) {

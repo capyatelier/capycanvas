@@ -31,6 +31,7 @@ impl std::ops::Deref for SelectionClip {
     fn deref(&self) -> &Self::Target { &self.pipelines }
 }
 impl SelectionClip {
+    pub fn sharing(&self, tier: &Arc<crate::residency::Tier>) -> Self { Self::from_pipelines(self.pipelines.clone(), tier) }
     pub fn from_pipelines(pipelines: Arc<Pipelines>, tier: &Arc<crate::residency::Tier>) -> Self {
         Self { pipelines, buffer: None, binding: None, geometry: None, region: None, extent: None, charge: tier.charge(0),
             pixels: BTreeMap::new(), pixels_charge: tier.charge(0), pixel_clock: 0 }

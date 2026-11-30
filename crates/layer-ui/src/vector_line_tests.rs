@@ -2110,6 +2110,9 @@ fn pen_and_eraser_settings_on_vector_layers_show_only_what_shapes_paths() {
     assert!(!pen.iter().any(|id| matches!(*id, "spacing" | "angle" | "rotation_jitter")), "{pen:?}");
     invoke(&mut s, CommandId::Eraser);
     assert_eq!(ids(&s), ["size"]);
+    for action in [UiAction::SetToolSetting { id: "hardness".into(), value: 0.5 }, UiAction::ResetToolSetting { id: "spacing".into() }] {
+        assert!(s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action.clone()) }).is_err(), "{action:?} on a vector layer's eraser");
+    }
     layer(&mut s, LayerAction::AddMask { id: occurrence_token(handle), replace: false });
     layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: true });
     assert!(ids(&s).contains(&"spacing"), "a vector layer's mask takes the whole eraser");

@@ -32,6 +32,9 @@ impl PendingFrame {
     pub fn fail(&self, error: &str) {
         for root in self.owned.iter().filter(|root| root.try_data().is_none()) { let _ = root.publish(Err(error.into())); }
     }
+    pub fn stop(&self, error: &str) {
+        for root in self.owned.iter().filter(|root| root.try_data().is_none()) { let _ = root.fail(layer_core::raster::RasterFailure::Stopped(error.into())); }
+    }
 }
 impl Drop for PendingFrame {
     fn drop(&mut self) { self.fail("Healing stopped before raster capture"); }

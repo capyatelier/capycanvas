@@ -335,6 +335,7 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_points: vector_points::VectorPoints,
     figure_options: figures::FigureOptions,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
+    wet_waits: deferred_edits::WetWaits,
     switch_contacts: deferred_edits::SwitchContacts,
     selection_masks: selection_masks::SelectionMasks,
     canvas_size: Option<canvas_size::CanvasSizeDraft>,
@@ -625,6 +626,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_points: Default::default(),
             figure_options: Default::default(),
             deferred_edits: Default::default(),
+            wet_waits: Default::default(),
             switch_contacts: Default::default(),
             selection_masks: Default::default(),
             canvas_size: None,
@@ -745,6 +747,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             pending_filters: None,
         };
         session.state.color_library.ensure_starters_localized(&session.state.localization);
+        session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
         session.refresh_feedback_config();
         session.apply_brush()?;
         session.refresh_document();
@@ -2968,7 +2971,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ZoomIn => self.navigation_idle() && self.state.camera.zoom < MAX_ZOOM,
             CommandId::ZoomOut => self.navigation_idle() && self.state.camera.zoom > MIN_ZOOM,
             CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic => {
-                tool_settings::color_mixing_visible(self.engine.configured_brush())
+                tool_settings::color_mixing_available(self.engine.configured_brush())
             }
             CommandId::TaperAuto | CommandId::TaperOff | CommandId::TaperFixed | CommandId::TaperProportional => {
                 layer_engine::can_taper(self.engine.configured_brush())
@@ -3012,7 +3015,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || (id == CommandId::MoveLeaveCopy && self.operation.leave_copy)
             || tool_settings::color_mixing(id).is_some_and(|space| {
                 let brush = self.engine.configured_brush();
-                tool_settings::color_mixing_visible(brush) && brush.wet_mix.mix_space == space
+                tool_settings::color_mixing_available(brush) && brush.wet_mix.mix_space == space
             })
             || tool_settings::taper(id).is_some_and(|mode| {
                 let brush = self.engine.configured_brush();
@@ -3179,7 +3182,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.command_search_action(action);
         }
         if let UiAction::ToolbarEdit { context, action } = action {
-            if context != self.state.toolbar_context() || !self.state.toolbar_edit_allowed(&action) {
+            if context != self.state.toolbar_context() || !(self.state.toolbar_edit_allowed(&action) || self.toolbar_binding_allowed(&action)) {
                 if matches!(&*action, UiAction::ToolSettingContact { phase: ContactPhase::Cancel, .. }) {
                     return Ok(UiChange::default());
                 }
@@ -4147,7 +4150,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::ResetToolSetting { id } => {
                 if id == "liquify_amount" { return self.dispatch(UiAction::SetToolSetting { id, value: 1. }); }
-                if tool_settings::shown(&self.state.tool_settings, &id).is_none() {
+                if tool_settings::shown(&self.state.tool_settings, &id).is_none() && self.bound_brush_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 if let Some(axis) = id.strip_prefix("crop_") {
@@ -4194,7 +4197,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::TransformReference { reference } => { self.set_transform_reference(reference)?; (BRUSH, false) }
             UiAction::Tonal { action } => {self.tonal_action(action)?;(BRUSH | COMMANDS,true)}
             UiAction::StepToolSetting { id, steps } => {
-                let setting = tool_settings::shown(&self.state.tool_settings, &id)
+                let setting = tool_settings::shown(&self.state.tool_settings, &id).cloned().or_else(|| self.bound_brush_setting(&id))
                     .ok_or("This setting is not used by the selected tool")?;
                 let value = if setting.numeric == NumericControl::brush_size() {
                     step_brush_size(setting.value, steps).ok_or(NumericError::InvalidStep)
@@ -4226,7 +4229,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if !self.tonal_active() {return Err("Choose Tonal range first".into());}
                     self.selection_tools.options.tonal.edit(&id,value, &self.state.localization)?;self.queue_tonal(None)?;self.refresh_tools();
                     return Ok(self.changed(BRUSH | COMMANDS,true));
-                } else if tool_settings::shown(&self.state.tool_settings, &id).is_none() {
+                } else if tool_settings::shown(&self.state.tool_settings, &id).is_none() && self.bound_brush_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
                 if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
@@ -5306,6 +5309,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let budget_completions=self.engine.metrics().input_budget_completions;
         let tile_refusals=self.engine.metrics().saved_tile_refusals;
         let memory_refusals=self.engine.metrics().stroke_memory_refusals;
+        self.engine.settle_wet().map_err(error)?;
+        changed |= self.poll_wet_refusals() | self.poll_file_boundary() | self.poll_parking();
+        self.refresh_flowing_wet()?;
         if let Err(cause)=self.engine.render_frame_for(now_ns,presentation_ns) {
             let cause=error(cause);
             if self.recover_failed_edits(false,Some(&cause))? {
@@ -6042,7 +6048,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.canvas_bar.history_step();
                 let origin = self.engine.history_view_origin_shift(redo);
-                if redo { self.engine.redo() } else { self.engine.undo() }.map_err(error)?;
+                if redo { self.engine.redo() } else { self.engine.undo() }.map_err(|cause| match cause {
+                    layer_core::DocumentError::RendererStopped => self.wet_capture_failure(layer_engine::WetCaptureError::RendererStopped),
+                    cause => error(cause),
+                })?;
                 if let Some(origin) = origin {
                     self.follow_canvas_origin(origin);
                     return Ok((CAMERA, true));
@@ -6345,6 +6354,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    fn bound_brush_settings(&self) -> Vec<ToolSetting> {
+        if self.layer_interaction.tool != LayerCanvasTool::Paint || self.cropping() || self.operation.active() { return Vec::new(); }
+        tool_settings::applicable(self.state.brush.preset, self.engine.configured_brush(), &self.state.localization)
+            .into_iter().filter(|setting| self.paint_setting_applies(setting.id)).collect()
+    }
+
+    fn bound_brush_setting(&self, id: &str) -> Option<ToolSetting> {
+        tool_settings::shown(&self.bound_brush_settings(), id).cloned()
+    }
+
+    fn toolbar_binding_allowed(&self, action: &UiAction) -> bool {
+        match action {
+            UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. }
+                | UiAction::StepToolSetting { id, .. } => self.bound_brush_setting(id).is_some(),
+            UiAction::Invoke { command } => tool_settings::color_mixing(*command).is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint
+                && tool_settings::color_mixing_available(self.engine.configured_brush()),
+            _ => false,
+        }
+    }
+
     fn edit_brush(&mut self, id: &str, value: f32) -> Result<(), String> {
         let id = tool_settings::stored(id, self.engine.configured_brush());
         let brush = tool_settings::edit(self.engine.configured_brush(), id, value, &self.state.localization)?;
@@ -6401,6 +6430,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.tool == LayerCanvasTool::Paint && !self.operation.active() && !self.cropping()
             && self.selection_masks.target().is_none()
             && !matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_)))
+    }
+
+    fn paint_setting_applies(&self, id: &str) -> bool {
+        (id != "smoothing_strength" || self.smoothing_available()) && self.applies_to_paths(id)
     }
 
     fn refresh_tools(&mut self) {
@@ -6524,7 +6557,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
             tool_settings::controls(self.state.brush.preset, self.engine.configured_brush(), &self.state.localization)
-                .into_iter().filter(|control| (control.id != "smoothing_strength" || self.smoothing_available()) && self.applies_to_paths(control.id)).collect()
+                .into_iter().filter(|control| self.paint_setting_applies(control.id)).collect()
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             tool_settings::controls(self.state.brush.preset, self.engine.configured_brush(), &self.state.localization)
                 .into_iter()

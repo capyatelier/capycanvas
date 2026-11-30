@@ -272,13 +272,12 @@ fn placed_photos_and_watercolor_in(space: BlendSpace) {
     })).into()));
     paint_mut(&mut doc, photo).domain = [300, 200];
     doc.artwork.occurrences.get_mut(photo).unwrap().offset = [40, 10];
-    let (mut engine, mut input) = engine(doc);
-    let mut brush = default_brush(DefaultBrushPreset::WetWatercolor);
-    brush.diameter = 60.;
-    brush.color_rgba_linear = [0.1, 0.3, 0.9, 1.];
+    let wash = named_occurrence(&doc, "Wash");
+    let data = wet_fixture::wet_raster(doc.composition().color, raster::RasterWatercolor { wet_edge: 0.56, burnt_edge: 0.12, edge_width: 8. },
+        [[0, 0], [1, 0]], [26, 77, 230, 255], 200, |x, y| (40..330).contains(&x) && (60..190).contains(&y));
+    paint_mut(&mut doc, wash).raster = raster::RasterRevision::backed(data);
+    let (mut engine, _input) = engine(doc);
     engine.set_active_layer(id(&engine, "Wash")).unwrap();
-    engine.set_brush(brush).unwrap();
-    draw_with_brush(&mut engine, &mut input, Point { x: 40., y: 60. }, Point { x: 330., y: 190. }, 1_000_000_000);
     let original = image(&mut engine, 2_000_000_000);
     let result = merge(&mut engine, MergeKind::Down);
     image(&mut engine, 3_000_000_000).assert_near(&original, TOLERANCE, "merged photo and wash");

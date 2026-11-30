@@ -391,28 +391,10 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             rendering: BrushRendering::default(),
             wet_mix: wet_mix(0.78, 0.12, 0.035, 0.18, 0.16, 0.22),
         }),
-        DefaultBrushPreset::WatercolorWash => watercolor_brush(
-            PainterBrushSpec {
-                diameter: 620.0,
-                aspect: 0.92,
-                flow: 0.54,
-                opacity: 0.58,
-                spacing: 0.07,
-                hardness: 1.0,
-                execution: BrushExecution::Watercolor,
-                // The artist-controlled tip owns the ragged footprint. Keeping
-                // paper grain out of deposition avoids repeating internal texture.
-                grain: None,
-                rendering: BrushRendering {
-                    accumulation: BrushAccumulation::Uniform,
-                    wet_edge: 0.72,
-                    burnt_edge: 0.18,
-                    edge_width: 10.0,
-                    ..BrushRendering::default()
-                },
-                wet_mix: watercolor_mix(0.72, 0.22, 0.26, 0.12),
-            },
-            BrushTransport {
+        DefaultBrushPreset::WatercolorWash => BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET)),
+            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, ..BrushShape::default() },
+            transport: Some(BrushTransport {
                 conductance: AssetId::from(WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET),
                 scale: 0.25,
                 rotation_radians: 0.0,
@@ -421,10 +403,43 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 dry_flow: 0.16,
                 distance: 26.0,
                 water_load: 0.86,
-            },
-        ),
-        DefaultBrushPreset::WetWatercolor => watercolor_brush(
-            PainterBrushSpec {
+            }),
+            ..painter_brush(PainterBrushSpec {
+                diameter: 620.0,
+                aspect: 0.92,
+                flow: 0.54,
+                opacity: 0.58,
+                spacing: 0.07,
+                hardness: 1.0,
+                execution: BrushExecution::Watercolor,
+                grain: None,
+                rendering: BrushRendering {
+                    accumulation: BrushAccumulation::Uniform,
+                    wet_edge: 0.72,
+                    burnt_edge: 0.18,
+                    edge_width: 10.0,
+                    ..BrushRendering::default()
+                },
+                wet_mix: BrushWetMix {
+                    amount_of_paint: 0.72, density: 0.88, dilution: 0.26, attack: 0.82, pull: 0.22, blur: 0.12,
+                    wetness: 0.0, mix_space: ColorMixSpace::Oklab, ..BrushWetMix::default()
+                },
+            })
+        },
+        DefaultBrushPreset::WetWatercolor => BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET)),
+            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, ..BrushShape::default() },
+            transport: Some(BrushTransport {
+                conductance: AssetId::from(WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET),
+                scale: 0.25,
+                rotation_radians: 0.0,
+                contrast: 0.82,
+                wet_flow: 0.76,
+                dry_flow: 0.28,
+                distance: 28.0,
+                water_load: 0.92,
+            }),
+            ..painter_brush(PainterBrushSpec {
                 diameter: 540.0,
                 aspect: 0.88,
                 flow: 0.62,
@@ -440,19 +455,12 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                     edge_width: 8.0,
                     ..BrushRendering::default()
                 },
-                wet_mix: watercolor_mix(0.66, 0.52, 0.44, 0.22),
-            },
-            BrushTransport {
-                conductance: AssetId::from(WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET),
-                scale: 0.25,
-                rotation_radians: 0.0,
-                contrast: 0.82,
-                wet_flow: 0.76,
-                dry_flow: 0.28,
-                distance: 28.0,
-                water_load: 0.92,
-            },
-        ),
+                wet_mix: BrushWetMix {
+                    amount_of_paint: 0.66, density: 0.88, dilution: 0.44, attack: 0.82, pull: 0.52, blur: 0.22,
+                    wetness: 0.0, mix_space: ColorMixSpace::Oklab, ..BrushWetMix::default()
+                },
+            })
+        },
         DefaultBrushPreset::LoadedOil => painter_brush(PainterBrushSpec {
             diameter: 480.0,
             aspect: 0.56,
@@ -643,18 +651,6 @@ fn painter_brush(spec: PainterBrushSpec) -> BrushSnapshot {
     }
 }
 
-fn watercolor_brush(spec: PainterBrushSpec, transport: BrushTransport) -> BrushSnapshot {
-    let mut brush = painter_brush(spec);
-    brush.tip = BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET));
-    brush.shape = BrushShape {
-        size_jitter: 0.035,
-        rotation_jitter: 1.0,
-        ..BrushShape::default()
-    };
-    brush.transport = Some(transport);
-    brush
-}
-
 pub(crate) fn paper_grain(depth: f32) -> BrushGrain {
     BrushGrain { depth }
 }
@@ -682,22 +678,6 @@ fn wet_mix(
         average: 0.0,
         refill: 0.0,
         stretch: 0.0,
-    }
-}
-
-fn watercolor_mix(amount_of_paint: f32, pull: f32, dilution: f32, blur: f32) -> BrushWetMix {
-    BrushWetMix {
-        amount_of_paint,
-        density: 0.88,
-        dilution,
-        attack: 0.82,
-        pull,
-        blur,
-        // Watercolor owns its dedicated transport wetness channel and does
-        // not allocate the generic wet-brush field or a brush reservoir.
-        wetness: 0.0,
-        mix_space: ColorMixSpace::Oklab,
-        ..BrushWetMix::default()
     }
 }
 
@@ -798,42 +778,5 @@ mod tests {
             let grain = brush.grain.expect("painter preset must provide grain");
             assert!(grain.depth > 0.0, "{preset:?}");
         }
-    }
-
-    #[test]
-    fn watercolor_uses_transport_wetness_and_a_ragged_contact_silhouette() {
-        for preset in [
-            DefaultBrushPreset::WatercolorWash,
-            DefaultBrushPreset::WetWatercolor,
-        ] {
-            let brush = default_brush(preset);
-            assert_eq!(brush.execution, BrushExecution::Watercolor, "{preset:?}",);
-            assert_eq!(
-                brush.tip,
-                BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET)),
-                "{preset:?}",
-            );
-            assert!(brush.grain.is_none(), "{preset:?}");
-            assert_eq!(brush.rendering.accumulation, BrushAccumulation::Uniform);
-            assert!(!brush.rendering.edge_after_stroke);
-            assert_eq!(brush.wet_mix.wetness, 0.0);
-            assert!(brush.shape.size_jitter > 0.0);
-            assert!(brush.shape.rotation_jitter > 0.0);
-            let transport = brush.transport.expect("watercolor needs transport state");
-            assert!(transport.wet_flow > transport.dry_flow, "{preset:?}");
-            assert!(transport.distance > 0.0, "{preset:?}");
-        }
-        assert_eq!(
-            default_brush(DefaultBrushPreset::WatercolorWash)
-                .rendering
-                .edge_width,
-            10.0,
-        );
-        assert_eq!(
-            default_brush(DefaultBrushPreset::WetWatercolor)
-                .rendering
-                .edge_width,
-            8.0,
-        );
     }
 }

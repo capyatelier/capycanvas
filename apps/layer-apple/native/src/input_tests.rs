@@ -814,6 +814,19 @@ fn assert_sensor_pixels(actual: &[u8], expected: &[u8], context: &str) {
     );
 }
 
+fn accepted_points(recording: &[u8]) -> Vec<layer_core::StrokePoint> {
+    use layer_engine::recording::{Event, Record};
+    let mut points = Vec::new();
+    for record in layer_engine::recording::read(recording).unwrap() {
+        match record {
+            Record::Predictor(Event::Sample(point) | Event::Stationary(point)) => points.push(point.into()),
+            Record::Predictor(Event::Replace(index, point)) => points[index] = point.into(),
+            _ => {}
+        }
+    }
+    points
+}
+
 #[test]
 fn timely_estimated_input_abi_matches_the_corrected_values_on_both_platforms() {
     estimated_input_abi_matches_its_accepted_values(true);
@@ -833,6 +846,7 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
             Brush::WatercolorWash,
             Brush::Smudge,
         ] {
+            let wash = brush == Brush::WatercolorWash;
             let apps = [App::new(platform), App::new(platform)];
             let mut results = Vec::new();
             for (estimated, app) in apps.iter().enumerate() {
@@ -848,6 +862,9 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                 app.action(json!({"type":"set_tool_setting","id":"smoothing_strength","value":0}));
                 app.action(json!({"type":"set_color","rgba":[0.8,0.15,0.2,1]}));
                 app.draw_frame();
+                if wash {
+                    app.with(|native| native.host.session.engine().recording.lock().unwrap().start("apple").unwrap());
+                }
                 let revision = unsafe { capy_apple_camera_revision(app.0) };
                 let mut final_sample = [540., 440., 0.85, 0.4, -0.25, 1.6, 0., 2_000_000_000., 1.];
                 let mut initial = final_sample;
@@ -911,6 +928,27 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                     app.draw_frame();
                 }
                 app.draw_until_idle();
+                if wash {
+                    let dry = || {
+                        let native = app.borrow();
+                        let engine = native.host.session.engine();
+                        let document = engine.document();
+                        let backed = document.target_raster(document.active_target().unwrap()).unwrap().host_backed();
+                        !engine.is_wet() && !engine.wet_refresh_pending() && backed
+                    };
+                    let start = app.2.get();
+                    while !dry() {
+                        assert!(app.2.get() - start < 30_000_000_000, "the wash dries and is captured within 30 s of frame time: {platform}/{brush:?}");
+                        app.draw_frame();
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    app.draw_until_idle();
+                }
+                let accepted = if wash { accepted_points(&app.with(|native| {
+                    let mut recorder = native.host.session.engine().recording.lock().unwrap();
+                    recorder.stop(layer_engine::recording::StopReason::Manual);
+                    recorder.bytes().unwrap()
+                })) } else { Vec::new() };
                 let ink = app.pixels();
                 assert_ne!(
                     ink, baseline,
@@ -937,12 +975,17 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                     ink,
                     "unregistered/finished updates cannot start painting"
                 );
-                results.push((ink, samples));
+                results.push((ink, samples, accepted));
             }
             let context = format!("{platform}/{brush:?}");
             let (actual, expected) = (&results[0].1, &results[1].1);
-            assert_eq!(actual.0.len(), expected.0.len(), "Raster tile count: {context}");
             assert_eq!(actual.1, expected.1, "Watercolor state: {context}");
+            if wash {
+                assert!(!results[0].2.is_empty(), "the Wash accepts values: {context}");
+                assert_eq!(results[0].2, results[1].2, "Accepted Wash values: {context}");
+                continue;
+            }
+            assert_eq!(actual.0.len(), expected.0.len(), "Raster tile count: {context}");
             for (key, (descriptor, bytes)) in &actual.0 {
                 let (expected_descriptor, expected_bytes) = &expected.0[key];
                 assert_eq!(descriptor, expected_descriptor, "Raster format: {context}");

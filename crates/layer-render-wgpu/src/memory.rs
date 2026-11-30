@@ -720,7 +720,7 @@ impl WgpuRasterizer {
             .into_iter().map(|tier|tier.used()).sum::<u64>().saturating_add(self.uncharged_bytes())
     }
     fn uncharged_bytes(&self)->u64 {
-        self.portable_blend.byte_len()+self.material_records.storage_bytes()+self.transport_records.storage_bytes()
+        self.portable_blend.byte_len()+self.material_records.storage_bytes()
             +self.dry_display_inputs.len() as u64*dry_material::DisplayInputs::storage_bytes()
             +self.thumbnails.storage_bytes()+self.retouch.as_ref().map_or(0,|retouch|retouch.uncharged_bytes())
             +self.native_edit.as_ref().map_or(0,|native|native.storage_bytes())

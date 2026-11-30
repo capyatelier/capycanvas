@@ -28,9 +28,11 @@ export function createDocumentRecovery({app,message,restore,remember=async()=>{}
     if(manifest&&json({...next,generation:0})===json({...manifest,generation:0}))return;
     await store.publish(next);manifest=next;
   }
+  const wet=id=>{try{return app.session_wet(BigInt(id));}catch{return true;}};
+  const durable=id=>{try{return app.session_durable(BigInt(id));}catch{return false;}};
   async function captureOne(id,force=false) {
     const owner=ensure(id);
-    if(!app.session_current(BigInt(id))) {
+    if(force||!app.session_current(BigInt(id))||wet(id)) {
       if(!manifest?.drawings.some(drawing=>drawing.key===owner.key))await publish(false,true);
       await remember(handles(id));
       await app.checkpoint_session(BigInt(id),force);
@@ -48,7 +50,7 @@ export function createDocumentRecovery({app,message,restore,remember=async()=>{}
         await current();let request={force,clean_exit},failure;
         do{
           for(const tab of tabs().tabs)try{await captureOne(tab.id,request.force);}catch(error){failure??=error;}
-          await publish(request.clean_exit);await settled();app.session_maintenance();request=pending;pending=null;
+          await publish(request.clean_exit&&tabs().tabs.every(tab=>durable(tab.id)));await settled();app.session_maintenance();request=pending;pending=null;
         }while(request);
         if(failure)throw failure;
       }finally{job=null;pending=null;}
@@ -136,7 +138,7 @@ export function createDocumentRecovery({app,message,restore,remember=async()=>{}
     try {
       const currentTabs=tabs();
       return manifest&&json(currentTabs.tabs.map(tab=>String(tab.id)))===json(manifest.drawings.map(drawing=>String(drawing.id)))
-        &&same(currentTabs.selected,manifest.active)&&currentTabs.tabs.every(tab=>app.session_current(BigInt(tab.id))&&(storageKept||!irreplaceable(tab)));
+        &&same(currentTabs.selected,manifest.active)&&currentTabs.tabs.every(tab=>durable(tab.id)&&(storageKept||!irreplaceable(tab)));
     }catch{return false;}
   };
   setInterval(()=>{if(!restoring&&canOffer())autosave().catch(fail);},app.session_checkpoint_interval());

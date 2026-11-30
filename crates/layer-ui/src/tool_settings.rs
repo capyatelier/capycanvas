@@ -205,6 +205,10 @@ impl Definition {
         }
     }
 
+    fn panel_hidden(&self, brush: &BrushSnapshot) -> bool {
+        brush.execution_class() == BrushExecution::Watercolor && matches!(self.id, "edge_width" | "dry_flow" | "paint" | "pull" | "dilution")
+    }
+
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
         let mut numeric = (self.numeric)();
         if self.id == "grain_depth" && brush.contact.is_some_and(|c| c.dry.is_some()) {
@@ -293,8 +297,12 @@ pub(crate) fn mixes_color(b: &BrushSnapshot) -> bool {
     )
 }
 
-pub(crate) fn color_mixing_visible(brush: &BrushSnapshot) -> bool {
+pub(crate) fn color_mixing_available(brush: &BrushSnapshot) -> bool {
     mixes_color(brush) && !(brush.execution_class() == BrushExecution::Smudge && brush.blender.kind == BlenderKind::Dither)
+}
+
+pub(crate) fn color_mixing_visible(brush: &BrushSnapshot) -> bool {
+    color_mixing_available(brush) && brush.execution_class() != BrushExecution::Watercolor
 }
 
 /// The brush's Color mixing choice, kept with the numeric overrides as its
@@ -771,6 +779,14 @@ pub fn shapes_dab(id: &str) -> bool {
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
+    settings(preset, brush, localizer, true)
+}
+
+pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
+    settings(preset, brush, localizer, false)
+}
+
+fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool) -> Vec<ToolSetting> {
     let profile = crate::tools::control_profile(preset);
     let primary = default_primary(brush);
     let mut brush = brush.clone();
@@ -778,7 +794,7 @@ pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer
         .iter()
         .enumerate()
         .filter_map(|(index, d)| {
-            if !d.applicable(&brush) { return None; }
+            if !d.applicable(&brush) || panel && d.panel_hidden(&brush) { return None; }
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
                 "size" => Some(0),
@@ -1003,6 +1019,32 @@ mod tests {
                 assert!(profile.primary().count() <= crate::MAX_RING_SETTINGS);
             }
         }
+    }
+
+    #[test]
+    fn watercolor_lists_exactly_its_four_wash_controls() {
+        let english = Localizer::shared(UiLanguage::English);
+        let wash_groups = [MessageId::TOOL_SETTING_GROUP_WATERCOLOR, MessageId::TOOL_SETTING_GROUP_BLEED, MessageId::TOOL_SETTING_GROUP_MIXING];
+        let wash = |preset: DefaultBrushPreset| {
+            let brush = default_brush(preset);
+            let mut shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|control| control.id)
+                .filter(|id| DEFINITIONS.iter().any(|d| d.id == *id && d.group.is_some_and(|group| wash_groups.contains(&group)))).collect();
+            shown.sort_unstable();
+            shown
+        };
+        for preset in [DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::WetWatercolor] {
+            let brush = default_brush(preset);
+            assert_eq!(wash(preset), ["distance", "water_load", "wet_edge", "wet_flow"], "{preset:?}");
+            assert!(!color_mixing_visible(&brush), "{preset:?} hides Color mixing");
+            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), ["water_load", "wet_edge"]);
+            for (id, value) in [("edge_width", 3.), ("dry_flow", 0.4), ("paint", 0.6), ("pull", 0.6), ("dilution", 0.6)] {
+                assert!(edit(&brush, id, value, &english).is_ok(), "{preset:?} keeps saved {id}");
+            }
+        }
+        for preset in [DefaultBrushPreset::WetRound, DefaultBrushPreset::Smudge] {
+            assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
+        }
+        assert!(wash(DefaultBrushPreset::WetRound).contains(&"paint") && wash(DefaultBrushPreset::WetRound).contains(&"dilution"));
     }
 
     #[test]

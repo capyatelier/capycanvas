@@ -45,12 +45,32 @@ fn next_tile_owner() -> u64 {
     NEXT_TILE_OWNER.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).expect("Raster tile identity exhausted")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RasterFailure {
+    Stopped(String),
+    Failed(String),
+}
+impl RasterFailure {
+    pub fn stopped(&self) -> bool { matches!(self, Self::Stopped(_)) }
+}
+impl std::fmt::Display for RasterFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Stopped(cause) | Self::Failed(cause) => formatter.write_str(cause) }
+    }
+}
+impl From<String> for RasterFailure {
+    fn from(cause: String) -> Self { Self::Failed(cause) }
+}
+impl From<&str> for RasterFailure {
+    fn from(cause: &str) -> Self { Self::Failed(cause.into()) }
+}
+
 /// Awaitable single publication, with errors preserved for every consumer.
 /// Dropping a save never cancels a capture also owned by document history.
 #[derive(Debug)]
 struct Publication<T> {
     id: u64,
-    value: Mutex<Option<Result<Arc<T>, String>>>,
+    value: Mutex<Option<Result<Arc<T>, RasterFailure>>>,
     ready: Condvar,
     #[cfg(target_arch="wasm32")]
     wakers:Mutex<Vec<std::task::Waker>>,
@@ -68,6 +88,9 @@ impl<T> Default for Publication<T> {
 }
 impl<T> Publication<T> {
     fn publish(&self, value: Result<Arc<T>, String>) -> Result<(), String> {
+        self.settle(value.map_err(RasterFailure::Failed))
+    }
+    fn settle(&self, value: Result<Arc<T>, RasterFailure>) -> Result<(), String> {
         let mut state = self.value.lock().map_err(|_| "Raster publication failed")?;
         if state.is_some() {
             return Err("Raster revision was already published".into());
@@ -81,8 +104,11 @@ impl<T> Publication<T> {
         }
         Ok(())
     }
-    fn get(&self) -> Option<Result<Arc<T>, String>> {
+    fn outcome(&self) -> Option<Result<Arc<T>, RasterFailure>> {
         self.value.lock().ok()?.clone()
+    }
+    fn get(&self) -> Option<Result<Arc<T>, String>> {
+        Some(self.outcome()?.map_err(|failure| failure.to_string()))
     }
     fn wait(&self) -> Result<Arc<T>, String> {
         self.wait_cancellable(None)
@@ -94,7 +120,7 @@ impl<T> Publication<T> {
             match state {
                 Err(error)=>std::task::Poll::Ready(Err(error.into())),
                 Ok(state)=>match &*state {
-                    Some(value)=>std::task::Poll::Ready(value.clone()),
+                    Some(value)=>std::task::Poll::Ready(value.clone().map_err(|failure|failure.to_string())),
                     None=>{
                         let mut wakers=self.wakers.lock().unwrap();
                         if !wakers.iter().any(|waker|waker.will_wake(context.waker())) {wakers.push(context.waker().clone());}
@@ -115,7 +141,7 @@ impl<T> Publication<T> {
         let mut state = self.value.lock().map_err(|_| "Raster publication failed")?;
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) { return Err("Raster capture cancelled".into()); }
-            if let Some(value) = &*state { return value.clone(); }
+            if let Some(value) = &*state { return value.clone().map_err(|failure| failure.to_string()); }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() { return Err("Raster capture did not complete".into()); }
             let interval = if cancelled.is_some() { remaining.min(Duration::from_millis(10)) } else { remaining };
@@ -473,6 +499,12 @@ impl RasterTile {
     pub fn try_backing(&self) -> Option<Result<Arc<TileBlob>, String>> {
         self.0.data.get()
     }
+    pub fn fail(&self, failure: RasterFailure) -> Result<(), String> {
+        self.0.data.settle(Err(failure))
+    }
+    pub fn try_backing_outcome(&self) -> Option<Result<Arc<TileBlob>, RasterFailure>> {
+        self.0.data.outcome()
+    }
     pub fn wait_backing(&self) -> Result<Arc<TileBlob>, String> {
         self.0.data.wait()
     }
@@ -486,9 +518,7 @@ impl RasterTile {
     }
 }
 
-/// Watercolor's live edge is part of composition, and its wetness affects the
-/// next brush. Both belong to committed raster state. Per-contact reservoirs
-/// and accumulation coverage are transient and end at the stroke boundary.
+/// Legacy saved Watercolor material for the wetness plane.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RasterWatercolor {
@@ -584,6 +614,7 @@ impl RasterData {
 /// Durability is deliberately absent: only atomic file publication grants it.
 #[derive(Clone, Debug)]
 pub struct RasterRevision(Arc<RasterPublication>, Arc<Mutex<Option<Arc<crate::liquify::State>>>>);
+pub type RasterIdentity = u64;
 #[derive(Debug)]
 struct RasterPublication {
     data: Publication<RasterData>,
@@ -619,11 +650,25 @@ impl RasterRevision {
             None => false,
         }
     }
-    pub fn identity(&self) -> u64 {
+    pub fn identity(&self) -> RasterIdentity {
         self.0.data.id
     }
     pub fn is_empty(&self) -> bool {
         matches!(self.try_data(), Some(Ok(data)) if data.tiles.is_empty() && data.watercolor.is_none())
+    }
+    pub fn content_fingerprint(&self) -> Option<u64> {
+        let data = self.try_data()?.ok()?;
+        let mut bytes = Vec::with_capacity(data.tiles.len() * 25 + 12);
+        for (key, tile) in data.tiles.iter() {
+            let blob = tile.try_backing()?.ok()?;
+            bytes.push(key.plane as u8);
+            bytes.extend(key.coordinate.iter().flat_map(|value| value.to_le_bytes()));
+            bytes.extend(blob.resource_id().bytes());
+        }
+        if let Some(RasterWatercolor { wet_edge, burnt_edge, edge_width }) = data.watercolor {
+            bytes.extend([wet_edge, burnt_edge, edge_width].iter().flat_map(|value| value.to_bits().to_le_bytes()));
+        }
+        Some(bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)))
     }
     pub fn pending() -> Self {
         Self::pending_within(MAX_CAPTURE_BYTES)
@@ -663,6 +708,17 @@ impl RasterRevision {
     }
     pub fn publish(&self, value: Result<RasterData, String>) -> Result<(), String> {
         self.0.data.publish(value.map(Arc::new))
+    }
+    pub fn fail(&self, failure: RasterFailure) -> Result<(), String> {
+        self.0.data.settle(Err(failure))
+    }
+    /// The failures of the revision and of its tiles' backing, each read once.
+    pub fn failures(&self) -> Vec<RasterFailure> {
+        match self.0.data.outcome() {
+            None => Vec::new(),
+            Some(Err(failure)) => vec![failure],
+            Some(Ok(data)) => data.tiles.values().filter_map(|tile| tile.try_backing_outcome()?.err()).collect(),
+        }
     }
     pub fn try_data(&self) -> Option<Result<Arc<RasterData>, String>> {
         self.0.data.get()
@@ -979,6 +1035,76 @@ mod tests {
         assert_eq!(editor.recover_failed_rasters().unwrap(), 0);
         assert_eq!((editor.document().target_raster(target).unwrap(), editor.checkpoint()), (&second, submitted), "a submitted amend is the revision a later one returns to");
         assert!(editor.undo().unwrap() && editor.document().target_raster(target).unwrap().is_empty() && !editor.undo().unwrap(), "the amended entry is still one Undo step");
+    }
+    #[test]
+    fn a_refresh_replaces_the_root_outside_history_and_rolls_back_only_while_current() {
+        use crate::{Document, Edit, Editor};
+        let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 256, 256, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }));
+        let target = editor.document().working.target.unwrap();
+        let root = |editor: &Editor| editor.document().target_raster(target).unwrap().identity();
+        let before = root(&editor);
+        let stroke = RasterRevision::backed(RasterData::default());
+        editor.perform(Edit::SetRaster { target, revision: stroke.clone() }).unwrap();
+        let (checkpoint, revision) = (editor.checkpoint(), editor.document().revision);
+        assert!(editor.refresh_raster(target, before, RasterRevision::pending()).is_err());
+        assert_eq!((root(&editor), editor.document().revision), (stroke.identity(), revision), "a stale expectation leaves the root");
+
+        let failed = RasterRevision::pending();
+        editor.refresh_raster(target, stroke.identity(), failed.clone()).unwrap();
+        assert_eq!((root(&editor), editor.checkpoint(), editor.document().revision), (failed.identity(), checkpoint, revision + 1));
+        assert!(editor.refresh_raster(target, failed.identity(), RasterRevision::pending()).is_err(), "one refresh of a layer at a time");
+        failed.publish(Err("refused".into())).unwrap();
+        assert_eq!(editor.recover_failed_rasters().unwrap(), 0);
+        assert_eq!((root(&editor), editor.checkpoint()), (stroke.identity(), checkpoint), "a refresh that fails while current restores its predecessor");
+
+        let refreshed = RasterRevision::pending();
+        editor.refresh_raster(target, stroke.identity(), refreshed.clone()).unwrap();
+        refreshed.publish(Ok(RasterData::default())).unwrap();
+        editor.settle_refreshes().unwrap();
+        assert!(editor.undo().unwrap() && root(&editor) == before && !editor.can_undo(), "a refresh adds no Undo step");
+        assert!(editor.redo().unwrap() && root(&editor) == refreshed.identity() && editor.checkpoint() == checkpoint, "Redo returns to the refreshed root");
+
+        let late = RasterRevision::pending();
+        editor.refresh_raster(target, refreshed.identity(), late.clone()).unwrap();
+        assert!(editor.undo().unwrap() && root(&editor) == before);
+        late.publish(Err("refused".into())).unwrap();
+        assert_eq!(editor.recover_failed_rasters().unwrap(), 0);
+        assert_eq!(root(&editor), before, "a refresh that fails after Undo leaves the Undo result");
+        assert!(!editor.can_redo(), "ordinary failed-root handling drops the Redo step that held it");
+    }
+    #[test]
+    fn a_refresh_needs_a_backed_predecessor_and_history_shares_its_held_tiles() {
+        use crate::{Document, Edit, Editor, RecordChange};
+        let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 512, 512, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }));
+        let target = editor.document().working.target.unwrap();
+        let descriptor = RasterPlane::Color.descriptor(editor.document().composition().color);
+        let size = descriptor.byte_len([TILE_SIZE; 2]).unwrap();
+        let tile = |seed: u64| RasterTile::backed(TileBlob::encode(descriptor, &(0..size as u64).map(|i| (i.wrapping_add(seed).wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<_>>()).unwrap());
+        let key = |coordinate| TileKey { plane: RasterPlane::Color, coordinate };
+        let raster = |tiles: Vec<([u32; 2], RasterTile)>| RasterRevision::backed(RasterData { tiles: tiles.into_iter().map(|(at, tile)| (key(at), tile)).collect(), watercolor: None });
+
+        let unbacked = raster(vec![([0, 0], RasterTile::pending(descriptor))]);
+        editor.perform(Edit::SetRaster { target, revision: unbacked.clone() }).unwrap();
+        assert!(editor.refresh_raster(target, unbacked.identity(), RasterRevision::pending()).is_err(), "a predecessor still awaiting backing cannot be restored");
+        assert!(editor.undo().unwrap());
+
+        let (first, second) = (tile(1), tile(2));
+        editor.perform(Edit::SetRaster { target, revision: raster(vec![([0, 0], first.clone()), ([1, 0], second.clone())]) }).unwrap();
+        let stroke = raster(vec![([0, 0], first.clone()), ([1, 0], second.clone()), ([0, 1], tile(3))]);
+        editor.perform(Edit::SetRaster { target, revision: stroke.clone() }).unwrap();
+        let refreshed = RasterRevision::pending();
+        editor.refresh_raster(target, stroke.identity(), refreshed.clone()).unwrap();
+        let shared = [&first, &second].map(|tile| tile.try_backing().unwrap().unwrap().resident_bytes()).iter().sum::<usize>();
+        let occurrence = editor.document().working.occurrence.unwrap();
+        let mut layer = editor.document().artwork.occurrences.get(occurrence).unwrap().clone();
+        layer.opacity = 0.5;
+        let edit = Edit::Occurrence(RecordChange::replace(&editor.document().artwork.occurrences, occurrence, Some(layer)).unwrap());
+        editor.perform_with_history_budget(edit, shared / 2).unwrap();
+        assert_eq!(editor.undo.len(), 3, "history keeps the tiles it shares with the root the pending refresh may restore");
+        refreshed.publish(Ok(RasterData { tiles: [(key([0, 0]), first), (key([1, 0]), second), (key([0, 1]), tile(4))].into_iter().collect(), watercolor: None })).unwrap();
+        editor.settle_refreshes().unwrap();
+        assert!(editor.refreshes.is_empty());
+        assert_eq!(editor.undo.len(), 3, "settlement charges history against the backed refresh");
     }
     #[test]
     fn exact_backing_reuses_unchanged_tiles_and_preserves_snapshot() {

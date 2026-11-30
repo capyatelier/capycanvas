@@ -25,7 +25,7 @@ function fixture(t,{blocked=false,destinationError,damaged=false}={}) {
     stored=structuredClone(next);
   },free(){freed++;}};
   const app={session_maintenance(){},document_tabs:()=>({tabs,selected:adopted??0}),session_stamp_for:()=>({}),session_checkpoint_interval:()=>2000,
-    session_binding:()=> 'saved-drawing',session_existing_binding:()=>adopted??null,session_current:()=>true,
+    session_binding:()=> 'saved-drawing',session_existing_binding:()=>adopted??null,session_current:()=>true,session_wet:()=>false,session_durable:()=>true,
     open_session_window:async key=>key==null?own:origin,session_windows:async()=>['abandoned'],
     import_legacy_sessions:async()=>{operations.push('import_legacy');return [];},
     prepare_session_retirement:async()=>operations.push('prepare_retirement'),retire_session_copy:async()=>operations.push('retire'),
@@ -92,20 +92,20 @@ test('already durable restored drawings observe kept storage without another che
   await f.recovery.autosave();assert.equal(observations,1);assert.equal(f.recovery.protected(),true);
 });
 
-function lifecycleFixture(t,{held=false}={}) {
+function lifecycleFixture(t,{held=false,stamped=false,wet=false,fails=false}={}) {
   const previous={document:globalThis.document,window:globalThis.window},documentEvents=new Map(),windowEvents=new Map();
   const document={hidden:false,addEventListener:(name,callback)=>documentEvents.set(name,callback)};
   globalThis.document=document;globalThis.window={addEventListener:(name,callback)=>windowEvents.set(name,callback)};
   t.after(()=>{globalThis.document=previous.document;globalThis.window=previous.window;});
-  let interval,current=false,release,started;
+  let interval,current=stamped,release,started;
   const pending=new Promise(resolve=>{release=resolve;}),begun=new Promise(resolve=>{started=resolve;});
   t.mock.method(globalThis,'setInterval',callback=>{interval=callback;return 0;});
   const checkpoints=[],published=[],messages=[],background=[];
   const app={session_maintenance(){},document_tabs:()=>({selected:1,tabs:[{id:1,uri:'file:///private.capy',modified:true}]}),
-    session_background:hidden=>background.push(hidden),session_binding:()=> 'private-drawing',session_current:()=>current,session_checkpoint_interval:()=>2000,
+    session_background:hidden=>background.push(hidden),session_binding:()=> 'private-drawing',session_current:()=>current,session_wet:()=>wet,session_durable:()=>current&&!wet,session_checkpoint_interval:()=>2000,
     open_session_window:async()=>({key:'private-window',async publish(value){published.push(structuredClone(value));}}),
     session_manifest_update(raw,event){const value=raw?JSON.parse(raw):{generation:0};return {...value,generation:value.generation+1,drawings:event.drawings,active:event.active,clean_exit:event.clean_exit??false};},
-    async checkpoint_session(id,force){assert.equal(id,1n);checkpoints.push(force);started();if(held&&checkpoints.length===1)await pending;if(force)current=true;return force;},
+    async checkpoint_session(id,force){assert.equal(id,1n);checkpoints.push(force);started();if(fails)throw Error('write failed');if(held&&checkpoints.length===1)await pending;if(force)current=true;return force;},
     document_recovery_unavailable:detail=>detail};
   const recovery=createDocumentRecovery({app,message:reader=>messages.push(reader())});
   return {recovery,checkpoints,published,messages,background,begun,release,
@@ -125,6 +125,21 @@ test('the ordinary recovery interval keeps checkpoint cadence',async t=>{
 test('pagehide forces its drawing checkpoint and marks a clean exit',async t=>{
   const f=lifecycleFixture(t);f.pagehide();await f.recovery.autosave();
   assert.deepEqual(f.checkpoints,[true]);assert.equal(f.published.at(-1).clean_exit,true);assert.deepEqual(f.messages,[]);
+});
+
+test('pagehide checkpoints a wet drawing with a current stamp and leaves the exit unclean',async t=>{
+  const f=lifecycleFixture(t,{stamped:true,wet:true});f.pagehide();await f.recovery.autosave();
+  assert.deepEqual(f.checkpoints,[true]);assert.equal(f.published.at(-1).clean_exit,false);assert.deepEqual(f.messages,[]);
+});
+
+test('the ordinary interval checkpoints a wet drawing whose stamp is current',async t=>{
+  const f=lifecycleFixture(t,{stamped:true,wet:true});f.tick();await f.recovery.autosave();
+  assert.deepEqual(f.checkpoints,[false]);assert.equal(f.recovery.protected(),false,'a wet drawing is not durably covered');
+});
+
+test('pagehide leaves the exit unclean when a checkpoint fails',async t=>{
+  const f=lifecycleFixture(t,{fails:true});f.pagehide();await assert.rejects(f.recovery.autosave(),/write failed/);
+  assert.equal(f.published.at(-1).clean_exit,false);
 });
 
 test('a forced hide is retained while an ordinary checkpoint is running',async t=>{

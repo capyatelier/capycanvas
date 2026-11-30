@@ -1,14 +1,13 @@
-//! Smudge, Wet and watercolor read only the pre-batch pages around
+//! Smudge and Wet read only the pre-batch pages around
 //! each page they write, so one compute pass dispatches every page job of a
 //! batch. A job writes its whole inactive page: the material result inside its
 //! dirty rectangle and the unchanged texel elsewhere, so no page copy precedes
-//! it. Watercolor wetness is stored only where a contact deposits.
+//! it.
 use super::*;
 use dry_material::{Entries, MATERIAL_BLENDS, MATERIAL_SLOTS};
 use material_sources::{elapsed, record, rect_words};
 
-pub(super) const OPERATIONS: [MaterialOperation; 3] = [MaterialOperation::Smudge,
-    MaterialOperation::Wet, MaterialOperation::Watercolor];
+pub(super) const OPERATIONS: [MaterialOperation; 2] = [MaterialOperation::Smudge, MaterialOperation::Wet];
 
 /// The workgroup of an operation's page and reservoir kernels.
 pub(super) fn workgroup(operation: MaterialOperation) -> [u32; 2] {
@@ -125,11 +124,6 @@ pub(super) fn job_reads(style: &layer_render::DabStyle, dabs: &[Dab], written: P
     let pulls = dabs.iter().map(|dab| dab.motion.map(|motion| -motion * dab.material[1].clamp(0., 1.)));
     match BrushPassPlan::for_style(style).material {
         MaterialOperation::Wet => pulls.fold(PixelRect::EMPTY, |reads, pull| reads.union(grown(pull, pull))),
-        MaterialOperation::Watercolor => {
-            let [low, high] = pulls.fold([[0.; 2]; 2], |[low, high], pull| [std::array::from_fn(|axis| low[axis] + pull[axis].min(0.)),
-                std::array::from_fn(|axis| high[axis] + pull[axis].max(0.))]);
-            grown(low, high)
-        },
         _ => PixelRect::EMPTY,
     }
 }
@@ -168,7 +162,6 @@ fn page_taps(style: &layer_render::DabStyle) -> u32 {
     let blurred = style.wet_mix.blur.clamp(0., 1.) * 4. >= 0.01;
     match BrushPassPlan::for_style(style).material {
         MaterialOperation::Wet => if blurred { PICKUP_TAPS } else { 1 },
-        MaterialOperation::Watercolor => if blurred { 8 } else { 4 },
         _ => 0,
     }
 }
@@ -198,7 +191,6 @@ pub(super) enum Entry {
     Color,
     Coverage,
     Reservoir,
-    Watercolor,
     Gather,
     ReservoirGather,
 }
@@ -209,17 +201,15 @@ impl Entry {
             Self::Color => "transport_color",
             Self::Coverage => "transport_coverage",
             Self::Reservoir => "reservoir_exchange",
-            Self::Watercolor => "transport_watercolor",
             Self::Gather => "transport_gather",
             Self::ReservoirGather => "reservoir_gather",
         }
     }
 
-    /// The output layout: color, with coverage, or with coverage and wetness.
+    /// The output layout: color, or with coverage.
     fn outputs(self) -> usize {
         match self {
             Self::Coverage => 1,
-            Self::Watercolor => 2,
             Self::Color | Self::Reservoir | Self::Gather | Self::ReservoirGather => 0,
         }
     }
@@ -229,8 +219,6 @@ pub(super) fn entries(operation: MaterialOperation, taps: Taps) -> &'static [Ent
     match (operation, taps) {
         (MaterialOperation::Wet, Taps::Near) => &[Entry::Color, Entry::Coverage, Entry::Reservoir],
         (MaterialOperation::Wet, Taps::Far) => &[Entry::Color, Entry::Coverage, Entry::Reservoir, Entry::Gather, Entry::ReservoirGather],
-        (MaterialOperation::Watercolor, Taps::Near) => &[Entry::Watercolor],
-        (MaterialOperation::Watercolor, Taps::Far) => &[Entry::Watercolor, Entry::Gather],
         (MaterialOperation::Smudge, Taps::Near) => &[Entry::Color, Entry::Coverage],
         (MaterialOperation::Smudge, Taps::Far) => &[],
         _ => unreachable!("operation uses its own pipeline"),
@@ -303,14 +291,14 @@ pub(super) fn module(operation: MaterialOperation, blend: u32, blender: Blender,
 /// The kernels a brush selection prepares for committed and predicted pages.
 pub(super) fn selected(plan: BrushPassPlan, preview: bool, taps: Taps) -> impl Iterator<Item = Entry> {
     entries(plan.material, taps).iter().copied().filter(move |&entry| match entry {
-        Entry::Color => preview || !plan.state.coverage,
-        Entry::Coverage => plan.state.coverage,
-        Entry::Reservoir | Entry::Watercolor | Entry::Gather | Entry::ReservoirGather => true,
+        Entry::Color => preview || !plan.coverage,
+        Entry::Coverage => plan.coverage,
+        Entry::Reservoir | Entry::Gather | Entry::ReservoirGather => true,
     })
 }
 
 fn gathered(style: &layer_render::DabStyle) -> bool {
-    matches!(BrushPassPlan::for_style(style).material, MaterialOperation::Wet | MaterialOperation::Watercolor)
+    BrushPassPlan::for_style(style).material == MaterialOperation::Wet
 }
 
 /// The far kernels `batches[index]` dispatches: a page kernel and the gather
@@ -325,31 +313,29 @@ pub(super) fn far_entries(plan: BrushPassPlan, batches: &[DabBatch], index: usiz
     selected(plan, batch.kind == DabBatchKind::Preview, Taps::Far).filter(|entry| match entry {
         Entry::Reservoir => exchange.is_some(),
         Entry::ReservoirGather => exchange.as_ref().is_some_and(|reach| !reach.gathered.is_empty()),
-        Entry::Color | Entry::Coverage | Entry::Watercolor | Entry::Gather => pages,
+        Entry::Color | Entry::Coverage | Entry::Gather => pages,
     }).collect()
 }
 
-/// Wet and watercolor deposit through the brush blend. Smudge only
-/// move paint, so every blend shares the normal slot of their contact.
 pub(super) fn blended(operation: MaterialOperation) -> bool {
-    matches!(operation, MaterialOperation::Wet | MaterialOperation::Watercolor)
+    operation == MaterialOperation::Wet
 }
 
 type KernelKey = (u32, usize, Taps, Entry, u8, bool, bool, bool);
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
-    layouts: [wgpu::BindGroupLayout; 4],
+    layouts: [wgpu::BindGroupLayout; 3],
     kernels: std::collections::BTreeMap<KernelKey, Deferred<wgpu::ComputePipeline>>,
 }
 
 impl Pipelines {
     /// `shared` holds the target, material source and texture layouts;
-    /// `layouts` the write-only color, color-with-coverage and watercolor outputs.
-    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], layouts: [wgpu::BindGroupLayout; 3]) -> Self {
-        let [color, coverage, wetness] = layouts;
-        let layouts = [color, coverage, wetness, dry_material::dither_output_layout(device)];
-        let pipeline_layouts: [_; 4] = std::array::from_fn(|outputs| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    /// `layouts` the write-only color and color-with-coverage outputs.
+    pub fn new(device: &PipelineDevice, shared: [&wgpu::BindGroupLayout; 3], layouts: [wgpu::BindGroupLayout; 2]) -> Self {
+        let [color, coverage] = layouts;
+        let layouts = [color, coverage, dry_material::dither_output_layout(device)];
+        let pipeline_layouts: [_; 3] = std::array::from_fn(|outputs| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("destination material pages"),
             bind_group_layouts: &[Some(&layouts[outputs]), Some(shared[0]), Some(shared[1]), Some(shared[2])],
             immediate_size: 0,
@@ -362,7 +348,7 @@ impl Pipelines {
                 if entries(operation, taps).is_empty() { continue; }
                 let transport = dry_material::material_shader(device, module(operation, blend, blender, taps), flags, operation);
                 for &entry in entries(operation, taps) {
-                    let outputs = if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter) && entry == Entry::Coverage { 3 } else { entry.outputs() };
+                    let outputs = if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter) && entry == Entry::Coverage { 2 } else { entry.outputs() };
                     kernels.insert((operation as u32, slot, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells), Deferred::compute(device,
                         format!("destination material {} operation={} contact={flags:#x} blend={blend} {blender:?} {taps:?}", entry.name(), operation as u32),
                         &pipeline_layouts[outputs], &transport, entry.name()));
@@ -386,11 +372,11 @@ impl Pipelines {
     }
 
     fn output(&self,device:&PipelineDevice,style:&wgpu::Buffer,color:&resident::RasterWrite<'_,PageSurface>,
-        coverage:Option<&resident::RasterWrite<'_,PageSurface>>,wetness:Option<&resident::RasterWrite<'_,PageSurface>>) -> wgpu::BindGroup {
-        let outputs = if coverage.is_some_and(|p| p.value().texture.format() == wgpu::TextureFormat::Rgba32Float) { 3 }
-            else { usize::from(coverage.is_some()) + usize::from(wetness.is_some()) };
+        coverage:Option<&resident::RasterWrite<'_,PageSurface>>) -> wgpu::BindGroup {
+        let outputs = if coverage.is_some_and(|p| p.value().texture.format() == wgpu::TextureFormat::Rgba32Float) { 2 }
+            else { usize::from(coverage.is_some()) };
         let layout = &self.layouts[outputs];
-        dry_material::output_binding(device,style,layout,color,coverage,wetness,None)
+        dry_material::output_binding(device,style,layout,color,coverage,None)
     }
 }
 
@@ -430,11 +416,9 @@ impl WgpuRasterizer {
         let damaged = crate::batch_pixel_rect(batch, extent);
         let far: Vec<_> = jobs.iter().map(|job| job_donors(&batch.style, dabs, damaged, job.coordinate, extent)).collect();
         let reached = |job: &MaterialJob| job.local.intersect(damaged.page_local(job.coordinate));
-        let seeds: Vec<_> = jobs.iter().map(|job| operation == MaterialOperation::Watercolor && !self.watercolor_written.contains(&job.coordinate)).collect();
-        self.watercolor_written.extend(jobs.iter().zip(&seeds).filter(|(_, seed)| **seed).map(|(job, _)| job.coordinate));
         self.metrics.material_cpu_ms[0] += elapsed(started);
-        let mut first_record = self.prepare_records(jobs.iter().zip(&seeds).map(|(job, &seed)| {
-            record([job.dabs.start, job.dabs.end - job.dabs.start, 0, u32::from(seed)], [rect_words(job.local)])
+        let mut first_record = self.prepare_records(jobs.iter().map(|job| {
+            record([job.dabs.start, job.dabs.end - job.dabs.start, 0, 0], [rect_words(job.local)])
         }).chain(exchange.zip(reach.as_ref()).map(|((first, _), reach)| {
             let color = first.color_rgba_linear;
             donor_record([u32::from(gathered.is_some()), 0, 0, 0], [color[0], color[1], color[2], batch.style.wet_mix.amount_of_paint * first.material[2]].map(f32::to_bits), [0; 2], &reach.direct)
@@ -442,25 +426,20 @@ impl WgpuRasterizer {
         .chain(jobs.iter().zip(&far).filter_map(|(job, reads)| reads.as_ref().map(|reads| (job, reads))).flat_map(|(job, reads)| reads.chunks(DONOR_SLOTS).enumerate()
             .map(move |(index, donors)| donor_record([0, taps, rows, u32::from(index == 0)], rect_words(reached(job)), job.coordinate, donors)))), encoder)?;
         let mut page_gathers = first_record + jobs.len() + usize::from(exchange.is_some()) + gathered.as_ref().map_or(0, |pages| pages.len().div_ceil(DONOR_SLOTS));
-        let mut publications=Vec::with_capacity(jobs.len()*3+usize::from(exchange.is_some()));
-        let mut written=Vec::with_capacity(jobs.len()*3+usize::from(exchange.is_some()));
+        let mut publications=Vec::with_capacity(jobs.len()*2+usize::from(exchange.is_some()));
+        let mut written=Vec::with_capacity(jobs.len()*2+usize::from(exchange.is_some()));
         let mut dispatches = Vec::with_capacity(jobs.len());
-        let intents=jobs.iter().map(|job| {
-            let intent=self.raster_intent(batch.target,RasterPlane::Color,job.coordinate)?;
-            let wet_intent=(operation==MaterialOperation::Watercolor).then(||self.raster_intent(batch.target,RasterPlane::WatercolorWetness,job.coordinate)).transpose()?;
-            Ok((intent,wet_intent))
-        }).collect::<Result<Vec<_>,GpuRasterError>>()?;
-        let source_keys=jobs.iter().zip(&intents).zip(&far).map(|((job,(intent,_)),reads)| {
+        let intents=jobs.iter().map(|job|self.raster_intent(batch.target,RasterPlane::Color,job.coordinate)).collect::<Result<Vec<_>,GpuRasterError>>()?;
+        let source_keys=jobs.iter().zip(&intents).zip(&far).map(|((job,intent),reads)| {
             let mut far=Vec::new();
             let gathers=reads.iter().flat_map(|pages|pages.chunks(DONOR_SLOTS)).map(|donors|
                 self.transport_sources(encoder,batch_index,batch,job.coordinate,target,intent,MaterialInputs::Donors(donors),Vec::new(),declaration.is_some().then_some(&mut far))
             ).collect::<Result<Vec<_>,GpuRasterError>>()?;
             Ok((self.transport_sources(encoder,batch_index,batch,job.coordinate,target,intent,MaterialInputs::Neighborhood,far,None)?,gathers))
         }).collect::<Result<Vec<_>,GpuRasterError>>()?;
-        for (((index,job),(mut sources,gathers)),(intent,wet_intent)) in jobs.iter().enumerate().zip(source_keys).zip(intents) {
+        for (((index,job),(mut sources,gathers)),intent) in jobs.iter().enumerate().zip(source_keys).zip(intents) {
             let color_ticket=preview.then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Color,&intent)).transpose()?;
             let coverage_ticket=(preview && job.coverage_index.is_some()).then(||self.preview_material_version(batch,batch_index,RasterPlane::Color,job.coordinate,scene::PreviewPass::Coverage,&intent)).transpose()?;
-            let wetness_ticket=wet_intent.as_ref().filter(|_|preview).map(|wet_intent|self.preview_material_version(batch,batch_index,RasterPlane::WatercolorWetness,job.coordinate,scene::PreviewPass::Wetness,wet_intent)).transpose()?;
             let read=sources.complete && gathers.iter().all(|gather|gather.complete);
             let receipt=encoder.submission();
             if far[index].is_some() {
@@ -472,7 +451,7 @@ impl WgpuRasterizer {
                 }
                 let write=self.gathered_taps.as_mut().ok_or(GpuRasterError::Invariant("gathered material taps are not prepared"))?
                     .overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
-                let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None,None);
+                let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None);
                 let extent=[reached(job).width(),reached(job).height()*rows];
                 for gather in gathers {
                     let (gather,_)=write.value().material.inputs(gather,|key|create_material_inputs(&self.device,&self.material_layout,self.material_records.binding().size,key));
@@ -485,8 +464,8 @@ impl WgpuRasterizer {
             }
             let delta=self.color_delta(batch,false,target,job.coordinate,job.local,&receipt);
             let layer=&mut self.paint_layers[layer_index];
-            let (color_pages,coverage_pages,wetness_pages)=if preview {(&mut self.preview_pages,&mut self.preview_coverage_pages,&mut self.preview_watercolor_wetness_pages)}
-                else {(&mut layer.pages,&mut layer.coverage_pages,&mut layer.watercolor_wetness_pages)};
+            let (color_pages,coverage_pages)=if preview {(&mut self.preview_pages,&mut self.preview_coverage_pages)}
+                else {(&mut layer.pages,&mut layer.coverage_pages)};
             let page=&mut color_pages[job.page_index];
             let destination=if preview {page.surface_mut(job.destination_secondary).overwrite(&receipt)}
                 else {page.write(job.destination_secondary,&intent,&receipt)}.ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
@@ -494,34 +473,20 @@ impl WgpuRasterizer {
                 let page=&mut coverage_pages[index];let destination=if secondary {&mut page.secondary}else {&mut page.primary};
                 destination.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))
             }).transpose()?;
-            let wetness=if let Some(wet_intent)=&wet_intent {
-                let page=wetness_pages.iter_mut().find(|page|page.coordinate==job.coordinate).ok_or(GpuRasterError::Invariant("prepared encode transport jobs state is inconsistent"))?;
-                let secondary=!page.active_secondary;
-                let write=if !seeds[index] {
-                    let WatercolorWetnessPage {primary,secondary:second,pending,..}=page;
-                    let (state,written,_)=pending.as_ref().ok_or(GpuRasterError::Invariant("prepared encode transport jobs state is inconsistent"))?;
-                    if !state.input.same_selection(wet_intent) || state.input.version().matches(wet_intent.version())!=Some(true) {return Err(GpuRasterError::Invariant("accepted write selection changed"));}
-                    let surface=if secondary {second}else {primary};
-                    if preview {surface.revise(written.version(),&receipt)}else {surface.continue_written(written,&receipt)}
-                }else if preview {page.surface_mut(secondary).overwrite(&receipt)}else {page.write(secondary,wet_intent,&receipt)};
-                Some(write.ok_or(GpuRasterError::Invariant("prepared encode transport jobs state is inconsistent"))?)
-            }else {None};
-            let complete=read && destination.complete() && wetness.as_ref().is_none_or(|write|write.complete());
-            let (destination,coverage,wetness)=(destination.completed(complete),coverage.map(|write|write.completed(complete)),wetness.map(|write|write.completed(complete)));
-            let [color_ticket,coverage_ticket,wetness_ticket]=[color_ticket,coverage_ticket,wetness_ticket].map(|ticket|ticket.map(|ticket|ticket.written(complete)));
+            let complete=read && destination.complete();
+            let (destination,coverage)=(destination.completed(complete),coverage.map(|write|write.completed(complete)));
+            let [color_ticket,coverage_ticket]=[color_ticket,coverage_ticket].map(|ticket|ticket.map(|ticket|ticket.written(complete)));
             destination.value().preview.set(None);
-            let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&destination,coverage.as_ref(),wetness.as_ref());
+            let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&destination,coverage.as_ref());
             let held=&coverage.as_ref().unwrap_or(&destination).value().material;
             self.material_holders.hold((!preview).then_some(batch.target),job.coordinate,held);
             let (sources,_)=held.inputs(sources,|key|create_material_inputs(&self.device,&self.material_layout,self.material_records.binding().size,key));
-            let entry=if wetness.is_some() {Entry::Watercolor}else if coverage.is_some() {Entry::Coverage}else {Entry::Color};
+            let entry=if coverage.is_some() {Entry::Coverage}else {Entry::Color};
             let next_publications=[
                 Some(MaterialPublication {kind:MaterialOutputKind::Color,coordinate:job.coordinate,preview:color_ticket.clone(),input:intent.clone(),
                     encoding:destination.encoded(color_ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone())).certified(delta)}),
                 coverage.map(|write|MaterialPublication {kind:MaterialOutputKind::Coverage,coordinate:job.coordinate,preview:coverage_ticket.clone(),input:intent,
                     encoding:write.encoded(coverage_ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone()))}),
-                wetness.map(|write|MaterialPublication {kind:MaterialOutputKind::Wetness,coordinate:job.coordinate,preview:wetness_ticket.clone(),input:wet_intent.unwrap(),
-                    encoding:write.encoded(wetness_ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone()))}),
             ];
             dispatches.push(Dispatch {taps:if far[index].is_some() {Taps::Far} else {Taps::Near},entry,output,sources,coordinate:job.coordinate,record_offset:self.material_records.offset(first_record),extent:job_extent(&batch.style,job.coordinate)});
             publications.extend(next_publications.into_iter().flatten());
@@ -550,7 +515,7 @@ impl WgpuRasterizer {
                 }
                 let write=self.reservoir.taps.as_mut().ok_or(GpuRasterError::Invariant("gathered reservoir taps are not prepared"))?
                     .overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
-                let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None,None);
+                let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None);
                 let averaged=if batch.style.wet_mix.average>0. {dabs.len() as u32} else {0};
                 let extent=[(PICKUP_TAPS*reach.texels.width()).max(averaged.min(1)*AVERAGE_TAPS),dabs.len() as u32*reach.texels.height()+averaged];
                 for (index,gather) in gathers.into_iter().enumerate() {
@@ -568,7 +533,7 @@ impl WgpuRasterizer {
                 if incoming.as_ref().is_some_and(|incoming|first.has_name(incoming)) {second}else {first}
             }else if self.reservoir.active_secondary {&mut self.reservoir.primary}else {&mut self.reservoir.secondary}
                 .overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?.completed(complete);
-            let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None,None);
+            let output=self.pipelines.destination_material.output(&self.device,&self.style_buffer,&write,None);
             let (sources,_)=write.value().material.inputs(sources,|key|create_material_inputs(&self.device,&self.material_layout,self.material_records.binding().size,key));
             dispatches.push(Dispatch {taps:reach.taps(),entry:Entry::Reservoir,output,sources,coordinate:reach.near.unwrap_or(coordinate),
                 record_offset:self.material_records.offset(first_record),extent:[RESERVOIR_SIZE;2]});
@@ -783,60 +748,6 @@ mod tests {
         assert_close(laid(0.), bound, "the same pull mixes the same red wherever the page grid falls");
     }
 
-    #[test]
-    fn a_dragging_watercolor_contact_traces_paint_beyond_the_pages_around_its_page() {
-        let extent = [1024, 256];
-        let laid = |shift: f32| {
-            let document = paint_document(extent, "traced watercolor drag");
-            let target = target(&document);
-            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(document.scene(), extent) }).unwrap();
-            paint_dry(&mut r, &document, [212.5 + shift, 128.], 12., [1., 0., 0., 1.]);
-            paint_dry(&mut r, &document, [512.5 + shift, 128.], 30., [0., 0., 1., 1.]);
-            let mut style = crate::tests::test_style(BrushExecution::Watercolor);
-            style.wet_mix = layer_core::BrushWetMix { amount_of_paint: 0., dilution: 1., ..Default::default() };
-            let dragged = Dab { material: [0., 1., 1., 0.], ..wet_contact(512.5 + shift, 128., 16., [300., 0.]) };
-            submit_ready(&mut r, FramePacket { dabs: &[dragged], dab_batches: &[DabBatch { style, ..wet_batch(target, &dragged, 0, true) }],
-                ..packet(document.scene(), extent) }).unwrap();
-            painted(&r, target, [(512. + shift) as u32, 128])
-        };
-        let bound = laid(100.);
-        assert!(bound[0] > 0.2, "a drag three hundred pixels back carries the red there when its page is bound: {bound:?}");
-        assert_close(laid(0.), bound, "the same drag carries the same red across two page edges");
-    }
-
-    #[test]
-    fn a_long_watercolor_drag_gathers_each_dirty_pixel_once_per_nine_donor_pages() {
-        let extent = [2560, 512];
-        let mut style = crate::tests::test_style(BrushExecution::Watercolor);
-        style.wet_mix = layer_core::BrushWetMix { amount_of_paint: 0., dilution: 1., ..Default::default() };
-        let laid = |shift: f32| {
-            let document = paint_document(extent, "long traced watercolor drag");
-            let target = target(&document);
-            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(document.scene(), extent) }).unwrap();
-            paint_dry(&mut r, &document, [500.5 + shift, 256.], 12., [1., 0., 0., 1.]);
-            paint_dry(&mut r, &document, [2000.5 + shift, 256.], 50., [0., 0., 1., 1.]);
-            let dragged = Dab { material: [0., 1., 1., 0.], ..wet_contact(2000.5 + shift, 256., 40., [1500., 0.]) };
-            let written = crate::batch_pixel_rect(&DabBatch { style: style.clone(), ..wet_batch(target, &dragged, 0, true) }, extent);
-            let donors = page_coordinates(job_reads(&style, &[dragged], written.intersect(page_rect(written_page(written))), extent)).count();
-            assert!(donors > DONOR_SLOTS, "the drag reads more pages than one gather binds: {donors}");
-            let before = crate::test_support::PassCounts::snapshot();
-            submit_ready(&mut r, FramePacket { dabs: &[dragged], dab_batches: &[DabBatch { style: style.clone(), ..wet_batch(target, &dragged, 0, true) }],
-                ..packet(document.scene(), extent) }).unwrap();
-            let invocations = crate::test_support::PassCounts::snapshot().delta(before).gather_invocations;
-            assert!(invocations <= 2 * written.area(), "the far gather visits each dirty pixel once per nine donor pages: {invocations} for {} pixels", written.area());
-            painted(&r, target, [(2000. + shift) as u32, 256])
-        };
-        let bound = laid(100.);
-        assert!(bound[0] > 0.2, "a drag fifteen hundred pixels back carries the red there across two gathers: {bound:?}");
-        assert_close(laid(0.), bound, "the same drag carries the same red wherever the page grid falls");
-    }
-
-    fn written_page(written: PixelRect) -> [u32; 2] {
-        [written.min_x() / PAGE_SIZE, written.min_y() / PAGE_SIZE]
-    }
-
     fn donor_tile(color: [u8; 4]) -> layer_core::raster::RasterTile {
         let plane = layer_core::raster::RasterPlane::Color;
         let bytes: Vec<u8> = (0..PAGE_SIZE * PAGE_SIZE).flat_map(|_| color).collect();
@@ -957,7 +868,7 @@ mod tests {
         let document = layer_core::Document::new(layer_core::authored::PortableId::random(), 128, 128,
             layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         for (preset, expected) in [(Preset::Smudge, 1), (Preset::NaturalBlender, 1), (Preset::WetRound, 2),
-            (Preset::OpaqueGouache, 3), (Preset::LoadedOil, 3), (Preset::PaletteKnife, 3), (Preset::WatercolorWash, 1), (Preset::WetWatercolor, 1)] {
+            (Preset::OpaqueGouache, 3), (Preset::LoadedOil, 3), (Preset::PaletteKnife, 3)] {
             let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
             renderer.shader_idle(false, false);
             let mut brush = layer_core::default_brush(preset);

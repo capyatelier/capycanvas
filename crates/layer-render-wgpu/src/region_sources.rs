@@ -371,7 +371,7 @@ impl RawRegions {
         let mut stored=scene::sources::Inputs::default();
         for target in targets {
             if !matches!(target,SourceTarget::Paint(_)) || scene.target_offset(target)!=[0;2]
-                || r.watercolor_style(target,&frame.previews).is_some() {return Ok(());}
+                || r.watercolor_style(target).is_some() {return Ok(());}
             for &coordinate in tiles {
                 if page_rect(coordinate).intersect(PixelRect::full(scene.target_extent(target))).is_empty()
                     || r.paint_layers.iter().any(|layer|layer.id==target && layer.pages.iter().any(|page|page.coordinate==coordinate)) {continue;}

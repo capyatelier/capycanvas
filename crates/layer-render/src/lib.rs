@@ -6,7 +6,7 @@
 //! host-memory raster contract.
 
 use layer_core::{
-    AssetId, BrushDeform, BrushExecution, BrushGrain, BrushRendering, BrushTip, BrushTransport,
+    AssetId, BrushDeform, BrushExecution, BrushGrain, BrushRendering, BrushTip,
     BrushWetMix, Point, Rect, StrokeId,
     authored::{SourceTarget, OccurrenceHandle, SceneView, SceneSnapshot, SceneScope, EvaluationContext},
 };
@@ -288,7 +288,7 @@ pub struct DabStyle {
     pub paper: Option<layer_core::paper::PaperBinding>,
     pub rendering: BrushRendering,
     pub wet_mix: BrushWetMix,
-    pub transport: Option<BrushTransport>,
+    pub transport: Option<layer_core::BrushTransport>,
     pub deform: BrushDeform,
     pub blender: layer_core::BrushBlender,
     pub liquify: Option<std::sync::Arc<layer_core::liquify::Context>>,
@@ -312,7 +312,10 @@ impl DabStyle {
                 layer_core::StrokeTool::Brush => DabMode::Paint,
                 layer_core::StrokeTool::Eraser => DabMode::Erase,
             },
-            execution: brush.execution_class(),
+            execution: match (brush.execution_class(), tool) {
+                (BrushExecution::Watercolor, layer_core::StrokeTool::Eraser) => BrushExecution::Dry,
+                (execution, _) => execution,
+            },
             grain: brush.grain,
             paper: None,
             rendering: brush.rendering,
@@ -354,9 +357,6 @@ pub enum DabBatchKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DabBatch {
-    /// Material-update identity within a stroke. Replay can contain several
-    /// updates in one packet; live rendering need not submit extra GPU work.
-    pub material_update: u32,
     /// Relative index of the end completion that owns this preview contact.
     pub preview_end: Option<u32>,
     /// Stable stroke identity. Stateful GPU resources use this to distinguish
@@ -372,8 +372,32 @@ pub struct DabBatch {
     pub stroke_end: bool,
     pub first_dab: u32,
     pub dab_count: u32,
+    pub first_stroke_dab: u64,
     pub style: DabStyle,
     pub damage: Rect,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WetStatus {
+    pub wet: Vec<(SourceTarget, StrokeId)>,
+    pub dropped: Vec<(SourceTarget, StrokeId)>,
+    pub quiet: Vec<(SourceTarget, u64)>,
+    pub unowned: Vec<SourceTarget>,
+}
+
+pub const WATERCOLOR_TRANSPORT_MARGIN: f32 = 32.;
+
+pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl Iterator<Item = [u32; 2]> + '_ {
+    let side = layer_core::raster::TILE_SIZE as f32;
+    dabs.iter().filter(|dab| dab.flow > 0.).flat_map(move |dab| {
+        let reach = dab.radii[0].max(dab.radii[1]) * 1.07 + 4. + if margin { WATERCOLOR_TRANSPORT_MARGIN } else { 0. };
+        let span = |center: f32, tiles: u32| {
+            let [first, last] = [center - reach, center + reach].map(|v| (v / side).floor());
+            first.max(0.) as u32..(last + 1.).clamp(0., tiles as f32) as u32
+        };
+        let [columns, rows] = [span(dab.center.x, tiles[0]), span(dab.center.y, tiles[1])];
+        rows.flat_map(move |y| columns.clone().map(move |x| [x, y]))
+    })
 }
 
 pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke: StrokeId, drew: bool) -> bool {
@@ -969,6 +993,8 @@ pub struct PreparationContext {
 /// into GPU resources; the trait intentionally exposes no host pixel target.
 pub trait CanvasRenderer {
     type Error: std::error::Error + 'static;
+    fn wet_status(&mut self) -> WetStatus;
+    fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity);
     /// Classifies internal preparation state for the shared submission invariant.
     fn is_preparation_pending(_error: &Self::Error) -> bool { false }
     fn is_memory_refusal(_error: &Self::Error) -> bool { false }
@@ -1359,6 +1385,8 @@ mod tests {
         #[derive(Default)]
         struct Renderer { ready: bool, submissions: usize, fail: Option<&'static str> }
         impl CanvasRenderer for Renderer {
+            fn wet_status(&mut self) -> crate::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
             type Error = BackendError;
             fn is_preparation_pending(error: &Self::Error) -> bool { error.0 == "preparation pending" }
             fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&TransformPreview>) -> SubmissionTurn<Self::Error> {

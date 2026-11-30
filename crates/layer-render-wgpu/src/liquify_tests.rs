@@ -102,7 +102,7 @@ fn committed_brush_pass_counts_are_independent_of_page_count() {
     multiply.rendering.blend_mode = layer_core::BrushBlendMode::Multiply;
     let liquify = [P::LiquifyTwirl, P::LiquifyPush].map(|preset| (format!("{preset:?}"), preset_style(preset), [3, 3, 6]));
     let destination = [P::Smudge, P::NaturalBlender, P::WetRound, P::OpaqueGouache, P::LoadedOil,
-        P::PaletteKnife, P::WatercolorWash, P::WetWatercolor].map(|preset| (format!("{preset:?}"), preset_style(preset), [1; 3]));
+        P::PaletteKnife].map(|preset| (format!("{preset:?}"), preset_style(preset), [1; 3]));
     let dry = [P::GPen, P::Pencil, P::Airbrush].map(|preset| (format!("{preset:?}"), preset_style(preset), [1, 1, 4]));
     for (name, style, expected) in liquify.into_iter().chain(destination).chain(dry).chain([("GPen Multiply".to_string(), multiply, [1, 1, 4])]) {
         let passes = [(40., 1), (380., 1), (380., 4)].map(|(radius, batches)| committed_frame_passes(&style, radius, batches));

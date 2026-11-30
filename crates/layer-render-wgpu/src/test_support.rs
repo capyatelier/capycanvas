@@ -77,33 +77,6 @@ pub(crate) fn destination_wait_changed(previous:Option<&crate::frame_demand::Uni
     }
 }
 
-type PreviewName=(layer_core::SourceTarget,usize,[u32;2],crate::scene::PreviewStage);
-std::thread_local! {static PREVIEW_NAMES:std::cell::RefCell<Option<crate::IdMap<PreviewName,u32>>>=const {std::cell::RefCell::new(None)};}
-pub(crate) fn record_preview_name(name:PreviewName) {PREVIEW_NAMES.with(|names|if let Some(names)=names.borrow_mut().as_mut() {*names.entry(name).or_default()+=1;});}
-type PreviewRegion=(usize,[u32;4],crate::scene::PreviewStage,crate::scene::PreviewPass);
-std::thread_local! {static PREVIEW_REGIONS:std::cell::RefCell<Option<crate::IdMap<PreviewRegion,u32>>>=const {std::cell::RefCell::new(None)};}
-pub(crate) fn record_preview_region(region:PreviewRegion) {PREVIEW_REGIONS.with(|regions|if let Some(regions)=regions.borrow_mut().as_mut() {*regions.entry(region).or_default()+=1;});}
-pub(crate) fn preview_regions<T>(run:impl FnOnce()->T)->(T,crate::IdMap<PreviewRegion,u32>) {
-    PREVIEW_REGIONS.with(|regions|*regions.borrow_mut()=Some(Default::default()));
-    let value=run();
-    (value,PREVIEW_REGIONS.with(|regions|regions.borrow_mut().take().unwrap_or_default()))
-}
-type TransportRead=(usize,[u32;2],usize,u32);
-std::thread_local! {static TRANSPORT_READS:std::cell::RefCell<Option<crate::IdMap<TransportRead,u32>>>=const {std::cell::RefCell::new(None)};}
-pub(crate) fn record_transport_read(read:TransportRead) {TRANSPORT_READS.with(|reads|if let Some(reads)=reads.borrow_mut().as_mut() {*reads.entry(read).or_default()+=1;});}
-pub(crate) fn transport_reads<T>(run:impl FnOnce()->T)->(T,crate::IdMap<TransportRead,u32>) {
-    TRANSPORT_READS.with(|reads|*reads.borrow_mut()=Some(Default::default()));
-    let value=run();
-    (value,TRANSPORT_READS.with(|reads|reads.borrow_mut().take().unwrap_or_default()))
-}
-type MaterialRead=([u32;2],Option<crate::scene::PreviewStage>);
-std::thread_local! {static MATERIAL_READS:std::cell::RefCell<Option<crate::IdMap<MaterialRead,u32>>>=const {std::cell::RefCell::new(None)};}
-pub(crate) fn record_material_read(read:MaterialRead) {MATERIAL_READS.with(|reads|if let Some(reads)=reads.borrow_mut().as_mut() {*reads.entry(read).or_default()+=1;});}
-pub(crate) fn material_reads<T>(run:impl FnOnce()->T)->(T,crate::IdMap<MaterialRead,u32>) {
-    MATERIAL_READS.with(|reads|*reads.borrow_mut()=Some(Default::default()));
-    let value=run();
-    (value,MATERIAL_READS.with(|reads|reads.borrow_mut().take().unwrap_or_default()))
-}
 #[derive(Clone,Copy,PartialEq,Eq,Hash,Debug)]
 pub(crate) enum LiquifyVisit {Preview,Original,Capture}
 type LiquifyTile=(LiquifyVisit,[u32;2]);
@@ -145,11 +118,6 @@ pub(crate) fn record_source_preparation(page:SourcePreparation) {SOURCE_PREPARAT
 pub(crate) fn count_source_preparations() {SOURCE_PREPARATIONS.with(|pages|*pages.borrow_mut()=Some(Default::default()));}
 pub(crate) fn source_preparations()->[u64;2] {
     SOURCE_PREPARATIONS.with(|pages|pages.borrow().as_ref().map_or([0;2],|pages|[pages.values().map(|count|u64::from(*count)).sum(),pages.len() as u64]))
-}
-pub(crate) fn preview_names<T>(run:impl FnOnce()->T)->(T,crate::IdMap<PreviewName,u32>) {
-    PREVIEW_NAMES.with(|names|*names.borrow_mut()=Some(Default::default()));
-    let value=run();
-    (value,PREVIEW_NAMES.with(|names|names.borrow_mut().take().unwrap_or_default()))
 }
 impl PassCounts {
     pub fn snapshot()->Self {PASS_COUNTS.with(std::cell::Cell::get)}
@@ -289,19 +257,6 @@ mod artwork_revision_oracle_tests {
         assert!(oracle.observe(submitted,2,3).is_err());
     }
     #[test]
-    fn a_new_material_update_is_distinct_authored_work() {
-        let mut artwork=layer_core::authored::Artwork::new([32;2]).unwrap();
-        let target=add_paint(&mut artwork,"paint",[32;2]).1;
-        let batch=dab_batch(target,crate::tests::test_style(BrushExecution::Dry),Default::default());
-        let mut submitted=authored(1);
-        submitted.batches.push(SubmittedBatch {batch,dabs:submitted_dabs(&[crate::tests::test_dab([16.;2],[1.;4],1.)])});
-        let mut oracle=ArtworkRevisionOracle::default();
-        oracle.observe(submitted.clone(),0,1).unwrap();
-        submitted.batches[0].batch.material_update+=1;
-        oracle.observe(submitted.clone(),1,2).unwrap();
-        assert!(oracle.observe(submitted,2,3).is_err());
-    }
-    #[test]
     fn pure_camera_revision_bump_fails() {
         let mut oracle=ArtworkRevisionOracle::default();
         oracle.observe(authored(1),0,1).unwrap();
@@ -381,7 +336,7 @@ pub(crate) fn mask_page_bytes(r:&WgpuRasterizer,target:layer_core::SourceTarget,
 
 pub(crate) fn prepare_raster<T>(r:&mut WgpuRasterizer,mut operation:impl FnMut(&mut WgpuRasterizer)->Result<T,GpuRasterError>)->Result<T,GpuRasterError> {
     let retained=|r:&WgpuRasterizer|r.paint_layers.iter().flat_map(|layer|layer.pages.iter().map(|page|page.active().allocation_identity())
-        .chain(layer.watercolor_wetness_pages.iter().map(|page|page.active().allocation_identity())))
+        .chain(layer.watercolor_wetness_pages.iter().map(|page|page.surface.allocation_identity())))
         .collect::<Vec<_>>();
     let retained=|r:&WgpuRasterizer|(retained(r),r.layer_masks.pages.values().map(|page|page.allocation_identity()).collect::<Vec<_>>());
     let original=retained(r);
@@ -585,7 +540,6 @@ impl Fixture {
 pub(crate) fn dab_batch(target: SourceTarget, style: DabStyle, damage: layer_core::Rect) -> DabBatch {
     DabBatch {
         preview_end: None,
-        material_update: 0,
         stroke_id: layer_core::StrokeId(1),
         target,
         kind: DabBatchKind::Persistent,
@@ -593,6 +547,7 @@ pub(crate) fn dab_batch(target: SourceTarget, style: DabStyle, damage: layer_cor
         stroke_end: true,
         first_dab: 0,
         dab_count: 1,
+        first_stroke_dab: 0,
         style,
         damage,
     }

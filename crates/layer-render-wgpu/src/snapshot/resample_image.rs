@@ -115,9 +115,9 @@ impl SnapshotGpu {
                         result
                     }).await.map_err(|e| e.to_string())?;
                 #[cfg(not(target_arch = "wasm32"))]
-                capture.finish()?;
+                capture.finish().map_err(|failure| failure.to_string())?;
                 #[cfg(target_arch = "wasm32")]
-                capture.finish_browser(self.encoder.as_ref().ok_or("Raster worker is unavailable")?).await?;
+                capture.finish_browser(self.encoder.as_ref().ok_or("Raster worker is unavailable")?).await.map_err(|failure| failure.to_string())?;
                 let (_, tile) = tiles.into_iter().find(|(plane, _)| *plane == RasterPlane::Color).ok_or("Missing resampled pixels")?;
                 let blob = tile.try_backing().ok_or("Resampled pixels are not ready")??;
                 let compressed = blob.read_compressed().await?;

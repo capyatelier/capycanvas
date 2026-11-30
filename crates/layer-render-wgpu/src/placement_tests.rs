@@ -392,9 +392,9 @@ fn offset_photo_samples_full_source_across_tiles_without_creating_raster() {
 }
 
 #[test]
-fn watercolor_prediction_and_commit_cover_an_offset_source_beyond_and_within_the_canvas_and_at_reduced_zoom() {
+fn a_prediction_and_commit_cover_an_offset_source_beyond_and_within_the_canvas_and_at_reduced_zoom() {
     for (canvas, reduced) in [(256, false), (512, false), (256, true)] {
-        watercolor_prediction_and_commit_with_renderer(WgpuRasterizer::new_native_headless(Default::default()).unwrap(), canvas, reduced);
+        prediction_and_commit_with_renderer(WgpuRasterizer::new_native_headless(Default::default()).unwrap(), canvas, reduced);
     }
 }
 
@@ -439,8 +439,85 @@ fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
         assert_eq!(r.readback_srgb_rgba8().unwrap(), committed);
     }
 }
-pub(crate) fn watercolor_prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduced: bool) {
-    let mut layer = paint_document([128; 2], "larger offset watercolor source");
+
+#[test]
+fn a_first_prediction_over_saved_wetness_publishes_at_reduced_zoom_and_cancel_keeps_the_wetness() {
+    use layer_core::DefaultBrushPreset as P;
+    for preset in [P::WatercolorWash, P::WetRound, P::Smudge, P::GPen] {
+        let extent = [512, 512];
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut layer = paint_document(extent, "saved wash under a prediction");
+        super::erase::authored_wash(&mut r, &mut layer, extent, [256., 256.], 160.);
+        let mut frame = packet(layer.scene(), extent);
+        frame.composite_all = false;
+        frame.view.document_to_surface = [0.125, 0., 0., 0.125, 0., 0.];
+        frame.view.width_px = 64; frame.view.height_px = 64;
+        crate::test_support::submit_published(&mut r, frame);
+        let saved = paint(&layer).raster.wait_data().unwrap();
+        let saved_wetness = |r: &WgpuRasterizer| saved.tiles.iter().filter(|(key, _)| key.plane == layer_core::raster::RasterPlane::WatercolorWetness).all(|(key, tile)|
+            r.current_raster_version(target(&layer), key.plane, key.coordinate).unwrap().matches(&tile.content_version()) == Some(true)
+                && r.paint_layers[0].watercolor_wetness_pages.iter().filter(|page| page.coordinate == key.coordinate)
+                    .all(|page| page.surface.read(tile.content_version(), None).is_some()));
+        let before = crate::scene::scale::tests::display_pixels(&r);
+        assert!(saved_wetness(&r));
+        let mut ink = dab([0.9, 0.1, 0.1, 1.]);
+        ink.center = Point { x: 406., y: 256. };
+        ink.radii = [48.; 2];
+        ink.motion = [40., 10.];
+        ink.material = [0.5, 0.8, 1., 0.8];
+        let mut contact = batch(target(&layer));
+        contact.style = DabStyle::for_brush(&layer_core::default_brush(preset), layer_core::StrokeTool::Brush);
+        let simulated = contact.style.execution == layer_core::BrushExecution::Watercolor;
+        if !simulated { contact.kind = DabBatchKind::Preview; }
+        contact.stroke_end = false;
+        contact.damage = ink.bounds();
+        crate::test_support::submit_published(&mut r, FramePacket { dabs: &[ink], dab_batches: &[contact], ..frame });
+        let (predicted, plan) = (crate::scene::scale::tests::display_pixels(&r), r.scale_display.as_ref().unwrap().plan);
+        assert_eq!(predicted.len(), (plan.size[0] * plan.size[1]) as usize);
+        let side = 1 << plan.level;
+        let reach = |index: usize| ((plan.bounds.min_x() + index as u32 % plan.size[0] * side + side / 2) as f32 - ink.center.x)
+            .hypot((plan.bounds.min_y() + index as u32 / plan.size[0] * side + side / 2) as f32 - ink.center.y);
+        let change = |index: usize| predicted[index].iter().zip(before[index]).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+        assert!((0..predicted.len()).any(|index| reach(index) < ink.radii[0] && change(index) > 0.01), "{preset:?}: the first prediction or Watercolor dab shows at its dab");
+        assert!((0..predicted.len()).all(|index| reach(index) < ink.radii[0] + 28. || change(index) <= 0.002), "{preset:?}: saved pigment outside the dab stays");
+        let restore = [(target(&layer), paint(&layer).raster.clone())];
+        crate::test_support::submit_published(&mut r, FramePacket { restore_rasters: if simulated { &restore } else { &[] }, ..frame });
+        assert_eq!(crate::scene::scale::tests::display_pixels(&r), before, "{preset:?}: cancel restores the display");
+        assert!(saved_wetness(&r), "{preset:?}: cancel keeps the saved wetness");
+    }
+}
+
+#[test]
+fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commit_shows() {
+    let extent = [512, 256];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(extent, "saved wash beside a prediction");
+    super::erase::authored_wash(&mut r, &mut layer, extent, [225., 128.], 75.);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    brush.opacity = 1.;
+    brush.rendering.accumulation = layer_core::BrushAccumulation::Flow;
+    let mut ink = dab([0.9, 0.1, 0.1, 1.]);
+    ink.center = Point { x: 40., y: 128. };
+    ink.radii = [12.; 2];
+    let mut stroke = batch(target(&layer));
+    stroke.style = DabStyle { execution: layer_core::BrushExecution::Dry, ..DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush) };
+    stroke.damage = ink.bounds();
+    assert!(crate::BrushPassPlan::for_device(&stroke.style, &r.device).direct.is_some(), "the prediction paints only its contribution");
+    let mut preview = stroke.clone();
+    preview.kind = DabBatchKind::Preview;
+    preview.stroke_end = false;
+    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[preview], ..packet(layer.scene(), extent) }).unwrap();
+    let predicted = r.readback_srgb_rgba8().unwrap();
+    paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
+    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
+    let committed = r.readback_srgb_rgba8().unwrap();
+    let premultiplied = |pixels: &[u8]| pixels.chunks_exact(4).flat_map(|p| p.iter().map(move |c| u32::from(*c) * u32::from(p[3]) / 255)).collect::<Vec<_>>();
+    let maximum = premultiplied(&predicted).iter().zip(premultiplied(&committed)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(maximum <= 1, "the prediction shows the saved pigment and its edge as the commit does: {maximum}");
+}
+
+fn prediction_and_commit_with_renderer(mut r: WgpuRasterizer, canvas: u32, reduced: bool) {
+    let mut layer = paint_document([128; 2], "larger offset source");
     let source = rgba8_source([512; 2], |_, _| [160, 170, 180, 255]);
     set_source(&mut layer, source.clone());
     occurrence_mut(&mut layer).offset = [-128, 0];
@@ -471,7 +548,7 @@ pub(crate) fn watercolor_prediction_and_commit_with_renderer(mut r: WgpuRasteriz
     ink.radii = [12.; 2];
     ink.material = [0.8, 1., 1., 1.];
     let mut stroke = batch(target(&layer));
-    stroke.style = preset_style(layer_core::DefaultBrushPreset::WatercolorWash);
+    stroke.style = DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::WetRound), layer_core::StrokeTool::Brush);
     stroke.damage = ink.bounds();
     let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
     send(&mut r, &layer, &[ink], &[preview.clone()], false);
@@ -480,14 +557,12 @@ pub(crate) fn watercolor_prediction_and_commit_with_renderer(mut r: WgpuRasteriz
     assert_ne!(prediction, original, "canvas={canvas} reduced={reduced}");
     assert!(paint(&layer).raster.is_empty(), "canvas={canvas} reduced={reduced}");
     assert!(r.paint_layers.iter().find(|p| p.id == target(&layer)).unwrap().watercolor.is_none(), "canvas={canvas} reduced={reduced}");
-    assert!(r.preview_watercolor_wetness_pages.iter().any(|page| page.coordinate == [1, 0]), "canvas={canvas} reduced={reduced}");
     let mut next = preview.clone(); next.first_dab = 1; next.stroke_start = false;
     send(&mut r, &layer, &[ink, ink], &[preview, next], false);
     assert_eq!(r.native_edit.as_ref().unwrap().storage_bytes(), preview_storage, "canvas={canvas} reduced={reduced}: same-footprint prediction reuses native storage");
     assert!(paint(&layer).raster.is_empty(), "canvas={canvas} reduced={reduced}");
     send(&mut r, &layer, &[], &[], false);
     assert_eq!(read(&mut r), original, "canvas={canvas} reduced={reduced}: cancel restores source pixels");
-    assert!(r.preview_watercolor_wetness_pages.is_empty(), "canvas={canvas} reduced={reduced}");
     assert_eq!(r.native_edit.as_ref().unwrap().storage_bytes(), preview_storage, "canvas={canvas} reduced={reduced}: cancel retains bounded reusable prediction storage");
     assert!(r.paint_layers.iter().find(|p| p.id == target(&layer)).unwrap().watercolor.is_none(), "canvas={canvas} reduced={reduced}");
     paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
@@ -503,13 +578,10 @@ pub(crate) fn watercolor_prediction_and_commit_with_renderer(mut r: WgpuRasteriz
     let maximum = accepted.iter().zip(&prediction).map(|(a,b)|a.abs_diff(*b)).max().unwrap();
     assert!(maximum <= 1, "canvas={canvas} reduced={reduced}: prediction matches committed material: maximum={maximum}, edge_after_stroke={}", stroke.style.rendering.edge_after_stroke);
     let data = paint(&layer).raster.wait_data().unwrap();
-    assert!(data.watercolor.is_some(), "canvas={canvas} reduced={reduced}");
-    for plane in [layer_core::raster::RasterPlane::Color, layer_core::raster::RasterPlane::WatercolorWetness] {
-        assert!(data.tiles.contains_key(&layer_core::raster::TileKey { plane, coordinate: [1, 0] }), "canvas={canvas} reduced={reduced}");
-    }
+    assert!(data.tiles.contains_key(&layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [1, 0] }), "canvas={canvas} reduced={reduced}");
     assert!(std::sync::Arc::ptr_eq(paint(&layer).base.as_ref().unwrap().image.storage(), &source), "canvas={canvas} reduced={reduced}");
     send(&mut r, &layer, &[], &[], true);
-    assert_eq!(read(&mut r), accepted, "canvas={canvas} reduced={reduced}: backing restore preserves pigment and wetness");
+    assert_eq!(read(&mut r), accepted, "canvas={canvas} reduced={reduced}: backing restore preserves pigment");
 }
 
 #[test]
@@ -534,64 +606,43 @@ fn layer_tiles_beside_the_largest_offset_keep_their_exact_pixels() {
 }
 
 #[test]
-fn watercolor_transport_preserves_multitile_prediction_commit_and_restore_with_and_without_restored_empty_backing() {
+fn a_four_page_prediction_moves_cancels_commits_and_restores_with_and_without_restored_empty_backing() {
     for restored_empty in [false, true] {
-        watercolor_multitile_prediction_commit_and_restore(restored_empty);
+        let mut layer = paint_document([512; 2], "four page prediction");
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let send = |r: &mut WgpuRasterizer, layer: &Document, dabs: &[Dab], batches: &[DabBatch], reset| {
+            crate::test_support::submit_ready(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset,
+                ..crate::test_support::packet(layer.scene(), [512; 2]) }).unwrap();
+            r.readback_srgb_rgba8().unwrap()
+        };
+        let original = send(&mut r, &layer, &[], &[], true);
+        if restored_empty {
+            let empty = layer_core::raster::RasterData::default();
+            r.restore_raster(target(&layer), &empty, &empty).unwrap();
+            assert!(r.native_backing(target(&layer)).is_some_and(|data| data.tiles.is_empty()));
+        }
+        let mut ink = dab([0.1, 0.3, 0.8, 1.]);
+        ink.center = Point { x: 256., y: 256. };
+        ink.radii = [160.; 2];
+        ink.material = [0.8, 1., 1., 1.];
+        let mut stroke = batch(target(&layer));
+        stroke.style = preset_style(layer_core::DefaultBrushPreset::WetRound);
+        stroke.damage = ink.bounds();
+        let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
+        let prediction = send(&mut r, &layer, &[ink], &[preview.clone()], false);
+        assert_ne!(prediction, original, "restored_empty={restored_empty}");
+        assert_eq!(r.preview_pages.len(), 4, "restored_empty={restored_empty}");
+        assert!(paint(&layer).raster.is_empty(), "restored_empty={restored_empty}");
+        let mut moved = ink; moved.center = Point { x: 320., y: 320. };
+        preview.damage = moved.bounds();
+        assert_ne!(send(&mut r, &layer, &[moved], &[preview], false), prediction, "restored_empty={restored_empty}: the prediction moves");
+        assert!(paint(&layer).raster.is_empty(), "restored_empty={restored_empty}");
+        assert_eq!(send(&mut r, &layer, &[], &[], false), original, "restored_empty={restored_empty}: cancel restores the layer");
+        paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
+        let accepted = send(&mut r, &layer, &[ink], &[stroke], false);
+        assert_ne!(accepted, original, "restored_empty={restored_empty}");
+        assert_eq!(send(&mut r, &layer, &[], &[], true), accepted, "restored_empty={restored_empty}: a reset shows the committed stroke");
     }
-}
-
-fn watercolor_multitile_prediction_commit_and_restore(restored_empty: bool) {
-    let mut layer = paint_document([512; 2], "multitile transport");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut without_transport = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let send = |r: &mut WgpuRasterizer, layer: &Document, dabs: &[Dab], batches: &[DabBatch], reset| {
-        let before = r.metrics().command_passes;
-        crate::test_support::submit_ready(r, FramePacket { dabs, dab_batches: batches, reset_layers: reset,
-            ..crate::test_support::packet(layer.scene(), [512; 2]) }).unwrap();
-        let passes = r.metrics().command_passes - before;
-        (r.readback_srgb_rgba8().unwrap(), passes)
-    };
-    let original = send(&mut r, &layer, &[], &[], true).0;
-    assert_eq!(send(&mut without_transport, &layer, &[], &[], true).0, original, "restored_empty={restored_empty}");
-    if restored_empty {
-        let empty = layer_core::raster::RasterData::default();
-        r.restore_raster(target(&layer), &empty, &empty).unwrap();
-        without_transport.restore_raster(target(&layer), &empty, &empty).unwrap();
-        assert!(r.native_backing(target(&layer)).is_some_and(|data| data.tiles.is_empty()), "restored_empty={restored_empty}");
-    }
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 256. };
-    ink.radii = [160.; 2];
-    ink.material = [0.8, 1., 1., 1.];
-    let mut stroke = batch(target(&layer));
-    stroke.style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-    stroke.damage = ink.bounds();
-    let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
-    let (prediction, passes) = send(&mut r, &layer, &[ink], &[preview.clone()], false);
-    let mut stationary = preview.clone();
-    stationary.style.transport.as_mut().unwrap().distance = 0.;
-    let (stationary, stationary_passes) = send(&mut without_transport, &layer, &[ink], &[stationary], false);
-    let extra_passes = passes.checked_sub(stationary_passes).unwrap();
-    assert!(extra_passes <= 1, "restored_empty={restored_empty}: every transport step of every page shares one compute pass: {passes} versus {stationary_passes}");
-    assert_ne!(prediction, stationary, "restored_empty={restored_empty}: transport moves the deposited material");
-    let coordinates = |r: &WgpuRasterizer| (
-        r.preview_pages.iter().map(|page| page.coordinate).collect::<std::collections::BTreeSet<_>>(),
-        r.preview_watercolor_wetness_pages.iter().map(|page| page.coordinate).collect::<std::collections::BTreeSet<_>>());
-    assert_eq!(coordinates(&r), coordinates(&without_transport), "restored_empty={restored_empty}");
-    assert_ne!(prediction, original, "restored_empty={restored_empty}");
-    assert_eq!(r.preview_pages.len(), 4, "restored_empty={restored_empty}");
-    assert_eq!(r.preview_watercolor_wetness_pages.len(), 4, "restored_empty={restored_empty}");
-    assert!(paint(&layer).raster.is_empty(), "restored_empty={restored_empty}");
-    let mut moved = ink; moved.center = Point { x: 320., y: 320. };
-    preview.damage = moved.bounds();
-    send(&mut r, &layer, &[moved], &[preview.clone()], false);
-    assert!(paint(&layer).raster.is_empty(), "restored_empty={restored_empty}");
-    assert_eq!(send(&mut r, &layer, &[], &[], false).0, original, "restored_empty={restored_empty}");
-    paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
-    let accepted = send(&mut r, &layer, &[ink], &[stroke], false).0;
-    assert_ne!(accepted, original, "restored_empty={restored_empty}");
-    assert_eq!(send(&mut r, &layer, &[], &[], true).0, accepted, "restored_empty={restored_empty}");
-    println!("watercolor transport: restored_empty={restored_empty}, extra_passes={extra_passes}");
 }
 
 #[test]
@@ -674,330 +725,6 @@ fn a_stable_blender_preview_whose_contacts_miss_the_canvas_predicts_nothing() {
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[preview], composite_all: false, ..packet(document.scene(), extent) })
             .unwrap_or_else(|error| panic!("{preset:?}: a Preview whose contacts all miss the canvas submits: {error}"));
         assert!(r.preview_layer_id.is_none(), "{preset:?}: no contact reaches the canvas, so nothing is predicted");
-    }
-}
-
-#[test]
-fn a_first_two_page_wet_watercolor_preview_accepts_transport_inputs_before_tickets() {
-    let extent = [512, 256];
-    let document = paint_document(extent, "two-page wet watercolor preview");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.ensure_document_metadata(extent, document.scene()).unwrap();
-    r.reconcile_rasters(packet(document.scene(), extent), false, &[]).unwrap();
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 128. };
-    ink.radii = [96., 64.];
-    ink.material = [0.8, 1., 1., 1.];
-    let mut preview = batch(target(&document));
-    preview.style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-    assert_eq!(preview.style.transport.as_ref().unwrap().distance, 28.);
-    preview.kind = DabBatchKind::Preview;
-    preview.stroke_end = false;
-    preview.damage = ink.bounds();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[preview],
-        composite_all: false, ..packet(document.scene(), extent) })
-        .expect("the first Wet Watercolor Preview spanning two pages submits");
-    assert_eq!(r.preview_pages.len(), 2);
-    assert_eq!(r.preview_watercolor_wetness_pages.len(), 2);
-    for (coordinate, local_x) in [([0, 0], 224), ([1, 0], 32)] {
-        let expected = r.preview_expected(target(&document), layer_core::raster::RasterPlane::Color, coordinate, scene::PreviewStage::Final).unwrap();
-        let read = r.preview_page(coordinate).unwrap().active().read(expected, None).expect("the Final Preview output is readable");
-        let pixels = crate::test_support::float_pixels(&r, &read.value().texture);
-        let at = 128 * PAGE_SIZE as usize + local_x;
-        assert!(pixels[at][3] > 0., "Preview ink is visible in page {coordinate:?} at ({local_x}, 128)");
-    }
-}
-
-#[test]
-fn a_repeated_first_wet_watercolor_preview_reads_the_inputs_it_accepted() {
-    let extent = [512, 256];
-    let document = paint_document(extent, "repeated wet watercolor preview");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    r.ensure_document_metadata(extent, document.scene()).unwrap();
-    r.reconcile_rasters(packet(document.scene(), extent), false, &[]).unwrap();
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 128. };
-    ink.radii = [96., 64.];
-    ink.material = [0.8, 1., 1., 1.];
-    let mut preview = batch(target(&document));
-    preview.style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-    preview.kind = DabBatchKind::Preview;
-    preview.stroke_end = false;
-    preview.damage = ink.bounds();
-    for frame in ["first", "repeated"] {
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: std::slice::from_ref(&preview),
-            composite_all: false, ..packet(document.scene(), extent) })
-            .unwrap_or_else(|error| panic!("the {frame} Wet Watercolor Preview frame submits: {error}"));
-    }
-}
-
-#[test]
-fn first_watercolor_frame_batches_page_initialization() {
-    let layer = paint_document([512; 2], "first watercolor frame");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), [512; 2]) }).unwrap();
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 256. };
-    ink.radii = [160.; 2];
-    ink.material = [0.8, 1., 1., 1.];
-    let mut stroke = batch(target(&layer));
-    stroke.style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-    stroke.damage = ink.bounds();
-    stroke.stroke_end = false;
-    let before = r.metrics().command_passes;
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], commit_rasters: false,
-        composite_all: false, ..packet(layer.scene(), [512; 2]) }).unwrap();
-    r.wait_idle().unwrap();
-    assert_eq!(r.paint_layers[0].pages.len(), 4);
-    assert_eq!(r.paint_layers[0].watercolor_wetness_pages.len(), 4);
-    let passes = r.metrics().command_passes - before;
-    println!("first watercolor frame: {passes} render/compute passes");
-    assert!(passes <= 4 * (1 + u64::from(WATERCOLOR_TRANSPORT_STEPS)), "first watercolor frame encoded {passes} passes");
-    assert!(paint(&layer).raster.is_empty());
-}
-
-/// Every microbatch of one watercolor update stores wetness inside its dirty
-/// rectangle into the surface the update seeded with the prior wetness. A later
-/// microbatch never stores less than that surface holds, so plain stores equal
-/// the maximum over the update, including on locked transparent paint.
-#[test]
-fn watercolor_microbatches_never_lower_the_wetness_of_their_update() {
-    let layer = paint_document([512; 2], "watercolor update");
-    let style = DabStyle { transport: None, ..preset_style(layer_core::DefaultBrushPreset::WetWatercolor) };
-    let mut ink = dab([0.1, 0.3, 0.8, 1.]);
-    ink.center = Point { x: 256., y: 256. };
-    ink.radii = [200.; 2];
-    ink.material = [0.8, 1., 1., 1.];
-    let base = DabBatch { style: style.clone(), damage: ink.bounds(), ..batch(target(&layer)) };
-    let dabs: Vec<_> = (0..3).map(|i| Dab { center: Point { x: 300. + 70. * i as f32, y: 300. + 70. * i as f32 }, radii: [60.; 2], motion: [70.; 2], ..ink })
-        .collect();
-    for alpha_locked in [false, true] {
-        let wetness = (0..=dabs.len()).map(|microbatches| {
-            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            let mut send = |dabs: &[Dab], batches: &[DabBatch], reset_layers| crate::test_support::submit_ready(&mut r, FramePacket { dabs, dab_batches: batches, reset_layers,
-                ..packet(layer.scene(), [512; 2]) }).unwrap();
-            send(&[], &[], true);
-            send(&[ink], std::slice::from_ref(&base), false);
-            let coordinates: Vec<_> = r.paint_layers[0].watercolor_wetness_pages.iter().map(|page| page.coordinate).collect();
-            crate::test_support::submit_encoded(&mut r, |r, encoder| for coordinate in coordinates {
-                let intent = r.raster_intent(target(&layer), layer_core::raster::RasterPlane::WatercolorWetness, coordinate).unwrap();
-                let receipt = encoder.submission();
-                let (view, output) = {
-                    let page = r.paint_layers[0].watercolor_wetness_pages.iter_mut().find(|page| page.coordinate == coordinate).unwrap();
-                    let write = page.write(page.active_secondary, &intent, &receipt).unwrap();
-                    (write.value().view.clone(), write.encoded(layer_core::raster::ContentName::fresh()))
-                };
-                r.encode_clear_value(encoder, &view, "prior wetness", 0.5);
-                r.record_raster_write(target(&layer), output.publish(&encoder.submission())).unwrap();
-            });
-            let update: Vec<_> = dabs.iter().enumerate().take(microbatches).map(|(i, dab)| DabBatch {
-                stroke_id: StrokeId(2), stroke_start: i == 0, stroke_end: false, first_dab: i as u32, damage: dab.bounds(),
-                style: DabStyle { alpha_locked, ..style.clone() }, ..base.clone()
-            }).collect();
-            crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &update, ..packet(layer.scene(), [512; 2]) }).unwrap();
-            let versions = r.raster_versions(layer.scene(), target(&layer)).unwrap();
-            let mut pages: Vec<_> = r.paint_layers[0].watercolor_wetness_pages.iter().map(|page| (page.coordinate, page.active())).collect();
-            pages.sort_by_key(|(coordinate, _)| [coordinate[1], coordinate[0]]);
-            let bytes: Vec<_> = pages.iter().flat_map(|(coordinate, page)| {
-                let read = page.read(versions.tile(layer_core::raster::RasterPlane::WatercolorWetness, *coordinate), None).unwrap();
-                crate::layer_tests::page_bytes(&r, &read.value().texture)
-            }).collect();
-            bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect::<Vec<_>>()
-        }).collect::<Vec<_>>();
-        assert_ne!(wetness[dabs.len()], wetness[0], "alpha_locked={alpha_locked}: the update deposits water");
-        for (microbatches, earlier) in wetness.iter().enumerate() {
-            let lowered = wetness[dabs.len()].iter().zip(earlier).filter(|(last, earlier)| last < earlier).count();
-            assert_eq!(lowered, 0, "alpha_locked={alpha_locked}: {lowered} texels end below their wetness after {microbatches} microbatches");
-        }
-    }
-}
-
-fn wetness_page(r: &WgpuRasterizer, layer: &Document, coordinate: [u32; 2]) -> Vec<f32> {
-    let versions = r.raster_versions(layer.scene(), target(layer)).unwrap();
-    let page = r.paint_layers[0].watercolor_wetness_pages.iter().find(|page| page.coordinate == coordinate).unwrap();
-    let read = page.active().read(versions.tile(layer_core::raster::RasterPlane::WatercolorWetness, coordinate), None).unwrap();
-    crate::layer_tests::page_bytes(r, &read.value().texture).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
-}
-
-fn wetness_at(r: &WgpuRasterizer, layer: &Document, at: [u32; 2]) -> f32 {
-    wetness_page(r, layer, at.map(|value| value / PAGE_SIZE))[(at[1] % PAGE_SIZE * PAGE_SIZE + at[0] % PAGE_SIZE) as usize]
-}
-
-fn color_page(r: &WgpuRasterizer, layer: &Document, coordinate: [u32; 2], kind: DabBatchKind) -> Vec<[f32; 4]> {
-    let target = target(layer);
-    let read = if kind == DabBatchKind::Preview {
-        let expected = r.preview_expected(target, layer_core::raster::RasterPlane::Color, coordinate, scene::PreviewStage::Final).unwrap();
-        r.preview_page(coordinate).unwrap().active().read(expected, None).unwrap()
-    } else {
-        let page = r.paint_layers[0].pages.iter().find(|page| page.coordinate == coordinate).unwrap();
-        r.read_color_page(target, page, false, None).unwrap()
-    };
-    crate::test_support::float_pixels(r, &read.value().texture)
-}
-
-fn watercolor_contact(x: f32, y: f32, radius: f32, color: [f32; 4]) -> Dab {
-    Dab { center: Point { x, y }, radii: [radius; 2], material: [0.8, 1., 1., 1.], ..dab(color) }
-}
-
-fn still_watercolor() -> DabStyle {
-    DabStyle { transport: None, ..preset_style(layer_core::DefaultBrushPreset::WetWatercolor) }
-}
-
-fn far_watercolor() -> DabStyle {
-    let mut style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-    let transport = style.transport.as_mut().unwrap();
-    transport.distance = 62.;
-    transport.dry_flow = 0.6;
-    style
-}
-
-fn watercolor_stroke(layer: &Document, style: &DabStyle, stroke: u64, contacts: &[Dab], first: usize, start: bool, kind: DabBatchKind) -> Vec<DabBatch> {
-    contacts.iter().enumerate().map(|(index, contact)| DabBatch { style: style.clone(), stroke_id: StrokeId(stroke), stroke_start: start && index == 0,
-        stroke_end: false, first_dab: (first + index) as u32, damage: contact.bounds(), kind, ..batch(target(layer)) }).collect()
-}
-
-#[test]
-fn a_watercolor_update_keeps_the_water_of_pixels_its_contacts_miss() {
-    let extent = [512; 2];
-    let layer = paint_document(extent, "watercolor rewetting");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let contacts = [[200., 200., 60.], [250., 250., 60.], [330., 330., 30.], [370., 370., 50.]]
-        .map(|[x, y, radius]| Dab { flow: 0.5, ..watercolor_contact(x, y, radius, [0.1, 0.3, 0.8, 1.]) });
-    let send = |r: &mut WgpuRasterizer, batches: &[DabBatch], reset_layers| crate::test_support::submit_ready(r, FramePacket { dabs: &contacts,
-        dab_batches: batches, reset_layers, ..packet(layer.scene(), extent) }).unwrap();
-    send(&mut r, &[], true);
-    send(&mut r, &watercolor_stroke(&layer, &still_watercolor(), 2, &contacts[..1], 0, true, DabBatchKind::Persistent), false);
-    let soaked = wetness_at(&r, &layer, [200, 200]);
-    assert!(soaked > 0. && soaked < 1., "the first contact leaves partial water: {soaked}");
-    send(&mut r, &watercolor_stroke(&layer, &still_watercolor(), 2, &contacts[1..2], 1, false, DabBatchKind::Persistent), false);
-    assert_eq!(wetness_at(&r, &layer, [200, 200]), soaked, "a contact that misses a pixel inside its rectangle keeps that pixel's water");
-    assert!(wetness_at(&r, &layer, [270, 270]) > 0., "the new contact wets its own core");
-    send(&mut r, &watercolor_stroke(&layer, &still_watercolor(), 2, &contacts[2..], 2, false, DabBatchKind::Persistent), false);
-    assert!(wetness_at(&r, &layer, [330, 330]) > 0., "a later microbatch that misses a pixel keeps the water an earlier one laid");
-    assert!(wetness_at(&r, &layer, [385, 385]) > 0., "the later microbatch wets its own core");
-}
-
-#[test]
-fn watercolor_transport_draws_water_from_diagonal_pages() {
-    let extent = [768; 2];
-    let layer = paint_document(extent, "diagonal watercolor donors");
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let corners = [[256., 256.], [512., 256.], [256., 512.], [512., 512.]];
-    let mut contacts: Vec<Dab> = corners.iter().flat_map(|&[x, y]| {
-        let [sx, sy] = [x, y].map(|at| if at < 384. { -1. } else { 1. });
-        (0..25).map(move |index| watercolor_contact(x + sx * (8. + 8. * (index % 5) as f32), y + sy * (8. + 8. * (index / 5) as f32), 6., [1., 0., 0., 1.]))
-    }).collect();
-    contacts.push(watercolor_contact(384., 384., 40., [0.1, 0.3, 0.8, 1.]));
-    let donors: Vec<DabBatch> = (0..corners.len()).map(|corner| DabBatch { style: still_watercolor(), stroke_id: StrokeId(1), stroke_start: corner == 0,
-        stroke_end: false, first_dab: corner as u32 * 25, dab_count: 25, damage: contacts[corner * 25..corner * 25 + 25].iter()
-        .fold(layer_core::Rect::EMPTY, |damage, contact| damage.union(contact.bounds())), ..batch(target(&layer)) }).collect();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, dab_batches: &donors, reset_layers: true, ..packet(layer.scene(), extent) }).unwrap();
-    let wash = DabBatch { damage: layer_core::Rect { min: Point { x: 318., y: 318. }, max: Point { x: 450., y: 450. } },
-        ..watercolor_stroke(&layer, &far_watercolor(), 2, &contacts[100..], 100, true, DabBatchKind::Persistent)[0].clone() };
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, dab_batches: &[wash], ..packet(layer.scene(), extent) }).unwrap();
-    let wetness = wetness_page(&r, &layer, [1, 1]);
-    let side = PAGE_SIZE as usize;
-    let near_corner = |x: usize, y: usize| x.min(side - 1 - x) < 32 && y.min(side - 1 - y) < 32;
-    let wet = (0..side * side).filter(|index| near_corner(index % side, index / side) && wetness[*index] > 0.).count();
-    assert!(wet > 0, "water crosses page corners from diagonal donors");
-}
-
-#[test]
-fn a_watercolor_prediction_draws_water_from_an_authored_neighbor_it_does_not_predict() {
-    let extent = [512, 256];
-    let page = |kind: DabBatchKind| {
-        let layer = paint_document(extent, "authored wet neighbor");
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let contacts = [watercolor_contact(300., 128., 36., [1., 0., 0., 1.]), watercolor_contact(140., 128., 47., [0.1, 0.3, 0.8, 1.])];
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, reset_layers: true,
-            dab_batches: &watercolor_stroke(&layer, &still_watercolor(), 1, &contacts[..1], 0, true, DabBatchKind::Persistent), ..packet(layer.scene(), extent) }).unwrap();
-        let mut style = far_watercolor();
-        style.rendering.edge_width = 1.;
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, composite_all: false,
-            dab_batches: &watercolor_stroke(&layer, &style, 2, &contacts[1..], 1, true, kind), ..packet(layer.scene(), extent) }).unwrap();
-        if kind == DabBatchKind::Preview {
-            assert!(r.preview_watercolor_wetness_pages.iter().all(|page| page.coordinate != [1, 0]), "the prediction has no wetness of its own beside the authored wash");
-        }
-        color_page(&r, &layer, [0, 0], kind)
-    };
-    let persistent = page(DabBatchKind::Persistent);
-    assert!((0..256 * 256).any(|index| index % 256 >= 228 && persistent[index][0] > 0.01), "the persistent twin draws red from its authored neighbor");
-    let predicted = page(DabBatchKind::Preview);
-    let error = predicted.iter().zip(&persistent).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0., f32::max);
-    assert!(error < 0.01, "the prediction draws the same water and pigment as its persistent twin: maximum error {error}");
-}
-
-#[test]
-fn a_watercolor_prediction_on_far_pages_keeps_the_authored_wetness_between_them() {
-    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey};
-    let extent = [2048, 256];
-    let wash = |x: u32, y: u32| (64..192).contains(&x) && (64..192).contains(&y);
-    let texels = || (0..PAGE_SIZE * PAGE_SIZE).map(|index| (index % PAGE_SIZE, index / PAGE_SIZE));
-    let color: Vec<u8> = texels().flat_map(|(x, y)| if wash(x, y) { [255, 0, 0, 255] } else { [0; 4] }).collect();
-    let wetness: Vec<u8> = texels().map(|(x, y)| if wash(x, y) { 255 } else { 0 }).collect();
-    let mut data = RasterData { watercolor: Some(RasterWatercolor { wet_edge: 1., burnt_edge: 0.6, edge_width: 4. }), ..Default::default() };
-    for (plane, bytes) in [(RasterPlane::Color, color), (RasterPlane::WatercolorWetness, wetness)] {
-        data.tiles.insert(TileKey { plane, coordinate: [4, 0] }, RasterTile::backed(TileBlob::encode(plane.descriptor(Default::default()), &bytes).unwrap()));
-    }
-    let mut layer = paint_document(extent, "authored wetness between predicted pages");
-    paint_mut(&mut layer).raster = RasterRevision::backed(data);
-    let contacts = [watercolor_contact(384., 128., 20., [0.1, 0.3, 0.8, 1.]), watercolor_contact(1920., 128., 20., [0.1, 0.3, 0.8, 1.])];
-    let between = |kind: DabBatchKind| {
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), extent) }).unwrap();
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, composite_all: false,
-            dab_batches: &watercolor_stroke(&layer, &still_watercolor(), 2, &contacts, 0, true, kind), ..packet(layer.scene(), extent) }).unwrap();
-        let texture = crate::test_support::document_texture(&r);
-        let (width, pixels) = (texture.width() as usize, crate::test_support::float_pixels(&r, texture));
-        (0..256).flat_map(|y| (1024..1280).map(move |x| (x, y))).map(|(x, y)| pixels[y * width + x]).collect::<Vec<_>>()
-    };
-    let persistent = between(DabBatchKind::Persistent);
-    assert!(persistent.iter().any(|pixel| pixel[0] > 0.1), "the authored wash shows between the batches");
-    let error = crate::test_support::max_error(&between(DabBatchKind::Preview), &persistent);
-    assert!(error < 1e-4, "a prediction on far pages shows the authored wash between them as its persistent twin does: maximum error {error}");
-}
-
-#[test]
-fn grouped_watercolor_prediction_transports_each_page_from_its_own_last_deposit() {
-    let extent = [512, 256];
-    let pages = |kind: DabBatchKind| {
-        let layer = paint_document(extent, "grouped watercolor prediction");
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let contacts = [watercolor_contact(100., 128., 30., [0.1, 0.3, 0.8, 1.]), watercolor_contact(400., 128., 30., [0.8, 0.3, 0.1, 1.])];
-        crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), extent) }).unwrap();
-        let style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, composite_all: false,
-            dab_batches: &watercolor_stroke(&layer, &style, 2, &contacts, 0, true, kind), ..packet(layer.scene(), extent) })
-            .unwrap_or_else(|error| panic!("{kind:?} watercolor batches of one update on adjacent pages submit: {error}"));
-        [[0, 0], [1, 0]].map(|coordinate| color_page(&r, &layer, coordinate, kind))
-    };
-    let persistent = pages(DabBatchKind::Persistent);
-    for (predicted, persistent) in pages(DabBatchKind::Preview).iter().zip(&persistent) {
-        let error = predicted.iter().zip(persistent).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0., f32::max);
-        assert!(error < 0.01, "each page of the grouped prediction matches its persistent twin: maximum error {error}");
-    }
-}
-
-#[test]
-fn a_later_watercolor_update_in_a_prediction_reads_an_earlier_update_beside_it() {
-    let extent = [512, 256];
-    let pages = |kind: DabBatchKind| {
-        let layer = paint_document(extent, "two watercolor updates in one prediction");
-        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let contacts = [watercolor_contact(180., 128., 30., [0.1, 0.3, 0.8, 1.]), watercolor_contact(330., 128., 30., [0.8, 0.3, 0.1, 1.]),
-            watercolor_contact(120., 128., 30., [0.2, 0.7, 0.3, 1.])];
-        crate::test_support::submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(layer.scene(), extent) }).unwrap();
-        let style = preset_style(layer_core::DefaultBrushPreset::WetWatercolor);
-        let mut batches = watercolor_stroke(&layer, &style, 2, &contacts, 0, true, kind);
-        batches[2].material_update = 1;
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &contacts, dab_batches: &batches, composite_all: false, ..packet(layer.scene(), extent) })
-            .unwrap_or_else(|error| panic!("{kind:?} watercolor updates on adjacent pages submit: {error}"));
-        [[0, 0], [1, 0]].map(|coordinate| color_page(&r, &layer, coordinate, kind))
-    };
-    let persistent = pages(DabBatchKind::Persistent);
-    for (predicted, persistent) in pages(DabBatchKind::Preview).iter().zip(&persistent) {
-        let error = predicted.iter().zip(persistent).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0., f32::max);
-        assert!(error < 0.01, "each page of the two-update prediction matches its persistent twin: maximum error {error}");
     }
 }
 

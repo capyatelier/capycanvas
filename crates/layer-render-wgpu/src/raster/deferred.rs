@@ -140,8 +140,21 @@ impl NativeCapture {
         let capture=prepare_capture_compared(&self.pool,&mut encoder,&copies,comparisons,buffer).map_err(|e|e.to_string())?;
         Ok((count, capture, encoder.finish()))
     }
+    pub(super) fn fail(&self, failure: &RasterFailure) {
+        for output in &self.outputs {
+            if output.tile.try_backing().is_none() {
+                let _ = output.tile.fail(failure.clone());
+            }
+        }
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish(mut self) -> Result<(), String> {
+    pub fn finish(mut self) -> Result<(), RasterFailure> {
+        let result = self.transfer();
+        if let Err(failure) = &result { self.fail(failure); }
+        result
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn transfer(&mut self) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait()?;
             let (count, capture, commands) = self.next_transfer("background native raster readback")?;
@@ -159,13 +172,7 @@ impl NativeCapture {
 }
 impl Drop for NativeCapture {
     fn drop(&mut self) {
-        for output in &self.outputs {
-            if output.tile.try_backing().is_none() {
-                let _ = output
-                    .tile
-                    .publish(Err("Native raster backing was abandoned".into()));
-            }
-        }
+        self.fail(&"Native raster backing was abandoned".into());
         let outputs=std::mem::take(&mut self.outputs);let readback=self.readback.take();
         if outputs.is_empty() && readback.is_none() {return;}
         let allocation=(self.allocation.split(self.allocation.bytes()),self.owner.clone());
@@ -200,7 +207,12 @@ impl PresentationPriority {
 }
 #[cfg(target_arch = "wasm32")]
 impl NativeCapture {
-    pub(crate) async fn finish_browser(mut self, worker: &browser::BrowserRasterEncoder) -> Result<(), String> {
+    pub(crate) async fn finish_browser(mut self, worker: &browser::BrowserRasterEncoder) -> Result<(), RasterFailure> {
+        let result = self.transfer_browser(worker).await;
+        if let Err(failure) = &result { self.fail(failure); }
+        result
+    }
+    async fn transfer_browser(&mut self, worker: &browser::BrowserRasterEncoder) -> Result<(), RasterFailure> {
         while !self.outputs.is_empty() {
             self.pool.priority.wait_browser().await;
             let (count, capture, commands) = self.next_transfer("browser native raster readback")?;
@@ -281,6 +293,31 @@ mod tests {
         let capture=capture_fixture_inputs(&mut r,&names,&mut commands);
         r.uploads.finish(&commands);commands.submit(&r.queue);
         (r,capture)
+    }
+
+    #[test]
+    fn a_device_loss_stops_every_remaining_transfer_and_queued_capture() {
+        let (mut r,mut first)=capture_fixture(17);
+        let transfer=2*256*1024;
+        first.recycle_readback();first.prepare_readback(transfer);
+        let mut second=NativeCapture {outputs:first.outputs.split_off(6),pool:first.pool.clone(),device:first.device.clone(),queue:first.queue.clone(),
+            readback:None,allocation:first.allocation.split(0).unwrap(),returning:None,owner:first.owner.clone()};
+        second.prepare_readback(transfer);
+        let tiles:Vec<_>=first.outputs.iter().chain(&second.outputs).map(|output|output.tile.clone()).collect();
+        r.prepare_source_backing().unwrap();
+        let presentation=r.prioritize_raster_presentation();
+        let worker=r.raster.as_ref().unwrap().worker.as_ref().unwrap();
+        worker.submit_batch(first).unwrap();worker.submit_batch(second).unwrap();
+        r.device.loss().report("Canvas GPU stopped (Unknown): test".into());
+        r.device.poll_binding().retire_lost(||{});
+        drop(presentation);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(10);
+        while tiles.iter().any(|tile|tile.try_backing().is_none()) {
+            assert!(std::time::Instant::now()<deadline,"the worker settles every queued tile");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let outcomes:Vec<_>=tiles.iter().map(|tile|tile.try_backing_outcome().unwrap().err()).collect();
+        assert!(outcomes.iter().all(|outcome|matches!(outcome,Some(RasterFailure::Stopped(_)))),"every tile the loss cancelled records the stop: {outcomes:?}");
     }
 
     #[test]

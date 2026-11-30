@@ -13,6 +13,10 @@ impl AttachedRenderer {
     }
 }
 impl CanvasRenderer for AttachedRenderer {
+    fn wet_status(&mut self) -> layer_render::WetStatus { self.0.as_deref_mut().map(WgpuRasterizer::wet_status).unwrap_or_default() }
+    fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) {
+        if let Some(gpu) = self.0.as_deref_mut() { gpu.end_wash(target, pending); }
+    }
     fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
     fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
     fn preflight_image_object_affine(&self, scene: layer_core::SceneView<'_>, object: layer_core::authored::ImageObjectHandle,

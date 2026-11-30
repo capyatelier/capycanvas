@@ -7,7 +7,7 @@
 use crate::brush::{DabGenerator, HeldStroke, Release, damage_for_dabs, pen_up_settlement_micros};
 use crate::feedback::{
     FeedbackConfigError, InstantFeedbackConfig, MAX_FINALIZATION_LAG_MICROS, PreviewTip,
-    TipInput, TipSource, finalized_count, finalized_count_at, tip_times,
+    TipInput, TipSource, finalized_count_at, tip_times,
 };
 use crate::input::{
     InputConsumer, PenEvent, PenPhase, PressureCurve, SampleFlags, StrokeBuilder, ToolKind,
@@ -29,6 +29,9 @@ mod corrections;
 mod color_transition;
 #[path = "frame_steps.rs"]
 mod frame_steps;
+#[path = "wet.rs"]
+mod wet;
+pub use wet::{written_paint, WetCapture, WetCaptureError};
 
 struct PreparedFrame {
     reset: bool,
@@ -106,8 +109,8 @@ struct ActiveStroke {
     feedback: InstantFeedbackConfig,
     tip: PreviewTip,
     persistent_started: bool,
+    wet_submitted: bool,
     committed_chunk_dabs: usize,
-    material_updates: Vec<u32>,
     ruler: Option<layer_core::RulerConstraint>,
     /// The renderer could not sample this retouching stroke's whole source
     /// while the pen was down.
@@ -145,12 +148,12 @@ struct Landing {
 struct TileRoom {
     before: Option<Arc<layer_core::raster::RasterData>>,
     plane: layer_core::raster::RasterPlane,
-    planes: usize,
     layer_planes: usize,
     pages: [u32; 2],
     free: usize,
     added: std::collections::BTreeSet<[u32; 2]>,
     refused: bool,
+    watercolor: bool,
 }
 impl TileRoom {
     fn whole(&self) -> usize {
@@ -158,21 +161,23 @@ impl TileRoom {
     }
     fn admits(&mut self, dab: Dab) -> bool {
         if self.free >= self.whole() { return true; }
-        let damage = damage_for_dabs(&[dab]);
-        let page = |value: f32, pages: u32| ((value / layer_core::raster::TILE_SIZE as f32).max(0.) as u32).min(pages);
-        let columns = page(damage.min.x.floor(), self.pages[0])..page(damage.max.x.ceil() + layer_core::raster::TILE_SIZE as f32 - 1., self.pages[0]);
-        let rows = page(damage.min.y.floor(), self.pages[1])..page(damage.max.y.ceil() + layer_core::raster::TILE_SIZE as f32 - 1., self.pages[1]);
-        let fresh: Vec<_> = rows.flat_map(|y| columns.clone().map(move |x| [x, y])).filter(|coordinate| !self.added.contains(coordinate)
+        let reached: Vec<_> = if self.watercolor { layer_render::watercolor_footprint(&[dab], true, self.pages).collect() } else {
+            let damage = damage_for_dabs(&[dab]);
+            let page = |value: f32, pages: u32| ((value / layer_core::raster::TILE_SIZE as f32).max(0.) as u32).min(pages);
+            let columns = page(damage.min.x.floor(), self.pages[0])..page(damage.max.x.ceil() + layer_core::raster::TILE_SIZE as f32 - 1., self.pages[0]);
+            let rows = page(damage.min.y.floor(), self.pages[1])..page(damage.max.y.ceil() + layer_core::raster::TILE_SIZE as f32 - 1., self.pages[1]);
+            rows.flat_map(|y| columns.clone().map(move |x| [x, y])).collect()
+        };
+        let fresh: Vec<_> = reached.into_iter().filter(|coordinate| !self.added.contains(coordinate)
             && self.before.as_ref().is_none_or(|data| !data.tiles.contains_key(&layer_core::raster::TileKey { plane: self.plane, coordinate: *coordinate }))).collect();
-        let needed = fresh.len().saturating_mul(self.planes);
-        if needed > self.free { self.refused = true; return false; }
-        self.free -= needed;
+        if fresh.len() > self.free { self.refused = true; return false; }
+        self.free -= fresh.len();
         self.added.extend(fresh);
         true
     }
     fn bound(&self, before: &layer_core::raster::RasterRevision) -> usize {
         if self.free >= self.whole() { return self.whole(); }
-        before.tile_bound(self.whole()).saturating_add(self.added.len().saturating_mul(self.planes)).min(self.whole())
+        before.tile_bound(self.whole()).saturating_add(self.added.len()).min(self.whole())
     }
 }
 
@@ -221,6 +226,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     pending_frame: Option<PreparedFrame>,
     rebuild_completed: bool,
     estimates: corrections::Estimates,
+    stroke_dabs: std::collections::BTreeMap<StrokeId, u64>,
     pending_chunk_dabs: Vec<Dab>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
@@ -238,6 +244,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     evaluation_context: layer_core::authored::EvaluationContext,
     metrics: EngineMetrics,
     admitted_pen: bool,
+    wet: wet::WetTargets,
 }
 
 /// Published pixels with no watercolor or wet material state, so an erase
@@ -309,6 +316,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             pending_frame: None,
             rebuild_completed: false,
             estimates: Default::default(),
+            stroke_dabs: Default::default(),
             pending_chunk_dabs: Vec::with_capacity(MAX_SMUDGE_DABS_PER_BATCH),
             dabs: Vec::with_capacity(DAB_CAPACITY),
             batches: Vec::with_capacity(BATCH_CAPACITY),
@@ -326,6 +334,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             evaluation_context,
             metrics: EngineMetrics::default(),
             admitted_pen: false,
+            wet: Default::default(),
         })
     }
 
@@ -355,10 +364,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_before:_,
-            completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,
+            completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
-            animation_seed:_,evaluation_context:_,metrics:_,admitted_pen:_}=self;
+            animation_seed:_,evaluation_context:_,metrics:_,admitted_pen:_,wet:_}=self;
         editor.capture_session(self.capture_artwork(session_generation)?)
     }
 
@@ -417,7 +426,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     /// Normal tab parking waits for submission, unlike device-failure recovery.
     pub fn can_park(&self) -> bool {
-        !self.has_pending_input() && !self.has_active_stroke() && !self.has_pending_document_edits()
+        !self.has_pending_input() && !self.has_active_stroke() && !self.has_pending_document_edits() && !self.wet_refresh_pending()
     }
 
     pub fn release_idle_buffers(&mut self) {
@@ -458,6 +467,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             context.original = context.current.clone();
         }
         self.restore_rasters.clear();
+        self.renderer_stopped();
         if !backend.resume_retained(self.editor.document()) {
             self.rebuild_all = true;
             self.composite_all = true;
@@ -581,6 +591,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     pub fn amend_edit(&mut self, edit: Edit) -> Result<(), DocumentError> {
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
+        self.require_edit_handed_off(&edit)?;
         let image = edit.changes_image(self.editor.document());
         self.editor.amend(edit)?;
         self.composite_all |= image;
@@ -601,6 +612,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     fn preview_edit_inner(&mut self, edit: Edit, reservation: Option<layer_core::MemoryReservation>) -> Result<(), DocumentError> {
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
+        self.require_edit_handed_off(&edit)?;
         let image = edit.changes_image(self.editor.document());
         if let Some(reservation) = reservation { self.editor.preview_reserved(edit, reservation)?; }
         else { self.editor.preview(edit)?; }
@@ -638,6 +650,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let companion = preview
             .as_ref()
             .and_then(|p| p.companion(self.document().scene()));
+        self.require_handed_off(preview.iter().chain(companion.iter()).map(|p| p.target))?;
         for p in preview.iter().chain(companion.iter()) {
             let doc = self.document();
             if self.has_active_stroke()
@@ -834,6 +847,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         reservation: Option<layer_core::MemoryReservation>,
     ) -> Result<(), DocumentError> {
         if amend.is_some_and(|checkpoint|checkpoint!=self.checkpoint()) {return Err(DocumentError::InvalidLayerOperation("The fill changed"));}
+        for edit in &prefix { self.require_edit_handed_off(edit)?; }
+        self.require_handed_off(operations.iter().map(|(target, _)| *target))?;
         self.flush_pending_edits()?;
         if self.has_active_stroke() {
             return Err(DocumentError::InvalidLayerOperation("Finish the stroke first"));
@@ -879,9 +894,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             reservations.entry(target).and_modify(|r| *r = r.union(damage)).or_insert(damage);
             batches.push(DabBatch {
                 preview_end: None,
-                material_update: 0, stroke_id: StrokeId(0), target,
+                stroke_id: StrokeId(0), target,
                 kind: DabBatchKind::RasterOperation(index), stroke_start: false, stroke_end: false,
-                first_dab: 0, dab_count: 0,
+                first_dab: 0, dab_count: 0, first_stroke_dab: 0,
                 style: DabStyle::for_brush(&BrushSnapshot::default(), StrokeTool::Brush), damage,
             });
         }
@@ -1011,6 +1026,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     fn document_edits_queued(&self) -> bool {
         self.pending_up.is_some() || self.pending_frame.is_some()
+            || self.wet.unsubmitted()
             || self.rebuild_all
             || self.rebuild_completed
             || self.composite_all
@@ -1024,12 +1040,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         use layer_render::FrameDemand;
         let backend = self.backend.next_frame();
         if self.waits_on_backend() { return backend; }
-        let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() {
+        let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() || self.wet.flowing() {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
             FrameDemand::Work
         } else {
-            FrameDemand::Wait
+            self.wet.demand().unwrap_or(FrameDemand::Wait)
         };
         engine.sooner(backend)
     }
@@ -1367,7 +1383,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn navigate(&mut self, redo: bool) -> Result<bool, DocumentError> {
         self.clear_liquify_preview();
         self.require_renderer_color(self.history_color(redo))?;
+        if self.wet.in_flight() {
+            return Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit"));
+        }
         self.flush_pending_edits()?;
+        self.navigation_handoff(redo)?;
         let next = self.editor.next_history_edit(redo);
         let image = next.is_some_and(|edit| edit.changes_image(self.editor.document()));
         let raster_only = self.backend.supports_raster_damage() && next.is_some_and(|edit| edit.only_raster_updates());
@@ -1455,11 +1475,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         style.liquify = Some(Arc::new(context));
         Ok(DabBatch {
             preview_end: None,
-            material_update: 0,
             stroke_id: self.editor.allocate_stroke_id(),
             target,
             kind,
-            stroke_start: true, stroke_end: kind == DabBatchKind::Persistent, first_dab: 0, dab_count: 0, style, damage })
+            stroke_start: true, stroke_end: kind == DabBatchKind::Persistent, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage })
     }
 
     pub fn preview_liquify(&mut self, target: SourceTarget, context: &layer_core::liquify::Context,
@@ -1469,6 +1488,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.pending_frame.is_some() && self.liquify_preview.is_none() {
             return Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit"));
         }
+        self.require_handed_off([target])?;
         let batch = self.liquify_batch(target, context, alpha_locked, amount, expected, DabBatchKind::Preview)?;
         self.clear_liquify_preview();
         self.liquify_preview = Some(batch);
@@ -1488,6 +1508,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         alpha_locked: bool, amount: f32, expected: &layer_core::raster::RasterRevision,
         amend: Option<u64>) -> Result<layer_core::raster::RasterRevision, DocumentError> {
         self.clear_liquify_preview();
+        self.require_handed_off([target])?;
         if amend != Some(self.checkpoint()) || self.pending_up.is_some() || self.pending_frame.is_some() {
             self.flush_pending_edits()?;
         }
@@ -1514,6 +1535,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn apply_edit_inner(&mut self, mut edit: Edit, reservation: Option<layer_core::MemoryReservation>) -> Result<(), DocumentError> {
         self.clear_liquify_preview();
         self.require_renderer_color(edit.resulting_color(self.document().composition().color))?;
+        self.require_edit_handed_off(&edit)?;
         fn source_operations(edit: &mut Edit, document: &Document, batches: &mut Vec<DabBatch>, replacements: &mut Vec<SourceTarget>) {
             let (target, domain, raster, operations) = match edit {
                 Edit::Batch(edits) => {
@@ -1539,9 +1561,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 for (index, operation) in operations.iter().enumerate() {
                     batches.push(DabBatch {
                         preview_end: None,
-                        material_update: 0, stroke_id: StrokeId(0), target,
+                        stroke_id: StrokeId(0), target,
                         kind: DabBatchKind::RasterOperation(index as u32),
-                        stroke_start: false, stroke_end: false, first_dab: 0, dab_count: 0,
+                        stroke_start: false, stroke_end: false, first_dab: 0, dab_count: 0, first_stroke_dab: 0,
                         style: DabStyle::for_brush(&BrushSnapshot::default(), StrokeTool::Brush),
                         damage: operation.bounds(domain),
                     });
@@ -1648,6 +1670,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             },
             result => result.map_err(EngineError::Backend)?,
         }
+        self.poll_wet().map_err(EngineError::Document)?;
         if self.can_park() { self.editor.flush_memory(); }
         if !self.backend.can_submit() {
             return Ok(());
@@ -1690,7 +1713,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.append_rest(silence);
         }
         self.release_taper(Release::Settled);
-        self.record_material_update();
         if self.rebuild_all || self.rebuild_completed {
             rebuilt |= self.rebuild_all;
             self.build_full_scene();
@@ -1708,10 +1730,27 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.submit_prepared_frame(PreparedFrame { reset: rebuilt, time, steps, held: false })
     }
 
+    fn number_stroke_dabs(&mut self) {
+        let mut next = self.stroke_dabs.clone();
+        for batch in self.batches.iter_mut().filter(|batch| batch.kind == DabBatchKind::Persistent) {
+            batch.first_stroke_dab = if batch.stroke_start { 0 } else { next.get(&batch.stroke_id).copied().unwrap_or(0) };
+            next.insert(batch.stroke_id, batch.first_stroke_dab + u64::from(batch.dab_count));
+        }
+    }
+
+    fn carry_stroke_dabs(&mut self) {
+        for batch in self.batches.iter().filter(|batch| batch.kind == DabBatchKind::Persistent) {
+            self.stroke_dabs.insert(batch.stroke_id, batch.first_stroke_dab + u64::from(batch.dab_count));
+        }
+        let active = self.active_stroke.as_ref().map(|active| active.id);
+        self.stroke_dabs.retain(|stroke, _| Some(*stroke) == active);
+    }
+
     fn submit_prepared_frame(
         &mut self,
         frame: PreparedFrame,
     ) -> Result<(), EngineError<B::Error>> {
+        self.number_stroke_dabs();
         let document = self.editor.document();
         let step = frame.steps.map(|steps| steps.next(document, &self.batches));
         let commit_rasters = step.as_ref().is_none_or(|(_, next)| next.is_none());
@@ -1766,6 +1805,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let (total, samples) = self.admitted_samples.last().copied().unwrap_or_default();
             if dabs != 0 { self.admitted_samples.push((total + dabs, if commit_rasters { self.finalized_real_points } else { samples })); }
         }
+        if result.is_ok() {
+            let active = self.active_stroke.as_ref().map(|active| active.id);
+            if self.wet.submitted(packet.dab_batches, commit_rasters, active) && let Some(active) = &mut self.active_stroke { active.wet_submitted = true; }
+        }
 
         self.metrics.frames = self.metrics.frames.saturating_add(1);
         if result.is_ok() && !commit_rasters {
@@ -1773,6 +1816,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.pending_frame = Some(PreparedFrame { reset: false, time: frame.time, steps: step.unwrap().1, held: false });
             return Ok(());
         }
+        if result.is_ok() { self.carry_stroke_dabs(); }
         self.dabs.clear();
         self.batches.clear();
         self.restore_rasters.clear();
@@ -1811,26 +1855,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(last) = rests.last_mut().filter(|(n, _)| *n == mark) { last.1 = silence_micros; } else { rests.push((mark, silence_micros)); }
         if chunked { self.flush_material_chunks(false); return; }
         if self.admit_stroke_dabs(start) { damage = damage_for_dabs(&self.dabs[start..]); }
-        self.push_persistent_dabs(start, count - 1, damage);
-    }
-
-    fn record_material_update(&mut self) {
-        let Some(active) = &mut self.active_stroke else {
-            return;
-        };
-        if active.brush.execution != BrushExecution::Watercolor {
-            return;
-        }
-        let end = if active.feedback.enabled {
-            // Sensor latency may hold back persistent ink, but must not
-            // change the watercolor update boundaries of the real samples.
-            finalized_count(self.builder.real_points(), self.finalized_real_points)
-        } else {
-            self.builder.real_points().len()
-        } as u32;
-        if end > active.material_updates.last().copied().unwrap_or(0) {
-            active.material_updates.push(end);
-        }
+        self.push_persistent_dabs(start, damage);
     }
 
     fn advance_finalized_prefix(&mut self, silence_micros: u32) {
@@ -1885,6 +1910,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.contact_settings = None;
         self.handed_rasters = Default::default();
         self.fail_unsubmitted_edits("Renderer stopped before raster submission");
+        self.renderer_stopped();
     }
 
     fn refuse_reported_edits(&mut self) -> Result<bool, EngineError<B::Error>> {
@@ -1895,6 +1921,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn refuse_operation(&mut self, refusal: layer_render::Refusal) -> Result<(), EngineError<B::Error>> {
         self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
+        if refusal.drawn == 0 { self.wet.refused(refusal.stroke); }
         if refusal.drawn == 0 || !self.close_drawn_stroke(refusal.stroke, refusal.drawn)? { self.withdraw_operation(refusal.stroke); }
         if let Some(late) = self.late_clone.take_if(|late| late.stroke == refusal.stroke) && self.settings.clone_source.point == late.shown {
             self.settings.clone_source.point = late.ends.iter().rev().find(|(dabs, _)| *dabs <= refusal.drawn).map_or(late.before, |(_, end)| Some(*end));
@@ -1962,7 +1989,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn fail_unsubmitted_edits(&mut self, cause: &str) {
         self.pending_frame = None;
         for root in pending_rasters(self.document()).filter(|root| !self.handed_rasters.1.contains(root)) {
-            let _ = root.publish(Err(cause.into()));
+            let _ = root.fail(layer_core::raster::RasterFailure::Stopped(cause.into()));
         }
         self.dabs.clear();
         self.batches.clear();
@@ -2016,11 +2043,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn process_input(&mut self) -> Result<(), EngineError<B::Error>> {
+        self.reach_wet_boundaries();
         if let Some((up, _)) = self.pending_up {
             for _ in 0..INPUT_BATCH {
                 if !self.input.peek().is_some_and(|event| event.phase == PenPhase::Hover || event.flags.contains(SampleFlags::CORRECTION)) { break; }
                 let event = self.input.pop().unwrap();
                 self.process_captured_event(event)?;
+                self.wet_input_consumed();
             }
             let parked = self.pending_up.unwrap().1;
             let settled = self.frame_clock_ns.map_or(u32::MAX, |now| (now.saturating_sub(parked) / 1_000).min(u64::from(u32::MAX)) as u32);
@@ -2049,10 +2078,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     break;
                 }
             }
+            let next = self.input.peek().map(|event| *event);
+            if let Some(event) = next && self.contact_waits_for_refresh(&event)? {
+                break;
+            }
             let Some(event) = self.input.pop() else {
                 break;
             };
             self.process_captured_event(event)?;
+            self.wet_input_consumed();
             // Publish one contact boundary before consuming the next contact.
             // This keeps each undo revision tied to its exact GPU queue point.
             if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
@@ -2191,7 +2225,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_clone_start) = (None, None, None, None);
                 self.admitted_samples.clear();
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
-                style.paper = style.grain.is_some().then(|| self.document().paper_binding(target));
+                style.paper = (style.grain.is_some() || style.execution == BrushExecution::Watercolor).then(|| self.document().paper_binding(target));
                 style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
                 style.selection = self.document().working.selection.as_ref().map(|selection| {
                     std::sync::Arc::new(selection.translated(layer_core::offsets::point(self.document().target_offset(target).map(|v| -v))))
@@ -2200,12 +2234,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
                     plane: if is_mask { layer_core::raster::RasterPlane::Mask } else { layer_core::raster::RasterPlane::Color },
-                    planes: 1 + usize::from(!is_mask && style.execution == BrushExecution::Watercolor),
                     layer_planes: if is_mask { 1 } else { 2 },
                     pages: self.document().target_extent(target).map(|side| side.div_ceil(layer_core::raster::TILE_SIZE)),
                     free: layer_core::ProjectLimits::default().tile_capacity().saturating_sub(self.document().saved_tiles()),
                     added: Default::default(),
                     refused: false,
+                    watercolor: !is_mask && style.execution == BrushExecution::Watercolor && style.mode == layer_render::DabMode::Paint,
                 };
                 let active = ActiveStroke {
                     paint_color: (!is_mask
@@ -2226,8 +2260,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     feedback,
                     tip: PreviewTip::default(),
                     persistent_started: false,
+                    wet_submitted: false,
                     committed_chunk_dabs: 0,
-                    material_updates: Vec::new(),
                     ruler,
                     retouch_missed: false,
                     clone_start: None,
@@ -2391,10 +2425,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
             return;
         }
-        self.push_persistent_dabs(start, point_index, damage);
+        self.push_persistent_dabs(start, damage);
     }
 
-    fn push_persistent_dabs(&mut self, start: usize, point_index: usize, damage: Rect) {
+    fn push_persistent_dabs(&mut self, start: usize, damage: Rect) {
         if self.dabs.len() <= start {
             return;
         }
@@ -2406,7 +2440,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             &self.dabs,
             DabBatch {
                 preview_end: None,
-                material_update: active.material_updates.partition_point(|end| *end as usize <= point_index) as u32,
                 stroke_id: active.id,
                 target: active.target,
                 kind: DabBatchKind::Persistent,
@@ -2414,6 +2447,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 stroke_end: false,
                 first_dab: start.min(u32::MAX as usize) as u32,
                 dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
+                first_stroke_dab: 0,
                 style: active.style.clone(),
                 damage,
             },
@@ -2579,7 +2613,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 &self.dabs,
                 DabBatch {
                     preview_end: None,
-                    material_update: 0,
                     stroke_id,
                     target,
                     kind: DabBatchKind::Persistent,
@@ -2587,6 +2620,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     stroke_end: false,
                     first_dab: start.min(u32::MAX as usize) as u32,
                     dab_count: (self.dabs.len() - start).min(u32::MAX as usize) as u32,
+                    first_stroke_dab: 0,
                     style: style.clone(),
                     damage,
                 },
@@ -2617,7 +2651,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         // Stateful renderers still need to finalize accumulated stroke state.
         self.batches.push(DabBatch {
             preview_end: None,
-            material_update: 0,
             stroke_id: active.id,
             target: active.target,
             kind: DabBatchKind::Persistent,
@@ -2625,6 +2658,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             stroke_end: true,
             first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
             dab_count: 0,
+            first_stroke_dab: 0,
             style: active.style.clone(),
             damage: Rect::EMPTY,
         });
@@ -2718,7 +2752,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .iter()
                     .rposition(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
                     .map(|index| index as u32),
-                material_update: 0,
                 stroke_id: active.id,
                 target: active.target,
                 kind: DabBatchKind::Preview,
@@ -2726,6 +2759,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 stroke_end: false,
                 first_dab: start.min(u32::MAX as usize) as u32,
                 dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
+                first_stroke_dab: 0,
                 style: active.style.clone(),
                 damage,
             },
@@ -2791,10 +2825,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         &self.dabs,
                         DabBatch {
                             preview_end: None,
-                            material_update: stroke
-                                .material_updates
-                                .partition_point(|end| *end as usize <= point_index)
-                                as u32,
                             stroke_id: stroke.id,
                             target: stroke.target,
                             kind: DabBatchKind::Persistent,
@@ -2803,6 +2833,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             first_dab: start.min(u32::MAX as usize) as u32,
                             dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize)
                                 as u32,
+                            first_stroke_dab: 0,
                             style: style.clone(),
                             damage,
                         },
@@ -2842,7 +2873,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         &self.dabs,
                         DabBatch {
                             preview_end: None,
-                            material_update: 0,
                             stroke_id: active.id,
                             target: active.target,
                             kind: DabBatchKind::Persistent,
@@ -2850,6 +2880,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                             stroke_end: false,
                             first_dab: start.min(u32::MAX as usize) as u32,
                             dab_count: replay_dabs.len().min(u32::MAX as usize) as u32,
+                            first_stroke_dab: 0,
                             style: active.style.clone(),
                             damage,
                         },
@@ -2893,10 +2924,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     &self.dabs,
                     DabBatch {
                         preview_end: None,
-                        material_update: active
-                            .material_updates
-                            .partition_point(|end| *end as usize <= point_index)
-                            as u32,
                         stroke_id: active.id,
                         target: active.target,
                         kind: DabBatchKind::Persistent,
@@ -2905,6 +2932,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         first_dab: start.min(u32::MAX as usize) as u32,
                         dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize)
                             as u32,
+                        first_stroke_dab: 0,
                         style: active.style.clone(),
                         damage,
                     },
@@ -2928,6 +2956,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn cancel_active(&mut self) {
         self.pending_up = None;
         self.recording.end(true);
+        self.active_restore();
         if let Some(active) = &self.active_stroke {
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
         }
@@ -2944,7 +2973,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn commit_active(&mut self, offset: layer_core::Point) -> Result<(), EngineError<B::Error>> {
         self.flush_material_chunks(true);
         self.finish_persistent_stroke();
-        self.record_material_update();
         self.replay_retouch_misses().map_err(EngineError::Document)?;
         let active = self.active_stroke.take().expect("stroke is active");
         self.estimates.clear();
@@ -2976,7 +3004,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.alpha_locked = alpha_locked;
         stroke.blend_space = active.style.blend_space;
         stroke.barrel_twist = active.barrel_twist;
-        stroke.material_updates = active.material_updates.into();
         stroke.taper_cuts = active.taper.as_ref().map_or_else(Default::default, |taper| taper.cuts().into());
         stroke.rests = active.rests.into();
         stroke.selection = active.style.selection.clone();
@@ -3089,7 +3116,6 @@ fn push_slice(
     dabs.extend_from_slice(slice);
     batches.push(DabBatch {
         preview_end: None,
-        material_update: 0,
         stroke_id,
         target,
         kind: DabBatchKind::Persistent,
@@ -3097,6 +3123,7 @@ fn push_slice(
         stroke_end: false,
         first_dab: first_dab.min(u32::MAX as usize) as u32,
         dab_count: slice.len().min(u32::MAX as usize) as u32,
+        first_stroke_dab: 0,
         style: style.clone(),
         damage: damage_for_dabs(slice),
     });
@@ -3125,12 +3152,8 @@ fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
         return;
     }
     let max_dabs = match (batch.style.execution, batch.kind) {
-        // Prediction is a short disposable tail. Evaluating its watercolor
-        // contacts together avoids repeated full-page color/coverage copies;
-        // persistent replay keeps the fixed microbatch boundary below.
-        (BrushExecution::Watercolor, DabBatchKind::Preview) => u32::MAX,
-        (BrushExecution::Dry | BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal, _) => u32::MAX,
-        (BrushExecution::Wet | BrushExecution::Watercolor, _) => MAX_WET_DABS_PER_BATCH,
+        (BrushExecution::Dry | BrushExecution::Watercolor | BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal, _) => u32::MAX,
+        (BrushExecution::Wet, _) => MAX_WET_DABS_PER_BATCH,
         (BrushExecution::Liquify, DabBatchKind::Preview) => u32::MAX,
         (BrushExecution::Liquify, _) => layer_core::liquify::CHUNK_DABS as u32,
         (BrushExecution::Smudge, _) => unreachable!("handled above"),
@@ -3167,10 +3190,8 @@ fn push_mergeable_batch(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBat
     if let Some(last) = batches.last_mut()
         && (batch.style.execution == BrushExecution::Dry
             || batch.style.execution.retouches()
-            || (matches!(
-                batch.style.execution,
-                BrushExecution::Wet | BrushExecution::Watercolor
-            ) && last.dab_count.saturating_add(batch.dab_count) <= MAX_WET_DABS_PER_BATCH)
+            || (batch.style.execution == BrushExecution::Wet
+                && last.dab_count.saturating_add(batch.dab_count) <= MAX_WET_DABS_PER_BATCH)
             || (batch.style.execution == BrushExecution::Smudge
                 && smudge_batch_fits(
                     &dabs[last.first_dab as usize
@@ -3179,7 +3200,6 @@ fn push_mergeable_batch(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBat
                     batch.style.blender.kind == layer_core::BlenderKind::Dither,
                 )))
         && last.stroke_id == batch.stroke_id
-        && last.material_update == batch.material_update
         && last.target == batch.target
         && last.kind == batch.kind
         && !last.stroke_end
@@ -3264,6 +3284,7 @@ impl<E> From<DocumentError> for EngineError<E> {
 mod tests {
     include!("dry_tap_tests.rs");
     include!("canvas_fullscreen_tests.rs");
+    include!("wet_tests.rs");
     include!("recording/canvas_tests.rs");
     use super::*;
     use crate::brush::dabs_cover_point;
@@ -4077,7 +4098,6 @@ mod tests {
         persistent_batches: Vec<(StrokeId, bool, bool, u32)>,
         mixed_stroke_end: bool,
         material_page_jobs: u32,
-        material_batches: Vec<(u32, u32)>,
         operation_batches: Vec<(SourceTarget, u32, layer_core::Rect, bool)>,
         restored_rasters: Vec<(SourceTarget, u64)>,
         preview: Vec<Dab>,
@@ -4094,9 +4114,18 @@ mod tests {
         operation: StrokeId,
         settling: Option<(layer_render::Refusal, Vec<layer_core::raster::RasterRevision>)>,
         refusals: Vec<layer_render::Refusal>,
+        wet: layer_render::WetStatus,
+        ended: Vec<(SourceTarget, u64)>,
     }
 
     impl CanvasRenderer for RecordingRenderer {
+        fn wet_status(&mut self) -> layer_render::WetStatus {
+            layer_render::WetStatus {
+                wet: self.wet.wet.clone(), dropped: std::mem::take(&mut self.wet.dropped), quiet: std::mem::take(&mut self.wet.quiet),
+                unowned: std::mem::take(&mut self.wet.unowned),
+            }
+        }
+        fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSED }
         fn evaluation_context(&self) -> layer_core::authored::EvaluationContext {
@@ -4212,7 +4241,6 @@ mod tests {
                     .any(|b| b.kind == DabBatchKind::Persistent)
             {
                 self.persistent.clear();
-                self.material_batches.clear();
             }
             for (revision, plane) in packet.scene.artwork().paint.iter().map(|(_, _, source)| (&source.raster, layer_core::raster::RasterPlane::Color))
                 .chain(packet.scene.artwork().coverage.iter().map(|(_, _, source)| (&source.raster, layer_core::raster::RasterPlane::Mask)))
@@ -4235,10 +4263,6 @@ mod tests {
                 match batch.kind {
                     DabBatchKind::RasterOperation(_) => {}
                     DabBatchKind::Persistent => {
-                        if batch.dab_count > 0 {
-                            self.material_batches
-                                .push((batch.material_update, batch.dab_count));
-                        }
                         self.persistent_dabs += dabs.len();
                         self.persistent.extend_from_slice(dabs);
                         self.persistent_batches.push((
@@ -4849,7 +4873,7 @@ mod tests {
                     .all(|(id, _, _, _)| id.0 == 2),
                 "only the live contact is rebuilt; completed ink comes from raster roots"
             );
-            assert!(canvas.undo().unwrap());
+            assert!(navigate(&mut canvas, false));
             canvas.render_frame().unwrap();
             assert_eq!(
                 active_paint(canvas.document()).raster,
@@ -5016,79 +5040,6 @@ mod tests {
         assert_eq!(canvas.metrics().committed_strokes, 1);
         assert!(canvas.undo().unwrap());
         assert!(canvas.redo().unwrap());
-    }
-
-    #[test]
-    fn material_update_history_preserves_live_and_active_replay() {
-        for feedback in [false, true] {
-            for coalesced in [1, 2, 4] {
-                let (mut input, mut canvas) = engine("material replay", 128, 128);
-                canvas
-                    .set_brush(default_brush(DefaultBrushPreset::WatercolorWash))
-                    .unwrap();
-                canvas
-                    .set_instant_feedback(InstantFeedbackConfig {
-                        enabled: feedback,
-                        ..Default::default()
-                    })
-                    .unwrap();
-                for i in 0..9 {
-                    let mut p = event(
-                        i + 1,
-                        if i == 0 {
-                            PenPhase::Down
-                        } else {
-                            PenPhase::Move
-                        },
-                        8. + i as f32 * 9.,
-                    );
-                    p.timestamp_ns = (i + 1) * 16_000_000;
-                    input.push(p).unwrap();
-                    if i % coalesced == 0 {
-                        canvas.render_frame().unwrap();
-                    }
-                }
-                canvas.render_frame().unwrap();
-                let before = canvas.backend().material_batches.clone();
-                let updates = canvas
-                    .active_stroke
-                    .as_ref()
-                    .unwrap()
-                    .material_updates
-                    .clone();
-                canvas.render_frame().unwrap();
-                assert_eq!(
-                    canvas.active_stroke.as_ref().unwrap().material_updates,
-                    updates,
-                    "idle is not a material update"
-                );
-                canvas.rebuild_all = true;
-                canvas.render_frame().unwrap();
-                assert_eq!(
-                    canvas.backend().material_batches,
-                    before,
-                    "active replay: feedback={feedback}, coalesced={coalesced}"
-                );
-                let mut up = event(10, PenPhase::Up, 89.);
-                up.timestamp_ns = 160_000_000;
-                input.push(up).unwrap();
-                canvas.render_frame().unwrap();
-                let before = canvas.backend().material_batches.clone();
-                let stroke = canvas.completed_stroke.as_ref().unwrap();
-                assert_eq!(
-                    stroke.material_updates.last().copied(),
-                    Some(stroke.points.len() as u32)
-                );
-                assert!(stroke.material_updates.windows(2).all(|w| w[0] < w[1]));
-                canvas.rebuild_all = true;
-                canvas.render_frame().unwrap();
-                assert_eq!(
-                    canvas.backend().material_batches,
-                    before,
-                    "committed replay: feedback={feedback}, coalesced={coalesced}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -9347,7 +9298,7 @@ mod tests {
 
     #[test]
     fn material_replays_are_submitted_in_bounded_windows() {
-        for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::WatercolorWash] {
+        for preset in [DefaultBrushPreset::OpaqueGouache] {
             for rebuild in [false, true] {
                 let (mut producer, mut engine) = material_stroke(preset);
                 let mut clock = MATERIAL_STROKE_SAMPLES as u64;
@@ -9379,7 +9330,7 @@ mod tests {
 
     #[test]
     fn material_input_backlog_is_consumed_in_bounded_frames() {
-        for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::LiquifyPush] {
+        for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::LiquifyPush] {
             let (mut producer, mut engine) = material_stroke(preset);
             let count = MATERIAL_STROKE_SAMPLES;
             queue_material_samples(&mut producer, 0..count);
@@ -9531,7 +9482,6 @@ mod tests {
             style.execution = execution;
             DabBatch {
                 preview_end: None,
-                material_update: 0,
                 stroke_id: StrokeId(7),
                 target: SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(3)),
                 kind: DabBatchKind::Persistent,
@@ -9539,6 +9489,7 @@ mod tests {
                 stroke_end: false,
                 first_dab,
                 dab_count,
+                first_stroke_dab: 0,
                 style,
                 damage: Rect {
                     min: Point { x: 1.0, y: 1.0 },
@@ -9547,21 +9498,12 @@ mod tests {
             }
         };
 
-        for execution in [BrushExecution::Wet, BrushExecution::Watercolor] {
-            let mut wet = Vec::new();
-            push_batches(&mut wet, &test_dabs, make_batch(execution, 0, 7));
-            assert_eq!(
-                wet.iter().map(|batch| batch.dab_count).collect::<Vec<_>>(),
-                vec![3, 3, 1]
-            );
-        }
-
-        let mut watercolor_preview = make_batch(BrushExecution::Watercolor, 0, 7);
-        watercolor_preview.kind = DabBatchKind::Preview;
-        let mut preview = Vec::new();
-        push_batches(&mut preview, &test_dabs, watercolor_preview);
-        assert_eq!(preview.len(), 1);
-        assert_eq!(preview[0].dab_count, 7);
+        let mut wet = Vec::new();
+        push_batches(&mut wet, &test_dabs, make_batch(BrushExecution::Wet, 0, 7));
+        assert_eq!(
+            wet.iter().map(|batch| batch.dab_count).collect::<Vec<_>>(),
+            vec![3, 3, 1]
+        );
 
         let smudge_dabs = vec![Dab { radii: [10.0, 10.0], motion: [0.05, 0.0], ..test_dabs[0] }; MAX_SMUDGE_DABS_PER_BATCH + 1];
         let counts = |dabs: &[Dab], kind| {

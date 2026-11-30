@@ -1155,6 +1155,8 @@ fn shared_preparation_keeps_the_gpu_worker_frame_queued_without_submitting() {
     #[derive(Default)]
     struct PreparedRenderer { ready: bool, submissions: usize }
     impl CanvasRenderer for PreparedRenderer {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
         type Error = BackendError;
         fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
             if self.ready { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) } else { layer_render::SubmissionTurn::Held }
@@ -1193,6 +1195,8 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
     #[derive(Default)]
     struct Refusing { refuse: bool, contacts: Vec<layer_core::StrokeId>, drawn: layer_render::DrawnInk, refused: Option<layer_render::Refusal> }
     impl CanvasRenderer for Refusing {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
@@ -1286,8 +1290,8 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
     let lifted = layer_core::raster::RasterRevision::pending();
     document.apply(layer_core::Edit::SetRaster { target, revision: lifted.clone() }).unwrap();
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
-    let end = DabBatch { preview_end: None, material_update: 0, stroke_id: layer_core::StrokeId(7), target, kind: layer_render::DabBatchKind::Persistent,
-        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, style, damage: Default::default() };
+    let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
     worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
@@ -1321,8 +1325,8 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     document.apply(layer_core::Edit::SetRaster { target: refreshed, revision: refresh.clone() }).unwrap();
     document.apply(layer_core::Edit::SetRaster { target: stroked, revision: lifted.clone() }).unwrap();
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
-    let end = DabBatch { preview_end: None, material_update: 0, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
-        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, style, damage: Default::default() };
+    let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
     worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
@@ -1360,6 +1364,8 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
     #[derive(Default)]
     struct Refusing { refuse: bool, drawn: Vec<(layer_core::StrokeId, u32)>, ink: layer_render::DrawnInk, refused: Option<layer_render::Refusal> }
     impl CanvasRenderer for Refusing {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
@@ -1431,6 +1437,8 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
 #[derive(Default)]
 struct TimedRenderer { ready: bool, readiness: Duration, work: Duration, submissions: usize }
 impl CanvasRenderer for TimedRenderer {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
     type Error = BackendError;
     fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
         std::thread::sleep(self.readiness);
@@ -1531,8 +1539,8 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
     let style=layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
     for kind in [layer_render::DabBatchKind::Preview,layer_render::DabBatchKind::Persistent] {
         let mut frame=next_frame(false);frame.dabs=vec![dab];
-        frame.batches=vec![DabBatch {preview_end:None,material_update:0,stroke_id:layer_core::StrokeId(1),target,kind,
-            stroke_start:true,stroke_end:true,first_dab:0,dab_count:1,style:style.clone(),damage:dab.bounds()}];
+        frame.batches=vec![DabBatch {preview_end:None,stroke_id:layer_core::StrokeId(1),target,kind,
+            stroke_start:true,stroke_end:true,first_dab:0,dab_count:1,first_stroke_dab:0,style:style.clone(),damage:dab.bounds()}];
         execute(&mut renderer,frame);
     }
     assert_ne!(renderer.readback_srgb_rgba8().unwrap(),before,"the admitted first stroke must change the worker's artwork");

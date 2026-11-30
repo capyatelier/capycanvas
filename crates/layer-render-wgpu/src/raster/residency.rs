@@ -25,7 +25,8 @@ impl WgpuRasterizer {
         let required = self.restore_preflight.as_ref().map_or(&[][..], |restore| restore.dependencies());
         self.paint_layers.iter().map(|layer| {
             let contents = self.raster.as_ref().and_then(|raster| raster.targets.get(&layer.id)).map(|target| &target.contents);
-            let held = |coordinate: [u32; 2]| required.iter().any(|(target, coordinates)| *target == layer.id && coordinates.binary_search(&coordinate).is_ok());
+            let held = |coordinate: [u32; 2]| self.wet.owns(layer.id, coordinate)
+                || required.iter().any(|(target, coordinates)| *target == layer.id && coordinates.binary_search(&coordinate).is_ok());
             layer.pages.iter().filter(|page| page.stroke_start.is_none() && !held(page.coordinate)).map(|page| {
                 let color = !contents.is_some_and(|contents| contents.modified(page.coordinate))
                     && self.restorable_color(native.backing.get(&layer.id), layer.id, contents, page.coordinate);
@@ -202,7 +203,7 @@ impl WgpuRasterizer {
         for layer in &self.paint_layers {
             let data = native.backing.get(&layer.id);
             let contents = self.raster.as_ref().and_then(|r| r.targets.get(&layer.id)).map(|target| &target.contents);
-            let held = |coordinate: [u32; 2]| destinations.contains(&(layer.id, coordinate))
+            let held = |coordinate: [u32; 2]| destinations.contains(&(layer.id, coordinate)) || self.wet.owns(layer.id, coordinate)
                 || required.iter().any(|(target, coordinates)| *target == layer.id && coordinates.binary_search(&coordinate).is_ok());
             for page in &layer.pages {
                 if page.stroke_start.is_some() || held(page.coordinate) { continue; }

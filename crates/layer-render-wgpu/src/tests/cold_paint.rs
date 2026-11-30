@@ -477,7 +477,6 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
         BrushExecution::Smudge,
         BrushExecution::Wet,
         BrushExecution::Liquify,
-        BrushExecution::Watercolor,
     ] {
         let mut a = document(DocumentColor {
             space: RgbSpace::ProPhoto,
@@ -513,12 +512,10 @@ fn cold_native_neighborhood_brushes_keep_prediction_and_terminal_backing() {
             }
             if phase == 2 {
                 batch.kind = DabBatchKind::Persistent;
-                batch.material_update = 1;
             }
             if phase == 3 {
                 batch.dab_count = 0;
                 batch.stroke_end = true;
-                batch.material_update = 2;
                 paint_mut(&mut a).raster = RasterRevision::pending();
                 paint_mut(&mut b).raster = RasterRevision::pending();
             }
@@ -807,7 +804,6 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
             dab.radii = [14., 10.];
             dab.motion = [13.25, -24.5];
             dab.material = [0., 0.8, 0.9, 0.7];
-            batch.material_update = phase as u32;
             batch.stroke_start = phase == 0;
             batch.damage = Rect {
                 min: Point { x: x - 32., y: 223. },
@@ -836,7 +832,6 @@ fn native_cache_retires_blend_scratch_before_artwork_and_recreates_stroke_edges(
         batch.stroke_start = false;
         batch.stroke_end = true;
         batch.dab_count = 0;
-        batch.material_update += 1;
         paint_mut(&mut a).raster = RasterRevision::pending();
         paint_mut(&mut b).raster = RasterRevision::pending();
         for (r, p) in [(&mut resident, &a), (&mut bounded, &b)] {

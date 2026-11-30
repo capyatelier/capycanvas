@@ -293,7 +293,7 @@ impl Scene {
         use layer_core::raster::RasterPlane;
         let offset=placement.offset;
         let target = packet.scene.source_target(handle).unwrap();
-        let (bounds, radius) = self.material_coverage(r, target, offset, packet.dab_batches);
+        let (bounds, radius) = self.material_coverage(r, target, offset);
         if bounds.expand(radius).intersect(page_rect(tile).into()).is_empty() {
             let page = self.placed_raw_plane(r, packet.scene, target, placement, tile, RasterPlane::Color, accepted)?;
             return Ok((page, self.pool[page].view.clone()));
@@ -314,9 +314,9 @@ impl Scene {
         Ok((self.keep(held), color))
     }
 
-    pub(super) fn material_coverage(&mut self, r: &WgpuRasterizer, id: SourceTarget, offset: [i64; 2], batches: &[DabBatch]) -> (DocRect, u32) {
+    pub(super) fn material_coverage(&mut self, r: &WgpuRasterizer, id: SourceTarget, offset: [i64; 2]) -> (DocRect, u32) {
         let raw = *self.material_bounds.entry(id).or_insert_with(|| material_bounds(r, id));
-        let radius = r.watercolor_style(id, batches).map_or(0, |style| style.radius());
+        let radius = r.watercolor_style(id).map_or(0, |style| style.radius());
         (raw.translated(offset), radius)
     }
 
@@ -337,7 +337,7 @@ impl Scene {
         if plane == layer_core::raster::RasterPlane::WatercolorWetness || neighbor != [1, 1] {
             let origin = coordinate.map(|n| i64::from(n) * i64::from(PAGE_SIZE));
             let page = DocRect { min: origin, max: origin.map(|v| v + i64::from(PAGE_SIZE)) };
-            if self.material_coverage(r, target, offset, packet.dab_batches).0.intersect(page).is_empty() {
+            if self.material_coverage(r, target, offset).0.intersect(page).is_empty() {
                 return Ok(if plane == layer_core::raster::RasterPlane::Color {
                     r.empty_view.clone()
                 } else { r.empty_scalar_view.clone() });
@@ -380,7 +380,6 @@ impl Scene {
 pub(super) fn material_bounds(r: &WgpuRasterizer, id: SourceTarget) -> DocRect {
     r.paint_layers.iter().filter(|stored| stored.id == id)
         .flat_map(|stored| &stored.watercolor_wetness_pages).map(|page| page.coordinate)
-        .chain(r.preview_watercolor_wetness_pages.iter().filter(|_| r.preview_layer_id == Some(id)).map(|page| page.coordinate))
         .chain(r.native_backing(id).into_iter().flat_map(|data| data.tiles.keys())
             .filter(|key| key.plane == layer_core::raster::RasterPlane::WatercolorWetness).map(|key| key.coordinate))
         .fold(DocRect::default(), |bounds, coordinate| bounds.union(page_rect(coordinate).into()))

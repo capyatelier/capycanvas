@@ -79,8 +79,8 @@ fn slow_jittery_pencil_keeps_clean_density_and_peak_alpha() {
             stroke_end: true,
             first_dab: 0,
             dab_count: dabs.len() as u32,
+            first_stroke_dab: 0,
             preview_end: None,
-            material_update: 0,
             style: style.clone(),
             damage: dabs.iter().fold(Rect::EMPTY, |r, d| r.union(d.bounds())),
         };
@@ -1394,6 +1394,8 @@ fn render_recorded(
     }
 }
 impl layer_render::CanvasRenderer for RecordedDabs {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
     type Error = layer_render::BackendError;
     fn resize_surface(&mut self, _width: u32, _height: u32) -> Result<(), Self::Error> {
         Ok(())

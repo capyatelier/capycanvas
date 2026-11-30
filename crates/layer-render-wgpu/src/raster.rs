@@ -2,7 +2,7 @@
 use super::*;
 use layer_core::color::{AlphaAssociation, PixelDescriptor, TransferEncoding};
 use layer_core::raster::{
-    RasterData, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey,
+    RasterData, RasterFailure, RasterPlane, RasterRevision, RasterTile, RasterWatercolor, TileBlob, TileKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -76,7 +76,7 @@ struct CaptureWorker {
     landed: std::sync::Mutex<Option<crate::residency::Batch>>,
     thread: Option<std::thread::JoinHandle<()>>,
     staging: Arc<crate::residency::Tier>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
+    error: Arc<std::sync::Mutex<Option<RasterFailure>>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl CaptureWorker {
@@ -92,17 +92,19 @@ impl CaptureWorker {
                 while let Ok((_landed,captures,charges)) = receiver.recv() {
                     // Dropped tickets publish failures even if a driver callback or
                     // compression panics; never leave backpressure permanently set.
-                    let result = if failure.lock().unwrap().is_some() {
-                        drop(captures);
-                        Ok(())
-                    } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let stored = failure.lock().unwrap().clone();
+                    let result = match stored {
+                        Some(failed) => {
+                            captures.fail(&failed);
+                            Ok(())
+                        }
+                        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             captures.finish()
                         }))
-                        .unwrap_or_else(|_| Err("Raster backing worker panicked".into()))
+                        .unwrap_or_else(|_| Err("Raster backing worker panicked".into())),
                     };
-                    if let Err(message) = result {
-                        *failure.lock().unwrap() = Some(message);
+                    if let Err(failed) = result {
+                        *failure.lock().unwrap() = Some(failed);
                     }
                     drop(charges);
                     std::task::Wake::wake_by_ref(&wake);
@@ -160,10 +162,11 @@ struct Entry {
 struct Chunk {
     buffer: wgpu::Buffer,
     entries: Vec<Entry>,
+    loss: std::sync::Arc<crate::pipeline_device::DeviceLoss>,
     #[cfg(not(target_arch = "wasm32"))]
-    ready: mpsc::Receiver<Result<(), String>>,
+    ready: mpsc::Receiver<Result<(), RasterFailure>>,
     #[cfg(target_arch = "wasm32")]
-    ready: futures_channel::oneshot::Receiver<Result<(), String>>,
+    ready: futures_channel::oneshot::Receiver<Result<(), RasterFailure>>,
 }
 impl Chunk {
     fn map(device:&PipelineDevice,buffer: wgpu::Buffer, entries: Vec<Entry>) -> Self {
@@ -171,13 +174,14 @@ impl Chunk {
         let (tx, ready) = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
         let (tx, ready) = futures_channel::oneshot::channel();
+        let loss=device.loss().clone();
         buffer
             .slice(..)
-            .map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
-                let _ = tx.send(result.map_err(|e| e.to_string()));
+            .map_async(wgpu::MapMode::Read, {let loss=loss.clone();let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
+                let _ = tx.send(result.map_err(|e| cause_of(&loss,e.to_string())));
             }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
         device.request_poll();
-        Self {buffer,entries,ready}
+        Self {buffer,entries,loss,ready}
     }
     fn resolve_comparisons(entries:&mut [Entry],bytes:&[u8])->Result<(),String> {
         let outcomes=entries.iter().filter_map(|entry|entry.comparison.as_ref()).map(|(offset,comparison)|
@@ -294,12 +298,19 @@ impl Drop for PreparedCapture {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wait_mapping(device:&PipelineDevice,ready:&mpsc::Receiver<Result<(),String>>)->Result<(),String> {
+    wait_reply(device,ready,|cause|cause)
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_reply<E>(device:&PipelineDevice,ready:&mpsc::Receiver<Result<(),E>>,unanswered:impl FnOnce(String)->E)->Result<(),E> {
     let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
     device.request_poll();
-    ready.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).map_err(|error|match error {
+    ready.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).map_err(|error|unanswered(match error {
         mpsc::RecvTimeoutError::Disconnected=>"Raster mapping was abandoned".to_owned(),
         mpsc::RecvTimeoutError::Timeout=>"Raster mapping timed out".to_owned(),
-    })?
+    }))?
+}
+fn cause_of(loss:&crate::pipeline_device::DeviceLoss,cause:String)->RasterFailure {
+    if loss.error().is_some() {RasterFailure::Stopped(cause)} else {RasterFailure::Failed(cause)}
 }
 
 /// Maps the first `size` bytes, parses them and unmaps before replying, so a
@@ -359,13 +370,13 @@ impl RasterCapture {
     /// Worker only. Cached readback scratch is bounded to four 16 MiB chunks.
     #[cfg(all(test,not(target_arch="wasm32")))]
     pub fn finish(self) -> Result<(), String> {
-        let pool=self.pool.clone();self.finish_recycling(move|buffer|pool.put(buffer))
+        let pool=self.pool.clone();self.finish_recycling(move|buffer|pool.put(buffer)).map_err(|failure|failure.to_string())
     }
     #[cfg(not(target_arch="wasm32"))]
-    fn finish_recycling(mut self,recycle:impl Fn(wgpu::Buffer)+Sync)->Result<(),String> {
-        let result: Result<(), String> = (|| {
-            fn finish_chunk(device:&PipelineDevice,chunk:&mut Chunk,pool:&BufferPool,lanes:usize,recycle:&(impl Fn(wgpu::Buffer)+Sync))->Result<(),String> {
-                wait_mapping(device, &chunk.ready)?;
+    fn finish_recycling(mut self,recycle:impl Fn(wgpu::Buffer)+Sync)->Result<(),RasterFailure> {
+        let result: Result<(), RasterFailure> = (|| {
+            fn finish_chunk(device:&PipelineDevice,chunk:&mut Chunk,pool:&BufferPool,lanes:usize,recycle:&(impl Fn(wgpu::Buffer)+Sync))->Result<(),RasterFailure> {
+                wait_reply(device, &chunk.ready, |cause|cause_of(&chunk.loss,cause))?;
                 let mapped = chunk
                     .buffer
                     .slice(..)
@@ -422,28 +433,28 @@ impl RasterCapture {
                             for chunk in group {
                                 finish_chunk(device,chunk,pool,lanes,recycle)?;
                             }
-                            Ok::<_, String>(())
+                            Ok::<_, RasterFailure>(())
                         }));
                     }
                     for job in jobs {
                         job.join()
-                            .map_err(|_| "Raster compression worker panicked")??;
+                            .map_err(|_| RasterFailure::from("Raster compression worker panicked"))??;
                     }
-                    Ok::<_, String>(())
+                    Ok::<_, RasterFailure>(())
                 })?;
             }
             Ok(())
         })();
-        if let Err(error) = &result {
-            self.fail(error);
+        if let Err(failure) = &result {
+            self.fail(failure);
         }
         result
     }
-    fn fail(&self, error: &str) {
+    fn fail(&self, failure: &RasterFailure) {
         for chunk in &self.chunks {
             for entry in &chunk.entries {
                 if entry.tile.try_backing().is_none() {
-                    let _ = entry.tile.publish(Err(error.into()));
+                    let _ = entry.tile.fail(failure.clone());
                 }
             }
         }
@@ -451,7 +462,7 @@ impl RasterCapture {
 }
 impl Drop for RasterCapture {
     fn drop(&mut self) {
-        self.fail("Raster capture was abandoned before host backing completed");
+        self.fail(&"Raster capture was abandoned before host backing completed".into());
     }
 }
 
@@ -569,6 +580,23 @@ impl WgpuRasterizer {
         Ok(())
     }
 
+    pub(crate) fn root_changed(&self, scene: SceneView<'_>, target: SourceTarget) -> bool {
+        let Some(root) = scene.raster(target).filter(|root| root.try_data().is_some()) else { return false };
+        self.raster.as_ref().and_then(|runtime| runtime.targets.get(&target)).is_some_and(|current| current.revision != *root)
+    }
+
+    pub(crate) fn installed_raster(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<Arc<RasterData>> {
+        let root = packet.scene.raster(target)?;
+        let explicit = packet.restore_rasters.iter().find(|(id, _)| *id == target).map(|(_, root)| root);
+        let wanted = root.try_data().and_then(Result::ok).or_else(|| explicit?.try_data()?.ok());
+        let reset = packet.reset_layers || packet.document_extent != self.document_extent;
+        match self.raster.as_ref().and_then(|runtime| runtime.targets.get(&target)) {
+            Some(current) => (reset || explicit.is_some() || wanted.is_some() && current.revision != *root)
+                .then(|| wanted.unwrap_or_else(|| current.contents.data().clone())),
+            None => Some(wanted.unwrap_or_default()),
+        }
+    }
+
     pub(super) fn reconcile_rasters(
         &mut self,
         packet: FramePacket<'_>,
@@ -584,7 +612,7 @@ impl WgpuRasterizer {
             if let Some(error) = runtime
                 .worker
                 .as_ref()
-                .and_then(|w| w.error.lock().unwrap().clone())
+                .and_then(|w| w.error.lock().unwrap().as_ref().map(ToString::to_string))
             {
                 return Err(GpuRasterError::Effect(error));
             }
@@ -764,15 +792,13 @@ impl WgpuRasterizer {
                 },
                 RasterPlane::WatercolorWetness=> {
                     self.restore_colour_batch(&mut native_batch,&mut colors)?;
-                    let mut primary=resident::Resident::unwritten(self.create_scalar_page_surface(&self.raster_tiers.paint,"restored watercolor wetness"));
+                    let mut surface=resident::Resident::unwritten(self.create_scalar_page_surface(&self.raster_tiers.paint,"restored watercolor wetness"));
                     self.submit_restore(|r,scene,encoder| {
-                        let receipt=encoder.submission();let write=primary.initialize(&receipt).ok_or(GpuRasterError::Invariant("prepared output was already initialized"))?;
+                        let receipt=encoder.submission();let write=surface.initialize(&receipt).ok_or(GpuRasterError::Invariant("prepared output was already initialized"))?;
                         scene.restore_native_scalars(r,&[crate::native_tiles::scalar::NativeScalarRestore {blob:&blob,working:&write.value().texture}],encoder)?;
                         write.publish(tile.content_version());Ok(())
                     })?;
-                    wetness.push(WatercolorWetnessPage {pending:None,derived:None,coordinate:key.coordinate,primary,
-                        secondary:resident::Resident::unwritten(self.create_scalar_page_surface(&self.raster_tiers.paint,"watercolor wetness companion")),
-                        active_secondary:false,primary_needs_clear:false,secondary_needs_clear:true});
+                    wetness.push(WatercolorWetnessPage {coordinate:key.coordinate,surface,needs_clear:false});
                 },
             }
         }

@@ -16,11 +16,13 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
             "Choose a brush that mixes paint first"
         );
     }
-    for preset in [DefaultBrushPreset::Smudge, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::WetRound, DefaultBrushPreset::WatercolorWash] {
+    for preset in [DefaultBrushPreset::Smudge, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::WetRound] {
         s.select_brush(preset as u32).unwrap();
         assert_eq!(shown(&s), mixing, "{preset:?}");
         assert!(s.command(CommandId::ColorMixOklab).selected, "{preset:?} mixes in Oklab by default");
     }
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    assert!(shown(&s).is_empty(), "Watercolor has no Color mixing");
     let blender = DefaultBrushPreset::NaturalBlender as u32;
     s.select_brush(blender).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
@@ -323,4 +325,433 @@ fn fixed_taper_sliders_follow_the_shared_log_curve_to_fifty_widths() {
         assert_eq!(share.mapping, NumericMapping::Linear, "{id}");
         assert!((at(&share, 0.5) - 0.25).abs() <= 0.001, "{id} stays linear");
     }
+}
+
+#[test]
+fn watercolor_toolbar_bindings_still_edit_its_hidden_settings() {
+    use layer_core::ColorMixSpace;
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let bound = |s: &mut UiSession<Recorder>, action: UiAction| s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action) });
+    assert!(!s.state.tool_settings.iter().any(|setting| matches!(setting.id, "edge_width" | "dilution")), "the panel hides them");
+    let width = s.engine.configured_brush().rendering.edge_width;
+    bound(&mut s, UiAction::StepToolSetting { id: "edge_width".into(), steps: 1. }).unwrap();
+    assert!(s.engine.configured_brush().rendering.edge_width > width);
+    bound(&mut s, UiAction::SetToolSetting { id: "dilution".into(), value: 0.3 }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.dilution, 0.3);
+    bound(&mut s, UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Classic);
+    assert!(!s.state.tool_actions.iter().any(|action| action.group() == Some(ToolActionGroup::ColorMixing)));
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(serde_json::from_str(&saved).unwrap()).unwrap();
+    reopened.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let brush = reopened.engine.configured_brush();
+    assert_eq!((brush.wet_mix.dilution, brush.wet_mix.mix_space), (0.3, ColorMixSpace::Classic), "saved values survive reopening");
+    bound(&mut reopened, UiAction::StepToolSetting { id: "dilution".into(), steps: 1. }).unwrap();
+    assert!(reopened.engine.configured_brush().wet_mix.dilution > 0.3, "a restored binding edits through normal dispatch");
+    let value = crate::tool_settings::value;
+    let defaults = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    for id in ["edge_width", "dry_flow", "paint", "pull", "dilution"] {
+        bound(&mut reopened, UiAction::StepToolSetting { id: id.into(), steps: 1. }).unwrap();
+        assert_ne!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "a bound Step edits {id}");
+        bound(&mut reopened, UiAction::ResetToolSetting { id: id.into() }).unwrap();
+        assert_eq!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "a bound Reset restores {id}");
+    }
+}
+
+fn watercolor_session(quiet: bool) -> (UiSession<Recorder>, SourceTarget, impl FnMut(&mut UiSession<Recorder>)) {
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    let target = s.engine.document().working.target.unwrap();
+    let mut now = 0;
+    let mut frame = move |s: &mut UiSession<Recorder>| { now += 16_000_000; s.frame(now, now).unwrap(); };
+    for (sequence, phase, point) in [(1, PenPhase::Down, [100., 100.]), (2, PenPhase::Move, [200., 200.]), (3, PenPhase::Up, [200., 200.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..30 { frame(&mut s); }
+    if quiet { s.renderer_mut().wet.quiet.push((target, 1)); }
+    for _ in 0..3 { frame(&mut s); }
+    assert!(s.engine.is_wet() != quiet && !s.engine.wet_refresh_pending(), "quiet ends the wash");
+    (s, target, frame)
+}
+
+#[test]
+fn parking_a_flowing_wash_waits_for_its_own_capture_once() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+    let stroke = root(&s);
+    s.state.requests.clear();
+    let _switch = s.hold_document_switch().unwrap();
+    assert!(!s.can_park_document(), "the stroke's own capture is not fresh for parking");
+    for _ in 0..10 { if s.can_park_document() { break; } frame(&mut s); }
+    assert!(s.can_park_document() && root(&s) != stroke && !s.engine.is_wet(), "parking captures the wash itself and ends it");
+    let parked = root(&s);
+    let _again = s.hold_document_switch().unwrap();
+    assert!(s.can_park_document() && root(&s) == parked, "holding the switch again keeps the fresh capture");
+    s.park_document().unwrap();
+}
+
+#[test]
+fn parking_reports_its_failed_capture_after_the_wash_has_ended() {
+    let (mut s, target, _) = watercolor_session(false);
+    s.renderer_mut().capture_failure = Some("refused");
+    let _switch = s.hold_document_switch().unwrap();
+    let mut now = 1_000_000_000;
+    let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; let _ = s.frame(now, now); };
+    for _ in 0..3 { frame(&mut s); }
+    let data = s.engine.document().target_raster(target).unwrap().try_data().expect("the parking capture was submitted").unwrap();
+    for tile in data.tiles.values().filter(|tile| tile.try_backing().is_none()) { tile.publish(Err("refused".into())).unwrap(); }
+    for _ in 0..3 { frame(&mut s); }
+    assert!(!s.engine.is_wet() && !s.engine.wet_refresh_pending(), "the failed capture ended the wash");
+    assert_eq!(notice_text(&s), Some("refused"), "the held switch reports the parking capture's failure");
+}
+
+#[test]
+fn a_pixel_reading_command_waits_for_a_fresh_capture_and_runs_once() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+    let quiet = root(&s);
+    let layers = |s: &UiSession<Recorder>| s.engine.document().artwork.paint.iter().count();
+    let count = layers(&s);
+    let id = crate::occurrence_token(s.engine.document().working.occurrence.unwrap());
+    s.dispatch(UiAction::Layer { action: LayerAction::Duplicate { id } }).unwrap();
+    assert_eq!(layers(&s), count, "Duplicate waits for the wash capture");
+    for _ in 0..10 { frame(&mut s); }
+    assert_eq!(layers(&s), count + 1, "Duplicate runs once after its capture");
+    assert!(root(&s) != quiet && s.engine.is_wet(), "a reader keeps the wash flowing");
+    let source = s.engine.document().target_raster(target).unwrap().clone();
+    assert!(s.engine.document().artwork.paint.iter().filter(|(_, _, paint)| paint.raster == source).count() == 2, "the copy holds the fresh capture");
+}
+
+#[test]
+fn an_image_derived_selection_on_a_wet_layer_reads_it_without_a_capture() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let stroke = s.engine.document().target_raster(target).unwrap().identity();
+    invoke(&mut s, CommandId::ColorSelect);
+    let requests = s.renderer_mut().region_requests.len();
+    pen_at(&mut s, 10, PenPhase::Down, [150., 150.]);
+    pen_at(&mut s, 11, PenPhase::Up, [150., 150.]);
+    for _ in 0..10 { if s.renderer_mut().region_requests.len() > requests { break; } frame(&mut s); }
+    let request = s.renderer_mut().region_requests.last().unwrap().clone();
+    assert!(!s.engine.wet_refresh_pending() && s.engine.document().target_raster(target).unwrap().identity() == stroke, "a selection reads the wet pages without refreshing the layer");
+    s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
+        tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id: request.request_id,
+        pixels: std::sync::Arc::new(layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x44444444]).unwrap()) });
+    frame(&mut s);
+    assert!(s.engine.document().working.selection.is_some());
+}
+
+#[test]
+fn a_fill_tap_on_a_wet_drawing_builds_its_request_from_the_captured_view() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+    let stroke = root(&s);
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Visible } }).unwrap();
+    let requests = s.renderer_mut().region_requests.len();
+    pen_at(&mut s, 10, PenPhase::Down, [150., 150.]);
+    pen_at(&mut s, 11, PenPhase::Up, [150., 150.]);
+    assert_eq!(s.renderer_mut().region_requests.len(), requests, "the fill tap waits for the wash capture");
+    for _ in 0..10 { if s.renderer_mut().region_requests.len() > requests { break; } frame(&mut s); }
+    let request = s.renderer_mut().region_requests.last().unwrap().clone();
+    let snapshot = request.source.sources().iter().find_map(|source| match source { layer_render::RegionSource::Scene { snapshot, .. } => Some(snapshot.clone()), _ => None }).expect("a scene source");
+    let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+    assert!(root(&s) != stroke && snapshot.artwork.paint.get(paint).unwrap().raster.identity() == root(&s), "the request reads the captured wash");
+    let handed = root(&s);
+    assert_eq!(s.renderer_mut().ended, [(target, handed)], "the fill's destination is handed over before the fill reads it");
+    assert_eq!(snapshot.revision, s.engine.document().revision, "the request and its destination share one view");
+}
+
+#[test]
+fn a_transform_on_a_flowing_layer_ends_its_wash_before_it_reads_bounds() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let root = |s: &UiSession<Recorder>| s.engine.document().target_raster(target).unwrap().identity();
+    let stroke = root(&s);
+    let requests = s.renderer_mut().bounds_requests.len();
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    assert_eq!(s.renderer_mut().bounds_requests.len(), requests, "the bounds wait for the handoff");
+    for _ in 0..10 { if s.renderer_mut().bounds_requests.len() > requests { break; } frame(&mut s); }
+    assert!(s.renderer_mut().bounds_requests.len() > requests && root(&s) != stroke && !s.engine.is_wet(), "the transform reads bounds after the wash ended");
+    let handed = root(&s);
+    assert_eq!(s.renderer_mut().ended, [(target, handed)]);
+}
+
+#[test]
+fn a_transform_of_a_dry_layer_beside_a_flowing_wash_starts_without_a_handoff() {
+    let (mut s, wet, mut frame) = watercolor_session(false);
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    for (sequence, phase, point) in [(4, PenPhase::Down, [300., 300.]), (5, PenPhase::Move, [350., 350.]), (6, PenPhase::Up, [350., 350.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..3 { frame(&mut s); }
+    let flowing = |s: &UiSession<Recorder>| s.engine.wet_washes().iter().any(|(target, _)| *target == wet);
+    assert!(flowing(&s), "the first layer still flows");
+    s.renderer_mut().ended.clear();
+    let bounds = layer_core::Rect { min: Point { x: 290., y: 290. }, max: Point { x: 360., y: 360. } };
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    for _ in 0..3 { frame(&mut s); }
+    s.renderer_mut().bounds_reply = Some(Ok(bounds));
+    for _ in 0..3 { frame(&mut s); }
+    assert!(s.operation.transforming() && s.renderer_mut().ended.is_empty() && flowing(&s), "Scale/Rotate starts on the dry layer and leaves the other wash flowing");
+    s.cancel_transform().unwrap();
+    invoke(&mut s, CommandId::SelectAll);
+    invoke(&mut s, CommandId::Move);
+    pen_at(&mut s, 7, PenPhase::Down, [320., 320.]);
+    for _ in 0..3 { frame(&mut s); }
+    s.renderer_mut().bounds_reply = Some(Ok(bounds));
+    pen_at(&mut s, 8, PenPhase::Move, [330., 330.]);
+    for _ in 0..3 { frame(&mut s); }
+    assert!(s.operation.moving_pixels() && s.renderer_mut().ended.is_empty() && flowing(&s), "a pixel Move starts on the dry layer and leaves the other wash flowing");
+}
+
+#[test]
+fn a_refused_wash_leaves_a_transform_of_another_layer_running() {
+    let (mut s, wet, mut frame) = watercolor_session(false);
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    for (sequence, phase, point) in [(4, PenPhase::Down, [300., 300.]), (5, PenPhase::Move, [350., 350.]), (6, PenPhase::Up, [350., 350.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..3 { frame(&mut s); }
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    for _ in 0..3 { frame(&mut s); }
+    s.renderer_mut().bounds_reply = Some(Ok(layer_core::Rect { min: Point { x: 290., y: 290. }, max: Point { x: 360., y: 360. } }));
+    for _ in 0..3 { frame(&mut s); }
+    assert!(s.operation.transforming(), "the dry layer transforms");
+    s.renderer_mut().wet.unowned.push(wet);
+    for _ in 0..2 { frame(&mut s); }
+    assert!(s.operation.transforming(), "a refusal on the wet layer leaves the other layer's transform running");
+}
+
+#[test]
+fn a_writer_command_ends_only_the_washes_of_the_layers_it_writes() {
+    let (mut s, first, mut frame) = watercolor_session(false);
+    s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+    let second = s.engine.document().working.target.unwrap();
+    for (sequence, phase, point) in [(4, PenPhase::Down, [300., 300.]), (5, PenPhase::Move, [350., 350.]), (6, PenPhase::Up, [350., 350.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..30 { frame(&mut s); }
+    let washes = |s: &UiSession<Recorder>| s.engine.wet_washes().into_iter().map(|(target, _)| target).collect::<Vec<_>>();
+    assert!(washes(&s).contains(&first) && washes(&s).contains(&second) && !s.engine.wet_refresh_pending(), "both layers are wet");
+    s.renderer_mut().ended.clear();
+    invoke(&mut s, CommandId::ClearLayer);
+    for _ in 0..10 { frame(&mut s); }
+    let ended: Vec<_> = s.renderer_mut().ended.iter().map(|(target, _)| *target).collect();
+    assert_eq!(ended, [second], "Clear Layer hands over only the layer it clears");
+    assert!(washes(&s) == [first], "the other layer's wash keeps flowing");
+}
+
+#[test]
+fn an_undo_deferred_behind_a_save_ends_its_wash_when_it_runs() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let checkpoint = s.engine.checkpoint();
+    s.state.requests.clear();
+    invoke(&mut s, CommandId::SaveDocument);
+    invoke(&mut s, CommandId::Undo);
+    for _ in 0..10 { if !s.state.requests.is_empty() { break; } frame(&mut s); }
+    let id = s.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).expect("the save reaches the host").id;
+    s.capture_project_save(id, DocumentLocation { uri: "file:///undo.capy".into(), name: "undo.capy".into() }).unwrap();
+    s.complete_document_request(id, Ok(true)).unwrap();
+    let notice = s.last_notice_id();
+    for _ in 0..10 { if s.engine.checkpoint() != checkpoint { break; } frame(&mut s); }
+    assert!(s.engine.checkpoint() != checkpoint && s.last_notice_id() == notice, "the deferred Undo runs once its handoff is backed");
+    assert!(s.renderer_mut().ended.iter().any(|(ended, _)| *ended == target) && !s.engine.is_wet());
+}
+
+#[test]
+fn a_save_waiting_on_a_wash_when_the_canvas_stops_says_so_in_the_painters_language() {
+    let (mut s, _, _) = watercolor_session(false);
+    s.set_localization(crate::Localizer::shared(crate::UiLanguage::Japanese));
+    s.state.requests.clear();
+    invoke(&mut s, CommandId::SaveDocument);
+    assert!(s.file_boundary_pending(), "the Save waits for the wash capture");
+    s.suspend_renderer().unwrap();
+    let stopped = |s: &UiSession<Recorder>| Some(s.localization().text(crate::MessageId::COMMON_CANVAS_STOPPED).to_string());
+    assert!(!s.file_boundary_pending() && !s.state.document_file.busy && s.state.requests.is_empty(), "the stopped Save ends without reaching the host");
+    assert_eq!(s.state.host_error, stopped(&s));
+    s.set_localization(crate::Localizer::shared(crate::UiLanguage::German));
+    assert_eq!(s.state.host_error, stopped(&s), "the error follows the painter's language");
+    invoke(&mut s, CommandId::SaveDocument);
+    assert!(s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })), "the next Save starts");
+}
+
+#[test]
+fn a_save_whose_capture_a_stopped_worker_failed_first_says_so_in_the_painters_language() {
+    let (mut s, target, _) = watercolor_session(false);
+    s.set_localization(crate::Localizer::shared(crate::UiLanguage::Japanese));
+    s.state.requests.clear();
+    s.renderer_mut().capture_failure = Some("held");
+    let mut now = 1_000_000_000;
+    let mut frame = |s: &mut UiSession<Recorder>| { now += 16_000_000; let _ = s.frame(now, now); };
+    invoke(&mut s, CommandId::SaveDocument);
+    for _ in 0..3 { frame(&mut s); }
+    let data = s.engine.document().target_raster(target).unwrap().try_data().expect("the Save's capture was submitted").unwrap();
+    for tile in data.tiles.values().filter(|tile| tile.try_backing().is_none()) { tile.fail(layer_core::raster::RasterFailure::Stopped("GPU worker stopped before raster capture".into())).unwrap(); }
+    frame(&mut s);
+    let stopped = Some(s.localization().text(crate::MessageId::COMMON_CANVAS_STOPPED).to_string());
+    assert_eq!(s.state.host_error, stopped, "a capture its stopped worker failed says the canvas stopped");
+    s.suspend_renderer().unwrap();
+    assert!(!s.file_boundary_pending() && !s.state.document_file.busy && s.state.requests.is_empty(), "the stopped Save ends without reaching the host");
+    assert_eq!(s.state.host_error, stopped);
+}
+
+#[test]
+fn a_backstop_refusal_tells_the_painter_to_try_again() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    s.renderer_mut().wet.unowned.push(target);
+    frame(&mut s);
+    frame(&mut s);
+    assert_eq!(notice_text(&s), Some(&*s.localization().text(crate::MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE)), "the refused edit asks to be prepared again");
+    assert!(!s.engine.is_wet());
+}
+
+#[test]
+fn quitting_with_a_wet_wash_waits_for_its_closing_capture() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let stroke = s.engine.document().target_raster(target).unwrap().identity();
+    s.state.requests.clear();
+    s.request_session_close().unwrap();
+    assert!(s.capture_waiting() && s.capture_session().is_err(), "the session snapshot waits for the closing capture");
+    for _ in 0..10 { if !s.capture_waiting() { break; } frame(&mut s); }
+    let capture = s.capture_session().expect("the closing capture is complete");
+    let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+    let saved = capture.artwork().artwork.paint.get(paint).unwrap().raster.identity();
+    assert!(saved != stroke && saved == s.engine.document().target_raster(target).unwrap().identity(), "the session snapshot holds the closing capture");
+    s.reset_document_close();
+    assert!(!s.capture_waiting() && s.capture_session().is_ok());
+}
+
+#[test]
+fn a_colour_change_on_a_wet_drawing_ends_the_wash_before_it_prepares_its_candidate() {
+    use crate::{ColorWorkflow, ColorPreparation};
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let stroke = s.engine.document().target_raster(target).unwrap().identity();
+    s.state.requests.clear();
+    invoke(&mut s, CommandId::AssignProfile);
+    for _ in 0..10 { if !s.state.requests.is_empty() { break; } frame(&mut s); }
+    let id = s.state.requests.first().expect("the colour request follows its handoff").id;
+    assert!(!s.engine.is_wet() && s.engine.document().target_raster(target).unwrap().identity() != stroke, "the colour command ended the wash at a capture");
+    let mut workflow = ColorWorkflow::begin(&s, id).unwrap();
+    let ColorPreparation::Edit(change) = workflow.select(Some(layer_color::DocumentColorChange::Assign(layer_core::color::RgbSpace::DisplayP3)), false).unwrap() else { panic!("an edit") };
+    workflow.candidate = Some(layer_color::prepare_document_color(&workflow.original, change, 1024 * 1024, || false).unwrap().document);
+    workflow.comparison_completed().unwrap();
+    assert!(workflow.prepare_commit(&s, false, true).is_ok(), "the candidate prepared after the handoff is current");
+}
+
+#[test]
+fn a_colour_candidate_prepared_before_its_handoff_is_prepared_again() {
+    use crate::{ColorWorkflow, ColorPreparation};
+    let (mut s, target, mut frame) = watercolor_session(false);
+    s.state.requests.clear();
+    s.request_document(DocumentRequest::ChangeColor { operation: crate::DocumentColorOperation::Assign }).unwrap();
+    let id = s.state.requests.first().unwrap().id;
+    let mut workflow = ColorWorkflow::begin(&s, id).unwrap();
+    let ColorPreparation::Edit(change) = workflow.select(Some(layer_color::DocumentColorChange::Assign(layer_core::color::RgbSpace::DisplayP3)), false).unwrap() else { panic!("an edit") };
+    workflow.candidate = Some(layer_color::prepare_document_color(&workflow.original, change, 1024 * 1024, || false).unwrap().document);
+    workflow.comparison_completed().unwrap();
+    let stale = Some(&*s.localization().text(crate::MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE)).map(str::to_owned);
+    assert_eq!(workflow.prepare_commit(&s, false, true).err(), stale, "a candidate from a flowing wash is not adopted");
+    s.engine.request_ending_capture(Some(&[target]), &[]).unwrap();
+    for _ in 0..3 { frame(&mut s); }
+    assert!(!s.engine.is_wet());
+    assert_eq!(workflow.prepare_commit(&s, false, true).err(), stale, "the handoff made the earlier candidate stale");
+}
+
+#[test]
+fn a_held_switch_reports_and_renews_a_failed_parking_capture() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    s.state.requests.clear();
+    let switch = s.hold_document_switch().unwrap();
+    s.engine.document().target_raster(target).unwrap().publish(Err("refused".into())).unwrap();
+    let notice = s.last_notice_id();
+    frame(&mut s);
+    assert!(!s.can_park_document() && s.last_notice_id() != notice, "the switch reports the failed capture");
+    for _ in 0..10 { if s.can_park_document() { break; } frame(&mut s); }
+    assert!(s.can_park_document(), "the held switch renews the capture without the host asking again");
+    drop(switch);
+}
+
+#[test]
+fn a_contact_after_the_closing_capture_leaves_the_quit_snapshot_alone() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    s.state.requests.clear();
+    s.request_session_close().unwrap();
+    for _ in 0..10 { if !s.capture_waiting() { break; } frame(&mut s); }
+    let (checkpoint, closing) = (s.engine.checkpoint(), s.engine.document().target_raster(target).unwrap().identity());
+    for (sequence, phase, point) in [(20, PenPhase::Down, [100., 300.]), (21, PenPhase::Move, [300., 300.]), (22, PenPhase::Up, [300., 300.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..10 { frame(&mut s); }
+    let capture = s.capture_session().unwrap();
+    let SourceTarget::Paint(paint) = target else { panic!("paint target") };
+    assert_eq!((s.engine.checkpoint(), capture.artwork().artwork.paint.get(paint).unwrap().raster.identity()), (checkpoint, closing), "input after the closing boundary does not reach the drawing");
+}
+
+#[test]
+fn quitting_a_wet_session_needs_no_parking_capture() {
+    let (mut s, _, _) = watercolor_session(false);
+    s.state.requests.clear();
+    assert!(!s.can_park_document() && s.can_close_session(), "quitting requests its own closing capture");
+}
+
+#[test]
+fn a_tool_change_during_a_held_fill_tap_cancels_the_tap() {
+    let (mut s, _, mut frame) = watercolor_session(false);
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Visible } }).unwrap();
+    let requests = s.renderer_mut().region_requests.len();
+    pen_at(&mut s, 10, PenPhase::Down, [150., 150.]);
+    layer(&mut s, LayerAction::Tool { tool: LayerCanvasTool::Paint });
+    pen_at(&mut s, 11, PenPhase::Up, [150., 150.]);
+    for _ in 0..10 { frame(&mut s); }
+    assert_eq!(s.renderer_mut().region_requests.len(), requests, "the tap chosen for Fill does not fill after the tool changed");
+}
+
+#[test]
+fn a_fill_that_reads_its_own_layer_refreshes_only_that_layer() {
+    let (mut s, target, mut frame) = watercolor_session(false);
+    let first = s.engine.document().working.occurrence.unwrap();
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    frame(&mut s);
+    let other = s.engine.document().working.target.unwrap();
+    for (sequence, phase, point) in [(30, PenPhase::Down, [100., 300.]), (31, PenPhase::Move, [300., 300.]), (32, PenPhase::Up, [300., 300.])] {
+        pen_at(&mut s, sequence, phase, point);
+        frame(&mut s);
+    }
+    for _ in 0..30 { frame(&mut s); }
+    layer(&mut s, LayerAction::Select { id: crate::occurrence_token(first), mask: false });
+    frame(&mut s);
+    let root = |s: &UiSession<Recorder>, target| s.engine.document().target_raster(target).unwrap().identity();
+    let (own, untouched) = (root(&s, target), root(&s, other));
+    s.layer_action(LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Editing } }).unwrap();
+    let requests = s.renderer_mut().region_requests.len();
+    pen_at(&mut s, 40, PenPhase::Down, [150., 150.]);
+    pen_at(&mut s, 41, PenPhase::Up, [150., 150.]);
+    for _ in 0..10 { if s.renderer_mut().region_requests.len() > requests { break; } frame(&mut s); }
+    assert!(s.renderer_mut().region_requests.len() > requests && root(&s, target) != own, "the fill refreshes the layer it reads");
+    assert_eq!(root(&s, other), untouched, "the fill leaves the other wet layer flowing");
+}
+
+#[test]
+fn a_transform_waiting_for_its_capture_does_not_open_on_another_layer() {
+    let (mut s, _, mut frame) = watercolor_session(false);
+    s.state.requests.clear();
+    let wet = s.engine.document().working.occurrence.unwrap();
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    frame(&mut s);
+    let other = s.engine.document().working.occurrence.unwrap();
+    layer(&mut s, LayerAction::Select { id: crate::occurrence_token(wet), mask: false });
+    frame(&mut s);
+    s.begin_transform().unwrap();
+    assert!(!s.operation.active(), "the transform waits for the wash capture");
+    layer(&mut s, LayerAction::Select { id: crate::occurrence_token(other), mask: false });
+    for _ in 0..10 { frame(&mut s); }
+    assert!(!s.operation.active() && !s.content_bounds.busy(), "the transform chosen for the wet layer does not open on another layer");
 }

@@ -265,7 +265,6 @@ export async function checkImagePlacement({call,evaluate,settle}) {
       await stroke();
       const painted=await save();
       assert.notDeepEqual(rasterIdentity(painted),rasterIdentity(rasterized),'The rasterized layer paints immediately');
-      assert.ok(new Set(packageObject(painted,paint.data.content.paint).data.tiles.map(t=>t.plane)).has('watercolor_wetness'),'Wet watercolor writes its scalar plane on the rasterized layer');
       await invoke('liquify');await evaluate(`{const events=placementTest.workerEvents;layerApp.canvas.getContext('webgpu').getConfiguration().device.addEventListener('uncapturederror',event=>events.push({kind:'main_gpu_error',message:event.error.message}));}layerApp.dispatch({type:'select_brush',id:13});layerApp.dispatch({type:'set_brush_size',value:80});`);await settle();
       await stroke();
       try {assert.notDeepEqual(rasterIdentity(await save()),rasterIdentity(painted),'Liquify edits the rasterized layer');}

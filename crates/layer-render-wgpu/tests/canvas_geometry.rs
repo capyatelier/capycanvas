@@ -403,6 +403,20 @@ fn settled(engine: &mut Engine, time: u64) {
     }
 }
 
+fn undo_after_handoff(engine: &mut Engine, time: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match engine.undo() {
+            Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit")) => {
+                assert!(std::time::Instant::now() < deadline, "Undo hands the wet layer off");
+                std::thread::yield_now();
+                settled(engine, time);
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
 /// A 6000 × 4000 paint layer filled edge to edge, halved by Image Size,
 /// keeps only the tiles of the halved canvas.
 #[test]
@@ -638,8 +652,8 @@ fn halving_resamples_wetness_without_moving_uniform_blocks_across_the_threshold(
         draw_with_brush(&mut engine, &mut input, Point { x: 20., y: 20. }, Point { x: 150., y: 100. }, 4_000_000_000);
         let wet = image(&mut engine, 5_000_000_000);
         assert_ne!(wet.rgba, resampled.rgba, "photo {photo}: wet painting continues on the resampled layer");
-        assert!(engine.undo().unwrap());
-        assert!(engine.undo().unwrap());
+        assert!(undo_after_handoff(&mut engine, 5_050_000_000));
+        assert!(undo_after_handoff(&mut engine, 5_050_000_000));
         image(&mut engine, 5_100_000_000);
         let restored = engine.document().target_raster(engine.document().scene().source_target(layer).unwrap()).unwrap().wait_data().unwrap();
         let stored = before.target_raster(before.scene().source_target(layer).unwrap()).unwrap().wait_data().unwrap();

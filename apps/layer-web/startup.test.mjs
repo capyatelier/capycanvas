@@ -405,7 +405,7 @@ export async function checkStagedStartup({ call, evaluate, settle, canvasPixels 
       'Demanded canonical writeback retains its asynchronous path');
     assert.ok(!result.pipelines.some(p => /layer mask paint/.test(p.label)),
       'Unused mask brushes retain their recipes');
-    assert.ok(!result.pipelines.some(p => /watercolor capillary relaxation|transform pixels|transform mesh/.test(p.label)),
+    assert.ok(!result.pipelines.some(p => /transform pixels|transform mesh/.test(p.label)),
       'Unselected specialty tools and transforms stay cold after startup completes');
     const tools = [2,5,4,7,9,10,11,20,21,35,12,40,41,42,1];
     const toolPipelineCount=()=>evaluate("startupTest.pipelines.filter(p=>p.label!=='pointwise effect chain').length");

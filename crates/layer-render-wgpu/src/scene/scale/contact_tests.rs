@@ -99,9 +99,9 @@ fn a_stroke_on_a_layer_offset_off_the_page_grid_reduces_only_tiles_its_contact_d
 }
 
 #[test]
-fn a_watercolor_update_ending_in_a_batch_off_its_layer_commits_its_pages_before_the_next_update() {
+fn a_wet_stroke_ending_in_a_batch_off_its_layer_keeps_its_pages_when_the_next_preview_arrives() {
     let extent=[1024,1024];let doc=document_at(extent);let target=doc.active_target().unwrap();
-    let style=crate::layer_tests::preset_style(DefaultBrushPreset::WetWatercolor);
+    let style=crate::layer_tests::preset_style(DefaultBrushPreset::WetRound);
     let frame=FramePacket {composite_all:true,..packet(doc.scene(),extent)};
     let [mut r,mut twin]=[renderer(&doc),renderer(&doc)];
     for r in [&mut r,&mut twin] {crate::test_support::submit_settled(r,frame);}
@@ -114,29 +114,11 @@ fn a_watercolor_update_ending_in_a_batch_off_its_layer_commits_its_pages_before_
     crate::test_support::submit_ready(&mut twin,FramePacket {dabs:&dabs,dab_batches:&persistent[..1],time_seconds:0.01,..frame}).unwrap();
     let preview=[batch(layer_render::DabBatchKind::Preview,2)];
     for r in [&mut r,&mut twin] {
-        crate::test_support::submit_ready(r,FramePacket {dabs:&dabs,dab_batches:&preview,time_seconds:0.02,..frame}).expect("the next update commits only the pages it wrote");
+        crate::test_support::submit_ready(r,FramePacket {dabs:&dabs,dab_batches:&preview,time_seconds:0.02,..frame}).expect("the next preview keeps the committed pages");
         crate::test_support::submit_settled(r,FramePacket {time_seconds:0.03,..frame});
     }
     let error=max_error(&display_pixels(&r),&display_pixels(&twin));
-    assert!(error<1e-4,"the update keeps the wash its first batch painted: {error}");
-}
-
-#[test]
-fn watercolor_carried_across_a_level_page_edge_during_contact_matches_a_recomposing_twin() {
-    let extent=[2048,1024];let doc=document_at(extent);let target=doc.active_target().unwrap();
-    let style=crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash);
-    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
-    let [mut r,mut twin]=[renderer(&doc),renderer(&doc)];
-    crate::test_support::submit_settled(&mut r,frame);crate::test_support::submit_settled(&mut twin,frame);
-    assert_eq!(r.scale_display.as_ref().unwrap().plan.level,2);
-    for (step,dab) in dabs(&[940.,980.,1010.,1040.],500.).iter().enumerate() {
-        let batch=layer_render::DabBatch {stroke_start:step==0,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
-        let next=FramePacket {dabs:std::slice::from_ref(dab),dab_batches:std::slice::from_ref(&batch),time_seconds:0.01*(step+1) as f32,..frame};
-        crate::test_support::submit_ready(&mut r,next).unwrap();
-        crate::test_support::submit_ready(&mut twin,FramePacket {composite_all:true,..next}).unwrap();
-        let error=max_error(&display_pixels(&r),&display_pixels(&twin));
-        assert!(error<1e-4,"watercolor contact frame {step} differs from a twin that recomposes every frame by {error}");
-    }
+    assert!(error<1e-4,"the stroke keeps the paint its first batch laid: {error}");
 }
 
 #[test]
@@ -882,7 +864,7 @@ fn a_tile_entering_the_footprint_mid_contact_is_accepted_once() {
 
 #[test]
 fn a_predicted_stroke_crossing_tiles_with_an_undo_mid_stroke_matches_a_twin_without_contact() {
-    for preset in [DefaultBrushPreset::Paintbrush,DefaultBrushPreset::WatercolorWash] {
+    for preset in [DefaultBrushPreset::Paintbrush] {
         let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(preset);
         let original=doc.scene().raster(target).unwrap().clone();
         let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
@@ -1091,45 +1073,13 @@ fn a_wide_stroke_crossing_the_view_edge_composes_in_the_contact_it_begins_at_pen
         each_contact_frame_matches_a_fresh_renderer(&doc,view,1,DefaultBrushPreset::GPen,&dabs,&renderer,1..dabs.len(),visible,|_,_|{}));
 }
 
-#[test]
-fn a_wide_wet_watercolor_stroke_on_a_zoomed_out_photo_reads_only_tiles_its_contact_declared() {
-    use layer_engine::{CanvasEngine,PenEvent,PenPhase,SampleFlags,ViewTransform,input_queue};
-    let (extent,zoom,events)=([9504,6336],0.2,120);
-    let mut doc=document_at(extent);
-    let root=doc.artwork.root;doc.artwork.compositions.get_mut(root).unwrap().blend=layer_core::BlendSpace::Perceptual;
-    let mut view=crate::test_support::view([2200,1440]);
-    view.document_to_surface=[zoom,0.,0.,zoom,1100.-zoom*extent[0] as f32/2.,720.-zoom*extent[1] as f32/2.];
-    let [_,_,_,_,x,y]=view.document_to_surface;
-    let (mut input,consumer)=input_queue(1024);
-    let mut engine=CanvasEngine::new(renderer(&doc),doc,consumer,view,ViewTransform {revision:1,surface_to_document:[1./zoom,0.,0.,1./zoom,-x/zoom,-y/zoom]}).unwrap();
-    engine.set_brush(layer_core::BrushSnapshot {diameter:512.,..layer_core::default_brush(DefaultBrushPreset::WetWatercolor)}).unwrap();
-    let mut clock=1_000_000_000;
-    settle_engine(&mut engine,&mut clock);
-    let mut contact=false;
-    for step in 0..=events {
-        clock+=8_333_333;
-        let angle=step as f32/events as f32*std::f32::consts::TAU;
-        let phase=if step==0 {PenPhase::Down}else if step==events {PenPhase::Up}else {PenPhase::Move};
-        input.push(PenEvent {timestamp_ns:clock,view_revision:1,..crate::test_support::pen(step as u64+1,phase,[1100.+520.*angle.cos(),720.+299.*angle.sin()],SampleFlags::PRIMARY)}).unwrap();
-        let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
-        loop {
-            engine.render_frame_at(clock).expect("a watercolor contact frame reads only tiles its contact declared");
-            engine.backend_mut().wait_idle().unwrap();
-            contact|=engine.backend().scale_display.as_ref().unwrap().contact_id().is_some();
-            if !engine.has_pending_input() {break;}
-            assert!(std::time::Instant::now()<deadline,"frame {step} is consumed");
-            clock+=8_333_333;
-        }
-    }
-    settle_engine(&mut engine,&mut clock);
-    assert!(contact,"the wash enters contact");
-}
 #[derive(PartialEq)]
-enum BrushFamily {DryOrRetouching,Smudge,WetOrWatercolor,Liquify}
+enum BrushFamily {DryOrRetouching,Smudge,Wet,Watercolor,Liquify}
 fn brush_family(preset:DefaultBrushPreset)->BrushFamily {
     use layer_core::BrushExecution as E;
-    match layer_core::default_brush(preset).execution_class() {
-        E::Dry|E::Clone|E::Heal|E::SpotHeal=>BrushFamily::DryOrRetouching,E::Smudge=>BrushFamily::Smudge,E::Wet|E::Watercolor=>BrushFamily::WetOrWatercolor,E::Liquify=>BrushFamily::Liquify,
+    match layer_render::DabStyle::for_brush(&layer_core::default_brush(preset),layer_core::StrokeTool::Brush).execution {
+        E::Dry|E::Clone|E::Heal|E::SpotHeal=>BrushFamily::DryOrRetouching,E::Smudge=>BrushFamily::Smudge,E::Wet=>BrushFamily::Wet,E::Watercolor=>BrushFamily::Watercolor,
+        E::Liquify=>BrushFamily::Liquify,
     }
 }
 fn presets_hold_their_contact_frame_until_pen_up(family:BrushFamily) {
@@ -1169,10 +1119,34 @@ fn dry_and_retouching_presets_hold_their_contact_frame_until_pen_up() {presets_h
 fn smudge_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Smudge);}
 
 #[test]
-fn wet_and_watercolor_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::WetOrWatercolor);}
+fn wet_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Wet);}
 
 #[test]
 fn liquify_presets_hold_their_contact_frame_until_pen_up() {presets_hold_their_contact_frame_until_pen_up(BrushFamily::Liquify);}
+
+#[test]
+fn watercolor_presets_settle_into_the_paint_a_fresh_renderer_shows_through_undo_and_redo() {
+    let presets=layer_core::DefaultBrushPreset::ALL.into_iter().filter(|preset|brush_family(*preset)==BrushFamily::Watercolor).collect::<Vec<_>>();
+    assert!(!presets.is_empty());
+    for preset in presets {
+        let BrushContact {mut engine,mut clock,before,..}=brush_contact(preset);
+        assert!(max_error(&display_pixels(engine.backend()),&before)>0.,"{preset:?} paints a mark");
+        let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
+        while engine.is_wet() {
+            assert!(std::time::Instant::now()<deadline,"{preset:?} settles into stored paint");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            settle_engine(&mut engine,&mut clock);
+        }
+        let error=max_error(&display_pixels(engine.backend()),&fresh_view(engine.document()));
+        assert!(error<1e-4,"{preset:?} after settling differs from a fresh renderer by {error}");
+        for (step,redo) in [("undo",false),("redo",true)] {
+            assert!(if redo {engine.redo().unwrap()}else {engine.undo().unwrap()},"{preset:?} {step}");
+            settle_engine(&mut engine,&mut clock);
+            let error=max_error(&display_pixels(engine.backend()),&fresh_view(engine.document()));
+            assert!(error<1e-4,"{preset:?} after {step} differs from a fresh renderer by {error}");
+        }
+    }
+}
 
 fn fit_liquify_drag(mut observe:impl FnMut(&WgpuRasterizer,usize,&[layer_render::Dab;2],&crate::test_support::PassCounts,&[crate::test_support::Composed])) {
     let extent=[8192,1024];let doc=document_at(extent);let target=primary_target(&doc);
@@ -1249,40 +1223,8 @@ fn a_carried_liquify_cell_beside_its_moving_tip_composes_no_texels_while_the_tip
 }
 
 #[test]
-fn a_predicted_watercolor_wash_leaving_a_settled_tile_matches_a_recomposing_twin_at_every_reduced_level() {
-    let extent=[2048,1024];
-    let doc=layer_core::Document::new(layer_core::authored::PortableId::random(),extent[0],extent[1],layer_core::DocumentNames {paint:"Current ink".into(),paper:"Paper".into()});
-    let target=doc.working.target.unwrap();let style=crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash);
-    let wash=|x:f32|{let mut dab=stroke_dab(x,300.);dab.radii=[70.;2];dab};
-    for (divisor,level) in [(2,1),(4,2)] {
-        let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,divisor);
-        let [mut r,mut twin]=[renderer(&doc),renderer(&doc)];
-        crate::test_support::submit_settled(&mut r,frame);crate::test_support::submit_settled(&mut twin,frame);
-        assert_eq!(r.scale_display.as_ref().unwrap().plan.level,level);
-        let (mut contact,mut x,mut time)=(0,100.,0.);
-        for step in 0..30usize {
-            x=100.+30.*step.saturating_sub(9) as f32;time=0.01*(step+1) as f32;
-            let dabs=[wash(x),wash(x+30.)];
-            if in_contact(&predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,time)) {contact+=1;}
-            predicted_frame(&mut twin,FramePacket {composite_all:true,..frame},target,&style,1,&dabs,step==0,time);
-            let error=max_error(&display_pixels(&r),&display_pixels(&twin));
-            assert!(error<1e-4,"watercolor contact frame {step} at view level {level} differs from a twin that recomposes every frame by {error}");
-        }
-        assert!(contact>=20,"the wash at view level {level} stays in contact: {contact} frames");
-        let dab=wash(x);
-        let end=layer_render::DabBatch {stroke_end:true,..predicted_batches(target,&style,1,&[dab,dab],false)[0].clone()};
-        for (renderer,composite_all) in [(&mut r,false),(&mut twin,true)] {
-            crate::test_support::submit_ready(renderer,FramePacket {dabs:&[dab],dab_batches:std::slice::from_ref(&end),time_seconds:time+0.01,composite_all,..frame}).unwrap();
-            crate::test_support::submit_settled(renderer,FramePacket {time_seconds:time+0.02,..frame});
-        }
-        let error=max_error(&display_pixels(&r),&display_pixels(&twin));
-        assert!(error<1e-4,"the wash at view level {level} after pen-up differs from a twin that recomposed every frame by {error}");
-    }
-}
-
-#[test]
 fn a_contact_frame_decides_the_tiles_its_brush_wrote_from_its_writes_as_a_declaration_would() {
-    for preset in [DefaultBrushPreset::Paintbrush,DefaultBrushPreset::WatercolorWash] {
+    for preset in [DefaultBrushPreset::Paintbrush] {
         let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(preset);
         let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
         let mut r=renderer(&doc);
@@ -1303,60 +1245,6 @@ fn a_contact_frame_decides_the_tiles_its_brush_wrote_from_its_writes_as_a_declar
         }
         assert!(checked>=3,"{preset:?} stays in contact");
     }
-}
-
-#[test]
-fn a_watercolor_contact_frame_reads_each_material_neighbour_once_per_batch() {
-    let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash);
-    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
-    let mut r=renderer(&doc);
-    crate::test_support::submit_settled(&mut r,frame);
-    let xs=[480.,500.,520.,540.,560.,580.];
-    let mut checked=0;
-    for (step,pair) in xs.windows(2).enumerate() {
-        let dabs=[material_dab(pair[0],300.,&style),material_dab(pair[1],300.,&style)];
-        let (counts,reads)=crate::test_support::material_reads(||predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,0.01*(step+1) as f32));
-        if step==0 || !in_contact(&counts) {continue;}
-        assert!(reads.len()>=4,"contact frame {step} reads a material neighbourhood: {}",reads.len());
-        let reread=reads.iter().filter(|(_,count)|**count>1).map(|((coordinate,stage),count)|format!("tile {coordinate:?} {stage:?} x{count}")).collect::<Vec<_>>();
-        assert!(reread.is_empty(),"contact frame {step} reads a material neighbour more than once per batch: {}",reread.join(", "));
-        checked+=1;
-    }
-    assert!(checked>=3,"the wash stays in contact");
-}
-
-#[test]
-fn watercolor_contact_frames_name_read_and_bind_each_transported_tile_once() {
-    let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash);
-    assert!(style.transport.as_ref().is_some_and(|transport|transport.distance>=1. && (transport.wet_flow>0. || transport.dry_flow>0.)),"the wash transports");
-    let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
-    let mut r=renderer(&doc);
-    crate::test_support::submit_settled(&mut r,frame);
-    let xs=[480.,500.,520.,540.,560.,580.];
-    let (mut checked,mut previous,mut repeated_transport)=(0,None,0);
-    for (step,pair) in xs.windows(2).enumerate() {
-        let dabs=[material_dab(pair[0],300.,&style),material_dab(pair[1],300.,&style)];
-        let (((counts,names),regions),reads)=crate::test_support::transport_reads(||crate::test_support::preview_regions(||crate::test_support::preview_names(||predicted_frame(&mut r,frame,target,&style,1,&dabs,step==0,0.01*(step+1) as f32))));
-        if step==0 || !in_contact(&counts) {continue;}
-        let transported=names.iter().filter(|((_,_,_,stage),_)|matches!(stage,crate::scene::PreviewStage::AfterBatch(_))).collect::<Vec<_>>();
-        assert!(!transported.is_empty(),"contact frame {step} names its transported tiles");
-        let repeated=transported.iter().filter(|(_,count)|**count>1).map(|((_,plane,coordinate,_),count)|format!("plane {plane} tile {coordinate:?} x{count}")).collect::<Vec<_>>();
-        assert!(repeated.is_empty(),"contact frame {step} names a transported tile more than once per plane: {}",repeated.join(", "));
-        let derived=regions.iter().filter(|(_,count)|**count>1).map(|((plane,bounds,stage,pass),count)|format!("plane {plane} {bounds:?} {stage:?} {pass:?} x{count}")).collect::<Vec<_>>();
-        assert!(derived.is_empty(),"contact frame {step} derives a preview region name more than once: {}",derived.join(", "));
-        assert!(!reads.is_empty(),"contact frame {step} transports");
-        let reread=reads.iter().filter(|(_,count)|**count>1).map(|((plane,coordinate,batch,transport),count)|format!("plane {plane} tile {coordinate:?} batch {batch} step {transport} x{count}")).collect::<Vec<_>>();
-        assert!(reread.is_empty(),"contact frame {step} reads a transported tile more than once per step: {}",reread.join(", "));
-        let transported=reads.keys().map(|(_,coordinate,batch,transport)|(*coordinate,*batch,*transport)).collect::<std::collections::BTreeSet<_>>();
-        if previous.as_ref()==Some(&transported) {
-            assert_eq!(counts.transport_bind_groups,0,"contact frame {step} transports the tiles of the frame before and binds them again");
-            repeated_transport+=1;
-        }
-        previous=Some(transported);
-        checked+=1;
-    }
-    assert!(checked>=3,"the wash stays in contact");
-    assert!(repeated_transport>=1,"the wash transports the same tiles on consecutive contact frames");
 }
 
 #[test]
@@ -2160,13 +2048,6 @@ fn every_patched_frame_equals_a_whole_frame_bit_for_bit_for_each_layer_setup() {
 }
 
 #[test]
-fn a_write_without_a_usable_record_composes_whole_cells_and_the_same_pixels() {
-    use DefaultBrushPreset::*;
-    let plain=stroked_over_a_layer([768,512],true);
-    stays_whole([Stroked::new("a watercolor wash",&plain,WatercolorWash,0),Stroked::new("a watercolor wash under a tip",&plain,WatercolorWash,1)]);
-}
-
-#[test]
 fn a_cell_drawn_by_more_than_whole_cell_draws_composes_whole_cells_and_the_same_pixels() {
     use DefaultBrushPreset::Pencil;
     let plain=stroked_over_a_layer([768,512],true);
@@ -2509,7 +2390,6 @@ fn writers()->Vec<(&'static str,layer_render::DabStyle,usize)> {
 #[test]
 fn below_full_size_every_patched_frame_equals_whole_cells_for_each_kind_of_brush_write() {
     for zoom in ZOOMS {for (brush,style,tips) in writers() {Zoomed::new("a photo layer",brush,style,tips,zoom).patches();}}
-    for zoom in ZOOMS {Zoomed::new("a photo layer","a watercolor wash",crate::layer_tests::preset_style(DefaultBrushPreset::WatercolorWash),0,zoom).stays_whole();}
 }
 
 const RETRACE:[(f32,f32);12]=[(492.,498.),(498.,504.),(504.,510.),(510.,516.),(516.,522.),(522.,528.),(516.,510.),(510.,504.),(504.,498.),(498.,492.),(492.,486.),(486.,480.)];
@@ -2644,12 +2524,12 @@ fn below_full_size_a_stroke_on_the_part_of_an_offset_layer_outside_the_canvas_co
 fn every_preset(zoom:f32) {
     for preset in DefaultBrushPreset::ALL {
         let brush=layer_core::default_brush(preset);
-        let style=if brush.execution.retouches() {retouching(preset)}else {crate::layer_tests::preset_style(preset)};
-        use layer_core::BrushExecution::{Liquify,Watercolor};
-        let class=brush.execution_class();
-        let redrawn=Zoomed {diameter:30.,frames:6,redraws:class!=Watercolor,
-            ..Zoomed::new("a photo layer",&format!("{preset:?} ({class:?})"),style,usize::from(!matches!(class,Liquify|Watercolor)),zoom)}.redrawn();
-        let whole=class==Watercolor || redrawn.texels.iter().all(|[_,whole]|*whole==0);
+        let class=layer_render::DabStyle::for_brush(&brush,layer_core::StrokeTool::Brush).execution;
+        if class==layer_core::BrushExecution::Watercolor {continue;}
+        let style=if brush.execution.retouches() {retouching(preset)}else {layer_render::DabStyle {execution:class,..crate::layer_tests::preset_style(preset)}};
+        let redrawn=Zoomed {diameter:30.,frames:6,
+            ..Zoomed::new("a photo layer",&format!("{preset:?} ({class:?})"),style,usize::from(class!=layer_core::BrushExecution::Liquify),zoom)}.redrawn();
+        let whole=redrawn.texels.iter().all(|[_,whole]|*whole==0);
         assert_eq!(redrawn.patched()==0,whole,"{}: {:?}",redrawn.case,redrawn.texels);
     }
 }
@@ -2739,15 +2619,14 @@ struct Wash {
     events:u64,
 }
 #[derive(Clone,Copy,Debug)]
-struct Sample {clock:u64,dabs:u64,composed:u64,contact:Option<u64>}
-struct Washed {samples:Vec<[u64;3]>,lifted:Vec<[u32;4]>,settled:Vec<[u32;4]>,exported:Vec<u8>}
+struct Sample {dabs:u64,composed:u64,contact:Option<u64>}
 impl Wash {
     const TICK:u64=16_666_667;
     const ROW:f32=1400.;
     const NEIGHBOURS:[[u32;2];2]=[[8,3],[8,7]];
     fn path()->Vec<f32> {(0..=16).map(|step|1100.+100.*step as f32).collect()}
     fn new(preset:DefaultBrushPreset,gated:&[[u32;2]],offset:[i64;2])->(Self,Vec<crate::test_support::GatedStore>) {
-        use layer_engine::{CanvasEngine,InstantFeedbackConfig,PenPhase,ViewTransform,input_queue};
+        use layer_engine::{CanvasEngine,InstantFeedbackConfig,ViewTransform,input_queue};
         let (extent,zoom)=([4000,3000],0.25);
         let mut doc=document_at(extent);
         occurrence_mut(&mut doc,0).offset=offset;reindex(&mut doc);
@@ -2758,16 +2637,10 @@ impl Wash {
         let (input,consumer)=input_queue(64);
         let mut engine=CanvasEngine::new(renderer(&doc),doc,consumer,view,ViewTransform {revision:1,surface_to_document:[1./zoom,0.,0.,1./zoom,-x/zoom,-y/zoom]}).unwrap();
         let brush=layer_core::BrushSnapshot {diameter:30.,..layer_core::default_brush(preset)};
-        let watercolor=brush.execution_class()==layer_core::BrushExecution::Watercolor;
         engine.set_brush(brush).unwrap();
         engine.set_instant_feedback(InstantFeedbackConfig {use_platform_prediction:false,..Default::default()}).unwrap();
         let mut wash=Self {engine,input,view,photo,gated:Vec::new(),clock:1_000_000_000,events:0};
         settle_engine(&mut wash.engine,&mut wash.clock);
-        if watercolor {
-            for step in 0..=3 {wash.pen(if step==0 {PenPhase::Down}else {PenPhase::Move},[1100.+60.*step as f32,2180.]);}
-            wash.pen(PenPhase::Up,[1280.,2180.]);
-            settle_engine(&mut wash.engine,&mut wash.clock);
-        }
         let stores=gated.iter().map(|tile| {
             let mut stored=(*wash.photo).clone();stored.tiles.retain(|coordinate,_|coordinate==tile);
             crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([&stored]),false)
@@ -2781,27 +2654,11 @@ impl Wash {
         wash.clock=600_000_000_000;
         (wash,stores)
     }
-    fn fill_speculative_decodes(&mut self)->crate::test_support::GatedStore {
-        let filler=rgba8_source([8*PAGE_SIZE,4*PAGE_SIZE],|x,y|[x as u8,y as u8,7,255]);
-        let store=crate::test_support::GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([filler.as_ref()]),false);
-        let r=self.engine.backend_mut();
-        let admitted=page_coordinates(PixelRect::full(filler.extent)).take_while(|tile|
-            r.request_exact_image_decode(filler.tiles[tile].resource_id(),filler.clone(),*tile,Class::Prefetch).unwrap()).count();
-        assert!((1..32).contains(&admitted),"the speculative decode bound admits some requests and refuses the next: {admitted}");
-        self.gated.extend(page_coordinates(PixelRect::full(filler.extent)).take(admitted).map(|tile|(filler.clone(),tile)));
-        store
-    }
     fn release(&mut self,stores:&[crate::test_support::GatedStore]) {
         for store in stores {store.gate.release();}
         self.gated.clear();
     }
     fn awaits(&self,tile:[u32;2])->Option<Class> {self.engine.backend().moving_decode.as_ref().and_then(|(_,queue)|queue.awaits_image(&self.photo,tile))}
-    fn tiles(&self,held:impl Fn(&crate::scene::sources::DecodedTiles,[u32;2])->bool)->Vec<[u32;2]> {
-        let cache=self.engine.backend().source_tiles.borrow();
-        page_coordinates(PixelRect::full(self.photo.extent)).filter(|tile|held(&cache,*tile)).collect()
-    }
-    fn leased(&self)->Vec<[u32;2]> {self.tiles(|cache,tile|cache.leases_image(&self.photo,tile)==Some(true))}
-    fn resident(&self)->Vec<[u32;2]> {self.tiles(|cache,tile|cache.resident_format(&self.photo,tile).is_some())}
     fn arrive(&mut self) {
         let (r,gated)=(self.engine.backend_mut(),&self.gated);
         crate::test_support::wait_until("the requested decodes arrive",|| {
@@ -2826,7 +2683,7 @@ impl Wash {
             if phase==PenPhase::Up {self.clock+=Self::TICK;}
         }
         let r=self.engine.backend();
-        Sample {clock:self.clock,dabs:r.metrics.dabs-dabs,composed:crate::test_support::PassCounts::snapshot().delta(counts).composed_texels,contact:r.scale_display.as_ref().unwrap().contact_id()}
+        Sample {dabs:r.metrics.dabs-dabs,composed:crate::test_support::PassCounts::snapshot().delta(counts).composed_texels,contact:r.scale_display.as_ref().unwrap().contact_id()}
     }
     fn stroke(&mut self,path:&[f32],mut after:impl FnMut(&mut Self,usize,Sample))->Vec<Sample> {
         path.iter().enumerate().map(|(step,x)| {
@@ -2836,76 +2693,12 @@ impl Wash {
             sample
         }).collect()
     }
-    fn lift(mut self,path:&[f32],samples:&[Sample])->Washed {
+    fn lift(mut self,path:&[f32]) {
         self.pen(layer_engine::PenPhase::Up,[*path.last().unwrap(),Self::ROW]);
-        let lifted=bits(self.engine.backend());
         settle_engine(&mut self.engine,&mut self.clock);
-        let settled=bits(self.engine.backend());
-        let exported=self.engine.backend_mut().readback_srgb_rgba8().unwrap();
-        Washed {samples:samples.iter().map(|sample|[sample.clock-samples[0].clock,sample.dabs,sample.composed]).collect(),lifted,settled,exported}
     }
 }
 fn in_one_contact(samples:&[Sample])->bool {samples[1].contact.is_some() && samples[1..].iter().all(|sample|sample.contact==samples[1].contact)}
-
-fn a_watercolor_stroke_asks_for_the_stored_neighbours_of_its_next_tiles_one_move_before_it_reads_them(preset:DefaultBrushPreset) {
-    let path=Wash::path();
-    let (mut wash,_)=Wash::new(preset,&[],[0;2]);
-    let samples=wash.stroke(&path,|_,_,_|{});
-    assert!(in_one_contact(&samples) && samples[1..].iter().all(|sample|sample.dabs>0 && sample.composed>0),"{preset:?}: every Move of a stroke over cold photo tiles composes in its contact: {samples:?}");
-    let control=wash.lift(&path,&samples);
-
-    let (mut wash,stores)=Wash::new(preset,&Wash::NEIGHBOURS,[0;2]);
-    let fill=wash.fill_speculative_decodes();
-    let (mut read,mut held)=(None,Vec::new());
-    let samples=wash.stroke(&path,|wash,step,sample| {
-        let awaited=Wash::NEIGHBOURS.map(|tile|wash.awaits(tile));
-        if read.is_none() && awaited.iter().any(Option::is_some) {
-            read=Some((step,awaited,sample));held=wash.leased();
-            wash.release(&stores);fill.gate.release();
-        } else if read.is_some_and(|(read,..)|step==read+1) {
-            let leased=wash.leased();
-            assert!(held.iter().all(|tile|leased.contains(tile)),"{preset:?}: the contact keeps the tiles it leased across the held Move: {held:?} then {leased:?}");
-        }
-    });
-    let (read,awaited,waited)=read.unwrap_or_else(||panic!("{preset:?}: the stroke reads its far neighbours"));
-    assert_eq!(awaited,[Some(Class::Visible);2],"{preset:?}: with the speculative decode bound full, Move {read} asks for the tiles as it reads them");
-    assert!(waited.dabs>0 && waited.composed==0,"{preset:?}: Move {read} paints and holds its picture for the tiles: {waited:?}");
-    assert!(in_one_contact(&samples) && samples[read+1].composed>0,"{preset:?}: the contact composes again on the Move after the tiles arrive: {samples:?}");
-    let starved=wash.lift(&path,&samples);
-    assert!(starved.samples.iter().zip(&control.samples).all(|(starved,control)|starved[..2]==control[..2]),"{preset:?}: a held Move accepts the same dabs on the same clock");
-    assert!(starved.settled==control.settled && starved.exported==control.exported,"{preset:?}: a stroke that held a Move settles and exports the same picture");
-
-    let (mut wash,stores)=Wash::new(preset,&Wash::NEIGHBOURS,[0;2]);
-    let mut asked=None;
-    let samples=wash.stroke(&path,|wash,step,_| {
-        let awaited=Wash::NEIGHBOURS.map(|tile|wash.awaits(tile));
-        if asked.is_none() && awaited.iter().any(Option::is_some) {asked=Some((step,awaited));wash.release(&stores);}
-    });
-    assert_eq!(asked,Some((read-1,[Some(Class::Prefetch);2])),"{preset:?}: the Move before Move {read} asks for the tiles Move {read} reads");
-    let ahead=wash.lift(&path,&samples);
-    assert_eq!(ahead.samples,control.samples,"{preset:?}: every Move accepts the same dabs on the same clock and composes the same texels");
-    assert!(ahead.lifted==control.lifted,"{preset:?}: the picture at pen-up is the control's");
-    assert!(ahead.settled==control.settled && ahead.exported==control.exported,"{preset:?}: the settled and exported pictures are the control's");
-}
-
-#[test]
-fn a_wet_watercolor_stroke_asks_for_the_stored_neighbours_of_its_next_tiles_one_move_before_it_reads_them() {
-    a_watercolor_stroke_asks_for_the_stored_neighbours_of_its_next_tiles_one_move_before_it_reads_them(DefaultBrushPreset::WetWatercolor);
-}
-
-#[test]
-fn a_watercolor_wash_stroke_asks_for_the_stored_neighbours_of_its_next_tiles_one_move_before_it_reads_them() {
-    a_watercolor_stroke_asks_for_the_stored_neighbours_of_its_next_tiles_one_move_before_it_reads_them(DefaultBrushPreset::WatercolorWash);
-}
-
-#[test]
-fn a_watercolor_stroke_on_a_layer_off_the_page_grid_composes_on_every_move_over_cold_photo_tiles() {
-    let path=Wash::path();
-    let (mut wash,_)=Wash::new(DefaultBrushPreset::WetWatercolor,&[],[5,7]);
-    let samples=wash.stroke(&path,|_,_,_|{});
-    assert!(samples[1..].iter().all(|sample|sample.dabs>0 && sample.composed>0),"every Move paints and composes: {samples:?}");
-    wash.lift(&path,&samples);
-}
 
 #[test]
 fn a_pencil_stroke_asks_ahead_only_for_the_stored_tiles_under_its_next_dabs() {
@@ -2917,32 +2710,7 @@ fn a_pencil_stroke_asks_ahead_only_for_the_stored_tiles_under_its_next_dabs() {
     assert!(!asked.is_empty() && asked.iter().all(|tile|tile[1]==(Wash::ROW as u32)/PAGE_SIZE),"a Pencil asks ahead for tiles in the row it draws on: {asked:?}");
     assert!(stores.iter().all(|store|store.gate.reads.load(std::sync::atomic::Ordering::Acquire)==0),"no read reaches the tiles two rows from the stroke");
     wash.release(&stores);
-    wash.lift(&path,&samples);
-}
-
-#[test]
-fn a_watercolor_stroke_that_turns_back_leaves_the_tiles_it_asked_for_and_never_read_unleased() {
-    let preset=DefaultBrushPreset::WetWatercolor;
-    let path:Vec<f32>=Wash::path()[..=8].iter().copied().chain([1800.,1700.,1600.,1500.]).collect();
-    let (mut wash,_)=Wash::new(preset,&[],[0;2]);
-    let samples=wash.stroke(&path,|_,_,_|{});
-    let control=wash.lift(&path,&samples);
-
-    let (mut wash,_)=Wash::new(preset,&[],[0;2]);
-    let mut asked=Vec::new();
-    let samples=wash.stroke(&path,|wash,step,_|if step==8 {asked=page_coordinates(PixelRect::full(wash.photo.extent)).filter(|tile|wash.awaits(*tile)==Some(Class::Prefetch)).collect();});
-    assert!(in_one_contact(&samples) && samples[1..].iter().all(|sample|sample.composed>0),"every Move composes in its contact: {samples:?}");
-    let (leased,resident)=(wash.leased(),wash.resident());
-    let spare:Vec<_>=asked.iter().copied().filter(|tile|!leased.contains(tile)).collect();
-    assert!(!spare.is_empty() && spare.iter().all(|tile|resident.contains(tile)),"the Move before the turn asked for tiles ahead that the stroke never read: asked {asked:?}, leased {leased:?}, resident {resident:?}");
-    let r=wash.engine.backend_mut();
-    r.source_tiles.borrow().release_ready();r.source_tiles.borrow_mut().retire_evicted();
-    let kept=wash.resident();
-    assert!(spare.iter().all(|tile|!kept.contains(tile)),"releasing unleased decoded tiles takes the tiles never read: {spare:?} of {kept:?}");
-    assert!(wash.leased()==leased && resident.iter().filter(|tile|leased.contains(*tile)).all(|tile|kept.contains(tile)),"and none the contact leases: {leased:?} of {kept:?}");
-    let turned=wash.lift(&path,&samples);
-    assert_eq!(turned.samples,control.samples,"every Move accepts the same dabs on the same clock and composes the same texels");
-    assert!(turned.settled==control.settled && turned.exported==control.exported,"the settled and exported pictures are the control's");
+    wash.lift(&path);
 }
 
 #[test]

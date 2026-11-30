@@ -153,21 +153,14 @@ impl WgpuRasterizer {
         self.preview_pages.iter().find(|p| p.coordinate == coordinate)
     }
 
-    pub(super) fn preview_wetness_page(&self, target: SourceTarget, coordinate: [u32; 2]) -> Option<&WatercolorWetnessPage> {
-        if self.preview_layer_id != Some(target) || self.preview_damage.intersect(page_rect(coordinate)).is_empty() {return None;}
-        self.preview_watercolor_wetness_pages.iter().find(|page| page.coordinate == coordinate && page.derived.is_some())
-    }
-
     pub(super) fn preview_input_tiles(&self, target: SourceTarget) -> std::collections::BTreeSet<[u32; 2]> {
         if self.preview_layer_id != Some(target) {return Default::default();}
-        self.preview_pages.iter().map(|page| page.coordinate).filter(|c| self.preview_page(*c).is_some())
-            .chain(self.preview_watercolor_wetness_pages.iter().map(|page| page.coordinate).filter(|c| self.preview_wetness_page(target, *c).is_some()))
-            .collect()
+        self.preview_pages.iter().map(|page| page.coordinate).filter(|c| self.preview_page(*c).is_some()).collect()
     }
 
     pub(super) fn accept_raw_neighborhood<const N:usize>(
         &mut self,layer:SourceTarget,coordinate:[u32;2],offsets:[Option<[i32;2]>;N],
-        preview:Option<(scene::PreviewStage,Option<(scene::PreviewPass,u32)>)>,expected:Option<&raster::contents::Versions>,
+        preview:Option<scene::PreviewStage>,expected:Option<&raster::contents::Versions>,
         encoder:&mut crate::submission::CommandEncoder,
     )->Result<scene::sources::AcceptedInputs,GpuRasterError> {
         assert!(N<=SOURCE_SLOTS);
@@ -196,14 +189,13 @@ impl WgpuRasterizer {
 
     pub(super) fn brush_layer_neighborhood<const N:usize>(
         &mut self,inputs:&mut scene::sources::AcceptedInputs,layer:SourceTarget,coordinate:[u32;2],offsets:[Option<[i32;2]>;N],
-        preview:Option<(scene::PreviewStage,Option<(scene::PreviewPass,u32)>)>,captured:Option<&mut Vec<resident::Input>>,encoder:&mut crate::submission::CommandEncoder,
+        preview:Option<scene::PreviewStage>,captured:Option<&mut Vec<resident::Input>>,encoder:&mut crate::submission::CommandEncoder,
     )->Result<[Option<Sampled<wgpu::TextureView>>;N],GpuRasterError> {
         let read=std::cell::RefCell::new(Vec::new());
         let views=self.layer_neighborhood(inputs,layer,coordinate,offsets,captured,encoder,|inputs,r,layer,at,receipt| {
             if let Some(tile)=r.material_reads.as_ref().and_then(|reads|reads.get(&(layer,at,preview))) {
                 return Ok([tile.clone().map(|(tile,complete)|SourceRead::resident(tile,complete)),None]);
             }
-            #[cfg(test)] crate::test_support::record_material_read((at,preview.map(|(stage,_)|stage)));
             let choices=inputs.brush_color(r,layer,at,preview,receipt)?;
             if r.material_reads.is_some() && let [base,None]=&choices && base.as_ref().is_none_or(|base|base.pending.is_empty() && base.assembly.is_none()) {
                 read.borrow_mut().push(((layer,at,preview),base.as_ref().map(|base|(base.tile.clone(),base.complete))));
@@ -211,15 +203,6 @@ impl WgpuRasterizer {
             Ok(choices)
         })?;
         if let Some(reads)=self.material_reads.as_mut() {reads.extend(read.into_inner());}
-        Ok(views)
-    }
-
-    pub(super) fn brush_layer_tiles(
-        &mut self,inputs:&mut scene::sources::AcceptedInputs,layer:SourceTarget,tiles:&[[u32;2]],
-        preview:impl Fn([u32;2])->Option<(scene::PreviewStage,Option<(scene::PreviewPass,u32)>)>,encoder:&mut crate::submission::CommandEncoder,
-    )->Result<Vec<Option<Sampled<wgpu::TextureView>>>,GpuRasterError> {
-        let mut views=vec![None;tiles.len()];
-        self.layer_tiles(inputs,layer,tiles.iter().copied().enumerate(),&mut views,None,encoder,|inputs,r,layer,at,receipt|inputs.brush_color(r,layer,at,preview(at),receipt))?;
         Ok(views)
     }
 

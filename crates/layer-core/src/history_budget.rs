@@ -102,6 +102,12 @@ impl<'a> Accounting<'a> {
         result
     }
 
+    pub(crate) fn hold<'r>(&mut self, rasters: impl IntoIterator<Item = &'r raster::RasterRevision>) {
+        let mut held = RootInventory::default();
+        held.rasters.extend(rasters);
+        self.charge_inventory(held, &[]);
+    }
+
     pub fn charge(&mut self, entry: &HistoryEntry) -> usize {
         let mut inventory = RootInventory::default(); entry.edit.roots(&mut inventory);
         entry.metadata_bytes.saturating_add(self.charge_inventory(inventory, &entry.vectors))

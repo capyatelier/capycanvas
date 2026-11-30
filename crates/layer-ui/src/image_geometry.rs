@@ -44,6 +44,7 @@ struct ContentJob {
     roots: Vec<OccurrenceHandle>,
     request: ContentBoundsRequest,
     submitted: bool,
+    captured: bool,
 }
 
 struct PixelBake {
@@ -73,9 +74,10 @@ pub(super) struct ContentBounds {
     bake: Option<PixelBake>,
     remap: Option<CanvasRemap>,
     pub(super) moving: Option<PendingMove>,
+    wet: Option<(ContentUse, layer_engine::WetCapture, Option<SourceTarget>)>,
 }
 impl ContentBounds {
-    pub(super) fn busy(&self) -> bool { self.job.is_some() || self.baking() }
+    pub(super) fn busy(&self) -> bool { self.job.is_some() || self.wet.is_some() || self.baking() }
     pub(super) fn baking(&self) -> bool { self.bake.is_some() || self.remap.is_some() }
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({
@@ -259,6 +261,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_auto_levels();self.yield_histogram();
         self.require_content_idle(purpose)?;
         refused(self.content_bounds_refusal(purpose))?;
+        let target = self.transform_target();
+        let writes: Vec<_> = target.into_iter().chain(self.bounds_targets()).collect();
+        if matches!(purpose, ContentUse::Transform | ContentUse::Move) && let Some(capture) = self.handoff_for(Some(&writes), &[])? {
+            self.content_bounds.wet = Some((purpose, capture, target));
+            return Ok(());
+        }
         let doc = self.engine.document();
         let primary = self.bounds_targets().first().copied().or(doc.active_target());
         let mut request = self.content_request(purpose.scope(primary)?);
@@ -279,7 +287,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         self.engine.backend_mut().cancel_content_bounds();
-        self.content_bounds.job = Some(ContentJob { purpose, revision, target, roots, request, submitted: false });
+        self.content_bounds.job = Some(ContentJob { purpose, revision, target, roots, request, submitted: false, captured: self.wet_waits.captured });
         self.submit_content_bounds()
     }
 
@@ -308,7 +316,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn bounds_targets(&self) -> Vec<SourceTarget> {
+    pub(super) fn bounds_targets(&self) -> Vec<SourceTarget> {
         let doc = self.engine.document();
         if self.layer_transforming() {
             return doc.layer_move_targets(&self.transform_roots()).unwrap_or_default().into_iter()
@@ -408,7 +416,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.pending_tool_drawer = None;
         self.content_bounds.moving = None;
         let job = self.content_bounds.job.take();
-        let bake = self.content_bounds.bake.take().is_some() | self.content_bounds.remap.take().is_some();
+        let wet = self.content_bounds.wet.take().map(|(_, capture, _)| self.engine.cancel_wet_capture(capture)).is_some();
+        let bake = self.content_bounds.bake.take().is_some() | self.content_bounds.remap.take().is_some() | wet;
         if job.is_none() && !bake { return false; }
         self.engine.backend_mut().cancel_content_bounds();
         bake || job.is_some_and(|job| !matches!(job.purpose, ContentUse::PrepareSnap(_)))
@@ -464,6 +473,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn poll_content_bounds(&mut self) -> u32 {
         if self.content_bounds.remap.is_some() { return self.poll_canvas_remap(); }
         if self.content_bounds.baking() { return self.poll_transform_pixels(); }
+        if let Some((purpose, capture, target)) = self.content_bounds.wet {
+            if self.engine.wet_capture(capture).is_none() { return 0; }
+            self.content_bounds.wet = None;
+            if self.transform_target() != target {
+                self.engine.cancel_wet_capture(capture);
+                self.content_bounds.moving = None;
+            } else if let Err(message) = self.with_wet_capture(capture, |session| session.request_content_bounds(purpose)) {
+                self.content_bounds.moving = None;
+                self.notify(message);
+            }
+            return regions::DOCUMENT | regions::BRUSH | regions::COMMANDS | regions::HOST;
+        }
         self.content_bounds.cache.discard_changed(self.engine.document());
         let Some(job) = &self.content_bounds.job else { return 0 };
         let roots = if job.roots.is_empty() { Vec::new() } else { self.transform_roots() };
@@ -495,6 +516,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(job.purpose, ContentUse::PrepareSnap(_)) && !cancelled && result.is_err() {
             self.content_bounds.cache.insert(job.request.clone(), Rect::EMPTY);
         }
+        let captured = std::mem::replace(&mut self.wet_waits.captured, job.captured);
         let outcome = result.and_then(|bounds| {
             refused(self.content_bounds_refusal(job.purpose))?;
             self.require_content_idle(job.purpose)?;
@@ -502,6 +524,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.content_bounds.cache.insert(job.request, bounds);
             if paired { self.request_content_bounds(job.purpose) } else { self.use_content_bounds(job.purpose, bounds) }
         });
+        self.wet_waits.captured = captured;
         if let Err(message) = outcome {
             self.content_bounds.moving = None;
             if !matches!(job.purpose, ContentUse::PrepareMove | ContentUse::PrepareSnap(_)) { self.notify(message); }

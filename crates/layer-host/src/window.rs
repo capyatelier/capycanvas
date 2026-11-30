@@ -217,7 +217,7 @@ struct CloseDocumentFence {
 impl CloseDocumentFence {
     fn capture(session: &UiSession<Renderer>) -> Self {
         let document = session.engine().document();
-        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,last_export} = session.session_stamp().state;
+        let layer_ui::SessionDocumentState {camera:_,location,unsaved_name,saved_checkpoint,unpublished,recovered,destination,last_export,saved_rasters:_} = session.session_stamp().state;
         Self {owner:document.owner,artwork:document.artwork.id,epoch:session.state().document_file.epoch,
             revision:document.revision,working:document.working.generation,checkpoint:session.engine().checkpoint(),
             saved_checkpoint,unpublished,location,unsaved_name,recovered,destination,last_export}
