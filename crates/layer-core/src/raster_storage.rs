@@ -171,6 +171,9 @@ pub struct RetainedTiles {
     pub(crate) authored_metadata: usize,
 }
 pub const CONTENT_TREE_METADATA: u8 = 5;
+pub(crate) const READ_TILE_CAPACITY: usize = 3584;
+#[cfg(test)]
+std::thread_local! {pub(crate) static RESIDENT_READS: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};}
 impl Editor {
     pub fn retained_images(&self) -> Vec<crate::Image> {
         let mut roots=crate::RootInventory::default();roots.document(&self.document);
@@ -350,16 +353,23 @@ impl RetainedTiles {
             owners.entry(key).and_modify(|(bytes,authored)|{*bytes=(*bytes).max(size);*authored|=current;}).or_insert((size,current));
         }
         let blob=|owners:&mut std::collections::HashMap<(u8,u64),(usize,bool)>,blob:&Arc<TileBlob>,current|{
+            #[cfg(test)] RESIDENT_READS.with(|reads|reads.set(reads.get()+1));
             let (identity,size)=blob.compressed.resident_owner();charge(owners,(0,identity as u64),size,current);
             if let Some((identity,size))=blob.compressed.backing_owner() {charge(owners,(1,identity),size,current);}
         };
         for source in &self.sources {blob(owners,source,self.authored_sources.contains(&source.owner_identity()));}
+        let mut read=std::collections::HashMap::<u64,bool,crate::authored::vector::IdBuild>::with_capacity_and_hasher(READ_TILE_CAPACITY,Default::default());
         for raster in &self.rasters {
             let current=self.authored_rasters.contains(&raster.identity());
             match raster.try_data() {
                 Some(Ok(data))=>{for (identity,bytes) in data.tiles.metadata_owners() {charge(owners,(CONTENT_TREE_METADATA,identity),bytes,current);}
                     let mut pending=0usize;for tile in data.tiles.values() {
-                    if let Some(Ok(backing))=tile.try_backing() {blob(owners,&backing,current);}
+                    if read.get(&tile.identity()).is_some_and(|&authored|authored || !current) {continue;}
+                    if let Some(Ok(backing))=tile.try_backing() {
+                        blob(owners,&backing,current);
+                        if let Some(authored)=read.get_mut(&tile.identity()) {*authored|=current;}
+                        else if read.len()<READ_TILE_CAPACITY {read.insert(tile.identity(),current);}
+                    }
                     else {pending=pending.saturating_add(crate::raster::MAX_COMPRESSED_TILE_BYTES);}
                 }charge(owners,(3,raster.identity()),pending,current);},
                 None=>charge(owners,(4,raster.identity()),raster.pending_bytes(),current),Some(Err(_))=>(),
@@ -493,6 +503,33 @@ pub(crate) mod tests {
             .into(),
             ..Default::default()
         })
+    }
+    #[test]
+    fn resident_owners_reads_each_published_tile_once() {
+        let mut editor = Editor::new(Document::new(crate::PortableId::random(), 1024, 1024, crate::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+        let target = editor.document().working.target.unwrap();
+        let key = |index: u32| TileKey { plane: RasterPlane::Color, coordinate: [index % 4, index / 4] };
+        let mut data = RasterData { tiles: (0..16).map(|index| (key(index), RasterTile::backed_shared(blob(index as u8)))).collect(), ..Default::default() };
+        editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(data.clone()) }).unwrap();
+        for commit in 0..64u32 {
+            data.tiles.insert(key(commit % 16), RasterTile::backed_shared(blob(100 + commit as u8)));
+            editor.perform(Edit::SetRaster { target, revision: RasterRevision::backed(data.clone()) }).unwrap();
+        }
+        let retained = editor.retained_tiles();
+        let distinct = retained.blobs().unwrap();
+        assert_eq!(distinct.len(), 80);
+        RESIDENT_READS.with(|reads| reads.set(0));
+        let mut owners = std::collections::HashMap::new();
+        retained.resident_owners(&mut owners);
+        assert_eq!(RESIDENT_READS.with(std::cell::Cell::get), 80, "each published tile is read once, not once per revision");
+        assert_eq!(retained.resident_bytes(), distinct.iter().map(|blob| blob.resident_bytes()).sum::<usize>());
+        let current = editor.document().target_raster(target).unwrap().wait_data().unwrap();
+        let authored: usize = owners.iter().filter(|((kind, _), (_, authored))| *kind == 0 && *authored).map(|(_, (bytes, _))| *bytes).sum();
+        assert_eq!(authored, current.tiles.values().map(|tile| tile.wait_backing().unwrap().resident_bytes()).sum::<usize>());
+        let reversed = RetainedTiles { rasters: retained.rasters.iter().rev().cloned().collect(), ..retained.clone() };
+        let mut backwards = std::collections::HashMap::new();
+        reversed.resident_owners(&mut backwards);
+        assert_eq!(backwards, owners, "a tile reached through history before its authored revision is still authored");
     }
     #[test]
     fn nonblocking_parking_waits_for_redo_only_captures_and_reports_failure() {

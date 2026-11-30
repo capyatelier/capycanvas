@@ -570,3 +570,88 @@ fn captures_sharing_an_inventory_charge_its_metadata_once() {
     editor.document().memory.owner.refresh();
     assert!(document_rows(&memory)[0]<both[0]);
 }
+
+fn release_one_of_two_stale_snapshots(revision:crate::raster::RasterRevision,settle:impl FnOnce(),check:impl FnOnce(&MemoryBudget,u64,[u64;2],usize)) {
+    let memory=budget();
+    let competing=memory.register_owner(MemoryOwnerKind::Other,MemoryClass::Visible,None);
+    competing.report(MemoryReport {demand_ram_bytes:16<<30,..Default::default()});
+    let wakes=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {let wakes=wakes.clone();competing.set_wake(Arc::new(move||{wakes.fetch_add(1,Ordering::Relaxed);true}));}
+    let document=Document::new(crate::PortableId::random(),256,256,DocumentNames {paint:"Ink".into(),paper:"Paper".into()})
+        .with_memory(DocumentMemory::new(memory.clone(),None));
+    let target=document.working.target.unwrap();
+    let mut editor=Editor::new(document);
+    editor.perform(Edit::SetRaster {target,revision}).unwrap();
+    editor.flush_memory();
+    let first=editor.document().scene().snapshot();let second=editor.document().snapshot();
+    let occurrence=editor.document().artwork.occurrences.iter().next().unwrap().0;
+    let mut renamed=editor.document().artwork.occurrences.get(occurrence).unwrap().clone();renamed.name="Renamed".into();
+    editor.perform(Edit::Occurrence(RecordChange::replace(&editor.document().artwork.occurrences,occurrence,Some(renamed)).unwrap())).unwrap();
+    editor.flush_memory();
+    memory.flush_reports();
+    let headroom=memory.import_headroom_bytes();let before=competing.grant().ram_bytes;
+    wakes.store(0,Ordering::Relaxed);
+    settle();
+    assert_eq!(memory.import_headroom_bytes(),headroom,"settling a raster publishes no rows by itself");
+    drop(first);
+    check(&memory,headroom,[before,competing.grant().ram_bytes],wakes.load(Ordering::Relaxed));
+    let published=document_rows(&memory);
+    editor.document().memory.owner.refresh();
+    assert_eq!(document_rows(&memory),published,"the first stale release already published current rows");
+    drop(second);
+}
+
+#[test]
+fn stale_sibling_release_grants_after_tile_compression() {
+    use crate::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileKey};
+    let descriptor=RasterPlane::Color.descriptor(Default::default());
+    let tile=RasterTile::pending(descriptor);
+    let revision=RasterRevision::backed(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},tile.clone())].into(),..Default::default()});
+    release_one_of_two_stale_snapshots(revision,||tile.publish(Ok(TileBlob::encode(descriptor,&vec![7;(TILE_SIZE*TILE_SIZE*4) as usize]).unwrap())).unwrap(),
+        |memory,headroom,[before,after],wakes| {
+            assert!(after>before,"the competing owner receives the compressed tile's released estimate");
+            assert_eq!(wakes,1);
+            assert!(memory.admit_import(headroom+1).is_some(),"the released estimate admits a larger import");
+        });
+}
+
+#[test]
+fn stale_sibling_release_refuses_after_revision_publish() {
+    use crate::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileKey};
+    let descriptor=RasterPlane::Color.descriptor(Default::default());
+    let revision=RasterRevision::pending_within(4096);
+    release_one_of_two_stale_snapshots(revision.clone(),
+        ||revision.publish(Ok(RasterData {tiles:[(TileKey {plane:RasterPlane::Color,coordinate:[0,0]},RasterTile::pending(descriptor))].into(),..Default::default()})).unwrap(),
+        |memory,headroom,[before,after],wakes| {
+            assert!(after<before,"the competing owner yields the published pending tile's charge");
+            assert_eq!(wakes,1);
+            assert!(memory.admit_import(headroom).is_none(),"the published pending tile refuses an import that fit its estimate");
+        });
+}
+
+#[test]
+fn a_full_tile_table_reads_aliased_history_tiles_again_with_exact_rows() {
+    use crate::raster::{RasterData,RasterPlane,RasterRevision,RasterTile,TileKey};
+    use crate::raster_storage::{READ_TILE_CAPACITY,RESIDENT_READS,RetainedTiles};
+    let descriptor=RasterPlane::Color.descriptor(Default::default());
+    let authored_blob=Arc::new(TileBlob::encode(descriptor,&vec![9;(TILE_SIZE*TILE_SIZE*4) as usize]).unwrap());
+    let history_blob=Arc::new(TileBlob::encode(descriptor,&vec![40;(TILE_SIZE*TILE_SIZE*4) as usize]).unwrap());
+    let (aliases,history_aliases)=(READ_TILE_CAPACITY+512,64);
+    let key=|index:usize|TileKey {plane:RasterPlane::Color,coordinate:[(index%64) as u32,(index/64) as u32]};
+    let shared:Vec<_>=(0..aliases).map(|index|(key(index),RasterTile::backed_shared(authored_blob.clone()))).collect();
+    let history_only:Vec<_>=(aliases..aliases+history_aliases).map(|index|(key(index),RasterTile::backed_shared(history_blob.clone()))).collect();
+    let revision=|tiles:Vec<(TileKey,RasterTile)>|RasterRevision::backed(RasterData {tiles:tiles.into_iter().collect(),..Default::default()});
+    let history=[0,1].map(|_|revision(shared.iter().chain(&history_only).cloned().collect()));
+    let authored=revision(shared.clone());
+    let trees=|revisions:&[&RasterRevision]|revisions.iter().flat_map(|revision|revision.wait_data().unwrap().tiles.metadata_owners()).map(|(_,bytes)|bytes as u64).sum::<u64>();
+    let expected=[authored_blob.resident_bytes() as u64+trees(&[&authored]),history_blob.resident_bytes() as u64+trees(&[&history[0],&history[1]])];
+    let inventory=RetainedTiles {rasters:vec![history[0].clone(),history[1].clone(),authored.clone()],authored_rasters:[authored.identity()].into(),..Default::default()};
+    let memory=budget();
+    let mut document_memory=DocumentMemory::new(memory.clone(),None);
+    RESIDENT_READS.with(|reads|reads.set(0));
+    document_memory.report(inventory);
+    let held=READ_TILE_CAPACITY as u64;let (aliases,history_aliases)=(aliases as u64,history_aliases as u64);
+    assert_eq!(RESIDENT_READS.with(std::cell::Cell::get),3*aliases+2*history_aliases-held,
+        "the table holds exactly its capacity: later history tiles and every authored tile are read again");
+    assert_eq!(document_rows(&memory),expected,"aliased tiles charge their shared blob once, authored when any authored revision holds it");
+}

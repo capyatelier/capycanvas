@@ -66,7 +66,7 @@ impl VectorLink {
 pub(crate) struct Accounting<'a> {
     roots: HashSet<u64>,
     fields: HashSet<u64>,
-    tiles: HashSet<u64>,
+    tiles: HashSet<u64, IdBuild>,
     sources: color::source::SourceAccounting,
     selections: HashSet<usize>,
     meshes: HashSet<usize>,
