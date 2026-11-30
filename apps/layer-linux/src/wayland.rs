@@ -83,11 +83,11 @@ impl FrameClock {
             self.phase_ns.store(if period > 0 { time } else { 0 }, Ordering::Release);
         }
     }
+    pub fn refresh(&self) -> Option<u64> {
+        Some(self.period_ns.load(Ordering::Relaxed)).filter(|period| (1_000_000..=1_000_000_000).contains(period))
+    }
     pub fn period(&self) -> u64 {
-        match self.period_ns.load(Ordering::Relaxed) {
-            n @ 1_000_000..=1_000_000_000 => n,
-            _ => crate::canvas::FRAME_NS,
-        }
+        self.refresh().unwrap_or(crate::canvas::FRAME_NS)
     }
     pub fn deadline(&self, now: u64) -> Option<u64> {
         self.deadline_for(now, false)
@@ -184,6 +184,15 @@ mod clock_tests {
         clock.stroke_feedback_ns.store(1_000_000_000, Ordering::Release);
         assert_eq!(clock.stroke_lead_at(8_000_000, 1_500_000_000), 4_500_000);
         assert_eq!(clock.stroke_lead_at(8_000_000, 3_100_000_000), 6_000_000);
+    }
+    #[test]
+    fn the_display_refresh_is_the_compositor_period_once_it_is_known() {
+        let clock = FrameClock::default();
+        assert_eq!((clock.refresh(), clock.period()), (None, crate::canvas::FRAME_NS));
+        clock.observe(100_000_000, 11_111_111);
+        assert_eq!((clock.refresh(), clock.period()), (Some(11_111_111), 11_111_111));
+        clock.observe(200_000_000, 0);
+        assert_eq!(clock.refresh(), None, "an output with no fixed refresh reports none");
     }
     #[test]
     fn expensive_frames_keep_the_original_margin_until_work_recovers() {

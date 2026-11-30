@@ -1,9 +1,9 @@
-use super::{Dab, Look, Phase, Timeline, WetLayer, SAMPLES, TILE_PIXELS};
+use super::{Dab, Look, Phase, Rate, Timeline, WetLayer, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Weak};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
 
 const SETTLE: f32 = 0.012;
 const SETTLED_PAPER: u64 = 180;
@@ -13,6 +13,12 @@ const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const BORDERS: [[i64; 2]; 8] = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
 pub(crate) const EPSILON: f32 = 1. / 4096.;
 pub(crate) const STALEST: u64 = 8;
+const FIRST_BUDGET: usize = 12;
+const FEWEST_WRITES: usize = 2;
+const MOST_WRITES: usize = 36;
+const LOAD_FRAMES: usize = 30;
+const RATE_FRAMES: u32 = 8;
+const TIMED_FRAMES: usize = 8;
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
 
 pub(crate) fn simulates(style: &DabStyle) -> bool { style.execution == BrushExecution::Watercolor && style.mode == DabMode::Paint }
@@ -96,7 +102,7 @@ pub(crate) struct Plan {
 struct Sample { ticket: u64, paper: u64, epoch: u64, steps: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<Arc<[u32]>>> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64 }
+pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64> }
 
 #[derive(Clone)]
 pub(crate) struct WetTarget {
@@ -155,7 +161,10 @@ impl WetTarget {
         if steps <= written.since { return None; }
         let Some(peak) = written.peak else { return Some(f32::INFINITY) };
         let lag = written.drift + steps.saturating_sub(written.since.max(self.observed)) as f32 * peak;
-        (lag >= EPSILON || written.drift > 0. && frame.saturating_sub(written.frame) >= STALEST).then_some(lag)
+        (lag >= EPSILON || written.due.is_some() || written.drift > 0. && frame.saturating_sub(written.frame) >= STALEST).then_some(lag)
+    }
+    pub(crate) fn overdue(&self, tile: [u32; 2], frame: u64) -> Option<u64> {
+        self.written.get(&tile)?.due.filter(|due| frame.saturating_sub(*due) >= STALEST)
     }
     fn lagging(&self) -> bool { self.layer.tiles().any(|tile| self.due(tile, 0, u64::MAX).is_some()) }
     pub(crate) fn bytes(&self) -> u64 { self.layer.bytes() + self.bases.values().flatten().count() as u64 * PAGE_BYTES }
@@ -241,6 +250,16 @@ impl Lease {
     pub(crate) fn cancelled(&self) -> bool { self.0.cancelled.load(Ordering::Acquire) }
 }
 
+pub(crate) enum Timing { Awaiting(u64), Elapsed(Option<u64>), Absent, Completion(Arc<OnceLock<web_time::Instant>>) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gpu { Elapsed(u64), Missing, Paced(bool) }
+
+struct Observed { cpu_ns: u64, submitted: web_time::Instant, timing: Timing, display: Rate }
+
+fn over(ns: u64, period_ns: u64) -> bool { ns * 5 > period_ns * 4 }
+fn period_ns(display: Rate) -> u64 { 1_000_000_000 / u64::from(display.per_second()) }
+
 pub(crate) struct Wet {
     state: WetState,
     staged: Option<Snapshot>,
@@ -256,14 +275,24 @@ pub(crate) struct Wet {
     leases: std::sync::Mutex<Vec<Weak<LeaseState>>>,
     writes: u64,
     frames: u64,
+    budget: usize,
+    display: Rate,
+    timer: Option<StepTimer>,
+    costs: VecDeque<u64>,
+    strained: u32,
+    spare: u32,
+    observed: VecDeque<Observed>,
     changes: Vec<Option<f32>>,
 }
+
+struct StepTimer { timer: crate::frame_timing::GpuFrameTimer, steps: BTreeMap<u64, u64>, next: u64, begun: bool }
 
 impl Default for Wet {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
         Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None, zero: None,
             sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
+            budget: FIRST_BUDGET, display: Rate::Sixty, timer: None, costs: VecDeque::new(), strained: 0, spare: 0, observed: VecDeque::new(),
             changes: Vec::new() }
     }
 }
@@ -347,14 +376,19 @@ impl Wet {
             None => { self.state.ordinals.remove(&target); }
         }
     }
-    pub(crate) fn accept(&mut self, tier: &Arc<crate::residency::Tier>) {
+    pub(crate) fn accept(&mut self, tier: &Arc<crate::residency::Tier>, queue: &wgpu::Queue) {
         self.frames += 1;
+        if let Some(timer) = self.timer.as_mut().filter(|timer| timer.begun) {
+            timer.begun = false;
+            timer.timer.submitted(queue);
+        }
         if self.staged.take().is_none() { return; }
         for wet in self.state.targets.values_mut() {
             if wet.charge.bytes() != wet.bytes() { wet.charge = Arc::new(tier.charge(wet.bytes())); }
         }
     }
     pub(crate) fn abandon(&mut self) {
+        if let Some(timer) = &mut self.timer { timer.begun = false; }
         let Some(snapshot) = self.staged.take() else { return };
         self.state.timeline = snapshot.timeline;
         self.state.projection = snapshot.projection;
@@ -382,6 +416,68 @@ impl Wet {
     }
     pub(crate) fn writes(&self) -> u64 { self.writes }
     pub(crate) fn frames(&self) -> u64 { self.frames }
+    pub(crate) fn budget(&self) -> usize { self.budget }
+    pub(crate) fn rate(&self) -> Rate { self.state.timeline.rate() }
+    pub(crate) fn set_display_rate(&mut self, hertz: u32) {
+        self.display = Rate::of(hertz);
+        (self.strained, self.spare) = (0, 0);
+        let timeline = &mut self.state.timeline;
+        if !timeline.running() || timeline.rate() > self.display { timeline.switch_rate(self.display); }
+    }
+    pub(crate) fn stepped(&mut self, step_ns: u64) {
+        if self.costs.len() == LOAD_FRAMES { self.costs.pop_front(); }
+        self.costs.push_back(step_ns);
+    }
+    #[cfg(test)]
+    pub(crate) fn step_costs(&self) -> usize { self.costs.len() }
+    #[cfg(test)]
+    pub(crate) fn newest_cpu_ns(&self) -> Option<u64> { self.observed.back().map(|observed| observed.cpu_ns) }
+    pub(crate) fn submitted_frame(&mut self, begun: web_time::Instant, timing: Timing) {
+        let submitted = web_time::Instant::now();
+        self.observed.push_back(Observed { cpu_ns: submitted.saturating_duration_since(begun).as_nanos() as u64, submitted, timing, display: self.display });
+    }
+    pub(crate) fn observe(&mut self, samples: Vec<(u64, Option<u64>)>, now: web_time::Instant) {
+        for (frame, elapsed) in samples {
+            let awaiting = self.observed.iter_mut().find(|observed| matches!(observed.timing, Timing::Awaiting(awaited) if awaited == frame));
+            if let Some(observed) = awaiting { observed.timing = Timing::Elapsed(elapsed); }
+        }
+        while let Some(front) = self.observed.front() {
+            let (overdue, period_ns) = (self.observed.len() > TIMED_FRAMES, period_ns(front.display));
+            let lag = |done: web_time::Instant| done.saturating_duration_since(front.submitted).as_nanos() as u64;
+            let gpu = match &front.timing {
+                Timing::Elapsed(Some(ns)) => Gpu::Elapsed(*ns),
+                Timing::Elapsed(None) | Timing::Absent => Gpu::Missing,
+                Timing::Awaiting(_) => break,
+                Timing::Completion(done) => match done.get() {
+                    Some(&done) => Gpu::Paced(!over(lag(done), period_ns)),
+                    None if overdue || over(lag(now), period_ns) => Gpu::Paced(false),
+                    None => break,
+                },
+            };
+            let Observed { cpu_ns, display, .. } = self.observed.pop_front().unwrap();
+            self.judge(cpu_ns, gpu, display);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn timed(&mut self, cpu_ns: u64, gpu: Gpu) { self.judge(cpu_ns, gpu, self.display) }
+    fn judge(&mut self, cpu_ns: u64, gpu: Gpu, mode: Rate) {
+        let period_ns = period_ns(mode);
+        let late = over(cpu_ns, period_ns) || matches!(gpu, Gpu::Elapsed(ns) if over(ns, period_ns));
+        if late { self.budget = self.budget.div_ceil(2).max(FEWEST_WRITES); }
+        else if matches!(gpu, Gpu::Elapsed(_) | Gpu::Paced(true)) { self.budget = (self.budget + 1).min(MOST_WRITES); }
+        if gpu == Gpu::Missing || mode != self.display { return; }
+        let (rate, display) = (self.rate(), self.display.per_second());
+        let higher = rate.higher();
+        let step_ns = self.costs.iter().sum::<u64>().checked_div(self.costs.len() as u64).unwrap_or(0);
+        let extra = step_ns * u64::from(higher.per_second() - rate.per_second()) / u64::from(display);
+        let within = |ns: u64| ns * 10 < period_ns * 7;
+        let fits = rate < self.display && within(cpu_ns) && match gpu { Gpu::Elapsed(ns) => within(ns + extra), gpu => gpu == Gpu::Paced(true) };
+        self.strained = if late { self.strained + 1 } else { 0 };
+        self.spare = if fits { self.spare + 1 } else { 0 };
+        let next = if self.strained >= RATE_FRAMES { rate.lower() } else if self.spare >= RATE_FRAMES { higher } else { return };
+        (self.strained, self.spare) = (0, 0);
+        if next != rate { self.state.timeline.switch_rate(next); }
+    }
     #[cfg(test)]
     pub(crate) fn timeline_mut(&mut self) -> &mut Timeline { &mut self.state.timeline }
     #[cfg(test)]
@@ -412,8 +508,16 @@ impl Wet {
         let frame = self.frames;
         let Some(wet) = self.stepping_mut(target) else { return };
         let peak = wet.written.get(&tile).and_then(|written| written.peak);
-        wet.written.insert(tile, Written { projection: wet.projection, since: wet.stepped, drift: 0., peak, frame });
+        wet.written.insert(tile, Written { projection: wet.projection, since: wet.stepped, drift: 0., peak, frame, due: None });
         wet.fresh.remove(&tile);
+    }
+    pub(crate) fn note_due(&mut self, target: SourceTarget) {
+        let frame = self.frames;
+        let Some(wet) = self.target(target) else { return };
+        let due: Vec<_> = wet.layer.tiles().filter(|&tile| wet.written.get(&tile).is_none_or(|written| written.due.is_none()) && wet.due(tile, 0, frame).is_some()).collect();
+        if due.is_empty() { return; }
+        let Some(wet) = self.stepping_mut(target) else { return };
+        for tile in due { wet.written.entry(tile).or_default().due = Some(frame); }
     }
     pub(crate) fn reset(&mut self, target: SourceTarget) {
         if let Some(wet) = self.stepping_mut(target).filter(|wet| !wet.ended) { for written in wet.written.values_mut() { written.projection = 0; } }
@@ -517,12 +621,26 @@ impl Wet {
         Ok(())
     }
 
-    pub(crate) fn step(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, now: web_time::Instant) {
+    fn time_steps(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, encoder: &mut CommandEncoder, steps: u64) -> bool {
+        if self.timer.is_none() && device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            self.timer = Some(StepTimer { timer: crate::frame_timing::GpuFrameTimer::with_device(device, queue), steps: BTreeMap::new(), next: 0, begun: false });
+        }
+        let Some(timer) = &mut self.timer else { return false };
+        timer.timer.resolve_completed(encoder.diagnostics());
+        timer.next += 1;
+        timer.begun = timer.timer.begin_encoded(encoder.diagnostics(), timer.next);
+        if timer.begun { timer.steps.insert(timer.next, steps); }
+        while timer.steps.len() > TIMED_FRAMES { timer.steps.pop_first(); }
+        timer.begun
+    }
+
+    pub(crate) fn step(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, encoder: &mut CommandEncoder, now: web_time::Instant) {
         let stepping: Vec<_> = self.state.targets.iter().filter(|(_, wet)| !wet.frozen && !wet.ended).map(|(&target, _)| target).collect();
         let due = if stepping.is_empty() { 0 } else {
             self.state.timeline.due(now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS)
         };
         if due == 0 { self.stop_when_dry(); return; }
+        let timed = self.time_steps(device, queue, encoder, due);
         for &target in &stepping { self.touch_step(target); }
         for _ in 0..due {
             let tick = self.state.timeline.tick();
@@ -534,6 +652,7 @@ impl Wet {
             }
             self.state.timeline.advance();
         }
+        if let Some(timer) = self.timer.as_mut().filter(|_| timed) { timer.timer.end_encoded(encoder.diagnostics()); }
         let paper = self.state.timeline.paper();
         for target in stepping {
             let wet = self.state.targets.get_mut(&target).unwrap();
@@ -555,6 +674,13 @@ impl Wet {
     }
 
     pub(crate) fn receive(&mut self) -> Vec<SourceTarget> {
+        let mut timed = [crate::frame_timing::GpuFrameSample::default(); TIMED_FRAMES];
+        let costs: Vec<_> = self.timer.as_mut().map_or_else(Vec::new, |timer| {
+            let count = timer.timer.take_into(&mut timed);
+            timed[..count].iter().filter_map(|sample| Some((timer.steps.remove(&sample.frame)?, sample))).filter(|(_, sample)| sample.status == 1)
+                .map(|(steps, sample)| sample.elapsed_ns / steps).collect()
+        });
+        for cost in costs { self.stepped(cost); }
         while let Ok(activity) = self.receiver.try_recv() {
             let Some(wet) = self.state.targets.get_mut(&activity.target).filter(|wet| wet.session == activity.session) else { continue };
             let Some(sample) = wet.samples.iter_mut().find(|sample| sample.ticket == activity.ticket) else { continue };

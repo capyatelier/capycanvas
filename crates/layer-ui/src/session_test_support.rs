@@ -110,6 +110,7 @@ impl CanvasRenderer for Recorder {
         }
     }
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
+    fn set_display_rate(&mut self, _: u32) {}
     type Error = BackendError;
     fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSAL }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.memory_refusals.is_empty()).then(|| self.memory_refusals.remove(0)) }
@@ -401,6 +402,7 @@ impl StampRecorder {
 impl CanvasRenderer for StampRecorder {
     fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
     fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
     type Error=layer_render::BackendError;
     fn resize_surface(&mut self,w:u32,h:u32)->Result<(),Self::Error>{self.inner.resize_surface(w,h)}
     fn prepare_asset(&mut self,id:&AssetId,image:layer_render::HostImage<'_>)->Result<(),Self::Error>{self.inner.prepare_asset(id,image)}

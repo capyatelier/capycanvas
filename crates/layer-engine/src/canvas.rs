@@ -474,6 +474,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         self.prepared_retouch = None;
         backend.adopt_committed_pages(&mut self.backend);
+        if let Some(hertz) = self.display_rate() { backend.set_display_rate(hertz); }
         self.pending_frame=None;
         Ok(std::mem::replace(&mut self.backend, backend))
     }
@@ -1663,6 +1664,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             active.tip.frame_lift = None;
         }
         self.frame_clock_ns = timestamp_ns;
+        if let Some(presentation_ns) = presentation_timestamp_ns { self.presented(presentation_ns); }
         let view = self.view();
         match self.backend.poll_pending(view) {
             Err(error) if B::is_memory_refusal(&error) => if !self.refuse_reported_edits()? {
@@ -4116,6 +4118,7 @@ mod tests {
         refusals: Vec<layer_render::Refusal>,
         wet: layer_render::WetStatus,
         ended: Vec<(SourceTarget, u64)>,
+        display_rates: Vec<u32>,
     }
 
     impl CanvasRenderer for RecordingRenderer {
@@ -4126,6 +4129,7 @@ mod tests {
             }
         }
         fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }
+        fn set_display_rate(&mut self, hertz: u32) { self.display_rates.push(hertz); }
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSED }
         fn evaluation_context(&self) -> layer_core::authored::EvaluationContext {

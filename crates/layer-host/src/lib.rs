@@ -173,6 +173,7 @@ impl PointerBatch<'_> {
 #[cfg(not(target_arch="wasm32"))]
 pub struct NativeHost {
     pub canvas_frame_rate: std::sync::Arc<CanvasFrameRate>,
+    pub display_period: Option<u64>,
     pub session: Box<UiSession<Renderer>>,
     /// Number of drawings owned by the window, for shared header geometry.
     pub document_count: usize,
@@ -390,6 +391,7 @@ impl NativeHost {
         let catalog = Box::new(layer_ui::ui_catalog_localized(session.localization()));
         Self {
             canvas_frame_rate: std::sync::Arc::new(CanvasFrameRate::default()),
+            display_period: None,
             session,
             ui_color: UiColor::Mapped,
             logical: [1.0, 1.0],
@@ -507,6 +509,7 @@ impl NativeHost {
         let presentable=self.session.engine().backend().0.as_ref().is_some_and(|gpu|gpu.has_presentable_frame());
         if self.startup.canvas_ready && (has_presented || !presentable) {
             let previous=self.session.state().revision;
+            self.session.set_display_period(self.display_period);
             let change=self.session.frame(now,presentation)?;
             self.apply_change(previous,change);
         }

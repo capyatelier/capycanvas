@@ -2510,6 +2510,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn poll_completed_stroke(&mut self) {
         self.engine.poll_completed_stroke();
     }
+    pub fn set_display_period(&mut self, period_ns: Option<u64>) {
+        self.engine.set_display_period(period_ns);
+    }
     /// Surface lifecycle/presentation only; UI document edits use dispatch.
     pub fn renderer_mut(&mut self) -> &mut R {
         self.engine.backend_mut()

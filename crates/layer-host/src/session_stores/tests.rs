@@ -702,6 +702,7 @@ struct Photos(layer_core::color::DocumentColor);
 impl layer_render::CanvasRenderer for Photos {
     fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
     fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
     type Error=std::io::Error;
     fn supports_tiled_sources(&self)->bool {true}
     fn document_color(&self)->layer_core::color::DocumentColor {self.0}

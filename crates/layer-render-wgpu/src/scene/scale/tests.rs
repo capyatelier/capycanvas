@@ -511,7 +511,7 @@ fn overview_derives_direct_compose_after_copy_cells_not_ready() {
         r.scale_display.as_ref().unwrap().evict_window(PixelRect::new(1024,0,1280,256));
         let paused=r.compilation.batch();
         let compiled_project=std::mem::replace(&mut r.scene_pipelines.scale.half.project,Pipelines::new(&r.device).half.project);
-        r.submit_frame(frame_a,None,false).unwrap();
+        r.submit_frame(frame_a,None,false,web_time::Instant::now()).unwrap();
         crate::test_support::complete(&r);
 
         let mut scene=r.scene.take().unwrap();

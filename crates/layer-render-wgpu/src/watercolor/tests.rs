@@ -367,13 +367,11 @@ fn every_rate_moves_the_dye_front_as_the_calibrated_prototype_does() {
 fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     let ms = 1_000_000u64;
     let mut timeline = Timeline::default();
-    timeline.set_display_rate(120.);
+    timeline.switch_rate(Rate::OneTwenty);
     assert_eq!(timeline.rate(), Rate::OneTwenty);
     assert_eq!(timeline.due(5_000 * ms), 0);
     timeline.start(1_000 * ms);
     timeline.start(1_003 * ms);
-    timeline.set_display_rate(60.);
-    assert_eq!(timeline.rate(), Rate::OneTwenty);
     assert_eq!(timeline.seal(), Some(1_000 * ms));
     assert_eq!(timeline.due(1_008 * ms), 0);
     assert_eq!(timeline.next_due(), Some(1_000 * ms + 8_333_334));
@@ -392,7 +390,7 @@ fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     assert_eq!(timeline.due(2_000 * ms), 0);
     assert_eq!(timeline.paper(), 4 * 3, "four steps at 120 Hz");
     timeline.stop();
-    timeline.set_display_rate(90.);
+    timeline.switch_rate(Rate::Ninety);
     timeline.start(3_000 * ms);
     assert_eq!((timeline.tick(), timeline.paper()), (Tick { rate: Rate::Ninety, grow: false }, 4 * 3));
     assert_eq!(timeline.due(3_012 * ms), 1);
@@ -433,9 +431,9 @@ fn switching_rate_keeps_paper_time_and_the_growth_schedule() {
 
 #[test]
 fn growth_comes_every_fifteenth_of_a_second_of_paper_time_at_every_rate() {
-    for (hertz, rate) in [(60., Rate::Sixty), (90., Rate::Ninety), (120., Rate::OneTwenty)] {
+    for rate in [Rate::Sixty, Rate::Ninety, Rate::OneTwenty] {
         let mut timeline = Timeline::default();
-        timeline.set_display_rate(hertz);
+        timeline.switch_rate(rate);
         let grown: Vec<u64> = (0..u64::from(rate.per_second())).filter(|_| { let grow = timeline.tick().grow; timeline.advance(); grow }).collect();
         let interval = u64::from(rate.per_second() / 15);
         assert_eq!(grown, (0..15).map(|i| i * interval).collect::<Vec<_>>(), "{rate:?}");

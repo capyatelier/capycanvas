@@ -434,18 +434,22 @@ function wake() {
 const frameIntervals = [];
 let previousFrameTime;
 let displayInterval = 1000 / 60;
+let reportedInterval;
 function frame(frameTime) {
   scheduled = false;
   if (previousFrameTime !== undefined) {
     const interval = frameTime - previousFrameTime;
-    if (interval > 250) frameIntervals.length = 0;
-    else if (interval >= 4 && interval < 50) {
+    if (interval > 250) {
+      frameIntervals.length = 0;
+      reportedInterval = undefined;
+    } else if (interval >= 4 && interval < 50) {
       frameIntervals.push(interval);
       if (frameIntervals.length > 32) frameIntervals.shift();
       // Missed callbacks are multiples of the display interval. Use the lower
       // tail, and let the bounded window follow a changed monitor/refresh rate.
       const sorted = frameIntervals.toSorted((a, b) => a - b);
       displayInterval = sorted[Math.floor((sorted.length - 1) * .1)];
+      if (frameIntervals.length >= 16) reportedInterval = displayInterval;
     }
   }
   previousFrameTime = frameTime;
@@ -470,7 +474,7 @@ function frame(frameTime) {
     const now = performance.now();
     const elapsedTicks = Math.floor(Math.max(0, now - frameTime) / displayInterval);
     const presentation = frameTime + (elapsedTicks + 1) * displayInterval;
-    applyChange(app.frame(now, presentation));
+    applyChange(app.frame(now, presentation, reportedInterval));
     refreshStartup();
     scheduleCompiler();
     if (pending.length) wake();

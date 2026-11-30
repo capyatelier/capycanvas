@@ -1266,6 +1266,7 @@ pub struct WgpuRasterizer {
     metrics: GpuRasterMetrics,
     telemetry: telemetry::Telemetry,
     frame_pace: frame_pace::FramePace,
+    ready_since: Option<web_time::Instant>,
 }
 
 /// What tests switch and count in a renderer.
@@ -1495,6 +1496,7 @@ impl WgpuRasterizer {
             startup: None,
             telemetry,
             frame_pace: Default::default(),
+            ready_since: None,
             adapter,
             device,
             queue,
@@ -3625,6 +3627,7 @@ impl WgpuRasterizer {
 impl CanvasRenderer for WgpuRasterizer {
     fn wet_status(&mut self) -> layer_render::WetStatus { self.wet.status() }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.wet.end_at(target, pending); }
+    fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
     fn is_preparation_pending(error: &Self::Error) -> bool { error.is_preparation_pending() }
     fn is_memory_refusal(error: &Self::Error) -> bool { matches!(error, GpuRasterError::StrokeMemory | GpuRasterError::WholeDrawingFilter { .. }) }
     fn adopt_committed_pages(&mut self, previous:&mut Self) {
@@ -3701,6 +3704,8 @@ impl CanvasRenderer for WgpuRasterizer {
         self.startup.as_ref().is_none_or(|startup| startup.brush_ready) && !self.startup_needs_update(document, brush, transform)
     }
     fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<GpuRasterError> {
+        let turn = web_time::Instant::now();
+        self.ready_since = None;
         self.receive_wet();
         self.wet_plan = Default::default();
         self.held_frame = None;
@@ -3713,6 +3718,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.memory.claim(claimant);
         if let Some(error) = self.take_lane_failure(operation) { self.held_frame = None; return layer_render::SubmissionTurn::Refused(self.drawn.refusal(operation), error); }
         if !ready { self.held_frame = self.held_frame.take().or_else(|| self.lane_hold()); return layer_render::SubmissionTurn::Held; }
+        self.ready_since = Some(turn);
         layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(self.memory.lane_generation(), packet))
     }
     fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
@@ -4055,10 +4061,14 @@ impl CanvasRenderer for WgpuRasterizer {
 
     fn evaluation_context(&self) -> EvaluationContext { self.submitted_context.clone().unwrap_or_default() }
     fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.submitted_context = Some(context); self.effect_clocks.clear(); }
-    fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> { self.submit_frame(packet, None, false) }
+    fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+        let begun = self.ready_since.take().unwrap_or_else(web_time::Instant::now);
+        self.submit_frame(packet, None, false, begun)
+    }
 }
 impl WgpuRasterizer {
     fn settle_pending(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
+        let turn = web_time::Instant::now();
         let Some(pending) = self.settling.as_mut() else { return Ok(()); };
         let moving = std::mem::replace(&mut pending.view, view) != view;
         if moving || !self.settling_ready() { return Ok(()); }
@@ -4106,7 +4116,7 @@ impl WgpuRasterizer {
             let Some(mut pending) = self.settling.take() else { return Ok(()); };
             let frame = pending.frame.clone();
             let native = pending.capture.take().map(|capture| capture.frame);
-            let result = self.submit_frame(frame.settlement(self.document_extent, view, native.is_none()), native, true);
+            let result = self.submit_frame(frame.settlement(self.document_extent, view, native.is_none()), native, true, turn);
             debug_assert!(!result.as_ref().is_err_and(GpuRasterError::is_preparation_pending), "a ready settlement must not defer preparation during submission");
             result?;
             self.release_unused_retouch();
@@ -4203,14 +4213,15 @@ impl WgpuRasterizer {
         self.preview_valid = false;
         for page in &self.preview_pages {page.primary.set_preview(None);if let Some(secondary)=&page.secondary {secondary.set_preview(None);}}
     }
-    fn submit_frame(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool) -> Result<(), GpuRasterError> {
+    fn submit_frame(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool, begun: web_time::Instant)
+        -> Result<(), GpuRasterError> {
         self.frame_pace.start(&self.device, &self.queue);
         self.activate_presentation(packet.scene);
         self.prepare_moving_projection(packet)?;
         let revision = self.composite_revision;
         let submitted = self.metrics.submissions;
         let navigator_revision = self.navigator.revision;
-        let result = self.submit_frame_inner(packet, native_commit, false, settling);
+        let result = self.submit_frame_inner(packet, native_commit, false, settling, begun);
         self.abandon_wet();
         self.wet_plan = Default::default();
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
@@ -4301,7 +4312,22 @@ impl WgpuRasterizer {
         self.drawn.record(packet);
         self.accept_wet();
     }
-    fn submit_frame_inner(&mut self, packet: FramePacket<'_>, settled_commit: Option<raster::native_edit::NativeFrame>, bypassed: bool, settling: bool) -> Result<(), GpuRasterError> {
+    fn submit_observed(&mut self, encoder: submission::CommandEncoder, begun: web_time::Instant, timed: Option<u64>) -> Result<wgpu::SubmissionIndex, GpuRasterError> {
+        let timing = match timed {
+            Some(frame) => watercolor::Timing::Awaiting(frame),
+            None if self.telemetry.supported => watercolor::Timing::Absent,
+            None => {
+                let done = Arc::new(std::sync::OnceLock::new());
+                let stamp = done.clone();
+                encoder.on_submitted_work_done(move || { let _ = stamp.set(web_time::Instant::now()); });
+                watercolor::Timing::Completion(done)
+            }
+        };
+        let submission = encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        self.wet.submitted_frame(begun, timing);
+        Ok(submission)
+    }
+    fn submit_frame_inner(&mut self, packet: FramePacket<'_>, settled_commit: Option<raster::native_edit::NativeFrame>, bypassed: bool, settling: bool, begun: web_time::Instant) -> Result<(), GpuRasterError> {
         let frame_start = web_time::Instant::now();
         self.begin_wet(packet, settling);
         self.background_frame = false;
@@ -4343,7 +4369,7 @@ impl WgpuRasterizer {
                 let mut bypass = packet.scene.snapshot();
                 for handle in &skipped.1 { bypass.artwork.occurrences.get_mut(*handle).ok_or(GpuRasterError::Invariant("a skipped filter has no occurrence"))?.visible = false; }
                 if self.skipped_filters != skipped { self.skipped_filters = skipped; self.filter_skips += 1; }
-                return self.submit_frame_inner(FramePacket { scene: bypass.view(), ..packet }, settled_commit, true, settling);
+                return self.submit_frame_inner(FramePacket { scene: bypass.view(), ..packet }, settled_commit, true, settling, begun);
             }
             admitted?;
             if !bypassed { self.skipped_filters.1.clear(); }
@@ -4505,7 +4531,7 @@ impl WgpuRasterizer {
             },
         );
         self.source_tiles.get_mut().flush_retired(&mut encoder);
-        self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions + 1);
+        let timed = self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions + 1);
         let moving_images_changed = self.prepare_moving_images(packet, &mut encoder, &mut work)?;
         if self.transform_preview.is_none() && self.has_transform_commit() {self.transforms.as_mut().unwrap().discard_preview();}
         if !packet.dabs.is_empty() || !packet.dab_batches.is_empty() || !packet.restore_rasters.is_empty() || reset {
@@ -4859,7 +4885,7 @@ impl WgpuRasterizer {
             self.telemetry.end(encoder.diagnostics());
             self.metrics.command_passes += encoder.pass_count();
             self.hold_background(false,&encoder);
-            self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
+            self.last_submission = Some(self.submit_observed(encoder, begun, timed)?);
             self.submitted(painting);
             self.telemetry.submitted(&self.queue);
             self.metrics.submissions = self.metrics.submissions.saturating_add(1);
@@ -4898,8 +4924,7 @@ impl WgpuRasterizer {
             self.metrics.command_passes += encoder.pass_count();
             let publication=encoder.submission();
             self.hold_background(false,&encoder);
-            self.last_submission = Some(encoder.submit(&self.queue)
-                .ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
+            self.last_submission = Some(self.submit_observed(encoder, begun, timed)?);
             self.submitted(painting);
             if let Some(liquify)=&mut self.liquify {liquify.publish(packet.scene,packet.dab_batches,&publication);}
             self.telemetry.submitted(&self.queue);
@@ -5203,8 +5228,7 @@ impl WgpuRasterizer {
         let publication=encoder.submission();
         let submitting = web_time::Instant::now();
         self.frame_pace.submitted(&encoder, submitting);
-        let submission = encoder.submit(&self.queue)
-            .ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?;
+        let submission = self.submit_observed(encoder, begun, timed)?;
         self.submitted(painting);
         for damage in publications.into_iter().filter(|damage| !damage.is_empty()) { self.publish(damage); }
         #[cfg(test)]

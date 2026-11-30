@@ -130,6 +130,7 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density
+        display?.let { host.displayRefresh(it.refreshRate) }
         if (!attached) {
             host.hdr.bindSurface(this)
             val requested = display?.supportedModes?.maxOfOrNull { it.refreshRate }?.coerceAtMost(120f) ?: 60f

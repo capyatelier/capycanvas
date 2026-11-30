@@ -13,12 +13,17 @@ const PHASE_NAMES: [&std::ffi::CStr; 19] = [
     c"Capy GPU Liquify map ns", c"Capy GPU Liquify originals ns", c"Capy GPU Liquify reconstruct ns",
 ];
 
+struct Ticket { id: u64, frame: u64, settled: bool }
+
 #[derive(Default)]
 struct GpuSamples {
     timer: Option<GpuFrameTimer>,
     frame: u64,
+    tickets: u64,
+    outstanding: Vec<Ticket>,
     samples: TimingSamples,
     phases: Vec<GpuFrameTimer>,
+    elapsed: Vec<(u64, Option<u64>)>,
 }
 impl GpuSamples {
     fn timers(&mut self) -> impl Iterator<Item = &mut GpuFrameTimer> {
@@ -27,14 +32,20 @@ impl GpuSamples {
     fn collect(&mut self) {
         let mut ready = [GpuFrameSample::default(); 256];
         if let Some(timer) = &self.timer {
-            let count = timer.take_into(&mut ready);
+            for ticket in &mut self.outstanding { ticket.settled = !timer.pending(ticket.id); }
+            let (count, drained) = timer.drain_into(&mut ready);
             for sample in &ready[..count] {
+                let frame = self.outstanding.iter().position(|ticket| ticket.id == sample.frame).map(|at| self.outstanding.remove(at).frame);
                 if sample.status == 1 {
-                    crate::performance_trace::counter(c"Capy GPU observation", sample.frame);
-                    crate::performance_trace::counter(c"Capy GPU elapsed ns", sample.elapsed_ns);
+                    if let Some(frame) = frame {
+                        crate::performance_trace::counter(c"Capy GPU observation", frame);
+                        crate::performance_trace::counter(c"Capy GPU elapsed ns", sample.elapsed_ns);
+                    }
                     self.samples.push(sample.elapsed_ns as f32 / 1_000_000.);
                 }
+                self.elapsed.push((sample.frame, (sample.status == 1).then_some(sample.elapsed_ns)));
             }
+            if drained { self.elapsed.extend(self.outstanding.extract_if(.., |ticket| ticket.settled).map(|ticket| (ticket.id, None))); }
         }
         for (index, timer) in self.phases.iter().enumerate() {
             let count = timer.take_into(&mut ready);
@@ -50,14 +61,16 @@ impl GpuSamples {
 
 pub(super) struct Telemetry {
     pub enabled: bool,
+    pub timed: bool,
     pub cpu: TimingSamples,
     gpu: Mutex<GpuSamples>,
-    supported: bool,
+    pub supported: bool,
 }
 impl Telemetry {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
             enabled: false,
+            timed: false,
             cpu: TimingSamples::default(),
             gpu: Mutex::default(),
             supported: device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -71,20 +84,28 @@ impl Telemetry {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         frame: u64,
-    ) {
-        if !(self.enabled || crate::performance_trace::enabled()) || !self.supported {
-            return;
-        }
+    ) -> Option<u64> {
+        let timing = (self.enabled || self.timed || crate::performance_trace::enabled()) && self.supported;
         let gpu = self.gpu.get_mut().unwrap();
         for timer in gpu.timers() {
             timer.resolve_completed(encoder);
         }
         gpu.collect();
+        if !timing {
+            return None;
+        }
         gpu.frame = frame;
+        gpu.tickets += 1;
+        let ticket = gpu.tickets;
         let timer = gpu
             .timer
             .get_or_insert_with(|| GpuFrameTimer::with_device(device, queue));
-        timer.begin_encoded(encoder, frame);
+        timer.begin_encoded(encoder, ticket).then(|| { gpu.outstanding.push(Ticket { id: ticket, frame, settled: false }); ticket })
+    }
+    pub fn take_elapsed(&mut self) -> Vec<(u64, Option<u64>)> {
+        let gpu = self.gpu.get_mut().unwrap();
+        gpu.collect();
+        std::mem::take(&mut gpu.elapsed)
     }
     pub fn end(&mut self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(timer) = &mut self.gpu.get_mut().unwrap().timer {
@@ -203,6 +224,70 @@ mod tests {
         let mut delivered=0;
         while delivered<3 {assert!(std::time::Instant::now()<deadline,"the drawing submission resolves the frame timer and both phases");wait();delivered+=ready(telemetry.gpu.get_mut().unwrap());}
         assert_eq!(delivered,3);
+    }
+
+    fn timed_telemetry() -> (crate::PipelineDevice, wgpu::Queue, Telemetry) {
+        let instance = crate::WgpuRasterizer::headless_instance();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).expect("Hardware adapter required");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY,
+            ..Default::default()
+        })).unwrap();
+        let device = crate::PipelineDevice::from(device);
+        device.bind_queue(&queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        device.initialize_poll_owner().unwrap();
+        let mut telemetry = Telemetry::new(&device, &queue);
+        telemetry.enabled = true;
+        let gpu = telemetry.gpu.get_mut().unwrap();
+        gpu.timer = Some(GpuFrameTimer::with_device(&device, &queue));
+        pollster::block_on(gpu.timer.as_ref().unwrap().prepare()).unwrap();
+        (device, queue, telemetry)
+    }
+
+    fn submit(device: &crate::PipelineDevice, queue: &wgpu::Queue, telemetry: &mut Telemetry) -> Option<u64> {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let ticket = telemetry.begin(device, queue, &mut encoder, 7);
+        telemetry.end(&mut encoder);
+        queue.submit([encoder.finish()]);
+        telemetry.submitted(queue);
+        ticket
+    }
+
+    fn delivered(device: &crate::PipelineDevice, queue: &wgpu::Queue, telemetry: &mut Telemetry, tickets: &[u64]) -> std::collections::BTreeMap<u64, Option<u64>> {
+        let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+        let mut delivered = std::collections::BTreeMap::new();
+        while delivered.len() < tickets.len() {
+            assert!(std::time::Instant::now() < deadline, "every ticket is delivered or cancelled: {delivered:?} of {tickets:?}");
+            crate::test_support::complete_device(device);
+            submit(device, queue, telemetry);
+            for (ticket, elapsed) in telemetry.take_elapsed().into_iter().filter(|(ticket, _)| tickets.contains(ticket)) {
+                assert!(delivered.insert(ticket, elapsed).is_none(), "ticket {ticket} comes back once");
+            }
+        }
+        delivered
+    }
+
+    #[test]
+    fn every_timed_submission_takes_its_own_ticket_whatever_frame_it_reports() {
+        let (device, queue, mut telemetry) = timed_telemetry();
+        let tickets: Vec<_> = (0..2).map(|_| submit(&device, &queue, &mut telemetry).unwrap()).collect();
+        assert_ne!(tickets[0], tickets[1], "a settle submission that reports its drawing's frame takes a ticket of its own");
+        let delivered = delivered(&device, &queue, &mut telemetry, &tickets);
+        assert!(delivered.values().all(Option::is_some), "each sample comes back under its own ticket: {delivered:?}");
+    }
+
+    #[test]
+    fn every_ticket_is_delivered_or_cancelled_after_timing_stops() {
+        let (device, queue, mut telemetry) = timed_telemetry();
+        let mut dropped = device.create_command_encoder(&Default::default());
+        let lost = telemetry.begin(&device, &queue, &mut dropped, 7).unwrap();
+        drop(dropped);
+        let timed = submit(&device, &queue, &mut telemetry).unwrap();
+        telemetry.enabled = false;
+        let delivered = delivered(&device, &queue, &mut telemetry, &[lost, timed]);
+        assert_eq!(delivered[&lost], None, "a ticket whose encoder was dropped is cancelled");
+        assert!(delivered[&timed].is_some(), "a submitted ticket is still delivered once timing stops");
     }
 
     #[test]

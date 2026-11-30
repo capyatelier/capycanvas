@@ -463,6 +463,51 @@ fn a_parking_capture_ends_the_wash_at_its_capture() {
 }
 
 #[test]
+fn the_display_rate_follows_the_median_of_sixteen_presentation_intervals() {
+    let (_input, mut engine, _) = watercolor_engine("Display rate");
+    let mut presented = 1_000_000_000;
+    let mut frames = |engine: &mut CanvasEngine<RecordingRenderer>, interval: u64, count: usize| for _ in 0..count {
+        presented += interval;
+        engine.render_frame_for(presented, presented).unwrap();
+    };
+    frames(&mut engine, 8_333_333, 16);
+    assert!(engine.backend().display_rates.is_empty(), "fifteen intervals choose no rate");
+    frames(&mut engine, 8_333_333, 1);
+    frames(&mut engine, 1_000_000_000, 1);
+    frames(&mut engine, 8_333_333, 7);
+    assert_eq!(engine.backend().display_rates, [120], "one long gap does not move the median");
+    for (interval, hertz) in [(16_683_350, 60), (6_944_444, 120), (13_333_333, 60), (11_111_111, 90), (22_222_222, 45), (33_333_333, 30), (50_000_000, 30)] {
+        frames(&mut engine, interval, 16);
+        assert_eq!(engine.backend().display_rates.last(), Some(&hertz), "{interval} ns");
+    }
+    assert_eq!(engine.backend().display_rates, [120, 60, 120, 60, 90, 45, 30], "a rate is sent when its bucket changes");
+    engine.replace_backend(RecordingRenderer::default()).unwrap();
+    assert_eq!(engine.backend().display_rates, [30], "a replacement renderer takes the current rate");
+}
+
+#[test]
+fn a_host_reported_display_period_sets_the_rate_ahead_of_the_interval_estimate() {
+    let (_input, mut engine, _) = watercolor_engine("Reported display");
+    engine.set_display_period(Some(11_111_111));
+    assert_eq!(engine.backend().display_rates, [90], "the reported refresh is calibrated before any presentation");
+    let mut presented = 1_000_000_000;
+    for _ in 0..17 {
+        presented += 16_683_350;
+        engine.render_frame_for(presented, presented).unwrap();
+    }
+    engine.set_display_period(Some(11_111_111));
+    assert_eq!(engine.backend().display_rates, [90], "presentation intervals do not override a reported refresh");
+    engine.set_display_period(Some(6_944_444));
+    engine.set_display_period(Some(8_333_333));
+    assert_eq!(engine.backend().display_rates, [90, 120], "a 144 Hz panel calibrates to 120 and a changed mode is sent once");
+    engine.set_display_period(None);
+    assert_eq!(engine.backend().display_rates, [90, 120, 60], "with no report the interval estimate applies");
+    engine.set_display_period(Some(13_333_333));
+    engine.replace_backend(RecordingRenderer::default()).unwrap();
+    assert_eq!(engine.backend().display_rates, [60], "a replacement renderer takes the reported rate");
+}
+
+#[test]
 fn a_watercolor_dab_reserves_every_tile_its_wash_can_reach() {
     use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey, TILE_SIZE};
     let mut document = Document::new(layer_core::authored::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Wash".into(), paper: "Paper".into() });

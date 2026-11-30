@@ -13,7 +13,7 @@ mod tests;
 
 pub(crate) use frame::Legacy;
 pub(crate) use timeline::{Tick, Timeline};
-pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Wet};
+pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Timing, Wet};
 
 pub(crate) const SLOT_CELLS: u32 = 64;
 pub(crate) const CELL_PIXELS: u32 = 4;
@@ -27,8 +27,9 @@ const SLOT_BYTES: usize = 48;
 const MISSING: u32 = u32::MAX;
 pub(crate) const SAMPLES: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Rate { Thirty, FortyFive, Sixty, Ninety, OneTwenty }
+const RATES: [Rate; 5] = [Rate::Thirty, Rate::FortyFive, Rate::Sixty, Rate::Ninety, Rate::OneTwenty];
 impl Rate {
     pub(crate) fn per_second(self) -> u32 {
         match self { Rate::Thirty => 30, Rate::FortyFive => 45, Rate::Sixty => 60, Rate::Ninety => 90, Rate::OneTwenty => 120 }
@@ -36,9 +37,10 @@ impl Rate {
     pub(crate) fn blocking(self) -> f32 {
         match self { Rate::Thirty => 0.55, Rate::FortyFive => 0.70, Rate::Sixty => 0.75, Rate::Ninety => 0.84, Rate::OneTwenty => 0.88 }
     }
-    pub(crate) fn for_display(hertz: f32) -> Self {
-        if hertz >= 105. { Rate::OneTwenty } else if hertz >= 80. { Rate::Ninety } else { Rate::Sixty }
-    }
+    pub(crate) fn of(hertz: u32) -> Self { RATES.into_iter().find(|rate| rate.per_second() == hertz).unwrap_or(Rate::Sixty) }
+    fn by(self, offset: isize) -> Self { RATES[(self as isize + offset).clamp(0, RATES.len() as isize - 1) as usize] }
+    pub(crate) fn lower(self) -> Self { self.by(-1) }
+    pub(crate) fn higher(self) -> Self { self.by(1) }
 }
 
 #[derive(Clone, Copy, Debug)]

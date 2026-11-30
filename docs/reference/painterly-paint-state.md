@@ -116,20 +116,24 @@ Paper blocks, an extent mask grows into wet cells 15 times a second of paper
 time, and a rim darkens the wash's edge. The selection closes the links of the
 cells it excludes. The wash steps on its own clock of paper time, at most two
 steps a frame, with blocking calibrated per step rate so fronts move alike. It
-freezes once its wettest cell has stayed settled for half a second of paper
-time, or once 20 seconds of paper time have passed since its last ink. A frozen
-wash stops stepping and growing but keeps its atlas: the engine then ends it
-with a capture, whose frame writes every tile that trails the wash, and the
-renderer releases the atlas once that capture is backed.
+starts at the display's rate of 30, 45, 60, 90 or 120 Hz, drops one rate after
+every eight consecutive frames that run late, down to 30 Hz, and climbs one rate
+after eight frames with room, up to the display's rate. It freezes once its
+wettest cell has stayed settled for half a second of paper time, or once 20
+seconds of paper time have passed since its last ink. A frozen wash stops
+stepping and growing but keeps its atlas: the engine then ends it with a
+capture, whose frame writes every tile that trails the wash, and the renderer
+releases the atlas once that capture is backed.
 
 The wash writes into its layer's own live pages. A write bakes the layer's
 pixels from before the wash under the wash's paint, as an ordinary raster write
 with its intent and receipt, so dry paint under a wash keeps its color. Tiles
 that take fresh ink are written in their frame, and the rest of the wash's
-changes are paced into the layer a few tiles a frame. A reader that spans
-frames, such as a region request, a fill edge, a retouch reference, an effect
-input gather or a thumbnail, leases the layers it reads, and the wash writes no
-paced tile on them until the lease ends.
+changes are paced into the layer within a per-frame budget of tiles, which
+halves after a frame that runs late and grows by one after each frame that fits.
+A reader that spans frames, such as a region request, a fill edge, a retouch
+reference, an effect input gather or a thumbnail, leases the layers it reads,
+and the wash writes no paced tile on them until the lease ends.
 
 The engine keeps a moving wash durable without adding Undo steps. At each
 boundary that reads or keeps the drawing (Save, Export, a command or transform

@@ -416,6 +416,25 @@ test('retained workspace placement keeps bubble presentation without scheduling 
   assert.deepEqual([refreshes,wakes],[7,7],'Brush, document, command, settings, preview and bubble changes remain live');
 });
 
+test('the reported display period clears with the rAF history after a long gap',()=>{
+  let clock=0;
+  const reported=[];
+  const context={state:{settings_open:false},startupTimes:{},pending:[],bubbles:null,glass:null,performance:{now:()=>clock},
+    app:{frame:(now,presentation,interval)=>{reported.push(interval);return {};}},
+    flushWorkspacePresentation(){},applyChange(){},refreshStartup(){},scheduleCompiler(){},wake(){},stopGpu:assert.fail};
+  runInNewContext(source.slice(source.indexOf('const frameIntervals = [];'),source.indexOf('function launchChromeReady()')),context);
+  const at=time=>{clock=time;context.frame(time);};
+  for(let tick=0;tick<=16;tick++)at(tick*8);
+  assert.equal(reported.at(-1),8,'sixteen intervals report a period');
+  const resumed=16*8+300;
+  at(resumed);
+  assert.equal(reported.at(-1),undefined,'a gap that clears the interval history also clears the reported period');
+  for(let tick=1;tick<16;tick++)at(resumed+tick*16);
+  assert.equal(reported.at(-1),undefined,'fifteen new intervals report no period');
+  at(resumed+16*16);
+  assert.equal(reported.at(-1),16,'sixteen new intervals report the new period');
+});
+
 test('fill gesture publishes through the color preview fast path without a workspace patch',()=>{
   const received=[],gesture={transaction:7,pill:{label:'Shared label',value:'Shared value'}};
   const context={document:new EventTarget(),clearTimeout,setTimeout,launchPresentation:null,launchCover:{blocking:false},app:{next_frame_ms:()=>0,language_pending:()=>false,color_preview:()=>({fill_gesture:gesture}),state_update:assert.fail},

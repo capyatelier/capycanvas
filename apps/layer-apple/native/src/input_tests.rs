@@ -853,6 +853,7 @@ fn estimated_input_abi_matches_its_accepted_values(timely: bool) {
                 app.borrow().host.session.renderer_mut().0 = Some(
                     native_renderer(),
                 );
+                app.with(|native| native.host.display_period = Some(1_000_000_000 / 30));
                 app.action(json!({"type":"set_tool_setting","id":"smoothing_strength","value":0}));
                 app.draw_frame();
                 app.stroke();

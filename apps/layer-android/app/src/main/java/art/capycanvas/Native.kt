@@ -26,6 +26,7 @@ internal object Native {
     @JvmStatic external fun renderingPending(handle: Long): Boolean
     @JvmStatic external fun rendererMemory(handle: Long): String
     @JvmStatic external fun displayInfo(handle: Long, available: Boolean)
+    @JvmStatic external fun displayRefresh(handle: Long, hertz: Float)
     @JvmStatic external fun screenInfo(handle: Long, name: String, wide: Boolean, panelWide: Boolean, hdr: Boolean, peak: Float)
     @JvmStatic external fun finishStartupCatalog(handle: Long)
     @JvmStatic external fun resetGpu(handle: Long)

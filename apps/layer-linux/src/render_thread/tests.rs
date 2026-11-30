@@ -1157,6 +1157,7 @@ fn shared_preparation_keeps_the_gpu_worker_frame_queued_without_submitting() {
     impl CanvasRenderer for PreparedRenderer {
         fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
         fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
         type Error = BackendError;
         fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
             if self.ready { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) } else { layer_render::SubmissionTurn::Held }
@@ -1197,6 +1198,7 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
     impl CanvasRenderer for Refusing {
         fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
         fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
@@ -1366,6 +1368,7 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
     impl CanvasRenderer for Refusing {
         fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
         fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
@@ -1439,6 +1442,7 @@ struct TimedRenderer { ready: bool, readiness: Duration, work: Duration, submiss
 impl CanvasRenderer for TimedRenderer {
     fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
     fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
     type Error = BackendError;
     fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
         std::thread::sleep(self.readiness);

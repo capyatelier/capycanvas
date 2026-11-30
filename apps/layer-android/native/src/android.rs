@@ -308,6 +308,14 @@ pub extern "system" fn Java_art_capycanvas_Native_displayInfo(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_displayRefresh(mut env: JNIEnv, _: JClass, handle: jlong, hertz: jfloat) {
+    crate::jni_entry!(env, handle, capy_app, {
+    let a = &mut *capy_app;
+    a.host.display_period = (hertz.is_finite() && hertz > 0.).then(|| (1e9 / f64::from(hertz)).round() as u64);
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_Native_screenInfo(
     mut env: JNIEnv, _: JClass, handle: jlong, name: JString, wide: jboolean, panel_wide: jboolean, hdr: jboolean, peak: jfloat,
 ) {

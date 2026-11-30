@@ -588,6 +588,7 @@ enum Command {
     Retouch(Option<layer_render::RetouchPreparation>),
     Liquify(Option<SourceTarget>),
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
+    DisplayRate(u32),
     Regions(Option<layer_render::RegionPreparation>),
     RetireStrokeSources,
     Startup(
@@ -1336,6 +1337,7 @@ impl CanvasRenderer for RenderWorker {
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) {
         let _ = self.send(Command::EndWash(target, pending));
     }
+    fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
     fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
@@ -2287,6 +2289,7 @@ impl Worker {
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
                 Command::Liquify(target) => self.renderer.prepare_liquify(target),
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
+                Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
                 Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
                 Command::Startup(generation, inputs) => {

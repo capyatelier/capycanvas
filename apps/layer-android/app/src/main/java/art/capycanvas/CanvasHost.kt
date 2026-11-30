@@ -777,6 +777,11 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
     internal fun displayInfo(available:Boolean) = post {
         Native.displayInfo(handle,available);publish(true);wake()
     }
+    internal fun displayRefresh(hertz: Float) = post {
+        frameInterval = presentationInterval(hertz)
+        Native.displayRefresh(handle, hertz)
+    }
+    private fun presentationInterval(hertz: Float) = (1_000_000_000.0 / hertz.coerceAtLeast(30f)).toLong()
     internal fun screenInfo(name:String,wide:Boolean,panelWide:Boolean,hdr:Boolean,peak:Float) = post {
         Native.screenInfo(handle,name,wide,panelWide,hdr,peak);publish(true);wake()
     }
@@ -796,7 +801,7 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
         post(canvas = true) {
             activeSurfaceGeneration = generation
             logicalWidth = width / density; logicalHeight = height / density; surfaceDensity = density
-            frameInterval = (1_000_000_000.0 / refreshRate.coerceAtLeast(30f)).toLong()
+            frameInterval = presentationInterval(refreshRate)
             Native.resize(handle, width, height, density)
             touchPolicy()
             // Sizing computes the toolbars/panels without a GPU. Publish their layout

@@ -234,6 +234,8 @@ impl GpuCanvas {
                 presentation_ns, period_ns: period, lead_ns: lead,
             });
         self.session.renderer_mut().stroke_target = target;
+        let refresh = self.session.engine().backend().clock.refresh();
+        self.session.set_display_period(refresh);
         let mut changed = self.session.frame(now_ns, presentation_ns)?;
         self.session.renderer_mut().present_chrome().map_err(|error| error.to_string())?;
         let launch = self.launch_view(interaction)?;

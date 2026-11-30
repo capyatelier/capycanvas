@@ -285,6 +285,28 @@ fn a_settling_heal_waits_on_its_wakes_instead_of_frames() {
 }
 
 #[test]
+fn a_settlement_is_timed_from_its_own_turn() {
+    let (mut input, mut engine) = healer(photo(|x, y| grey(texture_and_gradient(x, y))), DefaultBrushPreset::HealingBrush, 64., false);
+    source_at(&mut engine, 150., 256.);
+    for i in 0..9 {
+        let phase = if i == 0 { PenPhase::Down } else if i == 8 { PenPhase::Up } else { PenPhase::Move };
+        draw(&mut engine, &mut input, pen(i + 1, phase, [580. + i as f32 * 40., 256.], SampleFlags::PRIMARY));
+    }
+    assert!(engine.backend().has_pending_submission());
+    let earlier = std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + crate::READBACK_TIMEOUT;
+    while engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline, "the heal settles");
+        let r = engine.backend_mut();
+        r.ready_since = web_time::Instant::now().checked_sub(earlier);
+        r.poll_pending(view(EXTENT)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let span = std::time::Duration::from_nanos(engine.backend().wet.newest_cpu_ns().unwrap());
+    assert!(span < earlier, "an earlier turn's start is not settlement time: {span:?}");
+}
+
+#[test]
 fn settling_preserves_sources_while_navigation_and_queued_paint_wait_for_publication() {
     for preset in [DefaultBrushPreset::HealingBrush, DefaultBrushPreset::SpotHealingBrush] {
         let doc = photo(|x, y| grey(texture_and_gradient(x, y)));

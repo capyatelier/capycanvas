@@ -995,6 +995,7 @@ pub trait CanvasRenderer {
     type Error: std::error::Error + 'static;
     fn wet_status(&mut self) -> WetStatus;
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity);
+    fn set_display_rate(&mut self, hertz: u32);
     /// Classifies internal preparation state for the shared submission invariant.
     fn is_preparation_pending(_error: &Self::Error) -> bool { false }
     fn is_memory_refusal(_error: &Self::Error) -> bool { false }
@@ -1387,6 +1388,7 @@ mod tests {
         impl CanvasRenderer for Renderer {
             fn wet_status(&mut self) -> crate::WetStatus { Default::default() }
             fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
             type Error = BackendError;
             fn is_preparation_pending(error: &Self::Error) -> bool { error.0 == "preparation pending" }
             fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&TransformPreview>) -> SubmissionTurn<Self::Error> {

@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const PAGE: wgpu::Extent3d = wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 };
-pub(crate) const WRITES_PER_FRAME: usize = 12;
 
 fn contacts<'a>(packet: FramePacket<'a>, batch: &DabBatch) -> &'a [layer_render::Dab] {
     packet.dabs.get(batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize).unwrap_or_default()
@@ -146,7 +145,7 @@ impl WgpuRasterizer {
             plan.ops.push_back((index, Op::Inject { batch: index, skip }));
         }
         let pending = if washes.is_empty() { BTreeMap::new() } else { source_access::pending_roots(packet.scene) };
-        let (mut paced, mut fresh, mut room) = (Vec::new(), 0, None);
+        let (mut paced, mut room) = (Vec::new(), None);
         let holding: BTreeMap<_, _> = washes.iter().map(|(&target, wash)| (target, self.held(target, wash))).collect();
         for (target, wash) in washes {
             let current = self.wet.target(target).filter(|_| wash.existing);
@@ -161,12 +160,13 @@ impl WgpuRasterizer {
             let reset = self.resets(packet) && current.is_some();
             let inked: BTreeSet<_> = wash.fresh.intersection(&held).copied().collect();
             let tiles = if reset || capture.is_some() { held.clone() } else { inked.clone() };
-            fresh += inked.len();
             if tiles.len() < held.len() && packet.commit_rasters && !self.wet.leased(target) {
                 let ahead = if wash.injected || current.is_some_and(|wet| !wet.frozen) { MAX_STEPS_PER_FRAME } else { 0 };
+                let frame = self.wet.frames();
                 paced.extend(held.iter().filter(|tile| !inked.contains(*tile)).filter_map(|&tile| match current {
-                    None => Some((f32::INFINITY, 0, target, tile)),
-                    Some(wet) => Some((wet.due(tile, ahead, self.wet.frames())?, wet.written.get(&tile).map_or(0, |written| written.projection), target, tile)),
+                    None => Some((u64::MAX, f32::INFINITY, 0, target, tile)),
+                    Some(wet) => Some((wet.overdue(tile, frame).unwrap_or(u64::MAX), wet.due(tile, ahead, frame)?,
+                        wet.written.get(&tile).map_or(0, |written| written.projection), target, tile)),
                 }));
             }
             let added = wash.added.len();
@@ -176,8 +176,8 @@ impl WgpuRasterizer {
             outputs.extend(tiles.iter().chain(&unread).chain(&growth).chain(&wash.added).map(|&tile| (target, tile)));
             plan.writes.insert(target, Writes { tiles, capture, reset, growth });
         }
-        paced.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (.., target, tile) in paced.into_iter().take(WRITES_PER_FRAME.saturating_sub(fresh)) {
+        paced.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+        for (.., target, tile) in paced.into_iter().take(self.wet.budget()) {
             plan.writes.get_mut(&target).unwrap().tiles.insert(tile);
             outputs.insert((target, tile));
         }
@@ -251,6 +251,7 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn begin_wet(&mut self, packet: FramePacket<'_>, settling: bool) {
+        self.telemetry.timed = self.wet.writing();
         if !self.wet_plan.ready || self.wet_plan.settling != settling { self.wet_plan = self.plan_wet(packet, settling); }
         if settling { return; }
         self.wet.begin();
@@ -320,7 +321,7 @@ impl WgpuRasterizer {
         }
         let targets: Vec<_> = self.wet.targets().keys().copied().collect();
         for &target in &targets { self.read_bases(target, encoder)?; }
-        if packet.commit_rasters { self.wet.step(&self.device, encoder, now); }
+        if packet.commit_rasters { self.wet.step(&self.device, &self.queue, encoder, now); }
         for (target, planned) in writes {
             let Some(wet) = self.wet.target(target).filter(|wet| !wet.ended) else { continue };
             let flush = planned.reset || planned.capture.is_some();
@@ -334,6 +335,7 @@ impl WgpuRasterizer {
                 if self.wet.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some() && !wet.current(tile)
                     && (flush || wet.fresh.contains(&tile) || wet.due(tile, 0, frame).is_some())) { self.write_wash(target, tile, packet.scene, encoder)?; }
             }
+            self.wet.note_due(target);
             if let Some(root) = &planned.capture { self.wet.capture(target, root); }
         }
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
@@ -397,7 +399,7 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn accept_wet(&mut self) {
-        self.wet.accept(&self.raster_tiers.paint);
+        self.wet.accept(&self.raster_tiers.paint, &self.queue);
         self.wet_legacy.clear();
     }
 
@@ -414,6 +416,7 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn receive_wet(&mut self) {
+        self.wet.observe(self.telemetry.take_elapsed(), web_time::Instant::now());
         for target in self.wet.receive() { self.wet.close(target); }
     }
 }

@@ -17,6 +17,7 @@ impl CanvasRenderer for AttachedRenderer {
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) {
         if let Some(gpu) = self.0.as_deref_mut() { gpu.end_wash(target, pending); }
     }
+    fn set_display_rate(&mut self, hertz: u32) { if let Some(gpu) = self.0.as_deref_mut() { gpu.set_display_rate(hertz); } }
     fn is_preparation_pending(error: &Self::Error) -> bool { WgpuRasterizer::is_preparation_pending(error) }
     fn is_memory_refusal(error: &Self::Error) -> bool { WgpuRasterizer::is_memory_refusal(error) }
     fn preflight_image_object_affine(&self, scene: layer_core::SceneView<'_>, object: layer_core::authored::ImageObjectHandle,

@@ -114,6 +114,7 @@ struct Slot {
     busy: Arc<AtomicBool>,
     gpu_done: Arc<AtomicBool>,
     awaiting_resolve: Option<(u64, u32)>,
+    frame: u64,
 }
 
 pub struct GpuFrameTimer {
@@ -170,6 +171,7 @@ impl GpuFrameTimer {
                     busy: Arc::new(AtomicBool::new(false)),
                     gpu_done: Arc::new(AtomicBool::new(false)),
                     awaiting_resolve: None,
+                    frame: 0,
                 })
                 .collect()
         } else {
@@ -233,6 +235,7 @@ impl GpuFrameTimer {
         };
         slot.busy.store(true, Ordering::Release);
         slot.gpu_done.store(false, Ordering::Release);
+        self.slots[index].frame = frame;
         self.active = Some((index, frame, end_index));
         true
     }
@@ -317,14 +320,20 @@ impl GpuFrameTimer {
         self.slots.iter().filter(|slot|slot.awaiting_resolve.is_some() && slot.gpu_done.load(Ordering::Acquire)).count()
     }
     pub fn take_into(&self, output: &mut [GpuFrameSample]) -> usize {
+        self.drain_into(output).0
+    }
+    pub(crate) fn drain_into(&self, output: &mut [GpuFrameSample]) -> (usize, bool) {
         let Ok(mut ready) = self.ready.try_lock() else {
-            return 0;
+            return (0, false);
         };
         let count = output.len().min(ready.len());
         for sample in &mut output[..count] {
             *sample = ready.pop_front().unwrap();
         }
-        count
+        (count, ready.is_empty())
+    }
+    pub(crate) fn pending(&self, frame: u64) -> bool {
+        self.slots.iter().any(|slot| slot.frame == frame && slot.busy.load(Ordering::Acquire))
     }
     pub fn stats(&self) -> GpuFrameTimingStats {
         GpuFrameTimingStats {

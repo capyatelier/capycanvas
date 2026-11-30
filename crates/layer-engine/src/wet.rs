@@ -2,6 +2,8 @@ use super::*;
 use layer_core::{authored::ArtworkCapture, raster::RasterRevision, Selection};
 use std::collections::{BTreeMap, BTreeSet};
 
+const DISPLAY_RATES: [u32; 5] = [30, 45, 60, 90, 120];
+const DISPLAY_INTERVALS: usize = 16;
 const BUSY: &str = "Raster backing is busy; retry the edit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,6 +68,9 @@ struct Waiter {
 }
 
 #[derive(Default)]
+struct Display { presented: Option<u64>, intervals: std::collections::VecDeque<u64>, estimated: Option<u32>, reported: Option<u32>, hertz: Option<u32> }
+
+#[derive(Default)]
 pub(super) struct WetTargets {
     sent: BTreeMap<SourceTarget, Vec<StrokeId>>,
     contexts: BTreeMap<SourceTarget, WashContext>,
@@ -82,6 +87,7 @@ pub(super) struct WetTargets {
     generation: u64,
     changed_at: Option<web_time::Instant>,
     held: bool,
+    display: Display,
 }
 
 struct WetRefresh {
@@ -145,6 +151,10 @@ impl WetTargets {
         self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted && refresh.roots.iter().any(|(refreshed, _, _)| *refreshed == target))
             || self.waiting.iter().any(|waiter| waiter.boundary.as_ref().is_some_and(|boundary| boundary.targets.contains(&target)))
     }
+}
+
+fn calibrated(period_ns: u64) -> u32 {
+    DISPLAY_RATES.into_iter().rev().find(|&hertz| u64::from(hertz) * period_ns * 7 <= 8_000_000_000).unwrap_or(DISPLAY_RATES[0])
 }
 
 fn wet_batch(batch: &DabBatch) -> bool {
@@ -344,6 +354,32 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.restore_rasters.push((active.target, active.before.clone()));
         }
     }
+
+    pub(super) fn presented(&mut self, presentation_ns: u64) {
+        let display = &mut self.wet.display;
+        if let Some(interval) = display.presented.replace(presentation_ns).and_then(|last| presentation_ns.checked_sub(last)).filter(|interval| *interval > 0) {
+            if display.intervals.len() == DISPLAY_INTERVALS { display.intervals.pop_front(); }
+            display.intervals.push_back(interval);
+        }
+        if display.intervals.len() < DISPLAY_INTERVALS { return; }
+        let mut intervals: Vec<_> = display.intervals.iter().copied().collect();
+        intervals.sort_unstable();
+        display.estimated = Some(calibrated(intervals[DISPLAY_INTERVALS / 2]));
+        self.send_display_rate();
+    }
+
+    pub fn set_display_period(&mut self, period_ns: Option<u64>) {
+        self.wet.display.reported = period_ns.filter(|period| *period > 0).map(calibrated);
+        self.send_display_rate();
+    }
+
+    fn send_display_rate(&mut self) {
+        let display = &mut self.wet.display;
+        let Some(hertz) = display.reported.or(display.estimated) else { return };
+        if display.hertz.replace(hertz) != Some(hertz) { self.backend.set_display_rate(hertz); }
+    }
+
+    pub(super) fn display_rate(&self) -> Option<u32> { self.wet.display.hertz }
 
     pub(super) fn poll_wet(&mut self) -> Result<(), DocumentError> {
         let layer_render::WetStatus { wet, dropped, quiet, unowned } = self.backend.wet_status();

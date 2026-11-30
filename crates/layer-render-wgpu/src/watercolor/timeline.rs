@@ -25,13 +25,9 @@ impl Default for Timeline {
 
 impl Timeline {
     pub(crate) fn rate(&self) -> Rate { self.rate }
-    pub(crate) fn running(&self) -> bool { self.anchor.is_some() }
     pub(crate) fn paper(&self) -> u64 { self.paper }
     #[cfg(test)]
     pub(crate) fn age(&mut self, units: u64) { self.paper += units; }
-    pub(crate) fn set_display_rate(&mut self, hertz: f32) {
-        if !self.running() { self.rate = Rate::for_display(hertz); }
-    }
     pub(crate) fn start(&mut self, contact_ns: u64) { self.anchor.get_or_insert((contact_ns, 0)); }
     pub(crate) fn switch_rate(&mut self, rate: Rate) {
         if rate == self.rate { return; }
@@ -39,6 +35,7 @@ impl Timeline {
         self.rate = rate;
     }
     pub(crate) fn stop(&mut self) { self.anchor = None; }
+    pub(crate) fn running(&self) -> bool { self.anchor.is_some() }
     fn boundary(&self, ahead: u64) -> Option<u64> {
         self.anchor.map(|(base, count)| base + ((count + ahead) * SECOND_NS).div_ceil(u64::from(self.rate.per_second())))
     }

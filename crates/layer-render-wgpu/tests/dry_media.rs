@@ -1396,6 +1396,7 @@ fn render_recorded(
 impl layer_render::CanvasRenderer for RecordedDabs {
     fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
     fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
     type Error = layer_render::BackendError;
     fn resize_surface(&mut self, _width: u32, _height: u32) -> Result<(), Self::Error> {
         Ok(())

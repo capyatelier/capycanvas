@@ -78,7 +78,9 @@ class MainActivity : ComponentActivity() {
         override fun onDisplayAdded(id: Int) = Unit
         override fun onDisplayRemoved(id: Int) = Unit
         override fun onDisplayChanged(id: Int) {
-            if (window.decorView.display?.displayId == id) updateDeviceClass()
+            val display = window.decorView.display?.takeIf { it.displayId == id } ?: return
+            updateDeviceClass()
+            host.displayRefresh(display.refreshRate)
         }
     }
     override fun onStart() {
@@ -86,6 +88,7 @@ class MainActivity : ComponentActivity() {
         host.recovery.foreground()
         getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(devices, null)
         getSystemService(android.hardware.display.DisplayManager::class.java).registerDisplayListener(displays, null)
+        window.decorView.display?.let { host.displayRefresh(it.refreshRate) }
         host.systemLocalesChanged(resources.configuration.locales)
         host.filterPreviewCache.resume()
         if (!host.restartingWindow) host.workspaceInput(obj("type" to "resume"))

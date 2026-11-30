@@ -1,12 +1,12 @@
-use super::frame::WRITES_PER_FRAME;
-use super::wet::{Watermark, EPSILON, STALEST};
+use super::wet::{Gpu, Timing, Watermark, EPSILON, STALEST};
+use super::Rate;
 use crate::layer_tests::{batch, dab, placement::{paint, paint_document, paint_mut, set_source, target}};
 use crate::test_support::{float_pixels, packet, submit_ready};
 use crate::WgpuRasterizer;
 use layer_core::{color::LayerColorMode, raster::{RasterPlane, RasterRevision}, BrushExecution, DefaultBrushPreset, Document, Point, Selection, SourceTarget, StrokeId, StrokeTool};
 use layer_render::{CanvasRenderer, DabBatch, DabStyle, FramePacket};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const EXTENT: [u32; 2] = [512, 512];
@@ -171,8 +171,8 @@ fn inked_tiles_are_written_in_their_frame_and_the_rest_catch_up_within_the_share
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let layer = paint_document(WIDE, "paced wash");
     let (target, dabs) = wide_wash(&mut r, &layer);
-    let tiles = r.wet.target(target).unwrap().layer.tiles().count();
-    assert!(tiles > WRITES_PER_FRAME + 8, "the trail spans more tiles than one frame writes: {tiles}");
+    let (tiles, budget) = (r.wet.target(target).unwrap().layer.tiles().count(), r.wet.budget());
+    assert!(tiles > budget + 8, "the trail spans more tiles than one frame writes: {tiles}");
     let wet = r.wet.target(target).unwrap();
     assert!(layer_render::watercolor_footprint(&dabs, false, wet.tiles()).all(|tile| wet.current(tile)), "every inked tile is written in its frame");
     let centres: Vec<_> = dabs.iter().map(|dab| [dab.center.x as u32, dab.center.y as u32]).collect();
@@ -180,8 +180,220 @@ fn inked_tiles_are_written_in_their_frame_and_the_rest_catch_up_within_the_share
     std::thread::sleep(Duration::from_millis(40));
     idle_in(&mut r, &layer, WIDE);
     let written = current(&r, target);
-    assert!(written > 0 && written <= WRITES_PER_FRAME, "a stepping frame writes at most its share: {written}");
+    assert!(written > 0 && written <= budget, "a stepping frame writes at most its budget: {written}");
     until_in(&mut r, &layer, WIDE, "the frozen wash catches up", |r| settled(r, target));
+}
+
+#[test]
+fn the_write_budget_halves_on_render_thread_time_even_when_the_gpu_has_room() {
+    let mut wet = super::Wet::default();
+    let period = 1_000_000_000 / 60;
+    let budgets: Vec<_> = [(Gpu::Elapsed(period / 4), period), (Gpu::Elapsed(period / 4), period / 4), (Gpu::Missing, period), (Gpu::Missing, period / 4)]
+        .into_iter().map(|(gpu, cpu)| { wet.timed(cpu, gpu); wet.budget() }).collect();
+    assert_eq!(budgets, [6, 7, 4, 4], "frame CPU over 0.8 of the period halves the budget, and only a GPU sample within its share grows it");
+}
+
+#[test]
+fn the_write_budget_halves_after_a_slow_frame_and_recovers_one_tile_a_frame() {
+    let mut wet = super::Wet::default();
+    let period = 1_000_000_000 / 60;
+    let slow: Vec<_> = (0..4).map(|_| { wet.timed(0, Gpu::Elapsed(period)); wet.budget() }).collect();
+    assert_eq!(slow, [6, 3, 2, 2], "a frame over 0.8 of the display period halves the budget, to no fewer than two");
+    let fast: Vec<_> = (0..40).map(|_| { wet.timed(0, Gpu::Elapsed(period / 2)); wet.budget() }).collect();
+    assert_eq!(fast, (3..=36).chain([36; 6]).collect::<Vec<_>>(), "each frame within its share adds one tile, to at most 36");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer = paint_document(WIDE, "timed wash");
+    wide_wash(&mut r, &layer);
+    until_in(&mut r, &layer, WIDE, "a flowing wash times its frames", |r| r.wet.budget() != 12);
+}
+
+#[test]
+fn a_frame_is_timed_from_its_ready_turn_through_its_submission_and_not_while_parked() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer = paint_document(EXTENT, "timed turns");
+    idle(&mut r, &layer);
+    let frame = FramePacket { composite_all: false, ..packet(layer.scene(), EXTENT) };
+    let span = |r: &mut WgpuRasterizer, parked: Duration, working: Duration| -> Duration {
+        r.poll_pending(frame.view).unwrap();
+        crate::test_support::pace(r);
+        assert!(matches!(r.submission_turn(frame, None), layer_render::SubmissionTurn::Ready(_)), "an idle frame is ready");
+        std::thread::sleep(parked);
+        let layer_render::SubmissionTurn::Ready(ready) = r.submission_turn(frame, None) else { panic!("an idle frame is ready again") };
+        std::thread::sleep(working);
+        r.submit_ready(ready, frame).unwrap();
+        Duration::from_nanos(r.wet.newest_cpu_ns().unwrap())
+    };
+    let (parked, working) = (Duration::from_millis(200), Duration::from_millis(30));
+    let span_parked = span(&mut r, parked, Duration::ZERO);
+    assert!(span_parked < parked, "time parked between attempts is not frame time: {span_parked:?}");
+    let span_working = span(&mut r, Duration::ZERO, working);
+    assert!(span_working >= working, "work between readiness and submission is frame time: {span_working:?}");
+}
+
+#[test]
+fn a_frame_without_a_gpu_sample_changes_neither_rate_streak() {
+    let mut wet = super::Wet::default();
+    wet.set_display_rate(90);
+    let mut frames = |gpus: Vec<Gpu>| -> Vec<Rate> { gpus.into_iter().map(|gpu| { wet.stepped(5_000_000); wet.timed(5_000_000, gpu); wet.rate() }).collect() };
+    let late = frames([Gpu::Elapsed(9_500_000); 7].into_iter().chain([Gpu::Missing, Gpu::Elapsed(9_500_000)]).collect());
+    assert_eq!(late[7..], [Rate::Ninety, Rate::Sixty], "a missing sample neither ends nor extends eight late frames: {late:?}");
+    let spare = frames([Gpu::Elapsed(5_500_000); 7].into_iter().chain([Gpu::Missing, Gpu::Elapsed(5_500_000)]).collect());
+    assert_eq!(spare[7..], [Rate::Sixty, Rate::Ninety], "a missing sample neither ends nor extends eight spare frames: {spare:?}");
+}
+
+#[test]
+fn each_frame_is_judged_once_by_its_own_gpu_sample_in_submission_order() {
+    let mut wet = super::Wet::default();
+    let (period, now) = (1_000_000_000 / 60, Instant::now());
+    for frame in 1..=3 { wet.submitted_frame(Instant::now(), Timing::Awaiting(frame)); }
+    wet.observe(vec![(2, Some(period / 4)), (7, Some(period))], now);
+    assert_eq!(wet.budget(), 12, "a later frame's sample waits for the earlier frame's, and another frame's sample is ignored");
+    wet.observe(vec![(1, Some(period))], now);
+    assert_eq!(wet.budget(), 7, "the late first frame halves the budget, then the second frame's own sample adds one");
+    wet.observe(vec![(3, None)], now);
+    wet.observe(vec![(3, Some(period))], now);
+    assert_eq!(wet.budget(), 7, "a failed sample leaves the budget, and a frame is judged once");
+    for frame in 4..=12 { wet.submitted_frame(Instant::now(), Timing::Awaiting(frame)); }
+    wet.observe(vec![(5, Some(period / 4))], now);
+    assert_eq!(wet.budget(), 7, "an outstanding sample holds later frames back however many are waiting");
+    wet.observe(vec![(4, None)], now);
+    assert_eq!(wet.budget(), 8, "a cancelled sample stops holding later frames back");
+}
+
+#[test]
+fn a_valid_sample_delivered_many_frames_later_still_judges_its_frame() {
+    let mut wet = super::Wet::default();
+    for submission in 1..=50u64 {
+        wet.submitted_frame(Instant::now() - Duration::from_millis(2), if submission % 5 == 1 { Timing::Awaiting(submission) } else { Timing::Absent });
+        let delivered = submission.checked_sub(10).filter(|frame| frame % 5 == 1);
+        wet.observe(delivered.map(|frame| (frame, Some(15_000_000))).into_iter().collect(), Instant::now());
+    }
+    assert_eq!((wet.budget(), wet.rate()), (2, Rate::FortyFive),
+        "eight 15 ms samples, each delivered ten submissions later between unsampled frames, halve the budget and step the 60 Hz solver down");
+}
+
+#[test]
+fn without_gpu_timestamps_cpu_headroom_raises_the_budget_only_while_completions_keep_pace() {
+    let mut wet = super::Wet::default();
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    let completion = |wet: &mut super::Wet| { let done = Arc::new(OnceLock::new()); wet.submitted_frame(Instant::now(), Timing::Completion(done.clone())); done };
+    let paced = completion(&mut wet);
+    wet.observe(Vec::new(), Instant::now());
+    assert_eq!(wet.budget(), 12, "a frame waits for its completion");
+    paced.set(Instant::now()).unwrap();
+    wet.observe(Vec::new(), Instant::now());
+    assert_eq!(wet.budget(), 13, "a cheap frame whose work completed within its share adds one");
+    completion(&mut wet).set(Instant::now() + period).unwrap();
+    wet.observe(Vec::new(), Instant::now());
+    completion(&mut wet);
+    wet.observe(Vec::new(), Instant::now() + period);
+    assert_eq!(wet.budget(), 13, "a completion later than its share, or none by then, adds nothing");
+    wet.timed(period.as_nanos() as u64, Gpu::Paced(true));
+    assert_eq!(wet.budget(), 7, "render-thread time over its share still halves the budget");
+}
+
+#[test]
+fn only_work_completed_within_its_share_lets_the_solver_recover() {
+    let mut wet = super::Wet::default();
+    wet.set_display_rate(120);
+    let mut frames = |cpu_ms: u64, on_time: bool| -> Vec<Rate> { (0..8).map(|_| { wet.timed(cpu_ms * 1_000_000, Gpu::Paced(on_time)); wet.rate() }).collect() };
+    assert_eq!(frames(9, false).last(), Some(&Rate::Ninety), "eight frames over 0.8 of the period step down");
+    let late = frames(2, false);
+    assert!(late.iter().all(|rate| *rate == Rate::Ninety), "cheap frames whose work completes late do not raise the solver: {late:?}");
+    assert_eq!(frames(2, true).last(), Some(&Rate::OneTwenty), "eight cheap frames whose work completes within its share return to the display rate");
+}
+
+#[test]
+fn a_step_that_fits_in_its_frame_keeps_the_display_rate() {
+    let mut wet = super::Wet::default();
+    wet.set_display_rate(90);
+    for _ in 0..60 {
+        wet.stepped(5_000_000);
+        wet.timed(5_000_000, Gpu::Elapsed(7_000_000));
+    }
+    assert_eq!(wet.rate(), Rate::Ninety, "a 5 ms step whose 7 ms GPU and 5 ms CPU frame fits an 11.1 ms period keeps 90 Hz");
+}
+
+#[test]
+fn the_wash_steps_at_the_display_rate_and_one_rate_lower_under_load() {
+    let mut wet = super::Wet::default();
+    for (hertz, rate) in [(120, Rate::OneTwenty), (45, Rate::FortyFive), (90, Rate::Ninety)] {
+        wet.set_display_rate(hertz);
+        assert_eq!(wet.rate(), rate, "{hertz} Hz");
+    }
+    let load = |wet: &mut super::Wet, frames: usize, step_ms: f64, gpu_ms: f64, cpu_ms: f64| -> Vec<Rate> {
+        (0..frames).map(|_| { wet.stepped((step_ms * 1e6) as u64); wet.timed((cpu_ms * 1e6) as u64, Gpu::Elapsed((gpu_ms * 1e6) as u64)); wet.rate() }).collect()
+    };
+    assert!(load(&mut wet, 30, 5., 7., 5.).iter().all(|rate| *rate == Rate::Ninety), "a 5 ms step in a 7 ms frame keeps 90 Hz on an 11.1 ms period");
+    let late = load(&mut wet, 8, 5., 9.5, 5.);
+    assert!(late[..7].iter().all(|rate| *rate == Rate::Ninety) && late[7] == Rate::Sixty, "eight frames over 0.8 of the period step down: {late:?}");
+    assert!(load(&mut wet, 30, 5., 7.5, 5.).iter().all(|rate| *rate == Rate::Sixty), "a frame that would pass 0.7 of the period with the higher rate's extra steps holds the lower rate");
+    let spare = load(&mut wet, 8, 5., 5.5, 5.);
+    assert!(spare[..7].iter().all(|rate| *rate == Rate::Sixty) && spare[7] == Rate::Ninety, "eight frames with room for the extra steps return to the display rate: {spare:?}");
+    assert!(load(&mut wet, 30, 0.5, 1., 1.).iter().all(|rate| *rate == Rate::Ninety), "no load steps above the display rate");
+    assert_eq!(load(&mut wet, 8, 0.5, 1., 9.5).last(), Some(&Rate::Sixty), "render-thread time over 0.8 of the period also steps down");
+    let mut attached = crate::AttachedRenderer(Some(Box::new(WgpuRasterizer::new_native_headless(Default::default()).unwrap())));
+    attached.set_display_rate(120);
+    let r = attached.0.as_deref_mut().unwrap();
+    assert_eq!(r.wet.rate(), Rate::OneTwenty, "the attached renderer forwards the display rate");
+    let mut layer = paint_document(EXTENT, "timed steps");
+    draw(r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
+    until(r, &layer, "the wash times its steps", |r| r.wet.step_costs() > 0);
+}
+
+#[test]
+fn a_frame_is_judged_under_the_display_mode_it_was_submitted_in() {
+    let mut wet = super::Wet::default();
+    let submit = |wet: &mut super::Wet, ticket: u64, cpu_ms: u64| wet.submitted_frame(Instant::now() - Duration::from_millis(cpu_ms), Timing::Awaiting(ticket));
+    submit(&mut wet, 1, 8);
+    submit(&mut wet, 2, 2);
+    wet.set_display_rate(120);
+    wet.observe(vec![(1, Some(8_000_000))], Instant::now());
+    assert_eq!(wet.budget(), 13, "an 8 ms frame submitted at 60 Hz fits its own period after the display switches to 120 Hz");
+    for _ in 0..7 { wet.timed(9_000_000, Gpu::Elapsed(9_000_000)); }
+    wet.observe(vec![(2, Some(15_000_000))], Instant::now());
+    assert_eq!(wet.rate(), Rate::OneTwenty, "a late frame submitted at 60 Hz does not complete eight late frames at 120 Hz");
+}
+
+#[test]
+fn a_discarded_frame_keeps_the_rate_its_turn_chose() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer = paint_document(EXTENT, "discarded frame");
+    idle(&mut r, &layer);
+    let period = 1_000_000_000 / 60;
+    for _ in 0..7 { r.wet.timed(0, Gpu::Elapsed(period)); }
+    r.wet.submitted_frame(Instant::now(), Timing::Elapsed(Some(period)));
+    r.test.discard_frame = true;
+    submit_ready(&mut r, packet(layer.scene(), EXTENT)).unwrap();
+    assert!(!r.test.discard_frame, "the frame's encoder is dropped");
+    assert_eq!(r.wet.rate(), Rate::FortyFive, "the eighth late frame steps the solver down although the next frame is discarded");
+}
+
+#[test]
+fn a_mode_change_mid_flow_clamps_the_solver_at_its_next_step_and_a_higher_ceiling_waits_for_room() {
+    let mut wet = super::Wet::default();
+    wet.set_display_rate(120);
+    wet.timeline_mut().start(0);
+    for frame in 1..=5 {
+        let timeline = wet.timeline_mut();
+        for _ in 0..timeline.due(frame * 8_333_334) { timeline.advance(); }
+    }
+    let before = *wet.timeline_mut();
+    wet.set_display_rate(60);
+    let after = *wet.timeline_mut();
+    assert_eq!((after.rate(), after.paper(), after.tick().grow), (Rate::Sixty, before.paper(), before.tick().grow),
+        "a lower mode takes effect at once and keeps paper time and the growth phase");
+    assert_eq!((after.seal(), after.next_due()), (before.seal(), before.seal().map(|seal| seal + 16_666_667)), "the next step is the first at the new rate");
+    wet.set_display_rate(120);
+    assert_eq!(wet.rate(), Rate::Sixty, "a higher mode mid-flow does not raise the solver by itself");
+    let rates: Vec<_> = (0..16).map(|_| { wet.stepped(500_000); wet.timed(1_000_000, Gpu::Elapsed(1_000_000)); wet.rate() }).collect();
+    assert_eq!((rates[7], rates[15]), (Rate::Ninety, Rate::OneTwenty), "frames with room climb to the new ceiling: {rates:?}");
+    wet.set_display_rate(90);
+    wet.timeline_mut().stop();
+    wet.set_display_rate(60);
+    assert_eq!(wet.rate(), Rate::Sixty, "a stopped solver takes the display rate");
+    wet.set_display_rate(120);
+    assert_eq!(wet.rate(), Rate::OneTwenty, "a stopped solver takes a higher display rate too");
 }
 
 fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Document, SourceTarget) {
@@ -193,10 +405,14 @@ fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Do
     (layer, target)
 }
 
-fn step_with(r: &mut WgpuRasterizer, layer: &Document, target: SourceTarget, sampled: bool, change: impl Fn([u32; 2]) -> (f32, u32)) {
+fn step_with_in(r: &mut WgpuRasterizer, layer: &Document, extent: [u32; 2], target: SourceTarget, sampled: bool, change: impl Fn([u32; 2]) -> (f32, u32)) {
     r.wet.advance(target, 1);
     if sampled { r.wet.sample(target, change); }
-    idle(r, layer);
+    idle_in(r, layer, extent);
+}
+
+fn step_with(r: &mut WgpuRasterizer, layer: &Document, target: SourceTarget, sampled: bool, change: impl Fn([u32; 2]) -> (f32, u32)) {
+    step_with_in(r, layer, EXTENT, target, sampled, change);
 }
 
 fn only(tile: [u32; 2], change: f32, borders: u32) -> impl Fn([u32; 2]) -> (f32, u32) { move |at| if at == tile { (change, borders) } else { (0., 0) } }
@@ -212,6 +428,28 @@ fn a_tile_changed_below_epsilon_is_skipped_and_written_within_the_staleness_cap(
     assert!(written(&r, target, tile), "a change of epsilon is written in its frame");
     let frames: Vec<bool> = (0..STALEST).map(|_| { step_with(&mut r, &layer, target, true, only(tile, EPSILON / 64., 0)); written(&r, target, tile) }).collect();
     assert!(!frames[0] && frames.contains(&true), "a change below epsilon waits and is written within the cap: {frames:?}");
+}
+
+#[test]
+fn a_faint_due_tile_is_written_eight_frames_after_it_falls_due_while_strong_tiles_fill_every_budget() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer = paint_document(WIDE, "faint tile");
+    let points: Vec<_> = (0..40).map(|i| [128. + 256. * (i % 8) as f32, 128. + 256. * (i / 8) as f32]).collect();
+    let (dabs, stroke) = trail(&layer, 1, &points, 60.);
+    submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &[DabBatch { style: drying(), ..stroke }], ..packet(layer.scene(), WIDE) }).unwrap();
+    let (target, faint) = (target(&layer), [0, 0]);
+    until_in(&mut r, &layer, WIDE, "the wash settles", |r| settled(r, target));
+    let reader = r.wet.lease([target]);
+    step_with_in(&mut r, &layer, WIDE, target, true, only(faint, EPSILON, 0));
+    drop(reader);
+    let frames: Vec<bool> = (0..4 * STALEST).map(|_| {
+        let writes = r.wet.writes();
+        step_with_in(&mut r, &layer, WIDE, target, true, |tile| if tile == faint { (EPSILON, 0) } else { (1., 0) });
+        assert_eq!(r.wet.writes() - writes, r.wet.budget() as u64, "the strong tiles fill whatever budget the frame planned");
+        written(&r, target, faint)
+    }).collect();
+    let first = frames.iter().position(|written| *written);
+    assert!(first.is_some_and(|frame| frame < STALEST as usize), "nothing overdue is ahead of the faint tile, so it is written within eight frames of falling due: {frames:?}");
 }
 
 #[test]
@@ -254,8 +492,14 @@ fn a_capture_after_skipped_writes_saves_the_exact_projection() {
 fn a_two_tone_layer_writes_every_changed_tile() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let (layer, target) = settled_wash(&mut r, "two-tone changes", LayerColorMode::TwoTone);
+    for _ in 0..8 { r.wet.timed(1_000_000_000, Gpu::Missing); }
+    let (budget, tiles) = (r.wet.budget() as u64, r.wet.target(target).unwrap().layer.tiles().count() as u64);
+    assert!(tiles > budget, "late frames leave fewer writes than the wash has tiles");
     step_with(&mut r, &layer, target, true, only([0, 0], EPSILON / 64., 0));
+    let mut frames = 1;
+    while stale(&r, target) > 0 && frames < STALEST { idle(&mut r, &layer); frames += 1; }
     assert_eq!(stale(&r, target), 0, "a two-tone wash writes every tile its step changed");
+    assert!(frames <= tiles.div_ceil(budget), "it writes them as its budget allows, not at the staleness cap: {frames} frames");
 }
 
 #[test]
@@ -313,7 +557,7 @@ fn a_settlement_continuation_does_no_wet_work() {
     assert!(plan.ops.is_empty() && plan.writes.is_empty() && plan.outputs.is_empty(), "a continuation plans no injection, step or flush");
     let (projection, written) = (r.wet.target(target).unwrap().projection, r.wet.writes());
     r.wet_plan = plan;
-    r.submit_frame(frame, None, true).unwrap();
+    r.submit_frame(frame, None, true, Instant::now()).unwrap();
     let wet = r.wet.target(target).unwrap();
     assert!(wet.projection == projection && r.wet.watermark(target).is_some_and(|mark| mark.accepted == 1) && r.wet.writes() == written && !r.wet.flushed(target, &root),
         "a continuation leaves the wash and the layer as the producing frame fixed them");

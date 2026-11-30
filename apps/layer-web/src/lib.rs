@@ -1193,13 +1193,14 @@ impl WebApp {
                 .map_err(js)?,
         )
     }
-    pub fn frame(&mut self, now_ms: f64, presentation_ms: f64) -> Result<JsValue, JsValue> {
+    pub fn frame(&mut self, now_ms: f64, presentation_ms: f64, display_interval_ms: Option<f64>) -> Result<JsValue, JsValue> {
         if !self.gpu_ready() {
             return serialize(&layer_ui::UiChange::default());
         }
         self.prepare_startup()?;
         self.startup = self.rasterizer()?.poll_startup().map_err(js)?;
         let mut change = if self.startup.canvas_ready {
+            self.session.set_display_period(display_interval_ms.map(|ms| (ms * 1_000_000.) as u64));
             self.session.frame((now_ms * 1_000_000.) as u64,(presentation_ms * 1_000_000.) as u64).map_err(js)?
         } else {layer_ui::UiChange::default()};
         // Compiler completions wake the browser explicitly. Once the brush is
