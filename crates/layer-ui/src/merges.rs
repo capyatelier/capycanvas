@@ -99,7 +99,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .iter()
             .chain(&[CommandId::MergeVisible, CommandId::StampVisible, CommandId::FlattenImage])
             .map(|&command| {
-                let state = self.command(command);
+                let state = self.published_command(command);
                 ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command }) }
             })
             .collect()

@@ -131,13 +131,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     fn effect_insert_enabled(&self) -> bool {
-        self.selection_masks.target().is_none() && self.require_document_idle().is_ok()
+        self.selection_masks.target().is_none() && self.published_idle_gates().document
     }
     /// Layer › New entries for the bundled fill generators and the Dodge &
     /// Burn layer.
     pub(crate) fn fill_layer_items(&self) -> Vec<ContextMenuItem> {
         let enabled = self.effect_insert_enabled();
-        let dodge_burn = self.command(CommandId::NewDodgeBurnLayer);
+        let dodge_burn = self.published_command(CommandId::NewDodgeBurnLayer);
         [(MessageId::MENU_SOLID_COLOR_FILL, "solid_color"), (MessageId::MENU_GRADIENT_FILL, "gradient_fill"), (MessageId::RESOURCES_FILTER_PAPER, "paper")]
             .into_iter()
             .filter(|(_, id)| self.effect_catalog.get(id).is_some())
@@ -155,7 +155,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         matches!(id, CommandId::SoftProofSetup | CommandId::GamutWarning | CommandId::PreviewSdr)
     }
     fn menu_command(&self, id: CommandId) -> ContextMenuItem {
-        let state = self.command(id);
+        let state = self.published_command(id);
         let mut item = ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command: id });
         item.enabled = state.enabled;
         item.selected = id.is_toggle().then_some(state.selected);
@@ -286,9 +286,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn zoom_menu(&self) -> ZoomMenu {
-        let idle = self.navigation_idle();
+        let idle = self.published_idle_gates().navigation;
         let command = |id: CommandId| {
-            let state = self.command(id);
+            let state = self.published_command(id);
             ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command: id }) }
         };
         let level = |zoom: f32| ContextMenuItem {
@@ -318,7 +318,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ],
         }
         .with_shortcuts_localized(&self.state.settings, self.state.platform, self.localization());
-        ZoomMenu { menu, rotation_section: 3, buttons: NAVIGATOR_COMMANDS.into_iter().map(|id| self.command(id)).collect() }
+        ZoomMenu { menu, rotation_section: 3, buttons: NAVIGATOR_COMMANDS.into_iter().map(|id| self.published_command(id).into_owned()).collect() }
     }
 }
 

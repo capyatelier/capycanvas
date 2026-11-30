@@ -439,17 +439,20 @@ selection and formatted shortcut hints. Typed actions carry values for brush siz
 identity/properties/order, panel moves, split sizes, themes, and settings.
 There is no stringly typed event bus or generic patch language.
 
-Retained controls use `UiState.commands`. Its enabled states stay at their
-pre-contact values while canvas input is pending or active, so drawing does not
-dim the toolbar on every stroke. Previously unavailable commands remain dim;
-release or cancellation refreshes availability. Selection, icons, labels and
-brush/color feedback continue updating during the contact. Unsupported platform
-commands and a closed document still disable immediately. `UiSession::command`
+Retained controls and menus use `UiState.commands`. Its enabled states stay at
+their pre-contact values while canvas input is pending or active, including a
+lift that is still settling or receiving sensor corrections, so drawing does not
+dim the toolbar or change a menu on every stroke. Previously unavailable
+commands remain dim; availability refreshes once the canvas is idle. Selection,
+icons, labels and brush/color feedback continue updating during the contact.
+Unsupported platform commands and a closed document still disable immediately.
+Menu rows that are not commands, such as filters, fills, workspace actions and
+zoom levels, keep their pre-contact availability the same way. `UiSession::command`
 and dispatch use live availability, including the temporary canvas lock, so a
-shortcut or second contact cannot execute an unsafe action during a stroke.
-Menus requested during a stroke also use live availability. The retained Layers
-footer follows the published commands and refreshes with them, including when a
-temporary workspace lock ends without a document edit.
+menu item, shortcut or second contact cannot execute an unsafe action during a
+stroke. The retained Layers footer follows the published commands and refreshes
+with them, including when a temporary workspace lock ends without a document
+edit.
 
 Each command also publishes `disabled_reason`: the text
 `command_disabled_reason` returns, or null while the command is enabled. The key

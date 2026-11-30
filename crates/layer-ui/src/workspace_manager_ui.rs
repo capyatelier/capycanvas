@@ -34,8 +34,16 @@ pub struct ManagedWorkspace {
     pub switcher: Vec<WorkspaceChoice>,
 }
 impl ManagedWorkspace {
+    pub(crate) fn waits_for_idle(&self, command: &WorkspaceCommand) -> bool {
+        match command {
+            WorkspaceCommand::Switch { id } => *id != self.id,
+            WorkspaceCommand::New | WorkspaceCommand::ResetBrushes | WorkspaceCommand::ResetLayout | WorkspaceCommand::LayoutHistory => true,
+            _ => false,
+        }
+    }
     pub(crate) fn menu(&self, idle: bool, can_reset: bool, localizer: &Localizer) -> ContextMenuItem {
-        let command = |label: &str, command: WorkspaceCommand, enabled: bool| {
+        let command = |label: &str, command: WorkspaceCommand, available: bool| {
+            let enabled = available && (idle || !self.waits_for_idle(&command));
             let mut item = ContextMenuItem::command(label, UiAction::WorkspaceManager { command });
             item.enabled = enabled;
             item
@@ -58,7 +66,7 @@ impl ManagedWorkspace {
                 let mut item = command(
                     &choice.name,
                     WorkspaceCommand::Switch { id: choice.id },
-                    idle || selected,
+                    true,
                 );
                 item.selected = Some(selected);
                 item
@@ -69,21 +77,21 @@ impl ManagedWorkspace {
             vec![
                 choices,
                 vec![
-                    command(&localizer.text(MessageId::WORKSPACE_ACTION_NEW_WORKSPACE), WorkspaceCommand::New, idle),
+                    command(&localizer.text(MessageId::WORKSPACE_ACTION_NEW_WORKSPACE), WorkspaceCommand::New, true),
                     command(&localizer.text(MessageId::WORKSPACE_ACTION_MANAGE_WORKSPACES), WorkspaceCommand::Manage, true),
                 ],
                 vec![
-                    command(&localizer.text(MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY), WorkspaceCommand::LayoutHistory, idle),
+                    command(&localizer.text(MessageId::WORKSPACE_ACTION_LAYOUT_HISTORY), WorkspaceCommand::LayoutHistory, true),
                     command(
                         &localizer.text(MessageId::WORKSPACE_ACTION_RESTORE_STARTING_LAYOUT),
                         WorkspaceCommand::ResetLayout,
-                        idle && can_reset,
+                        can_reset,
                     ),
                 ],
                 vec![command(
                     &localizer.text(MessageId::WORKSPACE_ACTION_RESET_ALL_BRUSHES),
                     WorkspaceCommand::ResetBrushes,
-                    idle,
+                    true,
                 )],
             ],
         );

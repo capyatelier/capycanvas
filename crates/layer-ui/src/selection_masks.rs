@@ -217,7 +217,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn selection_command_item(&self, command: CommandId) -> ContextMenuItem {
-        let state = self.command(command);
+        let state = self.published_command(command);
         let mut item = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command });
         item.enabled = state.enabled;
         item.selected = command.is_toggle().then_some(state.selected);
@@ -233,7 +233,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 match layer {
                     None => ContextMenuItem { label: label.to_string(), ..self.selection_command_item(kind.command()) },
                     Some(id) => ContextMenuItem {
-                        enabled: self.require_document_idle().is_ok() && !self.engine.document().is_locked(id),
+                        enabled: self.published_idle_gates().document && !self.engine.document().is_locked(id),
                         ..ContextMenuItem::command(
                             label.as_ref(),
                             UiAction::Selection { action: SelectionAction::BeginRefine { kind, layer: Some(occurrence_token(id)) } },
@@ -288,7 +288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return item;
             }
             ContextMenuItem {
-                enabled: self.command(command).enabled,
+                enabled: self.published_command(command).enabled,
                 ..ContextMenuItem::command(label, UiAction::Invoke { command })
             }
         };

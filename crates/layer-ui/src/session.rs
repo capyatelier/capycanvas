@@ -258,6 +258,12 @@ struct CustomizationCopy {
     color_picker_buttons: Vec<(ToolbarControl, std::sync::Arc<str>)>,
     workspace_labels: Option<std::sync::Arc<WorkspaceMenuCopy>>,
 }
+#[derive(Clone, Copy, Default)]
+struct IdleGates {
+    document: bool,
+    navigation: bool,
+    workspace: bool,
+}
 /// A host-owned session: call inline or put the entire owner behind a host
 /// worker's message boundary. It never creates threads or calls UI callbacks.
 pub struct UiSession<R: CanvasRenderer> {
@@ -284,6 +290,7 @@ pub struct UiSession<R: CanvasRenderer> {
     state: UiState,
     last_toolbar_context: Option<ToolbarContext>,
     frame_commands_pending: bool,
+    published_idle: IdleGates,
     pub(crate) brush_stamps: crate::toolbar_preview::StampRequests,
     canvas_bar: canvas_bar::CanvasBarState,
     notices: notices::Notices,
@@ -731,6 +738,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             effect_catalog,
             last_toolbar_context: None,
             frame_commands_pending: false,
+            published_idle: IdleGates::default(),
             brush_stamps: Default::default(),
             canvas_bar: Default::default(),
             notices: Default::default(),
@@ -918,10 +926,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn workspace_menu(&self) -> ContextMenu {
         let command = |id: CommandId| {
-            let state = self.command(id);
+            let state = self.published_command(id);
             let mut item = ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command: id });
             item.enabled = state.enabled;
-            item.hint = state.shortcut;
+            item.hint = state.shortcut.clone();
             item
         };
         let mut menu = ContextMenu {
@@ -947,7 +955,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let toolbar_actions = menu.sections.remove(0);
             let drawings = menu.sections.remove(0);
             let workspaces = workspace.menu(
-                self.require_workspace_idle().is_ok(),
+                self.published_idle_gates().workspace,
                 self.state.workspace.layout.starting_layout_available(&workspace.baseline, self.phone_layout().is_some()),
                 self.localization(),
             );
@@ -2545,6 +2553,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             shortcut: retained.map_or_else(|| self.state.settings.action_shortcut_localized(&UiAction::Invoke { command: id }, self.state.platform, &self.state.localization), |command| command.shortcut.clone()),
         }
     }
+    pub(crate) fn published_command(&self, id: CommandId) -> std::borrow::Cow<'_, CommandState> {
+        self.state.commands.get(id as usize).filter(|command| command.id == id)
+            .map_or_else(|| std::borrow::Cow::Owned(self.command(id)), std::borrow::Cow::Borrowed)
+    }
+    fn idle_gates(&self) -> IdleGates {
+        IdleGates {
+            document: self.document_idle_reason().is_none(),
+            navigation: self.navigation_idle(),
+            workspace: self.require_workspace_idle().is_ok(),
+        }
+    }
+    fn published_idle_gates(&self) -> IdleGates {
+        if self.canvas_idle() { self.idle_gates() } else { self.published_idle }
+    }
     fn command_tooltip(&self, id: CommandId, label: &str) -> String {
         let label = self.tools.tooltip_label(id, label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
         self.state.settings.action_tooltip_localized(&label, &UiAction::Invoke { command: id }, self.state.platform, &self.state.localization)
@@ -3484,12 +3506,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::WorkspaceManager { command } => {
-                if self.managed_workspace.is_none() {
+                let Some(workspace) = &self.managed_workspace else {
                     return Err("Workspace management is not connected".into());
-                }
+                };
+                let waits = workspace.waits_for_idle(&command);
                 let switch = matches!(command, WorkspaceCommand::Switch { .. });
-                let current = matches!(&command, WorkspaceCommand::Switch { id }
-                    if self.managed_workspace.as_ref().is_some_and(|w| &w.id == id));
+                let current = matches!(&command, WorkspaceCommand::Switch { id } if &workspace.id == id);
+                if waits { self.require_workspace_idle()?; }
                 if !current { self.request(HostRequestKind::Workspace { command })?; }
                 let closed = !switch && std::mem::take(&mut self.state.phone.menu);
                 if current && !closed {
@@ -6818,6 +6841,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         #[cfg(test)]
         test_support::COMMAND_REFRESHES.with(|count| count.set(count.get() + 1));
         let canvas_idle = self.canvas_idle();
+        if canvas_idle { self.published_idle = self.idle_gates(); }
         let mut changed = false;
         for (index, id) in CommandId::ALL.into_iter().enumerate() {
             let (enabled, selected) = self.command_flags(id);
@@ -13652,16 +13676,11 @@ mod tests {
         let row = serialize(app.layer_menu(occurrence_token(doc.working.occurrence.unwrap()), true).unwrap());
         assert_eq!(menu[0][0]["label"], app.localization().text(MessageId::RESOURCES_LAYER_MENU_NEW).as_ref(), "New stays while a mask is edited");
         assert_eq!(menu.as_array().unwrap()[1..], row.as_array().unwrap()[..]);
+        let filters = app.application_menu(ApplicationMenu::Filter);
+        assert!(filters.sections[0].iter().flat_map(|c| c.sections.iter().flatten()).all(|item| item.enabled));
         app.pen.push(event(&app, 1, PenPhase::Hover, 0.)).unwrap();
         assert!(!app.command(CommandId::SelectAll).enabled);
-        assert!(
-            app.application_menu(ApplicationMenu::Filter)
-                .sections
-                .iter()
-                .flatten()
-                .flat_map(|c| c.sections.iter().flatten())
-                .all(|item| !item.enabled)
-        );
+        assert_eq!(app.application_menu(ApplicationMenu::Filter), filters, "pending input keeps the published filters");
     }
 
     #[test]

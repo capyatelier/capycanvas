@@ -579,7 +579,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn bar_command_item(&self, id: CommandId) -> ContextMenuItem {
-        let state = self.command(id);
+        let state = self.published_command(id);
         ContextMenuItem {
             enabled: state.enabled,
             selected: state.checkable.then_some(state.selected),
@@ -590,7 +590,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn mask_menu_sections(&self) -> Vec<Vec<ContextMenuItem>> {
         let doc = self.engine.document();
         let l = self.localization();
-        let enabled = self.command(CommandId::MaskSelection).enabled;
+        let enabled = self.published_command(CommandId::MaskSelection).enabled;
         let masks = doc.working.occurrence.and_then(|id| Some((id, doc.scene().occurrence(id)?.mask.is_some()))).map(|(id, masked)| {
             [
                 (false, if masked { MessageId::RESOURCES_LAYER_MENU_REPLACE_MASK_REVEAL_SELECTION } else { MessageId::RESOURCES_LAYER_MENU_MASK_REVEAL_SELECTION }),
@@ -648,10 +648,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn canvas_bar_contact(&self) -> bool {
         self.interaction.pointer.is_some() || self.touch.is_active()
-    }
-
-    fn published(&self, id: CommandId) -> CommandState {
-        self.state.commands.iter().find(|c| c.id == id).cloned().unwrap_or_else(|| self.command(id))
     }
 
     /// Escape dismisses what the bar edits: a selected object, guide or Clone
@@ -748,7 +744,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     continue;
                 }
             };
-            let state = self.published(id);
+            let state = self.published_command(id).into_owned();
             let group = ToolSettingAction { command: id, checkable: state.checkable }.group();
             match (group, items.last_mut().map(|item| &mut item.option)) {
                 (Some(group), Some(ToolOption::Choice { id: current, items, .. })) if *current == group.id() => {
@@ -821,7 +817,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PlanItem::Button(id, label) => (id, self.localization().text(label)),
             PlanItem::Divider => unreachable!("dividers mark the next item"),
         };
-        let state = self.published(id);
+        let state = self.published_command(id).into_owned();
         CanvasBarItem {
             option: ToolOption::Action {
                 checkable: state.checkable && matches!(item, PlanItem::Command(_)),
@@ -840,7 +836,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn canvas_bar_menu_item(&self, menu: CanvasBarMenu) -> CanvasBarItem {
-        let current = menu.shown().iter().find(|&&id| self.published(id).selected).map(|&id| self.bar_label(id));
+        let current = menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id));
         CanvasBarItem {
             option: match menu.primary() {
                 Some(id) => self.canvas_bar_item(PlanItem::Command(id)).option,
@@ -900,7 +896,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// A bar item's dropdown, before its actions are tied to a bar context.
     fn canvas_bar_menu_sections(&self, menu: CanvasBarMenu) -> Vec<Vec<ContextMenuItem>> {
         let command = |id: CommandId| {
-            let state = self.command(id);
+            let state = self.published_command(id);
             ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: id }) }
         };
         let commands = |ids: &[CommandId]| ids.iter().map(|&id| self.bar_command_item(id)).collect::<Vec<_>>();

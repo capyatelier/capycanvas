@@ -193,7 +193,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(LayerKind::Object) => CommandId::RasterizeLayer,
             _ => return Vec::new(),
         };
-        let state = self.command(command);
+        let state = self.published_command(command);
         vec![ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.to_string(), UiAction::Invoke { command }) }]
     }
 }

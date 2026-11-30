@@ -93,9 +93,12 @@ fn zoom_menu_groups_zoom_and_rotation_controls() {
         assert_eq!(s.state.camera.zoom, zoom);
         assert!(device_pixels(&s));
     }
+    let idle = serde_json::to_value(s.zoom_menu()).unwrap();
     s.pen(event(&s, 1, PenPhase::Down, 1.));
-    let busy = s.zoom_menu();
-    assert!(busy.menu.sections.iter().flatten().all(|i| !i.enabled), "no zoom item runs under a contact");
+    assert_eq!(serde_json::to_value(s.zoom_menu()).unwrap(), idle, "a contact keeps the published zoom menu");
+    for item in menu.menu.sections.iter().flatten() {
+        assert!(s.dispatch(item.action.clone().unwrap()).is_err(), "no zoom item runs under a contact: {item:?}");
+    }
     assert_eq!(serde_json::to_value(NumericControl::zoom()).unwrap()["mapping"], serde_json::json!({"type": "log"}));
 }
 

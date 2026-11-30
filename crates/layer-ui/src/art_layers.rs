@@ -1365,8 +1365,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         use LayerAction as A;
         let l = self.localization();
         let tools = &self.state.layer_tools;
-        let enabled = |id| self.state.commands.iter().find(|command| command.id == id)
-            .map_or_else(|| self.command(id).enabled, |command| command.enabled);
+        let enabled = |id| self.published_command(id).enabled;
         let invoke = |command: CommandId| (UiAction::Invoke { command }, enabled(command));
         let add = enabled(CommandId::AddLayer);
         LayerFooterButton::ORDER.into_iter().map(|button| {
@@ -1431,7 +1430,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if handle.is_some() && handle == doc.working.occurrence {
             sections.push(self.fill_layer_items());
             sections.push([CommandId::CopySelectionToLayer, CommandId::CutSelectionToLayer].map(|command| {
-                let state = self.command(command);
+                let state = self.published_command(command);
                 ContextMenuItem { enabled: state.enabled, ..ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command }) }
             }).into());
         }
@@ -1501,7 +1500,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if Some(handle) != doc.working.occurrence {
                 return item(label, action);
             }
-            let state = self.command(command);
+            let state = self.published_command(command);
             ContextMenuItem {
                 enabled: state.enabled,
                 selected: command.is_toggle().then_some(state.selected),
@@ -1650,7 +1649,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 check(self.localization().text(MessageId::RESOURCES_LAYER_MENU_USE_AS_REFERENCE).as_ref(), A::Reference { id }, l.reference)
             });
             if Some(handle) == doc.working.occurrence {
-                let state = self.command(CommandId::UseReferenceBelow);
+                let state = self.published_command(CommandId::UseReferenceBelow);
                 let mut below = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: state.id });
                 below.enabled = state.enabled;
                 protection.push(below);
@@ -1659,7 +1658,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 protection.push(item(self.localization().text(MessageId::COMMAND_REPAIR_SOURCE_PROFILE).as_ref(), A::RepairSourceProfile { id }));
                 protection.push(item(self.localization().text(MessageId::COMMAND_RASTERIZE_SOURCE).as_ref(), A::RasterizeSource { id }));
                 if Some(handle) == doc.working.occurrence {
-                    let state = self.command(CommandId::DiscardPaintEdits);
+                    let state = self.published_command(CommandId::DiscardPaintEdits);
                     let mut revert = ContextMenuItem::command(state.label.as_ref(), UiAction::Invoke { command: state.id });
                     revert.enabled = state.enabled;
                     protection.push(revert);

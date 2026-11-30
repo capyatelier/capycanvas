@@ -506,10 +506,14 @@ impl UiState {
 }
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn group_choices(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> Vec<(ToolVariant, ToolSetItem)> {
+        self.group_choices_from(group, anchor, |id| std::borrow::Cow::Owned(self.command(id)))
+    }
+    fn group_choices_from<'s>(&'s self, group: ToolControlGroup, anchor: Option<DrawerAnchor>,
+        command: impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>) -> Vec<(ToolVariant, ToolSetItem)> {
         group.variants().into_iter().filter(|v| v.command().available_on(self.state.platform))
             .map(|variant| {
-                let command = self.command(variant.command());
-                let disabled_reason = if command.enabled { self.path_brush_refusal(&self.variant_action(variant)) } else { command.disabled_reason };
+                let command = command(variant.command());
+                let disabled_reason = if command.enabled { self.path_brush_refusal(&self.variant_action(variant)) } else { command.disabled_reason.clone() };
                 (variant, ToolSetItem {
                 enabled: command.enabled,
                 disabled_reason,
@@ -630,7 +634,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if control.opens_menu() { return Ok(self.one_finger_drag_menu()); }
         let Some(group) = control.tool_group().filter(|_| control.has_variants()) else { return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string()); };
         let remembered = self.group_variant(group);
-        let items = self.group_choices(group, Some(anchor)).into_iter()
+        let items = self.group_choices_from(group, Some(anchor), |id| self.published_command(id)).into_iter()
             .map(|(variant, choice)| {
                 let mut item = ContextMenuItem::command(
                     choice.label.to_string(), choice.action,

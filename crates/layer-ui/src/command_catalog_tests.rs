@@ -543,6 +543,179 @@ fn disabled_reasons_stay_steady_during_a_canvas_contact() {
     assert_eq!(s.state.commands[undo].disabled_reason, None);
 }
 
+fn published_menus(s: &UiSession<Recorder>) -> serde_json::Value {
+    serde_json::json!({
+        "application_menus": ApplicationMenu::ALL.map(|menu| s.application_menu(menu)),
+        "header": s.header_view(),
+        "workspace_menu": s.workspace_menu(),
+        "zoom_menu": s.zoom_menu(),
+        "commands": s.state.commands,
+        "layer_tools": {"add_filter": s.state.layer_tools.add_filter, "footer": s.state.layer_tools.footer},
+        "layer_properties": {"add_filter": s.state.layer_properties.add_filter},
+    })
+}
+
+fn changed_paths(before: &serde_json::Value, after: &serde_json::Value, path: String, changed: &mut Vec<String>) {
+    use serde_json::Value;
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) if a.keys().eq(b.keys()) => {
+            for (key, value) in a { changed_paths(value, &b[key], format!("{path}/{key}"), changed); }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (index, (old, new)) in a.iter().zip(b).enumerate() { changed_paths(old, new, format!("{path}/{index}"), changed); }
+        }
+        _ if before != after => changed.push(path),
+        _ => {}
+    }
+}
+
+fn menu_action<'a>(sections: &'a [Vec<ContextMenuItem>], action: &UiAction) -> Option<&'a ContextMenuItem> {
+    sections.iter().flatten().find_map(|item| if item.action.as_ref() == Some(action) { Some(item) } else { menu_action(&item.sections, action) })
+}
+
+fn begin_stroke(s: &mut UiSession<Recorder>) {
+    s.pen(event(s, 1, PenPhase::Down, 1.));
+    s.pen(event(s, 2, PenPhase::Move, 1.));
+    s.frame(2, 2).unwrap();
+    assert!(s.require_idle().is_err() && s.require_workspace_idle().is_err());
+}
+
+fn managed_session(platform: Platform) -> UiSession<Recorder> {
+    let mut s = session(platform);
+    s.configure_workspace_manager(ManagedWorkspace {
+        id: "w0".into(),
+        name: "Workspace 0".into(),
+        baseline: durable_layout(&s.state.workspace.layout),
+        switcher: Vec::new(),
+        choices: (0..3).map(|i| WorkspaceChoice { id: format!("w{i}"), name: format!("Workspace {i}") }).collect(),
+    }).unwrap();
+    s.frame(1, 1).unwrap();
+    s
+}
+
+#[test]
+fn a_pencil_stroke_with_late_corrections_republishes_only_the_first_undo() {
+    let mut s = managed_session(Platform::Ios);
+    let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+    let samples: Vec<_> = (1..=6).map(|sequence| PenEvent {
+        flags: estimated,
+        ..event(&s, sequence, if sequence == 1 { PenPhase::Down } else if sequence == 6 { PenPhase::Up } else { PenPhase::Move }, 0.3)
+    }).collect();
+    let correction = |sample: &PenEvent| PenEvent { pressure: 0.8, flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*sample };
+    let lift = samples[5].timestamp_ns;
+    let mut previous = published_menus(&s);
+    assert!(s.state.layer_tools.add_filter.is_some() && s.state.layer_properties.add_filter.is_some());
+    let mut changed = Vec::new();
+    let mut busy = 0;
+    let mut publish = |s: &mut UiSession<Recorder>, now: u64| {
+        s.frame(now, now).unwrap();
+        busy += usize::from(s.require_idle().is_err());
+        let next = published_menus(s);
+        changed_paths(&previous, &next, String::new(), &mut changed);
+        previous = next;
+    };
+    for sample in &samples {
+        s.pen(*sample);
+        publish(&mut s, sample.timestamp_ns);
+    }
+    assert!(s.engine.has_active_stroke(), "the lift settles");
+    for ms in [5, 15] { publish(&mut s, lift + ms * 1_000_000); }
+    for sample in &samples { s.pen(correction(sample)); }
+    for ms in [25, 30, 40, 60, 80, 100] { publish(&mut s, lift + ms * 1_000_000); }
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    s.pen(correction(&samples[5]));
+    assert!(s.require_idle().is_err(), "a correction after the commit makes the canvas busy again");
+    for ms in [110, 120, 200] { publish(&mut s, lift + ms * 1_000_000); }
+    assert!(s.require_idle().is_ok());
+    assert!(busy >= 8, "{busy}");
+    let undo = serde_json::to_value(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    for path in &changed {
+        let owner = previous.pointer(&path[..path.rfind('/').unwrap()]).unwrap();
+        assert!(owner["action"] == undo || owner["id"] == "undo", "only Undo changes: {path} in {changed:?}");
+    }
+    let mut unique = changed.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), changed.len(), "each Undo path changes once: {changed:?}");
+    for path in changed.iter().filter(|path| path.ends_with("/enabled")) {
+        assert_eq!(previous.pointer(path), Some(&serde_json::Value::Bool(true)), "{path}");
+    }
+    assert!(changed.iter().any(|path| path.starts_with("/application_menus/")), "{changed:?}");
+    assert!(changed.iter().any(|path| path.starts_with("/header/primary_menu/")), "{changed:?}");
+    assert!(changed.iter().any(|path| path.starts_with("/commands/")), "{changed:?}");
+}
+
+#[test]
+fn menus_keep_their_availability_during_a_stroke_and_dispatch_refuses_it() {
+    let mut s = managed_session(Platform::Gtk);
+    let filter = UiAction::Effect { action: EffectAction::Insert { effect: s.effect_catalog.filters()[0].program.id.clone() } };
+    let item = |s: &UiSession<Recorder>, menu: ApplicationMenu, action: &UiAction| menu_action(&s.application_menu(menu).sections, action).unwrap().enabled;
+    let image_size = UiAction::Invoke { command: CommandId::ImageSize };
+    let switch = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: "w1".into() } };
+    assert!(item(&s, ApplicationMenu::Image, &image_size) && item(&s, ApplicationMenu::Filter, &filter) && item(&s, ApplicationMenu::Window, &switch));
+    let layers = s.engine.document().scene().order().len();
+    begin_stroke(&mut s);
+    assert!(item(&s, ApplicationMenu::Image, &image_size) && item(&s, ApplicationMenu::Filter, &filter) && item(&s, ApplicationMenu::Window, &switch),
+        "menus keep the availability published before the stroke");
+    s.refresh_document();
+    assert!(s.state.layer_tools.add_filter.is_some() && s.state.layer_properties.add_filter.is_some(), "a busy canvas keeps Add Filter");
+    let refused = "Finish the canvas interaction first";
+    assert_eq!(s.dispatch(image_size).unwrap_err(), refused);
+    assert_eq!(s.dispatch(filter).unwrap_err(), refused);
+    assert_eq!(s.dispatch(switch).unwrap_err(), s.require_workspace_idle().unwrap_err());
+    assert!(!s.state.requests.iter().any(|request| matches!(request.kind, HostRequestKind::Workspace { .. })), "a refused switch asks the host for nothing");
+    key(&mut s, "a", true, true, false);
+    key(&mut s, "a", false, true, false);
+    s.pen(event(&s, 3, PenPhase::Up, 1.));
+    for ms in [3, 62, 100, 200] { s.frame(ms * 1_000_000, ms * 1_000_000).unwrap(); }
+    assert!(s.require_idle().is_ok());
+    assert_eq!(s.engine.document().scene().order().len(), layers, "refused filters add no layer");
+    assert!(s.engine.document().working.selection.is_none(), "Select All's shortcut is refused during the stroke");
+    key(&mut s, "a", true, true, false);
+    assert!(s.engine.document().working.selection.is_some(), "the same shortcut selects all once the canvas is idle");
+}
+
+#[test]
+fn workspace_menu_actions_are_refused_during_a_stroke_without_a_host_request() {
+    let mut s = managed_session(Platform::Gtk);
+    customize(&mut s, CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: false });
+    let workspace = |command| UiAction::WorkspaceManager { command };
+    let waiting = [WorkspaceCommand::Switch { id: "w1".into() }, WorkspaceCommand::New, WorkspaceCommand::LayoutHistory,
+        WorkspaceCommand::ResetLayout, WorkspaceCommand::ResetBrushes].map(workspace);
+    let enabled = |s: &UiSession<Recorder>, action: &UiAction| menu_action(&s.workspace_menu().sections, action).unwrap().enabled;
+    assert!(waiting.iter().all(|action| enabled(&s, action)));
+    begin_stroke(&mut s);
+    s.state.phone.menu = true;
+    let refusal = s.require_workspace_idle().unwrap_err();
+    for action in waiting {
+        assert!(enabled(&s, &action), "{action:?} keeps its published availability");
+        assert_eq!(s.dispatch(action.clone()).unwrap_err(), refusal, "{action:?}");
+    }
+    assert_eq!(s.dispatch(UiAction::Invoke { command: CommandId::ResetLayout }).unwrap_err(), refusal);
+    assert!(s.state.phone.menu, "a refused action keeps the phone menu open");
+    let host_requests = |s: &UiSession<Recorder>| s.state.requests.iter().filter(|request| matches!(request.kind, HostRequestKind::Workspace { .. })).count();
+    assert_eq!(host_requests(&s), 0, "refused actions ask the host for nothing");
+    s.dispatch(workspace(WorkspaceCommand::Switch { id: "w0".into() })).unwrap();
+    s.dispatch(workspace(WorkspaceCommand::Manage)).unwrap();
+    assert_eq!(host_requests(&s), 1, "the current workspace stays a no-op and Manage stays available");
+}
+
+#[test]
+fn tool_variant_menus_keep_their_availability_during_a_stroke() {
+    let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[ToolbarControl::Command { command: CommandId::Hand }]);
+    s.frame(1, 1).unwrap();
+    let variants = ContextTarget::ToolVariants { anchor: DrawerAnchor::Tile { panel, tile: ids[0] } };
+    let tile = ContextTarget::Tile { panel, tile: ids[0] };
+    let idle = [s.context_menu(variants).unwrap(), s.context_menu(tile).unwrap()];
+    let choices: Vec<_> = idle[0].sections.iter().flatten().filter_map(|item| item.enabled.then(|| item.action.clone()).flatten()).collect();
+    assert_eq!(choices.len(), 2, "Hand and Rotate View: {:?}", idle[0]);
+    begin_stroke(&mut s);
+    assert_eq!([s.context_menu(variants).unwrap(), s.context_menu(tile).unwrap()], idle, "a contact keeps the published tool variants");
+    for choice in choices {
+        assert_eq!(s.dispatch(choice).unwrap_err(), "Finish the canvas interaction first");
+    }
+}
+
 #[test]
 fn canvas_bar_items_carry_the_reason_they_are_disabled() {
     let mut s = filled_selection_session();
