@@ -1022,7 +1022,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
     pub fn frame_demand(&self) -> layer_render::FrameDemand {
         use layer_render::FrameDemand;
-        if self.waits_on_backend() { return self.backend.next_frame(); }
+        let backend = self.backend.next_frame();
+        if self.waits_on_backend() { return backend; }
         let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
@@ -1030,7 +1031,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         } else {
             FrameDemand::Wait
         };
-        engine.sooner(self.backend.next_frame())
+        engine.sooner(backend)
     }
     fn waits_on_backend(&self) -> bool {
         self.backend.waits_for_frame_slot() || self.pending_frame.as_ref().is_some_and(|frame| frame.held)
@@ -3388,6 +3389,13 @@ mod tests {
         input.push(event(1, PenPhase::Down, 16.)).unwrap();
         assert!(engine.has_pending_input());
         assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "input behind a full frame slot must not poll frames");
+        engine.backend_mut().open_slot_in_next_frame = true;
+        let before = engine.backend().next_frame_calls.get();
+        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Animate, "a slot that opens during next_frame must not leave queued input asleep");
+        assert_eq!(engine.backend().next_frame_calls.get() - before, 1, "reading slot state after next_frame needs one backend scan");
+        engine.backend_mut().open_slot_in_next_frame = false;
+        engine.backend_mut().slot_opened.set(false);
+        assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Wait, "a slot that stays full still waits for its wake");
         engine.backend_mut().slot_full = false;
         assert_eq!(engine.frame_demand(), layer_render::FrameDemand::Animate);
     }
@@ -4050,6 +4058,9 @@ mod tests {
         capture_blocked: bool,
         restore_blocked: bool,
         slot_full: bool,
+        open_slot_in_next_frame: bool,
+        slot_opened: std::cell::Cell<bool>,
+        next_frame_calls: std::cell::Cell<usize>,
         unrelated_submission: bool,
         time_seconds: f32,
         phases: Vec<(layer_core::authored::EffectHandle, f32)>,
@@ -4118,8 +4129,13 @@ mod tests {
         }
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.refusals.is_empty()).then(|| self.refusals.remove(0)) }
         fn has_pending_submission(&self) -> bool { self.unrelated_submission }
-        fn can_submit(&self) -> bool { !self.slot_full }
-        fn waits_for_frame_slot(&self) -> bool { self.slot_full }
+        fn next_frame(&self) -> layer_render::FrameDemand {
+            self.next_frame_calls.set(self.next_frame_calls.get() + 1);
+            if self.open_slot_in_next_frame { self.slot_opened.set(true); }
+            layer_render::FrameDemand::Wait
+        }
+        fn can_submit(&self) -> bool { !(self.slot_full && !self.slot_opened.get()) }
+        fn waits_for_frame_slot(&self) -> bool { self.slot_full && !self.slot_opened.get() }
         fn submission_turn(&mut self, packet: FramePacket<'_>, _preview: Option<&layer_render::TransformPreview>) -> SubmissionTurn<Self::Error> {
             if std::mem::take(&mut self.pending_preparation) || self.restore_blocked || self.held { return SubmissionTurn::Held; }
             if self.refuse_memory { return SubmissionTurn::Refused(self.drawn.refusal(packet.operation()), BackendError(MEMORY_REFUSED)); }
