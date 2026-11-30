@@ -139,6 +139,27 @@ impl Cache {
                 store.has(&key,*cell,pages::Accuracy::Display,required_input_level) || store.has(&key,*cell,pages::Accuracy::Exact,0)
             })).collect()
     }
+    pub(super) fn sibling_keys(&self,areas:&[(pages::Key,PixelRect)])->Vec<(pages::Key,PixelRect)> {
+        let halves=self.pivot_halves();
+        let mut templates=Vec::<pages::Key>::new();
+        for (key,_) in areas {
+            if key.source.is_some() || key.level!=self.plan.level {continue;}
+            if halves.contains(&key.expression) {
+                for half in &halves {
+                    let template=pages::Key {expression:half.clone(),coordinate:[0;2],..key.clone()};
+                    if !templates.contains(&template) {templates.push(template);}
+                }
+            } else {
+                let template=pages::Key {coordinate:[0;2],..key.clone()};
+                if !templates.contains(&template) {templates.push(template);}
+            }
+        }
+        if templates.is_empty() {return Vec::new();}
+        pages::coordinates(self.plan.bounds,self.plan.level).flat_map(|coordinate| {
+            let area=pages::bounds(coordinate,self.plan.level,self.plan.extent).intersect(self.plan.bounds);
+            templates.iter().map(move|template|(pages::Key {coordinate,..template.clone()},area))
+        }).collect()
+    }
     pub(super) fn held_halves(&self,region:PixelRect)->Vec<(pages::Key,PixelRect,pages::Held)> {
         let halves=self.pivot_halves();
         if halves.is_empty() {return Vec::new();}
@@ -206,7 +227,7 @@ impl Cache {
     pub(super) fn accept_parent(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,region:PixelRect,
         requests:&[(SourceTarget,SourceRequest)],retained:u64,tiled:bool,roots:&[graph::Node],target:Root,preview:bool,class:Class,objects:Class,allowance:crate::frame_demand::Allowance,closed:Option<&crate::residency::Blocked>,encoder:&mut submission::CommandEncoder,
     )->Result<Result<pages::Accepted,Option<crate::residency::Blocked>>,GpuRasterError> {
-        let interest=self.parent_interest(region);let parent=interest.key.clone();
+        let interest=self.parent_interest(region);
         let selection=Selection {roots:roots.to_vec(),target,at_rest:self.at_rest(r,packet)};
         {
             let mut store=self.pages.lock().unwrap();
@@ -231,7 +252,7 @@ impl Cache {
             planned=>planned?,
         };
         stream.selection=Some(selection);
-        let mut areas=if target==Root::Store {vec![(parent,region)]}else {Vec::new()};
+        let mut areas=if target==Root::Store {roots.iter().map(|node|(self.page_key(node.clone(),region),region)).collect()}else {Vec::new()};
         areas.extend(self.held_halves(region).into_iter().map(|(key,cell,_)|(key,cell)));
         areas.extend(sources);
         let cost=root.cost();let scratch=if cost.0==0 {0}else {cost.1 as usize+1};
@@ -287,7 +308,9 @@ impl Cache {
         let display=&r.scene_tiers.display;
         let wanted=(native_bytes+bytes+scratch_bytes).saturating_sub(display.headroom(class).min(display.grant().saturating_sub(display.used())));
         if wanted!=0 && bytes!=0 {
-            held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window));
+            let siblings=self.sibling_keys(&areas);
+            let required_input_level=self.required_input_level();
+            held.extend(self.pages.lock().unwrap().recycle(&mut missing,wanted,self.window,&siblings,required_input_level));
             bytes=missing.iter().map(pages::Key::bytes).sum();
         }
         let asks=[(display,native_bytes+bytes+scratch_bytes),(&self.pages.lock().unwrap().tier(),bytes),(&scene.tiers.gpu,scratch_bytes)];
@@ -313,7 +336,12 @@ impl Cache {
                 let slot=scene.reserve_with_reserved(r,scalar!=0,scratch_limit,scratch_reservation)?;leases.push(scene.used[slot].lease(slot));
             }}
             if !tiled {for _ in 0..scratch[0] {leases.push(cache.allocate_reserved(r,plan,scratch_reservation)?);}}
-            for key in missing {let image=cache.pages.lock().unwrap().claim_reserved(r,key.clone(),cache.window,class,pages)?;held.push((key,image));}
+            for key in missing {
+                let mut store=cache.pages.lock().unwrap();
+                let image=store.claim_reserved(r,key.clone(),cache.window,class,pages)?;
+                if key.source.is_none() && (key.level!=cache.plan.level || key.plan().bounds.intersect(cache.plan.bounds).is_empty() || !cache.shows(&key.expression)) {store.set_optional(&key);}
+                held.push((key,image));
+            }
             Ok(std::mem::take(*held))
         },|(_,_,_,reservations,_,funded),_,mut native| {reservations.take();**funded=native.split(workspace);Ok(())});
         let handle=acceptance.clone();

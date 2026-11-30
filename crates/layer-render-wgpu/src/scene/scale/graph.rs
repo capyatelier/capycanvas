@@ -432,7 +432,7 @@ impl Cache {
 }
 impl Evaluator<'_> {
     pub(super) fn evaluate_root(&mut self, node: &Node, target: Root) -> Result<Value, GpuRasterError> {
-        if target==Root::Store || self.accepted.declaring() {return self.evaluate_page(node,self.class)?.ok_or(GpuRasterError::NotReady);}
+        if target==Root::Store || self.accepted.declaring() {return self.evaluate_page(node,self.class)?.map_err(crate::frame_demand::Waiting::error);}
         let region=self.region.in_frame(self.cache.plan.extent);
         let key=self.cache.page_key(node.clone(),region);
         let mut write=if self.cache.gesture.is_some() {pages::Write::keyless(key,region)}
@@ -448,8 +448,8 @@ impl Evaluator<'_> {
         self.unit.window.push(write);
         Ok(value)
     }
-    fn evaluate_page(&mut self,node:&Node,class:Class)->Result<Option<Value>,GpuRasterError> {
-        if self.accepted.declaring() {return self.evaluate_uncached(node,None).map(Some);}
+    fn evaluate_page(&mut self,node:&Node,class:Class)->Result<Result<Value,crate::residency::Blocked>,GpuRasterError> {
+        if self.accepted.declaring() {return self.evaluate_uncached(node,None).map(Ok);}
         let region=self.region.in_frame(self.cache.plan.extent);
         let required_input_level=self.cache.required_input_level();
         let mut key=self.cache.page_key(node.clone(),region);
@@ -462,10 +462,10 @@ impl Evaluator<'_> {
             })
         };
         if let Some((image,exact))=cached.filter(|(_,exact)|*exact || presented==pages::Accuracy::Display) {
-            if self.cache.graph.content.as_ref()==Some(&key.expression) {self.cache.pages.lock().unwrap().set_visible(&key);}
+            if key.level==self.cache.plan.level && !key.plan().bounds.intersect(self.cache.plan.bounds).is_empty() && self.cache.shows(&key.expression) {self.cache.pages.lock().unwrap().set_visible(&key);}
             self.approximate|=!exact;
             self.unit.reads.push(image.clone());
-            return Ok(Some(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
+            return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
         }
         if !self.cache.pages.lock().unwrap().coverage(&key,region,required_input_level).needs(region,presented) {
             return Err(GpuRasterError::NotReady);
@@ -474,7 +474,7 @@ impl Evaluator<'_> {
             .map(|(inputs,accuracy)|(inputs,if exact_at_view {pages::Accuracy::Display}else {accuracy}))
             .filter(|(_,accuracy)|*accuracy==pages::Accuracy::Exact || presented==pages::Accuracy::Display);
         if matches!(&reduction,Some((_,pages::Accuracy::Exact))) {key.format=wgpu::TextureFormat::Rgba32Float;}
-        let Ok(image)=self.cache.claim_page(self.scene,self.r,key.clone(),class)? else {return Ok(None);};
+        let image=match self.cache.claim_page(self.scene,self.r,key.clone(),class)? {Ok(image)=>image,Err(blocked)=>return Ok(Err(blocked))};
         self.unit.reads.push(image.clone());
         if let Some((inputs,accuracy))=reduction {
             let write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,accuracy,required_input_level)?;
@@ -491,7 +491,7 @@ impl Evaluator<'_> {
             }
             self.approximate|=accuracy==pages::Accuracy::Display;
             self.unit.pages.push(write);
-            return Ok(Some(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
+            return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
         }
         let mut write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),region,pages::Accuracy::Display,required_input_level)?;
         let output=Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan};
@@ -502,7 +502,7 @@ impl Evaluator<'_> {
         self.approximate|=outer;
         let value=self.materialize(value,Some(output))?;
         self.unit.pages.push(write);
-        Ok(Some(value))
+        Ok(Ok(value))
     }
 
     fn approximates(&self,node:&Node)->bool {super::cell_plan::Footprint::approximate(node,self.packet.scene,self.cache.plan.level,self.cache.at_rest(self.r,self.packet))}
@@ -524,7 +524,7 @@ impl Evaluator<'_> {
         let region=self.region.in_frame(self.cache.plan.extent);
         if output.is_none() && self.cache.graph.caches(node) && !self.cache.contact_reads(node)
             && DocRect::from(region)==self.region && self.cache.page_key(node.clone(),region).plan().bounds==region
-            && let Some(value)=self.evaluate_page(node,self.class.max(Class::Prefetch))? {return Ok(value);}
+            && let Ok(value)=self.evaluate_page(node,self.class.max(Class::Prefetch))? {return Ok(value);}
         self.evaluate_uncached(node,output)
     }
     fn repaints(&mut self,node:&Node,owner:OccurrenceHandle,output:&Target)->bool {

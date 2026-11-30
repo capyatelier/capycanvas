@@ -72,7 +72,7 @@ impl Cache {
         use crate::frame_demand::Outstanding::{self,Runnable};
         if self.contact || self.retired.is_some() {return Some(Runnable);}
         let prepared=self.preparing.iter().map(|wait|wait.demand(r)).fold(None,Outstanding::either);
-        Outstanding::either(self.cells_demand(r,refining(r)).or_else(||self.pixels.committed_root().is_none().then(||self.residual_demand(r)).flatten())
+        Outstanding::either(self.cells_demand(r,refining(r)).or_else(||self.pixels.committed_root().is_none().then(||self.residual_demand(r,refining(r))).flatten())
             .or_else(||self.reduction_demand(r)),prepared)
     }
     fn reduction_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {

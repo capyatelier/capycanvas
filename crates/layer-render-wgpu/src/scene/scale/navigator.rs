@@ -27,7 +27,7 @@ impl Navigator {
     pub(crate) fn outstanding(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
         if self.held(r) || !self.pending() || r.scale_display.as_ref().is_some_and(|display|self.behind_contact(display)) || self.awaits_producer(r) {return None;}
         let cache=self.cache.as_ref()?;
-        cache.cells_demand(r,false).or_else(||cache.residual_demand(r))
+        cache.cells_demand(r,false).or_else(||cache.residual_demand(r,false))
     }
     fn awaits_producer(&self,r:&WgpuRasterizer)->bool {
         self.cache.as_ref().is_some_and(|cache|r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref())).any(|window|window.produces_for(cache)))

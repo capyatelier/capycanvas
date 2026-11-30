@@ -934,7 +934,7 @@ impl Cache {
         let tier=self.pages.lock().unwrap().tier();
         let mut reservation=match r.admit_tier(Some(scene),&tier,class,key.bytes(),crate::frame_demand::Allowance::Fresh) {Ok(reservation)=>reservation,Err(blocked)=>return Ok(Err(blocked))};
         let image=self.pages.lock().unwrap().claim_reserved(r,key.clone(),self.window,class,&mut reservation)?;
-        if key.source.is_none() && self.graph.content.as_ref()!=Some(&key.expression) {self.pages.lock().unwrap().set_optional(&key);}
+        if key.source.is_none() && (key.level!=self.plan.level || key.plan().bounds.intersect(self.plan.bounds).is_empty() || !self.shows(&key.expression)) {self.pages.lock().unwrap().set_optional(&key);}
         Ok(Ok(image))
     }
     fn reserve_window(&self,r:&WgpuRasterizer,scene:&Scene,bytes:u64,allowance:crate::frame_demand::Allowance)->Result<crate::residency::Reservation,crate::residency::Blocked> {
@@ -1289,7 +1289,11 @@ impl Cache {
                         budget.spend(work);unit.work=work;
                         completed.push(ReadyUnit {unit,handle,publish:true});
                     },
-                    Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)) => {
+                    Err(GpuRasterError::Waiting(waiting)) => {
+                        self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
+                        refusals.push((region,waiting.need().clone(),self.cell_allowance(r,region)));
+                    }
+                    Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished)) => {
                         blocks.push((region,waiting_on(scene,r,declarations,&error)));
                         sleeping.push((region,std::mem::take(&mut unit.waits)));
                         self.pages.lock().unwrap().hold_inputs(&handle,std::mem::take(&mut unit.sources))?;
@@ -1321,15 +1325,14 @@ impl Cache {
                 for region in &composed {written=written.union(self.wrote_window(*region));}
                 shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
             }
-            let mut followed=None;
+            let mut held_regions=None;
             let held=target==Root::Store && {
                 let selection=self.select_cells(r,served,presented,presented==pages::Accuracy::Exact,&selected)?;
                 let complete=!transition || selection.complete(served);
-                let regions=selection.copies.iter().map(|(_,copy,_)|copy.region).collect::<Vec<_>>();
-                if !complete {match selection.held {
-                    Some(held)=>followed=Some((held,regions)),
-                    None=>{let wait=blocks.iter().find_map(|(_,wait)|wait.clone());blocks.extend(regions.into_iter().map(|region|(region,wait.clone())));},
-                }}
+                if !complete {
+                    let regions=selection.copies.iter().map(|(_,copy,_)|copy.region).collect::<Vec<_>>();
+                    held_regions=Some((selection.held,regions));
+                }
                 self.staged=if complete {Vec::new()}else {selection.pins()};
                 copies=if complete {selection.copies}else {Vec::new()};
                 !complete
@@ -1342,11 +1345,14 @@ impl Cache {
             }
             if !held {self.publish_window(r,encoder,written)?;}
             if presented==pages::Accuracy::Exact {blocks.extend(composed.iter().map(|region|(*region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady))));}
+            let wait=blocks.iter().find_map(|(_,wait)|wait.clone());
             for (region,wait) in blocks {self.block(region,wait);}
             if !matches!(destination,Destination::Navigator) {for (region,waits) in sleeping {self.sleep(region,waits);}}
             if !refusals.is_empty() {self.cohort=Default::default();}
             for (region,refusal,allowance) in refusals {self.refuse(region,&refusal,allowance);}
-            if let Some((held,regions))=followed {self.follow(held,&regions);}
+            if let Some((held,regions))=held_regions && !self.follow_held(r,served,held,&regions) {
+                for region in regions {self.block(region,wait.clone());}
+            }
         }
         if !self.cohort.is_empty() && self.coverage_complete() {self.cohort=Default::default();}
         if view && !live && !stroking {self.pivot_pending=self.pivot_inputs_pending(scene,r,packet);}
@@ -1411,7 +1417,7 @@ impl Cache {
         let at_rest=self.at_rest(r,packet);
         let mut regions=regions;
         regions.sort_by_cached_key(|region|!self.streaming(*region).is_ok_and(|streaming|streaming));
-        let (mut producing,mut closed)=(None,None::<crate::residency::Blocked>);
+        let (mut producing,mut closed,mut touched)=(None,None::<crate::residency::Blocked>,false);
         for region in regions {
             if !budget.fits(class,!completed.is_empty(),object_cache::PASS_TAPS) {built.deferred=true;break;}
             let missing=halves.iter().filter(|half|!self.branch_ready(half,region,class)).cloned().collect::<Vec<_>>();
@@ -1423,6 +1429,15 @@ impl Cache {
             if !streaming && !requests.iter().all(|(id,request)|self.source_ready(scene,r,*id,request)) {
                 if let Some(wait)=&producing {built.blocks.push((region,Option::clone(wait)));continue;}
                 if budget.source_pages(class)==0 {built.deferred=true;break;}
+            }
+            if !touched {
+                let cache=&*self;
+                let siblings:Vec<_>=pages::coordinates(cache.plan.bounds,cache.plan.level).flat_map(|coordinate| {
+                    let area=pages::bounds(coordinate,cache.plan.level,cache.plan.extent).intersect(cache.plan.bounds);
+                    halves.iter().map(move|half|(cache.page_key(half.clone(),area),area))
+                }).collect();
+                self.pages.lock().unwrap().touch_siblings(&siblings,self.required_input_level(),class,halves.iter().all(|half|self.shows(half)));
+                touched=true;
             }
             if !streaming && missing.iter().any(|half|cell_plan::Footprint::captures(half,packet.scene,self.plan.level,at_rest)) {
                 match self.prepare_native(scene,r,packet,encoder,region,input) {
@@ -1478,7 +1493,13 @@ impl Cache {
                     self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
                     built.blocks.push((region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady)));
                 },
-                Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)) => {
+                Err(GpuRasterError::Waiting(waiting)) => {
+                    self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
+                    let refusal=waiting.need().clone();
+                    closed=Some(refusal.clone());
+                    built.refusals.push((region,refusal,allowance));
+                },
+                Err(error@(GpuRasterError::NotReady|GpuRasterError::NotPublished)) => {
                     self.pages.lock().unwrap().finish_inputs(&handle);scene.discard_jobs_from(start);
                     built.blocks.push((region,waiting_on(scene,r,declarations,&error)));
                 },
@@ -1554,17 +1575,7 @@ impl Cache {
     )->Result<Option<PixelRect>,GpuRasterError> {
         if region.is_empty() {return Ok(None);}
         let format=self.precision.format();
-        if self.pixels.root().is_none_or(|image|image.texture.format()!=format) {
-            let bytes=self.plan.size.map(u64::from).into_iter().product::<u64>()*u64::from(format.block_copy_size(None).unwrap());
-            let Ok(reservation)=self.reserve_window(r,scene,bytes,crate::frame_demand::Allowance::Fresh) else {return Ok(None);};
-            let charge=reservation.charge();
-            let retired=self.pixels.take();
-            let bytes=retired.iter().map(Image::bytes).sum();
-            encoder.retire(crate::DisplayRetirement {_charge:r.retired_display_bytes.charge(bytes),
-                #[cfg(not(target_arch="wasm32"))] _scratch:(Vec::new(),retired)});
-            self.forget_cells();
-            self.pixels.ensure_root(r,self.plan,format,"composition window",charge);
-        }
+        if !self.ensure_window(r,scene,encoder) {return Ok(None);}
         let output=self.pixels.root().unwrap();
         let [x,y,width,height]=paint_transform::texel_rect(region.window_local(output.plan.bounds),1<<self.plan.level);
         #[cfg(test)] crate::test_support::PassCounts {window_reduced_texels:u64::from(width)*u64::from(height),..Default::default()}.record();

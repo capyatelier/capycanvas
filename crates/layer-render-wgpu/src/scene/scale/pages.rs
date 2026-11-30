@@ -942,8 +942,21 @@ impl Store {
         let image=Image::with_format(r,key.plan(),key.format);
         self.place(key,window,charge,image)
     }
-    pub(super) fn recycle(&mut self,missing:&mut Vec<Key>,wanted:u64,window:WindowId)->Vec<(Key,Held)> {
-        let mut spare=self.pages.iter().filter(|(_,page)|page.optional && !page.pinned()).map(|(key,page)|(rank(page),key.clone())).collect::<Vec<_>>();
+    pub(super) fn touch_siblings(&mut self,siblings:&[(Key,PixelRect)],required_input_level:u32,class:Class,visible:bool) {
+        let mut changed=false;
+        for (key,area) in siblings {
+            if self.pages.get(key).is_none_or(|page|page.matches(self.expected.as_deref(),*area,required_input_level)!=Some(true)) {continue;}
+            if visible {self.set_visible(key);}
+            if let Some(page)=self.pages.get_mut(key) {self.victims.used(&mut self.clock,page,class);changed=true;}
+        }
+        if changed {self.victims.compact(&self.pages);}
+    }
+    pub(super) fn recycle(&mut self,missing:&mut Vec<Key>,wanted:u64,window:WindowId,siblings:&[(Key,PixelRect)],required_input_level:u32)->Vec<(Key,Held)> {
+        let expected=self.expected.as_deref();
+        let mut spare=self.pages.iter()
+            .filter(|(key,page)|page.optional && !page.pinned()
+                && !siblings.iter().any(|(sibling,area)|sibling==*key && page.matches(expected,*area,required_input_level)==Some(true)))
+            .map(|(key,page)|(rank(page),key.clone())).collect::<Vec<_>>();
         spare.sort_by(|a,b|a.0.cmp(&b.0));
         let (mut recycled,mut covered)=(Vec::new(),0);
         missing.retain(|key| {
@@ -1602,7 +1615,7 @@ impl Cell {
     fn stale(&mut self) {if !self.derived {self.current=false;self.queued=true;self.lag=None;}}
     fn invalidate(&mut self) {self.stale();self.waits.clear();self.selected=None;}
     fn select(&mut self,request:&ContentVersion) {
-        if self.refusal.is_some() && self.refused_request.get_or_insert_with(||request.clone()).matches(request)!=Some(true) {self.release();}
+        if self.refusal_wait().is_some() && self.refused_request.get_or_insert_with(||request.clone()).matches(request)!=Some(true) {self.release();}
         self.selected=Some(request.clone());
     }
     fn reach(&mut self,area:Option<PixelRect>,template:&Key) {
@@ -1621,14 +1634,20 @@ impl Cell {
     fn parked_by(&self,class:Class)->bool {class!=Class::Refinement || self.current && self.shown.as_ref().is_some_and(|shown|!shown.exact)}
     fn refusal_applies(&self,refusal:&crate::residency::Blocked)->bool {self.parked_by(refusal.class())}
     fn applied_refusal(&self)->Option<&crate::residency::Blocked> {self.refusal.as_ref().filter(|refusal|self.refusal_applies(refusal))}
+    fn refusal_wait(&self)->Option<&crate::residency::Blocked> {
+        self.refusal.as_ref().or_else(||self.wait.as_ref().and_then(crate::frame_demand::UnitWait::need))
+    }
     fn refused(&self,r:&WgpuRasterizer)->bool {
         self.applied_refusal().is_some() && self.wait.as_ref().is_some_and(|wait|wait.refusing() && !matches!(wait.observe(r),crate::frame_demand::Turn::Enter(_)))
     }
-    fn parked(&self,r:&WgpuRasterizer)->bool {self.refused(r) && self.refusal.as_ref().is_some_and(|refusal|!refusal.class().floor_reserved())}
+    fn parked(&self,r:&WgpuRasterizer)->bool {
+        self.refusal_wait().is_some_and(|refusal|self.refusal_applies(refusal) && !refusal.class().floor_reserved())
+            && self.wait.as_ref().is_some_and(|wait|wait.refusing() && wait.observe(r)==crate::frame_demand::Turn::Dormant)
+    }
     fn waiting(&self,r:&WgpuRasterizer,held:bool)->Option<crate::frame_demand::Input> {
         use crate::frame_demand::Turn;
         let wait=self.wait.as_ref()?;
-        if wait.refusing() && self.refusal.is_some() && !(held && self.applied_refusal().is_some()) {return None;}
+        if wait.refusing() && !(held && self.refusal_wait().is_some_and(|refusal|self.refusal_applies(refusal))) {return None;}
         match wait.observe(r) {Turn::Sleep(input)=>Some(input),Turn::Dormant=>Some(crate::frame_demand::Input::Residency),Turn::Enter(_)|Turn::Deliver=>None}
     }
     fn naming(&self,r:&WgpuRasterizer)->bool {
@@ -1637,7 +1656,8 @@ impl Cell {
     fn allowance(&self,r:&WgpuRasterizer)->crate::frame_demand::Allowance {self.wait.as_ref().and_then(|wait|wait.eligible(r)).unwrap_or(crate::frame_demand::Allowance::Fresh)}
     fn release(&mut self) {
         self.refused_request=None;
-        if self.refusal.take().is_some() && self.wait.as_ref().is_some_and(crate::frame_demand::UnitWait::refusing) {self.wait=None;}
+        self.refusal=None;
+        if self.wait.as_ref().is_some_and(crate::frame_demand::UnitWait::refusing) {self.wait=None;}
     }
     fn derive(&mut self,derived:bool) {
         if derived==self.derived {return;}
@@ -2117,8 +2137,17 @@ impl Cache {
         let (wait,waits)=(cell.wait.clone(),cell.waits.clone());
         for index in regions.iter().flat_map(|region|Cells::reached(self.plan,*region)).filter(|index|*index!=held) {
             let cell=&mut cells.cells[index];
-            if cell.pending() {cell.wait.clone_from(&wait);cell.waits.clone_from(&waits);cell.queued=true;}
+            if cell.pending() {cell.wait.clone_from(&wait);cell.waits.clone_from(&waits);cell.refused_request=cell.selected.clone();cell.queued=true;}
         }
+    }
+    pub(super) fn follow_held(&self,r:&WgpuRasterizer,served:PixelRect,held:Option<usize>,regions:&[PixelRect])->bool {
+        let held=held.or_else(|| {
+            let (_store,cells,_)=self.cells()?;
+            Cells::reached(self.plan,served).into_iter().find(|&index|cells.cells.get(index).is_some_and(|cell|cell.refused(r)))
+        });
+        let Some(held)=held else {return false;};
+        self.follow(held,regions);
+        true
     }
     pub(super) fn cell_allowance(&self,r:&WgpuRasterizer,region:PixelRect)->crate::frame_demand::Allowance {
         let cells=self.cells.lock().unwrap();
@@ -2133,12 +2162,12 @@ impl Cache {
             if cell.pending() {cell.waits.clone_from(&waits);}
         }
     }
-    pub(super) fn residual_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
-        use crate::frame_demand::{Input,Outstanding};
+    pub(super) fn residual_demand(&self,r:&WgpuRasterizer,refining:bool)->Option<crate::frame_demand::Outstanding> {
+        use crate::frame_demand::Outstanding;
         let Some((_store,cells,_))=self.cells() else {return Some(Outstanding::Runnable);};
-        let mut pending=cells.cells.iter().filter(|cell|cell.pending()).peekable();
-        if self.refusals_hold(r) && pending.clone().any(|cell|cell.parked(r)) {Some(Outstanding::Blocked(Input::Residency))}
-        else if pending.peek().is_some() && pending.all(Cell::sleeping) {None}
+        let held=self.refusals_hold(r);
+        let mut due=cells.cells.iter().filter(|cell|cell.due(refining)).peekable();
+        if due.peek().is_some() && due.all(|cell|cell.sleeping() || held && cell.parked(r)) {None}
         else {Some(Outstanding::Runnable)}
     }
     pub(super) fn ask(&mut self,asked:Asked) {
@@ -4293,7 +4322,7 @@ pub(super) mod query_tests {
 
     #[test]
     fn a_cell_refused_its_object_windows_stays_parked_through_an_unrelated_arrival_and_revives_on_room() {
-        use crate::frame_demand::Outstanding;
+        use crate::frame_demand::{Input,Outstanding};
         let extent=[1024,512];let document=super::super::tests::document_at(extent);
         let mut r=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
         r.ensure_document_metadata(extent,document.scene()).unwrap();
@@ -4306,17 +4335,97 @@ pub(super) mod query_tests {
         let refused=display.blocked(Class::Navigator,1).expect("the constrained tier refuses navigator object windows").alone();
         let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},document.scene().order().len());
         cache.prepare_graph(&r,frame,&scene).unwrap();
+        let [left,right]=[[0,0],[1,0]].map(|coordinate|bounds(coordinate,0,extent));
         cache.refuse(cache.plan.bounds,&refused,crate::frame_demand::Allowance::Fresh);
-        assert_eq!(cache.residual_demand(&r),Some(Outstanding::Blocked(crate::frame_demand::Input::Residency)),"the cell refused its object windows parks on residency");
+        assert_eq!(cache.cells_demand(&r,false),None,"dormant navigator refusals report no cell demand");
+        assert_eq!(cache.residual_demand(&r,false),None,"dormant navigator refusals let the navigator settle");
         let slot=Arc::new(std::sync::Mutex::new(crate::object_image_mips::CoordinateSlot::new(&Default::default())));
         r.source_results.push_back((r.device.working_space(),crate::object_image_mips::PreparedImageWork::Coordinates {
             destination:Arc::downgrade(&slot),pixels:Ok(Arc::new(vec![0;8]))},r.scene_tiers.ram.charge(0)));
         r.drain_image_decodes(&mut crate::submission::CommandEncoder::new(&r.device,&Default::default())).unwrap();
         assert!(!refused.fits(),"the stored refusal still cannot fit");
-        assert_eq!(cache.residual_demand(&r),Some(Outstanding::Blocked(crate::frame_demand::Input::Residency)),"an unrelated arrival leaves the parked cell parked");
+        assert_eq!(cache.cells_demand(&r,false),None,"an unrelated arrival leaves the parked cell parked");
+        assert_eq!(cache.residual_demand(&r,false),None,"an unrelated arrival keeps dormant navigator settled");
+        cache.release(right);
+        assert_eq!(cache.cells_demand(&r,false),Some(Outstanding::Runnable),"an independently publishable copy stays runnable beside a dormant cell");
+        cache.follow(0,&[right]);
+        assert_eq!(cache.cells_demand(&r,false),None,"a copy following a dormant refusal reports no cell demand");
+        assert_eq!(cache.residual_demand(&r,false),None,"a copy following a dormant refusal lets the navigator settle");
+        let search=crate::residency::Search::open([]);
+        let inflight=search.hold();
+        let reclaiming=refused.clone().reclaiming(Some(search.seal()));
+        cache.refuse(left,&reclaiming,crate::frame_demand::Allowance::Fresh);
+        cache.follow(0,&[right]);
+        assert_eq!(cache.cells_demand(&r,false),Some(Outstanding::Blocked(Input::Residency)),"an in-flight reclaim stays blocked");
+        drop(inflight);
+        assert_eq!(cache.cells_demand(&r,false),Some(Outstanding::Runnable),"a settled reclaim wakes the navigator");
+        cache.refuse(cache.plan.bounds,&refused,crate::frame_demand::Allowance::Fresh);
+        assert_eq!(cache.residual_demand(&r,false),None,"re-parked dormant navigator settles");
         drop(held);display.set_grant(u64::MAX);display.set_floor(0);
         assert!(refused.fits(),"the release and the raised grant give the navigator room");
-        assert_eq!(cache.residual_demand(&r),Some(Outstanding::Runnable),"the room a release returns revives the parked cell");
+        assert_eq!(cache.cells_demand(&r,false),Some(Outstanding::Runnable),"the room a release returns revives the parked cell");
+        assert_eq!(cache.residual_demand(&r,false),Some(Outstanding::Runnable),"the room a release returns revives residual demand");
+        #[cfg(not(target_arch="wasm32"))]
+        {
+            let mut doc=super::super::tests::document_at(extent);
+            let right_layer=super::super::tests::paint_occurrence(&mut doc,"Right",Some(layer_core::color::source::rgba8_source([512,512],|x,y|[(x%251) as u8,(y%239) as u8,90,255])));
+            doc.artwork.occurrences.get_mut(right_layer).unwrap().offset=[512,0];
+            let first=doc.scene().order()[0];
+            let stack=doc.composition().result;
+            let mut entries=doc.artwork.stacks.get(stack).unwrap().clone();
+            entries.entries=vec![right_layer,first];
+            doc.apply(layer_core::Edit::Stack(layer_core::RecordChange {handle:stack,id:doc.artwork.stacks.id(stack).unwrap(),value:Some(entries)})).unwrap();
+            fn zoomed(doc:&layer_core::Document,extent:[u32;2],time:f32)->FramePacket<'_> {
+                FramePacket {
+                    composite_all:false,
+                    time_seconds:time,
+                    view:layer_render::ViewState {width_px:512,height_px:512,document_to_surface:[1.,0.,0.,1.,0.,0.]},
+                    ..packet(doc.scene(),extent)
+                }
+            }
+            let mut r=crate::memory::memory_tests::renderer(doc.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(2<<30),..Default::default()}).unwrap();
+            let (send,woken)=std::sync::mpsc::channel();
+            r.set_preparation_wake(Arc::new(move||{let _=send.send(());}));
+            crate::test_support::submit_settled(&mut r,zoomed(&doc,extent,0.));
+            let old_revision=r.navigator.revision;
+            let old_root=r.navigator.cache().unwrap().pixels.committed_root().expect("initial navigator root").image().texture.clone();
+            assert!(old_revision>=1 && r.navigator.view().is_some());
+            r.scale_display.as_mut().unwrap().overview=None;
+            let right_index=doc.scene().order().iter().position(|&handle|handle==right_layer).unwrap();
+            super::super::tests::paint_mut(&mut doc,right_index).base=Some(layer_core::authored::PaintBase::new(
+                layer_core::color::source::rgba8_source([512,512],|x,y|[((x+40)%251) as u8,((y+90)%239) as u8,180,255]).into()));
+            let edited=zoomed(&doc,extent,1.);
+            let display=r.scene_tiers.display.clone();
+            let guard=display.charge(display.grant());
+            let drive=|r:&mut WgpuRasterizer,frame:FramePacket<'_>| {
+                let mut turns=0;
+                while turns<16 {
+                    if r.next_frame()!=layer_render::FrameDemand::Work {break;}
+                    crate::test_support::submit_ready(r,frame).unwrap();
+                    crate::test_support::complete(r);
+                    turns+=1;
+                }
+                turns
+            };
+            let _=crate::test_support::submit_ready(&mut r,edited).unwrap();
+            crate::test_support::complete(&r);
+            assert!(drive(&mut r,edited)<16,"dormant navigator refusal must settle without spinning: {:?}",r.outstanding_terms());
+            assert!(r.navigator.pending(),"edited navigator stays pending while refused");
+            assert_eq!(r.navigator.revision,old_revision,"refused navigator keeps its previous revision");
+            assert_eq!(r.navigator.cache().unwrap().pixels.committed_root().expect("old navigator root survives").image().texture,old_root);
+            assert!(r.outstanding_terms().is_empty(),"dormant navigator refusal reports no outstanding renderer work: {:?}",r.outstanding_terms());
+            assert_eq!(r.next_frame(),layer_render::FrameDemand::Wait,"renderer waits once navigator parks");
+            assert!(r.settled(),"renderer settles once navigator parks: {:?}",r.outstanding_terms());
+            while woken.try_recv().is_ok() {}
+            drop(guard);
+            r.device.retirement_handle().flush().unwrap();
+            assert!(woken.recv_timeout(std::time::Duration::from_secs(1)).is_ok(),"releasing room wakes the parked navigator");
+            assert_eq!(r.next_frame(),layer_render::FrameDemand::Work,"released room schedules navigator work");
+            assert!(drive(&mut r,edited)<16,"woken navigator settles: {:?}",r.outstanding_terms());
+            assert!(r.navigator.revision>old_revision,"woken navigator publishes the new revision");
+            assert!(!r.navigator.pending(),"woken navigator clears pending state");
+            assert!(r.settled() && r.next_frame()==layer_render::FrameDemand::Wait,"navigator finishes settled at Wait");
+        }
     }
 
     #[test]

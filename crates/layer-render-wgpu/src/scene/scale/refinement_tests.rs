@@ -1700,3 +1700,116 @@ fn a_stroked_fit_photo_whose_pivot_was_refused_after_its_reclaim_parks_and_an_un
     assert_ne!(r.next_frame(),layer_render::FrameDemand::Work,"the renderer goes idle: {:?}",r.outstanding_terms());
     assert!(!r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()),"the refused pivot keeps no decode owed");
 }
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn a_level_one_pivot_half_keeps_its_sibling_and_parks_under_tight_room() {
+    const HALF: u64 = 1 << 20;
+    let extent = [1024, 512];
+    let mut doc = document_at(extent);
+    composition_mut(&mut doc).color.depth = layer_core::color::SampleDepth::F32;
+    let below = translucent_layers(&mut doc, extent, 18);
+    let top = paint_occurrence(&mut doc, "Top", Some(rgba8_source(extent, |x, y| [(y % 251) as u8, 90, (x % 239) as u8, 160])));
+    set_root_entries(&mut doc, std::iter::once(top).chain(below).collect());
+    let zoom = 0.5f32;
+    let view = layer_render::ViewState { width_px: 512, height_px: 256, document_to_surface: [zoom, 0., 0., zoom, 0., 0.] };
+    fn zoomed(doc: &Document, extent: [u32; 2], view: layer_render::ViewState) -> FramePacket<'_> { FramePacket { view, ..packet(doc.scene(), extent) } }
+    let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
+    layer_render::CanvasRenderer::set_working_layer(&mut r, Some(top));
+    crate::test_support::submit_settled(&mut r, zoomed(&doc, extent, view));
+    let index = doc.scene().order().iter().position(|&handle| handle == top).unwrap();
+    paint_mut(&mut doc, index).base = Some(layer_core::authored::PaintBase::new(
+        rgba8_source(extent, |x, y| [(x % 233) as u8, (y % 229) as u8, 40, 200]).into()));
+    crate::test_support::submit_settled(&mut r, zoomed(&doc, extent, view));
+    let bits = |pixels: &[[f32; 4]]| pixels.iter().map(|pixel| pixel.map(f32::to_bits)).collect::<Vec<_>>();
+    let expected = bits(&display_pixels(&r));
+    let (cells, halves) = {
+        let cache = r.scale_display.as_ref().unwrap();
+        assert_eq!(cache.plan.level, 1);
+        assert_eq!(r.display_precision(doc.scene()).format(), wgpu::TextureFormat::Rgba32Float);
+        let cells: Vec<_> = pages::coordinates(cache.plan.bounds, cache.plan.level)
+            .map(|coordinate| pages::bounds(coordinate, cache.plan.level, cache.plan.extent)).collect();
+        let halves = cache.pivot_halves();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(halves.len(), 1);
+        (cells, halves)
+    };
+    pages::evict_composite_pages_where(r.scale_display.as_ref().unwrap(), &cells, |key| halves.contains(&key.expression));
+    crate::test_support::complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    let _pins = {
+        let mut store = r.scale_display.as_ref().unwrap().pages.lock().unwrap();
+        let pages: Vec<_> = store.retained_pages().into_iter()
+            .map(|page| store.allocated(&page.key, crate::residency::Class::Visible).unwrap()).collect();
+        let tiles = r.source_tiles.borrow();
+        let sources: Vec<_> = doc.scene().order().iter().filter_map(|owner| doc.scene().paint_source(*owner))
+            .filter_map(|paint| paint.base.as_ref()).flat_map(|base| {
+                let storage = base.image.storage();
+                page_coordinates(PixelRect::full(extent))
+                    .filter_map(|coordinate| tiles.prepared_view(storage, coordinate).and_then(|view| tiles.lease(view)))
+                    .collect::<Vec<_>>()
+            }).collect();
+        (pages, sources)
+    };
+    let idle = FramePacket { composite_all: false, ..zoomed(&doc, extent, view) };
+    r.scene_tiers.display.heap().evict(u64::MAX, crate::residency::Class::Authored);
+    {
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.apply_frame_grants(&mut encoder);
+        if encoder.has_work() { encoder.submit(&r.queue); }
+    }
+    crate::test_support::complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    crate::memory::memory_tests::legacy_scene_frame(&mut r, idle);
+    let display = r.scene_tiers.display.clone();
+    let headroom = display.headroom(crate::residency::Class::Refinement);
+    assert!(headroom >= 3 * HALF, "warm fixture headroom {headroom} must hold two 1 MiB halves");
+    let extra = display.charge(HALF);
+    let _rest = display.charge(headroom.saturating_sub(2 * HALF + HALF / 2));
+    assert_eq!(display.headroom(crate::residency::Class::Refinement), HALF + HALF / 2);
+    let (send, woken) = std::sync::mpsc::channel();
+    r.set_preparation_wake(Arc::new(move || { let _ = send.send(()); }));
+    let drive = |r: &mut WgpuRasterizer| {
+        let mut turns = 0;
+        while turns < 16 {
+            r.poll_pending(view).unwrap();
+            if r.next_frame() != layer_render::FrameDemand::Work { break; }
+            crate::test_support::submit_ready(r, idle).unwrap();
+            crate::test_support::complete(r);
+            turns += 1;
+        }
+        turns
+    };
+    let built_halves = |r: &WgpuRasterizer| {
+        let cache = r.scale_display.as_ref().unwrap();
+        cache.half_cells(cache.plan.bounds)
+    };
+    assert_eq!(built_halves(&r).len(), 0, "evicting both level-1 halves must clear half_cells");
+    let turns = drive(&mut r);
+    assert!(turns < 16, "a level-1 pivot half build must park instead of livelocking: {:?}", r.outstanding_terms());
+    assert_eq!(built_halves(&r).len(), 1, "the first built level-1 half must survive when the sibling cannot fit");
+    assert_eq!(bits(&display_pixels(&r)), expected, "fallback pixels must remain bit-identical");
+    assert!(r.settled(), "renderer must report settled when the sibling half is parked: {:?}", r.outstanding_terms());
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "demand must be Wait once the sibling half parks: {:?}", r.outstanding_terms());
+    while woken.try_recv().is_ok() {}
+    drop(extra);
+    assert!(woken.recv_timeout(std::time::Duration::from_secs(1)).is_ok(), "releasing one half's charge must wake the parked pivot");
+    let turns = drive(&mut r);
+    assert!(turns < 16, "the woken pivot half must settle: {:?}", r.outstanding_terms());
+    assert_eq!(built_halves(&r).len(), 2, "both level-1 halves must land after releasing one page's charge");
+    assert!(r.settled(), "renderer must settle once both halves land: {:?}", r.outstanding_terms());
+    assert_eq!(r.next_frame(), layer_render::FrameDemand::Wait, "demand must be Wait once both halves land: {:?}", r.outstanding_terms());
+    assert_eq!(bits(&display_pixels(&r)), expected, "settled pixels must remain bit-identical");
+    {
+        let cache = r.scale_display.as_ref().unwrap();
+        let half_keys: Vec<_> = cells.iter().map(|cell| (cache.page_key(halves[0].clone(), *cell), *cell)).collect();
+        let mut panned = Cache::new(&r, Request { plan: display_mips::Plan::window(extent, 1, cells[1]), evaluation: cache.evaluation }, doc.scene().order().len());
+        panned.pages = cache.pages.clone();
+        panned.prepare_graph(&r, idle, r.scene.as_ref().unwrap()).unwrap();
+        let siblings = panned.sibling_keys(&[half_keys[1].clone()]);
+        assert!(siblings.iter().any(|(key, _)| *key == half_keys[1].0) && siblings.iter().all(|(key, _)| *key != half_keys[0].0),
+            "sibling protection stays within the current window bounds");
+        cache.pages.lock().unwrap().release_undemanded(0);
+    }
+    assert_eq!(built_halves(&r).len(), 0, "forced grant shrink must trim refinement halves");
+}
