@@ -115,6 +115,47 @@ instead of two (GPU 10.4 → 5.9 ms) and finish earlier, so every frame complete
 no later than on the control. Both builds miss the gap target in the 100 px and
 Blotty Ink rows.
 
+### Pencils, pastels and Paint
+
+Measured 2026-11-30 on the 24 MP photo at Fit, benchmark APKs in ABBA order, three
+five-second gestures per arm and six for repeated rows, thermal status 0. Control
+`bdf4c04cc` with Taper Off; candidate `39f2a4cba` with Fixed, 5 widths, pointiness
+0.5, the Auto taper for finger and mouse lines:
+
+| Row | Completed updates/s | Completed p99 gap ms | Fresh input updates/s |
+| --- | ---: | ---: | ---: |
+| Pencil 14 px | 261.13 → 244.42 | 6.91 → 7.17 | 197.44 → 195.90 |
+| Pencil 14 px, Lifts | 201.91 → 188.40 | 15.02 → 20.26 | 151.91 → 146.09 |
+| Shading pencil 37 px | 260.10 → 248.31 | 6.47 → 7.85 | 197.98 → 196.77 |
+| Shading pencil 37 px, Lifts | 204.47 → 193.84 | 15.36 → 15.72 | 151.55 → 150.32 |
+| Pastel block 33 px | 258.52 → 245.46 | 6.83 → 7.39 | 196.79 → 196.77 |
+| Pastel block 33 px, Lifts | 204.84 → 190.26 | 15.16 → 17.60 | 149.79 → 146.78 |
+| Charcoal 24 px | 263.24 → 256.10 | 6.74 → 6.94 | 197.98 → 198.00 |
+| Charcoal 24 px, Lifts | 208.56 → 198.67 | 14.61 → 16.23 | 153.48 → 149.00 |
+| Paintbrush 92 px | 146.95 → 161.28 | 10.33 → 9.54 | 146.15 → 159.29 |
+| Paintbrush 92 px, Lifts | 125.11 → 118.71 | 19.73 → 31.11 | 106.59 → 100.85 |
+| Transparent glaze 100 px | 150.33 → 152.98 | 10.04 → 9.42 | 149.33 → 151.59 |
+| Transparent glaze 100 px, Lifts | 121.68 → 110.39 | 22.29 → 32.33 | 103.53 → 95.45 |
+
+Taper Off on both builds, same session:
+
+| Row | Completed updates/s | Completed p99 gap ms | Fresh input updates/s |
+| --- | ---: | ---: | ---: |
+| Paintbrush 92 px | 148.50 → 234.38 | 10.21 → 7.84 | 147.70 → 193.46 |
+| Paintbrush 92 px, Lifts | 125.34 → 174.52 | 19.27 → 17.99 | 106.47 → 140.84 |
+| Brushed ink 52 px | 185.20 → 253.29 | 8.44 → 6.93 | 174.15 → 196.65 |
+| Brushed ink 52 px, Lifts | 153.59 → 195.49 | 18.08 → 16.81 | 126.70 → 145.40 |
+| G-Pen 18 px | 263.34 → 265.50 | 7.04 → 6.99 | 197.80 → 197.53 |
+| G-Pen 18 px, Lifts | 207.39 → 207.82 | 14.73 → 15.14 | 151.51 → 151.52 |
+| Marker 180 px | 152.85 → 155.80 | 11.07 → 11.28 | 151.47 → 152.00 |
+| Marker 180 px, Lifts | 118.32 → 120.94 | 23.14 → 23.25 | 99.10 → 101.28 |
+| Pencil 14 px | 257.82 → 257.62 | 6.98 → 7.10 | 197.77 → 197.36 |
+| Pencil 14 px, Lifts | 203.53 → 201.64 | 15.30 → 15.66 | 150.54 → 150.15 |
+
+Tapered Paintbrush Lifts misses the 22.2 ms p99 only on the candidate: every
+tapered gesture's p99 is 30–31 ms against 19–20 ms with Taper Off. Tapered
+Transparent glaze Lifts and Marker 180 px Lifts miss it on both builds.
+
 ## Stroke patches below 100%
 
 Measured 2026-11-21 against `bd6ad1e02`: benchmark APKs in ABBA order, candidate
