@@ -120,7 +120,7 @@ const ENTRIES: [(&str, &[Binding], bool); 11] = [
         Binding::Activity], true),
     ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Words, Binding::Paper,
         Binding::StateOut, Binding::PopsOut, Binding::WordsOut, Binding::Dabs], true),
-    ("bake", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper], false),
+    ("bake", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper, Binding::GatherSampler], false),
     ("border_values", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
@@ -262,7 +262,7 @@ const AXIS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
 
 #[derive(Clone)]
-struct Page { generation: u32, base: wgpu::TextureView, out: wgpu::TextureView, group: wgpu::BindGroup }
+struct Page { generation: u32, base: Option<wgpu::TextureView>, out: wgpu::TextureView, group: wgpu::BindGroup }
 
 #[derive(Clone)]
 pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize }
@@ -612,7 +612,7 @@ impl WetLayer {
         if tick.grow { self.word_parity = 1 - self.word_parity; }
     }
 
-    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: &wgpu::TextureView, out: &wgpu::TextureView, finish: Finish) {
+    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) {
         self.prepare(encoder);
         let Some(slot) = self.slot(tile) else { return };
         if self.finished.as_ref().is_none_or(|(finished, _)| *finished != finish) {
@@ -624,15 +624,17 @@ impl WetLayer {
             layer.bound(Entry::Bake, &[
                 layer.slots.as_entire_binding(), layer.finished.as_ref().unwrap().1.as_entire_binding(), fields.state.resource(), fields.deposit.resource(),
                 layer.atlas.fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
+                wgpu::BindingResource::Sampler(&layer.pipelines.gather),
             ])
         });
         let generation = self.generations[slot as usize];
-        if self.pages.get(&slot).is_none_or(|page| page.generation != generation || page.base != *base || page.out != *out) {
+        if self.pages.get(&slot).is_none_or(|page| page.generation != generation || page.base.as_ref() != base || page.out != *out) {
             let index = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor baked slot"),
-                contents: &[slot, 0, 0, 0].map(u32::to_le_bytes).concat(), usage: wgpu::BufferUsages::UNIFORM });
-            let group = self.bind(&self.pipelines.page, "Watercolor page", &PAGE,
-                &[wgpu::BindingResource::TextureView(base), wgpu::BindingResource::TextureView(out), index.as_entire_binding()]);
-            self.pages.insert(slot, Page { generation, base: base.clone(), out: out.clone(), group });
+                contents: &[slot, u32::from(base.is_some()), 0, 0].map(u32::to_le_bytes).concat(), usage: wgpu::BufferUsages::UNIFORM });
+            let group = self.bind(&self.pipelines.page, "Watercolor page", &PAGE, &[
+                wgpu::BindingResource::TextureView(base.unwrap_or(&self.paper)), wgpu::BindingResource::TextureView(out), index.as_entire_binding(),
+            ]);
+            self.pages.insert(slot, Page { generation, base: base.cloned(), out: out.clone(), group });
         }
         self.run(encoder, Entry::Bake, &[&fields, &self.pages[&slot].group], [TILE_PIXELS / 16, TILE_PIXELS / 16, 1]);
     }

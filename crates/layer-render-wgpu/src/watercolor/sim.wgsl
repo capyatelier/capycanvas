@@ -66,7 +66,7 @@ struct Dab { center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>, hardness:
 @group(0) @binding(19) var paper_source: texture_2d<f32>;
 @group(0) @binding(20) var paper_sampler: sampler;
 @group(0) @binding(21) var gather_sampler: sampler;
-@group(1) @binding(22) var<uniform> baked: u32;
+@group(1) @binding(22) var<uniform> baked: vec2<u32>;
 
 fn place(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i32(index / ATLAS_SLOTS)); }
 fn origin(index: u32) -> vec2<i32> { return place(index) * SLOT; }
@@ -506,9 +506,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
 
 struct Values { state: vec4<f32>, deposit: vec3<f32>, gran_c: f32, norm: f32 }
 
-fn bilinear(h: Home, pixel: vec2<f32>) -> Values {
-    let position = (pixel + 0.5) / 4.0 - 0.5;
-    let o = vec2<i32>(floor(position));
+fn bilinear(h: Home, position: vec2<f32>, o: vec2<i32>, words: vec4<u32>, links: vec4<u32>) -> Values {
     let f = position - vec2<f32>(o);
     let c00 = cell(h, o);
     let c10 = cell(h, o + vec2<i32>(1, 0));
@@ -520,10 +518,8 @@ fn bilinear(h: Home, pixel: vec2<f32>) -> Values {
         + weights.z * textureLoad(state_in, c01.at, 0) + weights.w * textureLoad(state_in, c11.at, 0);
     let deposit = weights.x * textureLoad(dep_in, c00.at, 0).xyz + weights.y * textureLoad(dep_in, c10.at, 0).xyz
         + weights.z * textureLoad(dep_in, c01.at, 0).xyz + weights.w * textureLoad(dep_in, c11.at, 0).xyz;
-    let heights = vec4<f32>(height_of(textureLoad(link, c00.at, 0).x), height_of(textureLoad(link, c10.at, 0).x),
-        height_of(textureLoad(link, c01.at, 0).x), height_of(textureLoad(link, c11.at, 0).x));
-    let cover = weights * vec4<f32>(f32(covered(textureLoad(words_in, c00.at, 0).x)), f32(covered(textureLoad(words_in, c10.at, 0).x)),
-        f32(covered(textureLoad(words_in, c01.at, 0).x)), f32(covered(textureLoad(words_in, c11.at, 0).x))) / 48.0;
+    let heights = vec4<f32>(height_of(links.w), height_of(links.z), height_of(links.x), height_of(links.y));
+    let cover = weights * vec4<f32>(f32(covered(words.w)), f32(covered(words.z)), f32(covered(words.x)), f32(covered(words.y))) / 48.0;
     let norm = dot(cover, vec4<f32>(1.0));
     return Values(state, deposit, 1.0 + GRANULATION * 0.5 * (0.5 - dot(cover, heights) / max(norm, 1e-6)), norm);
 }
@@ -541,16 +537,29 @@ fn laid(existing: vec4<f32>, transmittance: vec3<f32>, minimum: f32) -> vec4<f32
 
 @compute @workgroup_size(16, 16)
 fn bake(@builtin(global_invocation_id) id: vec3<u32>) {
-    let index = baked;
+    let index = baked.x;
     let pixel = vec2<i32>(id.xy);
     let local = pixel / 4;
     let h = home(index);
-    let v = bilinear(h, vec2<f32>(pixel));
     let within = pixel - local * 4;
-    let mask = f32(level_at(textureLoad(words_in, h.at + local, 0).x, within)) / 3.0;
-    let t = exp(-absorbance(v, mask, paper_pixel(origin(index) + local, within)));
-    let under = textureLoad(base, pixel, 0);
-    var paint = laid(under, t, min(t.r, min(t.g, t.b)));
-    if params.finish.z != 0.0 { paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a); }
-    textureStore(paint_out, pixel, layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y));
+    let position = (vec2<f32>(pixel) + 0.5) / 4.0 - 0.5;
+    let o = vec2<i32>(floor(position));
+    let corner = vec2<f32>(h.at + o + 1);
+    let words = textureGather(0, words_in, gather_sampler, corner / vec2<f32>(textureDimensions(words_in)));
+    let word = select(select(words.w, words.z, within.x < 2), select(words.x, words.y, within.x < 2), within.y < 2);
+    let level = level_at(word, within);
+    var paint = vec4<f32>(0.0);
+    if baked.y != 0u || level != 0u {
+        var t = vec3<f32>(1.0);
+        if level != 0u {
+            let links = textureGather(0, link, gather_sampler, corner / vec2<f32>(textureDimensions(link)));
+            t = exp(-absorbance(bilinear(h, position, o, words, links), f32(level) / 3.0, paper_pixel(origin(index) + local, within)));
+        }
+        var under = vec4<f32>(0.0);
+        if baked.y != 0u { under = textureLoad(base, pixel, 0); }
+        paint = laid(under, t, min(t.r, min(t.g, t.b)));
+        if params.finish.z != 0.0 { paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a); }
+        paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);
+    }
+    textureStore(paint_out, pixel, paint);
 }

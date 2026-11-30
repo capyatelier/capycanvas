@@ -484,8 +484,46 @@ fn bake_page(h: &Harness, layer: &mut WetLayer, tile: [u32; 2]) -> Vec<[f32; 4]>
     let base = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     upload_page(&h.r, &base, &(0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| base_of(i % PAGE_SIZE, i / PAGE_SIZE)).flat_map(f32::to_le_bytes).collect::<Vec<u8>>());
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    h.run(|encoder| layer.bake(encoder, tile, &base.create_view(&Default::default()), &out.create_view(&Default::default()), Finish::default()));
+    h.run(|encoder| layer.bake(encoder, tile, Some(&base.create_view(&Default::default())), &out.create_view(&Default::default()), Finish::default()));
     float_pixels(&h.r, &out)
+}
+
+fn bake_bits(h: &Harness, layer: &mut WetLayer, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: (&wgpu::Texture, &wgpu::TextureView), finish: Finish)
+    -> Vec<[u32; 4]> {
+    let seed: Vec<u8> = std::iter::repeat_n([0.25f32, 0.5, 0.75, 1.], (PAGE_SIZE * PAGE_SIZE) as usize).flatten().flat_map(f32::to_le_bytes).collect();
+    upload_page(&h.r, out.0, &seed);
+    h.run(|encoder| layer.bake(encoder, tile, base, out.1, finish));
+    float_pixels(&h.r, out.0).into_iter().map(|pixel| pixel.map(f32::to_bits)).collect()
+}
+
+#[test]
+fn an_empty_base_bakes_the_pixels_a_zero_base_bakes_in_every_finish() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer(&tiles);
+    let blocks = |[x, y]: [u32; 2]| { let cell = painted(x as i32, y as i32); Cell { word: if (x / 4 + y / 4) % 2 == 0 { 0 } else { cell.word }, ..cell } };
+    for &tile in &tiles { h.set_tile(&layer, tile, blocks); }
+    let zero = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default());
+    let populated = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    upload_page(&h.r, &populated, &(0..PAGE_SIZE * PAGE_SIZE).flat_map(|i| base_of(i % PAGE_SIZE, i / PAGE_SIZE)).flat_map(f32::to_le_bytes).collect::<Vec<u8>>());
+    let populated = populated.create_view(&Default::default());
+    let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    let view = out.create_view(&Default::default());
+    let luma = [0.2126, 0.7152, 0.0722];
+    for finish in [
+        Finish { mode: 0., threshold: 0.5, alpha_locked: false, luma }, Finish { mode: 1., threshold: 0.5, alpha_locked: false, luma },
+        Finish { mode: 2., threshold: 0.4, alpha_locked: false, luma }, Finish { mode: 0., threshold: 0.5, alpha_locked: true, luma },
+    ] {
+        for tile in tiles {
+            let over = bake_bits(&h, &mut layer, tile, Some(&populated), (&out, &view), finish);
+            let empty = bake_bits(&h, &mut layer, tile, None, (&out, &view), finish);
+            assert!(over != empty, "tile {tile:?} in finish {finish:?} shows its populated base");
+            assert!(empty == bake_bits(&h, &mut layer, tile, Some(&zero), (&out, &view), finish), "tile {tile:?} in finish {finish:?}");
+            for [x, y] in [[9, 2], [1, 5], [10, 17], [17, 6]] {
+                assert_eq!(empty[y * PAGE_SIZE as usize + x], [0; 4], "unpainted pixel ({x}, {y}) of tile {tile:?} in finish {finish:?} is +0");
+            }
+        }
+    }
 }
 
 #[test]
@@ -497,7 +535,7 @@ fn a_frames_steps_their_growth_and_its_bakes_share_one_compute_pass() {
     let pages: Vec<_> = (0..5).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
     let passes = h.run(|encoder| {
         for serial in 0..2 { layer.step(encoder, tick(serial, Rate::Sixty), Look::default()); }
-        for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, *tile, &pages[0], out, Finish::default()); }
+        for (tile, out) in tiles.iter().zip(&pages[1..]) { layer.bake(encoder, *tile, Some(&pages[0]), out, Finish::default()); }
         encoder.pass_count()
     });
     assert_eq!(passes, 1, "two steps, a growth and four bakes");

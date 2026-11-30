@@ -346,7 +346,7 @@ impl WgpuRasterizer {
 
     fn write_wash(&mut self, target: SourceTarget, tiles: Vec<[u32; 2]>, flush: bool, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         let Some(alpha_locked) = self.wet.target(target).filter(|_| !tiles.is_empty()).map(|wet| wet.context.alpha_locked) else { return Ok(()) };
-        let (zero, frame) = (self.wet.zero(&self.zero_pages[0]), self.wet.frames());
+        let frame = self.wet.frames();
         let [mode, threshold, ..] = crate::layer_color_parameters(scene.color_mode(target), self.document_color);
         let finish = Finish { mode, threshold, alpha_locked, luma: self.document_color.space.to_xyz()[1].map(|v| v as f32) };
         let layer = self.paint_layers.iter().position(|layer| layer.id == target);
@@ -360,7 +360,7 @@ impl WgpuRasterizer {
             let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
             let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
             let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-            let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref().unwrap_or(&zero);
+            let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
             write.value().preview.set(None);
             wet.layer.bake(encoder, tile, base, &write.value().view, finish);
             let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))

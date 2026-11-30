@@ -266,7 +266,6 @@ pub(crate) struct Wet {
     origin: web_time::Instant,
     tickets: u64,
     flat_paper: Option<wgpu::TextureView>,
-    zero: Option<wgpu::TextureView>,
     sender: mpsc::Sender<Activity>,
     receiver: mpsc::Receiver<Activity>,
     dropped: Vec<(SourceTarget, StrokeId)>,
@@ -290,7 +289,7 @@ struct StepTimer { timer: crate::frame_timing::GpuFrameTimer, steps: BTreeMap<u6
 impl Default for Wet {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
-        Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None, zero: None,
+        Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
             sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
             budget: FIRST_BUDGET, display: Rate::Sixty, timer: None, costs: VecDeque::new(), strained: 0, spare: 0, observed: VecDeque::new(),
             changes: Vec::new() }
@@ -337,9 +336,6 @@ impl Wet {
                 view_formats: &[],
             }, wgpu::util::TextureDataOrder::LayerMajor, &[128]).create_view(&Default::default())
         }).clone()
-    }
-    pub(crate) fn zero(&mut self, page: &wgpu::Texture) -> wgpu::TextureView {
-        self.zero.get_or_insert_with(|| page.create_view(&Default::default())).clone()
     }
 
     pub(crate) fn begin(&mut self) {
