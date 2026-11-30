@@ -268,6 +268,22 @@ fn report(index: u32) {
 override STEP_X: u32;
 override STEP_Y: u32;
 
+fn plain_deposit(v: vec3<f32>) -> bool {
+    let b = bitcast<vec3<u32>>(v);
+    return all((b == vec3<u32>(0u)) | ((b >= vec3<u32>(0x00800000u)) & (b < vec3<u32>(0x7F800000u))));
+}
+
+fn incoming_quiet(h: Home, local: vec2<i32>) -> bool {
+    let cw = cell(h, local - vec2<i32>(1, 0));
+    if cw.inside && bitcast<u32>(textureLoad(pops_in, cw.at, 0).x) != 0u { return false; }
+    let cs = cell(h, local - vec2<i32>(0, 1));
+    if cs.inside && bitcast<u32>(textureLoad(pops_in, cs.at, 0).y) != 0u { return false; }
+    let ce = cell(h, local + vec2<i32>(1, 0));
+    if ce.inside && bitcast<u32>(textureLoad(pops_in, ce.at, 0).z) != 0u { return false; }
+    let cn = cell(h, local + vec2<i32>(0, 1));
+    return !(cn.inside && bitcast<u32>(textureLoad(pops_in, cn.at, 0).w) != 0u);
+}
+
 @compute @workgroup_size(STEP_X, STEP_Y)
 fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatch[id.z];
@@ -276,68 +292,83 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     let me = cell(h, local);
     let c = textureLoad(state_in, me.at, 0);
     let own = textureLoad(pops_in, me.at, 0);
-    let word = textureLoad(link, me.at, 0).x;
-    let open = vec4<u32>(link_code(word, 0u), link_code(word, 1u), link_code(word, 2u), link_code(word, 3u)) != vec4<u32>(CLOSED_LINK);
-    let wet = c.x > WET;
-    let k = kappa(blocking_code(own_code(word)));
-    let cw = cell(h, local - vec2<i32>(1, 0));
-    let w = neighbour_state(cw);
-    let m1 = select(0.0, receive(wet, textureLoad(pops_in, cw.at, 0).x, k), w.inside && open.z);
-    let b3 = send_back(w, open.z, own.z, kappa(link_code(word, 2u)));
-    let wet_w = select(0.0, 1.0, w.inside && w.state.x > WET);
-    let conc_w = conc_of(w.state);
-    let cs = cell(h, local - vec2<i32>(0, 1));
-    let s = neighbour_state(cs);
-    let m2 = select(0.0, receive(wet, textureLoad(pops_in, cs.at, 0).y, k), s.inside && open.w);
-    let b4 = send_back(s, open.w, own.w, kappa(link_code(word, 3u)));
-    let wet_s = select(0.0, 1.0, s.inside && s.state.x > WET);
-    let conc_s = conc_of(s.state);
-    let ce = cell(h, local + vec2<i32>(1, 0));
-    let e = neighbour_state(ce);
-    let m3 = select(0.0, receive(wet, textureLoad(pops_in, ce.at, 0).z, k), e.inside && open.x);
-    let b1 = send_back(e, open.x, own.x, kappa(link_code(word, 0u)));
-    let wet_e = select(0.0, 1.0, e.inside && e.state.x > WET);
-    let conc_e = conc_of(e.state);
-    let cn = cell(h, local + vec2<i32>(0, 1));
-    let n = neighbour_state(cn);
-    let m4 = select(0.0, receive(wet, textureLoad(pops_in, cn.at, 0).w, k), n.inside && open.y);
-    let b2 = send_back(n, open.y, own.y, kappa(link_code(word, 1u)));
-    let wet_n = select(0.0, 1.0, n.inside && n.state.x > WET);
-    let conc_n = conc_of(n.state);
-    let size = vec2<f32>(textureDimensions(words_in));
-    let low = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at) / size);
-    let high = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at + 1) / size);
-    let gates = vec4<f32>(gate_of(high.z), gate_of(high.x), gate_of(low.x), gate_of(low.z));
-    let own_gate = gate_of(low.y);
-    let rest = c.x - dot(own, vec4<f32>(1.0));
-    let sent = dot(own - vec4<f32>(b1, b2, b3, b4), gates);
-    let arriving = m1 * conc_w + m2 * conc_s + m3 * conc_e + m4 * conc_n;
-    let transport = own_gate * arriving - sent * conc_of(c);
-    let g = vec4<f32>(m1 + b3, m2 + b4, m3 + b1, m4 + b2);
-    let streamed = rest + dot(g, vec4<f32>(1.0));
-    var u = vec2<f32>(g.x - g.z, g.y - g.w) / max(streamed, 1e-5);
-    let speed = length(u);
-    if speed > 0.3 { u *= 0.3 / max(speed, 1e-9); }
-    let pigment = max(c.yzw + transport, vec3<f32>(0.0));
-    let pops = (streamed / 6.0) * (vec4<f32>(1.0) + 3.0 * vec4<f32>(u.x, u.y, -u.x, -u.y));
-    let dry = dot(vec4<f32>(1.0) - vec4<f32>(wet_e, wet_n, wet_w, wet_s), vec4<f32>(1.0));
-    let deposit = textureLoad(dep_in, me.at, 0);
-    let paper_height = height_of(word);
-    let edge = select(0.0, dry / 4.0, streamed > WET);
-    let w2 = max(streamed - params.dt * params.evaporation * EVAPORATION * (1.0 + EDGE_EVAPORATION * edge), 0.0);
-    let cap = capacity(paper_height);
-    let film = max(w2 - cap, 0.0);
-    let thin = clamp(1.0 - film / (CAP * 0.6), 0.08, 1.0);
-    let arrival = clamp((w2 - c.x) / CAP, 0.0, 1.0) * select(0.0, 1.0, film <= 0.02);
-    let decayed = deposit.w * params.rim_decay;
-    let base_rate = clamp(params.dt * params.deposit * DEPOSIT * thin * (1.0 + GRANULATION * (0.5 - paper_height)), 0.0, 1.0);
-    let rate = 1.0 - (1.0 - base_rate) * exp(-params.wet_edge * decayed);
-    let moved = select(pigment * rate, pigment, w2 < SETTLE);
-    let lift = deposit.xyz * clamp(params.dt * LIFT * params.lift * clamp(film / CAP, 0.0, 1.0), 0.0, 1.0);
-    let suspended = select(transport + lift - moved, lift - c.yzw, w2 < SETTLE);
-    let state = max(vec4<f32>(w2, c.yzw + suspended), vec4<f32>(0.0));
-    let populations = select(vec4<f32>(0.0), pops * (w2 / max(streamed, 1e-30)), w2 >= MOBILE);
-    let settled = max(deposit + vec4<f32>(moved - lift, arrival - decayed), vec4<f32>(0.0));
+    var state = vec4<f32>(0.0);
+    var populations = vec4<f32>(0.0);
+    var settled = vec4<f32>(0.0);
+    var bypass = false;
+    if all((bitcast<vec4<u32>>(c) | bitcast<vec4<u32>>(own)) == vec4<u32>(0u)) {
+        let deposit = textureLoad(dep_in, me.at, 0);
+        if bitcast<u32>(deposit.w) == 0u && plain_deposit(deposit.xyz) && incoming_quiet(h, local) {
+            settled = deposit;
+            bypass = true;
+        }
+    }
+    if !bypass {
+        let word = textureLoad(link, me.at, 0).x;
+        let open = vec4<u32>(link_code(word, 0u), link_code(word, 1u), link_code(word, 2u), link_code(word, 3u)) != vec4<u32>(CLOSED_LINK);
+        let wet = c.x > WET;
+        let k = kappa(blocking_code(own_code(word)));
+        let cw = cell(h, local - vec2<i32>(1, 0));
+        let w = neighbour_state(cw);
+        let m1 = select(0.0, receive(wet, textureLoad(pops_in, cw.at, 0).x, k), w.inside && open.z);
+        let b3 = send_back(w, open.z, own.z, kappa(link_code(word, 2u)));
+        let wet_w = select(0.0, 1.0, w.inside && w.state.x > WET);
+        let conc_w = conc_of(w.state);
+        let cs = cell(h, local - vec2<i32>(0, 1));
+        let s = neighbour_state(cs);
+        let m2 = select(0.0, receive(wet, textureLoad(pops_in, cs.at, 0).y, k), s.inside && open.w);
+        let b4 = send_back(s, open.w, own.w, kappa(link_code(word, 3u)));
+        let wet_s = select(0.0, 1.0, s.inside && s.state.x > WET);
+        let conc_s = conc_of(s.state);
+        let ce = cell(h, local + vec2<i32>(1, 0));
+        let e = neighbour_state(ce);
+        let m3 = select(0.0, receive(wet, textureLoad(pops_in, ce.at, 0).z, k), e.inside && open.x);
+        let b1 = send_back(e, open.x, own.x, kappa(link_code(word, 0u)));
+        let wet_e = select(0.0, 1.0, e.inside && e.state.x > WET);
+        let conc_e = conc_of(e.state);
+        let cn = cell(h, local + vec2<i32>(0, 1));
+        let n = neighbour_state(cn);
+        let m4 = select(0.0, receive(wet, textureLoad(pops_in, cn.at, 0).w, k), n.inside && open.y);
+        let b2 = send_back(n, open.y, own.y, kappa(link_code(word, 1u)));
+        let wet_n = select(0.0, 1.0, n.inside && n.state.x > WET);
+        let conc_n = conc_of(n.state);
+        let size = vec2<f32>(textureDimensions(words_in));
+        let low = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at) / size);
+        let high = textureGather(0, words_in, gather_sampler, vec2<f32>(me.at + 1) / size);
+        let gates = vec4<f32>(gate_of(high.z), gate_of(high.x), gate_of(low.x), gate_of(low.z));
+        let own_gate = gate_of(low.y);
+        let rest = c.x - dot(own, vec4<f32>(1.0));
+        let sent = dot(own - vec4<f32>(b1, b2, b3, b4), gates);
+        let arriving = m1 * conc_w + m2 * conc_s + m3 * conc_e + m4 * conc_n;
+        let transport = own_gate * arriving - sent * conc_of(c);
+        let g = vec4<f32>(m1 + b3, m2 + b4, m3 + b1, m4 + b2);
+        let streamed = rest + dot(g, vec4<f32>(1.0));
+        var u = vec2<f32>(g.x - g.z, g.y - g.w) / max(streamed, 1e-5);
+        let speed = length(u);
+        if speed > 0.3 { u *= 0.3 / max(speed, 1e-9); }
+        let pigment = max(c.yzw + transport, vec3<f32>(0.0));
+        let pops = (streamed / 6.0) * (vec4<f32>(1.0) + 3.0 * vec4<f32>(u.x, u.y, -u.x, -u.y));
+        let dry = dot(vec4<f32>(1.0) - vec4<f32>(wet_e, wet_n, wet_w, wet_s), vec4<f32>(1.0));
+        let deposit = textureLoad(dep_in, me.at, 0);
+        let paper_height = height_of(word);
+        let edge = select(0.0, dry / 4.0, streamed > WET);
+        let w2 = max(streamed - params.dt * params.evaporation * EVAPORATION * (1.0 + EDGE_EVAPORATION * edge), 0.0);
+        let cap = capacity(paper_height);
+        let film = max(w2 - cap, 0.0);
+        let thin = clamp(1.0 - film / (CAP * 0.6), 0.08, 1.0);
+        let arrival = clamp((w2 - c.x) / CAP, 0.0, 1.0) * select(0.0, 1.0, film <= 0.02);
+        let decayed = deposit.w * params.rim_decay;
+        let base_rate = clamp(params.dt * params.deposit * DEPOSIT * thin * (1.0 + GRANULATION * (0.5 - paper_height)), 0.0, 1.0);
+        let rate = 1.0 - (1.0 - base_rate) * exp(-params.wet_edge * decayed);
+        let moved = select(pigment * rate, pigment, w2 < SETTLE);
+        let lift = deposit.xyz * clamp(params.dt * LIFT * params.lift * clamp(film / CAP, 0.0, 1.0), 0.0, 1.0);
+        let suspended = select(transport + lift - moved, lift - c.yzw, w2 < SETTLE);
+        state = max(vec4<f32>(w2, c.yzw + suspended), vec4<f32>(0.0));
+        populations = select(vec4<f32>(0.0), pops * (w2 / max(streamed, 1e-30)), w2 >= MOBILE);
+        settled = max(deposit + vec4<f32>(moved - lift, arrival - decayed), vec4<f32>(0.0));
+        let change = max(largest(abs(state - c) * vec4<f32>(K_W, 1.0, 1.0, 1.0)), largest(abs(settled - deposit)));
+        note(w2, select(0u, edge_flags(local), w2 > WET), change, select(0u, border_flags(local), change > NOTICED));
+    }
     let edges = rim(local);
     for (var copy = 0; copy < 4; copy += 1) {
         if !reaches(edges, copy) { continue; }
@@ -346,8 +377,6 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         textureStore(pops_out, at, populations);
         textureStore(dep_out, at, settled);
     }
-    let change = max(largest(abs(state - c) * vec4<f32>(K_W, 1.0, 1.0, 1.0)), largest(abs(settled - deposit)));
-    note(w2, select(0u, edge_flags(local), w2 > WET), change, select(0u, border_flags(local), change > NOTICED));
     workgroupBarrier();
     if lane == 0u { report(index); }
 }

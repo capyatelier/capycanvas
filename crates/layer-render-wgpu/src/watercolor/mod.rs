@@ -168,10 +168,11 @@ pub(crate) struct Pipelines {
     step: [u32; 2],
 }
 impl Pipelines {
-    fn new(device: &PipelineDevice, step: [u32; 2]) -> Self {
+    fn new(device: &PipelineDevice, step: [u32; 2]) -> Self { Self::with_sim(device, step, include_str!("sim.wgsl")) }
+    fn with_sim(device: &PipelineDevice, step: [u32; 2], sim: &str) -> Self {
         let stride = format!("const PITCH: i32 = {PITCH};");
         let source = crate::compose_wgsl(&[&stride, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
-            include_str!("../native_tiles/color_mode.wgsl"), include_str!("sim.wgsl")]);
+            include_str!("../native_tiles/color_mode.wgsl"), sim]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
         let selection = crate::bindings::layout(device, "Watercolor selection",
             &[crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None)]);

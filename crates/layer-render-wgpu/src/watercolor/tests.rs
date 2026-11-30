@@ -966,3 +966,75 @@ fn a_dab_between_a_sample_and_its_observation_keeps_the_tile_growing() {
         assert!(h.padded(&skipping, [0, 0]) == h.padded(&full, [0, 0]), "tick {serial}");
     }
 }
+
+#[test]
+fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cells() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let sim = include_str!("sim.wgsl");
+    assert_eq!(sim.matches("bypass = true;").count(), 1, "sim.wgsl must contain one still-dry bypass");
+    let full_sim = sim.replacen("bypass = true;", "bypass = false;", 1);
+    let look = Look { rim_seconds: 0.25, ..Look::default() };
+    let receivers = [[10u32, 80], [20, 80], [30, 80], [40, 80]];
+    let fixture = |[x, y]: [u32; 2]| {
+        let empty = Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 };
+        match [x, y] {
+            [2, 20] => Cell { deposit: [f32::from_bits(0x8000_0000), 0., 0., 0.], ..empty },
+            [3, 20] => Cell { deposit: [0., f32::from_bits(0x8000_0000), 0., 0.], ..empty },
+            [4, 20] => Cell { deposit: [0., 0., f32::from_bits(0x8000_0000), 0.], ..empty },
+            [5, 20] => Cell { deposit: [0., 0., 0., f32::from_bits(0x8000_0000)], ..empty },
+            [6, 20] => Cell { deposit: [f32::from_bits(0x0000_0001), 0., 0., 0.], ..empty },
+            [7, 20] => Cell { deposit: [0., f32::from_bits(0x007F_FFFF), 0., 0.], ..empty },
+            [8, 20] => Cell { deposit: [0., 0., f32::from_bits(0x007F_FFFF), 0.], ..empty },
+            [9, 20] => Cell { deposit: [f32::from_bits(0x0080_0000), f32::from_bits(0x0080_0000), f32::from_bits(0x0080_0000), 0.], ..empty },
+            [10, 20] => Cell { state: [f32::from_bits(0x8000_0000), 0., 0., 0.], ..empty },
+            [11, 20] => Cell { pops: [f32::from_bits(0x8000_0000), 0., 0., 0.], ..empty },
+            [12, 20] => Cell { deposit: [f32::from_bits(0x0000_0001), f32::from_bits(0x007F_FFFF), f32::from_bits(0x8000_0000), 0.], ..empty },
+            [9, 80] => Cell { state: [0.5, 0.4, 0.1, 0.], pops: [0.12, 0., 0., 0.], deposit: [0.; 4], word: u32::MAX },
+            [20, 79] => Cell { state: [0.5, 0.1, 0.4, 0.], pops: [0., 0.12, 0., 0.], deposit: [0.; 4], word: u32::MAX },
+            [31, 80] => Cell { state: [0.5, 0., 0.1, 0.4], pops: [0., 0., 0.12, 0.], deposit: [0.; 4], word: u32::MAX },
+            [40, 81] => Cell { state: [0.5, 0.3, 0.3, 0.1], pops: [0., 0., 0., 0.12], deposit: [0.; 4], word: u32::MAX },
+            [10, 80] | [20, 80] | [30, 80] | [40, 80] => Cell { word: u32::MAX, ..empty },
+            _ if x < 16 && y < 16 => empty,
+            _ if (20..36).contains(&x) && y < 16 => Cell { deposit: [0.4, 0.25, 0.1, 0.], word: u32::MAX, ..empty },
+            _ if (48..64).contains(&x) && y < 16 => Cell { deposit: [0.3, 0.15, 0.05, 0.8], word: u32::MAX, ..empty },
+            _ if (70..86).contains(&x) && y < 16 => Cell { state: [0., 0.35, 0.2, 0.1], deposit: [0.1, 0.05, 0.02, 0.], word: u32::MAX, ..empty },
+            _ if (56..72).contains(&x) && (56..72).contains(&y) => prewet(0.55, 0.4),
+            _ => empty,
+        }
+    };
+    for shape in [[8, 8], [16, 16]] {
+        let fast_p = Arc::new(Pipelines::new(&h.r.device, shape));
+        let full_p = Arc::new(Pipelines::with_sim(&h.r.device, shape, &full_sim));
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(fast_p.kernels())).unwrap();
+        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_p.kernels())).unwrap();
+        let mut fast = h.layer_with(fast_p, &tiles, [1 << 16; 2]);
+        let mut full = h.layer_with(full_p, &tiles, [1 << 16; 2]);
+        for layer in [&mut fast, &mut full] {
+            for &tile in &tiles { h.set_tile(layer, tile, fixture); }
+        }
+        for range in [0..1, 1..24] {
+            for layer in [&mut fast, &mut full] { h.steps(layer, range.clone(), Rate::Sixty, look); }
+            for &tile in &tiles {
+                assert!(h.padded(&fast, tile) == h.padded(&full, tile), "shape {shape:?} tile {tile:?} after {range:?}");
+                assert_eq!(h.activity(&fast, fast.slot(tile).unwrap()), h.activity(&full, full.slot(tile).unwrap()),
+                    "shape {shape:?} tile {tile:?} activity after {range:?}");
+            }
+            if range == (0..1) {
+                let tile01 = h.tile_rgba(&fast, 0, [0, 1]);
+                for [rx, ry] in receivers {
+                    let received = tile01[((ry - 64) * 64 + rx) as usize];
+                    assert!(received[0] > 0., "shape {shape:?} dry receiver ({rx},{ry}) must receive incoming axis population: {received:?}");
+                }
+            }
+        }
+        let settled_dry = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 28];
+        assert_eq!(settled_dry, [0.4, 0.25, 0.1, 0.], "still dry settled pigment is preserved");
+        let rim_cell = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 50];
+        assert!(rim_cell[3] < 0.75 && rim_cell[3] > 0., "rim memory decays on dry cells: {rim_cell:?}");
+        let settling_state = h.tile_rgba(&fast, 0, [1, 0])[10 * 64 + 10];
+        let settling_dep = h.tile_rgba(&fast, 2, [1, 0])[10 * 64 + 10];
+        assert_eq!(settling_state, [0.; 4], "dry settling cell clears suspended pigment");
+        assert!(settling_dep[0] > 0.4, "dry settling cell moves suspended pigment to deposit: {settling_dep:?}");
+    }
+}
