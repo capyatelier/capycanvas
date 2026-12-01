@@ -185,8 +185,10 @@ is transient and never overwrites the saved choice. When supported native
 prediction is selected, **Prediction amount** and its
 reset action are disabled. Native timing comes from its sample timestamps and presentation time.
 Endpoint tracking is always full strength for both native and shared prediction.
-If native samples are absent,
-the engine uses Smooth Motion with its automatic 8 ms fallback. Turning native prediction off, or
+Until the platform first predicts in a contact,
+the engine uses Smooth Motion with its automatic 8 ms fallback. After that, a frame whose newest
+event brought no native samples continues from the newest real sample with Smooth Motion's
+trajectory fit, as below. Turning native prediction off, or
 losing support, restores the saved prediction time.
 
 ## Native lead and impending lift

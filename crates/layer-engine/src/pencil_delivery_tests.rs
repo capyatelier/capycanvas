@@ -185,3 +185,14 @@ fn pencil_batches_that_arrive_late_keep_the_predicted_tip() {
         );
     }
 }
+
+#[test]
+fn pencil_events_without_predictions_keep_the_platform_tip() {
+    let delivery = PencilDelivery {
+        platform: true,
+        sensor_noise_px: 0.,
+        late_delivery: 0.,
+        missing_prediction: 0.08,
+    };
+    assert_eq!(pencil_tip_retractions(delivery), 0);
+}

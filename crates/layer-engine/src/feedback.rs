@@ -113,6 +113,7 @@ pub(crate) struct PredictionState {
     continuing: bool,
     transform: Option<[f32; 6]>,
     arrival: Option<Arrival>,
+    native_contact: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -423,10 +424,11 @@ impl PredictionState {
         let limited = horizon.map_or(requested, |h| {
             requested.min(latest.elapsed_micros.saturating_add(h))
         });
-        let native = config.use_platform_prediction
+        self.native_contact |= config.use_platform_prediction
             && platform
                 .iter()
                 .any(|p| p.elapsed_micros > latest.elapsed_micros);
+        let native = config.use_platform_prediction && self.native_contact;
         if !native {
             let measured =
                 motion_fit::MotionFit::fit(real, transform, config.timestamp_resolution_micros);
@@ -508,7 +510,7 @@ impl PredictionState {
         if stopped_or_turned(real, transform) {
             return Some(TipEstimate::new(latest, TipSource::Real));
         }
-        let mut estimate = estimate_tip(real, platform, limited, transform, config)?;
+        let mut estimate = platform_tip(real, platform, limited, transform, config)?;
         if let Some(distance) = motion_fit::braking_distance(
             real,
             transform,
@@ -599,7 +601,7 @@ pub(crate) fn finalized_count_at(real: &[StrokePoint], already_finalized: usize,
     stable.max(1).max(already_finalized).min(real.len())
 }
 
-fn estimate_tip(
+fn platform_tip(
     real: &[StrokePoint],
     platform: &[StrokePoint],
     requested_elapsed_micros: u32,
@@ -610,46 +612,25 @@ fn estimate_tip(
     let target_time = requested_elapsed_micros.min(
         latest
             .elapsed_micros
-            .saturating_add(config.prediction_horizon_micros),
+            .saturating_add(MAX_PREDICTION_HORIZON_MICROS),
     );
-
-    if config.use_platform_prediction
-        && let Some(first) = platform
-            .iter()
-            .position(|point| point.elapsed_micros > latest.elapsed_micros)
-    {
-        let target_time = requested_elapsed_micros.min(
-            latest
-                .elapsed_micros
-                .saturating_add(MAX_PREDICTION_HORIZON_MICROS),
-        );
-        let point = clamp_prediction(
-            latest,
-            continue_motion(
-                real,
-                sample_at_time(latest, &platform[first..], target_time),
-                target_time,
-                document_to_surface,
-                config.timestamp_resolution_micros,
-            ),
-            document_to_surface,
-            PREDICTION_DISTANCE_PX,
-        );
-        return Some(TipEstimate::new(point, TipSource::Platform));
-    }
-
-    if target_time > latest.elapsed_micros {
-        return PredictionState::default().estimate_for(
+    let first = platform
+        .iter()
+        .position(|point| point.elapsed_micros > latest.elapsed_micros)
+        .unwrap_or(platform.len());
+    let point = clamp_prediction(
+        latest,
+        continue_motion(
             real,
-            &[],
+            sample_at_time(latest, &platform[first..], target_time),
             target_time,
-            latest.elapsed_micros,
             document_to_surface,
-            config,
-        );
-    }
-
-    Some(TipEstimate::new(latest, TipSource::Real))
+            config.timestamp_resolution_micros,
+        ),
+        document_to_surface,
+        PREDICTION_DISTANCE_PX,
+    );
+    Some(TipEstimate::new(point, TipSource::Platform))
 }
 
 fn sample_at_time(anchor: StrokePoint, predicted: &[StrokePoint], target: u32) -> StrokePoint {
@@ -807,6 +788,48 @@ mod tests {
     use super::*;
     use crate::input::PenPhase;
     use crate::test_support::IDENTITY;
+
+    fn estimate_tip(
+        real: &[StrokePoint],
+        platform: &[StrokePoint],
+        requested_elapsed_micros: u32,
+        document_to_surface: [f32; 6],
+        config: InstantFeedbackConfig,
+    ) -> Option<TipEstimate> {
+        let latest = *real.last()?;
+        let target_time = requested_elapsed_micros.min(
+            latest
+                .elapsed_micros
+                .saturating_add(config.prediction_horizon_micros),
+        );
+
+        if config.use_platform_prediction
+            && platform
+                .iter()
+                .any(|point| point.elapsed_micros > latest.elapsed_micros)
+        {
+            return platform_tip(
+                real,
+                platform,
+                requested_elapsed_micros,
+                document_to_surface,
+                config,
+            );
+        }
+
+        if target_time > latest.elapsed_micros {
+            return PredictionState::default().estimate_for(
+                real,
+                &[],
+                target_time,
+                latest.elapsed_micros,
+                document_to_surface,
+                config,
+            );
+        }
+
+        Some(TipEstimate::new(latest, TipSource::Real))
+    }
 
     fn pressure_sample(index: u64, pressure: f32) -> PenEvent {
         PenEvent {
