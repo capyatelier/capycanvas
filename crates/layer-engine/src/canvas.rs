@@ -3287,6 +3287,7 @@ mod tests {
     include!("canvas_fullscreen_tests.rs");
     include!("wet_tests.rs");
     include!("recording/canvas_tests.rs");
+    include!("pencil_delivery_tests.rs");
     use super::*;
     use crate::brush::dabs_cover_point;
     fn assert_authored_eq(left: &layer_core::authored::Artwork, right: &layer_core::authored::Artwork) {

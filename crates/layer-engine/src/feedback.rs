@@ -112,6 +112,14 @@ pub(crate) struct PredictionState {
     last_motion: Option<motion_fit::MotionFit>,
     continuing: bool,
     transform: Option<[f32; 6]>,
+    arrival: Option<Arrival>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Arrival {
+    sample: u32,
+    seen: u32,
+    span: u32,
 }
 
 /// Motion and timing components of Smooth Motion. Neither is an independently
@@ -389,7 +397,21 @@ impl PredictionState {
             .saturating_mul(2)
             .max(config.prediction_horizon_micros)
             .min(MAX_PREDICTION_HORIZON_MICROS);
-        if now.saturating_sub(latest.elapsed_micros) > lifetime {
+        let arrival = match self.arrival {
+            Some(arrival) if arrival.sample == latest.elapsed_micros => arrival,
+            previous => Arrival {
+                sample: latest.elapsed_micros,
+                seen: now,
+                span: previous.map_or(0, |previous| {
+                    latest.elapsed_micros.saturating_sub(previous.sample)
+                }),
+            },
+        };
+        self.arrival = Some(arrival);
+        let silence = lifetime
+            .max(arrival.span.saturating_mul(2))
+            .min(MAX_PREDICTION_HORIZON_MICROS);
+        if now.saturating_sub(arrival.seen) > silence {
             self.output = None;
             self.immediate = MotionState::default();
             self.sustained = MotionState::default();
@@ -919,6 +941,37 @@ mod tests {
             tip.point
         );
         assert!(tip.point.elapsed_micros <= 120_000, "{:?}", tip.point);
+    }
+
+    #[test]
+    fn late_input_batches_keep_the_tip_until_two_deliveries_are_missing() {
+        let config = InstantFeedbackConfig::default();
+        let line = |time: u32| point(time as f32 * 0.001, 0., time);
+        let mut state = PredictionState::default();
+        let mut real = Vec::new();
+        let mut platform = Vec::new();
+        for batch in 0..20u32 {
+            let newest = batch * 8_334 + 4_167;
+            real.extend([newest - 4_167, newest].map(line));
+            platform = vec![line(newest + 12_500)];
+            let now = newest + 14_000;
+            let tip = state
+                .estimate_for(&real, &platform, now + 16_667, now, IDENTITY, config)
+                .unwrap();
+            assert_eq!(tip.source, TipSource::Platform, "batch {batch}");
+        }
+        let arrived = real.last().unwrap().elapsed_micros + 14_000;
+        for (silence, source) in [
+            (8_334, TipSource::Platform),
+            (16_000, TipSource::Platform),
+            (25_000, TipSource::Real),
+        ] {
+            let now = arrived + silence;
+            let tip = state
+                .estimate_for(&real, &platform, now + 16_667, now, IDENTITY, config)
+                .unwrap();
+            assert_eq!(tip.source, source, "{silence} us without a delivery");
+        }
     }
 
     #[test]
