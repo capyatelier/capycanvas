@@ -13,11 +13,12 @@ grants, and their use does not imply endorsement.
 - `app-store.svg` and `mac-app-store.svg` are Apple's official badges, unmodified,
   from <https://toolbox.marketingtools.apple.com/>. Apple owns the App Store and
   Mac App Store marks.
-- `google-play.png` is Google's official badge, unmodified, from
-  <https://play.google.com/intl/en_us/badges/>. Google Play and the Google Play
-  logo are trademarks of Google LLC.
-- `microsoft-store.svg` is Microsoft's official badge, unmodified, from
-  <https://get.microsoft.com/>. Microsoft owns the Microsoft Store mark.
+- `google-play.png` is Google's official badge from
+  <https://play.google.com/intl/en_us/badges/>, with its transparent margin
+  trimmed. Google Play and the Google Play logo are trademarks of Google LLC.
+- `microsoft-store.svg` is Microsoft's official dark badge from
+  <https://get.microsoft.com/>, with a black background and gray border to match
+  the other badges. Microsoft owns the Microsoft Store mark.
 - `flatpak.png` uses the Flatpak logo from <https://flatpak.org/press/>, by the
   Flatpak project. The logo file states CC BY-SA 4.0 (the press page says CC BY
   3.0), so this badge is shared under CC BY-SA 4.0.
