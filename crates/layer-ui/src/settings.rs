@@ -335,6 +335,9 @@ impl Settings {
             config.prediction_horizon_micros = 0;
             config.use_platform_prediction = false;
         }
+        if platform == Platform::Ios && event.tool.is_pen() {
+            config.timestamp_resolution_micros = 1_000;
+        }
         config
     }
 }
@@ -2318,6 +2321,40 @@ impl PreferencesState {
             capture.shortcut = chord.localized_label(platform, localizer);
             capture.keys = chord.localized_label_parts(platform, localizer);
             capture.chord = capture.error.is_none().then_some(chord);
+        }
+    }
+}
+
+#[cfg(test)]
+mod feedback_input_tests {
+    use super::*;
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+
+    #[test]
+    fn ios_pencil_strokes_declare_millisecond_timestamps() {
+        for (platform, tool, quantum) in [
+            (Platform::Ios, ToolKind::Pen, 1_000),
+            (Platform::Ios, ToolKind::Finger, 1),
+            (Platform::Gtk, ToolKind::Pen, 1_000),
+            (Platform::Android, ToolKind::Pen, 1),
+            (Platform::Mac, ToolKind::Pen, 1),
+        ] {
+            let event = PenEvent {
+                device_id: 1,
+                sequence: 1,
+                timestamp_ns: 0,
+                view_revision: 1,
+                surface_position: layer_core::Point { x: 0., y: 0. },
+                pressure: 0.5,
+                tilt_radians: [0.; 2],
+                twist_radians: 0.,
+                distance: 0.,
+                phase: PenPhase::Down,
+                tool,
+                flags: SampleFlags::PRIMARY,
+            };
+            let config = Settings::default().feedback_config_for_input(platform, true, event);
+            assert_eq!(config.timestamp_resolution_micros, quantum, "{platform:?} {tool:?}");
         }
     }
 }

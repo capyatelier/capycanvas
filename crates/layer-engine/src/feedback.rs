@@ -35,8 +35,9 @@ const MINIMUM_PREDICTION_SPEED: f32 = 12.0;
 pub struct InstantFeedbackConfig {
     pub enabled: bool,
     pub use_platform_prediction: bool,
-    /// Input clock quantum, supplied by the host (GTK/GDK: 1 ms). This is
-    /// measurement uncertainty, not prediction time or a user preference.
+    /// Input clock quantum, supplied by the host (GTK/GDK and iPadOS Pencil:
+    /// 1 ms). This is measurement uncertainty, not prediction time or a user
+    /// preference.
     pub timestamp_resolution_micros: u32,
     /// Engine lookahead, also used without a presentation timestamp. Native
     /// samples use their own horizon, capped independently at 64 ms.
