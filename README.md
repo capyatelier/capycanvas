@@ -1,14 +1,21 @@
-<p align="center">
+<h1 align="center">
   <a href="https://capycanvas.art/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capy-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="docs/assets/capy-light.svg">
-      <img src="docs/assets/capy-light.svg" width="96" height="96" alt="Capy Canvas">
+      <img src="docs/assets/capy-light.svg" width="128" height="128" alt="">
     </picture>
   </a>
-</p>
+  <br>
+  Capy Canvas
+</h1>
 
-<h1 align="center">Capy Canvas</h1>
+<h3 align="center">
+  <a href="https://capycanvas.art/">Website</a> ·
+  <a href="https://editor.capycanvas.art/">Web Demo</a> ·
+  <a href="https://capycanvas.art/docs/">Artist guide</a> ·
+  <a href="docs/engineering.md">Engineering</a>
+</h3>
 
 <p align="center">
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/flatpak.png" height="40" align="middle" alt="Get it with Flatpak"></a>
@@ -17,13 +24,7 @@
   <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK"><img src="docs/assets/badges/microsoft-store.svg" height="40" align="middle" alt="Download from the Microsoft Store"></a>
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/mac-app-store.svg" height="40" align="middle" alt="Download on the Mac App Store"></a>
 </p>
-
-<p align="center">
-  <a href="https://capycanvas.art/">Website</a> ·
-  <a href="https://editor.capycanvas.art/">Web Demo</a> ·
-  <a href="https://capycanvas.art/docs/">Artist guide</a> ·
-  <a href="docs/engineering.md">Engineering</a>
-</p>
+<br>
 
 Capy Canvas is free, GPU-accelerated painting and photo editing software.
 
