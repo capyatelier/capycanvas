@@ -253,6 +253,26 @@ fn preparation_command<T>(receiver: &mpsc::Receiver<T>, ready: bool) -> Preparat
         Err(mpsc::TryRecvError::Disconnected) => PreparationCommand::Closed,
     }
 }
+struct ThumbnailDemand {
+    ready: bool,
+    progress: bool,
+    queued: bool,
+    frame_admissible: bool,
+    filter_previews_pending: bool,
+    quiet: std::time::Instant,
+    now: std::time::Instant,
+}
+impl ThumbnailDemand {
+    fn demand(self) -> FrameDemand {
+        if self.ready && self.progress {
+            FrameDemand::Work
+        } else if (self.queued && !self.frame_admissible || self.filter_previews_pending) && self.quiet > self.now {
+            FrameDemand::WaitUntil(self.quiet)
+        } else {
+            FrameDemand::Wait
+        }
+    }
+}
 fn receive<T>(receiver: &mpsc::Receiver<T>, demand: FrameDemand) -> Result<T, mpsc::RecvTimeoutError> {
     match demand {
         FrameDemand::Animate | FrameDemand::Work => receiver.try_recv().map_err(|failure| match failure {
@@ -1517,7 +1537,21 @@ impl CanvasRenderer for RenderWorker {
         !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT
     }
     fn next_frame(&self) -> FrameDemand {
-        if self.has_pending_submission() || self.report.pending_work.load(Ordering::Acquire) { FrameDemand::Work } else { FrameDemand::Wait }
+        if self.has_pending_submission()
+            || self.report.pending_work.load(Ordering::Acquire)
+            || self.region.is_some()
+            || self.selection_ack.is_some()
+            || self.selection_paint.is_some()
+            || self.effect_validation.is_some()
+            || self.color_sample.is_some()
+            || !self.filter_previews.is_empty()
+            || !self.launch_presented.is_empty()
+            || self.report.retouch_miss.load(Ordering::Acquire) != 0
+        {
+            FrameDemand::Work
+        } else {
+            FrameDemand::Wait
+        }
     }
     fn set_transform_preview(
         &mut self,
@@ -2079,6 +2113,8 @@ impl Worker {
         let mut selection_generation = 0;
         let mut region_generation = 0;
         let mut pending_thumbnails = VecDeque::new();
+        let mut thumbnail_progress = false;
+        let mut thumbnail_waiting = false;
         let mut pending_stamp = None;
         let mut stamp_flight = false;
         let mut last_canvas_frame = std::time::Instant::now();
@@ -2169,20 +2205,22 @@ impl Worker {
                     startup_input = None;
                 }
             }
-            if self.initial_completion.is_none() && self.renderer.has_pending_submission() && let Some(view) = self.last_view {
-                let was_settling = self.renderer.has_pending_submission();
+            if self.initial_completion.is_none() && let Some(view) = self.last_view {
+                let had_pending = self.renderer.has_pending_submission();
                 match self.renderer.poll_pending(view) {
                     Err(refused) if WgpuRasterizer::is_memory_refusal(&refused) => while let Some(refusal) = self.renderer.take_refused_stroke() {
                         report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: false });
                     },
                     result => result.map_err(error)?,
                 }
-                self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
-                if was_settling && !self.renderer.has_pending_submission() && self.renderer.next_frame() == FrameDemand::Work {
-                    wake_canvas(&self.wake, &self.presented_chrome);
+                if had_pending {
+                    self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                    if !self.renderer.has_pending_submission() && self.renderer.next_frame() == FrameDemand::Work {
+                        wake_canvas(&self.wake, &self.presented_chrome);
+                    }
+                    self.check_backing_publications();
+                    self.report_frame(report);
                 }
-                self.check_backing_publications();
-                self.report_frame(report);
             }
             let admitted = admit_frame(None, &mut pending_frames,
                 |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
@@ -2274,11 +2312,21 @@ impl Worker {
             // A small preview can wait through continuous drawing/navigation.
             // Batching bounds interruption when input resumes during idle work;
             // the quiet period keeps those batches from competing every frame.
-            let thumbnail_ready = queued.is_none() && !pending_thumbnails.is_empty()
+            let frame_admissible = self.can_admit_frame(
+                context_capture.is_some(),
+                &pending_frames,
+                &startup_progress,
+            );
+            let thumbnail_ready = queued.is_none()
+                && !frame_admissible
+                && self.initial_completion.is_none()
+                && context_capture.is_none()
+                && !self.renderer.has_pending_submission()
+                && !pending_thumbnails.is_empty()
                 && last_canvas_frame.elapsed() >= Duration::from_millis(50);
-            let ready = context_capture.is_none() && !document_drawn && self.initial_completion.is_none() && startup_progress.canvas_ready
-                && pending_frames.front().is_some_and(|frame|frame.dabs.is_empty() || startup_progress.brush_ready)
-                && self.renderer.can_submit() && self.renderer.raster_preparation_ready(preparation_progress);
+            let ready = !document_drawn
+                && frame_admissible
+                && self.renderer.raster_preparation_ready(preparation_progress);
             let queued = match queued.map(PreparationCommand::Command).unwrap_or_else(|| preparation_command(receiver,ready)) {
                 PreparationCommand::Command(command)=>Some(command),
                 PreparationCommand::Ready=>continue,
@@ -2291,21 +2339,33 @@ impl Worker {
                     let quiet = last_canvas_frame + Duration::from_millis(50);
                     let display = !self.hidden && (self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                         || self.child.feedback_pending() || self.launch_frame.submitted || self.presenter.screen_check_busy());
-                    let idle = if thumbnail_ready { FrameDemand::after(Duration::from_millis(1)) }
-                        else if !pending_thumbnails.is_empty() || self.renderer.filter_previews_pending() && quiet > std::time::Instant::now() { FrameDemand::WaitUntil(quiet) }
-                        else { FrameDemand::Wait };
+                    let idle = ThumbnailDemand {
+                        ready: thumbnail_ready,
+                        progress: thumbnail_progress,
+                        queued: !pending_thumbnails.is_empty(),
+                        frame_admissible,
+                        filter_previews_pending: self.renderer.filter_previews_pending(),
+                        quiet,
+                        now: std::time::Instant::now(),
+                    }
+                    .demand();
                     let screen = if self.hdr_encoding.is_some() { FrameDemand::after(Duration::from_millis(100)) }
                         else if self.child.watching_display() || self.screen_check.is_some() { FrameDemand::after(SCREEN_CHECK_DELAY) }
                         else { FrameDemand::Wait };
-                    self.publish_demand(report);
-                    let regions = if self.renderer.region_step_runnable() {
+                    let renderer = self.publish_demand(report);
+                    let worker = match renderer {
                         FrameDemand::Work
-                    } else if self.renderer.has_pending_submission() {
-                        FrameDemand::after(Duration::from_millis(1))
-                    } else {
-                        FrameDemand::Wait
+                            if self.renderer.region_step_runnable()
+                                || self.renderer.has_pending_submission()
+                                || self.renderer.completion_edge()
+                                || frame_admissible =>
+                        {
+                            FrameDemand::Work
+                        }
+                        FrameDemand::WaitUntil(deadline) => FrameDemand::WaitUntil(deadline),
+                        _ => FrameDemand::Wait,
                     };
-                    let demand = [regions, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
+                    let demand = [worker, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
                         .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
                     receive(receiver, demand)
                 }
@@ -2322,21 +2382,35 @@ impl Worker {
                     {
                         self.checked_generation = self.screen_generation;
                     }
-                    // Visible canvas work wins over background layer artwork.
-                    // A whole-photo thumbnail scan used to block this owner for
-                    // ~200 ms even though every camera frame rendered in <2 ms.
-                    if thumbnail_ready && count.load(Ordering::Acquire) == 0
+                    if thumbnail_ready
                         && let Some(&(id, target)) = pending_thumbnails.front()
                     {
-                        let result = self.renderer.prepare_thumbnail_batch(target).and_then(|ready| {
-                            if ready { self.renderer.request_thumbnail(id, target).map(|_| true) } else { Ok(false) }
+                        let result = self.renderer.prepare_thumbnail_batch(target).and_then(|batch| {
+                            if batch.is_ready() {
+                                self.renderer.request_thumbnail(id, target).map(|_| layer_render_wgpu::ThumbnailBatch::Ready)
+                            } else {
+                                Ok(batch)
+                            }
                         });
                         self.report_frame(report);
                         match result {
-                            Ok(false) => (),
-                            Ok(true) => { pending_thumbnails.pop_front(); },
+                            Ok(layer_render_wgpu::ThumbnailBatch::Progressed) => {
+                                thumbnail_progress = true;
+                                thumbnail_waiting = false;
+                            }
+                            Ok(layer_render_wgpu::ThumbnailBatch::Waiting) => {
+                                thumbnail_progress = false;
+                                thumbnail_waiting = true;
+                            }
+                            Ok(layer_render_wgpu::ThumbnailBatch::Ready) => {
+                                pending_thumbnails.pop_front();
+                                thumbnail_progress = !pending_thumbnails.is_empty();
+                                thumbnail_waiting = false;
+                            }
                             Err(layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(_)) => {
                                 pending_thumbnails.pop_front();
+                                thumbnail_progress = !pending_thumbnails.is_empty();
+                                thumbnail_waiting = false;
                                 reply.send(Reply::ThumbnailCancelled(id)).map_err(error)?;
                             }
                             Err(failure) => return Err(error(failure)),
@@ -2551,6 +2625,10 @@ impl Worker {
                 }
                 Command::BrushStamp(id, request) => { pending_stamp=Some((id,request)); }
                 Command::Thumbnail(id, target) => {
+                    if pending_thumbnails.is_empty() {
+                        thumbnail_progress = true;
+                        thumbnail_waiting = false;
+                    }
                     pending_thumbnails.push_back((id, target));
                 }
                 Command::Analysis(query, sender) => {
@@ -2577,7 +2655,11 @@ impl Worker {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     if let Some(preparation) = &self.preparation { preparation.queued.store(false, Ordering::Release); }
                     self.check_backing_publications();
-                },
+                    if thumbnail_waiting {
+                        thumbnail_progress = true;
+                        thumbnail_waiting = false;
+                    }
+                }
                 Command::ReleaseChrome(revision) => {
                     if self.chrome.release(revision) {
                         self.child.synchronize(false)?;
@@ -2845,10 +2927,11 @@ impl Worker {
         }
         self.publish_demand(report);
     }
-    fn publish_demand(&self, report: &FrameReport) {
+    fn publish_demand(&self, report: &FrameReport) -> FrameDemand {
         let settling = self.renderer.has_pending_submission();
         report.settling.store(settling, Ordering::Release);
-        let pending = self.renderer.next_frame() == FrameDemand::Work;
+        let demand = self.renderer.next_frame();
+        let pending = demand == FrameDemand::Work;
         let settled = !pending
             && !settling
             && self.renderer.settled()
@@ -2857,6 +2940,7 @@ impl Worker {
         if report.pending_work.swap(pending, Ordering::AcqRel) != pending && pending {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
+        demand
     }
     fn release_frames(&self, count: &AtomicUsize, admitted: usize) {
         if count.fetch_sub(admitted, Ordering::AcqRel) >= FRAMES_IN_FLIGHT { wake_canvas(&self.wake, &self.presented_chrome); }
@@ -2890,6 +2974,18 @@ impl Worker {
         // existing frame: acquire() configures the swapchain before publication.
         self.pending_present = self.last_view.is_some();
         Ok(())
+    }
+    fn can_admit_frame(
+        &self,
+        context_capture: bool,
+        pending_frames: &VecDeque<Box<Frame>>,
+        startup: &layer_render_wgpu::StartupProgress,
+    ) -> bool {
+        !context_capture
+            && self.initial_completion.is_none()
+            && startup.canvas_ready
+            && pending_frames.front().is_some_and(|frame| frame.dabs.is_empty() || startup.brush_ready)
+            && self.renderer.can_submit()
     }
     fn draw_ready_frame(
         &mut self,

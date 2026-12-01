@@ -796,7 +796,7 @@ pub(crate) fn query_ready<T>(r: &mut WgpuRasterizer, encoder: &mut crate::submis
 
 pub(crate) fn thumbnail(r: &mut WgpuRasterizer, id: u64, target: layer_render::ThumbnailTarget) -> ReadbackImage {
     wait_until("thumbnail preparation must complete", || {
-        if r.prepare_thumbnail_batch(target).unwrap() { return Ok(()); }
+        if r.prepare_thumbnail_batch(target).unwrap().is_ready() { return Ok(()); }
         complete(r);
         Err(())
     });

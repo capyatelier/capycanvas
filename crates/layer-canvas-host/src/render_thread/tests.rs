@@ -1759,3 +1759,370 @@ fn frames_idle_waits_for_worker_settled_pending_work_and_settling_submission() {
     worker.in_flight.store(0, Ordering::Release);
     assert!(worker.frames_idle());
 }
+
+#[test]
+fn async_region_reply_demands_frame_work_until_consumed() {
+    let (mut worker, _commands, _chrome, reply) = channels(Default::default());
+    let generation = worker.region_generation;
+    assert_eq!(worker.next_frame(), FrameDemand::Wait);
+
+    reply
+        .send(Reply::Region(
+            generation,
+            Err("region cancelled".into()),
+        ))
+        .unwrap();
+    let _ = worker.ready();
+    assert_eq!(worker.next_frame(), FrameDemand::Work);
+    assert!(worker.take_region().is_some());
+    assert_eq!(worker.next_frame(), FrameDemand::Wait);
+}
+
+struct QuietWorker {
+    worker: RenderWorker,
+    document: layer_core::Document,
+    target: SourceTarget,
+    extent: [u32; 2],
+    view: ViewState,
+    presented_rx: mpsc::Receiver<()>,
+    woke_rx: mpsc::Receiver<()>,
+    pause_before_sleep: Arc<AtomicUsize>,
+}
+
+impl QuietWorker {
+    fn start(extent: [u32; 2], prepare_regions: bool) -> Self {
+        struct QuietSurface {
+            presented: mpsc::Sender<()>,
+            pause_before_sleep: Arc<AtomicUsize>,
+            initial_applied: bool,
+            committed_initial: bool,
+        }
+        impl CanvasSurface for QuietSurface {
+            fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
+                Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+            }
+            fn on_offscreen_present(&mut self, _: [u32; 2]) {
+                if !self.committed_initial {
+                    self.committed_initial = true;
+                    self.initial_applied = true;
+                }
+                let _ = self.presented.send(());
+            }
+            fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+            fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+            fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+            fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+            fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
+            fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+            fn take_initial_commit(&mut self) -> bool { std::mem::take(&mut self.initial_applied) }
+            fn synchronize(&mut self, _: bool) -> Result<(), String> { Ok(()) }
+            fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+            fn feedback_pending(&self) -> bool {
+                let remaining = self.pause_before_sleep.load(Ordering::Acquire);
+                if remaining > 0 && self.pause_before_sleep.compare_exchange(remaining, remaining - 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                false
+            }
+            fn watching_display(&self) -> bool { false }
+            fn observe_draw_work(&self, _: u64) {}
+            fn set_clock(&mut self, _: Arc<FrameClock>) {}
+            fn has_viewport(&self) -> bool { true }
+            fn geometry(&mut self, _: Geometry) -> bool { false }
+            fn initial_commit(&self) {}
+            fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+            fn feedback(&mut self, _: u64, _: Option<StrokeTarget>) {}
+            fn set_viewport_crop(&mut self, _: [u32; 2], _: i32) {}
+        }
+        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>);
+        impl CanvasParent for QuietParent {
+            fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+                Ok(Box::new(QuietSurface {
+                    presented: self.0.clone(),
+                    pause_before_sleep: self.1.clone(),
+                    initial_applied: false,
+                    committed_initial: false,
+                }))
+            }
+        }
+        struct SignalWake(mpsc::Sender<()>);
+        impl WakeHost for SignalWake {
+            fn wake_canvas(&self) { let _ = self.0.send(()); }
+            fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
+            fn brush_stamp(&self, _: u64) {}
+            fn request_parent_commit(&self) {}
+            fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+        }
+
+        let mut document = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Photo".into(), paper: "Paper".into() },
+        );
+        let target = document.working.target.unwrap();
+        let SourceTarget::Paint(handle) = target else { unreachable!() };
+        let half = extent[0] / 2;
+        document.artwork.paint.get_mut(handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, move |x, y| {
+                if (x + y) % 97 == 0 { [20, 20, 20, 255] }
+                else if x < half { [200, 40, 40, 255] }
+                else { [40, 40, 200, 255] }
+            }).into(),
+        ));
+        let color = document.composition().color;
+        let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let (presented_tx, presented_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let pause_before_sleep = Arc::new(AtomicUsize::new(0));
+        let mut worker = RenderWorker::new_with_host(
+            QuietParent(presented_tx, pause_before_sleep.clone()),
+            None,
+            Arc::new(SignalWake(woke_tx)),
+            color,
+            localization,
+            None,
+        ).unwrap();
+        worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
+        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !worker.ready().unwrap() {
+            assert!(woke_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok());
+        }
+        let startup_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        worker.prepare_startup(document.clone(), startup_brush, false).unwrap();
+        loop {
+            let _ = worker.ready().unwrap();
+            if worker.startup.canvas_ready { break; }
+            assert!(woke_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok());
+        }
+        if prepare_regions {
+            let source = layer_render::RegionSource::Scene {
+                snapshot: document.snapshot(),
+                scope: layer_core::SceneScope::Raw(target),
+            };
+            let refinement = layer_render::RegionRefinement {
+                close_gaps: true,
+                edges: layer_render::RegionEdges::LineMiddle,
+                smooth_edges: false,
+            };
+            worker.prepare_regions(Some(&layer_render::RegionPreparation {
+                source,
+                reference_count: None,
+                paper: None,
+                tolerance: 0.,
+                refinement,
+                enclosed: false,
+            }));
+        }
+        let mut harness = Self {
+            worker,
+            document,
+            target,
+            extent,
+            view,
+            presented_rx,
+            woke_rx,
+            pause_before_sleep,
+        };
+        harness.submit_doc(&[], true);
+        let chrome_status = harness.worker.chrome_status().clone();
+        loop {
+            let _ = harness.worker.ready().unwrap();
+            if chrome_status.value.load(Ordering::Acquire) == CHROME_READY { break; }
+            let remaining = setup_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let status = chrome_status.value.load(Ordering::Acquire);
+                let dep = harness.worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(2)).ok();
+                harness.stop();
+                panic!("worker did not reach CHROME_READY: chrome={status} dep={dep:?}");
+            }
+            if harness.worker.in_flight.load(Ordering::Acquire) == 0
+                && harness.worker.can_submit()
+                && harness.worker.next_frame() == FrameDemand::Work
+            {
+                harness.submit_doc(&[], false);
+            }
+            let _ = harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(10)));
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+        harness.worker.start_chrome(0).unwrap();
+        assert!(harness.presented_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "initial chrome did not present");
+        harness.worker.send(Command::Wake).unwrap();
+        loop {
+            let _ = harness.worker.ready().unwrap();
+            if harness.worker.in_flight.load(Ordering::Acquire) == 0 && harness.worker.next_frame() != FrameDemand::Work { break; }
+            let remaining = setup_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let in_fl = harness.worker.in_flight.load(Ordering::Acquire);
+                let next = harness.worker.next_frame();
+                harness.stop();
+                panic!("initial document did not settle: in_fl={in_fl} next={next:?}");
+            }
+            if harness.worker.in_flight.load(Ordering::Acquire) == 0
+                && harness.worker.can_submit()
+                && harness.worker.next_frame() == FrameDemand::Work
+            {
+                harness.submit_doc(&[], false);
+            }
+            let _ = harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(10)));
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+        while harness.presented_rx.try_recv().is_ok() {}
+        while harness.woke_rx.try_recv().is_ok() {}
+        harness
+    }
+
+    fn submit_doc(&mut self, restore: &[(SourceTarget, layer_core::raster::RasterRevision)], reset: bool) {
+        self.worker.submit(FramePacket {
+            time_seconds: 0.,
+            view: self.view,
+            document_extent: self.extent,
+            scene: self.document.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &[],
+            dab_batches: &[],
+            restore_rasters: restore,
+            stamp_publication: None,
+            reset_layers: reset,
+            commit_rasters: true,
+            composite_all: reset,
+            blend_space: Default::default(),
+        }).unwrap();
+    }
+
+    fn stop(mut self) {
+        self.pause_before_sleep.store(0, Ordering::Release);
+        let retirement = self.worker.stop();
+        let stop_until = std::time::Instant::now() + Duration::from_secs(5);
+        while !retirement.is_complete() && std::time::Instant::now() < stop_until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn worker_completes_region_without_polling() {
+    let mut harness = QuietWorker::start([1024, 512], true);
+    let source = layer_render::RegionSource::Scene {
+        snapshot: harness.document.snapshot(),
+        scope: layer_core::SceneScope::Raw(harness.target),
+    };
+    let refinement = layer_render::RegionRefinement {
+        close_gaps: true,
+        edges: layer_render::RegionEdges::LineMiddle,
+        smooth_edges: false,
+    };
+    let mut failed = None;
+    for (request_id, position) in [(1, [120, 200]), (2, [780, 200])] {
+        harness.pause_before_sleep.store(8, Ordering::Release);
+        assert!(harness.worker.request_region(layer_render::RegionTask::Mask(layer_render::RegionRequest {
+            source: source.clone(),
+            reference_count: None,
+            paper: None,
+            enclosure: None,
+            contiguous: true,
+            selection: None,
+            fill: None,
+            fill_areas: None,
+            colour_mode: Default::default(),
+            request_id,
+            position,
+            tolerance: 0.,
+            refinement,
+            limit: None,
+        })).unwrap());
+        let phase_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let output = loop {
+            let _ = harness.worker.ready().unwrap();
+            if let Some(result) = harness.worker.take_region() {
+                break Some(result.unwrap());
+            }
+            let remaining = phase_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || harness.woke_rx.recv_timeout(remaining).is_err() {
+                failed = Some(format!("worker stalled on region {request_id} with no polling"));
+                break None;
+            }
+        };
+        let Some(output) = output else { break; };
+        let layer_render::RegionOutput::Mask(mask) = output else { panic!("expected mask") };
+        assert_ne!(mask.pixels.bounds(), [0; 4]);
+    }
+    harness.stop();
+    if let Some(message) = failed {
+        panic!("{message}");
+    }
+}
+
+#[test]
+fn worker_completes_photo_thumbnail_without_polling() {
+    let mut harness = QuietWorker::start([2048, 1024], false);
+    let target = layer_render::ThumbnailTarget::Source(harness.target);
+    harness.worker.request_thumbnail(7, target).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut image = None;
+    loop {
+        let _ = harness.worker.ready().unwrap();
+        if let Some(result) = harness.worker.take_thumbnail() {
+            image = Some(result.unwrap());
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() || harness.woke_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+    harness.stop();
+    let image = image.expect("worker stalled preparing photo thumbnail with no polling");
+    assert_eq!(image.request_id, 7);
+    assert_eq!([image.width, image.height], [32, 32]);
+}
+
+#[test]
+fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    harness.worker.in_flight.fetch_add(1, Ordering::AcqRel);
+    let target = layer_render::ThumbnailTarget::Source(harness.target);
+    harness.worker.request_thumbnail(9, target).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut image = None;
+    loop {
+        let _ = harness.worker.ready().unwrap();
+        if let Some(result) = harness.worker.take_thumbnail() {
+            image = Some(result.unwrap());
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() || harness.woke_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+    harness.worker.in_flight.fetch_sub(1, Ordering::AcqRel);
+    harness.stop();
+    let image = image.expect("thumbnail should run when no frame is admissible even if a frame is in flight");
+    assert_eq!(image.request_id, 9);
+    assert_eq!([image.width, image.height], [32, 32]);
+}
+
+#[test]
+fn thumbnail_idle_demand_yields_to_pending_frames_and_advances_on_progress() {
+    let now = std::time::Instant::now();
+    let past = now - Duration::from_millis(10);
+    let future = now + Duration::from_millis(40);
+    let base = |ready, progress, frame_admissible, quiet| ThumbnailDemand {
+        ready,
+        progress,
+        queued: true,
+        frame_admissible,
+        filter_previews_pending: false,
+        quiet,
+        now,
+    };
+    assert_eq!(base(true, true, false, past).demand(), FrameDemand::Work);
+    assert_eq!(base(true, false, false, past).demand(), FrameDemand::Wait);
+    assert_eq!(base(false, false, true, past).demand(), FrameDemand::Wait);
+    assert_eq!(base(false, false, true, future).demand(), FrameDemand::Wait);
+    assert_eq!(base(false, false, false, past).demand(), FrameDemand::Wait);
+    assert_eq!(base(false, false, false, future).demand(), FrameDemand::WaitUntil(future));
+}

@@ -53,7 +53,7 @@ fn image_layer_rows_preview_each_pose_regardless_of_visibility() {
 
 fn layer_thumbnail(engine: &mut Engine, target: ThumbnailTarget) -> (usize, Vec<u8>) {
     let mut batches = 1;
-    while !engine.backend_mut().prepare_thumbnail_batch(target).unwrap() {
+    while !engine.backend_mut().prepare_thumbnail_batch(target).unwrap().is_ready() {
         engine.backend_mut().wait_idle().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(16));
         batches += 1;

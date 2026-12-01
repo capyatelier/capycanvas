@@ -181,7 +181,7 @@ fn a_thumbnail_window_and_a_canvas_window_admitted_together_both_complete() {
         r.wait_idle().unwrap();
         while !first && !previewed && !together {
             r.poll_startup().unwrap();
-            previewed=r.prepare_thumbnail_batch(hidden).unwrap();
+            previewed=r.prepare_thumbnail_batch(hidden).unwrap().is_ready();
             r.wait_idle().unwrap();
             let scene=r.scene.as_ref().unwrap();
             let canvas=[scene.object_results.owner(),scene.exact_object_results.owner()];
@@ -193,7 +193,7 @@ fn a_thumbnail_window_and_a_canvas_window_admitted_together_both_complete() {
         assert!(std::time::Instant::now()<deadline,"the canvas and the thumbnail settle within a minute: thumbnail {previewed}, terms {:?}, census {census:?}",r.outstanding_terms());
         if first {std::thread::sleep(std::time::Duration::from_millis(1));continue;}
         if r.next_frame()==layer_render::FrameDemand::Work {continue;}
-        if !previewed {previewed=r.prepare_thumbnail_batch(hidden).unwrap();r.wait_idle().unwrap();continue;}
+        if !previewed {previewed=r.prepare_thumbnail_batch(hidden).unwrap().is_ready();r.wait_idle().unwrap();continue;}
         if r.settled() {break;}
         assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),"an idle canvas waits on inputs whose completion never woke it: terms {:?}",r.outstanding_terms());
     }

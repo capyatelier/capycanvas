@@ -254,14 +254,14 @@ fn cold_object_thumbnails_and_retouch_reads_retry_until_exact_pixels_are_ready()
         }
         let before=r.device.source_samples.stats();
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
-        let ready=if thumbnail {r.prepare_thumbnail_batch(ThumbnailTarget::Occurrence(owner)).unwrap()}
+        let ready=if thumbnail {r.prepare_thumbnail_batch(ThumbnailTarget::Occurrence(owner)).unwrap().is_ready()}
             else {r.prefetch_retouch(&frame,false,&mut encoder).unwrap();!r.retouch.as_ref().unwrap().pending()};
         assert!(!ready,"a cold exact read remains pending");
         assert_eq!(r.device.source_samples.stats(),before,"the initiating UI query cannot decompress source pixels");
         r.uploads.finish(&encoder);r.last_submission=encoder.submit(&r.queue);r.wait_idle().unwrap();
         let mut ready=false;
         for _ in 0..500 {
-            if thumbnail {ready=r.prepare_thumbnail_batch(ThumbnailTarget::Occurrence(owner)).unwrap();}
+            if thumbnail {ready=r.prepare_thumbnail_batch(ThumbnailTarget::Occurrence(owner)).unwrap().is_ready();}
             else {
                 let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
                 r.prefetch_retouch(&frame,false,&mut encoder).unwrap();

@@ -451,12 +451,19 @@ fn cold_native_overrides_keep_the_original_photo_and_its_thumbnail_contributions
     close(&image(&cold), &image(&resident));
     pollster::block_on(crate::thumbnails::prepare_pipelines(&mut cold));
     let mut preparations = 1;
-    while !cold.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap() {
+    let mut progressed = 0usize;
+    loop {
+        match cold.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap() {
+            crate::ThumbnailBatch::Ready => break,
+            crate::ThumbnailBatch::Progressed => progressed += 1,
+            crate::ThumbnailBatch::Waiting => {}
+        }
         preparations += 1;
         assert!(preparations < 100);
         complete(&cold);
         pollster::block_on(cold.await_image_decode()).unwrap();
     }
+    assert!(progressed > 0, "multi-batch photo thumbnails report GPU progress");
     assert!(preparations >= (34usize + 33).div_ceil(4), "photo overrides must share the four-tile preparation budget: {preparations}");
     let a = crate::test_support::thumbnail(&mut cold, 7, ThumbnailTarget::Source(id)).bytes;
     let b = crate::test_support::thumbnail(&mut resident, 7, ThumbnailTarget::Source(id)).bytes;
@@ -982,7 +989,7 @@ fn polls_until_ready(r: &mut WgpuRasterizer, id: SourceTarget) -> (usize, u64) {
     loop {
         let pages = r.metrics.thumbnail_pages;
         polls += 1;
-        let ready = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap();
+        let ready = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap().is_ready();
         assert!(r.metrics.thumbnail_pages - pages <= crate::thumbnails::BATCH_PAGES as u64, "one poll reduces at most a batch of pages");
         if ready { return (polls, r.metrics.thumbnail_pages - before); }
         assert!(polls < 1000);
@@ -1060,7 +1067,7 @@ fn thumbnail_latency_and_frames_with_thumbnails_pending() {
         loop {
             polls += 1;
             let started = std::time::Instant::now();
-            let ready = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap();
+            let ready = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap().is_ready();
             cpu.push(started.elapsed().as_secs_f64() * 1e3);
             let submitted = std::time::Instant::now();
             complete(&r);

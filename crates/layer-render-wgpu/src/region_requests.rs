@@ -29,7 +29,7 @@ impl Pace {
 struct InFlight {pace:Arc<Mutex<Pace>>,submitted:web_time::Instant}
 impl InFlight {fn new(pace:&Arc<Mutex<Pace>>)->Self {pace.lock().unwrap().in_flight+=1;Self {pace:pace.clone(),submitted:web_time::Instant::now()}}}
 impl Drop for InFlight {fn drop(&mut self) {let mut pace=self.pace.lock().unwrap();pace.in_flight-=1;pace.complete(self.submitted,web_time::Instant::now());}}
-enum Scope {Check(mpsc::Receiver<Result<[u32;1],GpuRasterError>>),Probe(mpsc::Receiver<Result<flood::ScopeProbe,GpuRasterError>>,flood::Chunks),Known(flood::ScopeProbe),Full}
+enum Scope {Check(frame_demand::Delivery<[u32;1]>),Probe(frame_demand::Delivery<flood::ScopeProbe>,flood::Chunks),Known(flood::ScopeProbe),Full}
 pub(super) struct RegionRequests {
     pub(super) flood: Flood,
     pub(super) raw: region_sources::RawRegions,
@@ -376,17 +376,16 @@ impl RegionRequests {
         let whole=!request.contiguous || request.enclosure.is_some() || request.fill.as_ref().and_then(|fill|fill.trail.as_ref()).is_some_and(|trail|!trail.points.is_empty());
         let mut scope=self.scope.take().filter(|(scope,_)|*scope==id).map(|(_,scope)|scope);
         if scope.is_none() && !whole && self.cache.as_ref().is_some_and(|cache|cache.sampling==region_sources::Sampling::Retained && cache.seeded!=Some(id)) {
-            self.scope=Some((id,Scope::Check(self.flood.read_stale(&r.device,encoder))));
+            self.scope=Some((id,Scope::Check(frame_demand::Delivery::from_receiver(self.flood.read_stale(&r.device,encoder),r.device.loss()))));
             return Err(GpuRasterError::NotReady);
         }
         if let Some(Scope::Check(rx))=&scope {
-            match rx.try_recv() {
-                Ok(stale)=>{
+            match rx.take() {
+                Some(stale)=>{
                     if stale?[0]&1!=0 {self.reclassify();return Err(GpuRasterError::NotReady);}
                     scope=None;
                 },
-                Err(mpsc::TryRecvError::Empty)=>{self.scope=Some((id,scope.unwrap()));return Err(GpuRasterError::NotReady);},
-                Err(error)=>return Err(GpuRasterError::MapFailed(error.to_string())),
+                None=>{self.scope=Some((id,scope.unwrap()));return Err(GpuRasterError::NotReady);},
             }
         }
         let probe=match scope {
@@ -396,7 +395,7 @@ impl RegionRequests {
             None=>{
                 let mut chunks=flood::Chunks::default();
                 let stop=self.stop_mask.as_ref().map(|stop|(stop,request.fill_areas.is_none()));
-                let probe=self.flood.probe_scope(&r.device,&mut chunks,r.document_extent,request.position,request.tolerance,classified,&paper,stop)?;
+                let probe=frame_demand::Delivery::from_receiver(self.flood.probe_scope(&r.device,&mut chunks,r.document_extent,request.position,request.tolerance,classified,&paper,stop)?,r.device.loss());
                 chunks.next(encoder,self.pieces);
                 self.scope=Some((id,Scope::Probe(probe,chunks)));
                 return Err(GpuRasterError::NotReady);
@@ -406,10 +405,9 @@ impl RegionRequests {
                 self.scope=Some((id,Scope::Probe(rx,chunks)));
                 return Err(GpuRasterError::NotReady);
             },
-            Some(Scope::Probe(rx,chunks))=>match rx.try_recv() {
-                Ok(probe)=>Some(probe?),
-                Err(mpsc::TryRecvError::Empty)=>{self.scope=Some((id,Scope::Probe(rx,chunks)));return Err(GpuRasterError::NotReady);},
-                Err(error)=>return Err(GpuRasterError::MapFailed(error.to_string())),
+            Some(Scope::Probe(rx,chunks))=>match rx.take() {
+                Some(probe)=>Some(probe?),
+                None=>{self.scope=Some((id,Scope::Probe(rx,chunks)));return Err(GpuRasterError::NotReady);},
             },
             Some(Scope::Known(probe))=>Some(probe),
         };
@@ -452,6 +450,37 @@ impl RegionRequests {
                 needs.map(|needs|Producer::Compile(Arc::new(needs))).or(awaiting).map_or(UnitWait::Ready(allowance),|producer|UnitWait::Input(producer,allowance))
             },
         }
+    }
+    fn active_demand(&self, r: &WgpuRasterizer) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{Input, Outstanding, UnitWait};
+        let gpu_wait = |ready: &dyn Fn() -> bool| -> Outstanding {
+            if ready() { return Outstanding::Runnable; }
+            if let Some(wake) = &r.preparation_wake { r.device.on_next_completion(wake); }
+            if ready() { Outstanding::Runnable } else { Outstanding::Blocked(Input::Gpu) }
+        };
+        if let Some(job) = &self.areas {
+            return job.demand(r);
+        }
+        if let Some((_, wait)) = &self.waiting {
+            if !self.slot_free() && let Outstanding::Blocked(input) = gpu_wait(&|| self.slot_free()) {
+                return Some(Outstanding::Blocked(input));
+            }
+            if matches!(wait, UnitWait::Ready(_)) {
+                return Some(match &self.scope {
+                    Some((_, Scope::Check(rx))) => gpu_wait(&|| rx.arrived()),
+                    Some((_, Scope::Probe(rx, chunks))) if chunks.is_empty() => gpu_wait(&|| rx.arrived()),
+                    _ => Outstanding::Runnable,
+                });
+            }
+            return wait.demand(r);
+        }
+        if self.running.is_some() {
+            return Some(gpu_wait(&|| self.slot_free()));
+        }
+        if self.pending.is_some() {
+            return Some(gpu_wait(&|| self.rx.as_ref().is_some_and(frame_demand::Delivery::arrived)));
+        }
+        None
     }
     fn slot_free(&self)->bool {self.pace.lock().unwrap().in_flight<selection_refine::CHUNKS_IN_FLIGHT}
     pub fn changed(&mut self,packet:FramePacket<'_>,restored:&[(SourceTarget,PixelRect)]) {
@@ -1001,15 +1030,14 @@ impl WgpuRasterizer {
         self.artwork_frame=old;self.keep_regions(regions);result
     }
     pub fn region_step_runnable(&self) -> bool {
-        self.regions.as_ref().and_then(|regions|regions.areas.as_ref()).is_some_and(|job|job.demand(self)==Some(frame_demand::Outstanding::Runnable))
+        self.regions.as_ref().and_then(|regions| regions.active_demand(self)) == Some(frame_demand::Outstanding::Runnable)
     }
     pub(super) fn regions_outstanding(&self) -> Option<frame_demand::Outstanding> {
-        let regions=self.regions.as_ref()?;
-        if let Some(job)=&regions.areas {return job.demand(self).filter(|state|*state!=frame_demand::Outstanding::Runnable);}
-        match &regions.waiting {
-            Some((_,wait))=>wait.demand(self).filter(|_|!matches!(wait,frame_demand::UnitWait::Ready(_))),
-            None=>regions.prewarm_outstanding(self),
+        let regions = self.regions.as_ref()?;
+        if let Some(state) = regions.active_demand(self) {
+            return (state != frame_demand::Outstanding::Runnable).then_some(state);
         }
+        regions.prewarm_outstanding(self)
     }
     pub(super) fn region_results_awaited(&self) -> bool {
         self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some() || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
@@ -1643,5 +1671,61 @@ pub(crate) mod tests {
             check_reference(&test_support::receive_request(&mut r, reference_query(source)));
             r.prepare_regions(None);
         }
+    }
+
+    fn drive_region_by_worker_wake(r: &mut WgpuRasterizer, view: layer_render::ViewState, task: RegionTask) -> RegionOutput {
+        let (signal, woken) = std::sync::mpsc::channel();
+        r.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+        assert!(r.request_region(task).unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            r.poll_pending(view).unwrap();
+            if let Some(output) = r.take_region() { return output.unwrap(); }
+            if r.region_step_runnable() { continue; }
+            assert_ne!(r.regions_outstanding(), Some(frame_demand::Outstanding::Runnable));
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(woken.recv_timeout(remaining).is_ok(), "region stalled without a wake");
+        }
+    }
+
+    #[test]
+    fn wand_region_completes_from_region_step_runnable_and_completion_wakes() {
+        let (mut r, source) = prepared_reference();
+        let view = test_support::view([64; 2]);
+        r.set_refine_chunk(Some(1_048_576.));
+        let RegionOutput::Mask(result) = drive_region_by_worker_wake(&mut r, view, reference_query(source).into()) else { panic!("expected mask") };
+        check_reference(&result);
+    }
+
+    #[test]
+    fn fill_region_completes_from_region_step_runnable_and_completion_wakes() {
+        let extent = [128, 128];
+        let mut document = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
+        );
+        let target = placement::target(&document);
+        placement::set_source(&mut document, layer_core::color::source::rgba8_source(extent, |x, _| {
+            if x < 64 { [200, 40, 40, 255] } else { [40, 40, 200, 255] }
+        }));
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let packet = test_support::packet(document.scene(), extent);
+        let view = packet.view;
+        test_support::submit_ready(&mut r, packet).unwrap();
+        let request = RegionRequest {
+            request_id: 41,
+            position: [32, 64],
+            fill: Some(layer_render::RegionFillQuery::default()),
+            ..reference_query(RegionSource::Source(target))
+        };
+        let RegionOutput::Mask(result) = drive_region_by_worker_wake(
+            &mut r,
+            view,
+            RegionTask::Fill { request, target, position: layer_core::Point { x: 32., y: 64. } },
+        ) else { panic!("expected fill mask") };
+        assert_eq!(result.request_id, 41);
+        assert_ne!(result.pixels.bounds(), [0; 4]);
     }
 }

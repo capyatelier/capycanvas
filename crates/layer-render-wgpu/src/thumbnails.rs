@@ -5,6 +5,17 @@ use layer_render::ThumbnailTarget;
 use std::collections::BTreeMap;
 
 /// Layer pages one preparation reduces into a thumbnail level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailBatch {
+    Ready,
+    Progressed,
+    Waiting,
+}
+impl ThumbnailBatch {
+    pub fn is_ready(self) -> bool {
+        self == Self::Ready
+    }
+}
 pub(crate) const BATCH_PAGES: usize = 48;
 pub(super) struct Thumbnails {
     tx: mpsc::Sender<Result<ReadbackImage, GpuRasterError>>,
@@ -109,11 +120,11 @@ impl WgpuRasterizer {
     }
     /// Prepare at most four source or paint pages, or reduce a batch of
     /// changed layer pages, before requesting readback.
-    pub fn prepare_thumbnail_batch(&mut self, target: ThumbnailTarget) -> Result<bool, GpuRasterError> {
+    pub fn prepare_thumbnail_batch(&mut self, target: ThumbnailTarget) -> Result<ThumbnailBatch, GpuRasterError> {
         self.validate_thumbnail(target)?;
-        if !self.ui_readback_ready() { return Ok(false); }
+        if !self.ui_readback_ready() { return Ok(ThumbnailBatch::Waiting); }
         let source_target = self.thumbnail_source(target);
-        if let Some(source) = source_target && !self.prepare_selection_thumbnail(source)? { return Ok(false); }
+        if let Some(source) = source_target && !self.prepare_selection_thumbnail(source)? { return Ok(ThumbnailBatch::Waiting); }
         let mut encoder = crate::submission::CommandEncoder::new(
             &self.device,
             &wgpu::CommandEncoderDescriptor {
@@ -136,14 +147,21 @@ impl WgpuRasterizer {
             self.thumbnails.gpu = Some(gpu);
             result
         };
-        let ready=match result {
-            Ok(ready)=>ready,
-            Err(error) if error.is_preparation_pending()=>false,
-            Err(error)=>return Err(error),
+        let ready = match result {
+            Ok(ready) => ready,
+            Err(error) if error.is_preparation_pending() => false,
+            Err(error) => return Err(error),
         };
+        let progressed = encoder.has_work();
         self.uploads.finish(&encoder);
         encoder.submit(&self.queue);
-        Ok(ready)
+        Ok(if ready {
+            ThumbnailBatch::Ready
+        } else if progressed {
+            ThumbnailBatch::Progressed
+        } else {
+            ThumbnailBatch::Waiting
+        })
     }
     pub(super) fn start_thumbnail(
         &mut self,
@@ -217,7 +235,13 @@ impl WgpuRasterizer {
         target.encode(&mut encoder, pipeline, source);
         self.uploads.finish(&encoder);
         self.last_submission = encoder.submit(&self.queue);
-        target.map(&self.device,request_id,reply);
+        let wake = self.preparation_wake.clone();
+        target.map(&self.device, request_id, move |image| {
+            reply(image);
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
     }
 }
 
@@ -471,7 +495,12 @@ impl PreviewPipeline {
         let slots = r.source_tiles.borrow().free_slots().min(SOURCE_SLOTS);
         let mut completed = 0;
         for (chunk, coordinates) in batch.chunks(slots.max(1)).enumerate() {
-            if slots == 0 { break; }
+            if slots == 0 {
+                if let Some(wake) = &r.preparation_wake {
+                    r.device.on_next_completion(wake);
+                }
+                break;
+            }
             let mut views = Vec::with_capacity(coordinates.len());
             for c in coordinates {
                 let view = match current.get(c) {

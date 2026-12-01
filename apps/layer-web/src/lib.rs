@@ -275,8 +275,8 @@ impl WebApp {
         let retry = self.thumbnails.retry(&self.session);
         let Some((request, target)) = retry.or(next) else { return Ok(false) };
         let submitted = match self.rasterizer()?.prepare_thumbnail_batch(target) {
-            Ok(true) => self.session.renderer_mut().request_thumbnail(request, target),
-            Ok(false) => return Ok(false),
+            Ok(layer_render_wgpu::ThumbnailBatch::Ready) => self.session.renderer_mut().request_thumbnail(request, target),
+            Ok(_) => return Ok(false),
             Err(error) => Err(error),
         };
         match submitted {

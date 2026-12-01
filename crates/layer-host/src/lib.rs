@@ -557,8 +557,8 @@ impl NativeHost {
                 // between batches instead of scanning an entire photo here.
                 let prepared = self.session.renderer_mut().0.as_mut().unwrap().prepare_thumbnail_batch(target);
                 let submitted = match prepared {
-                    Ok(true) => self.session.renderer_mut().request_thumbnail(request, target).map(|()| true),
-                    Ok(false) => continue,
+                    Ok(layer_render_wgpu::ThumbnailBatch::Ready) => self.session.renderer_mut().request_thumbnail(request, target).map(|()| true),
+                    Ok(_) => continue,
                     Err(error) => Err(error),
                 };
                 match submitted {

@@ -124,7 +124,10 @@ pub(crate) struct Delivery<T> { rx: std::sync::mpsc::Receiver<Result<T, GpuRaste
 impl<T> Delivery<T> {
     pub(crate) fn channel(loss: &Arc<crate::pipeline_device::DeviceLoss>) -> (std::sync::mpsc::Sender<Result<T, GpuRasterError>>, Self) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (tx, Self { rx, held: std::cell::RefCell::new(None), loss: loss.clone() })
+        (tx, Self::from_receiver(rx, loss))
+    }
+    pub(crate) fn from_receiver(rx: std::sync::mpsc::Receiver<Result<T, GpuRasterError>>, loss: &Arc<crate::pipeline_device::DeviceLoss>) -> Self {
+        Self { rx, held: std::cell::RefCell::new(None), loss: loss.clone() }
     }
     pub(crate) fn arrived(&self) -> bool {
         let mut held = self.held.borrow_mut();
@@ -272,7 +275,7 @@ impl WgpuRasterizer {
         let slot = self.frame_slot_blocked();
         self.visit_outstanding(|term, state| if self.term_unwoken(slot, term, state) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) })
     }
-    fn completion_edge(&self) -> bool {
+    pub fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };
         self.device.on_next_completion(wake) != self.observed_completions.load(std::sync::atomic::Ordering::Acquire) && self.frame_results_ready()
     }

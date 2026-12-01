@@ -175,6 +175,7 @@ mod tonal;
 mod telemetry;
 pub use frame_timing::{GpuFrameSample, GpuFrameTimer, GpuFrameTimingStats};
 mod thumbnails;
+pub use thumbnails::ThumbnailBatch;
 mod source_thumbnails;
 pub use present::{OverviewPlacement, TargetRetention, ViewportPresenter};
 pub use present_screen::ScreenCheck;
