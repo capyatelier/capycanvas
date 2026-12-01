@@ -2,6 +2,7 @@
 use super::new_photo::{capture_ui, chooser, combo, finish, invoke, ready, response};
 use super::place_source::snapshot;
 use super::*;
+use crate::display_color::ViewColorExt;
 use gtk::gio;
 use layer_core::color::{ColorProfile, DocumentColor, SampleDepth, RgbSpace, source::*};
 

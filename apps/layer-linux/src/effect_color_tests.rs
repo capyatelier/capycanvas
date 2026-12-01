@@ -2,6 +2,7 @@
 use super::new_photo::{capture_ui, ready, response};
 use super::place_source::authored_snapshot as snapshot;
 use super::*;
+use crate::display_color::ViewColorExt;
 use layer_core::{
     EffectValue, GradientStop,
     color::{DocumentColor, SampleDepth, RgbColor, RgbSpace},

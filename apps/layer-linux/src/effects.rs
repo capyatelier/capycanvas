@@ -5,7 +5,7 @@ mod gradient_preview;
 #[path = "gradient_editor.rs"]
 mod gradient_editor;
 pub(crate) use gradient_editor::{GradientEditor,GradientButton};
-use crate::{number_control::NumberControl, workspace::Workspace};
+use crate::{display_color::ViewColorExt, number_control::NumberControl, workspace::Workspace};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use layer_core::EffectValue;

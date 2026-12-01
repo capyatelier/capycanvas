@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 mod document_tests;
-mod gamut;
-mod okhsv;
+pub(crate) use layer_color::{gamut, okhsv};
 mod editor;
 mod text;
 mod hdr_picker;
@@ -17,8 +16,7 @@ mod quick_color_tests;
 mod paint_pair;
 pub use paint_pair::{PaintPairView, PaintSwatchView};
 use hdr_picker::HdrPaint;
-mod hdr_arc;
-pub use hdr_arc::HdrIntensityArc;
+pub use layer_color::{ColorHueStop, HdrIntensityArc, okhsv_hue_parameters};
 mod bubble;
 pub use bubble::{ColorBubbleArc, ColorBubbleLayout};
 pub use editor::{
@@ -199,11 +197,6 @@ pub struct ColorPanelView {
     pub components: [ColorComponentView; 3],
     pub front_swatch: ColorSlot,
     pub swatches: [ColorSwatchView; 3],
-}
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct ColorHueStop {
-    pub offset: f32,
-    pub color: [f32; 3],
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ColorComponentView {
@@ -1018,8 +1011,6 @@ fn hue_guide_pixels(side: u32, shape: ColorShape, space: RgbSpace, display: RgbS
     })
 }
 
-/// Opaque display field for a wheel shape. Hosts retain it by hue/size and clip
-/// its silhouette.
 pub fn render_color_field(side: u32, shape: ColorShape, hue: f32, space: RgbSpace, display: RgbSpace, rgba: &mut [u8]) -> bool {
     match shape {
         ColorShape::Circle => render_okhsv_disc_in(side, hue, space, display, rgba),
@@ -2423,6 +2414,76 @@ mod managed_view_tests {
                     }
                     assert_eq!(state, original);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn arc_hits_follow_angles_and_leave_wheel_and_footer_controls_clear() {
+        for size in [128., 144., 226., 264., 400., 1024.] {
+            let arc = HdrIntensityArc::new(size).unwrap();
+            let layout = ColorPanelLayout::with_hdr(size).unwrap();
+            let sdr = ColorPanelLayout::new(size).unwrap();
+            let wheel = ColorWheelGeometry::new(sdr.wheel[2]).unwrap();
+            assert_eq!(arc.width, wheel.outer - wheel.inner);
+            assert!(
+                (arc.radius - arc.width * 0.5 - wheel.outer - (wheel.inner - wheel.disc_radius()))
+                    .abs()
+                    < 1e-4
+            );
+            assert_eq!(arc.marker_radius, wheel.marker_radius());
+            let clearance = |b: [f32; 4], outer: f32| {
+                (b[0] + b[2] * 0.5 - arc.center[0]).hypot(b[1] + b[3] * 0.5 - arc.center[1])
+                    - b[2] * 0.5
+                    - outer
+            };
+            for (old, new) in [sdr.foreground, sdr.background, sdr.transparent]
+                .into_iter()
+                .zip([layout.foreground, layout.background, layout.transparent])
+            {
+                assert!(
+                    (clearance(old, wheel.outer) - clearance(new, arc.radius + arc.width * 0.5))
+                        .abs()
+                        < 1e-4
+                );
+                assert!(new[1] + new[3] <= layout.height());
+            }
+            assert!(!arc.contains(arc.center));
+            for i in 0..=100 {
+                let t = i as f32 / 100.;
+                let p = arc.point(t);
+                assert!((arc.fraction(p) - t).abs() < 1e-5);
+                assert!(arc.contains(p));
+                assert!(p[0] >= arc.width / 2. - 1e-4 && p[0] + arc.width / 2. <= size + 1e-4);
+                for b in [
+                    layout.foreground,
+                    layout.background,
+                    layout.transparent,
+                    layout.swap,
+                ] {
+                    let distance = (p[0] - b[0] - b[2] / 2.).hypot(p[1] - b[1] - b[3] / 2.);
+                    assert!(
+                        distance > (arc.width + b[2]) / 2.,
+                        "size={size} {p:?} {b:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arc_caps_accept_contacts_at_docked_panel_sizes() {
+        for size in [128., 144., 176., 226., 264., 400.] {
+            let arc = HdrIntensityArc::new(size).unwrap();
+            let layout = ColorPanelLayout::with_hdr(size).unwrap();
+            for fraction in [0., 1.] {
+                let point = arc.point(fraction);
+                assert!(arc.contains(point), "size={size} fraction={fraction}");
+                assert!((arc.fraction(point) - fraction).abs() < 1e-5);
+                assert!(point[0] >= 0. && point[0] <= size);
+                assert!(point[1] >= 0. && point[1] <= layout.height());
+                assert!(point[0] >= layout.wheel[0] && point[0] <= layout.wheel[0] + layout.wheel[2]);
+                assert!(point[1] >= layout.wheel[1] && point[1] <= layout.wheel[1] + layout.wheel[3]);
             }
         }
     }

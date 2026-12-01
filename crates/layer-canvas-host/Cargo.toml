@@ -1,0 +1,25 @@
+[package]
+name = "layer-canvas-host"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+layer-core = { path = "../layer-core" }
+layer-color = { path = "../layer-color" }
+layer-render = { path = "../layer-render" }
+layer-host = { path = "../layer-host" }
+layer-ui = { path = "../layer-ui" }
+layer-render-wgpu = { path = "../layer-render-wgpu" }
+wgpu.workspace = true
+libc = "0.2"
+pollster = "0.4"
+
+[dev-dependencies]
+layer-core = { path = "../layer-core", features = ["test-support"] }
+layer-engine = { path = "../layer-engine" }
+layer-render-wgpu = { path = "../layer-render-wgpu", features = ["test-support"] }

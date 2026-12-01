@@ -7,7 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     time::Duration,
 };
-mod flatten;
+use layer_linux_common::files::color::flatten;
 
 #[derive(Clone, Copy)]
 struct Choice {

@@ -1,6 +1,7 @@
 //! Full-stack color comparison, reduced only after native linear composition.
 //! All GPU/readback work stays on the worker; this image never feeds artwork.
 use super::*;
+use crate::display_color::ViewColorExt;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use std::cell::{Cell, RefCell};
 type StatusCopy = ((u8, bool, layer_core::color::RgbSpace), String);

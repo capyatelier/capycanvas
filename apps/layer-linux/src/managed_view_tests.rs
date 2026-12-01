@@ -1,7 +1,7 @@
 //! Native color-state transport, canvas/control agreement and fallback checks.
 use super::new_photo::{capture_ui, ready};
 use super::*;
-use crate::display_color::{ColorPatch, ViewColor};
+use crate::display_color::{ColorPatch, ViewColor, ViewColorExt};
 use layer_core::color::{ColorProfile, DocumentColor, SampleDepth, RgbColor, RgbSpace, source::*};
 
 fn download(texture: &gdk::Texture, state: &gdk::ColorState) -> Vec<[f32; 4]> {

@@ -138,22 +138,51 @@ fn surface_refusal(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>, refusal
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn surface_adapter(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, choice: AdapterChoice<'_>,
-    refusal: SurfaceRefusal<'_>) -> Result<wgpu::Adapter, String> {
+async fn select_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    choice: AdapterChoice<'_>,
+    refusal: SurfaceRefusal<'_>,
+) -> Result<wgpu::Adapter, String> {
     let power_preference = match choice {
         AdapterChoice::Request(preference) => preference,
         AdapterChoice::Prefer(preferred) | AdapterChoice::Require(preferred) => {
             let required = matches!(choice, AdapterChoice::Require(_));
-            if let Some(adapter) = preferred_candidate(instance.enumerate_adapters(wgpu::Backends::all()).await,
-                |adapter| unsupported_adapter(adapter, &layer_render_wgpu::rendering_limits(adapter.limits())).is_none()
-                    && surface_refusal(adapter, surface, refusal).is_none(), preferred, required) { return Ok(adapter); }
-            if required { return Err("The canvas GPU is still releasing its removed device".into()); }
+            if let Some(adapter) = preferred_candidate(
+                instance.enumerate_adapters(wgpu::Backends::all()).await,
+                |adapter| {
+                    unsupported_adapter(adapter, &layer_render_wgpu::rendering_limits(adapter.limits()))
+                        .is_none()
+                        && surface
+                            .and_then(|s| surface_refusal(adapter, s, refusal))
+                            .is_none()
+                },
+                preferred,
+                required,
+            ) {
+                return Ok(adapter);
+            }
+            if required {
+                return Err("The canvas GPU is still releasing its removed device".into());
+            }
             wgpu::PowerPreference::None
         }
     };
-    instance.request_adapter(&wgpu::RequestAdapterOptions {
-        compatible_surface: Some(surface), power_preference, force_fallback_adapter: false, apply_limit_buckets: false,
-    }).await.map_err(|error| error.to_string())
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: surface,
+            power_preference,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn surface_adapter(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, choice: AdapterChoice<'_>,
+    refusal: SurfaceRefusal<'_>) -> Result<wgpu::Adapter, String> {
+    select_adapter(instance, Some(surface), choice, refusal).await
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,15 +199,23 @@ pub fn prefers_compositor_adapter(info: &wgpu::AdapterInfo, compositor_bus: Opti
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn process_gpu<'a>(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>,
-    localization: &layer_ui::Localizer, choice: impl Into<AdapterChoice<'a>>, refusal: SurfaceRefusal<'_>) -> Result<ProcessGpu, String> {
+async fn process_gpu_optional_surface<'a>(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    localization: &layer_ui::Localizer,
+    choice: AdapterChoice<'a>,
+    refusal: SurfaceRefusal<'_>,
+) -> Result<ProcessGpu, String> {
     let _initializing = INITIALIZING.lock().await;
-    let refused = |adapter: &wgpu::Adapter| surface_refusal(adapter, surface, refusal)
-        .map_or(Ok(()), |cause| Err(layer_ui::gpu_unsupported(localization, &cause)));
+    let refused = |adapter: &wgpu::Adapter| {
+        surface
+            .and_then(|s| surface_refusal(adapter, s, refusal))
+            .map_or(Ok(()), |cause| Err(layer_ui::gpu_unsupported(localization, &cause)))
+    };
     if let Some(gpu) = healthy_cached(&PROCESS_GPU, |gpu| gpu.watch.failure().is_none(), |gpu| gpu.factory.retire_device_services().map_err(|error| error.to_string()))? {
         return refused(gpu.factory.adapter()).map(|()| gpu);
     }
-    let adapter = surface_adapter(instance, surface, choice.into(), refusal).await
+    let adapter = select_adapter(instance, surface, choice, refusal).await
         .map_err(|e| layer_ui::gpu_unsupported(localization, &e))?;
     let limits = layer_render_wgpu::rendering_limits(adapter.limits());
     admit_adapter(localization, &adapter, &limits)?;
@@ -198,6 +235,21 @@ pub async fn process_gpu<'a>(instance: &wgpu::Instance, surface: &wgpu::Surface<
     let gpu = ProcessGpu { factory: RendererFactory::new_saved(adapter, device, queue, saved), watch };
     *PROCESS_GPU.lock().map_err(|e| e.to_string())? = Some(gpu.clone());
     Ok(gpu)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn process_gpu<'a>(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>,
+    localization: &layer_ui::Localizer, choice: impl Into<AdapterChoice<'a>>, refusal: SurfaceRefusal<'_>) -> Result<ProcessGpu, String> {
+    process_gpu_optional_surface(instance, Some(surface), localization, choice.into(), refusal).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn process_gpu_headless<'a>(
+    instance: &wgpu::Instance,
+    localization: &layer_ui::Localizer,
+    choice: impl Into<AdapterChoice<'a>>,
+) -> Result<ProcessGpu, String> {
+    process_gpu_optional_surface(instance, None, localization, choice.into(), &|_| None).await
 }
 
 pub fn unsupported_adapter(adapter: &wgpu::Adapter, limits: &wgpu::Limits) -> Option<String> {

@@ -106,7 +106,7 @@ impl Timing {
             metrics.source_upload_peak_bytes]);
     }
     pub fn paper_overlay(&self) {
-        self.stats.lock().unwrap().paper_overlays.push(gtk::glib::monotonic_time() as u64 * 1000);
+        self.stats.lock().unwrap().paper_overlays.push(crate::clock::monotonic_ns());
     }
     pub fn raster_commit(&self) {
         self.stats.lock().unwrap().raster_commits.push([self.id, self.queued_ns]);

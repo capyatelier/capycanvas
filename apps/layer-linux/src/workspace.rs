@@ -1808,7 +1808,7 @@ impl Workspace {
             move |_| {
                 if this.area.is_realized() {
                     this.update_backdrop();
-                    let geometry = crate::wayland::Geometry::of(&this.area);
+                    let geometry = crate::wayland::geometry_of(&this.area);
                     if this.gpu.borrow().as_ref().is_some_and(|g| g.session.engine().backend().geometry != Some(geometry)) {
                         this.wake();
                     }
@@ -2352,7 +2352,7 @@ impl Workspace {
     pub(crate) fn capture_canvas(&self, view: crate::display_color::ViewColor) -> Result<layer_render::ReadbackImage, String> {
         let readback = self.gpu.borrow().as_ref().ok_or("The canvas has not started")?
             .session.engine().backend().request_capture(view)?;
-        readback.wait()
+        gtk::glib::MainContext::default().block_on(readback.received())
     }
     pub(crate) fn paint_view_color(&self) -> crate::display_color::ViewColor {
         self.gpu.borrow().as_ref().map_or(Default::default(), |g| {
@@ -2680,22 +2680,26 @@ impl Workspace {
             let navigation = navigation && engine.backend().startup.complete
                 && !engine.has_active_stroke() && !engine.has_pending_document_edits()
                 && engine.transform_preview().is_none();
-            let stroke_lead = (!navigation && g.stroke_pacing()).then(|| clock.stroke_lead(clock.period()));
-            (navigation, clock.period(), if navigation {
-                clock.navigation_start(self.navigation_input.get(), now)
-            } else {
-                if g.stroke_pacing() {
-                    clock.deadline_for(now, true)
-                } else {
-                    clock.deadline(now)
-                }.unwrap_or(self.frame_deadline.get())
-            }, stroke_lead)
-        }).unwrap_or((false, crate::canvas::FRAME_NS, self.frame_deadline.get(), None));
-        // Retiming after a render must not spend another frame on the same
-        // refresh just because the new deadline is slightly later than the old.
-        let deadline = if deadline < not_before {
-            deadline + (not_before - deadline).div_ceil(period) * period
-        } else { deadline };
+            let plan = crate::wayland::plan_canvas_deadline(
+                clock,
+                now,
+                navigation,
+                self.navigation_input.get(),
+                g.stroke_pacing(),
+                self.frame_deadline.get(),
+                not_before,
+            );
+            (navigation, plan.period, plan.deadline, plan.stroke_lead)
+        }).unwrap_or_else(|| (
+            false,
+            crate::canvas::FRAME_NS,
+            crate::wayland::clamp_deadline_not_before(
+                self.frame_deadline.get(),
+                not_before,
+                crate::canvas::FRAME_NS,
+            ),
+            None,
+        ));
         // Keep one timer through the input burst. Rearming for corrected display
         // feedback must retain the real input anchor, not invent another input.
         if !navigation {
@@ -2795,23 +2799,24 @@ impl Workspace {
                         // feedback-jitter tolerance; otherwise each pen-up can
                         // leave subsequent movement slightly early or late.
                         if expedited || this.gpu.borrow().as_ref().is_some_and(|g| {
-                            let clock = &g.session.engine().backend().clock;
-                            if navigating {
-                                !clock.navigation_aligned(next, period)
-                            } else {
-                                if g.stroke_pacing() {
-                                    stroke_lead != Some(clock.stroke_lead(period))
-                                        || !clock.aligned_for(next, period, true)
-                                } else {
-                                    stroke_lead.is_some() || !clock.aligned(next, period)
-                                }
-                            }
+                            !crate::wayland::canvas_deadline_aligned(
+                                &g.session.engine().backend().clock,
+                                next,
+                                period,
+                                navigating,
+                                g.stroke_pacing(),
+                                stroke_lead,
+                            )
                         }) {
-                            let not_before = if !expedited && (stroke_lead.is_some()
-                                || this.gpu.borrow().as_ref().is_some_and(|g| g.stroke_pacing()))
-                            {
-                                now + period / 2
-                            } else { 0 };
+                            let stroke_guard = stroke_lead.is_some()
+                                || this.gpu.borrow().as_ref().is_some_and(|g| g.stroke_pacing());
+                            let not_before = crate::wayland::stroke_rearm_not_before(
+                                now,
+                                period,
+                                expedited,
+                                stroke_guard,
+                                0,
+                            );
                             this.frame_timer.borrow_mut().take();
                             this.wake_frame_after(false, navigating && !expedited, not_before);
                             return glib::ControlFlow::Break;

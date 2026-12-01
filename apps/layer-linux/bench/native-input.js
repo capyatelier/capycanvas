@@ -122,17 +122,16 @@ const launcher = new Gio.SubprocessLauncher({flags: Gio.SubprocessFlags.NONE});
 const storage = GLib.getenv('CAPY_STORAGE_DIR');
 if (!((nativeTest && !ARGV.includes('--native-storage')) || drawerStyle || tooltips || (workspaceMotion && !columnStacks) || workspaceHold)) GLib.mkdir_with_parents(`${storage}/data/workspaces`, 0o700);
 if (ARGV.includes('--native-recovery')) GLib.mkdir_with_parents(`${storage}/state/sessions`, 0o700);
+const cargoPackage = GLib.getenv('LAYER_NATIVE_PACKAGE') || 'layer-linux';
 const launch = [
     ...(workspaceWeb ? ['node', 'apps/layer-web/test.mjs', workspaceWindows ? '--workspace-windows' : numericControls ? '--numeric-controls' : colorPanel ? '--color-panel' : workspaceResize ? '--workspace-resize' : '--workspace-motion', '--native-input'] : [
-        'cargo', 'test', '--release', '-p', 'layer-linux', workspaceDropSizes ? 'native_workspace_drop_sizes' : workspaceEdges ? 'native_workspace_drag_edges' : iconAudit ? 'native_icon_audit' : colorPanel ? 'native_color_panel_input' : workspaceTransitions ? 'native_workspace_transition_stability' : columnStacks ? 'native_column_stack_input' : tooltips ? 'native_tooltip_input' : columnDrops ? 'native_collapsed_divider_drop_input' : dragPickup ? 'native_drag_pickup_input' : workspaceManagerVisual ? 'native_workspace_manager_visual' : workspaceSwitcher ? 'native_workspace_switcher_input' : drawerStyle ? 'native_drawer_style_input' : workspaceResize ? 'native_workspace_resize_input' : layerHold ? 'native_layer_hold_input' : workspaceMenus ? 'native_workspace_menu_input' : workspaceMotion ? 'native_workspace_motion_input' : workspaceHold ? 'native_long_press_drag_input' : workspaceTabs ? 'native_tab_slide_input' : workspaceColumns ? 'native_collapsed_column_input' : workspaceWindow ? 'native_window_drag_input' : workspaceDrawer ? 'native_column_drawer_drag_input' : workspaceCursor ? 'native_divider_cursor_input' : workspaceClicks ? 'native_floating_click_input' : workspaceDrag ? 'native_toolbar_drag_input' : 'native_compositor_input',
+        'cargo', 'test', '--release', '-p', cargoPackage, workspaceDropSizes ? 'native_workspace_drop_sizes' : workspaceEdges ? 'native_workspace_drag_edges' : iconAudit ? 'native_icon_audit' : colorPanel ? 'native_color_panel_input' : workspaceTransitions ? 'native_workspace_transition_stability' : columnStacks ? 'native_column_stack_input' : tooltips ? 'native_tooltip_input' : columnDrops ? 'native_collapsed_divider_drop_input' : dragPickup ? 'native_drag_pickup_input' : workspaceManagerVisual ? 'native_workspace_manager_visual' : workspaceSwitcher ? 'native_workspace_switcher_input' : drawerStyle ? 'native_drawer_style_input' : workspaceResize ? 'native_workspace_resize_input' : layerHold ? 'native_layer_hold_input' : workspaceMenus ? 'native_workspace_menu_input' : workspaceMotion ? 'native_workspace_motion_input' : workspaceHold ? 'native_long_press_drag_input' : workspaceTabs ? 'native_tab_slide_input' : workspaceColumns ? 'native_collapsed_column_input' : workspaceWindow ? 'native_window_drag_input' : workspaceDrawer ? 'native_column_drawer_drag_input' : workspaceCursor ? 'native_divider_cursor_input' : workspaceClicks ? 'native_floating_click_input' : workspaceDrag ? 'native_toolbar_drag_input' : 'native_compositor_input',
         '--', '--ignored', '--test-threads=1', '--nocapture',
     ]),
 ];
 if (nativeTest) {
-    // Cargo's filter is a substring match: a short name can accidentally run
-    // another case (and its storage/input protocol) in the same process.
     const listing = Gio.Subprocess.new(
-        testExecutable ? [testExecutable, '--list'] : ['cargo', 'test', '--locked', '--release', '-p', 'layer-linux', '--', '--list'],
+        testExecutable ? [testExecutable, '--list'] : ['cargo', 'test', '--locked', '--release', '-p', cargoPackage, '--', '--list'],
         Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
     );
     const [, stdout, stderr] = listing.communicate_utf8(null, null);
@@ -145,7 +144,7 @@ if (nativeTest) {
 }
 if (testExecutable && !workspaceWeb) {
     launch.splice(0, 7, testExecutable, launch[5]);
-    launcher.set_cwd('apps/layer-linux');
+    launcher.set_cwd(cargoPackage === 'layer-linux-gpu' ? 'apps/layer-linux-gpu' : 'apps/layer-linux');
 }
 let tabletProxy;
 if (ARGV.includes('--tablet')) {

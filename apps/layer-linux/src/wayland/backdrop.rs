@@ -1,7 +1,11 @@
 //! Window-owned, CPU-backed surround beneath every transient GPU canvas.
 //! Nine slices preserve rounded corners without a window-sized backing image.
-use super::{Geometry, Parent, error};
+use super::Geometry;
 use gtk::{gdk, prelude::*};
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
 use std::{
     fs::File,
     io::Write,
@@ -49,9 +53,9 @@ impl Backdrop {
             .native()
             .and_then(|n| n.surface())
             .ok_or("GTK surface unavailable")?;
-        let parent = Parent::new(&native)?;
+        let parent = super::parent_from_gdk(&native)?;
         let connection = Connection::from_backend(unsafe {
-            Backend::from_foreign_display(parent.display as *mut _)
+            Backend::from_foreign_display(parent.display_ptr() as *mut _)
         });
         let (globals, events) = registry_queue_init::<Events>(&connection).map_err(error)?;
         let qh = events.handle();
@@ -63,7 +67,10 @@ impl Backdrop {
         let viewporter: wp_viewporter::WpViewporter =
             globals.bind(&qh, 1..=1, ()).map_err(error)?;
         let id = unsafe {
-            ObjectId::from_ptr(wl_surface::WlSurface::interface(), parent.surface as *mut _)
+            ObjectId::from_ptr(
+                wl_surface::WlSurface::interface(),
+                parent.surface_ptr() as *mut _,
+            )
         }
         .map_err(error)?;
         let parent = wl_surface::WlSurface::from_id(&connection, id).map_err(error)?;
@@ -104,7 +111,7 @@ impl Backdrop {
         self.events
             .dispatch_pending(&mut self.state)
             .map_err(error)?;
-        let geometry = Geometry::of(area);
+        let geometry = super::geometry_of(area);
         let size = [area.width().max(1), area.height().max(1)];
         let state = (geometry, size, color);
         if self.previous == Some(state) {

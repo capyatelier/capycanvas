@@ -1,0 +1,29 @@
+[package]
+name = "layer-linux-common"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+release-identity = []
+test-support = ["layer-canvas-host/test-support"]
+
+[dependencies]
+layer-core = { path = "../layer-core" }
+layer-color = { path = "../layer-color" }
+layer-render = { path = "../layer-render" }
+layer-host = { path = "../layer-host" }
+layer-canvas-host = { path = "../layer-canvas-host" }
+layer-ui = { path = "../layer-ui" }
+layer-render-wgpu = { path = "../layer-render-wgpu" }
+wgpu.workspace = true
+libc = "0.2"
+seccompiler = { version = "=0.5.0", default-features = false }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+layer-core = { path = "../layer-core", features = ["test-support"] }
+layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }

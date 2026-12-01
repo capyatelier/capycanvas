@@ -418,7 +418,7 @@ fn process_memory() -> Vec<String> {
 impl Workspace {
     fn document_pixels(&self, request_id: u64) -> Result<layer_render::ReadbackImage, String> {
         let readback = ui_session(self).engine().backend().request_document_pixels(request_id)?;
-        readback.wait()
+        gtk::glib::MainContext::default().block_on(readback.received())
     }
 }
 fn ui_session(w: &Workspace) -> std::cell::Ref<'_, layer_ui::UiSession<crate::render_thread::RenderWorker>> {

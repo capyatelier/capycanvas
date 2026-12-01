@@ -1,8 +1,5 @@
 //! Native session/pacing adapter. GPU ownership lives in render_thread.
-use crate::{
-    render_thread::RenderWorker,
-    wayland::Geometry,
-};
+use crate::render_thread::RenderWorker;
 use gtk::prelude::*;
 use layer_render::CanvasRenderer;
 use layer_ui::{CanvasCursor, UiChange, UiSession};
@@ -20,7 +17,7 @@ impl GpuCanvas {
         self.reattach_with_transition(area, None)
     }
     pub(crate) fn reattach_with_transition(&mut self, area: &gtk::Picture, transition: Option<crate::render_thread::CanvasTransition>) -> Result<(), String> {
-        let renderer = RenderWorker::new(
+        let renderer = crate::render_thread::new(
             area,
             self.session.engine().document().composition().color,
             self.session.localization().clone(),
@@ -78,7 +75,7 @@ impl GpuCanvas {
             None => (layer_ui::startup_drawing(crate::new_drawing::screen(&parent), &localization)?, None),
         };
         let color = project.composition().color;
-        let renderer = RenderWorker::new(area, color, localization.clone(), transition)?;
+        let renderer = crate::render_thread::new(area, color, localization.clone(), transition)?;
         let mut session =
             UiSession::from_project_localized(renderer, project, location, extent(area), layer_ui::Platform::Gtk, localization)?;
         if startup { session.mark_startup_drawing(); }
@@ -213,7 +210,7 @@ impl GpuCanvas {
         renderer.present_frames=true;
         let view_color_changed = self.view_color != renderer.view_color;
         self.view_color = renderer.view_color;
-        let geometry = Geometry::of(area);
+        let geometry = crate::wayland::geometry_of(area);
         if renderer.geometry != Some(geometry) {
             renderer.geometry = Some(geometry);
         }
@@ -322,7 +319,7 @@ fn extent(area: &gtk::Picture) -> [u32; 2] {
 /// which can fall back to 60 Hz when only our child changes. Uses the compositor's
 /// presentation phase when available. timerfd uses absolute kernel intervals;
 /// missed expirations coalesce, preserving input without replaying stale frames.
-pub const FRAME_NS: u64 = 8_333_333;
+pub use layer_linux_common::clock::FRAME_NS;
 pub struct FrameTimer {
     timer: std::rc::Rc<std::os::fd::OwnedFd>,
     period_ns: u64,

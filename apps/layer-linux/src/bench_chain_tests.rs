@@ -11,6 +11,22 @@ fn now() -> u64 {
     glib::monotonic_time() as u64 * 1000
 }
 
+fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
+    if wl_time_ms == 0 || now_ns < 1_000_000 {
+        return now_ns;
+    }
+    let now_ms = (now_ns / 1_000_000) as u32;
+    let age_ms = now_ms.wrapping_sub(wl_time_ms);
+    if age_ms >= 10_000 {
+        return now_ns;
+    }
+    let event_ms = (now_ns / 1_000_000).saturating_sub(u64::from(age_ms));
+    event_ms
+        .saturating_mul(1_000_000)
+        .saturating_add(999_999)
+        .min(now_ns)
+}
+
 enum Stop {
     Skip(String),
     Fail(String),
@@ -104,11 +120,13 @@ struct Bench {
     refresh_hz: f64,
     scale: Option<f64>,
     canvas: Option<[u32; 2]>,
+    startup_camera: Option<Value>,
+    startup_work_area: Option<[f64; 4]>,
     start_workspace: Option<String>,
     documents: HashMap<String, Opened>,
     shown: Option<u64>,
     renderers: Vec<Arc<Mutex<crate::timing::Stats>>>,
-    window_frames: Rc<RefCell<BTreeMap<i64, u64>>>,
+    window_frames: Rc<RefCell<BTreeMap<i64, (u64, Option<u64>)>>>,
 }
 
 impl Bench {
@@ -121,6 +139,22 @@ impl Bench {
     fn extra(&mut self) -> &mut serde_json::Map<String, Value> {
         self.record["extra"].as_object_mut().unwrap()
     }
+    fn record_view_state(&mut self) {
+        let Ok(w) = self.w() else { return };
+        let camera = ui_session(&w).state().camera.clone();
+        let camera_json = json!({
+            "zoom": camera.zoom,
+            "translation": camera.translation,
+            "rotation": camera.rotation,
+            "viewport": camera.viewport,
+            "work_area": camera.work_area,
+        });
+        let b = w.resolved().work_area;
+        let work_area = [b.x as f64, b.y as f64, b.width as f64, b.height as f64];
+        self.extra().insert("camera".into(), camera_json);
+        self.extra().insert("work_area".into(), json!(work_area));
+    }
+
     fn snapshot(&self) -> Outcome<Value> {
         let w = self.w()?;
         let value = serde_json::to_value(ui_session(&w).state()).map_err(|e| Stop::Fail(e.to_string()))?;
@@ -398,14 +432,41 @@ impl Bench {
         w.window.maximize();
         self.settle("the maximized window")?;
         let frames = self.window_frames.clone();
+        let newest_input = Rc::new(Cell::new(None::<u64>));
+        let input_probe = gtk::EventControllerLegacy::new();
+        input_probe.set_propagation_phase(gtk::PropagationPhase::Capture);
+        input_probe.connect_event(glib::clone!(#[strong] newest_input, move |_, event| {
+            if matches!(
+                event.event_type(),
+                gdk::EventType::MotionNotify
+                    | gdk::EventType::ButtonPress
+                    | gdk::EventType::ButtonRelease
+                    | gdk::EventType::TouchBegin
+                    | gdk::EventType::TouchUpdate
+                    | gdk::EventType::TouchEnd
+                    | gdk::EventType::Scroll
+                    | gdk::EventType::KeyPress
+                    | gdk::EventType::KeyRelease
+            ) {
+                newest_input.set(Some(wayland_event_bucket_ns(now(), event.time())));
+            }
+            glib::Propagation::Proceed
+        }));
+        w.window.add_controller(input_probe);
+        let frame_inputs: Rc<RefCell<HashMap<i64, Option<u64>>>> = Rc::default();
         if let Some(clock) = w.window.frame_clock() {
+            let paint_inputs = frame_inputs.clone();
+            clock.connect_before_paint(glib::clone!(#[strong] newest_input, move |clock| {
+                paint_inputs.borrow_mut().insert(clock.frame_counter(), newest_input.get());
+            }));
             clock.connect_after_paint(move |clock| {
                 let mut frames = frames.borrow_mut();
+                let mut inputs = frame_inputs.borrow_mut();
                 let current = clock.frame_counter();
                 for counter in current.saturating_sub(12)..current {
                     if frames.contains_key(&counter) { continue; }
                     if let Some(timings) = clock.timings(counter).filter(|t| t.is_complete() && t.presentation_time() > 0) {
-                        frames.insert(counter, timings.presentation_time() as u64 * 1000);
+                        frames.insert(counter, (timings.presentation_time() as u64 * 1000, inputs.remove(&counter).flatten()));
                     }
                 }
             });
@@ -417,6 +478,18 @@ impl Bench {
         self.start_workspace = w.workspaces.view().id;
         let tabs = w.documents.len();
         let start = self.start_workspace.clone();
+        let camera = ui_session(&w).state().camera.clone();
+        let camera_json = json!({
+            "zoom": camera.zoom,
+            "translation": camera.translation,
+            "rotation": camera.rotation,
+            "viewport": camera.viewport,
+            "work_area": camera.work_area,
+        });
+        let b = w.resolved().work_area;
+        let work_area = [b.x as f64, b.y as f64, b.width as f64, b.height as f64];
+        self.startup_camera = Some(camera_json);
+        self.startup_work_area = Some(work_area);
         self.extra().extend([("workspace".into(), json!(start)), ("tabs".into(), json!(tabs))]);
         Ok(())
     }
@@ -630,6 +703,7 @@ impl Bench {
             "list:brushes" => self.fling(duration),
             "grip:layers" => self.panel_drag(duration),
             "edge:right-column" => self.edge_drag(duration),
+            "drawer:layers" => self.drawer_pull(duration),
             _ => skip(format!("unknown drag target {target}")),
         }
     }
@@ -680,18 +754,41 @@ impl Bench {
     fn touch_drag(&mut self, duration: f64, point: impl Fn(f64) -> [f64; 2]) {
         let window = self.contacts(false, duration, 1, |_| 1., point)[0];
         self.motion(window);
+        self.record["contacts"].as_array_mut().unwrap().push(json!({ "down_ns": window[0], "up_ns": window[1] }));
     }
     fn mapped<T: IsA<gtk::Widget>>(root: &impl IsA<gtk::Widget>, accept: impl Fn(&T) -> bool) -> Option<T> {
         widgets(root.as_ref()).filter_map(|widget| widget.downcast::<T>().ok()).find(|widget| widget.is_mapped() && accept(widget))
     }
     fn slider_drag(&mut self, duration: f64) -> Outcome {
         let w = self.w()?;
-        let Some(slider) = Self::mapped::<gtk::Scale>(&w.window, |s| s.widget_name() == "component-slider-size") else {
+        let slider = Self::mapped::<gtk::Scale>(&w.window, |s| s.widget_name() == "component-slider-size")
+            .or_else(|| {
+                find_named(w.window.upcast_ref(), "tool-setting-size")
+                    .filter(|widget| widget.is_mapped())
+                    .and_then(|control| Self::mapped::<gtk::Scale>(&control, |_| true))
+            });
+        let Some(slider) = slider else {
             return skip("no brush size slider is visible in this workspace");
         };
         let [x, y] = Self::widget_center(&w, slider.upcast_ref())?;
+        let Some(bounds) = slider.compute_bounds(&w.window) else {
+            return fail("the brush size slider has no bounds");
+        };
+        let vertical = bounds.height() > bounds.width();
+        let span = if vertical {
+            (bounds.height() as f64 * 0.35).max(32.)
+        } else {
+            (bounds.width() as f64 * 0.42).min(120.)
+        };
         let before = ui_session(&w).state().brush.diameter;
-        self.touch_drag(duration, |p| [x + 120. * (std::f64::consts::PI * p).sin(), y]);
+        self.touch_drag(duration, |p| {
+            let offset = span * (std::f64::consts::PI * p).sin();
+            if vertical {
+                [x, y - offset]
+            } else {
+                [x + offset, y]
+            }
+        });
         self.settle("slider release")?;
         let after = ui_session(&w).state().brush.diameter;
         self.extra().extend([("size_before".into(), json!(before)), ("size_after".into(), json!(after))]);
@@ -719,11 +816,14 @@ impl Bench {
             let (x, top, height) = ((b.x() + b.width() / 2.) as f64, b.y() as f64, b.height() as f64);
             let begin = now();
             let started = Instant::now();
-            self.contacts(false, 120., 1, |_| 1., |p| [x, top + height * (0.75 - 0.5 * p)]);
+            let w0 = self.contacts(false, 120., 1, |_| 1., |p| [x, top + height * (0.75 - 0.5 * p)])[0];
             pump((duration / 2.) as u64 - (started.elapsed().as_millis() as u64).min((duration / 2.) as u64));
-            self.contacts(false, 120., 1, |_| 1., |p| [x, top + height * (0.25 + 0.5 * p)]);
+            let w1 = self.contacts(false, 120., 1, |_| 1., |p| [x, top + height * (0.25 + 0.5 * p)])[0];
             pump(duration as u64 - (started.elapsed().as_millis() as u64).min(duration as u64));
             self.motion([begin, now()]);
+            let contacts = self.record["contacts"].as_array_mut().unwrap();
+            contacts.push(json!({ "down_ns": w0[0], "up_ns": w0[1] }));
+            contacts.push(json!({ "down_ns": w1[0], "up_ns": w1[1] }));
             Ok(())
         })();
         if !shown {
@@ -784,6 +884,44 @@ impl Bench {
         self.extra().insert("divider".into(), json!(id));
         self.touch_drag(duration, |p| [start[0] - 120. * (std::f64::consts::PI * p).sin(), start[1]]);
         Ok(())
+    }
+    fn drawer_pull(&mut self, duration: f64) -> Outcome {
+        let w = self.w()?;
+        let layers = Self::panel("layers")?;
+        let (column, group, was_drawers) = {
+            let session = ui_session(&w);
+            let layout = &session.state().workspace.layout;
+            let Some(group) = layout.panel_group(layers) else { return skip("Layers panel is not in any group") };
+            let Some(column) = layout.column_for_group(group).or_else(|| layout.collapsed_column_for_group(group)) else {
+                return skip("Layers panel is not in a column");
+            };
+            (column, group, layout.column_stack(column).drawers)
+        };
+        if !was_drawers {
+            self.dispatch(json!({ "type": "customize", "action": { "type": "set_column_drawers", "column": column, "drawers": true } }))?;
+            self.settle("column drawer mode")?;
+        }
+        self.dispatch(json!({ "type": "customize", "action": { "type": "toggle_column_drawer", "group": group, "panel": "layers" } }))?;
+        self.settle("layers drawer open")?;
+        let result = (|| {
+            let Some(grip) = find_named(w.window.upcast_ref(), "column-drawer-grip").filter(|widget| widget.is_mapped()) else {
+                return skip("no Layers drawer grip visible");
+            };
+            let start = Self::widget_center(&w, &grip)?;
+            let a = self.area()?;
+            let center = [a[0] + a[2] * 0.5, a[1] + a[3] * 0.5];
+            let lerp = |from: [f64; 2], to: [f64; 2], t: f64| [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+            self.touch_drag(duration, |p| {
+                if p < 0.5 { lerp(start, center, p / 0.5) } else { lerp(center, start, (p - 0.5) / 0.5) }
+            });
+            self.settle("drawer pull settle")?;
+            Ok(())
+        })();
+        if !was_drawers {
+            let _ = self.dispatch(json!({ "type": "customize", "action": { "type": "set_column_drawers", "column": column, "drawers": false } }));
+            let _ = self.settle("restore column mode");
+        }
+        result
     }
 
     fn scrub(&mut self, step: &Value) -> Outcome {
@@ -1055,7 +1193,7 @@ fn native_bench_chain() {
     input.ready();
     let mut bench = Bench {
         chain: chain.clone(), files, input, event_ms, app: None, w: None, record: Value::Null, refresh_hz: 60., scale: None,
-        canvas: None, start_workspace: None, documents: HashMap::new(), shown: None, renderers: Vec::new(), window_frames: Rc::default(),
+        canvas: None, startup_camera: None, startup_work_area: None, start_workspace: None, documents: HashMap::new(), shown: None, renderers: Vec::new(), window_frames: Rc::default(),
     };
     let mut steps = Vec::new();
     let mut stuck: Option<String> = None;
@@ -1063,9 +1201,9 @@ fn native_bench_chain() {
     let write = |bench: &Bench, steps: &[Value]| {
         let journey = json!({
             "pid": std::process::id(), "refresh_hz": bench.refresh_hz, "canvas": bench.canvas, "event_ms": bench.event_ms,
-            "scale": bench.scale,
+            "scale": bench.scale, "startup_camera": bench.startup_camera, "startup_work_area": bench.startup_work_area,
             "steps": steps, "canvas_frames": bench.canvas_frames(),
-            "window_frames": bench.window_frames.borrow().values().collect::<Vec<_>>(),
+            "window_frames": bench.window_frames.borrow().values().map(|&(p, i)| json!([p, i])).collect::<Vec<_>>(),
         });
         let partial = output.join("journey.partial");
         std::fs::write(&partial, serde_json::to_vec(&journey).unwrap()).unwrap();
@@ -1112,6 +1250,7 @@ fn native_bench_chain() {
             }
         }
         bench.record["end_ns"] = json!(now());
+        bench.record_view_state();
         bench.collect_renderer();
         println!("BENCH_STEP {id} {} {}", bench.record["status"].as_str().unwrap(), bench.record["reason"].as_str().unwrap_or(""));
         steps.push(std::mem::take(&mut bench.record));

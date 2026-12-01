@@ -20,7 +20,7 @@ mod effects;
 mod curve_editor;
 mod pressure_calibration;
 mod files;
-mod photo_reader;
+pub(crate) use layer_linux_common::photo_reader;
 mod glass;
 mod histogram;
 mod color_editor;
@@ -61,7 +61,7 @@ mod storage;
 mod system_status;
 mod tiles;
 #[cfg(test)]
-mod timing;
+pub(crate) use layer_linux_common::timing;
 mod tool_panels;
 mod tool_extra;
 mod tooltips;
@@ -478,6 +478,7 @@ fn snapshot(workspace: &workspace::Workspace) -> gtk::gdk::Texture {
 }
 
 fn with_canvas_snapshot<T>(workspace: &workspace::Workspace, capture: impl FnOnce() -> T) -> T {
+    use crate::display_color::ViewColorExt;
     // Explicit screenshot: GTK snapshots omit app-owned child surfaces.
     let color = workspace.view_color();
     let image = workspace.capture_canvas(color).expect("capture managed canvas");

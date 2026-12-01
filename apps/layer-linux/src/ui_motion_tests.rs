@@ -355,7 +355,7 @@ fn native_active_tab_matches_panel() {
             let name = format!("theme-transition-{theme:?}-{level:?}").to_lowercase();
             let frames = record_pixels(&w, &mut input, &name, [tab_point, body_point, surround], || {
                 assert_eq!(ui_session(&w).engine().backend().geometry,
-                    Some(crate::wayland::Geometry::of(&w.area)), "outline fixture has unchanged geometry");
+                    Some(crate::wayland::geometry_of(&w.area)), "outline fixture has unchanged geometry");
                 let scheduled = w.frame_timer.borrow().is_some();
                 w.window.emit_by_name::<()>("outline-changed", &[]);
                 assert_eq!(w.frame_timer.borrow().is_some(), scheduled,

@@ -400,3 +400,261 @@ fn workspace_motion_input(scenarios: &[&str]) {
     w.window.close();
     pump(100);
 }
+
+fn gtk_widget_kind(widget: &gtk::Widget) -> Option<(&'static str, Option<String>)> {
+    let type_name = widget.type_().name();
+    match type_name {
+        "CapyNumberControl" | "CapyHdrColorScale" | "GtkScale" => return Some(("slider", None)),
+        "CapyColorWheel"
+        | "CapyNavigatorOverview"
+        | "CapyManagedColorPatch"
+        | "CapyManagedColorPair"
+        | "CapyManagedGradientPreview"
+        | "CapySwatch"
+        | "CapyParameterDialLayout"
+        | "CapyParameterArcScale"
+        | "CapyMeter"
+        | "GtkDrawingArea"
+        | "GtkPicture" => return Some(("custom_drawing", None)),
+        "CapyPreviewRow" | "CapySwipeRow" | "GtkListBoxRow" => return Some(("list_row", None)),
+        "CapyColorWheelButton" => return Some(("button", None)),
+        _ => {}
+    }
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        let text = label.text().to_string();
+        if !text.is_empty() {
+            return Some(("text_run", Some(text)));
+        }
+        return None;
+    }
+    if widget.is::<gtk::DropDown>() || widget.is::<gtk::MenuButton>() {
+        return Some(("menu_button", None));
+    }
+    if widget.is::<gtk::Switch>()
+        || widget.is::<gtk::CheckButton>()
+        || widget.is::<gtk::ToggleButton>()
+    {
+        return Some(("toggle", None));
+    }
+    if widget.is::<gtk::Button>() {
+        return Some(("button", None));
+    }
+    if widget.is::<gtk::Image>() {
+        let icon = widget
+            .downcast_ref::<gtk::Image>()
+            .and_then(|img| img.icon_name().map(|s| s.to_string()));
+        return Some(("icon", icon));
+    }
+    None
+}
+
+fn collect_gtk_panel_inventory(
+    root: &gtk::Widget,
+    surface: &gtk::Widget,
+    clip: [f32; 4],
+    counts: &mut std::collections::BTreeMap<String, usize>,
+    texts: &mut Vec<String>,
+    inside_composite: Option<&str>,
+) {
+    if !root.is_visible() || !root.is_mapped() {
+        return;
+    }
+    let type_name = root.type_().name();
+    let mut next_composite = inside_composite;
+    if let Some(b) = root.compute_bounds(surface) {
+        let rx0 = b.x();
+        let ry0 = b.y();
+        let rx1 = rx0 + b.width();
+        let ry1 = ry0 + b.height();
+        let cx0 = clip[0];
+        let cy0 = clip[1];
+        let cx1 = clip[0] + clip[2];
+        let cy1 = clip[1] + clip[3];
+        if b.width() >= 1.0
+            && b.height() >= 1.0
+            && rx1 > cx0
+            && rx0 < cx1
+            && ry1 > cy0
+            && ry0 < cy1
+        {
+            if let Some((kind, text)) = gtk_widget_kind(root) {
+                let suppressed = matches!(
+                    (inside_composite, kind),
+                    (Some("slider"), "slider" | "button")
+                        | (Some("menu_button"), "toggle" | "button")
+                );
+                if !suppressed {
+                    *counts.entry(kind.to_owned()).or_insert(0) += 1;
+                    if let Some(t) = text {
+                        if kind == "text_run" {
+                            texts.push(t);
+                        }
+                    }
+                }
+                if matches!(type_name, "CapyNumberControl" | "CapyHdrColorScale") {
+                    next_composite = Some("slider");
+                } else if kind == "menu_button" {
+                    next_composite = Some("menu_button");
+                }
+            }
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        collect_gtk_panel_inventory(&c, surface, clip, counts, texts, next_composite);
+        child = c.next_sibling();
+    }
+}
+
+#[test]
+#[ignore = "isolated 120 Hz Mutter L1e GTK inventory and side-by-side capture"]
+fn native_l1e_gtk_inventory_and_captures() {
+    crate::start_process();
+    gtk::init().unwrap();
+    let (app, active) = crate::application(crate::storage::APP_ID);
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let _guard = NativeTestApp(app.clone());
+    app.activate();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let w = loop {
+        if let Some(w) = active
+            .borrow()
+            .last()
+            .filter(|w| w.window.is_visible())
+            .cloned()
+        {
+            break w;
+        }
+        assert!(Instant::now() < deadline, "GTK opened no window");
+        pump(5);
+    };
+    let wait_quiet = |w: &Rc<Workspace>| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            pump(10);
+            let ready = w.gpu.borrow().as_ref().is_some_and(|gpu| {
+                let e = gpu.session.engine();
+                e.backend().startup.complete
+                    && e.backend().frames_idle()
+                    && !e.has_pending_document_edits()
+            }) && w.workspaces.ready()
+                && !w.workspaces.busy()
+                && w.workspaces.accepts_input(w);
+            if ready {
+                break;
+            }
+        }
+        pump(250);
+    };
+
+    wait_quiet(&w);
+    apply_fixture_theme(&w);
+    w.window.maximize();
+    wait_quiet(&w);
+
+    let mut input = RemoteInput::new().settle_ms(120).timeout_secs(30);
+    input.ready();
+    let _ = input.perform(serde_json::json!([{ "wait_ms": 200 }]));
+    pump(200);
+
+    let theme = std::env::var("CAPY_NATIVE_TEST_THEME").unwrap_or_else(|_| "dark".into());
+    let scale = w.surface.scale_factor().max(1);
+    let out_dir = std::env::var("LAYER_NATIVE_CAPTURE_DIR")
+        .unwrap_or_else(|_| "/mnt/localssd/capycanvas9-gpu-ui/captures/l1e-side-by-side".into());
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    for (ws_name, ws_id) in [
+        ("paint", None),
+        ("photo", Some("builtin:workspace:photographer")),
+    ] {
+        if let Some(id) = ws_id {
+            let switch: layer_workspace::WorkspaceInput =
+                serde_json::from_value(serde_json::json!({ "type": "switch", "id": id })).unwrap();
+            w.workspaces.send(&w, switch);
+            let sw_deadline = Instant::now() + Duration::from_secs(30);
+            while Instant::now() < sw_deadline {
+                pump(15);
+                let view = w.workspaces.view();
+                if view.id.as_deref() == Some(id) && !view.busy && !view.loading {
+                    break;
+                }
+            }
+            wait_quiet(&w);
+            let _ = input.perform(serde_json::json!([{ "wait_ms": 200 }]));
+            pump(200);
+        }
+
+        let resolved = w.resolved();
+        let viewport = [w.surface.width() as f32, w.surface.height() as f32];
+        let work_area = [
+            resolved.work_area.x,
+            resolved.work_area.y,
+            resolved.work_area.width,
+            resolved.work_area.height,
+        ];
+        let camera = ui_session(&w).state().camera.clone();
+        let camera_json = serde_json::json!({
+            "zoom": camera.zoom,
+            "translation": camera.translation,
+            "rotation": camera.rotation,
+            "viewport": camera.viewport,
+            "work_area": camera.work_area,
+        });
+        let mut panels = serde_json::Map::new();
+        for g in w.groups.borrow().iter() {
+            if !g.root.is_mapped() || !g.root.is_visible() {
+                continue;
+            }
+            let Some(group) = resolved.groups.iter().find(|rg| rg.id == g.id) else {
+                continue;
+            };
+            let Some(gb) = g.root.compute_bounds(&w.surface) else {
+                continue;
+            };
+            let rect = [gb.x(), gb.y(), gb.width(), gb.height()];
+            let mut counts = std::collections::BTreeMap::new();
+            let mut texts = Vec::new();
+            if let Some(body) = g.stack.visible_child() {
+                collect_gtk_panel_inventory(
+                    &body,
+                    w.surface.upcast_ref(),
+                    rect,
+                    &mut counts,
+                    &mut texts,
+                    None,
+                );
+            }
+            let key = format!("{:?}", group.active);
+            panels.insert(
+                key.clone(),
+                serde_json::json!({
+                    "panel": key,
+                    "rect": rect,
+                    "counts": counts,
+                    "texts": texts,
+                }),
+            );
+        }
+        let doc = serde_json::json!({
+            "viewport": viewport,
+            "scale": scale as f32,
+            "work_area": work_area,
+            "camera": camera_json,
+            "panels": panels,
+        });
+        let tag = format!("gtk-{ws_name}-{theme}-{scale}x");
+        let json_path = std::path::Path::new(&out_dir).join(format!("{tag}.inventory.json"));
+        std::fs::write(&json_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        let _ = input.perform(serde_json::json!([{ "capture": tag }]));
+        println!(
+            "L1E_GTK_INVENTORY tag={tag} work_area={work_area:?} zoom={:.6} translation={:?} panels={}",
+            camera.zoom,
+            camera.translation,
+            panels.len()
+        );
+    }
+
+    input.finish();
+    w.window.close();
+    pump(100);
+}

@@ -1,5 +1,5 @@
 //! Managed gradient artwork; neutral stop handles keep native GTK styling.
-use crate::display_color::ViewColor;
+use crate::display_color::{ViewColor, ViewColorExt};
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 use layer_core::{GradientDefinition, color::DocumentColor};
 use std::cell::{Cell, RefCell};

@@ -174,6 +174,7 @@ pub(crate) struct BackdropBlur {
     interiors: Vec<PixelRect>,
     valid: Vec<PixelRect>,
     hold: bool,
+    full_cache: bool,
     held: Vec<PixelRect>,
     moving: bool,
     document: Option<Affine>,
@@ -265,6 +266,7 @@ impl BackdropBlur {
             interiors: Vec::new(),
             valid: Vec::new(),
             hold: false,
+            full_cache: false,
             held: Vec::new(),
             moving: false,
             document: None,
@@ -304,6 +306,19 @@ impl BackdropBlur {
 
     pub fn set_hold(&mut self, hold: bool) {
         self.hold = hold;
+    }
+
+    pub fn full_cache(&self) -> bool {
+        self.full_cache
+    }
+
+    pub fn set_full_cache(&mut self, full: bool) {
+        if self.full_cache != full {
+            self.full_cache = full;
+            if full {
+                self.valid.clear();
+            }
+        }
     }
 
     pub fn needs_refresh(&self) -> bool {
@@ -516,7 +531,7 @@ impl BackdropBlur {
             self.placed = placed;
             self.uploaded.store(false, Ordering::Release);
         }
-        if self.placed.is_empty() || extent[0] == 0 || extent[1] == 0 {
+        if (self.placed.is_empty() && !self.full_cache) || extent[0] == 0 || extent[1] == 0 {
             repaint.extend(self.drawn.drain(..).map(|(_, b)| b));
             self.interiors.clear();
             self.levels.clear();
@@ -539,7 +554,11 @@ impl BackdropBlur {
             }
             self.drawn = drawn;
         }
-        let bounds: Vec<PixelRect> = self.drawn.iter().map(|(_, b)| *b).collect();
+        let bounds: Vec<PixelRect> = if self.full_cache {
+            vec![PixelRect::new(0, 0, extent[0], extent[1])]
+        } else {
+            self.drawn.iter().map(|(_, b)| *b).collect()
+        };
         let reach = self.style.reach();
         let document = camera.then(surface_rotation(turns, size));
         let settled = damage.is_some() && self.document.is_some_and(|d| d != document);

@@ -39,94 +39,51 @@ pub unsafe fn enable_gtk_color_management() {
     unsafe { std::env::set_var("GDK_DEBUG", flags) };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SdrSurface {
-    pub format: wgpu::TextureFormat,
-    pub color_space: wgpu::SurfaceColorSpace,
-    pub described: bool,
+pub use layer_linux_common::display_color::ViewColor;
+pub(crate) use layer_linux_common::display_color::checker_linear;
+
+pub(crate) trait ViewColorExt {
+    fn state(self) -> gdk::ColorState;
+    fn texture(
+        self,
+        extent: [u32; 2],
+        format: gdk::MemoryFormat,
+        stride: usize,
+        bytes: Vec<u8>,
+    ) -> gdk::Texture;
+    fn texture_bytes(
+        self,
+        extent: [u32; 2],
+        format: gdk::MemoryFormat,
+        stride: usize,
+        bytes: glib::Bytes,
+    ) -> gdk::Texture;
+    fn rgba8(self, extent: [u32; 2], bytes: Vec<u8>) -> gdk::Texture;
+    fn solid(self, rgba: [f32; 4]) -> gdk::Texture;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ViewColor {
-    #[default]
-    Srgb,
-    DisplayP3,
-    Mapped { p3: bool, document: RgbSpace, recipe: [u32; 8] },
-}
-impl ViewColor {
-    pub fn with_rendition(self, document: layer_core::color::DocumentColor, rendition: layer_core::color::hdr::SdrRendition) -> Self {
-        if !document.depth.is_float() { return self.base(); }
-        Self::Mapped { p3: self.base() == Self::DisplayP3, document: document.space,
-            recipe: rendition.parameters().map(f32::to_bits) }
-    }
-    fn base(self) -> Self {
-        match self { Self::Mapped { p3, .. } => if p3 { Self::DisplayP3 } else { Self::Srgb }, other => other }
-    }
-    pub fn space(self) -> RgbSpace {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
-            Self::Srgb => RgbSpace::Srgb,
-            Self::DisplayP3 => RgbSpace::DisplayP3,
-        }
-    }
-    pub fn surface(self) -> layer_render_wgpu::SdrSurfaceColor {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
-            Self::Srgb => layer_render_wgpu::SdrSurfaceColor::Srgb,
-            Self::DisplayP3 => layer_render_wgpu::SdrSurfaceColor::DisplayP3,
-        }
-    }
-    pub fn sdr_surface(caps: &wgpu::SurfaceCapabilities, compositor_describes_wide_color: bool) -> Option<SdrSurface> {
-        let offered = |space| [
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8Unorm,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            wgpu::TextureFormat::Bgra8UnormSrgb,
-        ]
-        .into_iter()
-        .find(|&format| caps.color_spaces(format).contains(space));
-        if let Some(format) = offered(wgpu::SurfaceColorSpaces::PASS_THROUGH) {
-            return Some(SdrSurface { format, color_space: wgpu::SurfaceColorSpace::PassThrough, described: true });
-        }
-        let driver_ignores_color_management = caps.format_capabilities.iter()
-            .all(|listed| wgpu::SurfaceColorSpaces::SRGB.contains(listed.color_spaces));
-        offered(wgpu::SurfaceColorSpaces::SRGB).map(|format| SdrSurface {
-            format,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
-            described: driver_ignores_color_management && compositor_describes_wide_color,
-        })
-    }
-    pub fn description(self) -> &'static str {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
-            Self::Srgb => {
-                "sRGB fallback. Colors outside sRGB are clipped for viewing; document values remain intact."
-            }
-            Self::DisplayP3 => {
-                "Managed Display P3. The compositor maps canvas and artwork controls to each monitor. Document values remain intact."
-            }
-        }
-    }
-    pub fn state(self) -> gdk::ColorState {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
-            Self::Srgb => gdk::ColorState::srgb(),
-            Self::DisplayP3 => {
+impl ViewColorExt for ViewColor {
+    fn state(self) -> gdk::ColorState {
+        match self.space() {
+            RgbSpace::Srgb => gdk::ColorState::srgb(),
+            RgbSpace::DisplayP3 => {
                 thread_local! {
                     static P3: gdk::ColorState = {
                         let params = gdk::CicpParams::new();
-                        params.set_color_primaries(12); // P3 primaries, D65 white.
-                        params.set_transfer_function(13); // sRGB transfer.
-                        params.set_matrix_coefficients(0); // RGB, not YUV.
+                        params.set_color_primaries(12);
+                        params.set_transfer_function(13);
+                        params.set_matrix_coefficients(0);
                         params.set_range(gdk::CicpRange::Full);
                         params.build_color_state().expect("GTK supports Display P3 CICP")
                     };
                 }
                 P3.with(Clone::clone)
             }
+            _ => unreachable!(),
         }
     }
-    pub fn texture(
+
+    fn texture(
         self,
         extent: [u32; 2],
         format: gdk::MemoryFormat,
@@ -135,7 +92,8 @@ impl ViewColor {
     ) -> gdk::Texture {
         self.texture_bytes(extent, format, stride, glib::Bytes::from_owned(bytes))
     }
-    pub fn texture_bytes(
+
+    fn texture_bytes(
         self,
         extent: [u32; 2],
         format: gdk::MemoryFormat,
@@ -151,7 +109,8 @@ impl ViewColor {
             .set_bytes(Some(&bytes))
             .build()
     }
-    pub fn rgba8(self, extent: [u32; 2], bytes: Vec<u8>) -> gdk::Texture {
+
+    fn rgba8(self, extent: [u32; 2], bytes: Vec<u8>) -> gdk::Texture {
         self.texture(
             extent,
             gdk::MemoryFormat::R8g8b8a8,
@@ -159,30 +118,10 @@ impl ViewColor {
             bytes,
         )
     }
-    /// Match the canvas: linear alpha-over-checker, then display encoding/clamp.
-    pub fn checker_colors(self, color: RgbColor) -> [[f32; 4]; 2] {
-        let linear = if let Self::Mapped { document, recipe, .. } = self {
-            let rendition = layer_core::color::hdr::SdrRendition::from_parameters(recipe.map(f32::from_bits)).expect("validated rendition");
-            let p = color.linear_in(document).expect("validated artwork color");
-            let rgb = rendition.mapper(document, self.space()).map_rgb([p[0], p[1], p[2]]);
-            [rgb[0], rgb[1], rgb[2], p[3]]
-        } else { color.linear_in(self.space()).expect("validated artwork color") };
-        checker_linear().map(|checker| {
-            let mut rgba = [1.; 4];
-            for c in 0..3 {
-                rgba[c] = (self.space().encode(f64::from(
-                    linear[c] * linear[3] + checker * (1. - linear[3]),
-                )) as f32).clamp(0., 1.);
-            }
-            rgba
-        })
-    }
-    pub fn solid(self, rgba: [f32; 4]) -> gdk::Texture {
+
+    fn solid(self, rgba: [f32; 4]) -> gdk::Texture {
         self.texture(
             [1, 1],
-            // This is a display derivative only. A Float32 swatch can promote
-            // GTK's much larger intermediate surfaces to Float32 too. Keep
-            // source color definitions and canvas/native samples unchanged.
             gdk::MemoryFormat::R16g16b16a16Float,
             8,
             rgba.into_iter()
@@ -306,10 +245,6 @@ pub(crate) fn checker_textures(color: RgbColor, view: ViewColor, headroom: f32) 
             hdr_texture([1, 1], bytes)
         })
     } else { view.checker_colors(color).map(|rgba| view.solid(rgba)) }
-}
-
-pub(crate) fn checker_linear() -> [f32; 2] {
-    layer_ui::TRANSPARENCY_CHECKER.map(|gray| gray.linear()[0])
 }
 
 #[path = "color_pair.rs"]
@@ -529,32 +464,5 @@ mod tests {
                 OsStr::new(expected)
             );
         }
-    }
-
-    #[test]
-    fn sdr_surfaces_describe_color_only_where_the_driver_leaves_the_description_to_the_app() {
-        use wgpu::{SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat as Format};
-        let caps = |color_spaces: Spaces, formats: &[Format]| wgpu::SurfaceCapabilities {
-            format_capabilities: formats.iter().map(|&format| wgpu::SurfaceFormatCapabilities { format, color_spaces }).collect(),
-            ..Default::default()
-        };
-        let surface = |format, color_space, described| Some(SdrSurface { format, color_space, described });
-        let offered = [Format::Bgra8UnormSrgb, Format::Rgba8UnormSrgb, Format::Rgba16Float, Format::Rgb10a2Unorm, Format::Bgra8Unorm, Format::Rgba8Unorm];
-        let mesa = caps(Spaces::SRGB | Spaces::DISPLAY_P3 | Spaces::BT2100_PQ | Spaces::PASS_THROUGH, &offered);
-        let nvidia_580 = caps(Spaces::SRGB, &offered);
-        let named_only = caps(Spaces::SRGB | Spaces::DISPLAY_P3 | Spaces::BT2100_PQ, &offered);
-        for wide in [false, true] {
-            assert_eq!(ViewColor::sdr_surface(&mesa, wide), surface(Format::Rgba8Unorm, Space::PassThrough, true));
-            assert_eq!(ViewColor::sdr_surface(&named_only, wide), surface(Format::Rgba8Unorm, Space::Srgb, false));
-            assert_eq!(ViewColor::sdr_surface(&caps(Spaces::all(), &[]), wide), None);
-            assert_eq!(ViewColor::sdr_surface(&caps(Spaces::PASS_THROUGH, &[Format::Rgb10a2Unorm]), wide), None);
-        }
-        assert_eq!(ViewColor::sdr_surface(&nvidia_580, true), surface(Format::Rgba8Unorm, Space::Srgb, true));
-        assert_eq!(ViewColor::sdr_surface(&nvidia_580, false), surface(Format::Rgba8Unorm, Space::Srgb, false));
-        let mut mixed = caps(Spaces::SRGB, &[Format::Rgba8Unorm]);
-        mixed.format_capabilities.push(wgpu::SurfaceFormatCapabilities { format: Format::Bgra8UnormSrgb, color_spaces: Spaces::PASS_THROUGH });
-        assert_eq!(ViewColor::sdr_surface(&mixed, true), surface(Format::Bgra8UnormSrgb, Space::PassThrough, true));
-        mixed.format_capabilities[1].color_spaces = Spaces::EXTENDED_SRGB_LINEAR;
-        assert_eq!(ViewColor::sdr_surface(&mixed, true), surface(Format::Rgba8Unorm, Space::Srgb, false));
     }
 }

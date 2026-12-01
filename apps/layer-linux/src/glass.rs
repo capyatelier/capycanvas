@@ -247,14 +247,7 @@ pub(crate) struct Chrome {
     shown: std::cell::Cell<u64>,
     status: std::cell::RefCell<Option<std::sync::Arc<crate::render_thread::ChromeStatus>>>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChromeState {
-    Standalone,
-    Preparing(u64),
-    Ready(u64),
-    Visible(u64, u64),
-    Retired(u64),
-}
+pub(crate) use layer_linux_common::glass::ChromeState;
 impl Chrome {
     pub fn attach(&self, status: &std::sync::Arc<crate::render_thread::ChromeStatus>) {
         let mut current = self.status.borrow_mut();

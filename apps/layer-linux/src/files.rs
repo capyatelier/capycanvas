@@ -20,7 +20,7 @@ pub(crate) mod profile;
 mod source;
 mod preview;
 mod rasterize;
-mod reader;
+use layer_linux_common::files::reader;
 mod chooser;
 #[cfg(test)]
 pub(crate) use chooser::choose_next_save;

@@ -9,6 +9,8 @@ members = [
     "crates/layer-ui",
     "crates/layer-workspace",
     "crates/layer-host",
+    "crates/layer-canvas-host",
+    "crates/layer-linux-common",
     "apps/layer-linux",
     "apps/layer-web",
     "apps/layer-web/link",

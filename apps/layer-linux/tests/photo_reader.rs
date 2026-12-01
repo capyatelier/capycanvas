@@ -1,7 +1,4 @@
-#[path = "../src/photo_reader.rs"]
-mod photo_reader;
-#[path = "../src/photo_reader/sandbox.rs"]
-mod sandbox;
+use layer_linux_common::photo_reader::{self, sandbox};
 
 use layer_color::photo::{DecodeLimits, DecodedPhoto, DeliveryMetadata};
 use layer_core::color::{ColorProfile, SampleDepth, source::{SourceChannels, SourceInterpretation}};

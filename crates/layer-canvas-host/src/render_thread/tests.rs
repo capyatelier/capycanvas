@@ -1,0 +1,1543 @@
+#[test]
+fn unchanged_worker_revision_cannot_restore_a_hold() {
+    let mut chrome = ChromeHandoff::default();
+    chrome.ready();
+    assert!(chrome.grant(0));
+    assert!(chrome.should_hold());
+    assert_eq!(chrome.publish(), Some(0));
+    assert!(chrome.initial_applied());
+    assert!(chrome.request(1, false));
+    assert!(!chrome.should_hold());
+    assert!(chrome.request(1, true));
+    assert!(!chrome.should_hold(), "an unheld requested revision must stay unheld");
+    assert_eq!(chrome.publish(), Some(1));
+    assert_eq!(chrome.synchronized, None);
+    assert!(chrome.request(2, true));
+    assert!(chrome.should_hold());
+}
+
+#[test]
+fn captured_context_publication_shares_source_roots_and_preserves_authored_output() {
+    let document = layer_ui::new_drawing(32,24,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut capture = layer_host::tasks::capture_document(&document);
+    let value = Arc::new(ContextSlot::default());
+    let request = ContextRequest {value:value.clone()};
+    let context = EvaluationContext {elapsed:17.,phases:Vec::new().into()};
+    request.value.complete(Ok(context.clone()));
+    drop(request);
+    ContextCapture(value).install(&mut capture).unwrap();
+    assert_eq!(capture.output().context,context);
+    assert_eq!(document.output().context.elapsed,0.);
+    assert_eq!(capture.artwork.paint,document.artwork.paint);
+    assert_eq!(capture.checkpoint.owner,document.owner);
+}
+
+#[test]
+fn retired_context_capture_resolves_failure_without_changing_sources() {
+    let document = layer_ui::new_drawing(32,24,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut capture = layer_host::tasks::capture_document(&document);
+    let original = capture.artwork.clone();
+    let value = Arc::new(ContextSlot::default());
+    drop(ContextRequest {value:value.clone()});
+    assert!(ContextCapture(value).install(&mut capture).is_err());
+    assert!(Arc::ptr_eq(&capture.artwork,&original));
+}
+
+use super::*;
+
+pub(super) struct NoopWake;
+impl WakeHost for NoopWake {
+    fn wake_canvas(&self) {}
+    fn chrome_ready(&self, _: u64) {}
+    fn brush_stamp(&self, _: u64) {}
+    fn request_parent_commit(&self) {}
+    fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+}
+
+struct ChannelWake(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+impl WakeHost for ChannelWake {
+    fn wake_canvas(&self) {}
+    fn chrome_ready(&self, _: u64) {}
+    fn brush_stamp(&self, _: u64) {}
+    fn request_parent_commit(&self) {}
+    fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { let _ = self.0.send(work); }
+}
+
+fn channels(color: layer_core::color::DocumentColor) -> (RenderWorker, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
+    RenderWorker::channels(color, Arc::new(NoopWake))
+}
+
+#[test]
+fn canvas_admits_wayland_surfaces_with_mailbox_premultiplied_alpha_and_an_eight_bit_format() {
+    use wgpu::{SurfaceColorSpaces as Spaces, TextureFormat as Format};
+    let caps = |color_spaces: Spaces, formats: &[Format], present_modes: &[wgpu::PresentMode], alpha_modes: &[wgpu::CompositeAlphaMode]| wgpu::SurfaceCapabilities {
+        format_capabilities: formats.iter().map(|&format| wgpu::SurfaceFormatCapabilities { format, color_spaces }).collect(),
+        present_modes: present_modes.to_vec(),
+        alpha_modes: alpha_modes.to_vec(),
+        ..Default::default()
+    };
+    let formats = [Format::Bgra8UnormSrgb, Format::Rgba8UnormSrgb, Format::Rgba16Float, Format::Rgb10a2Unorm, Format::Bgra8Unorm, Format::Rgba8Unorm];
+    let modes = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo];
+    let alphas = [wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PreMultiplied];
+    let refusal = |spaces, formats: &[Format], modes: &[wgpu::PresentMode], alphas: &[wgpu::CompositeAlphaMode]| canvas_refusal(&caps(spaces, formats, modes, alphas));
+    let mesa = Spaces::SRGB | Spaces::DISPLAY_P3 | Spaces::BT2100_PQ | Spaces::PASS_THROUGH;
+    assert_eq!(refusal(mesa, &formats, &modes, &alphas), None);
+    assert_eq!(refusal(Spaces::SRGB, &formats, &modes, &alphas), None);
+    assert_eq!(refusal(mesa, &[Format::Rgba16Float, Format::Rgb10a2Unorm], &modes, &alphas).as_deref(), Some(EIGHT_BIT_SURFACE));
+    assert!(refusal(Spaces::SRGB, &formats, &[wgpu::PresentMode::Fifo], &alphas).is_some_and(|cause| cause.contains("mailbox")));
+    assert!(refusal(Spaces::SRGB, &formats, &modes, &[wgpu::CompositeAlphaMode::Opaque]).is_some_and(|cause| cause.contains("premultiplied")));
+}
+
+struct ReadyPreparation {
+    remaining: usize,
+    steps: usize,
+}
+impl ReadyPreparation {
+    fn ready(&self) -> bool { self.remaining != 0 }
+    fn step(&mut self) {
+        assert!(self.ready());
+        self.remaining -= 1;
+        self.steps += 1;
+    }
+}
+
+#[test]
+fn ready_preparation_finishes_each_cpu_step_without_a_receiver_wait() {
+    const STEPS: usize = 37;
+    let (_commands, receiver) = mpsc::channel::<()>();
+    let mut renderer = ReadyPreparation { remaining: STEPS, steps: 0 };
+    for _ in 0..STEPS {
+        assert!(matches!(preparation_command(&receiver, renderer.ready()), PreparationCommand::Ready));
+        renderer.step();
+    }
+    assert_eq!(renderer.steps, STEPS);
+    assert!(matches!(preparation_command(&receiver, renderer.ready()), PreparationCommand::Wait));
+}
+
+#[test]
+fn input_queued_during_ready_preparation_waits_at_most_one_cpu_step() {
+    const STEPS: usize = 37;
+    const INPUT_AT: usize = 11;
+    let (commands, receiver) = mpsc::channel();
+    let mut renderer = ReadyPreparation { remaining: STEPS, steps: 0 };
+    let mut handled_at = None;
+    for _ in 0..STEPS {
+        if renderer.steps == INPUT_AT { commands.send(7).unwrap(); }
+        renderer.step();
+        match preparation_command(&receiver, renderer.ready()) {
+            PreparationCommand::Command(7) => handled_at = Some(renderer.steps),
+            PreparationCommand::Ready => assert!(renderer.ready()),
+            PreparationCommand::Wait => assert!(!renderer.ready()),
+            _ => panic!("preparation lost its input channel or command"),
+        }
+    }
+    assert_eq!(handled_at, Some(INPUT_AT + 1));
+    assert_eq!(renderer.steps, STEPS);
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn preparation_waits_without_ready_work_and_prioritizes_queued_commands() {
+    let (commands, receiver) = mpsc::channel();
+    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Wait));
+    commands.send(7).unwrap();
+    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Command(7)));
+    commands.send(9).unwrap();
+    drop(commands);
+    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Command(9)));
+    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Closed));
+    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Closed));
+}
+
+#[test]
+fn a_settled_worker_sleeps_on_its_receiver_until_a_wake_and_work_never_blocks() {
+    let (commands, receiver) = mpsc::channel();
+    let soon = std::time::Instant::now() + Duration::from_millis(5);
+    assert_eq!(FrameDemand::Wait.sooner(FrameDemand::Wait), FrameDemand::Wait);
+    assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
+    assert_eq!(FrameDemand::WaitUntil(soon).sooner(FrameDemand::Work), FrameDemand::Work);
+    assert!(matches!(receive::<u8>(&receiver, FrameDemand::Work), Err(mpsc::RecvTimeoutError::Timeout)));
+    assert!(matches!(receive::<u8>(&receiver, FrameDemand::WaitUntil(soon)), Err(mpsc::RecvTimeoutError::Timeout)));
+    let started = std::time::Instant::now();
+    let wake = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); commands.send(7u8).unwrap(); });
+    assert_eq!(receive(&receiver, FrameDemand::Wait).unwrap(), 7);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    wake.join().unwrap();
+    assert!(matches!(receive::<u8>(&receiver, FrameDemand::Wait), Err(mpsc::RecvTimeoutError::Disconnected)));
+}
+
+#[test]
+fn preparation_notifications_coalesce_until_the_next_completion() {
+    let (commands, receiver) = mpsc::channel();
+    let signal = PreparationSignal {
+        commands,
+        queued: AtomicBool::new(false),
+    };
+    for _ in 0..128 { signal.notify(); }
+    assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    signal.queued.store(false, Ordering::Release);
+    signal.notify();
+    assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
+    signal.queued.store(false, Ordering::Release);
+    signal.notify();
+    assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
+
+}
+
+#[test]
+fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_replies() {
+    let (local_tx, local_rx) = mpsc::channel();
+    let (mut renderer, commands, _chrome, reply) = RenderWorker::channels(Default::default(), Arc::new(ChannelWake(local_tx.clone())));
+    let status = renderer.chrome_status().clone();
+    let (exit, wait) = mpsc::channel();
+    let (observed, stopped) = mpsc::channel();
+    let acknowledged = Arc::new(AtomicBool::new(false));
+    let worker_acknowledged = acknowledged.clone();
+    renderer.thread = Some(std::thread::spawn(move || {
+        assert!(matches!(commands.recv().unwrap(), Command::Stop));
+        reply.send(Reply::DisplayHeadroom(9., None)).unwrap();
+        observed.send(()).unwrap();
+        local_tx.send(Box::new(move || { exit.send(()).unwrap(); })).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).expect("host must keep servicing input during retirement");
+        worker_acknowledged.store(true, Ordering::Release);
+    }));
+    let retirement = renderer.stop();
+    assert!(!retirement.is_complete());
+    assert!(!status.accepting.load(Ordering::Acquire));
+    stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(renderer.ready().is_err());
+    assert_eq!(renderer.display_headroom, 1.);
+    assert!(renderer.send(Command::Wake).is_err());
+    assert!(!renderer.worker_is_retired());
+    let (replacement, _commands, _chrome, replacement_reply) = channels(Default::default());
+    assert_ne!(renderer.proof_owner, replacement.proof_owner);
+    assert!(replacement_reply.send(Reply::DisplayHeadroom(2., None)).is_ok());
+    while !retirement.is_complete() {
+        local_rx.recv_timeout(Duration::from_secs(5)).unwrap()();
+    }
+    assert!(renderer.worker_is_retired());
+    assert!(acknowledged.load(Ordering::Acquire));
+    assert_eq!(renderer.display_headroom, 1.);
+}
+
+fn overlay_packet(renderer: &mut RenderWorker, document: &layer_core::Document) -> Result<(), BackendError> {
+    renderer.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    renderer.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    })
+}
+
+fn queued_frame(commands: &mpsc::Receiver<Command>) -> Box<Frame> {
+    loop {
+        match commands.try_recv() {
+            Ok(Command::Frame(frame, _)) => return frame,
+            Ok(Command::Wake) => (),
+            _ => panic!("expected a Frame without standalone overlay commands"),
+        }
+    }
+}
+
+#[test]
+fn nonink_overlay_changes_wait_for_frame_submission() {
+    let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let crop = layer_render::CropOverlay { to_crop: layer_core::Affine::IDENTITY, dim: 0.75 };
+    renderer.set_crop_overlay(Some(crop));
+    assert!(commands.try_recv().is_err(), "an overlay setter can overtake a deferred Frame");
+    let selection = layer_core::Selection::full();
+    let overlay = layer_render::SelectionOverlay { active: true, editing: None, color: [0.5; 4], protected: false, saved_protected: true };
+    renderer.set_selection_overlay(Some(overlay));
+    renderer.set_selection_outline(Some(&selection)).unwrap();
+    let paper = layer_render::PaperOverlay { paper: document.nearest_paper_binding(None).unwrap(), opacity: 0.6, moving: true };
+    renderer.set_paper_overlay(Some(paper.clone()));
+    renderer.set_clipping_preview(true, false);
+    use layer_core::authored::vector::{Anchor, ItemId, PathGeometry, PathItem, Subpath};
+    let path = Arc::new(PathItem::new(ItemId(1), Arc::new(PathGeometry::new(vec![Subpath::new(&[Anchor::corner([2., 3.])], false)]).unwrap()), Arc::default()));
+    let owner = document.scene().order()[0];
+    renderer.set_vector_preview(Some(layer_render::VectorPreview { owner, path: path.clone(), revision: 7 }));
+    renderer.set_vector_motion(Some(layer_render::VectorMotion { owner, items: Arc::new([ItemId(1)].into()), transform: Default::default() }));
+    assert!(commands.try_recv().is_err(), "non-ink setters bypassed the Frame");
+    overlay_packet(&mut renderer, &document).unwrap();
+    let first = queued_frame(&commands);
+    assert_eq!(first.overlays.crop, Some(crop));
+    assert_eq!(first.overlays.selection, Some(selection));
+    assert_eq!(first.overlays.selection_overlay, Some(overlay));
+    assert_eq!(first.overlays.paper, Some(paper));
+    assert_eq!(first.overlays.paper_generation, 1);
+    assert_eq!(first.overlays.clipping, [true, false]);
+    assert!(Arc::ptr_eq(&first.overlays.vector_preview.as_ref().unwrap().path, &path));
+    assert_eq!(first.overlays.vector_motion.as_ref().unwrap().owner, owner);
+    renderer.set_crop_overlay(None);
+    renderer.set_selection_overlay(None);
+    renderer.set_paper_overlay(None);
+    renderer.set_vector_preview(None);
+    renderer.set_vector_motion(None);
+    renderer.set_clipping_preview(false, true);
+    assert!(commands.try_recv().is_err());
+    overlay_packet(&mut renderer, &document).unwrap();
+    let second = queued_frame(&commands);
+    assert_eq!(first.overlays.crop, Some(crop));
+    assert_eq!(first.overlays.paper_generation, 1);
+    assert!(first.overlays.selection.is_some() && first.overlays.vector_motion.is_some());
+    assert_eq!(second.overlays.crop, None);
+    assert_eq!(second.overlays.paper_generation, 2);
+    assert!(second.overlays.selection.is_none() && second.overlays.selection_overlay.is_none());
+    assert!(second.overlays.vector_preview.is_none() && second.overlays.vector_motion.is_none());
+    assert_eq!(second.overlays.clipping, [false, true]);
+}
+
+#[test]
+fn backpressure_preserves_pending_overlays_and_unchanged_frames_share_them() {
+    let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    renderer.in_flight.store(2, Ordering::Release);
+    let crop = layer_render::CropOverlay { to_crop: layer_core::Affine::IDENTITY, dim: 0.4 };
+    renderer.set_crop_overlay(Some(crop));
+    assert!(overlay_packet(&mut renderer, &document).is_err());
+    assert!(commands.try_recv().is_err());
+    renderer.in_flight.store(0, Ordering::Release);
+    overlay_packet(&mut renderer, &document).unwrap();
+    let first = queued_frame(&commands);
+    renderer.set_crop_overlay(Some(crop));
+    renderer.set_clipping_preview(false, false);
+    renderer.set_vector_preview(None);
+    renderer.set_vector_motion(None);
+    overlay_packet(&mut renderer, &document).unwrap();
+    let second = queued_frame(&commands);
+    assert_eq!(second.overlays.crop, Some(crop));
+    assert!(Arc::ptr_eq(&first.overlays, &second.overlays));
+}
+
+#[test]
+fn pending_presentation_keeps_picker_changes_even_when_the_view_and_cursor_are_unchanged() {
+    let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let geometry = Geometry { position: [0, 0], scale: 1, corner_radius: 0. };
+    let mut previous = Presentation { view, geometry, cursor: Vec::new(), picker: None };
+    let mut picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.],
+        sample: [160., 180.], scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
+    assert!(!previous.matches(view, geometry, &[], Some(picker)));
+    previous.picker = Some(picker);
+    assert!(previous.matches(view, geometry, &[], Some(picker)));
+    picker.candidate = [0.3, 0.5, 0.8, 1.];
+    assert!(!previous.matches(view, geometry, &[], Some(picker)));
+    previous.picker = Some(picker);
+    picker.center[0] += 10.;
+    assert!(!previous.matches(view, geometry, &[], Some(picker)));
+    assert!(!previous.matches(view, geometry, &[], None));
+    previous.picker = None;
+    assert!(previous.matches(view, geometry, &[], None));
+    assert!(!previous.matches(view, Geometry { scale: 2, ..geometry }, &[], None));
+}
+
+fn presenting_frame(presentation: Presentation) -> Command {
+    let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    overlay_packet(&mut renderer, &document).unwrap();
+    let mut frame = queued_frame(&commands);
+    frame.view = presentation.view;
+    Command::Frame(frame, Some(presentation))
+}
+
+#[test]
+fn deferred_artwork_cannot_replay_an_older_picker_after_a_newer_presentation() {
+    let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.], sample: [160., 180.],
+        scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
+    let presentation = |shown: bool| Presentation { view, geometry: Geometry { position: [0, 0], scale: 1, corner_radius: 0. },
+        cursor: Vec::new(), picker: shown.then_some(picker) };
+    for shown in [false, true] {
+        let mut artwork = presenting_frame(presentation(!shown));
+        let received = artwork.take_presentation().unwrap();
+        assert_eq!(received.picker.is_some(), !shown);
+        let mut pending = VecDeque::from([artwork]);
+        let mut newer = Command::Present(Some(presentation(shown)));
+        let latest = newer.take_presentation().unwrap();
+        assert_eq!(latest.picker.is_some(), shown);
+        let mut resumed = pending.pop_front().unwrap();
+        assert!(resumed.take_presentation().is_none());
+        assert!(newer.take_presentation().is_none());
+        assert!(matches!(resumed, Command::Frame(frame, None) if frame.view == view));
+    }
+}
+
+#[test]
+fn deferred_presenting_frame_after_hdr_invalidation_waits_for_a_new_view() {
+    let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let mut artwork = presenting_frame(Presentation { view, geometry: Geometry { position: [0, 0], scale: 1, corner_radius: 0. },
+        cursor: Vec::new(), picker: None });
+    let mut last_view = artwork.take_presentation().map(|presentation| presentation.view);
+    let mut pending = VecDeque::from([artwork]);
+    assert!(presentation_needed(last_view, true, |_| false));
+    last_view = None;
+    let ready = pending.pop_front().unwrap();
+    assert!(matches!(ready, Command::Frame(frame, None) if frame.present));
+    assert!(!presentation_needed(last_view, true, |_| panic!("HDR invalidated the view before artwork became ready")));
+    assert!(!presentation_needed(last_view, false, |_| panic!("the old frame must not restore its paint-space view")));
+    assert!(presentation_needed(Some(view), false, |_| true));
+}
+
+fn visible_chrome() -> ChromeHandoff {
+    let mut chrome = ChromeHandoff::default();
+    chrome.ready();
+    assert!(chrome.grant(0));
+    assert_eq!(chrome.publish(), Some(0));
+    assert!(chrome.initial_applied());
+    chrome
+}
+
+fn chrome_request(revision: u64) -> ChromePresentation {
+    ChromePresentation { revision, hold: true, surround: [0.; 4], backdrops: Vec::new(), backdrop_full_cache: false, panels: Vec::new(),
+        style: layer_render_wgpu::BackdropBlurStyle {levels:0, offset:0.}, backdrop_hold:false, overviews:Vec::new() }
+}
+
+#[test]
+fn chrome_requests_give_queued_ink_its_admission_turn_before_representing() {
+    let mut input = 0;
+    let ink = input_frame_order(&mut input, 1, false);
+    let mut requests = ChromeRequests::default();
+    requests.request(chrome_request(7), ink);
+    assert!(requests.take_ready().is_none());
+    requests.considered(ink);
+    assert_eq!(requests.take_ready().unwrap().revision, 7);
+    assert!(requests.take_ready().is_none());
+}
+
+#[test]
+fn chrome_requests_protect_zero_dab_terminals_but_bypass_nonink_work() {
+    let mut input = 0;
+    let mut requests = ChromeRequests::default();
+    assert_eq!(input_frame_order(&mut input, 0, false), 0);
+    requests.request(chrome_request(1), input);
+    assert_eq!(requests.take_ready().unwrap().revision, 1);
+    let terminal = input_frame_order(&mut input, 0, true);
+    requests.request(chrome_request(2), terminal);
+    assert!(requests.take_ready().is_none());
+    requests.considered(0);
+    assert!(requests.take_ready().is_none());
+    requests.considered(terminal);
+    assert_eq!(requests.take_ready().unwrap().revision, 2);
+}
+
+#[test]
+fn chrome_requests_accept_a_frame_considered_before_the_request() {
+    let mut requests = ChromeRequests::default();
+    requests.considered(2);
+    requests.considered(1);
+    requests.request(chrome_request(7), 2);
+    assert_eq!(requests.take_ready().unwrap().revision, 7);
+}
+
+#[test]
+fn chrome_requests_join_ready_navigation_and_ink_frames() {
+    let mut requests = ChromeRequests::default();
+    requests.request(chrome_request(7), 1);
+    requests.considered(1);
+    assert_eq!(requests.take_ready().unwrap().revision, 7);
+    assert!(requests.take_ready().is_none());
+}
+
+#[test]
+fn ready_navigation_is_admitted_before_receipt_returns() {
+    let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    overlay_packet(&mut renderer, &document).unwrap();
+    let mut frame = queued_frame(&commands);
+    assert_eq!(frame.input_order, 0);
+    assert!(frame.present);
+    frame.view.document_to_surface[0] = 2.;
+    assert!(frame.chrome.revision < 7);
+    let expected = (frame.view.document_to_surface, 7);
+    let mut requests = ChromeRequests::default();
+    requests.request(chrome_request(7), 0);
+    let mut chrome = visible_chrome();
+    let mut pending = VecDeque::new();
+    let mut admitted = Vec::new();
+    assert_eq!(admit_frame(Some(frame), &mut pending, |frame| {
+        chrome.request(frame.chrome.revision, frame.chrome.hold);
+        while let Some(request) = requests.take_ready() {
+            chrome.request(request.revision, request.hold);
+        }
+        chrome.release_unheld();
+        assert_eq!(chrome.publish(), Some(7));
+        admitted.push((frame.view.document_to_surface, chrome.published));
+        Ok::<_, ()>(true)
+    }).unwrap(), 1);
+    assert_eq!(admitted, [expected]);
+    assert!(pending.is_empty());
+    assert!(requests.take_ready().is_none());
+    assert_eq!(chrome.synchronized, Some(7));
+}
+
+#[test]
+fn waiting_frame_queues_once_and_is_admitted_when_ready() {
+    let (mut renderer, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    overlay_packet(&mut renderer, &document).unwrap();
+    let frame = queued_frame(&commands);
+    let expected = frame.view.document_to_surface;
+    let mut pending = VecDeque::new();
+    let mut attempts = 0;
+    assert_eq!(admit_frame(Some(frame), &mut pending, |_| {
+        attempts += 1;
+        Ok::<_, ()>(false)
+    }).unwrap(), 0);
+    assert_eq!(attempts, 1);
+    assert_eq!(pending.len(), 1);
+    let mut admitted = Vec::new();
+    assert_eq!(admit_frame(None, &mut pending, |frame| {
+        attempts += 1;
+        admitted.push(frame.view.document_to_surface);
+        Ok::<_, ()>(true)
+    }).unwrap(), 1);
+    assert_eq!(attempts, 2);
+    assert_eq!(admitted, [expected]);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn chrome_progress_keeps_unready_frames_pending_and_ready_frames_first() {
+    let mut pending = VecDeque::new();
+    assert_eq!(admit_frame(Some(2), &mut pending, |_| Ok::<_, ()>(false)).unwrap(), 0);
+    let mut requests = ChromeRequests::default();
+    requests.considered(0);
+    requests.request(chrome_request(7), 0);
+    let mut chrome = visible_chrome();
+    let request = requests.take_ready().unwrap();
+    assert!(chrome.request(request.revision, request.hold));
+    assert_eq!(chrome.publish(), Some(7));
+    let mut presents = vec![(1, chrome.published)];
+    assert_eq!(pending, [2]);
+    assert_eq!(admit_frame(None, &mut pending, |camera| {
+        assert!(!chrome.release_unheld());
+        assert_eq!(chrome.publish(), None);
+        presents.push((*camera, chrome.published));
+        Ok::<_, ()>(true)
+    }).unwrap(), 1);
+    assert_eq!(presents, [(1, 7), (2, 7)]);
+    assert!(pending.is_empty());
+    assert!(requests.take_ready().is_none());
+    assert_eq!(chrome.synchronized, Some(7));
+}
+
+#[test]
+fn canvas_work_preserves_its_unfinished_predecessor() {
+    let mut pending = VecDeque::new();
+    assert_eq!(admit_frame(Some(1), &mut pending, |_| Ok::<_, ()>(false)).unwrap(), 0);
+    let mut prepared = Vec::new();
+    assert_eq!(admit_frame(Some(2), &mut pending, |frame| {
+        prepared.push(*frame);
+        Ok::<_, ()>(*frame == 2)
+    }).unwrap(), 0);
+    assert_eq!(prepared, [1]);
+    assert_eq!(pending, [1, 2]);
+    let mut drawn = Vec::new();
+    assert_eq!(admit_frame(Some(3), &mut pending, |frame| {
+        drawn.push(*frame);
+        Ok::<_, ()>(true)
+    }).unwrap(), 3);
+    assert_eq!(drawn, [1, 2, 3]);
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn chrome_requests_keep_a_fixed_first_boundary_and_only_the_latest_successor() {
+    let mut requests = ChromeRequests::default();
+    for revision in 1..=1000 { requests.request(chrome_request(revision), revision); }
+    assert!(requests.take_ready().is_none());
+    requests.considered(1);
+    assert_eq!(requests.take_ready().unwrap().revision, 1);
+    assert!(requests.take_ready().is_none());
+    requests.considered(1000);
+    assert_eq!(requests.take_ready().unwrap().revision, 1000);
+    assert!(requests.take_ready().is_none());
+}
+
+#[test]
+fn chrome_requests_coalesce_the_same_input_boundary_and_ignore_older_requests() {
+    let mut requests = ChromeRequests::default();
+    requests.request(chrome_request(7), 2);
+    requests.request(chrome_request(8), 2);
+    requests.request(chrome_request(4), 1);
+    requests.considered(2);
+    assert_eq!(requests.take_ready().unwrap().revision, 8);
+    assert!(requests.take_ready().is_none());
+}
+
+#[test]
+fn chrome_first_present_uses_the_exact_grant_before_newer_or_deferred_requests() {
+    let mut chrome = ChromeHandoff::default();
+    chrome.request(3, false);
+    assert!(!chrome.can_present());
+    chrome.ready();
+    assert!(chrome.grant(7));
+    assert!(!chrome.request(8, false));
+    assert!(!chrome.request(7, false));
+    assert!(!chrome.request(4, true));
+    assert_eq!(chrome.requested, 7);
+    assert!(chrome.should_hold());
+    assert_eq!(chrome.publish(), Some(7));
+    assert!(!chrome.can_present());
+    assert!(!chrome.release(7));
+    assert!(chrome.initial_applied());
+    assert!(chrome.request(8, true));
+    assert_eq!(chrome.publish(), Some(8));
+}
+
+#[test]
+fn chrome_initial_revision_zero_still_requires_a_synchronized_first_commit() {
+    let mut chrome = ChromeHandoff::default();
+    chrome.request(0, false);
+    assert!(!chrome.can_present());
+    chrome.ready();
+    assert!(!chrome.can_present());
+    assert!(chrome.grant(0));
+    assert!(chrome.should_hold());
+    assert_eq!(chrome.publish(), Some(0));
+    assert!(!chrome.can_present());
+    assert!(!chrome.release(0));
+    assert!(chrome.initial_applied());
+}
+
+#[test]
+fn chrome_status_distinguishes_startup_visibility_and_retirement() {
+    use crate::glass::ChromeState;
+    let status = ChromeStatus::new(9);
+    assert_eq!(status.state(), ChromeState::Preparing(9));
+    status.value.store(CHROME_READY, Ordering::Release);
+    assert_eq!(status.state(), ChromeState::Ready(9));
+    status.publish(23);
+    assert_eq!(status.state(), ChromeState::Visible(9, 23));
+    status.value.store(CHROME_RETIRED, Ordering::Release);
+    assert_eq!(status.state(), ChromeState::Retired(9));
+    assert_eq!(ChromeStatus::new(10).state(), ChromeState::Preparing(10));
+}
+
+#[test]
+fn chrome_requests_cannot_be_replaced_by_an_older_deferred_frame() {
+    let mut chrome = ChromeHandoff::default();
+    chrome.request(7, true);
+    chrome.request(4, false);
+    assert_eq!(chrome.requested, 7);
+    assert!(chrome.should_hold());
+}
+
+#[test]
+#[ignore = "hardware GPU, no window: workspace presenter startup and replacement"]
+fn workspace_presenter_prepares_chrome_before_first_panel_parameters() {
+    fn prepared(renderer: &mut WgpuRasterizer, kind: &str) {
+        for (format, color) in [
+            (wgpu::TextureFormat::Rgba8UnormSrgb, layer_render_wgpu::SdrSurfaceColor::Srgb),
+            (wgpu::TextureFormat::Rgba16Float, layer_render_wgpu::SdrSurfaceColor::WindowsScrgb),
+        ] {
+            let mut presenter = workspace_presenter(renderer, format, color).unwrap();
+            assert!(!presenter.chrome_ready(), "{kind}/{format:?}: cold chrome must prepare asynchronously");
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !presenter.prepare_chrome(renderer) {
+                assert!(std::time::Instant::now() < deadline, "{kind}/{format:?}: chrome preparation timed out");
+                renderer.device().poll(wgpu::PollType::Poll).unwrap();
+                renderer.poll_startup().unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(presenter.pipelines_ready(renderer) && presenter.chrome_ready());
+            presenter.set_backdrop(renderer, &[layer_render_wgpu::BackdropRegion::rounded(
+                [96., 24., 144., 160.], [18.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE,
+            )], Default::default(), false);
+            presenter.set_panel_surfaces(renderer, &[layer_render_wgpu::PanelSurface { opacity:1.,
+                sidebar: [54., 8., 36., 208.], sidebar_radii: [18.; 4], plane: 96.,
+                bridge_width: 6., direction: 1., scale: 1., color: [0.5, 0.5, 0.5, 1.],
+                anchors: vec![[54., 80., 36., 36.]],
+                groups: vec![layer_render_wgpu::PanelSurfaceGroup { opacity:1.,
+                    bounds: [96., 24., 144., 160.], radii: [18.; 4], tab_bar: [96., 24., 144., 30.],
+                    active_tab: [96., 24., 36., 30.], tab_clip: [96., 24., 144., 30.],
+                    color: [0.5, 0.5, 0.5, 1.], strip_color: [0.4, 0.4, 0.4, 1.],
+                }],
+            }]);
+            assert!(presenter.pipelines_ready(renderer) && presenter.chrome_ready(),
+                "{kind}/{format:?}: the first panel and backdrop reuse prepared pipelines and profiles");
+            assert!(presenter.prepare_chrome(renderer));
+        }
+    }
+    let reference = WgpuRasterizer::new_native_headless(Default::default()).expect("hardware GPU required");
+    assert_ne!(reference.adapter().get_info().device_type, wgpu::DeviceType::Cpu);
+    let mut renderer = WgpuRasterizer::from_wgpu_native_staged(reference.adapter().clone(),
+        reference.device().clone(), reference.queue().clone(), Default::default()).unwrap();
+    prepared(&mut renderer, "initial/HDR replacement");
+    let mut candidate = renderer.color_candidate_staged(layer_core::color::DocumentColor {
+        space: layer_core::color::RgbSpace::DisplayP3, ..Default::default()
+    }).unwrap();
+    prepared(&mut candidate, "color candidate");
+    drop(candidate);
+    drop(renderer);
+    drop(reference);
+    layer_render_wgpu::finish_shader_compiler_shutdown();
+}
+
+#[test]
+fn chrome_requests_coalesce_without_blocking_canvas_publication() {
+    let mut chrome = visible_chrome();
+    chrome.request(1, true);
+    assert_eq!(chrome.published, 0);
+    assert!(chrome.can_present());
+    assert!(chrome.should_hold());
+    chrome.request(2, true);
+    assert_eq!(chrome.published, 0, "an unacquired buffer cannot acknowledge either request");
+    assert_eq!(chrome.publish(), Some(2));
+    chrome.request(3, true);
+    chrome.request(4, true);
+    assert!(chrome.can_present());
+    assert_eq!(chrome.published, 2, "new requests must preserve the held buffer's revision");
+    assert!(!chrome.release(1));
+    assert!(chrome.can_present());
+    assert!(chrome.release(2), "release matches the held revision, not the latest request");
+    assert!(chrome.can_present());
+    assert_eq!(chrome.publish(), Some(4));
+    assert!(!chrome.release(2));
+    assert!(chrome.release(4));
+    assert_eq!(chrome.publish(), None);
+    assert!(chrome.can_present());
+}
+
+#[test]
+fn chrome_release_tracks_the_parent_without_blocking_canvas() {
+    let mut chrome = visible_chrome();
+    chrome.request(1, true);
+    assert_eq!(chrome.publish(), Some(1));
+    chrome.request(2, true);
+    assert!(chrome.can_present());
+    assert!(!chrome.release(0));
+    assert!(chrome.can_present());
+    assert!(chrome.release(1));
+    assert!(chrome.can_present());
+    assert_eq!(chrome.publish(), Some(2));
+}
+
+#[test]
+fn chrome_canvas_preserves_a_held_revision_until_the_parent_release() {
+    let mut chrome = visible_chrome();
+    chrome.request(1, true);
+    assert_eq!(chrome.publish(), Some(1));
+    assert_eq!(chrome.synchronized, Some(1));
+    assert!(chrome.can_present());
+    chrome.request(2, true);
+    assert!(!chrome.release_unheld());
+    assert!(chrome.should_hold());
+    assert_eq!(chrome.publish(), Some(2));
+    assert_eq!(chrome.synchronized, Some(2));
+    assert!(!chrome.release(1));
+    assert!(chrome.release(2));
+    assert!(chrome.can_present());
+}
+
+#[test]
+fn unheld_revisions_never_request_synchronization() {
+    let mut chrome = visible_chrome();
+    chrome.request(1, true);
+    assert_eq!(chrome.publish(), Some(1));
+    chrome.request(2, false);
+    assert!(chrome.release_unheld());
+    assert!(!chrome.should_hold());
+    assert_eq!(chrome.publish(), Some(2));
+    assert_eq!(chrome.synchronized, None);
+    assert!(!chrome.hold);
+}
+
+#[test]
+fn a_held_revision_publishes_only_once_while_synchronized() {
+    let mut chrome = visible_chrome();
+    chrome.request(7, true);
+    let mut presents = Vec::new();
+    let mut synchronizations = 0;
+    for _ in 0..3 {
+        if chrome.needs_publication() {
+            synchronizations += usize::from(chrome.should_hold());
+            presents.push(chrome.publish());
+        }
+    }
+    assert_eq!(presents, [Some(7)]);
+    assert_eq!(synchronizations, 1);
+    assert_eq!(chrome.synchronized, Some(7));
+    assert!(chrome.can_present());
+}
+
+#[test]
+fn held_chrome_successors_coalesce_without_blocking_canvas() {
+    for canvas in [false, true] {
+        let mut chrome = visible_chrome();
+        chrome.request(1, true);
+        assert_eq!(chrome.publish(), Some(1));
+        for revision in 2..=4 {
+            chrome.request(revision, true);
+            assert!(!chrome.needs_publication());
+            assert!(chrome.can_present());
+            assert_eq!(chrome.synchronized, Some(1));
+            assert_eq!(chrome.published, 1);
+        }
+        if canvas {
+            assert!(!chrome.release_unheld());
+            assert!(chrome.should_hold());
+        } else {
+            assert!(chrome.release(1));
+        }
+        assert!(chrome.can_present());
+        assert_eq!(chrome.needs_publication(), !canvas);
+        assert_eq!(chrome.publish(), Some(4));
+        assert_eq!(chrome.synchronized, Some(4));
+        assert!(!chrome.needs_publication());
+    }
+}
+
+#[test]
+fn a_worker_reply_wakes_the_canvas_that_waits_for_it() {
+    let status = Arc::new(ChromeStatus::new(0));
+    let (sender, replies) = mpsc::channel();
+    let mailbox = Replies { sender, wake: Arc::new(NoopWake), status: status.clone() };
+    let seen = status.wakes();
+    let mut waiting = std::pin::pin!(status.clone().wake_after(seen));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    mailbox.send(Reply::ThumbnailCancelled(3)).unwrap();
+    assert!(matches!(replies.try_recv(), Ok(Reply::ThumbnailCancelled(3))));
+    assert!(waiting.as_mut().poll(&mut context).is_ready(), "the reply wakes the waiting canvas");
+}
+
+#[test]
+fn switch_transition_failure_is_ready_before_its_wake() {
+    let transition = CanvasTransition::default();
+    let (commands, receiver) = mpsc::channel();
+    transition.listen(commands);
+    assert!(transition.take().is_none());
+    drop(TransitionReply(transition.clone(), None));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Wake)));
+    assert!(matches!(transition.take(), Some(None)));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn switch_transition_completion_before_attach_wakes_the_incoming_worker() {
+    let transition = CanvasTransition::default();
+    TransitionReply(transition.clone(), None).finish(None);
+    let (commands, receiver) = mpsc::channel();
+    transition.listen(commands);
+    assert!(matches!(receiver.try_recv(), Ok(Command::Wake)));
+    assert!(matches!(transition.take(), Some(None)));
+}
+
+#[test]
+fn switch_transition_forwards_an_unfinished_switch_without_waiting() {
+    let first = CanvasTransition::default();
+    let next = CanvasTransition::default();
+    let (commands, receiver) = mpsc::channel();
+    next.listen(commands);
+    let old_parent = Arc::new(ParentReleased::default());
+    let next_parent = Arc::new(ParentReleased::default());
+    first.state.lock().unwrap().forward = Some(TransitionReply(next.clone(), Some(ParentRelease(next_parent.clone()))));
+    assert!(first.take().is_none());
+    assert!(next.take().is_none());
+    assert!(!old_parent.done.load(Ordering::Acquire));
+    assert!(!next_parent.done.load(Ordering::Acquire));
+    drop(TransitionReply(first, Some(ParentRelease(old_parent.clone()))));
+    assert!(old_parent.done.load(Ordering::Acquire));
+    assert!(next_parent.done.load(Ordering::Acquire));
+    assert!(matches!(receiver.try_recv(), Ok(Command::Wake)));
+    assert!(matches!(next.take(), Some(None)));
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn switch_transition_receipt_does_not_wait_for_the_producer_lock() {
+    let transition = CanvasTransition::default();
+    let state = transition.state.lock().unwrap();
+    assert!(transition.take().is_none());
+    drop(state);
+    TransitionReply(transition.clone(), None).finish(None);
+    assert!(matches!(transition.take(), Some(None)));
+}
+
+#[test]
+fn resized_switch_invalidates_the_native_handoff_without_waiting_for_its_producer() {
+    let transition = CanvasTransition::new([2560, 1600]);
+    let state = transition.state.lock().unwrap();
+    transition.resize([2560, 1600]);
+    assert!(!transition.invalidated.load(Ordering::Acquire));
+    transition.resize([1100, 750]);
+    transition.resize([2560, 1600]);
+    assert!(transition.invalidated.load(Ordering::Acquire));
+    drop(state);
+    TransitionReply(transition.clone(), None).finish(None);
+    assert!(matches!(transition.take(), Some(None)));
+}
+
+#[test]
+fn switch_transition_parent_release_wakes_its_async_retirement() {
+    use std::{future::Future, task::{Context, Poll, Wake, Waker}};
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount { fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Release); } }
+    let released = Arc::new(ParentReleased::default());
+    let parent = ParentRelease(released.clone());
+    let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = Waker::from(wake.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut wait = Box::pin(released.wait());
+    assert_eq!(wait.as_mut().poll(&mut context), Poll::Pending);
+    drop(parent);
+    assert_eq!(wake.0.load(Ordering::Acquire), 1);
+    assert_eq!(wait.as_mut().poll(&mut context), Poll::Ready(()));
+}
+
+#[test]
+fn reused_child_initial_publication_commits_parent_without_geometry_change() {
+    let mut chrome = ChromeHandoff::default();
+    chrome.ready();
+    assert!(!chrome.needs_parent_commit(false));
+    assert!(chrome.grant(0));
+    assert!(chrome.should_hold());
+    assert!(chrome.needs_parent_commit(false));
+    assert_eq!(chrome.publish(), Some(0));
+    assert!(!chrome.needs_parent_commit(false));
+    assert!(chrome.initial_applied());
+    assert!(!chrome.needs_parent_commit(false));
+    assert!(chrome.needs_parent_commit(true));
+}
+
+#[test]
+fn launch_frame_requires_its_gpu_completion_and_parent_commit() {
+    for gpu_first in [false, true] {
+        let mut frame = LaunchFrame::default();
+        frame.request(Some(LaunchRequest::new(7, 3)));
+        assert!(frame.submit(Some(4), true).is_none());
+        assert!(frame.submit(Some(3), false).is_none());
+        let completion = frame.submit(Some(3), true).unwrap();
+        assert!(frame.take_presented().is_none());
+        if gpu_first { completion.gpu_completed(); } else { completion.parent_committed(); }
+        assert!(frame.take_presented().is_none());
+        if gpu_first { completion.parent_committed(); } else { completion.gpu_completed(); }
+        assert_eq!(frame.take_presented().map(|receipt| receipt.frame), Some(7));
+        assert!(frame.take_presented().is_none());
+    }
+}
+
+#[test]
+fn retired_launch_submission_cannot_complete_its_replacement() {
+    let mut frame = LaunchFrame::default();
+    let previous = LaunchRequest::new(7, 3);
+    frame.request(Some(previous.clone()));
+    frame.submit(Some(3), true).unwrap();
+    let current = LaunchRequest::new(2, 4);
+    frame.request(Some(current.clone()));
+    frame.submit(Some(4), true).unwrap();
+    previous.completion.gpu_completed();
+    previous.completion.parent_committed();
+    assert!(!current.matches(&previous));
+    assert!(frame.take_presented().is_none());
+    current.completion.parent_committed();
+    assert!(frame.take_presented().is_none());
+    current.completion.gpu_completed();
+    let receipt = frame.take_presented().unwrap();
+    assert_eq!(receipt.frame, 2);
+    assert!(current.matches(&receipt));
+    assert!(!previous.matches(&receipt));
+}
+
+#[test]
+fn cancelled_launch_ticket_needs_a_new_submission_even_when_its_digest_is_unchanged() {
+    let mut frame = LaunchFrame::default();
+    let previous = LaunchRequest::new(7, 3);
+    frame.request(Some(previous.clone()));
+    frame.submit(Some(3), true).unwrap();
+    frame.request(None);
+    previous.completion.gpu_completed();
+    previous.completion.parent_committed();
+    assert!(frame.take_presented().is_none());
+    let current = LaunchRequest::new(7, 3);
+    assert!(!current.matches(&previous));
+    frame.request(Some(current.clone()));
+    assert!(frame.take_presented().is_none());
+    frame.submit(Some(3), true).unwrap();
+    current.completion.gpu_completed();
+    assert!(frame.take_presented().is_none());
+    current.completion.parent_committed();
+    let receipt = frame.take_presented().unwrap();
+    assert!(current.matches(&receipt));
+    assert!(!previous.matches(&receipt));
+}
+
+#[test]
+fn launch_receipt_waits_for_the_new_view_even_when_its_frame_dependencies_are_cold() {
+    let request = LaunchRequest::new(7, 3);
+    let command = Command::LaunchFrame(Some(request.clone()));
+    let mut pending = VecDeque::new();
+    let mut view = 1;
+    assert_eq!(admit_frame(Some(2), &mut pending, |_| Ok::<_, ()>(false)).unwrap(), 0);
+    assert!(!command.ready_after_frames(!pending.is_empty()));
+    assert!(!pending.is_empty());
+    assert_eq!(view, 1);
+    let mut launch = LaunchFrame::default();
+    assert!(launch.submit(Some(3), true).is_none());
+    assert_eq!(admit_frame(None, &mut pending, |next| {
+        view = *next;
+        Ok::<_, ()>(true)
+    }).unwrap(), 1);
+    assert!(pending.is_empty());
+    assert!(command.ready_after_frames(!pending.is_empty()));
+    launch.request(Some(request));
+    let completion = launch.submit(Some(3), true).unwrap();
+    completion.gpu_completed();
+    completion.parent_committed();
+    assert_eq!(view, 2);
+    assert_eq!(launch.take_presented().unwrap().frame, 7);
+    assert!(Command::LaunchFrame(None).ready_after_frames(true));
+}
+
+#[test]
+fn shared_preparation_keeps_the_gpu_worker_frame_queued_without_submitting() {
+    #[derive(Default)]
+    struct PreparedRenderer { ready: bool, submissions: usize }
+    impl CanvasRenderer for PreparedRenderer {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        type Error = BackendError;
+        fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
+            if self.ready { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) } else { layer_render::SubmissionTurn::Held }
+        }
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &AssetId) {}
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            assert_eq!(packet.time_seconds, 7.);
+            assert!(!packet.restore_rasters.is_empty());
+            self.submissions += 1;
+            Ok(())
+        }
+    }
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    overlay_packet(&mut worker, &document).unwrap();
+    let mut frame = queued_frame(&commands);frame.time_seconds = 7.;
+    frame.restore_rasters = document.scene().targets().filter_map(|target|document.scene().raster(target).map(|root|(target, root.clone()))).collect();
+    let scene = frame.scene.clone();let mut renderer = PreparedRenderer::default();let mut pending = VecDeque::new();
+    let draw = |renderer: &mut PreparedRenderer, frame: &mut Box<Frame>| match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+        std::task::Poll::Pending => Ok(false),
+        std::task::Poll::Ready(result) => result.map(|_|true),
+    };
+    assert_eq!(admit_frame(Some(frame), &mut pending, |frame|draw(&mut renderer, frame)).unwrap(), 0);
+    assert_eq!(renderer.submissions, 0);assert_eq!(pending.len(), 1);
+    assert!(Arc::ptr_eq(&pending.front().unwrap().scene, &scene));
+    renderer.ready = true;
+    assert_eq!(admit_frame(None, &mut pending, |frame|draw(&mut renderer, frame)).unwrap(), 1);
+    assert_eq!(renderer.submissions, 1);assert!(pending.is_empty());
+}
+
+#[test]
+fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next() {
+    use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    #[derive(Default)]
+    struct Refusing { refuse: bool, contacts: Vec<layer_core::StrokeId>, drawn: layer_render::DrawnInk, refused: Option<layer_render::Refusal> }
+    impl CanvasRenderer for Refusing {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        type Error = BackendError;
+        fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
+        fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &AssetId) {}
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            if self.refuse && !packet.dabs.is_empty() { self.refused = Some(self.drawn.refusal(packet.operation())); return Err(MEMORY_REFUSED); }
+            self.drawn.record(packet);
+            for batch in packet.dab_batches.iter().filter(|batch| batch.dab_count != 0) {
+                if self.contacts.last() != Some(&batch.stroke_id) { self.contacts.push(batch.stroke_id); }
+            }
+            for (_, _, source) in packet.scene.artwork().paint.iter().filter(|(_, _, source)| packet.commit_rasters && source.raster.try_data().is_none()) {
+                source.raster.publish(Ok(Default::default())).unwrap();
+            }
+            Ok(())
+        }
+    }
+    for drew in [false, true] {
+        let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+        worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+        let (report, in_flight) = (worker.report.clone(), worker.in_flight.clone());
+        let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+        let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let (mut input, consumer) = input_queue(64);
+        let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
+        let pen = |sequence: u64, phase: PenPhase, x: f32| PenEvent { device_id: 1, sequence, timestamp_ns: sequence * 1_000_000, view_revision: 0,
+            surface_position: layer_core::Point { x, y: 12. }, pressure: 1., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY };
+        let (mut renderer, mut pending) = (Refusing::default(), VecDeque::new());
+        let draw = |renderer: &mut Refusing, pending: &mut VecDeque<Box<Frame>>| loop {
+            let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
+            let last = frame.is_none();
+            let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
+                match submit_frame(renderer, frame, &mut std::time::Instant::now(), &report) {
+                    std::task::Poll::Pending => Ok(false),
+                    std::task::Poll::Ready(result) => result.map(|_| true),
+                }
+            }).expect("a memory refusal leaves the worker running");
+            in_flight.fetch_sub(admitted, Ordering::AcqRel);
+            if last { break; }
+        };
+        input.push(pen(1, PenPhase::Down, 4.)).unwrap();input.push(pen(2, PenPhase::Up, 20.)).unwrap();
+        engine.render_frame().unwrap();draw(&mut renderer, &mut pending);
+        let (document, checkpoint) = (engine.document().clone(), engine.checkpoint());
+        assert!(engine.can_undo() && renderer.contacts.len() == 1, "the first contact commits");
+        input.push(pen(3, PenPhase::Down, 6.)).unwrap();
+        if drew { input.push(pen(4, PenPhase::Move, 12.)).unwrap(); }
+        engine.render_frame_at(1_000_000_000).unwrap();
+        if drew { draw(&mut renderer, &mut pending); }
+        input.push(if drew { pen(5, PenPhase::Up, 18.) } else { pen(4, PenPhase::Move, 12.) }).unwrap();engine.render_frame_at(1_016_000_000).unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 2 - usize::from(drew), "drew {drew}: the contact has a frame queued behind the one that will be refused");
+        for (sequence, phase, x) in [(5, PenPhase::Up, 18.), (6, PenPhase::Down, 8.), (7, PenPhase::Up, 24.)].into_iter().skip(usize::from(drew)) { input.push(pen(sequence, phase, x)).unwrap(); }
+        renderer.refuse = true;draw(&mut renderer, &mut pending);renderer.refuse = false;
+        assert_eq!((in_flight.load(Ordering::Acquire), pending.len(), renderer.contacts.len()), (0, 0, 1 + usize::from(drew)), "drew {drew}: the refused frame and the frame queued behind it are dropped undrawn");
+        let mut told = 0;
+        for frame in 2..12 {
+            let refusals = engine.metrics().stroke_memory_refusals;
+            engine.render_frame_at(frame * 1_000_000_000).unwrap();
+            told += usize::from(engine.metrics().stroke_memory_refusals != refusals);
+            draw(&mut renderer, &mut pending);
+        }
+        assert_eq!(told, 1, "drew {drew}: the UI thread is told of the refusal once");
+        assert!(!engine.has_pending_input() && !engine.has_active_stroke() && !engine.has_pending_document_edits(), "the refused contact's remaining samples are consumed");
+        assert_eq!(renderer.contacts.len(), 2 + usize::from(drew), "drew {drew}: the same renderer paints the next contact");
+        for _ in 0..=usize::from(drew) { assert!(engine.undo().unwrap(), "drew {drew}: a contact that drew before its refusal commits what it drew"); }
+        assert!(engine.document().artwork == document.artwork && engine.checkpoint() == checkpoint && !engine.backend().has_pending_submission(),
+            "drew {drew}: undoing returns to the drawing before the refused contact");
+    }
+}
+
+#[test]
+fn a_dropped_frame_fails_only_the_roots_no_earlier_frame_carries() {
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let landing = layer_core::raster::RasterRevision::pending();
+    document.apply(layer_core::Edit::SetRaster { target: document.working.target.unwrap(), revision: landing.clone() }).unwrap();
+    overlay_packet(&mut worker, &document).unwrap();
+    let carrier = queued_frame(&commands);
+    overlay_packet(&mut worker, &document).unwrap();
+    drop(queued_frame(&commands));
+    assert!(landing.try_data().is_none(), "a later frame cannot fail a root an earlier frame still carries");
+    drop(carrier);
+    assert!(landing.failed(), "the frame that carries the root resolves it when it is abandoned");
+}
+
+#[test]
+fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_the_refusal() {
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let target = document.working.target.unwrap();
+    let lifted = layer_core::raster::RasterRevision::pending();
+    document.apply(layer_core::Edit::SetRaster { target, revision: lifted.clone() }).unwrap();
+    let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
+    let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let carrier = queued_frame(&commands);
+    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, steps: false });
+    assert!(lifted.try_data().is_none(), "the queued stroke end still carries the root");
+    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }));
+    assert!(lifted.failed(), "the refused stroke's root has failed by the time the UI recovers from the refusal");
+    drop(carrier);
+}
+
+#[test]
+fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, PortableId};
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let refreshed = document.working.target.unwrap();
+    let source = document.artwork.paint.insert(PortableId::random(), PaintSource { color_mode: Default::default(), domain: document.composition().size,
+        base: None, raster: Default::default(), operations: Default::default() }).unwrap();
+    let occurrence = document.artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(source), "Ink")).unwrap();
+    document.artwork.stacks.get_mut(document.composition().result).unwrap().entries.insert(0, occurrence);
+    let working = document.working.clone();
+    document = layer_core::Document::from_artwork(document.artwork.clone()).unwrap();
+    document.working = working;
+    let stroked = SourceTarget::Paint(source);
+    let [refresh, lifted] = [layer_core::raster::RasterRevision::pending(), layer_core::raster::RasterRevision::pending()];
+    document.apply(layer_core::Edit::SetRaster { target: refreshed, revision: refresh.clone() }).unwrap();
+    document.apply(layer_core::Edit::SetRaster { target: stroked, revision: lifted.clone() }).unwrap();
+    let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
+    let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let carrier = queued_frame(&commands);
+    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, steps: false });
+    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }));
+    assert!(lifted.failed(), "the refused stroke's own root fails");
+    assert!(refresh.try_data().is_none(), "a refresh of another layer in the same packet keeps its own owner");
+    let mut carrier = carrier;
+    assert_eq!(carrier.refuse(&worker.report, layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }), std::task::Poll::Ready(false));
+    let mut carrier_roots = PendingRasters::default();
+    carrier_roots.0.append(&mut carrier.pending_rasters.0);
+    drop(carrier);
+    assert!(refresh.try_data().is_none(), "abandoning the refused carrier leaves the refresh to a later frame");
+    worker.submit(FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut later = queued_frame(&commands);
+    later.pending_rasters.take(&mut carrier_roots, later.scene.view());
+    assert!(later.pending_rasters.0.iter().any(|(raster, _)| *raster == refresh), "the next frame that captures the refresh carries it");
+    drop(later);
+    assert!(refresh.failed(), "the refresh fails with the frame that last carried it");
+}
+
+#[test]
+fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_stroke_keeps_what_it_drew() {
+    use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    #[derive(Default)]
+    struct Refusing { refuse: bool, drawn: Vec<(layer_core::StrokeId, u32)>, ink: layer_render::DrawnInk, refused: Option<layer_render::Refusal> }
+    impl CanvasRenderer for Refusing {
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        type Error = BackendError;
+        fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
+        fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refused.take() }
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &AssetId) {}
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            if self.refuse && !packet.dabs.is_empty() { self.refuse = false; self.refused = Some(self.ink.refusal(packet.operation())); return Err(MEMORY_REFUSED); }
+            self.ink.record(packet);
+            self.drawn.extend(packet.dab_batches.iter().filter(|batch| batch.dab_count != 0).map(|batch| (batch.stroke_id, batch.dab_count)));
+            for (_, _, source) in packet.scene.artwork().paint.iter().filter(|(_, _, source)| packet.commit_rasters && source.raster.try_data().is_none()) {
+                source.raster.publish(Ok(Default::default())).unwrap();
+            }
+            Ok(())
+        }
+    }
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    let (report, in_flight) = (worker.report.clone(), worker.in_flight.clone());
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let (mut input, consumer) = input_queue(64);
+    let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
+    let pen = |sequence: u64, phase: PenPhase, x: f32| PenEvent { device_id: 1, sequence, timestamp_ns: sequence * 1_000_000, view_revision: 0,
+        surface_position: layer_core::Point { x, y: 12. }, pressure: 1., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY };
+    let (mut renderer, mut pending) = (Refusing::default(), VecDeque::new());
+    let draw = |renderer: &mut Refusing, pending: &mut VecDeque<Box<Frame>>| loop {
+        let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
+        let last = frame.is_none();
+        let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
+            match submit_frame(renderer, frame, &mut std::time::Instant::now(), &report) {
+                std::task::Poll::Pending => Ok(false),
+                std::task::Poll::Ready(result) => result.map(|_| true),
+            }
+        }).expect("a memory refusal leaves the worker running");
+        in_flight.fetch_sub(admitted, Ordering::AcqRel);
+        if last { break; }
+    };
+    let dabs = |renderer: &Refusing, stroke: layer_core::StrokeId| renderer.drawn.iter().filter(|(id, _)| *id == stroke).map(|(_, count)| count).sum::<u32>();
+    input.push(pen(1, PenPhase::Down, 4.)).unwrap();input.push(pen(2, PenPhase::Up, 20.)).unwrap();
+    engine.render_frame().unwrap();draw(&mut renderer, &mut pending);
+    let checkpoint = engine.checkpoint();
+    input.push(pen(3, PenPhase::Down, 6.)).unwrap();input.push(pen(4, PenPhase::Move, 12.)).unwrap();
+    engine.render_frame_at(1_000_000_000).unwrap();draw(&mut renderer, &mut pending);
+    let refused = renderer.drawn.last().unwrap().0;
+    let drew = dabs(&renderer, refused);
+    for (sequence, phase, x) in [(5, PenPhase::Up, 18.), (6, PenPhase::Down, 8.), (7, PenPhase::Move, 16.)] { input.push(pen(sequence, phase, x)).unwrap(); }
+    engine.render_frame().unwrap();engine.render_frame().unwrap();
+    assert_eq!(in_flight.load(Ordering::Acquire), 2, "the refused contact's stroke end and the next contact's first dabs are both queued");
+    renderer.refuse = true;draw(&mut renderer, &mut pending);
+    assert!(!renderer.refuse, "the stroke end's frame is refused");
+    let next = renderer.drawn.last().map(|(id, _)| *id).filter(|id| *id != refused).expect("the next contact's queued dabs are drawn");
+    let queued = dabs(&renderer, next);
+    input.push(pen(8, PenPhase::Up, 24.)).unwrap();
+    let mut told = 0;
+    for frame in 2..10 {
+        let refusals = engine.metrics().stroke_memory_refusals;
+        engine.render_frame_at(frame * 1_000_000_000).unwrap();
+        told += usize::from(engine.metrics().stroke_memory_refusals != refusals);
+        draw(&mut renderer, &mut pending);
+    }
+    assert_eq!(told, 1, "the painter is told once");
+    assert!(!engine.has_pending_input() && !engine.has_active_stroke() && !engine.has_pending_document_edits(), "both contacts finish");
+    assert_eq!(dabs(&renderer, refused), drew, "the refused contact keeps exactly the dabs it drew");
+    assert!(dabs(&renderer, next) >= queued, "the next contact keeps every dab it queued");
+    assert!(engine.undo().unwrap() && engine.undo().unwrap() && engine.checkpoint() == checkpoint, "each contact is one history entry");
+}
+
+#[derive(Default)]
+struct TimedRenderer { ready: bool, readiness: Duration, work: Duration, submissions: usize }
+impl CanvasRenderer for TimedRenderer {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
+    type Error = BackendError;
+    fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
+        std::thread::sleep(self.readiness);
+        if self.ready { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) } else { layer_render::SubmissionTurn::Held }
+    }
+    fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+    fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+    fn release_asset(&mut self, _: &AssetId) {}
+    fn submit(&mut self, _: FramePacket<'_>) -> Result<(), Self::Error> {
+        std::thread::sleep(self.work);
+        self.submissions += 1;
+        Ok(())
+    }
+}
+fn timed_packet(document: &layer_core::Document) -> FramePacket<'_> {
+    FramePacket {
+        time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+        document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        composite_all: false, blend_space: Default::default(),
+    }
+}
+
+#[test]
+fn a_ready_frame_observes_its_submission_but_not_its_readiness() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut renderer = TimedRenderer { ready: true, readiness: Duration::from_millis(40), work: Duration::from_millis(5), ..Default::default() };
+    let mut draw_start = std::time::Instant::now();
+    assert_eq!(submit_ready_frame(&mut renderer, timed_packet(&document), None, &mut draw_start, &FrameReport::default()), std::task::Poll::Ready(Ok(None)));
+    let observed = draw_start.elapsed();
+    assert_eq!(renderer.submissions, 1);
+    assert!(observed >= Duration::from_millis(5) && observed < Duration::from_millis(40), "observed draw work {observed:?}");
+}
+
+#[test]
+fn a_pending_frame_submits_nothing_and_keeps_its_draw_start() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut renderer = TimedRenderer { readiness: Duration::from_millis(5), ..Default::default() };
+    let started = std::time::Instant::now();
+    let mut draw_start = started;
+    assert_eq!(submit_ready_frame(&mut renderer, timed_packet(&document), None, &mut draw_start, &FrameReport::default()), std::task::Poll::Pending);
+    assert_eq!(renderer.submissions, 0);
+    assert_eq!(draw_start, started);
+}
+
+
+fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
+    let extent = [1100, 700];
+    let mut document = layer_core::Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1],
+        layer_core::DocumentNames {paint:"First stroke".into(),paper:"Paper".into()});
+    let target = document.working.target.unwrap();
+    if pattern {
+        let SourceTarget::Paint(handle) = target else {unreachable!()};
+        document.artwork.paint.get_mut(handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+            layer_core::color::source::rgba8_source(extent, |x,y| [
+                if (x/5+y/7)%2==0 {40}else {220}, if (x/13+y/17)%2==0 {40}else {220},
+                if (x/2+y/3)%2==0 {40}else {220}, 255]).into()));
+    }
+    let view = if fit {ViewState {width_px:330,height_px:210,document_to_surface:[0.2976,0.,0.,0.2976,1.,1.]}}
+        else {ViewState {width_px:extent[0],height_px:extent[1],document_to_surface:[1.,0.,0.,1.,0.,0.]}};
+    let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
+    let in_flight=worker.in_flight.clone();
+    let mut next_frame=|reset| {
+        overlay_packet(&mut worker,&document).unwrap();
+        let mut frame=queued_frame(&commands);frame.extent=extent;frame.view=view;frame.reset=reset;frame.composite=reset;frame
+    };
+    let mut renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    renderer.resize_surface(view.width_px,view.height_px).unwrap();
+    let execute = |renderer:&mut WgpuRasterizer, frame:Box<Frame>| {
+        let deadline=std::time::Instant::now()+layer_core::raster::CAPTURE_TIMEOUT;
+        let mut frame=Some(frame);let mut pending=VecDeque::new();
+        loop {
+            renderer.poll_pending(view).unwrap();
+            let admitted=admit_frame(frame.take(),&mut pending,|frame| {
+                if !renderer.can_submit() {return Ok(false);}
+                match renderer.submit_when_ready(frame.packet(),frame.transform_preview.as_ref()) {
+                    std::task::Poll::Pending=>Ok(false),
+                    std::task::Poll::Ready(result)=>result.map(|_|true),
+                }
+            }).unwrap();
+            if admitted!=0 {in_flight.fetch_sub(admitted,Ordering::Release);}
+            renderer.wait_idle().unwrap();
+            if pending.is_empty() {return;}
+            assert!(std::time::Instant::now()<deadline,"GPU worker frame dependencies must become ready");
+            std::thread::yield_now();
+        }
+    };
+    execute(&mut renderer,next_frame(true));
+    let deadline=std::time::Instant::now()+layer_core::raster::CAPTURE_TIMEOUT;
+    while !renderer.settled() {
+        execute(&mut renderer,next_frame(false));
+        assert!(std::time::Instant::now()<deadline,"initial worker picture must settle");
+    }
+    let before=renderer.readback_srgb_rgba8().unwrap();
+    let dab=Dab {center:layer_core::Point {x:200.,y:300.},radii:[60.;2],rotation:[1.,0.],motion:[0.;2],
+        color_rgba_linear:[0.9,0.02,0.1,0.8],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.,0.,1.,0.],
+        previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
+    let style=layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
+    for kind in [layer_render::DabBatchKind::Preview,layer_render::DabBatchKind::Persistent] {
+        let mut frame=next_frame(false);frame.dabs=vec![dab];
+        frame.batches=vec![DabBatch {preview_end:None,stroke_id:layer_core::StrokeId(1),target,kind,
+            stroke_start:true,stroke_end:true,first_dab:0,dab_count:1,first_stroke_dab:0,style:style.clone(),damage:dab.bounds()}];
+        execute(&mut renderer,frame);
+    }
+    assert_ne!(renderer.readback_srgb_rgba8().unwrap(),before,"the admitted first stroke must change the worker's artwork");
+}
+
+#[test]
+fn gpu_worker_first_preview_stroke_blank_native() {first_preview_at_the_gpu_worker_boundary(false,false);}
+#[test]
+fn gpu_worker_first_preview_stroke_blank_fit() {first_preview_at_the_gpu_worker_boundary(false,true);}
+#[test]
+fn gpu_worker_first_preview_stroke_pattern_native() {first_preview_at_the_gpu_worker_boundary(true,false);}
+#[test]
+fn gpu_worker_first_preview_stroke_pattern_fit() {first_preview_at_the_gpu_worker_boundary(true,true);}
+
+#[test]
+fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
+    let report = worker.report.clone();
+    let in_flight = worker.in_flight.clone();
+    let mut session = layer_ui::UiSession::blank_localized(
+        worker,
+        [640, 480],
+        layer_ui::Platform::Gtk,
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )
+    .unwrap();
+    let drain = || {
+        let mut out = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if matches!(command, Command::Frame(..)) {
+                in_flight.fetch_sub(1, Ordering::Release);
+            }
+            out.push(command);
+        }
+        out
+    };
+    let _ = drain();
+    report.showing_drawing.store(true, Ordering::Release);
+    session.frame(1_000_000_000, 1_000_000_000).unwrap();
+    let _ = drain();
+
+    in_flight.store(FRAMES_IN_FLIGHT, Ordering::Release);
+    session.frame(1_050_000_000, 1_050_000_000).unwrap();
+    let backpressured = drain();
+    assert!(!backpressured.iter().any(|command| matches!(command, Command::Frame(..))));
+    assert!(backpressured.iter().any(|command| matches!(
+        command,
+        Command::CanvasTransition(fade) if fade.drawing.is_some_and(|a| (a - 8. / 27.).abs() < 1e-6)
+    )));
+    in_flight.store(0, Ordering::Release);
+
+    session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: 1_075_000_000,
+        view_revision: session.state().camera.revision,
+        surface_position: layer_core::Point { x: 320., y: 240. },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase: layer_engine::PenPhase::Down,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    session.frame(1_075_000_000, 1_075_000_000).unwrap();
+    let queued = drain();
+    let mut frames = Vec::new();
+    let mut transitions = Vec::new();
+    for command in queued {
+        match command {
+            Command::Frame(frame, _) => frames.push(frame),
+            Command::CanvasTransition(fade) => transitions.push(fade),
+            _ => {}
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    assert!(transitions.is_empty());
+    assert_eq!(
+        frames[0].canvas_transition,
+        layer_render::CanvasFade {
+            drawing: Some(0.125),
+            navigator: Some(1.),
+        }
+    );
+
+    let (mut nav_worker, nav_commands, _nav_chrome, _nav_reply) = channels(Default::default());
+    nav_worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
+    let nav_report = nav_worker.report.clone();
+    let nav_in_flight = nav_worker.in_flight.clone();
+    let mut nav_session = layer_ui::UiSession::blank_localized(
+        nav_worker,
+        [640, 480],
+        layer_ui::Platform::Gtk,
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )
+    .unwrap();
+    let drain_nav = || {
+        let mut out = Vec::new();
+        while let Ok(command) = nav_commands.try_recv() {
+            if matches!(command, Command::Frame(..)) {
+                nav_in_flight.fetch_sub(1, Ordering::Release);
+            }
+            out.push(command);
+        }
+        out
+    };
+    let _ = drain_nav();
+    nav_report.showing_drawing.store(true, Ordering::Release);
+    nav_session.frame(1_000_000_000, 1_000_000_000).unwrap();
+    let _ = drain_nav();
+    nav_session.frame(1_150_000_000, 1_150_000_000).unwrap();
+    let done = drain_nav();
+    assert!(done.iter().any(|command| matches!(
+        command,
+        Command::Frame(frame, _) if frame.canvas_transition.drawing.is_none()
+    )));
+    assert!(!done.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
+    nav_report.showing_navigator.store(true, Ordering::Release);
+    nav_session.frame(1_200_000_000, 1_200_000_000).unwrap();
+    let _ = drain_nav();
+    nav_session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: 1_275_000_000,
+        view_revision: nav_session.state().camera.revision,
+        surface_position: layer_core::Point { x: 360., y: 260. },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase: layer_engine::PenPhase::Down,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    nav_session.frame(1_275_000_000, 1_275_000_000).unwrap();
+    let nav_queued = drain_nav();
+    let nav_frames: Vec<_> = nav_queued
+        .iter()
+        .filter_map(|command| match command {
+            Command::Frame(frame, _) => Some(frame.canvas_transition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        nav_frames,
+        vec![layer_render::CanvasFade {
+            drawing: None,
+            navigator: Some(0.125),
+        }]
+    );
+    assert!(!nav_queued.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
+}

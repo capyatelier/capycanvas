@@ -142,35 +142,35 @@ mod tests {
             for radius in [15., 23.5, 0., 31.25] {
                 css.load_from_string(&format!("#window-corner-test:not(.maximized):not(.fullscreen):not(.tiled):not(.tiled-top):not(.tiled-right):not(.tiled-bottom):not(.tiled-left) {{ --window-radius: {radius}px; }}"));
                 pump(100);
-                assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, radius, "{scheme:?}");
+                assert_eq!(crate::wayland::geometry_of(&area).corner_radius, radius, "{scheme:?}");
                 for class in ["tiled", "tiled-top", "tiled-right", "tiled-bottom", "tiled-left"] {
                     window.add_css_class(class);
                     pump(40);
-                    assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 0., "{scheme:?}/{class}");
+                    assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 0., "{scheme:?}/{class}");
                     window.remove_css_class(class);
                     pump(40);
-                    assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, radius);
+                    assert_eq!(crate::wayland::geometry_of(&area).corner_radius, radius);
                 }
             }
             window.maximize();
             until(|| window.is_maximized(), "corner window maximized");
             pump(100);
-            assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 0.);
+            assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 0.);
             window.unmaximize();
             until(|| !window.is_maximized(), "corner window restored");
             pump(100);
-            assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 31.25);
+            assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 31.25);
             window.fullscreen();
             until(|| window.is_fullscreen(), "corner window fullscreen");
             pump(100);
-            assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 0.);
+            assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 0.);
             window.unfullscreen();
             until(|| !window.is_fullscreen(), "corner window leaves fullscreen");
             pump(100);
-            assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 31.25);
+            assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 31.25);
             css.load_from_string("#window-corner-test { border-radius: 21.5px; background: transparent; box-shadow: none; }");
             pump(100);
-            assert_eq!(crate::wayland::Geometry::of(&area).corner_radius, 21.5, "shadowless frame outline");
+            assert_eq!(crate::wayland::geometry_of(&area).corner_radius, 21.5, "shadowless frame outline");
         }
         gtk::style_context_remove_provider_for_display(&WidgetExt::display(&window), &css);
         window.destroy();

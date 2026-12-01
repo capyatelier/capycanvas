@@ -994,6 +994,24 @@ impl ViewportPresenter {
         self.pipelines_ready(renderer);
     }
 
+    pub fn set_backdrop_full_cache(&mut self, renderer: &WgpuRasterizer, full: bool) {
+        if !full && self.backdrop.is_none() {
+            return;
+        }
+        let backdrop = self.backdrop.get_or_insert_with(|| {
+            crate::backdrop_blur::BackdropBlur::from_recipes(
+                &renderer.device,
+                self.format,
+                self.recipes
+                    .backdrop
+                    .get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format)),
+            )
+        });
+        self.overlays_changed |= backdrop.full_cache() != full;
+        backdrop.set_full_cache(full);
+        self.pipelines_ready(renderer);
+    }
+
     pub fn inherit_backdrop(&mut self, renderer: &WgpuRasterizer, other: &Self) {
         if let Some(backdrop) = &other.backdrop {
             self.set_backdrop(renderer, backdrop.regions(), backdrop.style(), false);
@@ -1023,6 +1041,10 @@ impl ViewportPresenter {
 
     pub fn backdrop_frames(&self) -> [u64; 2] {
         self.backdrop.as_ref().map_or([0; 2], |b| b.frames())
+    }
+
+    pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine)> {
+        self.backdrop.as_ref().and_then(|b| b.cached())
     }
 
     pub fn damage_area_pixels(&self) -> u64 { self.presented_area }

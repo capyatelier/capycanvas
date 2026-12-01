@@ -52,32 +52,7 @@ pub struct BlurStyle {
     pub offset: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct GlassColor(pub [f32; 4]);
-
-impl GlassColor {
-    pub fn over(target: [f32; 3], under: [f32; 3], alpha: f32) -> Self {
-        let [r, g, b] = std::array::from_fn(|i| {
-            ((target[i] - (1. - alpha) * under[i]) / alpha).clamp(0., 1.)
-        });
-        Self([r, g, b, alpha])
-    }
-    pub fn composite(self, under: [f32; 3]) -> [f32; 3] {
-        let [r, g, b, a] = self.0;
-        let color = [r, g, b];
-        std::array::from_fn(|i| color[i] * a + under[i] * (1. - a))
-    }
-    pub fn matches(self, rgba: [f32; 4]) -> bool {
-        self.0.iter().zip(rgba).all(|(a, b)| (a - b).abs() < 1. / 512.)
-    }
-}
-
-impl std::fmt::Display for GlassColor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [r, g, b, a] = self.0;
-        write!(f, "rgba({:.3}, {:.3}, {:.3}, {a:.4})", r * 255., g * 255., b * 255.)
-    }
-}
+pub use layer_color::GlassColor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct GlassPalette {

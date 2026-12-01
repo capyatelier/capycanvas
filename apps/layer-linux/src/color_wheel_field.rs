@@ -1,6 +1,7 @@
 //! Native preview raster work: one in-flight job and one replaceable request.
 //! Color evaluation stays in the shared color model; GTK only installs textures.
 use super::*;
+use crate::display_color::ViewColorExt;
 use layer_core::color::RgbSpace;
 
 pub(super) struct FieldPath {

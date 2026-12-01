@@ -36,6 +36,11 @@ impl Drop for Hold {
 }
 
 pub(crate) fn hold(provider: Provider) -> Hold {
+    if provider == Provider::Color {
+        layer_linux_common::render_thread::set_color_provider_hook(Some(Arc::new(|| {
+            enter(Provider::Color);
+        })));
+    }
     let (entered, receiver) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let mut next = NEXT.lock().unwrap();

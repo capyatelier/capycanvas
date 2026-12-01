@@ -1,5 +1,5 @@
 //! Compact GTK layer list. Virtual rows render shared state and typed commands.
-use crate::{number_control::NumberControl, workspace::Workspace};
+use crate::{display_color::ViewColorExt, number_control::NumberControl, workspace::Workspace};
 use gtk::{gdk, gio, glib, prelude::*};
 use layer_render::CanvasRenderer;
 use layer_ui::{LayerAction as A, LayerState, NumericControl, UiAction, UiState};

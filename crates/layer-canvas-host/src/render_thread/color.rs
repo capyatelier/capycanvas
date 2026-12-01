@@ -3,6 +3,14 @@ use super::*;
 use layer_core::{BrushSnapshot, Document, color::DocumentColor};
 use std::time::Instant;
 
+#[cfg(any(test, feature = "test-support"))]
+static COLOR_PROVIDER_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_color_provider_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *COLOR_PROVIDER_HOOK.lock().unwrap() = hook;
+}
+
 pub(super) struct Request {
     id: u64,
     project: Document,
@@ -26,7 +34,7 @@ pub(super) struct Prepared {
 }
 
 impl RenderWorker {
-    pub(crate) fn prepare_color(
+    pub fn prepare_color(
         &mut self,
         project: Document,
         mut context: EvaluationContext,
@@ -65,7 +73,7 @@ impl RenderWorker {
         Ok(())
     }
 
-    pub(crate) fn poll_prepared_color(&mut self) -> Option<Result<(), String>> {
+    pub fn poll_prepared_color(&mut self) -> Option<Result<(), String>> {
         let pending = self.pending_color.as_mut()?;
         if pending.ready {
             return None;
@@ -87,7 +95,7 @@ impl RenderWorker {
 
     /// The acknowledgement follows candidate destruction, including when the
     /// prepare command is still running. Keep the document reserved until then.
-    pub(crate) fn discard_prepared_color(&mut self) -> Result<mpsc::Receiver<()>, String> {
+    pub fn discard_prepared_color(&mut self) -> Result<mpsc::Receiver<()>, String> {
         let (reply, receiver) = mpsc::channel();
         if let Some(pending) = self.pending_color.take() {
             pending.cancelled.store(true, Ordering::Release);
@@ -138,8 +146,8 @@ impl RenderWorker {
 
 impl Worker {
     pub(super) fn prepare_color(&mut self, request: Request, startup_busy: bool) {
-        #[cfg(test)]
-        crate::workspace::tests::providers::enter(crate::workspace::tests::providers::Provider::Color);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = COLOR_PROVIDER_HOOK.lock().unwrap().clone() { hook(); }
         let result = if startup_busy || self.prepared_color.is_some() {
             Err("The canvas renderer is still preparing another operation".into())
         } else {
@@ -248,6 +256,7 @@ impl Worker {
         self.renderer = candidate.renderer;
         self.overlays = None;
         self.presenter = candidate.presenter;
+        if let Ok(mut slot) = self.backdrop.lock() { *slot = None; }
         self.renderer.set_telemetry_enabled(telemetry);
         self.last_view = None;
         self.pending_present = false;
@@ -267,7 +276,7 @@ mod tests {
 
     #[test]
     fn color_adoption_rejects_paper_receipts_from_the_previous_renderer() {
-        let (mut renderer, _commands, _chrome, _reply) = RenderWorker::channels(Default::default());
+        let (mut renderer, _commands, _chrome, _reply) = RenderWorker::channels(Default::default(), Arc::new(crate::render_thread::tests::NoopWake));
         let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
         let paper = document.nearest_paper_binding(None).unwrap();
         renderer.set_paper_overlay(Some(layer_render::PaperOverlay { paper: paper.clone(), opacity: 0.5, moving: true }));

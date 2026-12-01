@@ -9,11 +9,23 @@ use layer_core::color::{
     rgb::{Matrix3, apply},
 };
 
-pub(super) use layer_core::color::oklab::{from_lab, to_lab};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ColorHueStop {
+    pub offset: f32,
+    pub color: [f32; 3],
+}
+
+pub fn okhsv_hue_parameters(space: RgbSpace, degrees: f32) -> [f32; 4] {
+    Hue::new_in(space, degrees).params()
+}
+
+pub use layer_core::color::oklab::{from_lab, to_lab};
 /// CSS OKLCH units: lightness percent, unscaled chroma, hue degrees.
 /// Neutrals retain the picker's hue instead of exposing matrix roundoff.
 /// https://www.w3.org/TR/css-color-4/#oklch
-pub(super) fn to_oklch_in(space: RgbSpace, rgb: [f32; 3], previous_hue: f32) -> [f32; 3] {
+pub fn to_oklch_in(space: RgbSpace, rgb: [f32; 3], previous_hue: f32) -> [f32; 3] {
     let [l, a, b] = Gamut::get(space).lab(rgb.map(|v| space.decode(v as f64)));
     let chroma = a.hypot(b);
     let (chroma, hue) = if chroma <= 0.000004 {
@@ -32,7 +44,7 @@ fn toe_inv(x: f64) -> f64 {
     (x * x + 0.206 * x) / ((1.206 / 1.03) * (x + 0.03))
 }
 /// Hue-only gamut terms are reused across the entire field raster.
-pub(super) struct Hue {
+pub struct Hue {
     gamut: &'static Gamut,
     a: f64,
     b: f64,
@@ -40,7 +52,7 @@ pub(super) struct Hue {
     t_max: f64,
 }
 impl Hue {
-    pub(super) fn new_in(space: RgbSpace, degrees: f32) -> Self {
+    pub fn new_in(space: RgbSpace, degrees: f32) -> Self {
         let angle = (degrees as f64).to_radians();
         Self::from_direction(Gamut::get(space), angle.cos(), angle.sin())
     }
@@ -56,8 +68,16 @@ impl Hue {
             t_max: l * s_max / (1. - l),
         }
     }
+    pub fn params(&self) -> [f32; 4] {
+        [
+            self.a as f32,
+            self.b as f32,
+            self.s_max as f32,
+            self.t_max as f32,
+        ]
+    }
     #[inline]
-    pub(super) fn linear_rgb(&self, saturation: f32, value: f32) -> [f64; 3] {
+    pub fn linear_rgb(&self, saturation: f32, value: f32) -> [f64; 3] {
         if value <= 0. {
             return [0.; 3];
         }
@@ -85,7 +105,7 @@ impl Hue {
         let factor = 1. / (toe_inv(lv).powi(3) * maximum);
         [lv, rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
     }
-    pub(super) fn rgb(&self, saturation: f32, value: f32) -> [f32; 3] {
+    pub fn rgb(&self, saturation: f32, value: f32) -> [f32; 3] {
         self.linear_rgb(saturation, value)
             .map(|v| self.gamut.space.encode(v).clamp(0., 1.) as f32)
     }
@@ -94,14 +114,14 @@ impl Hue {
 /// Raster-only, smoothly interpolated saturation curve and sRGB transfer table.
 /// Gamut normalization depends on hue/saturation, not value: evaluate that curve
 /// once per hue, then reuse it across pixels. Picking retains exact conversion.
-pub(super) struct RasterHue {
+pub struct RasterHue {
     curve: Vec<[f64; 4]>,
     transfer: &'static [f32],
     to_display: Option<Matrix3>,
     display: RgbSpace,
 }
 impl RasterHue {
-    pub(super) fn new_in(degrees: f32, space: RgbSpace, display: RgbSpace) -> Self {
+    pub fn new_in(degrees: f32, space: RgbSpace, display: RgbSpace) -> Self {
         let hue = Hue::new_in(space, degrees);
         static TRANSFERS: std::sync::LazyLock<[Vec<f32>; 4]> = std::sync::LazyLock::new(|| {
             RgbSpace::ALL.map(|space| {
@@ -117,7 +137,7 @@ impl RasterHue {
             display,
         }
     }
-    pub(super) fn rgb8(&self, saturation: f32, value: f32) -> [u8; 3] {
+    pub fn rgb8(&self, saturation: f32, value: f32) -> [u8; 3] {
         let position = saturation as f64 * 1024.;
         let i = (position as usize).min(1023);
         let t = position - i as f64;
@@ -147,10 +167,10 @@ impl RasterHue {
         [encode(rgb[0]), encode(rgb[1]), encode(rgb[2])]
     }
 }
-pub(super) fn to_rgb_in(space: RgbSpace, [h, s, v]: [f32; 3]) -> [f32; 3] {
+pub fn to_rgb_in(space: RgbSpace, [h, s, v]: [f32; 3]) -> [f32; 3] {
     Hue::new_in(space, h).rgb(s / 100., v / 100.)
 }
-pub(super) fn from_rgb_in(space: RgbSpace, rgb: [f32; 3], previous_hue: f32) -> [f32; 3] {
+pub fn from_rgb_in(space: RgbSpace, rgb: [f32; 3], previous_hue: f32) -> [f32; 3] {
     let gamut = Gamut::get(space);
     let [l, a, b] = gamut.lab(rgb.map(|v| space.decode(v as f64)));
     let c = a.hypot(b);
@@ -197,16 +217,15 @@ fn hue_preview_linear(hue: f32) -> [f64; 3] {
     let maximum = rgb.into_iter().fold(0., f64::max);
     rgb.map(|v| v / maximum)
 }
-pub(super) fn hue_preview(hue: f32) -> [f32; 3] {
+pub fn hue_preview(hue: f32) -> [f32; 3] {
     hue_preview_linear(hue).map(|v| RgbSpace::Srgb.encode(v) as f32)
 }
 
 /// Adaptive encoded-sRGB stops follow the smooth interior hue guide.
-pub(super) fn hue_stops() -> Vec<super::ColorHueStop> {
+pub fn hue_stops() -> Vec<ColorHueStop> {
     hue_stops_in(hue_preview)
 }
-pub(super) fn hue_stops_in(color: impl Fn(f32) -> [f32; 3]) -> Vec<super::ColorHueStop> {
-    use super::ColorHueStop;
+pub fn hue_stops_in(color: impl Fn(f32) -> [f32; 3]) -> Vec<ColorHueStop> {
     fn stop(hue: f32, color: &impl Fn(f32) -> [f32; 3]) -> ColorHueStop {
         ColorHueStop {
             offset: hue / 360.,
@@ -268,7 +287,7 @@ mod tests {
             return;
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "color::okhsv::tests::cold_raster_transfer_tables_leave_stack_for_their_caller", "--test-threads=1", "--nocapture"])
+            .args(["--exact", "okhsv::tests::cold_raster_transfer_tables_leave_stack_for_their_caller", "--test-threads=1", "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();

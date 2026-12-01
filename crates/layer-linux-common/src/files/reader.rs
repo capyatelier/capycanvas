@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-pub(super) fn cancellable_file(
+pub fn cancellable_file(
     path: &Path,
     cancelled: Arc<AtomicBool>,
 ) -> std::io::Result<Cancellable<File, impl Fn() -> bool>> {

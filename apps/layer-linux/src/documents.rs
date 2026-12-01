@@ -816,7 +816,7 @@ impl Documents {
         let mut candidate=GpuCanvas::with_project_localized(&w.area,Some((project,None)),w.localization(),settings)?;
         candidate.prepare_import(||!w.window.is_visible()||self.closing_window.get()).await?;
         if let Some(active)=w.gpu.borrow().as_ref() {candidate.session.inherit_restored_window_state(&active.session)?;}
-        candidate.session.renderer_mut().geometry=Some(crate::wayland::Geometry::of(&w.area));
+        candidate.session.renderer_mut().geometry=Some(crate::wayland::geometry_of(&w.area));
         candidate.session.restore_session(restored,recovery.recovered.get(),observed)?;
         let deadline=Instant::now()+Duration::from_secs(120);
         while !candidate.session.can_park_document() {

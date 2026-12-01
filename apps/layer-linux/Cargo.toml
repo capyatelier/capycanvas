@@ -24,7 +24,7 @@ path = "tests/photo_reader.rs"
 harness = false
 
 [features]
-release-identity = []
+release-identity = ["layer-linux-common/release-identity"]
 
 [dependencies]
 layer-core = { path = "../../crates/layer-core" }
@@ -35,6 +35,7 @@ layer-host = { path = "../../crates/layer-host" }
 layer-ui = { path = "../../crates/layer-ui" }
 layer-workspace = { path = "../../crates/layer-workspace", features = ["native"] }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
+layer-linux-common = { path = "../../crates/layer-linux-common" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_22"] }
 pango = { version = "0.22", features = ["v1_56"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
@@ -54,5 +55,6 @@ half = "2.7"
 serde = { version = "1", features = ["derive"] }
 layer-core = { path = "../../crates/layer-core", features = ["test-support"] }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu", features = ["test-support"] }
+layer-linux-common = { path = "../../crates/layer-linux-common", features = ["test-support"] }
 png = "0.17.16"
 rusqlite = "0.40.2"

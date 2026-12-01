@@ -36,6 +36,16 @@ fn native_window_resize_presentations() {
     let surface=w.window.surface().unwrap();let monitor=surface.display().monitor_at_surface(&surface).unwrap();
     let runtime=serde_json::json!({"ui_thread_id":unsafe { libc::gettid() },"display":surface.display().name().to_string(),"surface_scale":surface.scale(),"widget_scale":w.window.scale_factor(),"monitor_connector":monitor.connector().map(|s|s.to_string()),"monitor_description":monitor.description().map(|s|s.to_string()),"monitor_geometry":[monitor.geometry().x(),monitor.geometry().y(),monitor.geometry().width(),monitor.geometry().height()],"monitor_refresh_millihz":monitor.refresh_rate(),"canvas_view_color":format!("{:?}",w.view_color()),"GTK":[gtk::major_version(),gtk::minor_version(),gtk::micro_version()],"renderer":w.window.renderer().unwrap().type_().name(),"GTK_DEBUG":std::env::var("GTK_DEBUG").ok(),"GSK_DEBUG":std::env::var("GSK_DEBUG").ok()});
     let mut runtime = runtime;
+    let init_camera = ui_session(&w).state().camera.clone();
+    let init_wa = w.resolved().work_area;
+    runtime["camera"] = serde_json::json!({
+        "zoom": init_camera.zoom,
+        "translation": init_camera.translation,
+        "rotation": init_camera.rotation,
+        "viewport": init_camera.viewport,
+        "work_area": init_camera.work_area,
+    });
+    runtime["work_area_logical"] = serde_json::json!([init_wa.x, init_wa.y, init_wa.width, init_wa.height]);
     runtime["LD_PRELOAD"] = serde_json::json!(std::env::var("LD_PRELOAD").ok());
     runtime["GDK_DEBUG"] = serde_json::json!(std::env::var("GDK_DEBUG").ok());
     std::fs::write(output.join("runtime-metadata.json"),serde_json::to_vec_pretty(&runtime).unwrap()).unwrap();eprintln!("runtime: {runtime}");
@@ -98,6 +108,16 @@ fn native_window_resize_presentations() {
         let mut report = serde_json::json!({"paint_cpu_p50_ms":percentile(frames.borrow().iter().map(|(_,_,_,cpu,_)|*cpu).collect(),50),"paint_cpu_p95_ms":percentile(frames.borrow().iter().map(|(_,_,_,cpu,_)|*cpu).collect(),95),"paint_timing":"before/after GDK paint; elapsedwall andOSthreadCPU; changingwindowdimensionsonly","canvas_presentations":canvas_presents.len(),"canvas_full_contact_hz":canvas_presents.len() as f64*1e6/(end-begin) as f64,"acquire_configure_p50_ms":percentile(worker_cpu.iter().map(|row|row[1]).collect(),50),"acquire_configure_p95_ms":percentile(worker_cpu.iter().map(|row|row[1]).collect(),95),"owner_frame_handler_p95_ms":percentile(stats.frame_handler_cpu.clone(),95),"canvas_extent":ui_session(&w).engine().document().composition().size,"gtk_renderer":w.window.renderer().unwrap().type_().name(),"priming":repeat==0,"repeat":repeat,"theme":std::env::var("CAPY_NATIVE_TEST_THEME").unwrap(),"gtk_version":[gtk::major_version(),gtk::minor_version(),gtk::micro_version()],"begin_us":begin,"end_us":end,"contact_seconds":(end-begin) as f64/1e6,"input_moves":count,"changed_paint_frames":frames.borrow().len(),"changed_completed_presentations":times.len(),"moving_hz":if times.len()>1 {(times.len()-1) as f64*1e6/(times.last().unwrap()-times[0]) as f64} else {0.},"full_contact_hz":times.iter().filter(|t|**t>=begin && **t<=end).count() as f64*1e6/(end-begin) as f64,"onset_ms":times.first().map(|t|(*t-begin) as f64/1000.),"tail_ms":times.last().map(|t|(end-*t) as f64/1000.),"gap_p99_ms":percentile(gaps.clone(),99),"gap_max_ms":gaps.iter().copied().reduce(f64::max),"paint_p50_ms":percentile(frames.borrow().iter().map(|(_,_,p,_,_)|*p).collect(),50),"paint_p95_ms":percentile(frames.borrow().iter().map(|(_,_,p,_,_)|*p).collect(),95),"paint_p99_ms":percentile(frames.borrow().iter().map(|(_,_,p,_,_)|*p).collect(),99),"width_range":width_range,"height_range":height_range,"window_origin":origin,"initial_size":size,"surface_scale":w.window.scale_factor(),"gdk_surface_scale":w.window.surface().unwrap().scale(),"gpu_timestamps":std::env::var("LAYER_PACING_GPU_TIMESTAMPS").unwrap_or_default()});
         report["ui_user_cpu_ms"] = serde_json::json!(task_after[0] - task_before[0]);
         report["ui_system_cpu_ms"] = serde_json::json!(task_after[1] - task_before[1]);
+        let end_camera = ui_session(&w).state().camera.clone();
+        let end_wa = w.resolved().work_area;
+        report["camera"] = serde_json::json!({
+            "zoom": end_camera.zoom,
+            "translation": end_camera.translation,
+            "rotation": end_camera.rotation,
+            "viewport": end_camera.viewport,
+            "work_area": end_camera.work_area,
+        });
+        report["work_area_logical"] = serde_json::json!([end_wa.x, end_wa.y, end_wa.width, end_wa.height]);
         drop(stats);
         if std::env::var_os("LAYER_NATIVE_RESIZE_RESOURCE_ONLY").is_some(){for key in ["moving_hz","full_contact_hz","canvas_full_contact_hz","gap_p99_ms","gap_max_ms","onset_ms","tail_ms"]{report.as_object_mut().unwrap().remove(key);}report["measurement"]=serde_json::json!("resources-and-paint-time");}
         std::fs::write(output.join(format!("frames-{repeat}.json")),serde_json::to_vec_pretty(&raw).unwrap()).unwrap();

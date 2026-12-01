@@ -1,0 +1,3234 @@
+//! Bounded frame handoff and canvas GPU/WSI owner. No GTK calls on the worker.
+//! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
+use crate::{
+    frame_clock::FrameClock,
+    pacing::StrokeTarget,
+    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
+};
+use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
+use layer_render::{
+    BackendError, BrushSource, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
+    ReadbackImage, TipOutline, ViewState,
+};
+use layer_render_wgpu::{TargetRetention, ViewportPresenter, WgpuRasterizer};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+mod color;
+#[cfg(any(test, feature = "test-support"))]
+pub use color::set_color_provider_hook;
+#[cfg(test)]
+mod tests;
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+pub trait WakeHost: Send + Sync + 'static {
+    fn wake_canvas(&self);
+    fn chrome_ready(&self, owner: u64);
+    fn brush_stamp(&self, owner: u64);
+    fn request_parent_commit(&self);
+    fn schedule_local(&self, work: Box<dyn FnOnce() + Send>);
+}
+
+#[derive(Clone)]
+pub struct PublishedBackdrop {
+    pub texture: wgpu::Texture,
+    pub reprojection: layer_core::Affine,
+    pub extent: [u32; 2],
+    pub revision: u64,
+}
+
+fn wake_canvas(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
+    status.woken();
+    if status.accepting.load(Ordering::Acquire) { wake.wake_canvas(); }
+}
+struct Replies { sender: mpsc::Sender<Reply>, wake: Arc<dyn WakeHost>, status: Arc<ChromeStatus> }
+impl Replies {
+    fn send(&self, reply: Reply) -> Result<(), mpsc::SendError<Reply>> {
+        self.sender.send(reply)?;
+        wake_canvas(&self.wake, &self.status);
+        Ok(())
+    }
+}
+fn notify_chrome_ready(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
+    if status.accepting.load(Ordering::Acquire) { wake.chrome_ready(status.owner); }
+}
+fn notify_brush_stamp(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
+    if status.accepting.load(Ordering::Acquire) { wake.brush_stamp(status.owner); }
+}
+
+const CHROME_PREPARING: u64 = u64::MAX;
+const CHROME_READY: u64 = u64::MAX - 1;
+const CHROME_RETIRED: u64 = u64::MAX - 2;
+pub struct ChromeStatus {
+    owner: u64,
+    accepting: AtomicBool,
+    value: AtomicU64,
+    wakes: AtomicU64,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+impl ChromeStatus {
+    pub fn new(owner: u64) -> Self {
+        Self {owner,accepting:AtomicBool::new(true),value:AtomicU64::new(CHROME_PREPARING),wakes:AtomicU64::new(0),waker:Default::default()}
+    }
+    pub fn owner(&self) -> u64 { self.owner }
+    pub fn accepting(&self) -> bool { self.accepting.load(Ordering::Acquire) }
+    fn woken(&self) {
+        let waker = { let mut waker = self.waker.lock().unwrap(); self.wakes.fetch_add(1, Ordering::AcqRel); waker.take() };
+        if let Some(waker) = waker { waker.wake(); }
+    }
+    pub async fn wake_after(self: Arc<Self>, seen: u64) {
+        std::future::poll_fn(|context| {
+            let mut waker = self.waker.lock().unwrap();
+            if self.wakes.load(Ordering::Acquire) != seen { std::task::Poll::Ready(()) }
+            else { *waker = Some(context.waker().clone()); std::task::Poll::Pending }
+        }).await
+    }
+    pub fn wakes(&self) -> u64 { self.wakes.load(Ordering::Acquire) }
+    pub fn state(&self) -> crate::glass::ChromeState {
+        use crate::glass::ChromeState;
+        match self.value.load(Ordering::Acquire) {
+            CHROME_PREPARING => ChromeState::Preparing(self.owner),
+            CHROME_READY => ChromeState::Ready(self.owner),
+            CHROME_RETIRED => ChromeState::Retired(self.owner),
+            revision => ChromeState::Visible(self.owner, revision),
+        }
+    }
+    fn publish(&self, revision: u64) {
+        assert!(revision < CHROME_RETIRED);
+        self.value.store(revision, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum FirstChrome {
+    #[default]
+    Preparing,
+    Ready,
+    Granted,
+    Submitted,
+    Visible,
+}
+
+pub struct Readback(mpsc::Receiver<Result<ReadbackImage, String>>);
+impl Readback {
+    pub fn wait(self) -> Result<ReadbackImage, String> {
+        match self.0.recv_timeout(Duration::from_secs(30)) {
+            Ok(image) => image,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("GPU worker stopped".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("Canvas readback timed out".into()),
+        }
+    }
+    pub async fn received(self) -> Result<ReadbackImage, String> {
+        let slot = Arc::new(std::sync::Mutex::new((None::<Result<ReadbackImage, String>>, None::<std::task::Waker>)));
+        let worker = slot.clone();
+        std::thread::Builder::new().name("capy-readback".into()).spawn(move || {
+            let result = self.wait();
+            let waker = { let mut guard = worker.lock().unwrap(); guard.0 = Some(result); guard.1.take() };
+            if let Some(waker) = waker { waker.wake(); }
+        }).map_err(error)?;
+        std::future::poll_fn(|context| {
+            let mut guard = slot.lock().unwrap();
+            if let Some(result) = guard.0.take() { std::task::Poll::Ready(result) }
+            else { guard.1 = Some(context.waker().clone()); std::task::Poll::Pending }
+        }).await
+    }
+}
+
+const EIGHT_BIT_SURFACE: &str = "The Wayland canvas requires an 8-bit swapchain format";
+
+fn canvas_refusal(caps: &wgpu::SurfaceCapabilities) -> Option<String> {
+    if crate::display_color::ViewColor::sdr_surface(caps, false).is_none() {
+        Some(EIGHT_BIT_SURFACE.into())
+    } else if !caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+        Some("Wayland swapchain requires premultiplied alpha for rounded corners".into())
+    } else if !caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+        // FIFO barriers stalled the tested NVIDIA/Mutter child when GTK was
+        // idle. Never silently select that known-broken presentation mode.
+        Some("The Wayland canvas requires Vulkan mailbox presentation".into())
+    } else {
+        None
+    }
+}
+
+fn workspace_presenter(renderer: &WgpuRasterizer,format: wgpu::TextureFormat,color: layer_render_wgpu::SdrSurfaceColor) -> Result<ViewportPresenter,String> {
+    let mut presenter=ViewportPresenter::for_surface(renderer,format,color).map_err(error)?;
+    presenter.prepare_chrome(renderer);
+    Ok(presenter)
+}
+
+#[derive(Default)]
+struct ChromeHandoff {
+    requested: u64,
+    published: u64,
+    hold: bool,
+    synchronized: Option<u64>,
+    first: FirstChrome,
+}
+impl ChromeHandoff {
+    fn request(&mut self, revision: u64, hold: bool) -> bool {
+        if matches!(self.first, FirstChrome::Granted | FirstChrome::Submitted) || revision < self.requested { return false; }
+        self.hold = hold && (self.first != FirstChrome::Visible || revision != self.requested || self.hold);
+        self.requested = revision;
+        true
+    }
+    fn changed(&self) -> bool { self.requested != self.published }
+    fn needs_publication(&self) -> bool { self.synchronized.is_none() && (self.changed() || self.first == FirstChrome::Granted) }
+    fn ready(&mut self) { assert_eq!(self.first, FirstChrome::Preparing); self.first = FirstChrome::Ready; }
+    fn grant(&mut self, revision: u64) -> bool {
+        if self.first != FirstChrome::Ready { return false; }
+        assert!(revision >= self.requested);
+        self.requested = revision;
+        self.hold = true;
+        self.first = FirstChrome::Granted;
+        true
+    }
+    fn can_present(&self) -> bool {
+        matches!(self.first, FirstChrome::Granted | FirstChrome::Visible)
+    }
+    fn release_unheld(&mut self) -> bool {
+        if self.hold || self.first != FirstChrome::Visible { return false; }
+        self.synchronized.take().is_some()
+    }
+    fn should_hold(&self) -> bool { self.first == FirstChrome::Granted || self.changed() && self.hold }
+    fn needs_parent_commit(&self, moved: bool) -> bool { moved || self.first == FirstChrome::Granted }
+    fn publish(&mut self) -> Option<u64> {
+        assert!(self.can_present());
+        if !self.changed() && self.first == FirstChrome::Visible { return None; }
+        if self.should_hold() { self.synchronized = Some(self.requested); }
+        self.published = self.requested;
+        self.first = if self.first == FirstChrome::Granted { FirstChrome::Submitted } else { FirstChrome::Visible };
+        Some(self.published)
+    }
+    fn release(&mut self, revision: u64) -> bool {
+        if self.first == FirstChrome::Submitted { return false; }
+        if self.synchronized.is_some_and(|held| revision >= held) {
+            self.synchronized = None;
+            true
+        } else { false }
+    }
+    fn initial_applied(&mut self) -> bool {
+        if self.first != FirstChrome::Submitted { return false; }
+        self.first = FirstChrome::Visible;
+        self.release(self.published)
+    }
+}
+
+struct ChromePresentation {
+    revision: u64,
+    hold: bool,
+    surround: [f32; 4],
+    backdrops: Vec<layer_render_wgpu::BackdropRegion>,
+    panels: Vec<layer_render_wgpu::PanelSurface>,
+    style: layer_render_wgpu::BackdropBlurStyle,
+    backdrop_hold: bool,
+    backdrop_full_cache: bool,
+    overviews: Vec<layer_render_wgpu::OverviewPlacement>,
+}
+enum ChromeUpdate {
+    Current(ChromePresentation, u64),
+    Initial(ChromePresentation),
+}
+
+#[derive(Default)]
+struct ChromeRequests {
+    considered_input: u64,
+    first: Option<(u64, ChromePresentation)>,
+    latest: Option<(u64, ChromePresentation)>,
+}
+enum PreparationCommand<T> { Command(T), Ready, Wait, Closed }
+fn preparation_command<T>(receiver: &mpsc::Receiver<T>, ready: bool) -> PreparationCommand<T> {
+    match receiver.try_recv() {
+        Ok(command) => PreparationCommand::Command(command),
+        Err(mpsc::TryRecvError::Empty) if ready => PreparationCommand::Ready,
+        Err(mpsc::TryRecvError::Empty) => PreparationCommand::Wait,
+        Err(mpsc::TryRecvError::Disconnected) => PreparationCommand::Closed,
+    }
+}
+fn receive<T>(receiver: &mpsc::Receiver<T>, demand: FrameDemand) -> Result<T, mpsc::RecvTimeoutError> {
+    match demand {
+        FrameDemand::Animate | FrameDemand::Work => receiver.try_recv().map_err(|failure| match failure {
+            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+        }),
+        FrameDemand::WaitUntil(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
+        FrameDemand::Wait => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
+}
+struct PreparationSignal { commands:mpsc::Sender<Command>,queued:AtomicBool }
+impl PreparationSignal {
+    fn notify(&self) {
+        if !self.queued.swap(true,Ordering::AcqRel)
+            && self.commands.send(Command::PreparationReady).is_err() {self.queued.store(false,Ordering::Release);}
+    }
+}
+fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
+    draw_start: &mut std::time::Instant, report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
+    let checking = std::time::Instant::now();
+    let result = match renderer.submission_turn(packet, preview) {
+        layer_render::SubmissionTurn::Ready(ready) => { *draw_start += checking.elapsed(); renderer.submit_ready(ready, packet).map_err(|error| (None, error)) },
+        layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
+        layer_render::SubmissionTurn::Refused(refusal, error) => Err((Some(refusal), error)),
+    };
+    report.filter_skips.store(renderer.skipped_filter_previews(), Ordering::Release);
+    report.filter_refusals.store(renderer.refused_filter_bakes(), Ordering::Release);
+    std::task::Poll::Ready(match result {
+        Ok(()) => Ok(None),
+        Err((refusal, error)) if R::is_memory_refusal(&error) => Ok(Some(refusal.or_else(|| renderer.take_refused_stroke())
+            .unwrap_or(layer_render::Refusal { stroke: packet.operation(), drawn: 0 }))),
+        Err((_, error)) => Err(error),
+    })
+}
+fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, draw_start: &mut std::time::Instant, report: &FrameReport)
+    -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
+    loop {
+        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), draw_start, report) {
+            std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
+                std::task::Poll::Ready(true) => {},
+                std::task::Poll::Ready(false) => return std::task::Poll::Ready(Ok(Some(refusal))),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            },
+            submitted => return submitted,
+        }
+    }
+}
+fn admit_frame<T, E>(frame: Option<T>, pending: &mut VecDeque<T>, mut draw: impl FnMut(&mut T) -> Result<bool, E>) -> Result<usize, E> {
+    let mut admitted = 0;
+    while let Some(frame) = pending.front_mut() {
+        if !draw(frame)? { break; }
+        pending.pop_front();
+        admitted += 1;
+    }
+    if let Some(mut frame) = frame {
+        if pending.is_empty() && draw(&mut frame)? { admitted += 1; }
+        else { pending.push_back(frame); }
+    }
+    Ok(admitted)
+}
+impl ChromeRequests {
+    fn request(&mut self, chrome: ChromePresentation, after_input: u64) {
+        let newest = self.latest.as_ref().or(self.first.as_ref());
+        if newest.is_some_and(|(_, newest)| newest.revision > chrome.revision) { return; }
+        match &mut self.first {
+            None => self.first = Some((after_input, chrome)),
+            Some((after, current)) if *after == after_input => *current = chrome,
+            Some(_) => self.latest = Some((after_input, chrome)),
+        }
+    }
+    fn considered(&mut self, input: u64) { self.considered_input = self.considered_input.max(input); }
+    fn take_ready(&mut self) -> Option<ChromePresentation> {
+        if self.first.as_ref().is_none_or(|(after, _)| *after > self.considered_input) { return None; }
+        let (_, chrome) = self.first.take().unwrap();
+        self.first = self.latest.take();
+        Some(chrome)
+    }
+}
+
+fn input_frame_order(order: &mut u64, dabs: usize, terminal: bool) -> u64 {
+    if dabs == 0 && !terminal { return 0; }
+    *order += 1;
+    *order
+}
+
+#[derive(Default)]
+struct ContextSlot {
+    value: std::sync::OnceLock<Result<EvaluationContext, String>>,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+impl ContextSlot {
+    fn complete(&self, result: Result<EvaluationContext, String>) {
+        let waker = { let mut waker = self.waker.lock().unwrap(); let _ = self.value.set(result); waker.take() };
+        if let Some(waker) = waker { waker.wake(); }
+    }
+}
+
+#[derive(Clone)]
+pub struct ContextCapture(Arc<ContextSlot>);
+struct ContextRequest {value: Arc<ContextSlot>}
+impl Drop for ContextRequest {
+    fn drop(&mut self) { self.value.complete(Err("GPU worker stopped before capture".into())); }
+}
+impl ContextCapture {
+    fn context(&self) -> Result<EvaluationContext, String> { self.0.value.wait().clone() }
+    pub async fn resolve(self) -> Result<EvaluationContext, String> {
+        std::future::poll_fn(|context| {
+            let mut waker = self.0.waker.lock().unwrap();
+            if let Some(result) = self.0.value.get() { std::task::Poll::Ready(result.clone()) }
+            else { *waker = Some(context.waker().clone()); std::task::Poll::Pending }
+        }).await
+    }
+    pub fn install(&self, capture: &mut ArtworkCapture) -> Result<(), String> {
+        let mut context = self.context()?;
+        context.retain_effects(&capture.artwork);
+        let artwork = Arc::make_mut(&mut capture.artwork);
+        artwork.outputs.get_mut(artwork.default_output).ok_or("Captured output unavailable")?.context = context;
+        Ok(())
+    }
+}
+impl RenderWorker {
+    pub fn take_cancelled_thumbnail(&mut self) -> Option<u64> { self.cancelled_thumbnails.pop_front() }
+    pub fn capture_context(&self) -> Result<ContextCapture, String> {
+        if self.retirement.is_some() {
+            return Ok(ContextCapture(self.report.final_context.clone()));
+        }
+        let value = Arc::new(ContextSlot::default());
+        if self.failure.get().is_some() {
+            value.complete(Ok(self.evaluation_context()));
+        } else {
+            self.send(Command::CaptureContext(ContextRequest {value: value.clone()})).map_err(error)?;
+        }
+        Ok(ContextCapture(value))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Overlays {
+    selection: Option<layer_core::Selection>,
+    selection_overlay: Option<layer_render::SelectionOverlay>,
+    crop: Option<layer_render::CropOverlay>,
+    paper: Option<layer_render::PaperOverlay>,
+    paper_generation: u64,
+    vector_preview: Option<layer_render::VectorPreview>,
+    vector_motion: Option<layer_render::VectorMotion>,
+    clipping: [bool; 2],
+}
+
+struct Frame {
+    overlays: Arc<Overlays>,
+    time_seconds: f32,
+    view: ViewState,
+    extent: [u32; 2],
+    scene: Arc<SceneSnapshot>,
+    inspect_mask: Option<OccurrenceHandle>,
+    transform_preview: Option<layer_render::TransformPreview>,
+    fill_preview: Option<layer_render::FillPreview>,
+    fill_reveal: Option<layer_render::FillReveal>,
+    canvas_transition: layer_render::CanvasFade,
+    selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
+    dabs: Vec<Dab>,
+    batches: Vec<DabBatch>,
+    restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
+    reset: bool,
+    input_order: u64,
+    composite: bool,
+    commit_rasters: bool,
+    blend_space: layer_core::BlendSpace,
+    present: bool,
+    chrome: ChromePresentation,
+    stroke_target: Option<StrokeTarget>,
+    // Every queued producer must resolve its immutable roots, even on failure.
+    pending_rasters: PendingRasters,
+    memory_refusals: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    queued_ns: u64,
+}
+#[derive(Default)]
+struct PendingRasters(Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>);
+impl Drop for PendingRasters {
+    fn drop(&mut self) {
+        for (raster, _) in self.0.drain(..).filter(|(raster, _)| raster.try_data().is_none()) {
+            let _ = raster.fail(layer_core::raster::RasterFailure::Stopped("GPU worker stopped before raster capture".into()));
+        }
+    }
+}
+impl PendingRasters {
+    fn fail(&mut self, cause: &str, owned: impl Fn(layer_core::StrokeId) -> bool) {
+        for (raster, _) in self.0.extract_if(.., |(_, owner)| owned(*owner)).filter(|(raster, _)| raster.try_data().is_none()) {
+            let _ = raster.publish(Err(cause.into()));
+        }
+    }
+    fn take(&mut self, carried: &mut Self, scene: layer_core::SceneView<'_>) {
+        if carried.0.is_empty() { return; }
+        let pending = frame_rasters(scene);
+        self.0.extend(carried.0.extract_if(.., |(raster, _)| pending.iter().any(|(_, held)| held == raster)));
+    }
+}
+fn frame_rasters(scene: layer_core::SceneView<'_>) -> Vec<(SourceTarget, layer_core::raster::RasterRevision)> {
+    let outer = scene.targets().filter_map(|target| Some((target, scene.raster(target)?.clone())));
+    outer.chain(layer_render_wgpu::pending_rasters(scene)).filter(|(_, raster)| raster.try_data().is_none()).collect()
+}
+impl Frame {
+    fn withdraw_refused(&mut self, report: &FrameReport) -> bool {
+        let mut refusals = report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        refusals.retain(|refusal| refusal.number > self.memory_refusals);
+        let mut withdrew = false;
+        for refusal in refusals.iter_mut().filter(|refusal| refusal.stroke.0 != 0 || refusal.steps) {
+            withdrew |= layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
+            refusal.steps &= !self.commit_rasters;
+        }
+        let abandoned = withdrew && self.batches.is_empty();
+        if abandoned { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner.0 != 0 && refusals.iter().any(|refusal| refusal.stroke == owner)); }
+        abandoned
+    }
+    fn refuse(&mut self, report: &FrameReport, refusal: layer_render::Refusal) -> std::task::Poll<bool> {
+        let trimmed = layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
+        if !trimmed && refusal.drawn != 0 && !self.batches.is_empty() { return std::task::Poll::Pending; }
+        let retries = trimmed && !self.batches.is_empty();
+        if !retries { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner == refusal.stroke); }
+        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: !self.commit_rasters });
+        std::task::Poll::Ready(retries)
+    }
+    fn waits_for_raster(&self) -> bool {
+        self.scene.view().targets().any(|t| self.scene.view().raster(t).is_some_and(|r| r.try_data().is_none()))
+    }
+    fn packet(&self) -> FramePacket<'_> {
+        FramePacket {
+            commit_rasters: self.commit_rasters,
+            time_seconds: self.time_seconds,
+            view: self.view,
+            document_extent: self.extent,
+            scene: self.scene.view(),
+            inspect_mask: self.inspect_mask,
+            selection_overlays: Some(&self.selection_overlays),
+            dabs: &self.dabs,
+            dab_batches: &self.batches,
+            restore_rasters: &self.restore_rasters,
+            reset_layers: self.reset,
+            composite_all: self.composite,
+            blend_space: self.blend_space,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Presentation {
+    view: ViewState,
+    geometry: Geometry,
+    cursor: Vec<CursorSegment>,
+    picker: Option<layer_render::ColorPickerOverlay>,
+}
+impl Presentation {
+    fn matches(&self, view: ViewState, geometry: Geometry, cursor: &[CursorSegment], picker: Option<layer_render::ColorPickerOverlay>) -> bool {
+        self.view == view && self.geometry == geometry && self.cursor.as_slice() == cursor && self.picker == picker
+    }
+}
+fn presentation_needed(view: Option<ViewState>, changed: bool, scene: impl FnOnce(ViewState) -> bool) -> bool {
+    view.is_some_and(|view| changed || scene(view))
+}
+
+fn drop_transition_off_thread(native: NativeTransition) {
+    let _ = std::thread::Builder::new().name("capy-transition-drop".into()).spawn(move || drop(native));
+}
+
+#[derive(Clone, Default)]
+pub struct CanvasTransition {
+    state: Arc<std::sync::Mutex<TransitionState>>,
+    extent: [u32; 2],
+    invalidated: Arc<AtomicBool>,
+}
+#[derive(Default)]
+struct TransitionState {
+    ready: bool,
+    value: Option<NativeTransition>,
+    wake: Option<mpsc::Sender<Command>>,
+    forward: Option<TransitionReply>,
+}
+impl Drop for TransitionState {
+    fn drop(&mut self) {
+        if let Some(native) = self.value.take() { drop_transition_off_thread(native); }
+    }
+}
+enum WorkerSurface {
+    Surface(wgpu::Surface<'static>),
+    Offscreen {
+        format: wgpu::TextureFormat,
+        texture: Option<wgpu::Texture>,
+    },
+}
+
+enum AcquiredCanvasTarget {
+    Surface(wgpu::SurfaceTexture),
+    Offscreen(wgpu::Texture),
+}
+
+impl AcquiredCanvasTarget {
+    fn texture(&self) -> &wgpu::Texture {
+        match self {
+            Self::Surface(surface_texture) => &surface_texture.texture,
+            Self::Offscreen(texture) => texture,
+        }
+    }
+}
+
+struct NativeTransition {
+    extent: [u32; 2],
+    surface: WorkerSurface,
+    instance: wgpu::Instance,
+    child: Box<dyn CanvasSurface>,
+    held: Option<layer_render_wgpu::HeldCanvas>,
+    parents: Vec<ParentRelease>,
+}
+#[derive(Default)]
+struct ParentReleased {
+    done: AtomicBool,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+    on_release: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+impl ParentReleased {
+    #[cfg(test)]
+    async fn wait(&self) {
+        std::future::poll_fn(|context| {
+            let mut waker = self.waker.lock().unwrap();
+            if self.done.load(Ordering::Acquire) { std::task::Poll::Ready(()) }
+            else { *waker = Some(context.waker().clone()); std::task::Poll::Pending }
+        }).await
+    }
+}
+struct ParentRelease(Arc<ParentReleased>);
+impl Drop for ParentRelease {
+    fn drop(&mut self) {
+        let (waker, on_release) = {
+            let mut waker = self.0.waker.lock().unwrap();
+            let mut on_release = self.0.on_release.lock().unwrap();
+            self.0.done.store(true, Ordering::Release);
+            (waker.take(), on_release.take())
+        };
+        if let Some(waker) = waker { waker.wake(); }
+        if let Some(on_release) = on_release { on_release(); }
+    }
+}
+struct TransitionReply(CanvasTransition, Option<ParentRelease>);
+impl CanvasTransition {
+    pub fn new(extent: [u32; 2]) -> Self { Self { extent, ..Default::default() } }
+    fn resize(&self, extent: [u32; 2]) {
+        if extent == self.extent || self.invalidated.swap(true, Ordering::AcqRel) { return; }
+        let transition = self.clone();
+        let _ = std::thread::Builder::new().name("capy-transition-drop".into()).spawn(move || {
+            let native = transition.state.lock().unwrap().value.take();
+            drop(native);
+        });
+    }
+    fn listen(&self, commands: mpsc::Sender<Command>) {
+        let mut state = self.state.lock().unwrap();
+        if state.ready { let _ = commands.send(Command::Wake); }
+        else { state.wake = Some(commands); }
+    }
+    fn take(&self) -> Option<Option<NativeTransition>> {
+        let mut state = self.state.try_lock().ok()?;
+        state.ready.then(|| self.take_value(&mut state))
+    }
+    fn take_value(&self, state: &mut TransitionState) -> Option<NativeTransition> {
+        if self.invalidated.load(Ordering::Acquire) { None } else { state.value.take() }
+    }
+}
+impl TransitionReply {
+    fn finish(mut self, value: Option<NativeTransition>) { self.publish(value); }
+    fn publish(&mut self, mut value: Option<NativeTransition>) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.ready { return; }
+        if let Some(native) = &mut value && let Some(parent) = self.1.take() { native.parents.push(parent); }
+        if value.as_ref().is_some_and(|native| self.0.invalidated.load(Ordering::Acquire) || native.extent != self.0.extent) {
+            let native = value.take().unwrap();
+            drop_transition_off_thread(native);
+        }
+        state.ready = true;
+        let forward = state.forward.take();
+        if forward.is_none() { state.value = value; }
+        else { drop(state); forward.unwrap().finish(value); return; }
+        if let Some(wake) = state.wake.take() { let _ = wake.send(Command::Wake); }
+    }
+}
+impl Drop for TransitionReply {
+    fn drop(&mut self) { self.publish(None); }
+}
+
+enum Command {
+    LaunchFrame(Option<LaunchRequest>),
+    SeedContext(EvaluationContext),
+    CaptureContext(ContextRequest),
+    CanvasTransition(layer_render::CanvasFade),
+    Hidden(bool),
+    LocalTone(Option<Arc<layer_render_wgpu::local_tone::GpuToneGuide>>, mpsc::Sender<Result<(),String>>),
+    Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, mpsc::Sender<Result<(), String>>),
+    Screen(u64, f32, Option<layer_render_wgpu::ScreenCheck>),
+    HdrView(Option<layer_core::color::hdr::SdrRendition>, bool),
+    PrepareColor(Box<color::Request>),
+    AdoptColor(u64),
+    DiscardColor(u64, mpsc::Sender<()>),
+    MovingLayer(Option<OccurrenceHandle>),
+    MovingPixels(Option<(SourceTarget, layer_core::Selection)>),
+    Retouch(Option<layer_render::RetouchPreparation>),
+    Liquify(Option<SourceTarget>),
+    EndWash(SourceTarget, layer_core::raster::RasterIdentity),
+    DisplayRate(u32),
+    Regions(Option<layer_render::RegionPreparation>),
+    RetireStrokeSources,
+    Startup(
+        u64,
+        Box<(layer_core::Document, layer_core::BrushSnapshot, bool)>,
+    ),
+    FinishStartupCatalog,
+    PrepareContext(Box<(layer_core::Document, layer_core::BrushSnapshot, layer_render::PreparationContext)>),
+    SelectionPaint(u64, layer_render::SelectionPaint),
+    CancelSelectionPaint(u64),
+    QuickMaskThumbnail(Option<layer_core::Selection>),
+    Region(u64, layer_render::RegionTask),
+    CancelRegion(u64),
+    EffectValidation(layer_render::EffectValidationRequest),
+    Telemetry(bool),
+    Thumbnail(u64, layer_render::ThumbnailTarget),
+    BrushStamp(u64, layer_render::BrushStampRequest),
+    Analysis(layer_core::ArtworkQuery, mpsc::Sender<Result<layer_render_wgpu::effect_analysis::Job, String>>),
+    AcceptAnalysis(layer_render_wgpu::effect_analysis::Candidate),
+    RetainAnalyses(Vec<OccurrenceHandle>),
+    Snapshot(layer_render::SnapshotRequest, mpsc::Sender<Result<layer_render_wgpu::snapshot::SnapshotJob, String>>),
+    ColorSample(layer_render::ColorSampleRequest),
+    FilterPreviews(u64, layer_render::FilterPreviewRequest),
+    CancelFilterPreviews(u64),
+    Frame(Box<Frame>, Option<Presentation>),
+    Wake,
+    PreparationReady,
+    Present(Option<Presentation>),
+    ReleaseChrome(u64),
+    Asset(AssetId, layer_core::ProjectAsset),
+    Release(AssetId),
+    #[cfg(any(test, feature = "test-support"))]
+    DocumentPixels(u64, mpsc::Sender<Result<ReadbackImage, String>>),
+    Capture(crate::display_color::ViewColor, mpsc::Sender<Result<ReadbackImage, String>>),
+    Stop,
+    Park(TransitionReply),
+    #[cfg(any(test, feature = "test-support"))]
+    FailNextFrame,
+    #[cfg(any(test, feature = "test-support"))]
+    PendingDependency(mpsc::Sender<(usize, bool)>),
+}
+impl Command {
+    fn ready_after_frames(&self, pending: bool) -> bool { !pending || !matches!(self, Self::LaunchFrame(Some(_))) }
+    fn take_presentation(&mut self) -> Option<Presentation> {
+        match self {
+            Self::Frame(_, presentation) | Self::Present(presentation) => presentation.take(),
+            _ => None,
+        }
+    }
+}
+#[derive(Default)]
+struct FrameReport {
+    fill_preview:std::sync::RwLock<Option<(u64,u64)>>,
+    context: std::sync::RwLock<EvaluationContext>,
+    final_context: Arc<ContextSlot>,
+    pending_work: AtomicBool,
+    retouch_miss: std::sync::atomic::AtomicU64,
+    memory_refusals: std::sync::atomic::AtomicU64,
+    refusals: std::sync::Mutex<Vec<Refusal>>,
+    filter_skips: std::sync::atomic::AtomicU64,
+    filter_refusals: std::sync::atomic::AtomicU64,
+    paper_drawn: std::sync::atomic::AtomicU64,
+    showing_drawing: AtomicBool,
+    showing_navigator: AtomicBool,
+    wet: std::sync::Mutex<layer_render::WetStatus>,
+}
+#[derive(Clone, Copy)]
+struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, steps: bool }
+impl FrameReport {
+    fn refuse(&self, refusal: Refusal) {
+        let mut refusals = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let number = self.memory_refusals.load(Ordering::Acquire) + 1;
+        refusals.push(Refusal { number, ..refusal });
+        self.memory_refusals.store(number, Ordering::Release);
+    }
+}
+enum Reply {
+    LaunchPresented(LaunchRequest),
+    ColorAdopted(u64, HashMap<AssetId, BrushSource>, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
+    Initialized(crate::display_color::ViewColor, layer_render_wgpu::snapshot::SnapshotGpu, Option<layer_render_wgpu::ShaderActivity>),
+    Startup(
+        u64,
+        layer_render_wgpu::StartupProgress,
+        HashMap<AssetId, BrushSource>,
+    ),
+    Region(u64, Result<layer_render::RegionOutput, String>),
+    SelectionPaintAck(u64, Result<bool, String>),
+    SelectionPaint(u64, Result<layer_render::SelectionPaintResult, String>),
+    EffectValidation(layer_render::EffectValidationResult),
+    Thumbnail(ReadbackImage),
+    BrushStamp(Result<ReadbackImage, String>),
+    ThumbnailCancelled(u64),
+    ColorSample(Result<layer_render::ColorSample, String>),
+    FilterPreviews(u64, Result<layer_render::FilterPreviewImage, String>),
+    DisplayHeadroom(f32, Option<layer_render_wgpu::SdrSurfaceColor>),
+    Screen(layer_color::screen::ScreenColor),
+    ScreenClipped(u64, Option<bool>),
+    Error(String),
+}
+
+const FRAMES_IN_FLIGHT: usize = 2;
+const MEMORY_REFUSED: BackendError = BackendError("Not enough memory to finish this edit");
+pub const SCREEN_CHECK_DELAY: Duration = Duration::from_millis(250);
+
+#[cfg(any(test, feature = "test-support"))]
+static NEXT_STARTUP_PAUSE: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn pause_next_startup() -> Arc<AtomicBool> {
+    let pause = Arc::new(AtomicBool::new(true));
+    *NEXT_STARTUP_PAUSE.lock().unwrap() = Some(pause.clone());
+    pause
+}
+
+enum WorkerJob<T> { Preparing(mpsc::Receiver<Result<T, String>>), Running(T) }
+impl<T> WorkerJob<T> {
+    fn ready(&mut self) -> Result<Option<&mut T>, BackendError> {
+        if let Self::Preparing(receiver) = self {
+            match receiver.try_recv() {
+                Ok(Ok(job)) => *self = Self::Running(job),
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                _ => return Err(BackendError("Could not start the operation")),
+            }
+        }
+        let Self::Running(job) = self else { unreachable!() }; Ok(Some(job))
+    }
+}
+/// Two in-flight paint frames, including the frame being presented. GTK never
+/// waits on a worker lock, Vulkan acquire, or a GPU completion fence.
+pub struct RenderWorker {
+    parent: Option<Box<dyn std::any::Any>>,
+    wake: Arc<dyn WakeHost>,
+    backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    transition: Option<CanvasTransition>,
+    retirement: Option<crate::retirement::Retirement>,
+    overlays: Arc<Overlays>,
+    snapshot_job: Option<WorkerJob<layer_render_wgpu::snapshot::SnapshotJob>>,
+    analysis_job: Option<WorkerJob<layer_render_wgpu::effect_analysis::Job>>,
+    analysis_candidate: Option<layer_render_wgpu::effect_analysis::Candidate>,
+    shader_activity: Option<layer_render_wgpu::ShaderActivity>,
+    #[cfg(any(test, feature = "test-support"))]
+    startup_pause: Option<Arc<AtomicBool>>,
+    pub proof_owner: u64,
+    hdr_view: Option<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
+    transform_preview: Option<layer_render::TransformPreview>,
+    fill_preview: Option<layer_render::FillPreview>,
+    fill_reveal: Option<layer_render::FillReveal>,
+    canvas_transition: layer_render::CanvasFade,
+    canvas_transition_dirty: bool,
+    moving_layer: Option<OccurrenceHandle>,
+    moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
+    initialized: bool,
+    pub display_headroom: f32,
+    pub display_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
+    pub screen_color: layer_color::screen::ScreenColor,
+    pub screen_clipped: Option<bool>,
+    screen: Option<(f32, Option<layer_render_wgpu::ScreenCheck>)>,
+    screen_generation: u64,
+    snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
+    pub view_color: crate::display_color::ViewColor,
+    first_frame_sent: bool,
+    launch_requested: Option<LaunchRequest>,
+    launch_presented: Vec<LaunchRequest>,
+    context_seed: EvaluationContext,
+    selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
+    settling_roots: Vec<layer_core::raster::RasterRevision>,
+    guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
+    settling_view: Option<Presentation>,
+    memory_refusals: u64,
+    pub startup: layer_render_wgpu::StartupProgress,
+    startup_generation: u64,
+    startup_key: Option<(layer_render_wgpu::ShaderDocument, layer_render_wgpu::ShaderBrushKey, bool)>,
+    region: Option<Result<layer_render::RegionOutput, String>>,
+    region_pending: bool,
+    region_generation: u64,
+    selection_generation: u64,
+    selection_update_pending: bool,
+    selection_ack: Option<Result<bool, String>>,
+    selection_paint: Option<Result<layer_render::SelectionPaintResult, String>>,
+    quick_thumbnail: Option<layer_core::Selection>,
+    pub clock: Arc<FrameClock>,
+    telemetry: Arc<std::sync::Mutex<layer_render::RendererTelemetry>>,
+    telemetry_enabled: bool,
+    commands: mpsc::Sender<Command>,
+    chrome_updates: mpsc::Sender<ChromeUpdate>,
+    chrome_sent: Option<(u64, bool)>,
+    input_order: u64,
+    replies: mpsc::Receiver<Reply>,
+    failure: Arc<std::sync::OnceLock<String>>,
+    in_flight: Arc<AtomicUsize>,
+    hidden: bool,
+    report: Arc<FrameReport>,
+    retouch: Option<layer_render::RetouchPreparation>,
+    liquify: Option<SourceTarget>,
+    regions:Option<layer_render::RegionPreparation>,
+    thread: Option<JoinHandle<()>>,
+    color: layer_core::color::DocumentColor,
+    next_color_request: u64,
+    pending_color: Option<color::Pending>,
+    awaiting_color_adoption: Option<u64>,
+    brush_sources: HashMap<AssetId, BrushSource>,
+    thumbnails: VecDeque<ReadbackImage>,
+    brush_stamps: VecDeque<Result<ReadbackImage, String>>,
+    cancelled_thumbnails: VecDeque<u64>,
+    color_sample: Option<Result<layer_render::ColorSample, String>>,
+    color_sample_pending: bool,
+    filter_previews: VecDeque<Result<layer_render::FilterPreviewImage, String>>,
+    filter_previews_pending: bool,
+    filter_preview_generation: u64,
+    effect_validation_pending: bool,
+    effect_validation: Option<layer_render::EffectValidationResult>,
+    pub geometry: Option<Geometry>,
+    pub present_frames: bool,
+    pub surround: [f32; 4],
+    pub picker: Option<layer_render::ColorPickerOverlay>,
+    pub cursor: Vec<CursorSegment>,
+    pub overviews: Vec<layer_render_wgpu::OverviewPlacement>,
+    pub backdrops: Vec<layer_render_wgpu::BackdropRegion>,
+    pub panel_surfaces: Vec<layer_render_wgpu::PanelSurface>,
+    pub backdrop_style: layer_render_wgpu::BackdropBlurStyle,
+    pub backdrop_hold: bool,
+    pub backdrop_full_cache: bool,
+    pub chrome: u64,
+    pub chrome_hold: bool,
+    presented_chrome: Arc<ChromeStatus>,
+    pub stroke_target: Option<StrokeTarget>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
+}
+impl RenderWorker {
+    pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
+    pub fn backdrop_handle(&self) -> Arc<std::sync::Mutex<Option<PublishedBackdrop>>> { self.backdrop.clone() }
+    fn chrome_presentation(&self) -> ChromePresentation {
+        ChromePresentation {revision:self.chrome,hold:self.chrome_hold,surround:self.surround,
+            backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
+            style:self.backdrop_style,backdrop_hold:self.backdrop_hold,backdrop_full_cache:self.backdrop_full_cache,overviews:self.overviews.clone()}
+    }
+    pub fn resize_transition(&self, extent: [u32; 2]) {
+        if let Some(transition) = &self.transition { transition.resize(extent); }
+    }
+    pub fn invalidate_launch_frame(&mut self, frame: Option<u64>) -> Result<bool, String> {
+        if self.launch_requested.as_ref().map(|request| request.frame) != frame {
+            self.request_launch_frame(None, 0)?;
+        }
+        Ok(frame.is_some() && self.launch_requested.is_none())
+    }
+    pub fn request_launch_frame(&mut self, frame: Option<u64>, owner: u64) -> Result<(), String> {
+        if self.launch_requested.as_ref().map(|request| request.frame) != frame {
+            let request = frame.map(|frame| LaunchRequest::new(frame, owner));
+            self.send(Command::LaunchFrame(request.clone())).map_err(error)?;
+            self.launch_requested = request;
+        }
+        Ok(())
+    }
+    pub fn take_launch_presented(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.launch_presented).into_iter()
+            .filter(|receipt| self.launch_requested.as_ref().is_some_and(|current| current.matches(receipt)))
+            .map(|receipt| receipt.frame).collect()
+    }
+    pub fn present_chrome(&mut self) -> Result<(), BackendError> {
+        if self.chrome_sent != Some((self.chrome, self.chrome_hold)) {
+            self.chrome_updates.send(ChromeUpdate::Current(self.chrome_presentation(), self.input_order))
+                .map_err(|_| BackendError("GPU worker stopped"))?;
+            self.chrome_sent = Some((self.chrome, self.chrome_hold));
+            self.send(Command::Wake)?;
+        }
+        Ok(())
+    }
+    pub fn start_chrome(&mut self, revision: u64) -> Result<(), String> {
+        assert_eq!(revision, self.chrome);
+        self.chrome_updates.send(ChromeUpdate::Initial(self.chrome_presentation())).map_err(error)?;
+        self.chrome_sent = Some((revision, self.chrome_hold));
+        self.send(Command::Wake).map_err(error)
+    }
+    pub fn chrome_status(&self) -> &Arc<ChromeStatus> { &self.presented_chrome }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_dependency(&self) -> Result<mpsc::Receiver<(usize, bool)>, BackendError> {
+        let (sender, receiver) = mpsc::channel();
+        self.send(Command::PendingDependency(sender))?;
+        Ok(receiver)
+    }
+    pub fn set_hidden(&mut self, hidden: bool) {
+        if self.hidden != hidden && self.send(Command::Hidden(hidden)).is_ok() { self.hidden = hidden; }
+    }
+    pub fn release_chrome(&self, revision: u64) -> impl FnOnce() + 'static {
+        let commands = self.commands.clone();
+        move || { let _ = commands.send(Command::ReleaseChrome(revision)); }
+    }
+    pub fn set_local_tone(
+        &self,
+        guide: Option<Arc<layer_render_wgpu::local_tone::GpuToneGuide>>,
+    ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::LocalTone(guide, tx)).map_err(error)?;
+        Ok(rx)
+    }
+
+    pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>, preview_sdr: bool) -> Result<(), String> {
+        if self.hdr_view != Some((rendition, preview_sdr)) {
+            self.send(Command::HdrView(rendition, preview_sdr)).map_err(error)?;
+            self.hdr_view = Some((rendition, preview_sdr));
+        }
+        Ok(())
+    }
+
+    pub fn set_screen(&mut self, headroom: f32, check: Option<layer_render_wgpu::ScreenCheck>) -> Result<(), String> {
+        if self.screen == Some((headroom, check)) {
+            return Ok(());
+        }
+        let unmarked = |c: Option<layer_render_wgpu::ScreenCheck>| c.map(|c| layer_render_wgpu::ScreenCheck { mark: false, ..c });
+        if self.screen.is_none_or(|(_, previous)| unmarked(previous) != unmarked(check)) {
+            self.screen_generation += 1;
+            self.screen_clipped = None;
+        }
+        self.send(Command::Screen(self.screen_generation, headroom, check)).map_err(error)?;
+        self.screen = Some((headroom, check));
+        Ok(())
+    }
+
+    pub fn set_proof(&self, lut: Option<Arc<layer_color::ProofLut>>, enabled: bool, gamut: bool)
+        -> Result<mpsc::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Proof(lut, enabled, gamut, tx)).map_err(error)?;
+        Ok(rx)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn request_document_pixels(&self, request_id: u64) -> Result<Readback, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::DocumentPixels(request_id, tx)).map_err(error)?;
+        Ok(Readback(rx))
+    }
+    pub fn request_capture(&self, view: crate::display_color::ViewColor) -> Result<Readback, String> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Capture(view, tx)).map_err(error)?;
+        Ok(Readback(rx))
+    }
+    pub fn new_with_host(
+        parent: impl CanvasParent + 'static,
+        lease: Option<Box<dyn std::any::Any>>,
+        wake: Arc<dyn WakeHost>,
+        color: layer_core::color::DocumentColor,
+        localization: Arc<layer_ui::Localizer>,
+        transition: Option<CanvasTransition>,
+    ) -> Result<Self, String> {
+        let parent: Box<dyn CanvasParent> = Box::new(parent);
+        let (mut renderer, receiver, chrome_requests, reply) = Self::channels(color, wake.clone());
+        renderer.parent = lease;
+        renderer.transition = transition.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        { renderer.startup_pause = NEXT_STARTUP_PAUSE.lock().unwrap().take(); }
+        #[cfg(any(test, feature = "test-support"))]
+        let pause = renderer.startup_pause.clone();
+        let worker_failure = renderer.failure.clone();
+        let worker_clock = renderer.clock.clone();
+        let count = renderer.in_flight.clone();
+        let worker_report = renderer.report.clone();
+        let worker_telemetry = renderer.telemetry.clone();
+        let failure_wake = wake.clone();
+        let worker_chrome = renderer.presented_chrome.clone();
+        let finished_chrome = renderer.presented_chrome.clone();
+        let worker_backdrop = renderer.backdrop.clone();
+        if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
+        let preparation = Arc::new(PreparationSignal { commands:renderer.commands.clone(),queued:AtomicBool::new(false) });
+        #[cfg(any(test, feature = "test-support"))]
+        let worker_stats = renderer.stats.clone();
+        renderer.thread = Some(std::thread::Builder::new()
+            .name("canvas-gpu".into())
+            .spawn(move || {
+                let _final_context = ContextRequest { value: worker_report.final_context.clone() };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(pause) = pause {
+                        while pause.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    let mut worker = Worker::new(parent, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
+                    worker.transition = transition;
+                    let signal = preparation.clone();
+                    let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
+                    wake.install(&mut worker.renderer);
+                    worker.device_failure=Some(worker.watch.wake_on_failure(wake.signal()));
+                    worker.preparation_wake=Some(wake);
+                    worker.preparation=Some(preparation);
+                    worker.run(
+                        &receiver,
+                        &chrome_requests,
+                        &reply,
+                        &worker_telemetry,
+                        &count,
+                        &worker_report,
+                        #[cfg(any(test, feature = "test-support"))]
+                        worker_stats,
+                    )
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_else(|| "GPU worker panicked".into()))
+                });
+                finished_chrome.value.store(CHROME_RETIRED, Ordering::Release);
+                if let Err(error) = &result {
+                    eprintln!("Canvas GPU worker failed: {error}");
+                }
+                drop(receiver);
+                if let Err(error) = result {
+                    let _ = worker_failure.set(error.clone());
+                    let _ = reply.send(Reply::Error(error));
+                    wake_canvas(&failure_wake, &finished_chrome);
+                }
+            })
+            .map_err(error)?);
+        Ok(renderer)
+    }
+    fn channels(color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        let proof_owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
+        let (commands, receiver) = mpsc::channel();
+        let (chrome_updates, chrome_requests) = mpsc::channel();
+        let (reply, replies) = mpsc::channel();
+        let presented_chrome = Arc::new(ChromeStatus::new(proof_owner));
+        let renderer = Self {
+            parent: None,
+            wake,
+            backdrop: Arc::default(),
+            transition: None,
+            retirement: None,
+            overlays: Arc::default(),
+            context_seed: EvaluationContext::default(),
+            selection_overlays: Arc::default(),
+            snapshot_job: None,
+            analysis_job: None,
+            analysis_candidate: None,
+            shader_activity: None,
+            #[cfg(any(test, feature = "test-support"))]
+            startup_pause: None,
+            proof_owner,
+            hdr_view: None,
+            transform_preview: None,
+            fill_preview: None,
+            fill_reveal: None,
+            canvas_transition: Default::default(),
+            canvas_transition_dirty: false,
+            moving_layer: None,
+            moving_pixels: None,
+            initialized: false,
+            display_headroom: 1.,
+            display_encoding: None,
+            screen_color: Default::default(),
+            screen_clipped: None,
+            screen: None,
+            screen_generation: 0,
+            snapshot_gpu: None,
+            view_color: Default::default(),
+            first_frame_sent: false,
+            launch_requested: None,
+            launch_presented: Vec::new(),
+            settling_roots: Vec::new(),
+            guarded_rasters: Vec::new(),
+            settling_view: None,
+            memory_refusals: 0,
+            startup: Default::default(),
+            startup_generation: 0,
+            startup_key: None,
+            region: None,
+            region_pending: false,
+            region_generation: 0,
+            selection_generation: 0,
+            selection_update_pending: false,
+            selection_ack: None,
+            selection_paint: None,
+            quick_thumbnail: None,
+            clock: Arc::default(),
+            stroke_target: None,
+            telemetry: Arc::default(),
+            telemetry_enabled: false,
+            commands,
+            chrome_updates,
+            chrome_sent: None,
+            input_order: 0,
+            replies,
+            failure: Arc::default(),
+            in_flight: Arc::default(),
+            hidden: false,
+            report: Arc::default(),
+            retouch: None,
+            liquify: None,
+            regions:None,
+            thread: None,
+            color,
+            next_color_request: 0,
+            pending_color: None,
+            awaiting_color_adoption: None,
+            brush_sources: HashMap::new(),
+            thumbnails: VecDeque::new(),
+            brush_stamps: VecDeque::new(),
+            cancelled_thumbnails: VecDeque::new(),
+            color_sample: None,
+            color_sample_pending: false,
+            filter_previews: VecDeque::new(),
+            filter_previews_pending: false,
+            filter_preview_generation: 0,
+            effect_validation_pending: false,
+            effect_validation: None,
+            geometry: None,
+            present_frames: true,
+            surround: [0.033; 4],
+            picker: None,
+            cursor: Vec::new(),
+            overviews: Vec::new(),
+            backdrops: Vec::new(),
+            panel_surfaces: Vec::new(),
+            backdrop_style: Default::default(),
+            backdrop_hold: false,
+            backdrop_full_cache: false,
+            chrome: 0,
+            chrome_hold: false,
+            presented_chrome,
+            #[cfg(any(test, feature = "test-support"))]
+            stats: Arc::default(),
+        };
+        (renderer, receiver, chrome_requests, reply)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_frame(&self) {
+        self.send(Command::FailNextFrame).unwrap();
+    }
+    fn send(&self, command: Command) -> Result<(), BackendError> {
+        self.commands
+            .send(command)
+            .map_err(|_| BackendError("GPU worker stopped"))
+    }
+    pub fn finish_startup_catalog(&self) -> Result<(), String> {
+        self.send(Command::FinishStartupCatalog).map_err(error)
+    }
+    pub fn startup_needs_update(
+        &self,
+        document: &layer_core::Document,
+        brush: &layer_core::BrushSnapshot,
+        transform: bool,
+    ) -> bool {
+        self.startup_key.as_ref().is_none_or(|(key, old, previous)| {
+            !key.matches(document) || *old != layer_render_wgpu::ShaderBrushKey::new(document, brush) || *previous != transform
+        })
+    }
+    pub fn prepare_startup(
+        &mut self,
+        document: layer_core::Document,
+        brush: layer_core::BrushSnapshot,
+        transform: bool,
+    ) -> Result<(), String> {
+        self.present_frames=true;
+        self.queue_startup(document, brush, transform)
+    }
+    pub fn prepare_import(
+        &mut self,
+        document: layer_core::Document,
+        brush: layer_core::BrushSnapshot,
+    ) -> Result<(), String> {
+        self.present_frames=false;
+        self.queue_startup(document, brush, false)
+    }
+    fn queue_startup(
+        &mut self,
+        document: layer_core::Document,
+        brush: layer_core::BrushSnapshot,
+        transform: bool,
+    ) -> Result<(), String> {
+        self.startup_generation += 1;
+        self.startup_key = Some((layer_render_wgpu::ShaderDocument::new(&document), layer_render_wgpu::ShaderBrushKey::new(&document, &brush), transform));
+        self.startup = Default::default();
+        self.send(Command::Startup(
+            self.startup_generation,
+            Box::new((document, brush, transform)),
+        ))
+        .map_err(error)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_paper_overlay(&self) -> bool {
+        self.overlays.paper.is_some()
+    }
+    pub fn started(&self) -> bool {
+        self.initialized
+    }
+    pub fn ready(&mut self) -> Result<bool, String> {
+        if let Some(error) = self.failure.get().cloned() {
+            self.stop();
+            return Err(error);
+        }
+        if self.retirement.is_some() { return Err("GPU worker retired".into()); }
+        while let Ok(reply) = self.replies.try_recv() {
+            if let Some(id) = self.awaiting_color_adoption {
+                match reply {
+                    Reply::ColorAdopted(current, brush_sources, gpu, activity) if current == id => {
+                        self.shader_activity = activity;
+                        // Keep the new renderer's pipeline/cache context. Exact
+                        // source samples remain shared with existing file jobs.
+                        self.awaiting_color_adoption = None;
+                        self.brush_sources = brush_sources;
+                        self.snapshot_gpu = Some(gpu);
+                    }
+                    Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
+                    Reply::Screen(color) => self.screen_color = color,
+                    Reply::ScreenClipped(generation, clipped) => if generation == self.screen_generation { self.screen_clipped = clipped },
+                    Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
+                Reply::Error(error) => { self.stop(); return Err(error); },
+                    _ => (),
+                }
+                continue;
+            }
+            match reply {
+                Reply::ColorAdopted(..) => (),
+                Reply::LaunchPresented(frame) => self.launch_presented.push(frame),
+                Reply::Initialized(color, gpu, activity) => {
+                    self.shader_activity = activity;
+                    self.initialized = true;
+                    self.view_color = color;
+                    self.snapshot_gpu = Some(gpu);
+                },
+                Reply::Startup(generation, progress, brush_sources) => {
+                    if generation == self.startup_generation {
+                        self.startup = progress;
+                        self.brush_sources = brush_sources;
+                    }
+                }
+                Reply::SelectionPaintAck(generation, result) => {
+                    if generation == self.selection_generation {
+                        self.selection_update_pending = false; self.selection_ack = Some(result);
+                    }
+                }
+                Reply::SelectionPaint(generation, result) => {
+                    if generation == self.selection_generation { self.selection_paint = Some(result); }
+                }
+                Reply::Region(generation, result) => {
+                    if generation == self.region_generation {
+                        self.region_pending = false;
+                        self.region = Some(result);
+                    }
+                }
+                Reply::EffectValidation(result) => {
+                    self.effect_validation_pending = false;
+                    self.effect_validation = Some(result);
+                }
+                Reply::Thumbnail(image) => self.thumbnails.push_back(image),
+                Reply::BrushStamp(image) => self.brush_stamps.push_back(image),
+                Reply::ThumbnailCancelled(id) => self.cancelled_thumbnails.push_back(id),
+                Reply::ColorSample(color) => {
+                    self.color_sample = Some(color);
+                    self.color_sample_pending = false;
+                }
+                Reply::FilterPreviews(generation, image) => {
+                    if generation == self.filter_preview_generation {
+                        self.filter_previews_pending = false;
+                        self.filter_previews.push_back(image);
+                    }
+                }
+                Reply::DisplayHeadroom(headroom, encoding) => { self.display_headroom = headroom; self.display_encoding = encoding; },
+                Reply::Screen(color) => self.screen_color = color,
+                Reply::ScreenClipped(generation, clipped) => if generation == self.screen_generation { self.screen_clipped = clipped },
+                Reply::Error(error) => { self.stop(); return Err(error); },
+            }
+        }
+        if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
+            self.stop();
+            return Err("GPU worker stopped".into());
+        }
+        Ok(self.initialized
+            && (!self.first_frame_sent || self.startup.canvas_ready)
+            && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT)
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worker_is_retired(&self) -> bool {
+        self.retirement.as_ref().is_some_and(|retirement| retirement.is_complete())
+    }
+    pub fn frames_idle(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) == 0
+    }
+    pub fn snapshot_gpu(&self) -> Result<layer_render_wgpu::snapshot::SnapshotGpu, String> {
+        if self.thread.as_ref().is_none_or(|thread| thread.is_finished()) {
+            return Err("Canvas renderer stopped".into());
+        }
+        self.snapshot_gpu.clone().ok_or_else(|| "Canvas renderer is still preparing".into())
+    }
+    pub fn stop_for_switch(&mut self, transition: CanvasTransition) -> crate::retirement::Retirement {
+        let parent = self.parent.take();
+        let released = Arc::new(ParentReleased::default());
+        let state = std::rc::Rc::new(std::cell::RefCell::new((2u8, parent)));
+        let on_retired = state.clone();
+        let release_local = crate::retirement::local_callback(move || {
+            let mut guard = state.borrow_mut();
+            guard.0 -= 1;
+            if guard.0 == 0 { guard.1.take(); }
+        });
+        let wake = self.wake.clone();
+        *released.on_release.lock().unwrap() = Some(Box::new(move || wake.schedule_local(release_local)));
+        let retirement = self.stop_with(Command::Park(TransitionReply(transition, Some(ParentRelease(released)))));
+        retirement.on_complete(move || {
+            let mut guard = on_retired.borrow_mut();
+            guard.0 -= 1;
+            if guard.0 == 0 { guard.1.take(); }
+        });
+        retirement
+    }
+    pub fn stop(&mut self) -> crate::retirement::Retirement { self.stop_with(Command::Stop) }
+    fn stop_with(&mut self, command: Command) -> crate::retirement::Retirement {
+        if let Some(retirement) = &self.retirement { return retirement.clone(); }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(pause) = &self.startup_pause { pause.store(false, Ordering::Release); }
+        let _ = self.discard_prepared_color();
+        self.presented_chrome.accepting.store(false, Ordering::Release);
+        let _ = self.send(command);
+        self.commands = mpsc::channel().0;
+        self.chrome_updates = mpsc::channel().0;
+        let replies = std::mem::replace(&mut self.replies, mpsc::channel().1);
+        let backdrop = self.backdrop.lock().ok().and_then(|mut slot| slot.take());
+        let resources = (replies, backdrop, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
+            self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
+            std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
+            std::mem::take(&mut self.filter_previews), self.color_sample.take(), self.region.take(),
+            std::mem::take(&mut self.overlays), self.startup_key.take());
+        let retirement = if let Some(thread) = self.thread.take() {
+            let wake = self.wake.clone();
+            crate::retirement::reap_with(thread, resources, self.parent.take(), move |work| wake.schedule_local(work))
+        } else {
+            self.report.final_context.complete(Err("GPU worker stopped before capture".into()));
+            drop(resources);
+            let finished = crate::retirement::Retirement::default();
+            finished.complete();
+            finished
+        };
+        self.retirement = Some(retirement.clone());
+        self.startup = Default::default();
+        retirement
+    }
+}
+impl Drop for RenderWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+impl CanvasRenderer for RenderWorker {
+    fn wet_status(&mut self) -> layer_render::WetStatus {
+        let mut status = self.report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        layer_render::WetStatus {
+            wet: status.wet.clone(), dropped: std::mem::take(&mut status.dropped), quiet: std::mem::take(&mut status.quiet),
+            unowned: std::mem::take(&mut status.unowned),
+        }
+    }
+    fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) {
+        let _ = self.send(Command::EndWash(target, pending));
+    }
+    fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
+    fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
+    fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
+    fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
+        Some(Arc::new(layer_render_wgpu::ShaderDocument::new(document)))
+    }
+    fn prepare_context(&mut self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, context: layer_render::PreparationContext) {
+        let _ = self.send(Command::PrepareContext(Box::new((document.clone(), brush.clone(), context))));
+    }
+    fn shaders_need_update(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
+        self.startup_needs_update(document, brush, transform)
+    }
+    fn paint_ready(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
+        self.startup.brush_ready && !self.startup_needs_update(document, brush, transform)
+    }
+    fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
+    fn adopt_prepared_color(&mut self, color: layer_core::color::DocumentColor) -> Result<bool, Self::Error> { self.adopt_color(color) }
+    fn supports_tiled_sources(&self) -> bool { true }
+    fn supports_raster_damage(&self) -> bool { true }
+    fn memory_headroom(&self) -> Option<u64> {
+        self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_headroom())
+    }
+    fn new_drawing_working_bytes(&self,viewport:[u32;2])->Option<u64> {
+        self.snapshot_gpu.as_ref().map(|gpu|gpu.new_drawing_working_bytes(viewport))
+    }
+    fn preflight_image_object_affine(&self,scene:layer_core::SceneView<'_>,object:layer_core::ImageObjectHandle,
+        affine:layer_core::Affine64,view:ViewState,
+    )->Result<(),Self::Error> {
+        self.snapshot_gpu.as_ref().ok_or(BackendError("Canvas renderer is unavailable"))?
+            .preflight_image_object_affine(scene,object,affine,view).map_err(|_|BackendError("Image sampling request is unsupported"))
+    }
+    fn is_memory_refusal(error: &Self::Error) -> bool { *error == MEMORY_REFUSED }
+    fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> {
+        let next = self.memory_refusals + 1;
+        let refusals = self.report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let refusal = refusals.iter().find(|refusal| refusal.number == next).map(|refusal| layer_render::Refusal { stroke: refusal.stroke, drawn: refusal.drawn })?;
+        drop(refusals);
+        self.memory_refusals = next;
+        if refusal.drawn == 0 && refusal.stroke.0 != 0 {
+            for (raster, _) in self.guarded_rasters.iter().filter(|(raster, closing)| *closing == refusal.stroke && raster.try_data().is_none()) {
+                let _ = raster.publish(Err("Not enough memory to submit the raster edit".into()));
+            }
+        }
+        Some(refusal)
+    }
+    fn skipped_filter_previews(&self) -> u64 { self.report.filter_skips.load(Ordering::Acquire) }
+    fn refused_filter_bakes(&self) -> u64 { self.report.filter_refusals.load(Ordering::Acquire) }
+    fn poll_pending(&mut self, view: ViewState) -> Result<(), Self::Error> {
+        if self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals { return Err(MEMORY_REFUSED); }
+        if self.has_pending_submission() && let Some(geometry) = self.geometry
+            && self.settling_view.as_ref().is_none_or(|old| !old.matches(view, geometry, &self.cursor, self.picker)) {
+            let next = Presentation { view, geometry, cursor: self.cursor.clone(), picker: self.picker };
+            self.send(Command::Present(Some(next.clone())))?;
+            self.settling_view = Some(next);
+        }
+        Ok(())
+    }
+    fn evaluation_context(&self) -> EvaluationContext {
+        self.report.context.try_read().map(|context| context.clone()).unwrap_or_else(|_| self.context_seed.clone())
+    }
+    fn seed_evaluation_context(&mut self, context: EvaluationContext) {
+        self.context_seed = context.clone();
+        if let Ok(mut value) = self.report.context.try_write() { *value = context.clone(); }
+        let _ = self.send(Command::SeedContext(context));
+    }
+    fn has_pending_submission(&self) -> bool { self.settling_roots.iter().any(|r| r.try_data().is_none()) }
+    fn can_submit(&self) -> bool {
+        !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT
+    }
+    fn next_frame(&self) -> FrameDemand {
+        if self.has_pending_submission() || self.report.pending_work.load(Ordering::Acquire) { FrameDemand::Work } else { FrameDemand::Wait }
+    }
+    fn set_transform_preview(
+        &mut self,
+        preview: Option<&layer_render::TransformPreview>,
+    ) -> Result<(), Self::Error> {
+        self.transform_preview = preview.cloned();
+        Ok(())
+    }
+    fn set_fill_preview(&mut self,preview:Option<layer_render::FillPreview>) {self.fill_preview=preview;}
+    fn fill_preview_ready(&self)->Option<(u64,u64)> {self.report.fill_preview.try_read().ok().and_then(|key|*key)}
+    fn set_fill_reveal(&mut self,reveal:Option<layer_render::FillReveal>) {self.fill_reveal=reveal;}
+    fn showing_drawing(&self) -> bool { self.report.showing_drawing.load(Ordering::Acquire) }
+    fn showing_navigator(&self) -> bool { self.report.showing_navigator.load(Ordering::Acquire) }
+    fn set_canvas_transition(&mut self, fade: layer_render::CanvasFade) {
+        if self.canvas_transition != fade {
+            self.canvas_transition = fade;
+            self.canvas_transition_dirty = true;
+        }
+    }
+    fn flush_canvas_transition(&mut self) {
+        if self.canvas_transition_dirty {
+            self.canvas_transition_dirty = false;
+            let _ = self.send(Command::CanvasTransition(self.canvas_transition));
+        }
+    }
+    fn prepare_moving_layer(&mut self, layer: Option<OccurrenceHandle>) {
+        if self.moving_layer != layer && self.send(Command::MovingLayer(layer)).is_ok() {
+            self.moving_layer = layer;
+        }
+    }
+    fn prepare_moving_pixels(&mut self, pixels: Option<(SourceTarget, layer_core::Selection)>) {
+        if self.moving_pixels != pixels && self.send(Command::MovingPixels(pixels.clone())).is_ok() {
+            self.moving_pixels = pixels;
+        }
+    }
+    fn prepare_retouch(&mut self, retouch: Option<&layer_render::RetouchPreparation>) {
+        if self.retouch.as_ref() != retouch && self.send(Command::Retouch(retouch.cloned())).is_ok() {
+            self.retouch = retouch.cloned();
+        }
+    }
+    fn prepare_liquify(&mut self, target: Option<SourceTarget>) {
+        if self.liquify != target && self.send(Command::Liquify(target)).is_ok() { self.liquify = target; }
+    }
+    fn prepare_regions(&mut self, regions:Option<&layer_render::RegionPreparation>) {
+        if self.regions.as_ref()!=regions && self.send(Command::Regions(regions.cloned())).is_ok() {self.regions=regions.cloned();}
+    }
+    fn take_retouch_miss(&mut self) -> Option<layer_core::StrokeId> {
+        let stroke = self.report.retouch_miss.swap(0, Ordering::AcqRel);
+        (stroke != 0).then_some(layer_core::StrokeId(stroke))
+    }
+    fn retire_stroke_sources(&mut self) {
+        let _ = self.send(Command::RetireStrokeSources);
+    }
+    fn paint_selection(&mut self, update: &layer_render::SelectionPaint) -> Result<bool,Self::Error> {
+        self.ready().map_err(|_| BackendError("Selection worker unavailable"))?;
+        if let Some(ack) = self.selection_ack.take() { return ack.map_err(|message| {
+            eprintln!("Selection paint: {message}"); BackendError("Selection painting failed") }); }
+        if !self.selection_update_pending {
+            self.send(Command::SelectionPaint(self.selection_generation, update.clone()))?;
+            self.selection_update_pending = true;
+        }
+        Ok(false)
+    }
+    fn take_selection_paint(&mut self) -> Option<Result<layer_render::SelectionPaintResult,Self::Error>> {
+        self.ready().ok()?;
+        self.selection_paint.take().map(|r| r.map_err(|_| BackendError("Selection capture failed")))
+    }
+    fn cancel_selection_paint(&mut self) {
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.selection_update_pending = false; self.selection_ack = None; self.selection_paint = None;
+        Arc::make_mut(&mut self.overlays).selection = None;
+        let _ = self.send(Command::CancelSelectionPaint(self.selection_generation));
+    }
+    fn set_quick_mask_thumbnail(&mut self, selection: Option<&layer_core::Selection>) {
+        if self.quick_thumbnail.as_ref() != selection {
+            self.quick_thumbnail = selection.cloned();
+            let _ = self.send(Command::QuickMaskThumbnail(self.quick_thumbnail.clone()));
+        }
+    }
+    fn set_selection_overlay(&mut self, overlay: Option<layer_render::SelectionOverlay>) {
+        if self.overlays.selection_overlay != overlay {
+            let state = Arc::make_mut(&mut self.overlays);
+            state.selection_overlay = overlay;
+            state.selection = None;
+        }
+    }
+    fn set_clipping_preview(&mut self, shadows: bool, highlights: bool) {
+        if self.overlays.clipping != [shadows, highlights] {
+            Arc::make_mut(&mut self.overlays).clipping = [shadows, highlights];
+        }
+    }
+    fn set_crop_overlay(&mut self, overlay: Option<layer_render::CropOverlay>) {
+        if self.overlays.crop != overlay { Arc::make_mut(&mut self.overlays).crop = overlay; }
+    }
+    fn set_vector_preview(&mut self, preview: Option<layer_render::VectorPreview>) {
+        let key = |value: &layer_render::VectorPreview| (value.owner, Arc::as_ptr(&value.path), value.revision);
+        if self.overlays.vector_preview.as_ref().map(key) != preview.as_ref().map(key) {
+            Arc::make_mut(&mut self.overlays).vector_preview = preview;
+        }
+    }
+    fn set_vector_motion(&mut self, motion: Option<layer_render::VectorMotion>) {
+        let key = |value: &layer_render::VectorMotion| (value.owner, Arc::as_ptr(&value.items), value.transform);
+        if self.overlays.vector_motion.as_ref().map(key) != motion.as_ref().map(key) {
+            Arc::make_mut(&mut self.overlays).vector_motion = motion;
+        }
+    }
+    fn set_paper_overlay(&mut self, overlay: Option<layer_render::PaperOverlay>) {
+        if self.overlays.paper != overlay {
+            let state = Arc::make_mut(&mut self.overlays);
+            if state.paper.as_ref().map(|value| &value.paper) != overlay.as_ref().map(|value| &value.paper) {
+                state.paper_generation += 1;
+            }
+            state.paper = overlay;
+        }
+    }
+    fn paper_overlay_ready(&self, paper: &layer_core::paper::PaperBinding) -> bool {
+        self.overlays.paper.as_ref().is_some_and(|value| value.paper == *paper)
+            && self.report.paper_drawn.load(Ordering::Acquire) == self.overlays.paper_generation
+    }
+    fn request_region(
+        &mut self,
+        request: layer_render::RegionTask,
+    ) -> Result<bool, Self::Error> {
+        if self.region_pending {
+            return Ok(false);
+        }
+        self.send(Command::Region(self.region_generation, request))?;
+        self.region_pending = true;
+        Ok(true)
+    }
+    fn cancel_region(&mut self) {
+        self.region_generation = self.region_generation.wrapping_add(1);
+        self.region_pending = false;
+        self.region = None;
+        let _ = self.send(Command::CancelRegion(self.region_generation));
+    }
+    fn take_region(&mut self) -> Option<Result<layer_render::RegionOutput, Self::Error>> {
+        self.ready().ok()?;
+        self.region
+            .take()
+            .map(|result| result.map_err(|_| BackendError("Region detection failed")))
+    }
+    fn set_selection_outline(&mut self, selection: Option<&layer_core::Selection>) -> Result<(), Self::Error> {
+        if self.overlays.selection.as_ref() != selection {
+            Arc::make_mut(&mut self.overlays).selection = selection.cloned();
+        }
+        Ok(())
+    }
+    fn request_effect_validation(
+        &mut self,
+        request: layer_render::EffectValidationRequest,
+    ) -> Result<bool, Self::Error> {
+        if self.effect_validation_pending {
+            return Ok(false);
+        }
+        self.send(Command::EffectValidation(request))?;
+        self.effect_validation_pending = true;
+        Ok(true)
+    }
+    fn take_effect_validation(&mut self) -> Option<layer_render::EffectValidationResult> {
+        self.ready().ok()?;
+        self.effect_validation.take()
+    }
+    fn set_telemetry_enabled(&mut self, enabled: bool) {
+        if self.telemetry_enabled != enabled {
+            self.telemetry_enabled = enabled;
+            let _ = self.send(Command::Telemetry(enabled));
+        }
+    }
+    fn telemetry(&self) -> layer_render::RendererTelemetry {
+        let mut telemetry = self.telemetry
+            .try_lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        telemetry.memory = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_snapshot());
+        telemetry.memory_budget = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.budget_snapshot());
+        telemetry.frame_rate = self.clock.presented_fps(crate::clock::monotonic_ns())
+            .map(|fps| layer_render::FrameRate { fps, source: layer_render::FrameRateSource::Presented });
+        telemetry
+    }
+    fn request_thumbnail(
+        &mut self,
+        id: u64,
+        target: layer_render::ThumbnailTarget,
+    ) -> Result<(), Self::Error> {
+        self.send(Command::Thumbnail(id, target))
+    }
+    fn take_thumbnail(&mut self) -> Option<Result<ReadbackImage, Self::Error>> {
+        self.thumbnails.pop_front().map(Ok)
+    }
+    fn request_brush_stamp(&mut self, id:u64, request:&layer_render::BrushStampRequest) -> Result<bool,Self::Error> {
+        self.send(Command::BrushStamp(id,request.clone()))?;
+        Ok(true)
+    }
+    fn take_brush_stamp(&mut self) -> Option<Result<ReadbackImage,Self::Error>> {
+        if self.ready().is_err() { return Some(Err(BackendError("GPU worker failed"))); }
+        self.brush_stamps.pop_front().map(|result|result.map_err(|_|BackendError("Brush preview failed")))
+    }
+    fn request_effect_analysis(&mut self, query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> {
+        if self.analysis_job.is_some() || self.analysis_candidate.is_some() { return Ok(false); }
+        let (sender, receiver) = mpsc::channel();
+        self.send(Command::Analysis(query, sender))?;
+        self.analysis_job = Some(WorkerJob::Preparing(receiver));
+        Ok(true)
+    }
+    fn take_effect_analysis(&mut self) -> Option<Result<(), Self::Error>> {
+        let result = match self.analysis_job.as_mut()?.ready() {
+            Ok(Some(job)) => job.take()?,
+            Ok(None) => return None,
+            Err(error) => { self.analysis_job = None; return Some(Err(error)); }
+        };
+        self.analysis_job = None;
+        Some(result.map(|candidate| self.analysis_candidate = Some(candidate)).map_err(|_| BackendError("Could not update the adjustment")))
+    }
+    fn accept_effect_analysis(&mut self) -> Result<(), Self::Error> {
+        if let Some(candidate) = self.analysis_candidate.take() { self.send(Command::AcceptAnalysis(candidate))?; }
+        Ok(())
+    }
+    fn cancel_effect_analysis(&mut self) { self.analysis_job = None; self.analysis_candidate = None; }
+    fn retain_effect_analyses(&mut self, layers: &[OccurrenceHandle]) -> Result<(), Self::Error> {
+        self.send(Command::RetainAnalyses(layers.to_vec()))
+    }
+    fn request_snapshot(&mut self, request: layer_render::SnapshotRequest) -> Result<bool, Self::Error> {
+        if self.snapshot_job.is_some() { return Ok(false); }
+        let (sender, receiver) = mpsc::channel();
+        self.send(Command::Snapshot(request, sender))?;
+        self.snapshot_job = Some(WorkerJob::Preparing(receiver));
+        Ok(true)
+    }
+    fn take_snapshot(&mut self) -> Option<Result<layer_render::SnapshotResult, Self::Error>> {
+        let result = match self.snapshot_job.as_mut()?.ready() {
+            Ok(Some(job)) => job.take()?,
+            Ok(None) => return None,
+            Err(error) => { self.snapshot_job = None; return Some(Err(error)); }
+        };
+        self.snapshot_job = None;
+        Some(result.map_err(|_| BackendError("Could not complete the operation")))
+    }
+    fn cancel_snapshot(&mut self) { self.snapshot_job = None; }
+    fn request_color_sample(
+        &mut self,
+        request: layer_render::ColorSampleRequest,
+    ) -> Result<bool, Self::Error> {
+        if self.color_sample_pending {
+            return Ok(false);
+        }
+        self.send(Command::ColorSample(request))?;
+        self.color_sample_pending = true;
+        Ok(true)
+    }
+    fn take_color_sample(&mut self) -> Option<Result<layer_render::ColorSample, Self::Error>> {
+        self.ready().ok()?;
+        self.color_sample
+            .take()
+            .map(|result| result.map_err(|_| BackendError("Color sample unavailable")))
+    }
+    fn request_filter_previews(
+        &mut self,
+        request: layer_render::FilterPreviewRequest,
+    ) -> Result<bool, Self::Error> {
+        if self.filter_previews_pending {
+            return Ok(false);
+        }
+        self.send(Command::FilterPreviews(self.filter_preview_generation, request))?;
+        self.filter_previews_pending = true;
+        Ok(true)
+    }
+    fn take_filter_previews(
+        &mut self,
+    ) -> Option<Result<layer_render::FilterPreviewImage, Self::Error>> {
+        self.ready().ok()?;
+        self.filter_previews.pop_front().map(|r| {
+            r.map_err(|message| {
+                eprintln!("Filter preview: {message}");
+                BackendError("Filter preview failed")
+            })
+        })
+    }
+    fn cancel_filter_previews(&mut self) {
+        self.filter_preview_generation = self.filter_preview_generation.wrapping_add(1);
+        let _ = self.send(Command::CancelFilterPreviews(self.filter_preview_generation));
+        self.filter_previews_pending = false;
+        self.filter_previews.clear();
+    }
+    type Error = BackendError;
+    fn tip_outline(&self, asset: &AssetId) -> Option<&TipOutline> {
+        self.brush_sources.get(asset).map(|source| &source.outline)
+    }
+    fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn prepare_asset(&mut self, asset: &AssetId, image: HostImage<'_>) -> Result<(), Self::Error> {
+        let source = layer_core::ProjectAsset::copy_rows(
+            [image.width, image.height],
+            image.format,
+            image.stride as usize,
+            image.bytes,
+        )
+        .map_err(|_| BackendError("Invalid source image"))?;
+        let [width, height] = source.extent;
+        self.brush_sources.insert(
+            asset.clone(),
+            BrushSource { image: source.clone(), outline: layer_render::mask_outline(width, height, width, &source.bytes) },
+        );
+        self.send(Command::Asset(asset.clone(), source))
+    }
+    fn release_asset(&mut self, asset: &AssetId) {
+        self.brush_sources.remove(asset);
+        let _ = self.send(Command::Release(asset.clone()));
+    }
+    fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+        let Some(geometry) = self.geometry else {
+            return Err(BackendError("Canvas not allocated"));
+        };
+        if self.in_flight.load(Ordering::Acquire) >= FRAMES_IN_FLIGHT {
+            return Err(BackendError("Canvas frame queue full"));
+        }
+        match packet.selection_overlays {
+            Some(visibility) if visibility != self.selection_overlays.as_ref() => self.selection_overlays = Arc::new(visibility.clone()),
+            None if *self.selection_overlays != layer_core::authored::SelectionOverlays::default() => self.selection_overlays = Arc::default(),
+            _ => (),
+        }
+        self.guarded_rasters.retain(|(raster, _)| raster.try_data().is_none());
+        let owner = |target| packet.dab_batches.iter().find(|batch| batch.target == target
+            && (batch.stroke_end || matches!(batch.kind, layer_render::DabBatchKind::RasterOperation(_)))).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
+        let mut pending_rasters = PendingRasters::default();
+        for (target, raster) in packet.commit_rasters.then(|| frame_rasters(packet.scene)).unwrap_or_default() {
+            if self.guarded_rasters.iter().any(|(guarded, _)| *guarded == raster) { continue; }
+            self.guarded_rasters.push((raster.clone(), owner(target)));
+            pending_rasters.0.push((raster, owner(target)));
+        }
+        let input_order = if self.present_frames {
+            input_frame_order(&mut self.input_order, packet.dabs.len(), packet.dab_batches.iter().any(|batch| batch.stroke_end))
+        } else { 0 };
+        let frame = Frame {
+            overlays: self.overlays.clone(),
+            time_seconds: packet.time_seconds,
+            view: packet.view,
+            extent: packet.document_extent,
+            scene: Arc::new(packet.scene.snapshot()),
+            inspect_mask: packet.inspect_mask,
+            transform_preview: self.transform_preview.clone(),
+            fill_preview: self.fill_preview.clone(),
+            fill_reveal: self.fill_reveal,
+            canvas_transition: self.canvas_transition,
+            selection_overlays: self.selection_overlays.clone(),
+            pending_rasters,
+            memory_refusals: self.memory_refusals,
+            dabs: packet.dabs.to_vec(),
+            batches: packet.dab_batches.to_vec(),
+            restore_rasters: packet.restore_rasters.to_vec(),
+            reset: packet.reset_layers,
+            input_order,
+            composite: packet.composite_all,
+            commit_rasters: packet.commit_rasters,
+            blend_space: packet.blend_space,
+            present: self.present_frames,
+            chrome: self.chrome_presentation(),
+            stroke_target: self.stroke_target,
+            #[cfg(any(test, feature = "test-support"))]
+            queued_ns: crate::clock::monotonic_ns(),
+        };
+        self.in_flight.fetch_add(1, Ordering::Release);
+        self.first_frame_sent = true;
+        self.settling_view = None;
+        self.settling_roots = if packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals()) { frame.pending_rasters.0.iter().map(|(raster, _)| raster.clone()).collect() } else { Vec::new() };
+        let presentation = self.present_frames.then(|| Presentation {
+            view: packet.view, geometry, cursor: self.cursor.clone(), picker: self.picker,
+        });
+        if let Err(e) = self.send(Command::Frame(Box::new(frame), presentation)) {
+            self.in_flight.fetch_sub(1, Ordering::Release);
+            return Err(e);
+        }
+        self.canvas_transition_dirty = false;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct LaunchRequest {
+    frame: u64,
+    owner: u64,
+    completion: Arc<LaunchCompletion>,
+}
+impl LaunchRequest {
+    fn new(frame: u64, owner: u64) -> Self {
+        Self {frame, owner, completion: Arc::new(LaunchCompletion::default())}
+    }
+    fn matches(&self, receipt: &Self) -> bool { Arc::ptr_eq(&self.completion, &receipt.completion) }
+}
+#[derive(Default)]
+struct LaunchFrame {
+    requested: Option<LaunchRequest>,
+    submitted: bool,
+}
+impl LaunchFrame {
+    fn request(&mut self, request: Option<LaunchRequest>) {
+        self.requested = request;
+        self.submitted = false;
+    }
+    fn submit(&mut self, owner: Option<u64>, ready: bool) -> Option<Arc<LaunchCompletion>> {
+        if self.submitted || !ready { return None; }
+        let request = self.requested.as_ref()?;
+        if owner != Some(request.owner) { return None; }
+        self.submitted = true;
+        Some(request.completion.clone())
+    }
+    fn take_presented(&mut self) -> Option<LaunchRequest> {
+        if !self.submitted || !self.requested.as_ref()?.completion.ready() { return None; }
+        self.submitted = false;
+        self.requested.take()
+    }
+}
+
+struct Worker {
+    clock: Arc<FrameClock>,
+    transition: Option<CanvasTransition>,
+    preparation: Option<Arc<PreparationSignal>>,
+    preparation_wake:Option<layer_host::PreparationWake>,
+    watch: layer_host::DeviceWatch,
+    device_failure: Option<layer_host::gpu::FailureWake>,
+    overlays: Option<Arc<Overlays>>,
+    // Drop Vulkan's surface before the wl_surface (field declaration order).
+    surface: WorkerSurface,
+    instance: wgpu::Instance,
+    child: Box<dyn CanvasSurface>,
+    renderer: WgpuRasterizer,
+    presenter: ViewportPresenter,
+    prepared_color: Option<color::Prepared>,
+    config: wgpu::SurfaceConfiguration,
+    surface_configured: bool,
+    view_color: crate::display_color::ViewColor,
+    last_view: Option<ViewState>,
+    pending_presentation: Option<Presentation>,
+    surround: [f32; 4],
+    geometry: Option<Geometry>,
+    geometry_changed: bool,
+    wake: Arc<dyn WakeHost>,
+    backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    backdrop_revision: u64,
+    picker: Option<layer_render::ColorPickerOverlay>,
+    cursor: Vec<CursorSegment>,
+    cursor_scale: f32,
+    overviews: Vec<layer_render_wgpu::OverviewPlacement>,
+    pending_present: bool,
+    hdr_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
+    hdr_float_supported: bool,
+    sdr_described: bool,
+    hdr_attempted: bool,
+    hdr_rendition: Option<layer_core::color::hdr::SdrRendition>,
+    preview_sdr: bool,
+    display_headroom: f32,
+    screen_headroom: f32,
+    screen_check: Option<layer_render_wgpu::ScreenCheck>,
+    screen_generation: u64,
+    checked_generation: u64,
+    screen_reported: Option<u64>,
+    last_publish: std::time::Instant,
+    chrome: ChromeHandoff,
+    chrome_requests: ChromeRequests,
+    presented_chrome: Arc<ChromeStatus>,
+    initial_completion: Option<Arc<AtomicBool>>,
+    launch_frame: LaunchFrame,
+    last_owner: Option<u64>,
+    hidden: bool,
+    carried: PendingRasters,
+}
+impl Worker {
+    #[cfg(any(test, feature = "test-support"))]
+    fn inject_validation_failure(&self) {
+        let device = self.renderer.device();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("isolated failure probe"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("isolated invalid scissor"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_scissor_rect(257, 0, 1, 1);
+        }
+        // Exercise a real wgpu validation failure, without resetting the driver
+        // or touching any other application's GPU device.
+        self.renderer.queue().submit([encoder.finish()]);
+    }
+    fn run(
+        mut self,
+        receiver: &mpsc::Receiver<Command>,
+        chrome_requests: &mpsc::Receiver<ChromeUpdate>,
+        reply: &mpsc::Sender<Reply>,
+        worker_telemetry: &std::sync::Mutex<layer_render::RendererTelemetry>,
+        count: &AtomicUsize,
+        report: &FrameReport,
+        #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
+    ) -> Result<(), String> {
+        let reply = &Replies { sender: reply.clone(), wake: self.wake.clone(), status: self.presented_chrome.clone() };
+        if reply.send(Reply::Initialized(self.view_color, self.renderer.snapshot_gpu(), self.renderer.shader_activity())).is_err() {
+            return Ok(());
+        }
+        self.report_display(reply)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let mut timing = crate::timing::Timing::new(self.renderer.device(), worker_stats);
+        let mut telemetry_enabled = false;
+        let mut startup_input = None;
+        let mut startup_progress = layer_render_wgpu::StartupProgress::default();
+        let mut pending_frames: VecDeque<Box<Frame>> = VecDeque::new();
+        let mut context_capture: Option<ContextRequest> = None;
+        let mut park = None;
+        let mut deferred: VecDeque<Command> = VecDeque::new();
+        let mut selection_generation = 0;
+        let mut region_generation = 0;
+        let mut pending_thumbnails = VecDeque::new();
+        let mut pending_stamp = None;
+        let mut stamp_flight = false;
+        let mut last_canvas_frame = std::time::Instant::now();
+        let mut filter_preview_generation = 0;
+        let mut document_drawn = false;
+        #[cfg(any(test, feature = "test-support"))]
+        let mut fail_next_frame = false;
+        loop {
+            let preparation_progress = self.renderer.preparation_progress();
+            if !matches!(self.chrome.first, FirstChrome::Granted | FirstChrome::Submitted) {
+                for request in chrome_requests.try_iter() {
+                    match request {
+                        ChromeUpdate::Current(chrome, after_input) => {
+                            if self.chrome.first == FirstChrome::Visible {
+                                self.chrome_requests.request(chrome, after_input);
+                            } else {
+                                self.set_chrome(&chrome)?;
+                            }
+                        },
+                        ChromeUpdate::Initial(chrome) => if self.chrome.grant(chrome.revision) {
+                            self.apply_chrome(&chrome);
+                            self.pending_present = true;
+                            break;
+                        },
+                    }
+                }
+            }
+            self.apply_pending_chrome()?;
+            if let Some(failure) = self.watch.failure() {
+                return Err(failure);
+            }
+            self.child.dispatch()?;
+            if let Some(frame) = self.launch_frame.take_presented() {
+                reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
+            }
+            if self.child.take_initial_commit() && self.chrome.initial_applied() {
+                self.child.synchronize(false)?;
+                self.initial_completion = None;
+                self.presented_chrome.publish(self.chrome.published);
+                notify_chrome_ready(&self.wake, &self.presented_chrome);
+            }
+            self.prepare_initial_chrome();
+            let (revision, screen) = self.child.screen_color();
+            if self.screen_reported != Some(revision) {
+                self.screen_reported = Some(revision);
+                reply.send(Reply::Screen(screen)).map_err(error)?;
+            }
+            if let Some(result) = self.presenter.screen_check_result() {
+                if let Err(e) = &result { eprintln!("Screen gamut check: {e}"); }
+                reply.send(Reply::ScreenClipped(self.checked_generation, result.ok())).map_err(error)?;
+            }
+            let headroom = if self.hdr_encoding.is_some() { self.screen_headroom } else { 1. };
+            if headroom != self.display_headroom {
+                self.display_headroom = headroom;
+                self.update_hdr_view()?;
+                self.report_display(reply)?;
+            }
+            let mut report_startup = None;
+            if let Some((generation, document, brush, transform)) = &startup_input
+            {
+                if self
+                    .renderer
+                    .startup_needs_update(document, brush, *transform)
+                {
+                    self.renderer
+                        .prepare_startup(document, brush, *transform)
+                        .map_err(error)?;
+                }
+                report_startup = Some(*generation);
+            }
+            let presenter_ready=self.presenter.prepare_chrome(&self.renderer);
+            let mut progress = self.renderer.poll_startup().map_err(error)?;
+            progress.canvas_ready &= presenter_ready;
+            progress.brush_ready &= presenter_ready;
+            progress.complete &= presenter_ready;
+            if let Some(generation) = report_startup {
+                if progress != startup_progress {
+                    startup_progress = progress;
+                    reply
+                        .send(Reply::Startup(
+                            generation,
+                            progress,
+                            self.renderer.brush_sources(),
+                        ))
+                        .map_err(error)?;
+                }
+                if progress.complete {
+                    startup_input = None;
+                }
+            }
+            if self.initial_completion.is_none() && self.renderer.has_pending_submission() && let Some(view) = self.last_view {
+                match self.renderer.poll_pending(view) {
+                    Err(refused) if WgpuRasterizer::is_memory_refusal(&refused) => while let Some(refusal) = self.renderer.take_refused_stroke() {
+                        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: false });
+                    },
+                    result => result.map_err(error)?,
+                }
+                if !self.renderer.has_pending_submission() {
+                    self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                }
+                self.report_frame(report);
+            }
+            let admitted = admit_frame(None, &mut pending_frames,
+                |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+            if admitted != 0 {
+                last_canvas_frame = std::time::Instant::now();
+                document_drawn = true;
+                self.release_frames(count, admitted);
+            }
+            if context_capture.is_some() && pending_frames.is_empty() && !self.renderer.has_pending_submission() {
+                let request = context_capture.take().unwrap();
+                request.value.complete(Ok(self.renderer.evaluation_context()));
+            }
+            let queued = if context_capture.is_none() && self.initial_completion.is_none() && document_drawn
+                && deferred.front().is_some_and(|command| command.ready_after_frames(!pending_frames.is_empty())) {
+                Some(deferred.pop_front().unwrap())
+            } else {
+                match receiver.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            };
+            if queued.is_none() {
+                if self.pending_present && self.renderer.has_presentable_frame() {
+                    if let Some(target) = self.acquire()? { self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?; }
+                } else {
+                    self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
+                }
+            }
+            if queued.is_none() {
+                if telemetry_enabled && let Ok(mut snapshot) = worker_telemetry.try_lock() {
+                    *snapshot = self.renderer.telemetry();
+                    snapshot.resident_bytes += self.presenter.proof_storage_bytes();
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                timing.presented(self.child.take_presented());
+                #[cfg(any(test, feature = "test-support"))]
+                timing.camera_feedback(self.child.take_camera_feedback());
+                while let Some(image) = self.renderer.take_thumbnail() {
+                    reply
+                        .send(Reply::Thumbnail(image.map_err(error)?))
+                        .map_err(error)?;
+                }
+                if let Some(image) = self.renderer.take_brush_stamp() {
+                    stamp_flight = false;
+                    reply.send(Reply::BrushStamp(image.map_err(error))).map_err(error)?;
+                    notify_brush_stamp(&self.wake, &self.presented_chrome);
+                }
+                if !stamp_flight && pending_frames.is_empty()
+                    && let Some((id,request)) = pending_stamp.as_ref()
+                {
+                    match self.renderer.request_brush_stamp(*id,request) {
+                        Ok(true) => { pending_stamp=None; stamp_flight=true; },
+                        Ok(false) => (),
+                        Err(failure) => {
+                            pending_stamp=None;
+                            reply.send(Reply::BrushStamp(Err(error(failure)))).map_err(error)?;
+                            notify_brush_stamp(&self.wake, &self.presented_chrome);
+                        },
+                    }
+                }
+                if let Some(color) = self.renderer.take_color_sample() {
+                    reply
+                        .send(Reply::ColorSample(color.map_err(error)))
+                        .map_err(error)?;
+                }
+                if let Some(result) = self.renderer.take_selection_paint() {
+                    reply.send(Reply::SelectionPaint(selection_generation, result.map_err(error))).map_err(error)?;
+                }
+                if let Some(region) = self.renderer.take_region() {
+                    reply
+                        .send(Reply::Region(region_generation, region.map_err(error)))
+                        .map_err(error)?;
+                }
+                // The worker can advance a chunk independently of GTK's UI poll.
+                // Apply the same priority already used for optional thumbnails.
+                if last_canvas_frame.elapsed() >= Duration::from_millis(50) {
+                    while let Some(image) = self.renderer.take_filter_previews() {
+                        reply
+                            .send(Reply::FilterPreviews(filter_preview_generation, image.map_err(error)))
+                            .map_err(error)?;
+                    }
+                }
+                if let Some(result) = self.renderer.take_effect_validation() {
+                    reply.send(Reply::EffectValidation(result)).map_err(error)?;
+                }
+            }
+            // A small preview can wait through continuous drawing/navigation.
+            // Batching bounds interruption when input resumes during idle work;
+            // the quiet period keeps those batches from competing every frame.
+            let thumbnail_ready = queued.is_none() && !pending_thumbnails.is_empty()
+                && last_canvas_frame.elapsed() >= Duration::from_millis(50);
+            let ready = context_capture.is_none() && !document_drawn && self.initial_completion.is_none() && startup_progress.canvas_ready
+                && pending_frames.front().is_some_and(|frame|frame.dabs.is_empty() || startup_progress.brush_ready)
+                && self.renderer.can_submit() && self.renderer.raster_preparation_ready(preparation_progress);
+            let queued = match queued.map(PreparationCommand::Command).unwrap_or_else(|| preparation_command(receiver,ready)) {
+                PreparationCommand::Command(command)=>Some(command),
+                PreparationCommand::Ready=>continue,
+                PreparationCommand::Wait=>None,
+                PreparationCommand::Closed=>break,
+            };
+            let next = match queued {
+                Some(command) => Ok(command),
+                None => {
+                    let quiet = last_canvas_frame + Duration::from_millis(50);
+                    let display = !self.hidden && (self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
+                        || self.child.feedback_pending() || self.launch_frame.submitted || self.presenter.screen_check_busy());
+                    let idle = if thumbnail_ready { FrameDemand::after(Duration::from_millis(1)) }
+                        else if !pending_thumbnails.is_empty() || self.renderer.filter_previews_pending() && quiet > std::time::Instant::now() { FrameDemand::WaitUntil(quiet) }
+                        else { FrameDemand::Wait };
+                    let screen = if self.hdr_encoding.is_some() { FrameDemand::after(Duration::from_millis(100)) }
+                        else if self.child.watching_display() || self.screen_check.is_some() { FrameDemand::after(SCREEN_CHECK_DELAY) }
+                        else { FrameDemand::Wait };
+                    self.publish_demand(report);
+                    let regions = if self.renderer.region_step_runnable() { FrameDemand::Work } else { FrameDemand::Wait };
+                    let demand = [regions, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
+                        .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
+                    receive(receiver, demand)
+                }
+            };
+            let mut command = match next {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) if context_capture.is_some() => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !self.pending_present
+                        && pending_frames.is_empty()
+                        && count.load(Ordering::Acquire) == 0
+                        && self.last_publish.elapsed() >= SCREEN_CHECK_DELAY
+                        && self.presenter.check_screen(&self.renderer)
+                    {
+                        self.checked_generation = self.screen_generation;
+                    }
+                    // Visible canvas work wins over background layer artwork.
+                    // A whole-photo thumbnail scan used to block this owner for
+                    // ~200 ms even though every camera frame rendered in <2 ms.
+                    if thumbnail_ready && count.load(Ordering::Acquire) == 0
+                        && let Some(&(id, target)) = pending_thumbnails.front()
+                    {
+                        let result = self.renderer.prepare_thumbnail_batch(target).and_then(|ready| {
+                            if ready { self.renderer.request_thumbnail(id, target).map(|_| true) } else { Ok(false) }
+                        });
+                        self.report_frame(report);
+                        match result {
+                            Ok(false) => (),
+                            Ok(true) => { pending_thumbnails.pop_front(); },
+                            Err(layer_render_wgpu::GpuRasterError::ThumbnailUnavailable(_)) => {
+                                pending_thumbnails.pop_front();
+                                reply.send(Reply::ThumbnailCancelled(id)).map_err(error)?;
+                            }
+                            Err(failure) => return Err(error(failure)),
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Command::PendingDependency(reply) = command {
+                let missing = pending_frames.front().is_some_and(|frame|
+                    frame.pending_rasters.0.iter().any(|(raster, _)| raster.try_data().is_none()));
+                let _ = reply.send((pending_frames.len(), missing));
+                continue;
+            }
+            if context_capture.is_some() {
+                match command {
+                    Command::Stop => break,
+                    Command::Park(reply) => { park = Some(reply); break; },
+                    command => deferred.push_back(command),
+                }
+                continue;
+            }
+            if self.initial_completion.is_some() && !matches!(command, Command::Stop | Command::Park(_) | Command::CanvasTransition(_) | Command::Hidden(_) | Command::Wake | Command::PreparationReady | Command::ReleaseChrome(_)) {
+                deferred.push_back(command);
+                continue;
+            }
+            if !document_drawn
+                && matches!(
+                    command,
+                    Command::Region(..)
+                        | Command::SelectionPaint(..)
+                        | Command::Thumbnail(..)
+                        | Command::Analysis(..)
+                        | Command::AcceptAnalysis(..)
+                        | Command::RetainAnalyses(..)
+                        | Command::Snapshot(..)
+                        | Command::ColorSample(_)
+                        | Command::FilterPreviews(..)
+                )
+            {
+                deferred.push_back(command);
+                continue;
+            }
+            if !command.ready_after_frames(!pending_frames.is_empty()) {
+                deferred.push_back(command);
+                continue;
+            }
+            if let Some(presentation) = command.take_presentation() { self.pending_presentation = Some(presentation); }
+            match command {
+                #[cfg(any(test, feature = "test-support"))]
+                Command::PendingDependency(_) => unreachable!(),
+                Command::SeedContext(context) => self.renderer.seed_evaluation_context(context),
+                Command::CaptureContext(request) => context_capture = Some(request),
+                Command::LocalTone(guide, reply) => {
+                    let result = self
+                        .presenter
+                        .set_gpu_local_tone_guide(&self.renderer, guide)
+                        .map_err(error);
+                    if result.is_ok() {
+                        self.pending_present = self.last_view.is_some();
+                    }
+                    let _ = reply.send(result);
+                }
+                Command::HdrView(rendition, preview_sdr) => {
+                    if rendition.is_some() && !self.hdr_attempted {
+                        self.enable_hdr()?;
+                        self.report_display(reply)?;
+                    }
+                    self.hdr_rendition = rendition;
+                    self.renderer.set_ui_rendition(rendition).map_err(error)?;
+                    self.preview_sdr = preview_sdr;
+                    self.update_hdr_view()?;
+                    self.pending_present = self.last_view.is_some();
+                }
+                Command::LaunchFrame(request) => {
+                    self.pending_present |= request.is_some() && self.last_view.is_some();
+                    self.launch_frame.request(request);
+                }
+                Command::Screen(generation, headroom, check) => {
+                    self.screen_generation = generation;
+                    self.screen_headroom = headroom;
+                    self.screen_check = check;
+                    self.presenter.set_screen_check(&self.renderer, check);
+                    self.pending_present = self.last_view.is_some();
+                }
+                Command::Proof(lut, enabled, gamut, reply) => {
+                    let result = self.presenter.set_proof(&self.renderer, lut, enabled, gamut).map_err(error);
+                    if result.is_ok() { self.pending_present = self.last_view.is_some(); }
+                    let _ = reply.send(result);
+                }
+                Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty()),
+                Command::AdoptColor(id) => {
+                    self.adopt_color(id, telemetry_enabled)?;
+                    startup_input = None;
+                    startup_progress = layer_render_wgpu::StartupProgress::COMPLETE;
+                    document_drawn = true;
+                    reply.send(Reply::ColorAdopted(id, self.renderer.brush_sources(), self.renderer.snapshot_gpu(), self.renderer.shader_activity())).map_err(error)?;
+                }
+                Command::DiscardColor(id, reply) => {
+                    self.discard_color(id);
+                    let _ = reply.send(());
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                Command::FailNextFrame => fail_next_frame = true,
+                Command::MovingLayer(layer) => self.renderer.prepare_moving_layer(layer),
+                Command::MovingPixels(pixels) => self.renderer.prepare_moving_pixels(pixels),
+                Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
+                Command::Liquify(target) => self.renderer.prepare_liquify(target),
+                Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
+                Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
+                Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
+                Command::RetireStrokeSources => self.renderer.retire_stroke_sources(),
+                Command::Startup(generation, inputs) => {
+                    let (document, brush, transform) = *inputs;
+                    startup_input = Some((generation, document, brush, transform));
+                    startup_progress = Default::default();
+                }
+                Command::FinishStartupCatalog => self.renderer.finish_startup_catalog(),
+                Command::PrepareContext(inputs) => {
+                    let (document, brush, context) = *inputs;
+                    self.renderer.prepare_context(&document, &brush, context);
+                }
+                Command::SelectionPaint(generation, update) => {
+                    if generation != selection_generation { continue; }
+                    let result = self.renderer.paint_selection(&update).map_err(error);
+                    reply.send(Reply::SelectionPaintAck(generation, result)).map_err(error)?;
+                }
+                Command::CancelSelectionPaint(generation) => {
+                    selection_generation = generation; self.renderer.cancel_selection_paint();
+                    self.overlays = None;
+                }
+                Command::QuickMaskThumbnail(selection) => self.renderer.set_quick_mask_thumbnail(selection.as_ref()),
+                Command::CancelRegion(generation) => {
+                    region_generation = generation;
+                    deferred.retain(|c| !matches!(c, Command::Region(..)));
+                    self.renderer.cancel_region();
+                }
+                Command::Region(generation, request) => {
+                    region_generation = generation;
+                    let result = self.renderer.request_region(request);
+                    if !matches!(result, Ok(true)) {
+                        reply
+                            .send(Reply::Region(generation, Err(result
+                                .err()
+                                .map(error)
+                                .unwrap_or_else(|| "Region detector is busy".into()))))
+                            .map_err(error)?;
+                    }
+                }
+                Command::EffectValidation(request) => {
+                    let request_id = request.request_id;
+                    let result = self.renderer.request_effect_validation(request);
+                    if !matches!(result, Ok(true)) {
+                        reply
+                            .send(Reply::EffectValidation(
+                                layer_render::EffectValidationResult {
+                                    request_id,
+                                    result: Err(result
+                                        .err()
+                                        .map(error)
+                                        .unwrap_or_else(|| "Filter validator busy".into())),
+                                },
+                            ))
+                            .map_err(error)?;
+                    }
+                }
+                Command::Telemetry(enabled) => {
+                    telemetry_enabled = enabled;
+                    self.renderer.set_telemetry_enabled(enabled);
+                }
+                Command::CancelFilterPreviews(generation) => {
+                    filter_preview_generation = generation;
+                    self.renderer.cancel_filter_previews();
+                }
+                Command::FilterPreviews(generation, request) => {
+                    if generation < filter_preview_generation { continue; }
+                    filter_preview_generation = generation;
+                    let result = self
+                        .renderer
+                        .request_filter_previews(request)
+                        .map_err(error);
+                    if !matches!(result, Ok(true)) {
+                        reply
+                            .send(Reply::FilterPreviews(generation, Err(result
+                                .err()
+                                .unwrap_or_else(|| "Preview renderer busy".into()))))
+                            .map_err(error)?;
+                    }
+                }
+                Command::BrushStamp(id, request) => { pending_stamp=Some((id,request)); }
+                Command::Thumbnail(id, target) => {
+                    pending_thumbnails.push_back((id, target));
+                }
+                Command::Analysis(query, sender) => {
+                    let _ = sender.send(layer_render_wgpu::effect_analysis::Job::start(self.renderer.snapshot_gpu(), query));
+                }
+                Command::AcceptAnalysis(candidate) => { self.renderer.apply_effect_analysis(candidate); self.report_frame(report); },
+                Command::RetainAnalyses(layers) => { self.renderer.retain_effect_analyses(&layers).map_err(error)?; self.report_frame(report); },
+                Command::Snapshot(request, sender) => {
+                    let _ = sender.send(layer_render_wgpu::snapshot::SnapshotJob::start(self.renderer.snapshot_gpu(), request));
+                }
+                Command::ColorSample(request) => {
+                    let result = self.renderer.request_color_sample(request);
+                    if !matches!(result, Ok(true)) {
+                        reply
+                            .send(Reply::ColorSample(Err(result
+                                .err()
+                                .map(error)
+                                .unwrap_or_else(|| "Color sampler is busy".into()))))
+                            .map_err(error)?;
+                    }
+                }
+                Command::Wake => (),
+                Command::PreparationReady => {if let Some(wake)=&self.preparation_wake {wake.take();}if let Some(preparation)=&self.preparation {preparation.queued.store(false,Ordering::Release);}},
+                Command::ReleaseChrome(revision) => {
+                    if self.chrome.release(revision) {
+                        self.child.synchronize(false)?;
+                    }
+                }
+                Command::Present(_) => {
+                    self.apply_presentation()?;
+                    if let Some(target) = self.acquire()? { self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?; }
+                }
+                Command::Frame(frame, _) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    if fail_next_frame {
+                        self.inject_validation_failure();
+                    }
+                    self.chrome_requests.considered(frame.input_order);
+                    let admitted = admit_frame(Some(frame), &mut pending_frames,
+                        |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
+                    if admitted != 0 {
+                        last_canvas_frame = std::time::Instant::now();
+                        document_drawn = true;
+                        self.release_frames(count, admitted);
+                    }
+                }
+                Command::Asset(id, asset) => {
+                    let [width, height] = asset.extent;
+                    self.renderer
+                        .prepare_asset(
+                            &id,
+                            HostImage { width, height, stride: width, format: asset.format, bytes: &asset.bytes },
+                        )
+                        .map_err(error)?;
+                }
+                Command::Release(id) => self.renderer.release_asset(&id),
+                #[cfg(any(test, feature = "test-support"))]
+                Command::DocumentPixels(request_id, reply) => {
+                    let [width, height] = self.renderer.document_extent();
+                    let pixels = self.renderer.readback_srgb_rgba8().map_err(error);
+                    let _ = reply.send(pixels.map(|bytes| ReadbackImage {
+                        request_id,
+                        width,
+                        height,
+                        stride: width * 4,
+                        bytes,
+                    }));
+                }
+                Command::Capture(view, reply) => {
+                    let _ = reply.send(self.capture(view));
+                }
+                Command::CanvasTransition(alpha) => {
+                    self.renderer.set_canvas_transition(alpha);
+                    self.pending_present |= self.last_view.is_some_and(|view| {
+                        self.presenter.needs_present(&self.renderer, view, self.surround)
+                    });
+                }
+                Command::Hidden(hidden) => self.hidden = hidden,
+                Command::Stop => break,
+                Command::Park(reply) => { park = Some(reply); break; },
+            }
+        }
+        report.final_context.complete(Ok(self.renderer.evaluation_context()));
+        if let Some(reply) = park {
+            if let Some(transition) = self.transition.take() {
+                let mut state = transition.state.lock().unwrap();
+                if state.ready { reply.finish(transition.take_value(&mut state)); }
+                else { state.forward = Some(reply); }
+            } else {
+                let held = self.presenter.capture_held(self.renderer.device(), self.renderer.queue());
+                reply.finish(Some(NativeTransition { extent: [self.config.width,self.config.height], surface: self.surface, instance: self.instance, child: self.child, held, parents: Vec::new() }));
+            }
+        }
+        Ok(())
+    }
+    fn new(
+        parent: Box<dyn CanvasParent>,
+        wake: Arc<dyn WakeHost>,
+        clock: Arc<FrameClock>,
+        presented_chrome: Arc<ChromeStatus>,
+        backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+        color: layer_core::color::DocumentColor,
+        localization: &layer_ui::Localizer,
+    ) -> Result<Self, String> {
+        let mut child = parent.create_surface(clock.clone())?;
+        let compositor_gpu = child.compositor_gpu()?;
+        let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::VULKAN;
+        descriptor.flags = descriptor.flags.with_env();
+        let instance = layer_host::gpu::native_instance(descriptor);
+        let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described) =
+            if let Some(offscreen_format) = child.offscreen_format() {
+                let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+                    &instance,
+                    localization,
+                    layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+                ))?;
+                let config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    format: offscreen_format,
+                    color_space: wgpu::SurfaceColorSpace::Srgb,
+                    width: 1,
+                    height: 1,
+                    present_mode: wgpu::PresentMode::Mailbox,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: wgpu::CompositeAlphaMode::PreMultiplied,
+                    view_formats: vec![],
+                };
+                (
+                    gpu,
+                    WorkerSurface::Offscreen {
+                        format: offscreen_format,
+                        texture: None,
+                    },
+                    config,
+                    crate::display_color::ViewColor::Srgb,
+                    false,
+                    None,
+                    false,
+                )
+            } else {
+                let surface = unsafe { instance.create_surface_unsafe(child.target()) }.map_err(error)?;
+                let preferred = |adapter: &wgpu::Adapter| layer_host::gpu::prefers_compositor_adapter(
+                    &adapter.get_info(), compositor_gpu.as_deref(), launcher_chose_gpu);
+                let gpu = pollster::block_on(layer_host::gpu::process_gpu(&instance, &surface, localization,
+                    layer_host::gpu::AdapterChoice::Prefer(&preferred), &canvas_refusal))?;
+                let adapter = gpu.factory.adapter();
+                let caps = surface.get_capabilities(adapter);
+                let mut config = surface
+                    .get_default_config(adapter, 1, 1)
+                    .ok_or("Vulkan Wayland swapchain unavailable")?;
+                let hdr_float_supported = caps.color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::PASS_THROUGH);
+                let hdr_encoding = if color.depth.is_float() && hdr_float_supported {
+                    child.describe_hdr()?
+                } else { None };
+                let (format, color_space, sdr_described, view_color) = if hdr_encoding.is_some() {
+                    (wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::PassThrough, false, crate::display_color::ViewColor::Srgb)
+                } else {
+                    let sdr = crate::display_color::ViewColor::sdr_surface(&caps, child.compositor_describes_wide_color()?)
+                        .ok_or(EIGHT_BIT_SURFACE)?;
+                    let view_color = if sdr.described { child.describe_sdr()? } else { crate::display_color::ViewColor::Srgb };
+                    (sdr.format, sdr.color_space, sdr.described, view_color)
+                };
+                config.color_space = color_space;
+                config.format = format;
+                config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+                config.present_mode = wgpu::PresentMode::Mailbox;
+                config.desired_maximum_frame_latency = 2;
+                config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
+                eprintln!(
+                    "Wayland canvas GPU: {:?}, {:?}, {:?}; compositor GPU {compositor_gpu:?}, launcher choice {launcher_chose_gpu}",
+                    adapter.get_info(),
+                    config.present_mode,
+                    config.format
+                );
+                eprintln!("Wayland canvas color: {:?}; available: {:?}", config.color_space, caps.format_capabilities);
+                (
+                    gpu,
+                    WorkerSurface::Surface(surface),
+                    config,
+                    view_color,
+                    hdr_float_supported,
+                    hdr_encoding,
+                    sdr_described,
+                )
+            };
+        let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
+        renderer.configure_ui_previews(view_color.space()).map_err(error)?;
+        let presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        Ok(Self {
+            clock,
+            transition: None,
+            watch: gpu.watch,
+            device_failure: None,
+            preparation:None,preparation_wake:None,
+            view_color,
+            overlays: None,
+            surface,
+            instance,
+            child,
+            renderer,
+            presenter,
+            prepared_color: None,
+            config,
+            surface_configured: false,
+            last_view: None,
+            pending_presentation: None,
+            surround: [0.; 4],
+            geometry: None,
+            geometry_changed: false,
+            wake,
+            backdrop,
+            backdrop_revision: 0,
+            picker: None,
+            cursor: Vec::new(),
+            cursor_scale: 1.0,
+            overviews: Vec::new(),
+            pending_present: false,
+            hdr_encoding,
+            hdr_float_supported,
+            sdr_described,
+            hdr_attempted: color.depth.is_float(),
+            hdr_rendition: color.depth.is_float().then_some(Default::default()),
+            preview_sdr: false,
+            display_headroom: 1.,
+            screen_headroom: 1.,
+            screen_check: None,
+            screen_generation: 0,
+            checked_generation: 0,
+            screen_reported: None,
+            last_publish: std::time::Instant::now(),
+            chrome: ChromeHandoff::default(),
+            chrome_requests: ChromeRequests::default(),
+            presented_chrome,
+            initial_completion: None,
+            launch_frame: LaunchFrame::default(),
+            last_owner: None,
+            hidden: false,
+            carried: PendingRasters::default(),
+        })
+    }
+    /// Publish whether the renderer has work for later frames, and wake an
+    /// idle canvas when it newly does. A retouching stroke that missed its
+    /// source is kept for the session to replay.
+    fn report_frame(&mut self, report: &FrameReport) {
+        let showing = self.renderer.showing_drawing();
+        let navigator = self.renderer.showing_navigator();
+        let drawing_changed = report.showing_drawing.swap(showing, Ordering::AcqRel) != showing;
+        let navigator_changed = report.showing_navigator.swap(navigator, Ordering::AcqRel) != navigator;
+        if drawing_changed || navigator_changed {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
+        if let Ok(mut key)=report.fill_preview.try_write(){*key=self.renderer.fill_preview_ready();}
+        if let Ok(mut context) = report.context.try_write() { *context = self.renderer.evaluation_context(); }
+        if let Some(stroke) = self.renderer.take_retouch_miss() {
+            report.retouch_miss.store(stroke.0, Ordering::Release);
+        }
+        let layer_render::WetStatus { wet, dropped, quiet, unowned } = self.renderer.wet_status();
+        let mut status = report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = status.wet != wet || !dropped.is_empty() || !quiet.is_empty() || !unowned.is_empty();
+        status.wet = wet;
+        status.dropped.extend(dropped);
+        status.quiet.extend(quiet);
+        status.unowned.extend(unowned);
+        drop(status);
+        if changed { wake_canvas(&self.wake, &self.presented_chrome); }
+        if let Some(state) = &self.overlays && let Some(overlay) = &state.paper
+            && self.renderer.paper_overlay_ready(&overlay.paper) {
+            report.paper_drawn.store(state.paper_generation, Ordering::Release);
+        }
+        self.publish_demand(report);
+    }
+    fn publish_demand(&self, report: &FrameReport) {
+        let pending = self.renderer.next_frame() == FrameDemand::Work;
+        if report.pending_work.swap(pending, Ordering::AcqRel) != pending && pending {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
+    }
+    fn release_frames(&self, count: &AtomicUsize, admitted: usize) {
+        if count.fetch_sub(admitted, Ordering::AcqRel) >= FRAMES_IN_FLIGHT { wake_canvas(&self.wake, &self.presented_chrome); }
+    }
+    fn report_display(&self, reply: &Replies) -> Result<(), String> {
+        reply.send(Reply::DisplayHeadroom(self.display_headroom, self.hdr_encoding)).map_err(error)?;
+        Ok(())
+    }
+    fn enable_hdr(&mut self) -> Result<(), String> {
+        self.hdr_attempted = true;
+        if !self.hdr_float_supported { return Ok(()); }
+        let Some(encoding) = self.child.describe_hdr()? else { return Ok(()); };
+        let mut presenter = workspace_presenter(&self.renderer, wgpu::TextureFormat::Rgba16Float, encoding)?;
+        presenter.inherit_proof(&self.renderer, &self.presenter);
+        presenter.set_screen_check(&self.renderer, self.screen_check);
+        self.presenter = presenter;
+        self.hdr_encoding = Some(encoding);
+        self.config.format = wgpu::TextureFormat::Rgba16Float;
+        self.config.color_space = wgpu::SurfaceColorSpace::PassThrough;
+        self.surface_configured = false;
+        self.last_view = None;
+        self.pending_presentation = None;
+        self.pending_present = false;
+        Ok(())
+    }
+    fn update_hdr_view(&mut self) -> Result<(), String> {
+        let headroom = if self.preview_sdr { 1. } else { self.display_headroom };
+        self.presenter.set_hdr_view(&self.renderer, self.hdr_rendition, headroom).map_err(error)?;
+        // Wayland may deliver an HDR display hint before GTK has supplied the
+        // first canvas geometry. Update the transform now, but only redraw an
+        // existing frame: acquire() configures the swapchain before publication.
+        self.pending_present = self.last_view.is_some();
+        Ok(())
+    }
+    fn draw_ready_frame(
+        &mut self,
+        frame: &mut Frame,
+        startup: &layer_render_wgpu::StartupProgress,
+        report: &FrameReport,
+        #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
+    ) -> Result<bool, String> {
+        if frame.withdraw_refused(report) {
+            self.renderer.set_canvas_transition(frame.canvas_transition);
+            self.carried.0.append(&mut frame.pending_rasters.0);
+            return Ok(true);
+        }
+        if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view()); }
+        if self.initial_completion.is_some() || !startup.canvas_ready
+            || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
+            || frame.waits_for_raster() && !self.renderer.raster_ready() {
+            return Ok(false);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        timing.begin(frame.queued_ns);
+        if !self.draw(frame, report, #[cfg(any(test, feature = "test-support"))] timing)? { self.report_frame(report); return Ok(false); }
+        self.report_frame(report);
+        Ok(true)
+    }
+    fn apply_pending_chrome(&mut self) -> Result<(), String> {
+        while let Some(chrome) = self.chrome_requests.take_ready() { self.set_chrome(&chrome)?; }
+        Ok(())
+    }
+    fn publish_chrome(&mut self, #[cfg(any(test, feature = "test-support"))] queued_frames_at_admission: usize) -> Result<(), String> {
+        self.apply_pending_chrome()?;
+        if self.chrome.needs_publication()
+            && self.renderer.has_presentable_frame()
+            && let Some(target) = self.acquire()? {
+            self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
+        }
+        Ok(())
+    }
+    fn set_chrome(&mut self, chrome: &ChromePresentation) -> Result<(), String> {
+        if !self.chrome.request(chrome.revision, chrome.hold) { return Ok(()); }
+        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        self.apply_chrome(chrome);
+        Ok(())
+    }
+    fn apply_chrome(&mut self, chrome: &ChromePresentation) {
+        self.surround = chrome.surround;
+        self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
+        self.presenter.set_backdrop_full_cache(&self.renderer, chrome.backdrop_full_cache);
+        self.presenter.set_panel_surfaces(&self.renderer, &chrome.panels);
+        self.overviews.clone_from(&chrome.overviews);
+        self.presenter.set_overviews(&self.renderer, &self.overviews);
+    }
+    fn prepare_initial_chrome(&mut self) {
+        if self.chrome.first != FirstChrome::Preparing { return; }
+        if let Some(done) = &self.initial_completion {
+            if done.load(Ordering::Acquire) {
+                self.chrome.ready();
+                self.presented_chrome.value.store(CHROME_READY, Ordering::Release);
+                notify_chrome_ready(&self.wake, &self.presented_chrome);
+            }
+        } else if self.last_view.is_some() && self.renderer.has_presentable_frame()
+            && self.presenter.pipelines_ready(&self.renderer) && self.presenter.chrome_ready() {
+            let done = Arc::new(AtomicBool::new(false));
+            let completed = done.clone();
+            self.renderer.on_gpu_done(move || completed.store(true, Ordering::Release));
+            self.initial_completion = Some(done);
+        }
+    }
+    fn set_view(&mut self, view: ViewState, geometry: Geometry) -> Result<(), String> {
+        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        self.presenter.set_corner_radius(geometry.corner_radius * geometry.scale as f32);
+        self.last_view = Some(view);
+        self.geometry_changed |= self.geometry != Some(geometry);
+        self.geometry = Some(geometry);
+        self.pending_present = true;
+        Ok(())
+    }
+    fn apply_presentation(&mut self) -> Result<(), String> {
+        let Some(Presentation { view, geometry, cursor, picker }) = self.pending_presentation.take() else { return Ok(()); };
+        self.set_view(view, geometry)?;
+        self.cursor = cursor;
+        self.picker = picker;
+        self.cursor_scale = geometry.scale as f32;
+        self.presenter.set_color_picker(self.picker);
+        self.presenter.set_cursor(self.renderer.device(), &self.cursor, self.cursor_scale);
+        Ok(())
+    }
+    fn apply_overlays(&mut self, state: &Arc<Overlays>, #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing) -> Result<(), String> {
+        if self.overlays.as_ref().is_some_and(|current| Arc::ptr_eq(current, state)) { return Ok(()); }
+        self.renderer.set_selection_overlay(state.selection_overlay);
+        self.renderer.set_selection_outline(state.selection.as_ref()).map_err(error)?;
+        self.renderer.set_crop_overlay(state.crop);
+        self.renderer.set_vector_preview(state.vector_preview.clone());
+        self.renderer.set_vector_motion(state.vector_motion.clone());
+        self.renderer.set_clipping_preview(state.clipping[0], state.clipping[1]);
+        self.renderer.set_paper_overlay(state.paper.clone());
+        #[cfg(any(test, feature = "test-support"))]
+        if self.overlays.as_ref().and_then(|current| current.paper.as_ref()) != state.paper.as_ref() { timing.paper_overlay(); }
+        self.overlays = Some(state.clone());
+        Ok(())
+    }
+    fn draw(
+        &mut self,
+        frame: &mut Frame,
+        report: &FrameReport,
+        #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
+    ) -> Result<bool, String> {
+        if let Some(failure) = self.watch.failure() {
+            return Err(failure);
+        }
+        let mut draw_start = std::time::Instant::now();
+        if frame.present {
+            self.set_chrome(&frame.chrome)?;
+            self.apply_pending_chrome()?;
+            self.apply_presentation()?;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        timing.rendering(&self.renderer);
+        self.renderer
+            .resize_surface(frame.view.width_px, frame.view.height_px)
+            .map_err(error)?;
+        self.apply_overlays(&frame.overlays, #[cfg(any(test, feature = "test-support"))] timing)?;
+        let _presentation = self.renderer.prioritize_raster_presentation();
+        #[cfg(any(test, feature = "test-support"))]
+        if frame.waits_for_raster() {
+            timing.raster_commit();
+        }
+        self.renderer.set_fill_preview(frame.fill_preview.clone());
+        self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
+        self.renderer.set_fill_reveal(frame.fill_reveal);
+        self.renderer.set_canvas_transition(frame.canvas_transition);
+        match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
+            std::task::Poll::Pending => return Ok(false),
+            std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {
+                self.carried.0.append(&mut frame.pending_rasters.0);
+                wake_canvas(&self.wake, &self.presented_chrome);
+                return Ok(true);
+            },
+        }
+        self.last_owner = Some(frame.scene.view().owner());
+        if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
+        #[cfg(any(test, feature = "test-support"))]
+        timing.photo_frame(frame.scene.view());
+        #[cfg(any(test, feature = "test-support"))]
+        timing.mark(0);
+        if !frame.present {return Ok(true);}
+        self.pending_present = presentation_needed(self.last_view, self.chrome.changed() || self.geometry_changed,
+            |view| self.presenter.needs_present(&self.renderer, view, self.surround));
+        let target = if self.pending_present {
+            #[cfg(any(test, feature = "test-support"))]
+            let target = timing.acquire(|| self.acquire())?;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let target = self.acquire()?;
+            target
+        } else { None };
+        if let Some(target) = target {
+            self.publish(
+                target,
+                frame.stroke_target,
+                #[cfg(any(test, feature = "test-support"))]
+                Some(timing),
+                #[cfg(any(test, feature = "test-support"))]
+                None,
+            )?;
+        }
+        self.child.observe_draw_work(draw_start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        Ok(true)
+    }
+    fn configure_surface(&mut self) {
+        match &mut self.surface {
+            WorkerSurface::Surface(surface) => {
+                surface.configure(self.renderer.device(), &self.config);
+            }
+            WorkerSurface::Offscreen { format, texture } => {
+                *texture = Some(self.renderer.device().create_texture(
+                    &wgpu::TextureDescriptor {
+                        label: Some("offscreen canvas surface"),
+                        size: wgpu::Extent3d {
+                            width: self.config.width.max(1),
+                            height: self.config.height.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: *format,
+                        usage: self.config.usage,
+                        view_formats: &[],
+                    },
+                ));
+            }
+        }
+        self.surface_configured = true;
+        self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
+    }
+
+    fn acquire(&mut self) -> Result<Option<AcquiredCanvasTarget>, String> {
+        if let Some(transition) = &self.transition {
+            let Some(native) = transition.take() else { return Ok(None); };
+            self.transition = None;
+            if let Some(mut native) = native {
+                native.child.set_clock(self.clock.clone());
+                if self.hdr_encoding.is_some() { let _ = native.child.describe_hdr()?; }
+                else if self.sdr_described { let _ = native.child.describe_sdr()?; }
+                self.surface = native.surface;
+                self.instance = native.instance;
+                self.child = native.child;
+                self.surface_configured = false;
+                self.presenter.adopt_held(native.held);
+            }
+        }
+        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        if !self.chrome.can_present() { return Ok(None); }
+        if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(None);}
+        if !self.renderer.has_presentable_frame() { return Ok(None); }
+        let view = self.last_view.expect("rendered document");
+        let target_extent = if self.child.has_viewport() {
+            let bucket = |px: u32| px.max(1).div_ceil(128) * 128;
+            let needed = [bucket(view.width_px), bucket(view.height_px)];
+            if self.surface_configured {
+                [
+                    if self.config.width > needed[0] + 256 {
+                        needed[0]
+                    } else {
+                        self.config.width.max(needed[0])
+                    },
+                    if self.config.height > needed[1] + 256 {
+                        needed[1]
+                    } else {
+                        self.config.height.max(needed[1])
+                    },
+                ]
+            } else {
+                needed
+            }
+        } else {
+            [view.width_px, view.height_px]
+        };
+        if !self.surface_configured || [self.config.width, self.config.height] != target_extent {
+            self.config.width = target_extent[0];
+            self.config.height = target_extent[1];
+            self.configure_surface();
+        }
+        match &self.surface {
+            WorkerSurface::Surface(surface) => match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(target)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(target) => {
+                    Ok(Some(AcquiredCanvasTarget::Surface(target)))
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    Ok(None)
+                }
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    self.configure_surface();
+                    Ok(None)
+                }
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    self.surface = WorkerSurface::Surface(
+                        unsafe { self.instance.create_surface_unsafe(self.child.target()) }
+                            .map_err(error)?,
+                    );
+                    self.configure_surface();
+                    Ok(None)
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    Err("Wayland surface validation failed".into())
+                }
+            },
+            WorkerSurface::Offscreen { texture, .. } => {
+                Ok(texture.clone().map(AcquiredCanvasTarget::Offscreen))
+            }
+        }
+    }
+
+    fn publish(
+        &mut self,
+        target: AcquiredCanvasTarget,
+        stroke_target: Option<StrokeTarget>,
+        #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
+    ) -> Result<(), String> {
+        let _presentation = self.renderer.prioritize_raster_presentation();
+        self.last_publish = std::time::Instant::now();
+        let camera = self.last_view.expect("rendered document");
+        let surround = self.surround;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.camera_work(&self.renderer);
+            timing.hdr_view(self.hdr_rendition);
+        }
+        let view = target.texture().create_view(&Default::default());
+        let mut encoder = self
+            .renderer
+            .device()
+            .create_command_encoder(&Default::default());
+        self.presenter
+            .encode(&self.renderer, &mut encoder, &view, camera, surround)
+            .map_err(error)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.backdrop(self.presenter.backdrop_frames());
+            timing.overview(
+                (!self.overviews.is_empty()).then(|| self.renderer.canvas_preview_revision()),
+            );
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.encoded(&mut encoder);
+        }
+        let commands = encoder.finish();
+        if self.chrome.should_hold() { self.child.synchronize(true)?; }
+        if self.chrome.first == FirstChrome::Granted { self.child.initial_commit(); }
+        let moved = self.child.geometry(self.geometry.expect("rendered geometry"));
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.mark(1);
+        }
+        self.renderer.submit_commands([commands]);
+        let published = self.presenter.cached_backdrop().map(|(texture, reprojection)| {
+            self.backdrop_revision += 1;
+            let size = texture.size();
+            PublishedBackdrop {
+                texture: texture.clone(),
+                reprojection,
+                extent: [size.width, size.height],
+                revision: self.backdrop_revision,
+            }
+        });
+        if let Ok(mut slot) = self.backdrop.lock() { *slot = published; }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.mark(2);
+        }
+        let launch_commit = if let Some(completion) = self.launch_frame.submit(self.last_owner,
+            self.renderer.showing_drawing() && !self.renderer.has_pending_submission()) {
+            let done = completion.clone();
+            self.renderer.on_gpu_done(move || done.gpu_completed());
+            self.child.launch_frame(completion);
+            true
+        } else { false };
+        #[cfg(any(test, feature = "test-support"))]
+        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), stroke_target, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
+        #[cfg(not(any(test, feature = "test-support")))]
+        self.child.feedback(0, stroke_target);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = &timing {
+            timing.mark(3);
+        }
+        if let Some(geom) = self.geometry {
+            self.child.set_viewport_crop([camera.width_px, camera.height_px], geom.scale);
+        }
+        drop(view);
+        match target {
+            AcquiredCanvasTarget::Surface(surface_texture) => {
+                self.renderer.queue().present(surface_texture);
+            }
+            AcquiredCanvasTarget::Offscreen(_) => {
+                self.child.on_offscreen_present([camera.width_px, camera.height_px]);
+            }
+        }
+        if (launch_commit || self.chrome.needs_parent_commit(moved))
+            && self.presented_chrome.accepting.load(Ordering::Acquire)
+        {
+            self.wake.request_parent_commit();
+        }
+        if let Some(revision) = self.chrome.publish() {
+            if self.chrome.first == FirstChrome::Visible { self.presented_chrome.publish(revision); }
+            if self.chrome.hold { notify_chrome_ready(&self.wake, &self.presented_chrome); }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(timing) = timing {
+            timing.end(&self.renderer);
+        }
+        self.pending_present = false;
+        self.geometry_changed = false;
+        self.renderer.after_present();
+        Ok(())
+    }
+    fn capture(&mut self, color: crate::display_color::ViewColor) -> Result<ReadbackImage, String> {
+        let view = self.last_view.ok_or("Canvas has not rendered")?;
+        let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
+        presenter.inherit_proof(&self.renderer, &self.presenter);
+        presenter.inherit_backdrop(&self.renderer, &self.presenter);
+        presenter.set_screen_check(&self.renderer, self.screen_check);
+        presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
+        presenter.set_color_picker(self.picker);
+        presenter.set_cursor(self.renderer.device(), &self.cursor, self.cursor_scale);
+        presenter.set_overviews(&self.renderer, &self.overviews);
+        presenter.readback_rgba8(&self.renderer, view, self.surround).map_err(error)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_worker {
+    use super::*;
+
+    pub struct CommandSender(mpsc::Sender<Command>);
+    pub struct CommandReceiver(mpsc::Receiver<Command>);
+    pub struct ReplySender(mpsc::Sender<Reply>);
+    pub struct ReplyReceiver(mpsc::Receiver<Reply>);
+
+    pub enum TestReply {
+        Initialized,
+        EffectValidation(layer_render::EffectValidationResult),
+        Other,
+    }
+
+    pub fn command_channel() -> (CommandSender, CommandReceiver) {
+        let (tx, rx) = mpsc::channel();
+        (CommandSender(tx), CommandReceiver(rx))
+    }
+
+    pub fn reply_channel() -> (ReplySender, ReplyReceiver) {
+        let (tx, rx) = mpsc::channel();
+        (ReplySender(tx), ReplyReceiver(rx))
+    }
+
+    impl CommandSender {
+        pub fn stop(&self) -> Result<(), mpsc::SendError<()>> {
+            self.0.send(Command::Stop).map_err(|_| mpsc::SendError(()))
+        }
+        pub fn finish_startup_catalog(&self) -> Result<(), mpsc::SendError<()>> {
+            self.0.send(Command::FinishStartupCatalog).map_err(|_| mpsc::SendError(()))
+        }
+        pub fn effect_validation(&self, request: layer_render::EffectValidationRequest) -> Result<(), mpsc::SendError<()>> {
+            self.0.send(Command::EffectValidation(request)).map_err(|_| mpsc::SendError(()))
+        }
+    }
+
+    impl ReplyReceiver {
+        pub fn try_recv(&self) -> Result<TestReply, mpsc::TryRecvError> {
+            self.0.try_recv().map(|reply| match reply {
+                Reply::Initialized(..) => TestReply::Initialized,
+                Reply::EffectValidation(result) => TestReply::EffectValidation(result),
+                _ => TestReply::Other,
+            })
+        }
+    }
+
+    pub struct TestWorker(Worker);
+
+    impl TestWorker {
+        pub fn new(
+            parent: impl CanvasParent + 'static,
+            wake: Arc<dyn WakeHost>,
+            status: Arc<ChromeStatus>,
+            color: layer_core::color::DocumentColor,
+            localization: &layer_ui::Localizer,
+        ) -> Result<Self, String> {
+            Ok(Self(Worker::new(Box::new(parent), wake, Arc::default(), status, Arc::default(), color, localization)?))
+        }
+        pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
+        pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }
+        pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
+        pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
+        pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
+            self.0.run(&commands.0, &mpsc::channel().1, &reply.0, &Default::default(), &AtomicUsize::new(0), &Default::default(), Arc::default())
+        }
+    }
+}

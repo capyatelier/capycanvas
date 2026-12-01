@@ -1,7 +1,7 @@
 use layer_ui::{Battery, BatteryCharge, BatteryReading};
 use std::{fs, path::Path};
 
-pub(super) fn read(root: &Path) -> Option<Battery> {
+pub fn read(root: &Path) -> Option<Battery> {
     let mut batteries = Vec::new();
     for entry in fs::read_dir(root).ok()? {
         let path = entry.ok()?.path().join("uevent");

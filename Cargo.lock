@@ -1374,6 +1374,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-canvas-host"
+version = "1.1.0"
+dependencies = [
+ "layer-color",
+ "layer-core",
+ "layer-engine",
+ "layer-host",
+ "layer-render",
+ "layer-render-wgpu",
+ "layer-ui",
+ "libc",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "layer-color"
 version = "1.1.0"
 dependencies = [
@@ -1461,6 +1477,7 @@ dependencies = [
  "layer-core",
  "layer-engine",
  "layer-host",
+ "layer-linux-common",
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
@@ -1475,6 +1492,25 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wgpu",
+]
+
+[[package]]
+name = "layer-linux-common"
+version = "1.1.0"
+dependencies = [
+ "layer-canvas-host",
+ "layer-color",
+ "layer-core",
+ "layer-host",
+ "layer-render",
+ "layer-render-wgpu",
+ "layer-ui",
+ "libc",
+ "raw-window-handle",
+ "seccompiler",
  "wayland-client",
  "wayland-protocols",
  "wgpu",

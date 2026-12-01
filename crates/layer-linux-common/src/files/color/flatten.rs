@@ -1,8 +1,8 @@
 //! Share the portable full-composition copy writer with the other native hosts.
-use super::*;
-use layer_render_wgpu::snapshot::SnapshotGpu;
+use layer_core::{Document, color::{ConversionOptions, DocumentColor}};
+use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 
-pub(super) fn prepare(
+pub fn prepare(
     gpu: SnapshotGpu,
     project: Document,
     color: DocumentColor,

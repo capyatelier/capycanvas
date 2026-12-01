@@ -6,7 +6,7 @@ use layer_core::color::{
     rgb::{Matrix3, apply},
 };
 
-pub(super) struct Gamut {
+pub struct Gamut {
     pub space: RgbSpace,
     to_srgb: Matrix3,
     from_srgb: Matrix3,

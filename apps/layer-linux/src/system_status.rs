@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 #[path = "battery_font.rs"]
 mod battery_font;
-mod power;
+use layer_linux_common::system_status::power;
 pub(crate) use layer_ui::Battery;
 use std::{
     cell::{Cell, RefCell},

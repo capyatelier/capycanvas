@@ -42,106 +42,11 @@ pub const ACCENTS: [(&str, HexColor); 9] = [
     ("Slate", HexColor([0x6f, 0x83, 0x96])),
 ];
 pub const DEFAULT_ACCENT: HexColor = ACCENTS[0].1;
-const TINT_CHROMA: f64 = 0.05;
+pub use layer_color::{HexColor, TRANSPARENCY_CHECKER_CELL};
 pub const TRANSPARENCY_CHECKER: [HexColor; 2] = [
     HexColor([layer_color::TRANSPARENCY_CHECKER_SRGB[0]; 3]),
     HexColor([layer_color::TRANSPARENCY_CHECKER_SRGB[1]; 3]),
 ];
-pub const TRANSPARENCY_CHECKER_CELL: f32 = 5.;
-
-/// Opaque, validated six-digit sRGB. Serialized as a canonical #rrggbb string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct HexColor(pub [u8; 3]);
-impl TryFrom<String> for HexColor {
-    type Error = String;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let digits = value.strip_prefix('#').unwrap_or("");
-        if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Enter a hex color such as #333333.".into());
-        }
-        Ok(Self(std::array::from_fn(|i| {
-            u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).unwrap()
-        })))
-    }
-}
-impl From<HexColor> for String {
-    fn from(color: HexColor) -> Self {
-        color.to_string()
-    }
-}
-impl std::fmt::Display for HexColor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [r, g, b] = self.0;
-        write!(f, "#{r:02x}{g:02x}{b:02x}")
-    }
-}
-impl HexColor {
-    pub fn linear(self) -> [f32; 4] {
-        let [r, g, b] = self
-            .0
-            .map(|v| layer_core::color::srgb_decode(v as f32 / 255.0));
-        [r, g, b, 1.0]
-    }
-    fn oklab(self) -> [f64; 3] {
-        layer_core::color::oklab::to_lab(
-            self.0
-                .map(|v| layer_core::color::RgbSpace::Srgb.decode(f64::from(v) / 255.0)),
-        )
-    }
-    fn oklch(lightness: f64, chroma: f64, hue: f64) -> Self {
-        let rgb =
-            |c: f64| layer_core::color::oklab::from_lab([lightness, c * hue.cos(), c * hue.sin()]);
-        let fits = |c| rgb(c).iter().all(|v| (-1e-6..=1.0 + 1e-6).contains(v));
-        let chroma = if fits(chroma) {
-            chroma
-        } else {
-            let (mut fitting, mut over) = (0.0, chroma);
-            for _ in 0..24 {
-                let mid = (fitting + over) / 2.0;
-                if fits(mid) { fitting = mid } else { over = mid }
-            }
-            fitting
-        };
-        Self(rgb(chroma).map(|v| {
-            (layer_core::color::srgb_encode(v.clamp(0.0, 1.0) as f32) * 255.0).round() as u8
-        }))
-    }
-    fn tint(self, accent: HexColor, shift: f64) -> Self {
-        let [_, a, b] = accent.oklab();
-        Self::oklch(
-            (self.oklab()[0] + shift).clamp(0.0, 1.0),
-            a.hypot(b).min(TINT_CHROMA),
-            b.atan2(a),
-        )
-    }
-    fn relationship(self) -> Self {
-        let [lightness, a, b] = self.oklab();
-        Self::oklch((lightness - 0.06).max(0.), a.hypot(b), b.atan2(a))
-    }
-    pub fn contrasting(self) -> Self {
-        Self(if self.oklab()[0] > 0.72 {
-            [46, 46, 50]
-        } else {
-            [255; 3]
-        })
-    }
-    /// Reconstruct the old role's black/white mix relative to its default base,
-    /// then apply that mix to the new base. Always in gamut, no clipping needed.
-    fn surface(self, anchor: u8, reference: [u8; 3]) -> Self {
-        Self(std::array::from_fn(|i| {
-            let base = self.0[i] as f64;
-            let anchor = anchor as f64;
-            let target = reference[i] as f64;
-            let value = if target <= anchor {
-                base * target / anchor
-            } else {
-                base + (255.0 - base) * (target - anchor) / (255.0 - anchor)
-            };
-            value.round() as u8
-        }))
-    }
-}
 
 type Rgb = [f64; 3];
 const WHITE: Rgb = [255.; 3];
