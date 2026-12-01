@@ -1721,9 +1721,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.build_full_scene();
             self.rebuild_all = false;
         }
-        if !awaiting_boundary || self.active_stroke.as_ref().is_some_and(|active| active.taper.is_some()) {
-            self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_boundary);
-        }
+        self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_boundary);
         self.composite_all |= rebuilt;
 
         let time = timestamp_ns.filter(|now| *now != 0).map_or(self.animation_time, |now| {
@@ -6488,6 +6486,7 @@ mod tests {
         engine.backend_mut().capture_blocked = false;
         engine.render_frame_for(210_000_000, 218_000_000).unwrap();
         assert_eq!(engine.metrics().input_events, 3);
+        engine.render_frame_for(250_000_000, 258_000_000).unwrap();
         assert_eq!(engine.metrics().committed_strokes, 1);
         assert!(!engine.has_active_stroke() && !engine.has_pending_input());
         assert!(engine.undo().unwrap());
@@ -8738,7 +8737,10 @@ mod tests {
                 clock += 8_333_333;
             }
         }
-        let ink = &engine.backend.persistent;
+        landing_frame_errors(&engine.backend.persistent, &frames, scale)
+    }
+
+    fn landing_frame_errors(ink: &[Dab], frames: &[(usize, Vec<Dab>, bool)], scale: f32) -> Vec<[usize; 2]> {
         let slack = 0.5 / scale;
         let step = |dabs: &[Dab]| dabs.iter().map(|dab| dab.radii[0].max(dab.previous[0])).fold(0., f32::max) / 16.;
         frames.windows(2).filter(|pair| pair[1].2).map(|pair| {
@@ -8778,6 +8780,50 @@ mod tests {
         .map(|(label, brush, scale, turn, events)| (label, landing_ink_errors(brush, scale, turn, events)))
         .collect();
         assert!(errors.iter().all(|(_, errors)| !errors.is_empty() && errors.iter().all(|error| *error == [0, 0])), "[lost, extra] samples per landing frame: {errors:?}");
+    }
+
+    #[test]
+    fn sensor_corrections_queued_behind_pen_up_keep_the_landing_tail_on_screen() {
+        let mut brush = default_brush(DefaultBrushPreset::GPen);
+        brush.stabilization.strength = 0.1;
+        let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        let stroke: Vec<_> = pen_stroke(1, 72, 1_000_000_000, |i| ([100. + i as f32 * 12., 256. + (i as f32 * 0.05).sin() * 40.], 0.5))
+            .into_iter()
+            .map(|sample| PenEvent { flags: estimated, ..sample })
+            .collect();
+        let up = stroke.last().unwrap().timestamp_ns;
+        let errors: Vec<_> = [(false, 6_000_000), (false, 12_000_000), (true, 6_000_000), (true, 12_000_000), (true, 21_000_000)].map(|(platform, latency)| {
+            let (mut input, mut engine) = engine("late corrections", 2048, 512);
+            engine.set_brush(brush.clone()).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: platform, ..Default::default() }).unwrap();
+            let mut arrivals: Vec<_> = stroke
+                .iter()
+                .flat_map(|sample| [(sample.timestamp_ns, *sample),
+                    (sample.timestamp_ns + latency, PenEvent { flags: SampleFlags::CORRECTION, pressure: 0.4, ..*sample })])
+                .collect();
+            arrivals.sort_by_key(|(arrival, _)| *arrival);
+            let mut arrivals = arrivals.into_iter().peekable();
+            let mut frames = Vec::new();
+            let mut clock = 1_000_000_000;
+            while clock < up + 100_000_000 {
+                let mut latest = None;
+                while let Some((_, sample)) = arrivals.next_if(|(arrival, _)| *arrival <= clock) {
+                    input.push(sample).unwrap();
+                    if !sample.flags.contains(SampleFlags::CORRECTION) { latest = Some(sample); }
+                }
+                if platform && let Some(sample) = latest.filter(|sample| sample.phase == PenPhase::Move) {
+                    let position = Point { x: sample.surface_position.x + 24., ..sample.surface_position };
+                    input.push(PenEvent { timestamp_ns: sample.timestamp_ns + 8_000_000, surface_position: position, flags: SampleFlags::PREDICTED, ..sample }).unwrap();
+                }
+                engine.render_frame_for(clock, clock + 8_333_333).unwrap();
+                frames.push((engine.backend.persistent.len(), engine.backend.preview.clone(), engine.pending_up.is_some()));
+                clock += 8_333_333;
+            }
+            assert_eq!(engine.metrics.committed_strokes, 1);
+            (platform, latency, landing_frame_errors(&engine.backend.persistent, &frames, 1.))
+        }).into();
+        assert!(errors.iter().all(|(_, _, errors)| !errors.is_empty() && errors.iter().all(|[lost, _]| *lost == 0)),
+            "(platform prediction, correction latency, [lost, extra] samples per landing frame): {errors:?}");
     }
 
     #[test]

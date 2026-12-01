@@ -33,7 +33,7 @@ fn dry_finish(
 }
 
 #[test]
-fn queued_correction_updates_the_unrendered_pen_up_lift() {
+fn queued_correction_updates_the_shown_pen_up_lift() {
     let (mut input, mut engine) = engine("corrected dry landing", 2048, 512);
     let mut brush = default_brush(DefaultBrushPreset::Pencil);
     brush.diameter = 9.;
@@ -92,7 +92,7 @@ fn queued_correction_updates_the_unrendered_pen_up_lift() {
     input.push(correction).unwrap();
     dry_tap_frame(&mut engine, up.timestamp_ns);
     assert!(engine.pending_up.is_some());
-    assert!(engine.backend.preview.is_empty());
+    assert!(!engine.backend.preview.is_empty());
     dry_tap_frame(&mut engine, up.timestamp_ns + 20_000_000);
     assert_eq!(
         engine.builder.real_points()[199].position,
