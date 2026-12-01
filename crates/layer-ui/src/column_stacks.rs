@@ -414,7 +414,7 @@ impl DockLayout {
                     .map_or(0., |(_, v)| *v),
             );
             if open == Some(member.id()) {
-                let body = Bounds {
+                let body = self.native_bounds(Bounds {
                     x: if direction == Edge::Right {
                         strip.x + strip.width + WORKSPACE_SPACING
                     } else {
@@ -423,7 +423,7 @@ impl DockLayout {
                     y: 0.,
                     width: (bounds.width - strip.width - WORKSPACE_SPACING).max(0.),
                     height: result.viewport[1],
-                };
+                });
                 let mut expanded = self.clone();
                 expanded.collapsed.retain(|c| c.root != member.id());
                 resolve_node(member, body, body.height, Axis::Vertical, &expanded, result, false);

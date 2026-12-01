@@ -2172,3 +2172,73 @@ fn panel_vector_cache_keeps_original_bodies_through_anchor_eligibility_keyframes
         }
     }
 }
+
+#[test]
+fn open_column_divider_drag_with_gtk_layout_grid_returns_to_origin() {
+    let viewport = [1600., 1000.];
+    for (layout_grid, half_step) in [(1.0_f32, 13.5_f32), (0.5_f32, 13.25_f32)] {
+    for slop in [8.0_f32, 0.0_f32] {
+        let mut s = session(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
+        let prepared = PreparedWorkspace::new(capture).unwrap();
+        s.adopt_workspace(prepared).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new() }).unwrap();
+        s.dispatch(UiAction::MeasurePanels {
+            measurements: PanelMeasurementBatch {
+                context: PanelMetricContext {
+                    generation: 1,
+                    scale: 1. / layout_grid,
+                    layout_grid,
+                    text_scale: 1.,
+                    style: "gtk:test".into(),
+                },
+                reports: Vec::new(),
+            },
+        }).unwrap();
+        let before = s.layout(viewport).work_area;
+        let divider = s.layout(viewport).dividers.into_iter()
+            .find(|d| d.band && !d.fixed && d.axis == Axis::Horizontal && d.bounds.x > before.x + before.width * 0.5)
+            .unwrap();
+        let start = [divider.bounds.x + divider.bounds.width * 0.5, divider.bounds.y + divider.bounds.height * 0.5];
+
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Down, position: start, viewport }).unwrap();
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Move, position: [start[0] - half_step, start[1]], viewport }).unwrap();
+        let mid = s.layout(viewport);
+        assert!(
+            mid.open_column_at_divider(divider.id).is_some(),
+            "grid={layout_grid} slop={slop}: half-grid move detached open column from its divider"
+        );
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Move, position: start, viewport }).unwrap();
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Up, position: start, viewport }).unwrap();
+        let after_half = s.layout(viewport).work_area;
+        assert!(
+            (after_half.width - before.width).abs() < 0.01,
+            "grid={layout_grid} slop={slop}: half-pixel divider move froze open column: before={before:?} after={after_half:?}"
+        );
+
+        let mut started = slop == 0.;
+        if started {
+            s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Down, position: start, viewport }).unwrap();
+        }
+        for i in 1..=313 {
+            let p = i as f64 / 313.0;
+            let x = ((start[0] as f64 - 120.0 * (std::f64::consts::PI * p).sin()) * 256.0).round() as f32 / 256.0;
+            if !started {
+                if (x - start[0]).abs() < slop {
+                    continue;
+                }
+                started = true;
+                s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Down, position: start, viewport }).unwrap();
+            }
+            s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Move, position: [x, start[1]], viewport }).unwrap();
+        }
+        s.dispatch(UiAction::DragDivider { id: divider.id, phase: ContactPhase::Up, position: start, viewport }).unwrap();
+        let after_sine = s.layout(viewport).work_area;
+        assert!(
+            (after_sine.width - before.width).abs() < 0.05,
+            "grid={layout_grid} slop={slop}: sine divider drag drifted or froze: before={before:?} after={after_sine:?}"
+        );
+    }
+    }
+}

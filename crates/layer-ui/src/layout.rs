@@ -3697,7 +3697,7 @@ impl DockLayout {
                 Edge::Top => Edge::Bottom,
                 Edge::Bottom => Edge::Top,
             };
-            let divider = bounds.strip(opposite, extent.min(WORKSPACE_SPACING));
+            let divider = self.native_bounds(bounds.strip(opposite, extent.min(WORKSPACE_SPACING)));
             result.dividers.push(Divider {
                 fixed: false,
                 owner_side: None,
@@ -3737,12 +3737,24 @@ impl DockLayout {
         (height - self.bottom_inset).max(1.0)
     }
 
-    fn native_bounds(&self, bounds:Bounds)->Bounds {
-        let grid=self.layout_grid;
-        if grid==0. {return bounds;}
-        let snap=|value:f32|(value/grid).round()*grid;
-        let (x,y)=(snap(bounds.x),snap(bounds.y));
-        Bounds {x,y,width:(snap(bounds.x+bounds.width)-x).max(grid),height:(snap(bounds.y+bounds.height)-y).max(grid)}
+    pub(super) fn native_bounds(&self, bounds: Bounds) -> Bounds {
+        let grid = self.layout_grid;
+        if grid == 0. {
+            return bounds;
+        }
+        let snap = |value: f32| (value / grid).round() * grid;
+        let (x, y) = (snap(bounds.x), snap(bounds.y));
+        let width = if bounds.width <= 0. {
+            0.
+        } else {
+            (snap(bounds.x + bounds.width) - x).max(grid)
+        };
+        let height = if bounds.height <= 0. {
+            0.
+        } else {
+            (snap(bounds.y + bounds.height) - y).max(grid)
+        };
+        Bounds { x, y, width, height }
     }
 
     #[inline]
@@ -5002,7 +5014,7 @@ fn resolve_node(
                 }
             }
             let a = rest.strip(edge, first_size);
-            let divider = rest.strip(edge, gap);
+            let divider = layout.native_bounds(rest.strip(edge, gap));
             result.dividers.push(Divider {
                 fixed: false,
                 owner_side: None,
