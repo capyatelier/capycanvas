@@ -162,7 +162,7 @@ def cleanup_script(task, executable, directory):
     pid = quote(directory + '\\process-id.txt')
     return ';'.join([
         f"$ownedTask=Get-ScheduledTask -TaskName {quote(task)} -ErrorAction SilentlyContinue;if($ownedTask){{if($ownedTask.State -in 'Running','Queued'){{Stop-ScheduledTask -TaskName {quote(task)}}};Unregister-ScheduledTask -TaskName {quote(task)} -Confirm:$false}}",
-        f"if(Test-Path -LiteralPath {pid}){{$app=Get-Process -Id ([int](Get-Content -LiteralPath {pid})) -ErrorAction SilentlyContinue;if($app -and $app.Path -eq {quote(executable)}){{Stop-Process -Id $app.Id -Force}}}}",
+        f"if(Test-Path -LiteralPath {pid}){{$appPid=[int](Get-Content -LiteralPath {pid});$app=Get-Process -Id $appPid -ErrorAction SilentlyContinue;if($app -and $app.Path -eq {quote(executable)}){{Stop-Process -Id $app.Id -Force}};try{{& logman.exe stop \"CapyBench-$appPid\" -ets 2>$null|Out-Null}}catch{{}}}}",
         "Write-Output 'cleanup complete'"])
 
 

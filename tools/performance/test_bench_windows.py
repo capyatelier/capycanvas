@@ -126,6 +126,27 @@ $results|ConvertTo-Json -Compress
             'compact': {'id': 'drawing-row-2', 'opened': ['drawing-selector'], 'popups': False},
         })
 
+    def test_etw_session_parsing_and_headroom_guard(self):
+        result = self.run_functions(('Parse-EtwSessions', 'Assert-EtwSessionHeadroom'), r'''
+$sample=@(
+ '',
+ 'Data Collector Set                      Type                          Status',
+ '-------------------------------------------------------------------------------',
+ 'EventLog-System                         Trace                         Running',
+ 'CapyBench-1234                          Trace                         Running',
+ '',
+ 'The command completed successfully.'
+)
+$parsed=@(Parse-EtwSessions $sample)
+$ok=$true
+$failed=$false
+$lines=@('-------------------------------------------------------------------------------') + @(1..61 | ForEach-Object {"Session-$_                         Trace                         Running"}) + @('CapyBench-9999                     Trace                         Running', '')
+function logman.exe { $global:LASTEXITCODE=0; $lines }
+try { Assert-EtwSessionHeadroom 64 4 } catch { $failed = $_.Exception.Message -like '*62/64*' -and $_.Exception.Message -like '*CapyBench-9999*' }
+@{parsed=$parsed;failed=$failed}|ConvertTo-Json -Compress
+''')
+        self.assertEqual(result, {'parsed': ['EventLog-System', 'CapyBench-1234'], 'failed': True})
+
     def test_layers_list_uses_visible_native_route(self):
         result = self.run_functions(('Layers-List',), r'''
 function Find([string]$Name,[switch]$Visible){
@@ -231,7 +252,19 @@ class CommandTest(unittest.TestCase):
         self.assertIn("'C:\\r\\pass-1\\process-id.txt'", script)
         self.assertIn("$app.Path -eq 'C:\\b\\CapyCanvas.exe'", script)
         self.assertIn("$ownedTask.State -in 'Running','Queued'", script)
+        self.assertIn('logman.exe stop "CapyBench-$appPid" -ets', script)
         self.assertTrue(script.endswith("Write-Output 'cleanup complete'"))
+
+    def test_windows_runner_stops_etw_session_and_checks_headroom(self):
+        text = (bench.REPO / 'tools/performance/bench-chain-windows.ps1').read_text()
+        self.assertIn('function Stop-PresentMonSession', text)
+        self.assertIn('function Assert-EtwSessionHeadroom', text)
+        self.assertIn('logman.exe stop $Session -ets', text)
+        self.assertIn('logman.exe query -ets', text)
+        self.assertIn("'--stop_existing_session'", text)
+        self.assertIn('if((Test-IsElevated) -and (Test-Path -LiteralPath $PresentMon)){Assert-EtwSessionHeadroom}', text)
+        self.assertIn('Stop-PresentMonSession $script:presentMonSession', text)
+        self.assertIn('Stop-PresentMonSession "CapyBench-$($review.Id)"', text)
 
 
 class RunTest(unittest.TestCase):

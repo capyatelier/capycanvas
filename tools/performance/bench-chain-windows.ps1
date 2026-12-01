@@ -154,7 +154,7 @@ $brushTools=@{
 }
 $tools=@{lasso='Lasso selection';magic_wand='Auto select';fill='Fill';move='Operation'}
 $workspaceIds=@{photo='builtin:workspace:photographer'}
-$review=$null;$root=$null;$window=$null;$drawing=$null;$probe=$null;$surfaceInfo=$null;$windowId=$null;$sampler=$null;$presentMonProcess=$null;$area=$null;$canvasRect=$null;$inputs=0
+$review=$null;$root=$null;$window=$null;$drawing=$null;$probe=$null;$surfaceInfo=$null;$windowId=$null;$sampler=$null;$presentMonProcess=$null;$presentMonSession=$null;$area=$null;$canvasRect=$null;$inputs=0
 $openDocuments=@{};$saved=@{};$active=$null
 $checks=[ordered]@{start=$null;end=$null};$memoryEnd=$null;$failure=$null;$framesNote=$null
 $entries=[Collections.Generic.List[object]]::new();$strokeIds=@($chainData.steps|Where-Object {$_.'do' -eq 'stroke'}|ForEach-Object {$_.id})
@@ -705,13 +705,47 @@ $handlers=@{
   Close-App;$e.extra.exit_code=$review.ExitCode
  }
 }
+function Parse-EtwSessions([string[]]$Lines){
+ $sessions=[Collections.Generic.List[string]]::new();$inTable=$false
+ foreach($line in $Lines){
+  if(!$inTable){if($line -match '^-{3,}'){$inTable=$true};continue}
+  if([string]::IsNullOrWhiteSpace($line)){break}
+  if($line -match '^(\S.*?)\s{2,}'){$sessions.Add($Matches[1].Trim())}
+ }
+ $sessions.ToArray()
+}
+function Stop-PresentMonSession([string]$Session){
+ if([string]::IsNullOrWhiteSpace($Session)){return}
+ try{& logman.exe stop $Session -ets 2>$null|Out-Null}catch{}
+}
+function Assert-EtwSessionHeadroom([int]$Limit=64,[int]$MinFree=4){
+ $output=@(& logman.exe query -ets 2>&1)
+ if($LASTEXITCODE -ne 0){throw "ETW session check failed (logman query -ets exited $LASTEXITCODE): $($output -join ' ')"}
+ $sessions=@(Parse-EtwSessions $output)
+ if($sessions.Count -gt ($Limit-$MinFree)){
+  $stale=@($sessions|Where-Object {$_ -like 'CapyBench-*'})
+  $detail=if($stale.Count){"; stale CapyBench sessions: $($stale -join ', ')"}else{''}
+  throw "ETW session limit is nearly exhausted ($($sessions.Count)/$Limit active, need at least $MinFree free$detail)"
+ }
+}
+function Test-IsElevated{
+ ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 function Start-PresentMon{
- $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
- if(!$admin){$script:framesNote='Not elevated, so frames come from DXGI frame statistics';return}
+ if(!(Test-IsElevated)){$script:framesNote='Not elevated, so frames come from DXGI frame statistics';return}
  if(!(Test-Path -LiteralPath $PresentMon)){$script:framesNote="PresentMon not found at $PresentMon, so frames come from DXGI frame statistics";return}
- $script:presentMonProcess=Start-Process -FilePath $PresentMon -ArgumentList @('--process_id',$review.Id,'--output_file',('"'+(Join-Path $passDirectory 'presentmon.csv')+'"'),'--v1_metrics','--qpc_time','--no_console_stats','--terminate_on_proc_exit','--session_name',"CapyBench-$($review.Id)") -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $passDirectory 'presentmon.log') -RedirectStandardError (Join-Path $passDirectory 'presentmon-error.log')
+ $session="CapyBench-$($review.Id)"
+ Stop-PresentMonSession $session
+ Assert-EtwSessionHeadroom
+ $script:presentMonSession=$session
+ $script:presentMonProcess=Start-Process -FilePath $PresentMon -ArgumentList @('--process_id',$review.Id,'--output_file',('"'+(Join-Path $passDirectory 'presentmon.csv')+'"'),'--v1_metrics','--qpc_time','--no_console_stats','--terminate_on_proc_exit','--stop_existing_session','--session_name',$session) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $passDirectory 'presentmon.log') -RedirectStandardError (Join-Path $passDirectory 'presentmon-error.log')
  Start-Sleep -Seconds 1
- if($presentMonProcess.HasExited){$script:presentMonProcess=$null;$script:framesNote='PresentMon exited at start (see presentmon-error.log), so frames come from DXGI frame statistics'}
+ if($presentMonProcess.HasExited){
+  $script:presentMonProcess=$null
+  Stop-PresentMonSession $script:presentMonSession
+  $script:presentMonSession=$null
+  $script:framesNote='PresentMon exited at start (see presentmon-error.log), so frames come from DXGI frame statistics'
+ }
 }
 function Run-Step($Step,[string[]]$Needs,[switch]$Drain){
  $script:area=$null
@@ -753,6 +787,7 @@ function Last-Frame([long[]]$Frames,[long]$After,[long]$Until){
  if($i -ge 0 -and $Frames[$i] -gt $After){$Frames[$i]}
 }
 try{
+ if((Test-IsElevated) -and (Test-Path -LiteralPath $PresentMon)){Assert-EtwSessionHeadroom}
  $recent=$null
  foreach($step in $chainData.steps){
   if($step.'do' -eq 'open'){$recent=$step.document}
@@ -765,12 +800,18 @@ try{
  }
 }catch{$failure=($_|Out-String)+$_.ScriptStackTrace;Write-Host $failure}
 finally{
- if($review -and !$review.HasExited){
-  if(!$checks.end){$checks.end=try{Check-Geometry}catch{[ordered]@{ok=$false;error=$_.Exception.Message}};$memoryEnd=$sampler.Last}
-  try{Close-App}catch{Write-Host "Close failed: $($_.Exception.Message)";if(!$review.WaitForExit(5000)){Stop-Process -Id $review.Id -Force;$framesNote='The app was force-stopped, so its latency trace was not written'}}
+ try{
+  if($review -and !$review.HasExited){
+   if(!$checks.end){$checks.end=try{Check-Geometry}catch{[ordered]@{ok=$false;error=$_.Exception.Message}};$memoryEnd=$sampler.Last}
+   try{Close-App}catch{Write-Host "Close failed: $($_.Exception.Message)";if(!$review.WaitForExit(5000)){Stop-Process -Id $review.Id -Force;$framesNote='The app was force-stopped, so its latency trace was not written'}}
+  }
+  if($sampler){$sampler.Dispose()}
+  if($presentMonProcess -and !$presentMonProcess.WaitForExit(30000)){Stop-Process -Id $presentMonProcess.Id -Force}
+ }finally{
+  Stop-PresentMonSession $script:presentMonSession
+  if($review){Stop-PresentMonSession "CapyBench-$($review.Id)"}
+  $script:presentMonSession=$null
  }
- if($sampler){$sampler.Dispose()}
- if($presentMonProcess -and !$presentMonProcess.WaitForExit(30000)){Stop-Process -Id $presentMonProcess.Id -Force}
 }
 $frames=$null;$framesSource='dxgi'
 if($presentMonProcess){try{$frames=@(PresentMon-Frames);$framesSource='presentmon'}catch{$framesNote="PresentMon frames unusable: $($_.Exception.Message)"}}
