@@ -1,4 +1,4 @@
-<h1 align="center">
+<p align="center">
   <a href="https://capycanvas.art/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capy-dark.svg">
@@ -7,8 +7,12 @@
     </picture>
   </a>
   <br>
-  Capy Canvas
-</h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wordmark-light.png">
+    <img src="docs/assets/wordmark-light.png" height="30" alt="Capy Canvas">
+  </picture>
+</p>
 
 <h3 align="center">
   <a href="https://capycanvas.art/">Website</a> ·
@@ -19,10 +23,10 @@
 
 <p align="center">
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/flatpak.png" height="40" align="middle" alt="Get it with Flatpak"></a>
-  <a href="https://apps.apple.com/app/id6819141246"><img src="docs/assets/badges/app-store.svg" height="40" align="middle" alt="Download on the App Store"></a>
   <a href="https://play.google.com/store/apps/details?id=art.capycanvas.editor"><img src="docs/assets/badges/google-play.png" height="40" align="middle" alt="Get it on Google Play"></a>
-  <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK"><img src="docs/assets/badges/microsoft-store.svg" height="40" align="middle" alt="Download from the Microsoft Store"></a>
+  <a href="https://apps.apple.com/app/id6819141246"><img src="docs/assets/badges/app-store.svg" height="40" align="middle" alt="Download on the App Store"></a>
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/mac-app-store.svg" height="40" align="middle" alt="Download on the Mac App Store"></a>
+  <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK"><img src="docs/assets/badges/microsoft-store.svg" height="40" align="middle" alt="Download from the Microsoft Store"></a>
 </p>
 <br>
 
