@@ -1450,6 +1450,11 @@ pub use authored::{
     StackHandle, Store, VectorItemSelection, WorkingState,
 };
 
+enum OccurrenceValidation {
+    UnchangedLayoutAndAttachments,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub artwork: Artwork,
@@ -1642,6 +1647,25 @@ impl Document {
             }
             return self.swap_raster(*target, revision.clone());
         }
+        if let Edit::Occurrence(change) = &edit
+            && let Some(next) = &change.value
+            && let Some(current) = self.artwork.occurrences.get(change.handle)
+            && self.artwork.occurrences.id(change.handle) == Some(change.id)
+            && next.content == current.content
+            && next.attachment == current.attachment
+            && next.passes_through() == current.passes_through()
+            && next.mask == current.mask
+            && next.offset == current.offset
+        {
+            self.validate_occurrence(
+                change.handle,
+                next,
+                OccurrenceValidation::UnchangedLayoutAndAttachments,
+            )?;
+            let inverse = self.apply_records(edit)?;
+            self.revision = next_revision;
+            return Ok(inverse);
+        }
         if edit.presents_same_images(self) {
             edit.validate_changed_vectors(self)?;
             let mut candidate = self.clone();
@@ -1805,6 +1829,72 @@ impl Document {
         for properties in self.working.selection_overlays.properties.values() { properties.validate()?; }
         Ok(())
     }
+    fn validate_occurrence(
+        &self,
+        h: OccurrenceHandle,
+        o: &Occurrence,
+        scope: OccurrenceValidation,
+    ) -> Result<(), DocumentError> {
+        let invalid = DocumentError::InvalidLayerOperation;
+        if !o.opacity.is_finite() || !(0.0..=1.).contains(&o.opacity) || o.name.len() > MAX_NAME_BYTES {
+            return Err(invalid("Invalid occurrence value"));
+        }
+        if o.alpha_locked && !matches!(o.content, OccurrenceContent::Paint(_)) {
+            return Err(invalid("Only paint layers lock transparency"));
+        }
+        if o.blend == LayerBlend::PassThrough && !matches!(o.content, OccurrenceContent::Stack(_)) {
+            return Err(invalid("Only groups can use Pass Through"));
+        }
+        if let OccurrenceContent::Selection(_) = o.content
+            && (o.mask.is_some()
+                || o.attachment != Attachment::None
+                || o.alpha_locked
+                || o.blend != LayerBlend::Normal
+                || o.opacity != 1.
+                || !o.visible
+                || o.reference)
+        {
+            return Err(invalid("Selection Layers cannot contain artwork"));
+        }
+        let OccurrenceValidation::Full = scope else {
+            return Ok(());
+        };
+        if !o.positioned() && o.offset != [0; 2] {
+            return Err(invalid("Effects and selections have no layer offset"));
+        }
+        if !offsets::admitted(o.offset)
+            || !offsets::admitted(self.scene().layer_origin(Some(h)))
+            || o.mask.as_ref().is_some_and(|mask| {
+                !offsets::admitted(mask.offset)
+                    || !self.scene().mask_origin(h).is_some_and(offsets::admitted)
+            })
+        {
+            return Err(invalid("A layer offset exceeds the editor's range"));
+        }
+        if o.attachment != Attachment::None && self.scene().attachment_target(h).is_none() {
+            return Err(invalid("An attachment needs a target in its stack"));
+        }
+        if o.passes_through()
+            && (o.attachment != Attachment::None
+                || !self.scene().attached_effects(h).is_empty()
+                || self
+                    .scene()
+                    .order()
+                    .iter()
+                    .any(|other| self.scene().clipping_base(*other) == Some(h)))
+        {
+            return Err(invalid("Release attachments before switching to Pass Through"));
+        }
+        if let Some(mask) = &o.mask {
+            self.artwork
+                .coverage
+                .get(mask.source)
+                .ok_or(DocumentError::MissingTarget(SourceTarget::Coverage(
+                    mask.source,
+                )))?;
+        }
+        Ok(())
+    }
     fn validate_payloads(&self) -> Result<(), DocumentError> {
         let invalid = DocumentError::InvalidLayerOperation;
         let extent = |size: [u32; 2]| {
@@ -1861,35 +1951,7 @@ impl Document {
             }
         }
         for (h, _, o) in self.artwork.occurrences.iter() {
-            if !o.opacity.is_finite() || !(0.0..=1.).contains(&o.opacity) || o.name.len() > MAX_NAME_BYTES {
-                return Err(invalid("Invalid occurrence value"));
-            }
-            if !o.positioned() && o.offset != [0; 2] {
-                return Err(invalid("Effects and selections have no layer offset"));
-            }
-            if o.alpha_locked && !matches!(o.content, OccurrenceContent::Paint(_)) {
-                return Err(invalid("Only paint layers lock transparency"));
-            }
-            if !offsets::admitted(o.offset) || !offsets::admitted(self.scene().layer_origin(Some(h)))
-                || o.mask.as_ref().is_some_and(|mask| !offsets::admitted(mask.offset) || !self.scene().mask_origin(h).is_some_and(offsets::admitted)) {
-                return Err(invalid("A layer offset exceeds the editor's range"));
-            }
-            if o.blend == LayerBlend::PassThrough
-                && !matches!(o.content, OccurrenceContent::Stack(_))
-            {
-                return Err(invalid("Only groups can use Pass Through"));
-            }
-            if o.attachment!=Attachment::None && self.scene().attachment_target(h).is_none(){return Err(invalid("An attachment needs a target in its stack"));}
-            if o.passes_through() && (o.attachment!=Attachment::None || !self.scene().attached_effects(h).is_empty() || self.scene().order().iter().any(|other|self.scene().clipping_base(*other)==Some(h))) {return Err(invalid("Release attachments before switching to Pass Through"));}
-            if let OccurrenceContent::Selection(_) = o.content
-                && (o.mask.is_some() || o.attachment != Attachment::None || o.alpha_locked || o.blend != LayerBlend::Normal || o.opacity != 1.
-                    || !o.visible || o.reference)
-            {
-                return Err(invalid("Selection Layers cannot contain artwork"));
-            }
-            if let Some(mask) = &o.mask {
-                self.artwork.coverage.get(mask.source).ok_or(DocumentError::MissingTarget(SourceTarget::Coverage(mask.source)))?;
-            }
+            self.validate_occurrence(h, o, OccurrenceValidation::Full)?;
         }
         for (_, _, e) in self.artwork.effects.iter() {
             e.validate().map_err(invalid)?;
@@ -2102,6 +2164,14 @@ impl Edit {
         let mut before=RootInventory::default();previous.roots(&mut before);
         let mut after=RootInventory::default();self.roots(&mut after);
         !before.same_ownership(&after)
+    }
+    fn has_assets(&self) -> bool {
+        match self {
+            Self::Composition(_) | Self::Stack(_) | Self::Guides(_) | Self::Occurrence(_) => false,
+            Self::Working(w) => w.selection.is_some(),
+            Self::Batch(es) => es.iter().any(Self::has_assets),
+            _ => true,
+        }
     }
     pub(crate) fn roots<'a>(&'a self, out: &mut RootInventory<'a>) {
         match self {
@@ -2433,15 +2503,18 @@ struct HistoryEntry {
     edit: Edit,
     checkpoint: u64,
     metadata_bytes: usize,
+    has_assets: bool,
     vectors: Vec<history_budget::VectorLink>,
 }
 impl HistoryEntry {
     fn new(edit: Edit, checkpoint: u64) -> Self {
         let metadata_bytes = edit_metadata(&edit);
+        let has_assets = edit.has_assets();
         Self {
             edit,
             checkpoint,
             metadata_bytes,
+            has_assets,
             vectors: Vec::new(),
         }
     }
@@ -2703,19 +2776,38 @@ impl Editor {
         bytes
     }
     fn trim_history(&mut self, budget: usize) {
+        if !self.undo.iter().chain(&self.redo).any(|entry| entry.has_assets) {
+            let mut bytes = 0usize;
+            for history in [&mut self.undo, &mut self.redo] {
+                let mut keep = 0;
+                for entry in history.iter().rev().take(history_budget::ENTRY_BUDGET) {
+                    bytes = bytes.saturating_add(entry.metadata_bytes);
+                    if bytes > budget {
+                        break;
+                    }
+                    keep += 1;
+                }
+                history.drain(..history.len().saturating_sub(keep));
+            }
+            return;
+        }
         let ledger = self.ledger.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         ledger.sync(&self.document);
         let mut accounting = history_budget::Accounting::with_ledger(&self.document, ledger, false);
         accounting.hold(self.refreshes.iter().map(|refresh| &refresh.predecessor));
         let bytes = self.undo.iter().rev().chain(self.redo.iter().rev()).fold(0usize, |bytes, entry| bytes.saturating_add(accounting.charge(entry)));
         let mut walked = accounting.walked;
-        if bytes > budget {
-            let mut current = RootInventory::default(); current.document(&self.document);
-            let current: std::collections::HashSet<_> = current.rasters.iter().map(|r| r.identity()).collect();
-            for entry in self.undo.iter().chain(&self.redo) {
-                let mut roots = Vec::new(); entry.edit.raster_roots(&mut roots);
-                for revision in roots { if !current.contains(&revision.identity()) { revision.drop_liquify(); } }
-            }
+        if bytes <= budget {
+            self.undo.drain(..self.undo.len().saturating_sub(history_budget::ENTRY_BUDGET));
+            self.redo.drain(..self.redo.len().saturating_sub(history_budget::ENTRY_BUDGET));
+            ledger.walked += walked;
+            return;
+        }
+        let mut current = RootInventory::default(); current.document(&self.document);
+        let current: std::collections::HashSet<_> = current.rasters.iter().map(|r| r.identity()).collect();
+        for entry in self.undo.iter().chain(&self.redo) {
+            let mut roots = Vec::new(); entry.edit.raster_roots(&mut roots);
+            for revision in roots { if !current.contains(&revision.identity()) { revision.drop_liquify(); } }
         }
         let mut accounting = history_budget::Accounting::with_ledger(&self.document, ledger, false);
         accounting.hold(self.refreshes.iter().map(|refresh| &refresh.predecessor));

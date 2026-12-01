@@ -1301,7 +1301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
         if self.selection_masks.target().is_some() && !matches!(action, EffectAction::Gesture { .. } | EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_ARTWORK_REQUIRED).to_string());}
         match action {
-            EffectAction::LayerOpacity {layer,opacity} => self.set_layer_opacity(Some(layer), opacity)?,
+            EffectAction::LayerOpacity {layer,opacity} => { self.set_layer_opacity(Some(layer), opacity)?; }
             EffectAction::LookupPreset {layer,epoch,preset} => {
                 if !self.property_editor.accepts(layer,epoch) {return Ok(());}
                 self.cancel_effect_gesture()?;
@@ -1522,7 +1522,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if document.scene().effect(handle).is_none() {
                     return match (key.as_str(), value) {
                         ("opacity", EffectValue::Number(opacity)) => {
-                            self.set_layer_opacity(Some(id), opacity)
+                            self.set_layer_opacity(Some(id), opacity).map(|_| ())
                         }
                         ("blend", EffectValue::Choice(value)) => {
                             self.layer_action(LayerAction::Blend { id, value })

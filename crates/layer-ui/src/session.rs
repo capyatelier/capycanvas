@@ -2954,7 +2954,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.require_action_idle().is_ok() && self.use_reference_below_reason().is_none()
             }
             CommandId::DeleteLayer => idle && self.can_delete_layer_rows(self.selected_layers()),
-            CommandId::RaiseLayer | CommandId::LowerLayer => idle && self.layer_step_edit(id == CommandId::RaiseLayer).is_ok(),
+            CommandId::RaiseLayer | CommandId::LowerLayer => idle && self.can_step_layer(id == CommandId::RaiseLayer),
             CommandId::BringToFront | CommandId::BringForward | CommandId::SendBackward | CommandId::SendToBack => idle && self.vector_paths_editable(),
             CommandId::EncloseFill | CommandId::PaintUnfilled => idle && !matches!(document.working.target, Some(SourceTarget::Coverage(_))),
             CommandId::LassoFill
@@ -3356,6 +3356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::RestoreSettings { .. } | UiAction::RestoreSavedSettings { .. }
         );
         let mut save_settings = matches!(&action, UiAction::SetTheme { .. } | UiAction::ZoomTool { .. });
+        let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
         let (mut changed, mut wake) = match action {
             UiAction::Phone { action } => {
@@ -3668,8 +3669,32 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.require_idle()?;
                 }
                 let paper = self.state.settings.new_document.paper.clone();
-                self.effect_action(action)?;
-                if self.effect_preview_waiting() { (0, true) } else {
+                let updated_rows = match action {
+                    EffectAction::LayerOpacity { layer, opacity }
+                        if self.selection_masks.target().is_none() =>
+                    {
+                        Some(vec![self.set_layer_opacity(Some(layer), opacity)?])
+                    }
+                    EffectAction::Gesture { phase: ContactPhase::Move, action }
+                        if matches!(action.as_ref(), EffectAction::LayerOpacity { .. })
+                            && self.selection_masks.target().is_none() =>
+                    {
+                        let EffectAction::LayerOpacity { layer, .. } = *action else { unreachable!() };
+                        let handle = occurrence_handle(layer)?;
+                        self.effect_action(EffectAction::Gesture { phase: ContactPhase::Move, action })?;
+                        self.effect_gesture.is_some().then(|| vec![handle])
+                    }
+                    other => {
+                        self.effect_action(other)?;
+                        None
+                    }
+                };
+                if self.effect_preview_waiting() {
+                    (0, true)
+                } else if let Some(rows) = updated_rows {
+                    changed_layer_rows = Some(rows);
+                    (DOCUMENT, true)
+                } else {
                     self.refresh_document();
                     save_settings = self.state.settings.new_document.paper != paper;
                     (DOCUMENT | LAYOUT | if save_settings { SETTINGS } else { 0 }, true)
@@ -4283,7 +4308,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::SetLayerOpacity { id, opacity } => {
                 self.require_idle()?;
-                self.set_layer_opacity(id, opacity)?;
+                changed_layer_rows = Some(vec![self.set_layer_opacity(id, opacity)?]);
                 (0, true)
             }
             UiAction::MovePanel {
@@ -4690,8 +4715,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             if self.sync_work_area().1 {changed|=CAMERA;wake=true;}
         }
         if self.engine.document().revision != revision || self.layer_interaction.changed {
-            self.layer_interaction.changed = false;
-            self.refresh_document();
+            let interaction_changed = std::mem::take(&mut self.layer_interaction.changed);
+            if let Some(handles) = changed_layer_rows.as_deref().filter(|_| !interaction_changed) {
+                self.refresh_layer_rows(handles);
+            } else {
+                self.refresh_document();
+            }
             changed |= DOCUMENT;
         }
         if choosing_tool { self.remember_tool_slots(); }
@@ -6979,62 +7008,70 @@ impl<R: CanvasRenderer> UiSession<R> {
             else { self.panel_copy.push((panel.id, next)); }
         }
     }
-    fn refresh_document(&mut self) {
-        self.sync_object_session();
-        self.reconcile_selection_mask();
-        let doc = self.engine.document();
-        self.layer_interaction.collapsed.retain(|id| doc.scene().occurrence(*id).is_some_and(|o| o.kind() == LayerKind::Group));
-        for id in doc.working.layer_selection.iter().copied().chain(doc.working.occurrence) {
-            let mut parent = doc.scene().parent(id);
-            while let Some(id) = parent {
-                self.layer_interaction.collapsed.remove(&id);
-                parent = doc.scene().parent(id);
-            }
-        }
-        self.refresh_file_state();
-        if self.engine.document().output().proof.is_none() {
-            self.state.soft_proof = false;
-            self.state.gamut_warning = false;
-        }
-        self.reconcile_transform();
-        self.layer_preview_revisions.update(self.engine.document());
-        if self
-            .rulers
-            .selected
-            .is_some_and(|id| !self.engine.document().rulers().any(|r| r.id == id))
-            && self.layer_interaction.path.is_empty()
+    fn layer_description(
+        doc: &Document,
+        id: layer_core::authored::OccurrenceHandle,
+        l: &layer_core::authored::Occurrence,
+        localization: &Localizer,
+    ) -> String {
+        let mut parts = Vec::new();
+        if let Some(paint) = doc
+            .scene()
+            .paint_source(id)
+            .filter(|p| p.color_mode != layer_core::color::LayerColorMode::FullColor)
         {
-            self.rulers.selected = None;
-            self.refresh_tools();
+            parts.push(art_layers::color_mode_label(paint.color_mode, localization).to_string());
         }
-        let doc = self.engine.document();
-        self.state.filter_picker.selected = doc.working.occurrence.and_then(|handle| doc.scene().effect(handle)).map(|effect| effect.program.id.clone());
-        let drawing_target = doc.drawing_target();
-        self.end_dry_mask_session(drawing_target);
-        let _ = self.follow_layer_brush();
-        self.refresh_layer_presentation();
+        if l.blend != layer_core::LayerBlend::Normal {
+            parts.push(effects::blend_label(l.blend, localization).to_string());
+        }
+        if l.opacity < 1. {
+            parts.push(format!("{}%", (l.opacity * 100.).round() as u32));
+        }
+        parts.join(" · ")
     }
 
-    fn refresh_layer_presentation(&mut self) {
-        let paths = self.path_styles();
-        self.vector_moves.shown_styles.clone_from(&paths);
-        let ui_rendition = self.effective_sdr_rendition();
+    fn layer_row_index(&self, handle: layer_core::authored::OccurrenceHandle) -> Option<usize> {
+        let scene = self.engine.document().scene();
+        let target_pos = scene.position(handle)?;
+        let token = occurrence_token(handle);
+        if self.state.layers.get(target_pos).is_some_and(|row| row.id == token) {
+            return Some(target_pos);
+        }
+        self.state
+            .layers
+            .binary_search_by_key(&target_pos, |row| {
+                occurrence_handle(row.id)
+                    .ok()
+                    .and_then(|id| scene.position(id))
+                    .unwrap_or(usize::MAX)
+            })
+            .ok()
+    }
+
+    fn build_layer_state(
+        &self,
+        id: layer_core::authored::OccurrenceHandle,
+        ui_rendition: layer_core::color::hdr::SdrRendition,
+        drawing_target: Option<SourceTarget>,
+        drawing_owner: Option<layer_core::authored::OccurrenceHandle>,
+    ) -> LayerState {
         let doc = self.engine.document();
+        let scene = doc.scene();
         let selected = &doc.working.layer_selection;
         let collapsed = &self.layer_interaction.collapsed;
-        let drawing_target = doc.drawing_target();
-        let drawing_owner = if self.selection_masks.target().is_some() { None } else { drawing_target.and_then(|id| doc.target_owner(id)) };
-        let layer_state = |id: layer_core::authored::OccurrenceHandle| {
-            let scene = doc.scene();
-            let l = scene.occurrence(id).expect("placed occurrence");
-            let source = scene.source_target(id);
-            let locked = doc.is_locked(id);
-            let can_reorder = !layer_core::paper::is_paper_layer(scene, id);
-            let drawing = drawing_owner == Some(id) || self.selection_masks.target() == Some(layer_core::SelectionTarget::Saved(id));
-            let can_delete = doc.can_delete_layers(&if collapsed.contains(&id) {
-                std::iter::once(id).chain(scene.descendants(id)).collect::<Vec<_>>()
-            } else { vec![id] });
-            LayerState {
+        let l = scene.occurrence(id).expect("placed occurrence");
+        let source = scene.source_target(id);
+        let locked = doc.is_locked(id);
+        let can_reorder = !layer_core::paper::is_paper_layer(scene, id);
+        let drawing = drawing_owner == Some(id)
+            || self.selection_masks.target() == Some(layer_core::SelectionTarget::Saved(id));
+        let can_delete = doc.can_delete_layers(&if collapsed.contains(&id) {
+            std::iter::once(id).chain(scene.descendants(id)).collect::<Vec<_>>()
+        } else {
+            vec![id]
+        });
+        LayerState {
             id: occurrence_token(id),
             selection_layer: l.kind() == LayerKind::Selection,
             quick_mask: false,
@@ -7054,13 +7091,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => None,
             }),
             label: l.name.to_string(),
-            description: {
-                let mut parts = Vec::new();
-                if let Some(paint) = scene.paint_source(id).filter(|p| p.color_mode != layer_core::color::LayerColorMode::FullColor) { parts.push(art_layers::color_mode_label(paint.color_mode, &self.state.localization).to_string()); }
-                if l.blend != layer_core::LayerBlend::Normal { parts.push(effects::blend_label(l.blend, &self.state.localization).to_string()); }
-                if l.opacity < 1. { parts.push(format!("{}%", (l.opacity * 100.).round() as u32)); }
-                parts.join(" · ")
-            },
+            description: Self::layer_description(doc, id, l, &self.state.localization),
             can_delete,
             swipe_actions: art_layers::swipe_actions(doc, id, l, can_delete, &self.state.localization),
             visible: doc.effective_visibility(id),
@@ -7112,7 +7143,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             paint_revision: source.and_then(|target| scene.raster(target)).map_or(0, |raster| raster.identity())
                 .wrapping_mul(4099)
                 .wrapping_add(if doc.composition().color.depth.is_float() {
-                    ui_rendition.parameters().into_iter().fold(0u64, |h,v| h.wrapping_mul(1099511628211).wrapping_add(u64::from(v.to_bits())))
+                    ui_rendition.parameters().into_iter().fold(0u64, |h, v| h.wrapping_mul(1099511628211).wrapping_add(u64::from(v.to_bits())))
                 } else { 0 })
                 .wrapping_add(source.and_then(|target| scene.operations(target)).map_or(0, |operations| operations.len()) as u64 * 2)
                 .wrapping_add(self.layer_preview_revisions.id(id).wrapping_mul(65537))
@@ -7126,21 +7157,199 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .wrapping_add(u64::from(m.inverted))
             }),
             mask_id: l.mask.as_ref().map(|m| layer_core::authored::SourceTarget::Coverage(m.source).wire_id()),
-        }};
-        self.state.layer_tools.editing_layer = doc.working.occurrence.filter(|id| doc.scene().occurrence(*id).is_some()).map(layer_state);
+        }
+    }
+
+    fn refresh_layer_properties(&mut self) {
+        let paths = self.path_styles();
+        self.vector_moves.shown_styles.clone_from(&paths);
+        let doc = self.engine.document();
+        self.state.layer_properties = if self.selection_masks.quick() {
+            selection_properties::properties(
+                0,
+                &self.localization().text(MessageId::COMMAND_QUICK_MASK),
+                &self.selection_masks.quick_properties,
+                self.state.settings.selection_painting,
+                true,
+                self.localization(),
+            )
+        } else {
+            let mut properties = effects::properties(
+                doc,
+                self.state.settings.selection_painting,
+                &self.papers,
+                paths.as_ref(),
+                self.localization(),
+            );
+            properties.add_filter = doc
+                .working
+                .occurrence
+                .filter(|_| {
+                    doc.working.inspect_mask.is_none()
+                        && !matches!(doc.working.target, Some(SourceTarget::Coverage(_)))
+                })
+                .and_then(|id| doc.scene().occurrence(id))
+                .filter(|layer| matches!(layer.kind(), LayerKind::Paint | LayerKind::Object))
+                .and(self.state.layer_tools.add_filter.clone());
+            properties
+        };
+        let doc = self.engine.document();
+        effects::publish_properties(
+            &mut self.state.layer_properties,
+            doc,
+            &mut self.property_editor,
+            self.effect_gesture.as_ref(),
+            &self.state.localization,
+        );
+        self.state.layer_properties.disclosure = effects::property_disclosure(
+            doc,
+            &self.state.layer_properties,
+            &self.state.localization,
+        );
+        if let Some(id) = self
+            .state
+            .layer_properties
+            .layer
+            .and_then(|id| occurrence_handle(id).ok())
+            .and_then(|id| self.effect_analyses.status(id))
+        {
+            let status = self.state.localization.text(id);
+            self.state.layer_properties.title =
+                format!("{} · {status}", self.state.layer_properties.title);
+            self.state.layer_properties.name =
+                format!("{} · {status}", self.state.layer_properties.name);
+            self.state.layer_properties.description = status.to_string();
+        }
+        if self.auto_levels.is_some() {
+            for action in &mut self.state.layer_properties.actions {
+                if matches!(action.action, EffectAction::AutoLevels { .. }) {
+                    action.label = self.state.localization.text(MessageId::TOOLBAR_CANCEL).to_string();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_layer_rows(&mut self, handles: &[layer_core::authored::OccurrenceHandle]) {
+        if self.selection_masks.quick() || self.state.layers.is_empty() {
+            self.refresh_document();
+            return;
+        }
+        if handles.iter().any(|&h| self.engine.document().scene().occurrence(h).is_none()) {
+            self.refresh_document();
+            return;
+        }
+        self.refresh_file_state();
+        for &handle in handles {
+            self.layer_preview_revisions.update_handle(self.engine.document(), handle);
+        }
+        let ui_rendition = self.effective_sdr_rendition();
+        let doc = self.engine.document();
+        let drawing_target = doc.drawing_target();
+        let drawing_owner = if self.selection_masks.target().is_some() {
+            None
+        } else {
+            drawing_target.and_then(|id| doc.target_owner(id))
+        };
+        let active = doc.working.occurrence;
+        let mut editing_row = None;
+        for &handle in handles {
+            let row = self.build_layer_state(handle, ui_rendition, drawing_target, drawing_owner);
+            if let Some(index) = self.layer_row_index(handle) {
+                self.state.layers[index] = row.clone();
+            }
+            if active == Some(handle) {
+                editing_row = Some(row);
+            }
+        }
+        if let Some(row) = editing_row {
+            self.state.layer_tools.editing_layer = Some(row);
+            let doc = self.engine.document();
+            let active = active.unwrap();
+            self.state.layer_tools.controls = doc
+                .scene()
+                .occurrence(active)
+                .map(|l| art_layers::LayerControls::for_layer(doc, active, l))
+                .unwrap_or_default();
+            self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(
+                doc,
+                doc.working.occurrence,
+                self.localization(),
+            );
+            self.refresh_layer_properties();
+        }
+        self.state.layer_tools.can_delete = self.can_delete_layer_rows(self.selected_layers());
+        self.state.layer_tools.footer = self.layer_footer();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_refresh_document_for_test(&mut self) {
+        self.refresh_document();
+    }
+
+    fn refresh_document(&mut self) {
+        self.sync_object_session();
+        self.reconcile_selection_mask();
+        let doc = self.engine.document();
+        self.layer_interaction.collapsed.retain(|id| doc.scene().occurrence(*id).is_some_and(|o| o.kind() == LayerKind::Group));
+        for id in doc.working.layer_selection.iter().copied().chain(doc.working.occurrence) {
+            let mut parent = doc.scene().parent(id);
+            while let Some(id) = parent {
+                self.layer_interaction.collapsed.remove(&id);
+                parent = doc.scene().parent(id);
+            }
+        }
+        self.refresh_file_state();
+        if self.engine.document().output().proof.is_none() {
+            self.state.soft_proof = false;
+            self.state.gamut_warning = false;
+        }
+        self.reconcile_transform();
+        self.layer_preview_revisions.update(self.engine.document());
+        if self
+            .rulers
+            .selected
+            .is_some_and(|id| !self.engine.document().rulers().any(|r| r.id == id))
+            && self.layer_interaction.path.is_empty()
+        {
+            self.rulers.selected = None;
+            self.refresh_tools();
+        }
+        let doc = self.engine.document();
+        self.state.filter_picker.selected = doc.working.occurrence.and_then(|handle| doc.scene().effect(handle)).map(|effect| effect.program.id.clone());
+        let drawing_target = doc.drawing_target();
+        self.end_dry_mask_session(drawing_target);
+        let _ = self.follow_layer_brush();
+        self.refresh_layer_presentation();
+    }
+
+    fn refresh_layer_presentation(&mut self) {
+        let ui_rendition = self.effective_sdr_rendition();
+        let doc = self.engine.document();
+        let drawing_target = doc.drawing_target();
+        let drawing_owner = if self.selection_masks.target().is_some() { None } else { drawing_target.and_then(|id| doc.target_owner(id)) };
+        self.state.layer_tools.editing_layer = doc
+            .working
+            .occurrence
+            .filter(|id| doc.scene().occurrence(*id).is_some())
+            .map(|id| self.build_layer_state(id, ui_rendition, drawing_target, drawing_owner));
         if self.state.layer_tools.opacity_popup.is_some_and(|id| self.state.layer_tools.editing_layer.as_ref().is_none_or(|layer| layer.id != id)) {
             self.state.layer_tools.opacity_popup = None;
         }
-        self.state.layer_properties = effects::properties(doc, self.state.settings.selection_painting, &self.papers, paths.as_ref(), self.localization());
+        let doc = self.engine.document();
         self.state.layer_tools.controls = doc.working.occurrence.and_then(|id| doc.scene().occurrence(id).map(|l| art_layers::LayerControls::for_layer(doc, id, l))).unwrap_or_default();
-        self.state.layers = doc.ordered_layers().iter().copied().filter(|id| !self.layer_interaction.hidden_by_group(doc, *id)).map(layer_state).collect();
+        let visible_ids: Vec<_> = doc
+            .ordered_layers()
+            .iter()
+            .copied()
+            .filter(|id| !self.layer_interaction.hidden_by_group(doc, *id))
+            .collect();
+        self.state.layers = visible_ids
+            .into_iter()
+            .map(|id| self.build_layer_state(id, ui_rendition, drawing_target, drawing_owner))
+            .collect();
+        let doc = self.engine.document();
         self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(doc, doc.working.occurrence, self.localization());
         self.state.layer_tools.add_filter = doc.working.occurrence.and_then(|id| self.layer_filter_menu(id));
-        self.state.layer_properties.add_filter = doc.working.occurrence
-            .filter(|_| doc.working.inspect_mask.is_none() && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))))
-            .and_then(|id| doc.scene().occurrence(id))
-            .filter(|layer| matches!(layer.kind(), LayerKind::Paint | LayerKind::Object))
-            .and(self.state.layer_tools.add_filter.clone());
         if self.selection_masks.quick() {
             let row = LayerState {
                 id: 0, selection_layer: true, quick_mask: true, can_rename: false, has_thumbnail: true,
@@ -7160,25 +7369,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.layers.insert(0, row);
             self.state.layer_tools.controls = LayerControls::default();
             self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(doc, None, self.localization());
-            self.state.layer_properties = selection_properties::properties(0, &self.localization().text(MessageId::COMMAND_QUICK_MASK), &self.selection_masks.quick_properties, self.state.settings.selection_painting, true, self.localization());
         }
+        let doc = self.engine.document();
         self.state.layer_tools.connections = crate::layer_relationships::connections(doc, &self.state.layers);
         self.state.layer_tools.add_paper = (self.selection_masks.target().is_none() && layer_core::paper::paper_occurrence(doc.scene(), None).is_none()).then(|| PropertyActionView {
             label: self.state.localization.text(MessageId::RESOURCES_LAYER_ADD_PAPER).to_string(),
             icon: Some("layer-plus-symbolic".into()), group: None,
             action: EffectAction::Insert { effect: layer_core::paper::PAPER_PROGRAM.into() },
         });
-        effects::publish_properties(&mut self.state.layer_properties,doc,&mut self.property_editor,self.effect_gesture.as_ref(),&self.state.localization);
-        self.state.layer_properties.disclosure = effects::property_disclosure(doc, &self.state.layer_properties, &self.state.localization);
-        if let Some(id) = self.state.layer_properties.layer.and_then(|id| occurrence_handle(id).ok()).and_then(|id| self.effect_analyses.status(id)) {
-            let status = self.state.localization.text(id);
-            self.state.layer_properties.title = format!("{} · {status}", self.state.layer_properties.title);
-            self.state.layer_properties.name = format!("{} · {status}", self.state.layer_properties.name);
-            self.state.layer_properties.description = status.to_string();
-        }
-        if self.auto_levels.is_some() {
-            for action in &mut self.state.layer_properties.actions {if matches!(action.action,EffectAction::AutoLevels {..}) {action.label=self.state.localization.text(MessageId::TOOLBAR_CANCEL).to_string();}}
-        }
+        self.refresh_layer_properties();
         self.state.layer_tools.has_selection = self.current_selection().is_some();
         self.state.layer_tools.quick_mask = self.selection_masks.quick();
         self.state.layer_tools.tool = self.layer_interaction.tool;
@@ -7186,6 +7385,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.can_reference = !references.is_empty();
         self.state.layer_tools.can_delete = self.selection_masks.quick() ||
             self.can_delete_layer_rows(self.selected_layers());
+        let doc = self.engine.document();
         self.state.layer_tools.references_selected = !references.is_empty()
             && references
                 .iter()
@@ -7196,6 +7396,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             MessageId::RESOURCES_LAYER_MENU_USE_SELECTED_LAYERS_AS_REFERENCES
         });
         self.state.layer_tools.footer = self.layer_footer();
+        let doc = self.engine.document();
         self.state.tabs = vec![DocumentTab {
             id: doc.artwork.id.to_string(),
             title: self.state.document_file.title().into(),
@@ -7706,6 +7907,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn incremental_layer_row_refresh_matches_full_document_refresh() {
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        session
+            .dispatch(UiAction::Layer {
+                action: LayerAction::New {
+                    group: false,
+                    clipped: false,
+                },
+            })
+            .unwrap();
+        let top = session.state().layers[0].id;
+        let bottom = session.state().layers[1].id;
+        session
+            .dispatch(UiAction::Layer {
+                action: LayerAction::Blend {
+                    id: top,
+                    value: layer_core::LayerBlend::Multiply.code(),
+                },
+            })
+            .unwrap();
+        let assert_matches_full = |session: &mut UiSession<Recorder>, label: &str| {
+            let fast_layers = session.state().layers.clone();
+            let fast_tools = session.state().layer_tools.clone();
+            let fast_properties = session.state().layer_properties.clone();
+            let fast_file = serde_json::to_value(&session.state().document_file).unwrap();
+            let fast_commands = session.state().commands.clone();
+            session.force_refresh_document_for_test();
+            assert_eq!(fast_layers, session.state().layers, "{label}: layers");
+            assert_eq!(fast_tools, session.state().layer_tools, "{label}: layer_tools");
+            let mut full_properties = session.state().layer_properties.clone();
+            assert!(
+                full_properties.epoch == fast_properties.epoch
+                    || full_properties.epoch == fast_properties.epoch + 1,
+                "{label}: epoch"
+            );
+            full_properties.epoch = fast_properties.epoch;
+            assert_eq!(fast_properties, full_properties, "{label}: layer_properties");
+            assert_eq!(
+                fast_file,
+                serde_json::to_value(&session.state().document_file).unwrap(),
+                "{label}: document_file"
+            );
+            assert_eq!(fast_commands, session.state().commands, "{label}: commands");
+        };
+        for (label, action) in [
+            ("set_top", UiAction::SetLayerOpacity { id: Some(top), opacity: 0.42 }),
+            ("set_bottom", UiAction::SetLayerOpacity { id: Some(bottom), opacity: 0.73 }),
+            ("set_active", UiAction::SetLayerOpacity { id: None, opacity: 1.0 }),
+            ("effect_opacity", UiAction::Effect { action: EffectAction::LayerOpacity { layer: top, opacity: 0.25 } }),
+        ] {
+            session.dispatch(action).unwrap();
+            assert_matches_full(&mut session, label);
+        }
+        session
+            .dispatch(UiAction::Effect {
+                action: EffectAction::Gesture {
+                    phase: ContactPhase::Down,
+                    action: Box::new(EffectAction::LayerOpacity {
+                        layer: top,
+                        opacity: 0.35,
+                    }),
+                },
+            })
+            .unwrap();
+        session
+            .dispatch(UiAction::Effect {
+                action: EffectAction::Gesture {
+                    phase: ContactPhase::Move,
+                    action: Box::new(EffectAction::LayerOpacity {
+                        layer: top,
+                        opacity: 0.6,
+                    }),
+                },
+            })
+            .unwrap();
+        assert_matches_full(&mut session, "gesture_move_opacity");
+        session
+            .dispatch(UiAction::Effect {
+                action: EffectAction::Gesture {
+                    phase: ContactPhase::Up,
+                    action: Box::new(EffectAction::LayerOpacity {
+                        layer: top,
+                        opacity: 0.6,
+                    }),
+                },
+            })
+            .unwrap();
+        session
+            .dispatch(UiAction::Layer {
+                action: LayerAction::GroupSelected,
+            })
+            .unwrap();
+        let group = session.state().layers[0].id;
+        session
+            .dispatch(UiAction::SetLayerOpacity {
+                id: Some(group),
+                opacity: 0.5,
+            })
+            .unwrap();
+        assert_matches_full(&mut session, "group_opacity_below_one");
+        session
+            .dispatch(UiAction::Layer {
+                action: LayerAction::Collapse { id: group },
+            })
+            .unwrap();
+        session
+            .dispatch(UiAction::SetLayerOpacity {
+                id: Some(bottom),
+                opacity: 0.85,
+            })
+            .unwrap();
+        assert_matches_full(&mut session, "opacity_with_collapsed_group");
+        let handles: Vec<_> = session.engine().document().ordered_layers().to_vec();
+        session.refresh_layer_rows(&handles);
+        assert_matches_full(&mut session, "multi_row_refresh");
+    }
+
+    #[test]
+    fn can_step_layer_matches_layer_step_edit_across_layer_relationships() {
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let assert_step_parity = |s: &UiSession<Recorder>| {
+            for raise in [true, false] {
+                assert_eq!(
+                    s.can_step_layer(raise),
+                    s.layer_step_edit(raise).is_ok(),
+                    "can_step_layer({raise}) diverged from layer_step_edit({raise})"
+                );
+            }
+        };
+        assert_step_parity(&session);
+        for action in [
+            LayerAction::New {
+                group: false,
+                clipped: false,
+            },
+            LayerAction::New {
+                group: false,
+                clipped: true,
+            },
+            LayerAction::New {
+                group: true,
+                clipped: false,
+            },
+            LayerAction::New {
+                group: false,
+                clipped: false,
+            },
+        ] {
+            let top = session.state().layers[0].id;
+            session.dispatch(UiAction::SelectLayer { id: top }).unwrap();
+            session.dispatch(UiAction::Layer { action }).unwrap();
+            let ids: Vec<u64> = session.state().layers.iter().map(|l| l.id).collect();
+            for &id in &ids {
+                session.dispatch(UiAction::SelectLayer { id }).unwrap();
+                assert_step_parity(&session);
+            }
+            for i in 0..ids.len() {
+                for j in (i + 1)..ids.len() {
+                    session.dispatch(UiAction::SelectLayer { id: ids[i] }).unwrap();
+                    session
+                        .dispatch(UiAction::Layer {
+                            action: LayerAction::ToggleSelection { id: ids[j] },
+                        })
+                        .unwrap();
+                    assert_step_parity(&session);
+                }
+            }
+        }
+        let top = session.state().layers[0].id;
+        session
+            .dispatch(UiAction::Layer {
+                action: LayerAction::Lock {
+                    id: top,
+                    value: true,
+                },
+            })
+            .unwrap();
+        session
+            .dispatch(UiAction::SelectLayer { id: top })
+            .unwrap();
+        assert_step_parity(&session);
     }
 
     include!("session_color_tests.rs");

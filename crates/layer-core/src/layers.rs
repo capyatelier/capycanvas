@@ -535,11 +535,25 @@ impl RasterOperation {
 }
 
 impl SceneView<'_> {
-    pub fn relationship_roots(self,roots:&[OccurrenceHandle])->Vec<OccurrenceHandle> {
-        let scene=self;let mut selected:BTreeSet<_>=roots.iter().copied().collect();
-        loop {let count=selected.len();for &h in scene.order(){if selected.contains(&h){selected.extend(scene.attached_effects(h).iter().copied());}
-            if scene.clipping_base(h).is_some_and(|base|selected.contains(&base)){selected.insert(h);}}if count==selected.len(){break;}}
-        scene.order().iter().copied().filter(|h|selected.contains(h)).collect()
+    pub fn relationship_roots(self, roots: &[OccurrenceHandle]) -> Vec<OccurrenceHandle> {
+        let mut visited = BTreeSet::new();
+        let mut pending = Vec::new();
+        for &h in roots {
+            if self.position(h).is_some() && visited.insert(h) {
+                pending.push(h);
+            }
+        }
+        let mut ordered = Vec::with_capacity(pending.len());
+        while let Some(h) = pending.pop() {
+            ordered.push((self.position(h).unwrap(), h));
+            for next in self.attached(h) {
+                if self.position(next).is_some() && visited.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        ordered.sort_unstable_by_key(|&(pos, _)| pos);
+        ordered.into_iter().map(|(_, h)| h).collect()
     }
     pub fn layer_subtrees(self, roots: &[OccurrenceHandle]) -> BTreeSet<OccurrenceHandle> {
         let mut members:BTreeSet<_>=roots.iter().copied().filter(|h|self.position(*h).is_some()).flat_map(|h|std::iter::once(h).chain(self.descendants(h))).collect();
@@ -578,22 +592,23 @@ impl Document {
     }
     pub fn layer_roots(&self, selected: &BTreeSet<OccurrenceHandle>) -> Vec<OccurrenceHandle> {
         let scene = self.scene();
-        scene
-            .order()
+        let mut roots: Vec<(usize, OccurrenceHandle)> = selected
             .iter()
             .copied()
-            .filter(|h| selected.contains(h))
-            .filter(|h| {
-                let mut parent = scene.parent(*h);
+            .filter_map(|h| {
+                let pos = scene.position(h)?;
+                let mut parent = scene.parent(h);
                 while let Some(p) = parent {
                     if selected.contains(&p) {
-                        return false;
+                        return None;
                     }
                     parent = scene.parent(p);
                 }
-                true
+                Some((pos, h))
             })
-            .collect()
+            .collect();
+        roots.sort_unstable_by_key(|&(pos, _)| pos);
+        roots.into_iter().map(|(_, h)| h).collect()
     }
     pub fn relationship_roots(&self,roots:&[OccurrenceHandle])->Vec<OccurrenceHandle> {self.scene().relationship_roots(roots)}
     pub fn layer_subtrees(&self,roots:&[OccurrenceHandle])->BTreeSet<OccurrenceHandle> {self.scene().layer_subtrees(roots)}
@@ -1614,5 +1629,240 @@ mod organization_tests {
         assert_eq!(doc.artwork.coverage.id(mask), before.artwork.coverage.id(mask));
         assert_eq!(doc.artwork.paint.get(paint), before.artwork.paint.get(paint));
         assert_eq!(doc.artwork.coverage.get(mask), before.artwork.coverage.get(mask));
+    }
+
+    fn reference_relationship_roots(scene: SceneView<'_>, roots: &[OccurrenceHandle]) -> Vec<OccurrenceHandle> {
+        let mut selected: BTreeSet<_> = roots.iter().copied().collect();
+        loop {
+            let count = selected.len();
+            for &h in scene.order() {
+                if selected.contains(&h) {
+                    selected.extend(scene.attached_effects(h).iter().copied());
+                }
+                if scene.clipping_base(h).is_some_and(|base| selected.contains(&base)) {
+                    selected.insert(h);
+                }
+            }
+            if count == selected.len() {
+                break;
+            }
+        }
+        scene.order().iter().copied().filter(|h| selected.contains(h)).collect()
+    }
+
+    fn reference_layer_roots(doc: &Document, selected: &BTreeSet<OccurrenceHandle>) -> Vec<OccurrenceHandle> {
+        let scene = doc.scene();
+        scene
+            .order()
+            .iter()
+            .copied()
+            .filter(|h| selected.contains(h))
+            .filter(|h| {
+                let mut parent = scene.parent(*h);
+                while let Some(p) = parent {
+                    if selected.contains(&p) {
+                        return false;
+                    }
+                    parent = scene.parent(p);
+                }
+                true
+            })
+            .collect()
+    }
+
+    fn reference_can_delete_layers(doc: &Document, selected: &[OccurrenceHandle]) -> bool {
+        if selected.is_empty() {
+            return false;
+        }
+        let scene = doc.scene();
+        let ids: BTreeSet<_> = selected.iter().copied().collect();
+        for &id in &ids {
+            if scene.occurrence(id).is_none() || doc.is_locked(id) {
+                return false;
+            }
+        }
+        let promote: BTreeSet<_> = scene
+            .order()
+            .iter()
+            .copied()
+            .filter(|id| {
+                ids.contains(id)
+                    && scene.occurrence(*id).is_some_and(|o| o.kind() == LayerKind::Group)
+                    && scene.order().iter().any(|h| !ids.contains(h) && crate::descends_from(scene, *h, Some(*id)))
+            })
+            .collect();
+        for &id in &promote {
+            if doc.validate_ungroup(id, &ids, &promote).is_err() {
+                return false;
+            }
+        }
+        for &h in scene.order() {
+            if !ids.contains(&h) && scene.attachment_target(h).is_some_and(|t| ids.contains(&t)) && doc.is_locked(h) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn reference_validate_duplicate_layers(doc: &Document, roots: &[OccurrenceHandle]) -> Result<(), DocumentError> {
+        if roots.is_empty() {
+            return Err(DocumentError::InvalidLayerOperation("Select layers first"));
+        }
+        let scene = doc.scene();
+        let mut subtrees = BTreeSet::new();
+        for &r in roots {
+            if scene.position(r).is_none() {
+                continue;
+            }
+            subtrees.insert(r);
+            for &h in scene.order() {
+                if crate::descends_from(scene, h, Some(r)) {
+                    subtrees.insert(h);
+                }
+            }
+        }
+        let effects: Vec<_> = scene
+            .order()
+            .iter()
+            .copied()
+            .filter(|h| scene.effect_owner(*h).is_some_and(|owner| subtrees.contains(&owner)))
+            .collect();
+        subtrees.extend(effects);
+        for h in subtrees {
+            if crate::paper::is_paper_layer(scene, h) {
+                return Err(DocumentError::ProtectedOccurrence(h));
+            }
+        }
+        for &h in roots {
+            scene.occurrence(h).ok_or(DocumentError::MissingOccurrence(h))?;
+            if scene.stack(h).is_none() {
+                return Err(DocumentError::MissingOccurrence(h));
+            }
+            if scene.parent(h).is_some_and(|parent| doc.is_locked(parent)) {
+                return Err(DocumentError::InvalidLayerOperation("The destination group is locked"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selection_paths_match_reference_over_randomized_documents() {
+        let mut rng = 0x5eed_cafe_1234_5678u64;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        for seed in 0..60u32 {
+            let count = 4 + (next_u64() % 10) as usize;
+            let names: Vec<String> = (0..count).map(|i| format!("L{seed}_{i}")).collect();
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut doc = document([64; 2], &name_refs);
+
+            let mut groups = Vec::new();
+            let mut group_idx = 0usize;
+            while group_idx + 2 < count {
+                if next_u64() % 3 == 0 {
+                    let span = (1 + (next_u64() % 3) as usize).min(count - group_idx - 1);
+                    let children: Vec<&str> = (1..=span).map(|k| name_refs[group_idx + k]).collect();
+                    nest(&mut doc, name_refs[group_idx], &children);
+                    groups.push(name_refs[group_idx]);
+                    if next_u64() % 2 == 0 {
+                        occurrence_mut(&mut doc, name_refs[group_idx]).blend = LayerBlend::PassThrough;
+                    }
+                    group_idx += span + 1;
+                } else {
+                    group_idx += 1;
+                }
+            }
+
+            let mut effects_made = Vec::new();
+            for &name in &name_refs {
+                if groups.contains(&name) {
+                    continue;
+                }
+                if next_u64() % 4 == 0 {
+                    effect(&mut doc, name, "exposure");
+                    effects_made.push(name);
+                }
+            }
+
+            let ordered = doc.ordered_layers().to_vec();
+            for &h in &ordered {
+                let is_group = doc.scene().occurrence(h).is_some_and(|o| o.kind() == LayerKind::Group);
+                if next_u64() % 3 == 0 {
+                    let kind = doc.scene().occurrence(h).map(|o| o.kind());
+                    if matches!(kind, Some(LayerKind::Paint | LayerKind::Effect)) && !is_group {
+                        let _ = doc.attachment_edit(h, true, false).and_then(|e| doc.apply(e));
+                    }
+                }
+            }
+
+            let ordered = doc.ordered_layers().to_vec();
+            for &h in &ordered {
+                if next_u64() % 4 == 0 {
+                    if let Some(occ) = doc.artwork.occurrences.get_mut(h) {
+                        occ.locked = true;
+                    }
+                }
+            }
+
+            let mut deleted_handle = None;
+            if let Some(&victim) = doc
+                .ordered_layers()
+                .iter()
+                .find(|&&h| reference_can_delete_layers(&doc, &[h]))
+            {
+                if let Ok(edit) = doc.delete_layers_edit(&[victim]) {
+                    if doc.apply(edit).is_ok() {
+                        deleted_handle = Some(victim);
+                    }
+                }
+            }
+
+            let mut candidates = doc.ordered_layers().to_vec();
+            if let Some(d) = deleted_handle {
+                candidates.push(d);
+            }
+            candidates.push(OccurrenceHandle::from_index(999));
+            candidates.push(OccurrenceHandle::from_index(candidates.len() as u32 + 17));
+
+            let scene = doc.scene();
+            let assert_selection = |selection: &[OccurrenceHandle]| {
+                assert_eq!(
+                    scene.relationship_roots(selection),
+                    reference_relationship_roots(scene, selection),
+                    "seed {seed} selection {selection:?}: relationship_roots mismatch"
+                );
+                let set: BTreeSet<_> = selection.iter().copied().collect();
+                assert_eq!(
+                    doc.layer_roots(&set),
+                    reference_layer_roots(&doc, &set),
+                    "seed {seed} selection {selection:?}: layer_roots mismatch"
+                );
+                assert_eq!(
+                    doc.can_delete_layers(selection),
+                    reference_can_delete_layers(&doc, selection),
+                    "seed {seed} selection {selection:?}: can_delete_layers mismatch"
+                );
+                assert_eq!(
+                    doc.validate_duplicate_layers(selection),
+                    reference_validate_duplicate_layers(&doc, selection),
+                    "seed {seed} selection {selection:?}: validate_duplicate_layers mismatch"
+                );
+            };
+
+            assert_selection(&[]);
+            for &h in &candidates {
+                assert_selection(&[h]);
+            }
+            for _ in 0..24 {
+                let len = 1 + (next_u64() % 6) as usize;
+                let selection: Vec<_> = (0..len)
+                    .map(|_| candidates[(next_u64() as usize) % candidates.len()])
+                    .collect();
+                assert_selection(&selection);
+            }
+        }
     }
 }

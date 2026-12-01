@@ -25,33 +25,39 @@ pub(super) struct PreviewRevisions {
 impl PreviewRevisions {
     pub(super) fn update(&mut self, document: &Document) {
         let scene = document.scene();
-        let composition = document.composition();
         for &handle in scene.order() {
-            let occurrence = scene.occurrence(handle).unwrap();
-            let source = scene.paint_source(handle).and_then(|paint| paint.base.as_ref()).map(|base| Arc::downgrade(base.image.storage()));
-            let generator = match occurrence.content {
-                OccurrenceContent::Effect(effect) => document.artwork.effects.get(effect).and_then(|application| {
-                    (application.program.kind == layer_core::EffectKind::Generator).then_some((application, &application.program))
-                }),
-                _ => None,
-            };
-            let environment = (composition.size, composition.blend, composition.color);
-            let geometry = (occurrence.offset, scene.local_extent(handle),
-                occurrence.mask.as_ref().map(|mask| (mask.source, mask.offset, document.artwork.coverage.get(mask.source).unwrap().domain, mask.linked)));
-            let vector = scene.vector_layer(handle);
-            let same = self.occurrences.get(&handle).is_some_and(|(a, c, previous, drawn, _)| {
-                let source = match (a, &source) { (Some(a), Some(b)) => a.ptr_eq(b), (None, None) => true, _ => false };
-                let vector = match (drawn, vector) { (Some(a), Some(b)) => a.same_root(b), (None, None) => true, _ => false };
-                let generator = match (c, generator) { (Some(a), Some((application, program))) => a.0 == *application && (Arc::ptr_eq(&a.1, program) || a.1 == *program) && a.2 == environment, (None, None) => true, _ => false };
-                source && generator && vector && *previous == geometry
-            });
-            if !same {
-                self.next = self.next.wrapping_add(1);
-                let generator = generator.map(|(application, program)| (application.clone(), program.clone(), environment));
-                self.occurrences.insert(handle, (source, generator, geometry, vector.cloned(), self.next));
-            }
+            self.update_handle(document, handle);
         }
         self.occurrences.retain(|handle, _| scene.position(*handle).is_some());
+    }
+    pub(super) fn update_handle(&mut self, document: &Document, handle: OccurrenceHandle) {
+        let scene = document.scene();
+        let Some(occurrence) = scene.occurrence(handle) else {
+            return;
+        };
+        let composition = document.composition();
+        let source = scene.paint_source(handle).and_then(|paint| paint.base.as_ref()).map(|base| Arc::downgrade(base.image.storage()));
+        let generator = match occurrence.content {
+            OccurrenceContent::Effect(effect) => document.artwork.effects.get(effect).and_then(|application| {
+                (application.program.kind == layer_core::EffectKind::Generator).then_some((application, &application.program))
+            }),
+            _ => None,
+        };
+        let environment = (composition.size, composition.blend, composition.color);
+        let geometry = (occurrence.offset, scene.local_extent(handle),
+            occurrence.mask.as_ref().map(|mask| (mask.source, mask.offset, document.artwork.coverage.get(mask.source).unwrap().domain, mask.linked)));
+        let vector = scene.vector_layer(handle);
+        let same = self.occurrences.get(&handle).is_some_and(|(a, c, previous, drawn, _)| {
+            let source = match (a, &source) { (Some(a), Some(b)) => a.ptr_eq(b), (None, None) => true, _ => false };
+            let vector = match (drawn, vector) { (Some(a), Some(b)) => a.same_root(b), (None, None) => true, _ => false };
+            let generator = match (c, generator) { (Some(a), Some((application, program))) => a.0 == *application && (Arc::ptr_eq(&a.1, program) || a.1 == *program) && a.2 == environment, (None, None) => true, _ => false };
+            source && generator && vector && *previous == geometry
+        });
+        if !same {
+            self.next = self.next.wrapping_add(1);
+            let generator = generator.map(|(application, program)| (application.clone(), program.clone(), environment));
+            self.occurrences.insert(handle, (source, generator, geometry, vector.cloned(), self.next));
+        }
     }
     pub(super) fn id(&self, handle: OccurrenceHandle) -> u64 { self.occurrences.get(&handle).map_or(0, |value| value.4) }
 }
@@ -542,7 +548,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         let mut ids = selected.clone();
         for &id in selected.intersection(&self.layer_interaction.collapsed) {
-            ids.extend(doc.scene().order().iter().copied().filter(|h| layer_core::descends_from(doc.scene(), *h, Some(id))));
+            ids.extend(doc.scene().descendants(id));
         }
         ids.into_iter().collect()
     }
@@ -552,7 +558,46 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn layer_deletion_edit(&self, selected: &BTreeSet<OccurrenceHandle>) -> Result<Edit, layer_core::DocumentError> {
         self.engine.document().delete_layers_edit(&self.layer_deletion_ids(selected))
     }
-    pub(super) fn layer_step_edit(&self, raise: bool) -> Result<Edit, layer_core::DocumentError> {
+    pub(crate) fn can_step_layer(&self, raise: bool) -> bool {
+        let doc = self.engine.document();
+        let scene = doc.scene();
+        let roots = doc.layer_roots(self.selected_layers());
+        let Some(&first) = roots.first() else { return false };
+        let parent = scene.parent(first);
+        if roots.iter().any(|id| scene.parent(*id) != parent) {
+            return false;
+        }
+        let moving = doc.relationship_roots(&roots);
+        let siblings = scene.children(parent);
+        let Some(at) = siblings.iter().position(|id| moving.contains(id)) else { return false };
+        let Some(end) = siblings.iter().rposition(|id| moving.contains(id)) else { return false };
+        let Some(&target) = (if raise {
+            at.checked_sub(1).and_then(|at| siblings.get(at))
+        } else {
+            siblings.get(end + 1)
+        })
+        .filter(|&&id| Some(id) != doc.bottom_paper()) else {
+            return false;
+        };
+        let plain_leaf = |id: OccurrenceHandle| {
+            scene.occurrence(id).is_some_and(|o| {
+                o.is_artwork()
+                    && o.attachment == Attachment::None
+                    && !matches!(o.content, OccurrenceContent::Stack(_) | OccurrenceContent::Effect(_))
+            }) && scene.attached_effects(id).is_empty()
+                && scene.clipped(id).is_empty()
+                && !layer_core::paper::is_paper_layer(scene, id)
+        };
+        if !parent.is_some_and(|p| doc.is_locked(p))
+            && plain_leaf(target)
+            && moving.len() == roots.len()
+            && roots.iter().all(|&id| !doc.is_locked(id) && plain_leaf(id))
+        {
+            return true;
+        }
+        self.layer_step_edit(raise).is_ok()
+    }
+    pub(crate) fn layer_step_edit(&self, raise: bool) -> Result<Edit, layer_core::DocumentError> {
         use layer_core::DocumentError::InvalidLayerOperation;
         let doc = self.engine.document();
         let roots = doc.layer_roots(self.selected_layers());
@@ -784,7 +829,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self,
         id: Option<u64>,
         opacity: f32,
-    ) -> Result<(), String> {
+    ) -> Result<OccurrenceHandle, String> {
         NumericControl::percent().validate(opacity, MessageId::TOOL_SETTING_OPACITY).map_err(|reason| reason.message(self.localization()))?;
         if id.is_none() && self.selection_masks.quick() {
             return Err("Return to artwork before changing layer opacity".into());
@@ -795,8 +840,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.engine.document().is_locked(id) { return Err("This layer is locked".into()); }
         if self.effect_gesture.is_some() {
             occurrence.opacity = opacity;
-            self.engine.preview_edit(self.occurrence_change(id, occurrence)?).map_err(error)
-        } else { self.engine.set_layer_opacity(id, opacity).map_err(error) }
+            self.engine.preview_edit(self.occurrence_change(id, occurrence)?).map_err(error)?;
+        } else {
+            self.engine.set_layer_opacity(id, opacity).map_err(error)?;
+        }
+        Ok(id)
     }
     pub(super) fn copied_mask_use(&self, handle: OccurrenceHandle) -> Result<layer_core::authored::MaskUse, String> {
         let (snapshot, origin) = self.layer_interaction.clipboard_mask.as_ref().ok_or_else(||
