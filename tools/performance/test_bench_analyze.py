@@ -81,6 +81,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(self.metric(summary, "draw.pencil", "first_use_pen_down_ms")["value"], 20)
         self.assertEqual(self.metric(summary, "draw.pencil", "pen_down_ms")["value"], 30)
         self.assertEqual(self.metric(summary, "draw.pencil", "catch_up_ms")["value"], 500)
+        self.assertAlmostEqual(self.metric(summary, "draw.pencil", "input_to_present_p50_ms")["value"], 15.0)
+        self.assertGreaterEqual(self.metric(summary, "draw.pencil", "input_to_present_p99_ms")["value"], 20.0)
 
     def test_latency_counts_from_the_shown_result_and_settle_from_the_quiet_renderer(self):
         frames = [{"t_ns": 1080 * MS, "surface": "canvas"}]

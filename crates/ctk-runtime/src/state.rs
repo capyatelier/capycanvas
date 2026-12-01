@@ -1,0 +1,906 @@
+pub use crate::pacing::{
+    INITIAL_LATCH_LEAD_NS, MIN_LATCH_LEAD_NS, NullPresentationClock, PresentationClock,
+    UiLatchPacer,
+};
+use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, ShellHandle, StdMonotonicClock};
+use arc_swap::ArcSwap;
+use ctk::{
+    CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
+    KeyPress, MouseButton, NavigatorOverviewSpec, PointerPhase, ScrollFlingAnim, ScrollKey,
+    StillBackdropRect, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
+};
+use ctk_scene::{HitTestRegions, Rect, SceneTransaction, TransformId};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    Begin,
+    Update,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PopupSlot {
+    Menu,
+    Tooltip,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PopupOpenSpec {
+    pub slot: PopupSlot,
+    pub generation: u64,
+    pub anchor_rect: Rect,
+    pub logical_size: [u32; 2],
+    pub grab: bool,
+    pub opened_input_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingPopupFeedback {
+    pub slot: PopupSlot,
+    pub generation: u64,
+    pub opened_input_ns: u64,
+    pub presented_fallback_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct PopupFrameSample {
+    pub is_menu: bool,
+    pub generation: u64,
+    pub opened_input_ns: u64,
+    pub presented_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellLayout {
+    pub logical_size: [u32; 2],
+    pub scale: f64,
+    pub refresh_hz: f64,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub tiled: TiledEdges,
+    pub capabilities: WindowCapabilities,
+    pub activated: bool,
+    pub configured: bool,
+}
+
+impl ShellLayout {
+    pub fn window_chrome(&self) -> WindowChromeState {
+        WindowChromeState::from_flags(
+            self.maximized,
+            self.fullscreen,
+            self.tiled,
+            self.capabilities,
+        )
+    }
+
+    pub fn outer_corner_radius(&self) -> f32 {
+        self.window_chrome().outer_corner_radius
+    }
+}
+
+impl Default for ShellLayout {
+    fn default() -> Self {
+        Self {
+            logical_size: [1200, 900],
+            scale: 1.0,
+            refresh_hz: 60.0,
+            maximized: false,
+            fullscreen: false,
+            tiled: TiledEdges::default(),
+            capabilities: WindowCapabilities::default(),
+            activated: false,
+            configured: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingFrameMeta {
+    pub frame_start_ns: u64,
+    pub frame_end_ns: u64,
+    pub newest_input_ns: u64,
+    pub ui_build_ns: u64,
+    pub target_present_ns: u64,
+    pub logical_size: [u32; 2],
+    pub cpu_prepare_ns: u64,
+    pub cpu_encode_ns: u64,
+    pub cpu_submit_ns: u64,
+    pub gpu_pass_ns: Option<u64>,
+    pub alloc_count: u64,
+    pub swapchain_reconfigured: bool,
+    pub thread_cpu_ms: f64,
+}
+
+impl PendingFrameMeta {
+    pub fn into_sample(self, presented_ns: u64) -> WindowFrameSample {
+        WindowFrameSample {
+            presented_ns,
+            newest_input_ns: self.newest_input_ns,
+            ui_build_ns: self.ui_build_ns,
+            frame_start_ns: self.frame_start_ns,
+            frame_end_ns: self.frame_end_ns,
+            logical_size: self.logical_size,
+            cpu_prepare_ns: self.cpu_prepare_ns,
+            cpu_encode_ns: self.cpu_encode_ns,
+            cpu_submit_ns: self.cpu_submit_ns,
+            gpu_pass_ns: self.gpu_pass_ns,
+            alloc_count: self.alloc_count,
+            swapchain_reconfigured: self.swapchain_reconfigured,
+            thread_cpu_ms: self.thread_cpu_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WindowFrameSample {
+    pub presented_ns: u64,
+    pub newest_input_ns: u64,
+    pub ui_build_ns: u64,
+    pub frame_start_ns: u64,
+    pub frame_end_ns: u64,
+    pub logical_size: [u32; 2],
+    pub cpu_prepare_ns: u64,
+    pub cpu_encode_ns: u64,
+    pub cpu_submit_ns: u64,
+    pub gpu_pass_ns: Option<u64>,
+    pub alloc_count: u64,
+    pub swapchain_reconfigured: bool,
+    pub thread_cpu_ms: f64,
+}
+
+pub struct SharedTelemetry {
+    pub pending_feedback: Mutex<HashMap<u64, PendingFrameMeta>>,
+    pub pending_popup_feedback: Mutex<HashMap<u64, PendingPopupFeedback>>,
+    pub window_frames: Mutex<Vec<WindowFrameSample>>,
+    pub popup_frames: Mutex<Vec<PopupFrameSample>>,
+    pub action_to_snapshot_ns: Mutex<Vec<u64>>,
+    pub newest_ui_input_ns: AtomicU64,
+    pub observed_pointer: Mutex<Option<[f32; 2]>>,
+    pub next_feedback_seq: AtomicU64,
+    pub swapchain_reconfigures: AtomicU64,
+    pub ui_presents: AtomicU64,
+    pub menu_popup_mapped: AtomicBool,
+    pub tooltip_popup_mapped: AtomicBool,
+    pub closed: AtomicBool,
+}
+
+impl Default for SharedTelemetry {
+    fn default() -> Self {
+        Self {
+            pending_feedback: Mutex::new(HashMap::new()),
+            pending_popup_feedback: Mutex::new(HashMap::new()),
+            window_frames: Mutex::new(Vec::new()),
+            popup_frames: Mutex::new(Vec::new()),
+            action_to_snapshot_ns: Mutex::new(Vec::new()),
+            newest_ui_input_ns: AtomicU64::new(0),
+            observed_pointer: Mutex::new(None),
+            next_feedback_seq: AtomicU64::new(1),
+            swapchain_reconfigures: AtomicU64::new(0),
+            ui_presents: AtomicU64::new(0),
+            menu_popup_mapped: AtomicBool::new(false),
+            tooltip_popup_mapped: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectContact {
+    Pointer,
+    Touch(u64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectGestureState {
+    pub scene_seq: u64,
+    pub contact: DirectContact,
+    pub binding: DirectGestureBinding,
+}
+
+impl DirectGestureState {
+    pub fn evaluate(
+        &self,
+        contact: DirectContact,
+        pos: [f32; 2],
+    ) -> Option<(u64, Vec<(TransformId, [f32; 2])>)> {
+        if self.contact != contact {
+            return None;
+        }
+        let updates = self.binding.evaluate(pos)?;
+        Some((self.scene_seq, updates))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DirectScrollState {
+    pub scene_seq: u64,
+    pub targets: Vec<DirectScrollTarget>,
+    last_input_seq: HashMap<ScrollKey, u64>,
+}
+
+impl DirectScrollState {
+    pub fn update(&mut self, scene_seq: u64, targets: Vec<DirectScrollTarget>) {
+        self.scene_seq = scene_seq;
+        self.targets = targets;
+        self.last_input_seq.clear();
+    }
+
+    pub fn sync_offset(&mut self, scene_seq: u64, key: ScrollKey, offset_y: f32, input_seq: u64) {
+        if self.scene_seq == 0 || (scene_seq != 0 && self.scene_seq != scene_seq) {
+            return;
+        }
+        let last = self.last_input_seq.get(&key).copied().unwrap_or(0);
+        if input_seq != 0 && input_seq < last {
+            return;
+        }
+        if input_seq != 0 {
+            self.last_input_seq.insert(key, input_seq);
+        }
+        for target in &mut self.targets {
+            if target.key == key {
+                target.offset_y = offset_y.clamp(0.0, target.max_scroll_y.max(0.0));
+            }
+        }
+    }
+
+    pub fn apply_axis(
+        &mut self,
+        pos: [f32; 2],
+        delta_y: f32,
+        input_seq: u64,
+    ) -> Option<(u64, ScrollKey, TransformId, [f32; 2])> {
+        if self.scene_seq == 0 {
+            return None;
+        }
+        let idx = select_scrollable_index(
+            &self.targets,
+            pos,
+            |t| t.viewport_rect,
+            |t| t.max_scroll_y,
+        )?;
+        let target = &mut self.targets[idx];
+        let next = (target.offset_y + delta_y).clamp(0.0, target.max_scroll_y.max(0.0));
+        if (next - target.offset_y).abs() <= 1e-4 {
+            return None;
+        }
+        target.offset_y = next;
+        if input_seq != 0 {
+            let entry = self.last_input_seq.entry(target.key).or_insert(0);
+            *entry = (*entry).max(input_seq);
+        }
+        Some((self.scene_seq, target.key, target.transform_id, [0.0, -next]))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScaledStillBackdrops {
+    pub scale: f32,
+    pub rects: Vec<StillBackdropRect>,
+}
+
+pub struct RuntimeCore {
+    pub clock: Arc<dyn RuntimeClock>,
+    pub next_input_seq: AtomicU64,
+    pub hit_regions: ArcSwap<HitTestRegions>,
+    pub still_backdrops: ArcSwap<ScaledStillBackdrops>,
+    pub overviews: ArcSwap<Vec<NavigatorOverviewSpec>>,
+    pub backdrop_full_cache: AtomicBool,
+    pub chrome_hold: AtomicBool,
+    pub chrome_presented: AtomicU64,
+    pub layout: ArcSwap<ShellLayout>,
+    pub direct_gesture: ArcSwap<Option<DirectGestureState>>,
+    pub direct_scrolls: Mutex<DirectScrollState>,
+    pub ui_clock: Arc<dyn PresentationClock>,
+    pub ui_latch: Mutex<UiLatchPacer>,
+    pub telemetry: Arc<SharedTelemetry>,
+}
+
+impl RuntimeCore {
+    pub fn with_clocks(
+        clock: Arc<dyn RuntimeClock>,
+        ui_clock: Arc<dyn PresentationClock>,
+    ) -> Self {
+        Self {
+            clock,
+            next_input_seq: AtomicU64::new(1),
+            hit_regions: ArcSwap::from_pointee(HitTestRegions::default()),
+            still_backdrops: ArcSwap::from_pointee(ScaledStillBackdrops::default()),
+            overviews: ArcSwap::from_pointee(Vec::new()),
+            backdrop_full_cache: AtomicBool::new(false),
+            chrome_hold: AtomicBool::new(false),
+            chrome_presented: AtomicU64::new(0),
+            layout: ArcSwap::from_pointee(ShellLayout::default()),
+            direct_gesture: ArcSwap::from_pointee(None),
+            direct_scrolls: Mutex::new(DirectScrollState::default()),
+            ui_clock,
+            ui_latch: Mutex::new(UiLatchPacer::default()),
+            telemetry: Arc::new(SharedTelemetry::default()),
+        }
+    }
+
+    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+        Self::with_clocks(clock, Arc::new(NullPresentationClock))
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now_ns()
+    }
+
+    pub fn alloc_input_seq(&self) -> u64 {
+        self.next_input_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn observe_ui_presentation(
+        &self,
+        presented_ns: u64,
+        refresh_ns: u64,
+        target_present_ns: u64,
+    ) {
+        self.ui_clock.observe(presented_ns, refresh_ns);
+        if refresh_ns > 0 && target_present_ns > 0 {
+            self.ui_latch.lock().unwrap().observe_presentation(
+                target_present_ns,
+                presented_ns,
+                refresh_ns,
+            );
+        }
+    }
+}
+
+impl Default for RuntimeCore {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(StdMonotonicClock))
+    }
+}
+
+pub struct SharedState<S: Send + Sync + 'static> {
+    pub core: Arc<RuntimeCore>,
+    pub snapshot: ArcSwap<Option<Arc<S>>>,
+}
+
+impl<S: Send + Sync + 'static> std::ops::Deref for SharedState<S> {
+    type Target = RuntimeCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl<S: Send + Sync + 'static> SharedState<S> {
+    pub fn with_clocks(
+        clock: Arc<dyn RuntimeClock>,
+        ui_clock: Arc<dyn PresentationClock>,
+    ) -> Self {
+        Self {
+            core: Arc::new(RuntimeCore::with_clocks(clock, ui_clock)),
+            snapshot: ArcSwap::from_pointee(None),
+        }
+    }
+
+    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+        Self::with_clocks(clock, Arc::new(NullPresentationClock))
+    }
+}
+
+impl<S: Send + Sync + 'static> Default for SharedState<S> {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(StdMonotonicClock))
+    }
+}
+
+pub struct ChannelSender<T> {
+    tx: mpsc::Sender<T>,
+    waker: Arc<dyn LoopWaker>,
+}
+
+impl<T> Clone for ChannelSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            waker: self.waker.clone(),
+        }
+    }
+}
+
+impl<T> ChannelSender<T> {
+    pub fn new(tx: mpsc::Sender<T>, waker: Arc<dyn LoopWaker>) -> Self {
+        Self { tx, waker }
+    }
+
+    pub fn send(&self, msg: T) -> Result<(), mpsc::SendError<T>> {
+        self.tx.send(msg)?;
+        self.waker.wake();
+        Ok(())
+    }
+
+    pub fn wake(&self) {
+        self.waker.wake();
+    }
+}
+
+pub type CompSender = ChannelSender<CompMsg>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureKey {
+    pub namespace: u32,
+    pub id: u64,
+    pub sub_id: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TexturePoolSpec {
+    Direct {
+        texture_id: u64,
+    },
+    LruPool {
+        pool_id: u32,
+        base_texture_id: u64,
+        capacity: usize,
+    },
+}
+
+pub enum CompMsg {
+    Configure {
+        serial: u32,
+        logical_size: [u32; 2],
+        scale: f64,
+        resizing: bool,
+        input_ns: u64,
+    },
+    Scene {
+        scene_seq: u64,
+        scene: Arc<SceneTransaction>,
+        motion: CompositorMotionState,
+        animating_drawers: bool,
+        input_ns: u64,
+        ui_build_ns: u64,
+    },
+    LocalTransform {
+        scene_seq: u64,
+        id: TransformId,
+        offset: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    ClearLocalTransform {
+        scene_seq: u64,
+        id: TransformId,
+    },
+    UploadTexture {
+        key: TextureKey,
+        pool: TexturePoolSpec,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    StartScrollFling(ScrollFlingAnim),
+    CancelScrollFling(ScrollKey),
+    FrameCallbackDone,
+    ParentCommitOnly,
+    SetBackdropSource(Arc<dyn BackdropSource>),
+    PopupScene {
+        slot: PopupSlot,
+        generation: u64,
+        scene: Arc<SceneTransaction>,
+        opened_input_ns: u64,
+    },
+    PopupConfigure {
+        slot: PopupSlot,
+        generation: u64,
+        serial: u32,
+        ack: Box<dyn PopupAck>,
+        logical_size: [u32; 2],
+        scale: f64,
+        opened_input_ns: u64,
+    },
+    PopupClose {
+        slot: PopupSlot,
+        generation: u64,
+    },
+    Shutdown,
+}
+
+pub trait ActionSink<A: Send + 'static>: Send + Sync + 'static {
+    fn send_action(&self, action: A);
+    fn on_chrome_changed(&self);
+    fn on_extra_request(&self, payload: Box<dyn std::any::Any + Send>);
+    fn on_request_close(&self);
+}
+
+pub enum ShellUiMsg {
+    Viewport {
+        logical_size: [u32; 2],
+        scale: f64,
+    },
+    WindowChrome(WindowChromeState),
+    Pointer {
+        phase: PointerPhase,
+        button: MouseButton,
+        position_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    PointerSecondary {
+        position_logical: [f32; 2],
+        input_ns: u64,
+    },
+    PointerHover {
+        position_logical: Option<[f32; 2]>,
+        input_ns: u64,
+    },
+    PopupPointerMotion {
+        slot: PopupSlot,
+        position_logical: [f32; 2],
+    },
+    PopupPointerClick {
+        slot: PopupSlot,
+        position_logical: [f32; 2],
+        input_ns: u64,
+    },
+    PopupDismissed {
+        slot: PopupSlot,
+    },
+    Key {
+        key: KeyPress,
+        input_ns: u64,
+    },
+    Ime {
+        ime: ImeEvent,
+        input_ns: u64,
+    },
+    WindowFocus(bool),
+    Touch {
+        id: u64,
+        phase: PointerPhase,
+        position_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    Scroll {
+        position_logical: [f32; 2],
+        delta_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+}
+
+#[derive(Clone)]
+pub struct ShellUiSender {
+    send_fn: Arc<dyn Fn(ShellUiMsg) + Send + Sync>,
+}
+
+impl ShellUiSender {
+    pub fn from_ui_tx<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static>(
+        tx: mpsc::Sender<UiMsg<S, A, Q>>,
+    ) -> Self {
+        Self {
+            send_fn: Arc::new(move |msg| {
+                let _ = tx.send(UiMsg::from(msg));
+            }),
+        }
+    }
+
+    pub fn from_channel(tx: mpsc::Sender<ShellUiMsg>) -> Self {
+        Self {
+            send_fn: Arc::new(move |msg| {
+                let _ = tx.send(msg);
+            }),
+        }
+    }
+
+    pub fn send(&self, msg: ShellUiMsg) {
+        (self.send_fn)(msg);
+    }
+}
+
+impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> From<ShellUiMsg>
+    for UiMsg<S, A, Q>
+{
+    fn from(msg: ShellUiMsg) -> Self {
+        match msg {
+            ShellUiMsg::Viewport { logical_size, scale } => {
+                UiMsg::Viewport { logical_size, scale }
+            }
+            ShellUiMsg::WindowChrome(c) => UiMsg::WindowChrome(c),
+            ShellUiMsg::Pointer {
+                phase,
+                button,
+                position_logical,
+                input_ns,
+                input_seq,
+            } => UiMsg::Pointer {
+                phase,
+                button,
+                position_logical,
+                input_ns,
+                input_seq,
+            },
+            ShellUiMsg::PointerSecondary {
+                position_logical,
+                input_ns,
+            } => UiMsg::PointerSecondary {
+                position_logical,
+                input_ns,
+            },
+            ShellUiMsg::PointerHover {
+                position_logical,
+                input_ns,
+            } => UiMsg::PointerHover {
+                position_logical,
+                input_ns,
+            },
+            ShellUiMsg::PopupPointerMotion {
+                slot,
+                position_logical,
+            } => UiMsg::PopupPointerMotion {
+                slot,
+                position_logical,
+            },
+            ShellUiMsg::PopupPointerClick {
+                slot,
+                position_logical,
+                input_ns,
+            } => UiMsg::PopupPointerClick {
+                slot,
+                position_logical,
+                input_ns,
+            },
+            ShellUiMsg::PopupDismissed { slot } => UiMsg::PopupDismissed { slot },
+            ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
+            ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
+            ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
+            ShellUiMsg::Touch {
+                id,
+                phase,
+                position_logical,
+                input_ns,
+                input_seq,
+            } => UiMsg::Touch {
+                id,
+                phase,
+                position_logical,
+                input_ns,
+                input_seq,
+            },
+            ShellUiMsg::Scroll {
+                position_logical,
+                delta_logical,
+                input_ns,
+                input_seq,
+            } => UiMsg::Scroll {
+                position_logical,
+                delta_logical,
+                input_ns,
+                input_seq,
+            },
+        }
+    }
+}
+
+pub enum UiMsg<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> {
+    BindActionSink(Arc<dyn ActionSink<A>>),
+    BindShell(Arc<dyn ShellHandle>),
+    Snapshot(Arc<S>),
+    Viewport {
+        logical_size: [u32; 2],
+        scale: f64,
+    },
+    WindowChrome(WindowChromeState),
+    Pointer {
+        phase: PointerPhase,
+        button: MouseButton,
+        position_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    PointerSecondary {
+        position_logical: [f32; 2],
+        input_ns: u64,
+    },
+    PointerHover {
+        position_logical: Option<[f32; 2]>,
+        input_ns: u64,
+    },
+    PopupPointerMotion {
+        slot: PopupSlot,
+        position_logical: [f32; 2],
+    },
+    PopupPointerClick {
+        slot: PopupSlot,
+        position_logical: [f32; 2],
+        input_ns: u64,
+    },
+    PopupDismissed {
+        slot: PopupSlot,
+    },
+    Key {
+        key: KeyPress,
+        input_ns: u64,
+    },
+    Ime {
+        ime: ImeEvent,
+        input_ns: u64,
+    },
+    WindowFocus(bool),
+    AccessibilityActivated,
+    AccessibilityAction(accesskit::ActionRequest),
+    Touch {
+        id: u64,
+        phase: PointerPhase,
+        position_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    Scroll {
+        position_logical: [f32; 2],
+        delta_logical: [f32; 2],
+        input_ns: u64,
+        input_seq: u64,
+    },
+    ScrollSync {
+        key: ScrollKey,
+        offset_y: f32,
+    },
+    ChromePresented(u64),
+    ContentMoving(bool),
+    CompositorSettled,
+    DrawerFrameTick,
+    TextureReady {
+        key: TextureKey,
+        texture_id: u64,
+    },
+    QueryTarget(String, mpsc::Sender<Option<[f32; 4]>>),
+    Custom(Q),
+    Shutdown,
+}
+
+pub enum ShellCmd {
+    Minimize,
+    Maximize,
+    Unmaximize,
+    ToggleMaximize,
+    StartMove,
+    ShowWindowMenu([f32; 2]),
+    SetLogicalSize([u32; 2]),
+    OpenPopup(PopupOpenSpec),
+    ClosePopup(PopupSlot),
+    SetImeState(ImeCursorState),
+    RequestClose,
+    CloseWindow,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_gesture_evaluates_panel_drag_resize_scroll_and_slider_thumbs() {
+        let drag = DirectGestureState {
+            scene_seq: 4,
+            contact: DirectContact::Pointer,
+            binding: DirectGestureBinding::Translate {
+                transforms: vec![TransformId(2), TransformId(3)],
+                origin: [100.0, 200.0],
+                base_offset: [0.0, 0.0],
+                axis_mask: [1.0, 0.0],
+                clamp_min: [-80.0, 0.0],
+                clamp_max: [80.0, 0.0],
+            },
+        };
+        assert!(drag.evaluate(DirectContact::Touch(1), [130.0, 240.0]).is_none());
+        let (seq, updates) = drag.evaluate(DirectContact::Pointer, [130.0, 240.0]).unwrap();
+        assert_eq!(seq, 4);
+        assert_eq!(
+            updates,
+            vec![(TransformId(2), [30.0, 0.0]), (TransformId(3), [30.0, 0.0])]
+        );
+
+        let scroll = DirectGestureState {
+            scene_seq: 5,
+            contact: DirectContact::Touch(7),
+            binding: DirectGestureBinding::Scroll {
+                key: ScrollKey(2),
+                transform_id: TransformId(9),
+                origin_y: 300.0,
+                start_offset_y: 20.0,
+                max_scroll_y: 120.0,
+                slop_cleared: false,
+            },
+        };
+        assert!(scroll.evaluate(DirectContact::Touch(7), [50.0, 297.0]).is_none());
+        let (seq, updates) = scroll.evaluate(DirectContact::Touch(7), [50.0, 260.0]).unwrap();
+        assert_eq!(seq, 5);
+        assert_eq!(updates, vec![(TransformId(9), [0.0, -60.0])]);
+
+        let h_slider = DirectGestureState {
+            scene_seq: 6,
+            contact: DirectContact::Touch(8),
+            binding: DirectGestureBinding::SliderThumb {
+                transform_id: TransformId(11),
+                track: Rect::new(100.0, 40.0, 200.0, 6.0),
+                vertical: false,
+            },
+        };
+        let (_, updates) = h_slider.evaluate(DirectContact::Touch(8), [250.0, 43.0]).unwrap();
+        assert_eq!(updates, vec![(TransformId(11), [150.0, 0.0])]);
+
+        let v_slider = DirectGestureState {
+            scene_seq: 7,
+            contact: DirectContact::Touch(9),
+            binding: DirectGestureBinding::SliderThumb {
+                transform_id: TransformId(12),
+                track: Rect::new(20.0, 100.0, 6.0, 100.0),
+                vertical: true,
+            },
+        };
+        let (_, updates) = v_slider.evaluate(DirectContact::Touch(9), [23.0, 125.0]).unwrap();
+        assert_eq!(updates, vec![(TransformId(12), [0.0, -75.0])]);
+    }
+
+    #[test]
+    fn direct_scroll_state_accumulates_clamps_and_respects_input_seq() {
+        let mut scrolls = DirectScrollState::default();
+        scrolls.update(
+            9,
+            vec![
+                DirectScrollTarget {
+                    key: ScrollKey(1),
+                    transform_id: TransformId(14),
+                    viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
+                    offset_y: 10.0,
+                    max_scroll_y: 50.0,
+                },
+                DirectScrollTarget {
+                    key: ScrollKey(2),
+                    transform_id: TransformId(15),
+                    viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
+                    offset_y: 0.0,
+                    max_scroll_y: 0.0,
+                },
+            ],
+        );
+        assert!(scrolls.apply_axis([100.0, 100.0], 20.0, 1).is_none());
+        let first = scrolls.apply_axis([900.0, 200.0], 25.0, 10).unwrap();
+        assert_eq!(first, (9, ScrollKey(1), TransformId(14), [0.0, -35.0]));
+        scrolls.sync_offset(9, ScrollKey(1), 15.0, 8);
+        let second = scrolls.apply_axis([900.0, 200.0], 5.0, 11).unwrap();
+        assert_eq!(second, (9, ScrollKey(1), TransformId(14), [0.0, -40.0]));
+        scrolls.sync_offset(9, ScrollKey(1), 20.0, 12);
+        let third = scrolls.apply_axis([900.0, 200.0], 40.0, 13).unwrap();
+        assert_eq!(third, (9, ScrollKey(1), TransformId(14), [0.0, -50.0]));
+        assert!(scrolls.apply_axis([900.0, 200.0], 10.0, 14).is_none());
+    }
+
+    #[test]
+    fn shell_layout_corner_radius_tracks_floating_maximized_tiled_and_fullscreen() {
+        let mut layout = ShellLayout::default();
+        assert_eq!(
+            layout.outer_corner_radius(),
+            ctk::FLOATING_WINDOW_CORNER_RADIUS
+        );
+        assert_eq!(layout.window_chrome().outer_corner_radius, 15.0);
+
+        layout.maximized = true;
+        assert_eq!(layout.outer_corner_radius(), 0.0);
+        assert!(layout.window_chrome().maximized);
+        assert_eq!(layout.window_chrome().outer_corner_radius, 0.0);
+
+        layout.maximized = false;
+        layout.tiled.left = true;
+        assert_eq!(layout.outer_corner_radius(), 0.0);
+        assert_eq!(layout.window_chrome().outer_corner_radius, 0.0);
+
+        layout.tiled = TiledEdges::default();
+        layout.fullscreen = true;
+        assert_eq!(layout.outer_corner_radius(), 0.0);
+        assert!(layout.window_chrome().fullscreen);
+        assert_eq!(layout.window_chrome().outer_corner_radius, 0.0);
+
+        layout.fullscreen = false;
+        assert_eq!(layout.outer_corner_radius(), 15.0);
+    }
+}

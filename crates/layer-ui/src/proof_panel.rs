@@ -4,7 +4,7 @@ use crate::{ExportProfile, NumericControl, NumericKind};
 use layer_core::color::{ProofRecipe, RenderingIntent};
 use serde::{Deserialize, Serialize};
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProofAction {
     Reveal,
@@ -16,7 +16,7 @@ pub enum ProofAction {
 }
 
 /// Value policy shared with GTK; the host owns key repeat, capture and history phases.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SdrControlEdit {
     Reset,

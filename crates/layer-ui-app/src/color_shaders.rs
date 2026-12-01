@@ -1,0 +1,1843 @@
+use std::sync::Arc;
+
+use layer_core::color::{RgbSpace, oklab};
+use ctk_render::{
+    CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer,
+    PrewarmQueue, UiRenderer,
+};
+use ctk_scene::{
+    ClipId, CustomDraw, CustomNodeId, DrawCmd, EffectId, Radii, Rect, ShapeKind, TransformId,
+    f32_key,
+};
+
+pub const COLOR_CONTROL_NODE_ID: CustomNodeId = CustomNodeId(1);
+pub const GRADIENT_BAR_NODE_ID: CustomNodeId = CustomNodeId(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ColorControlKind {
+    #[default]
+    Wheel,
+    EvRamp,
+    SvSquare,
+    HdrArc,
+    HdrSwatch,
+}
+
+impl ColorControlKind {
+    pub const fn id(self) -> u32 {
+        match self {
+            Self::Wheel => 0,
+            Self::EvRamp => 1,
+            Self::SvSquare => 3,
+            Self::HdrArc => 4,
+            Self::HdrSwatch => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GradientInterpolation {
+    #[default]
+    Oklab,
+    LinearRgb,
+    Classic,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GradientBarStop {
+    pub position: f32,
+    pub linear_rgba: [f32; 4],
+}
+
+fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hash_params(kind_id: u32, params: &[f32; 12]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv1a_step(h, &kind_id.to_le_bytes());
+    for &p in params {
+        h = fnv1a_step(h, &f32_key(p).to_le_bytes());
+    }
+    h
+}
+
+pub fn color_control_cmd(
+    rect: Rect,
+    kind: ColorControlKind,
+    params: [f32; 12],
+    transform: TransformId,
+    clip: Option<ClipId>,
+    effect: EffectId,
+) -> DrawCmd {
+    if kind == ColorControlKind::HdrSwatch && params[3] >= 0.999 && params[6] == 0.0 {
+        let shape = if params[5] > 0.5 {
+            ShapeKind::Circle
+        } else {
+            ShapeKind::Squircle
+        };
+        let fill = [
+            RgbSpace::Srgb.encode(f64::from(params[0].clamp(0.0, 1.0))) as f32,
+            RgbSpace::Srgb.encode(f64::from(params[1].clamp(0.0, 1.0))) as f32,
+            RgbSpace::Srgb.encode(f64::from(params[2].clamp(0.0, 1.0))) as f32,
+            1.0,
+        ];
+        return DrawCmd::QuadSdf {
+            rect,
+            radii: Radii::uniform(params[4]),
+            shape,
+            fill,
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform,
+            clip,
+            effect,
+        };
+    }
+
+    let kind_id = kind.id();
+    let cache_key = match kind {
+        ColorControlKind::Wheel
+        | ColorControlKind::HdrArc
+        | ColorControlKind::SvSquare
+        | ColorControlKind::EvRamp => Some(hash_params(kind_id, &params)),
+        ColorControlKind::HdrSwatch => None,
+    };
+    DrawCmd::Custom(CustomDraw {
+        node: COLOR_CONTROL_NODE_ID,
+        rect,
+        cache_key,
+        cache_group: kind_id,
+        params,
+        extra: None,
+        transform,
+        clip,
+        effect,
+    })
+}
+
+pub fn gradient_bar_cmd(
+    rect: Rect,
+    radii: Radii,
+    stops: &[GradientBarStop],
+    interpolation: GradientInterpolation,
+    checker_cell: f32,
+    transform: TransformId,
+    clip: Option<ClipId>,
+    effect: EffectId,
+) -> DrawCmd {
+    let count = stops.len().min(32);
+    let interp_id = match interpolation {
+        GradientInterpolation::Oklab => 0.0_f32,
+        GradientInterpolation::LinearRgb => 1.0_f32,
+        GradientInterpolation::Classic => 2.0_f32,
+    };
+    let mut raw = Vec::with_capacity(count * 20);
+    for stop in stops.iter().take(count) {
+        for c in stop.linear_rgba {
+            raw.extend_from_slice(&c.to_le_bytes());
+        }
+        raw.extend_from_slice(&stop.position.clamp(0.0, 1.0).to_le_bytes());
+    }
+    let params = [
+        radii.0[0],
+        radii.0[1],
+        radii.0[2],
+        radii.0[3],
+        interp_id,
+        checker_cell,
+        count as f32,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let cache_key = if rect.width * rect.height >= 1024.0 && count > 0 {
+        let mut h = hash_params(2, &params);
+        h = fnv1a_step(h, &raw);
+        Some(h)
+    } else {
+        None
+    };
+    DrawCmd::Custom(CustomDraw {
+        node: GRADIENT_BAR_NODE_ID,
+        rect,
+        cache_key,
+        cache_group: 0,
+        params,
+        extra: Some(Arc::from(raw)),
+        transform,
+        clip,
+        effect,
+    })
+}
+
+pub fn is_color_control_cmd(cmd: &DrawCmd, kind: ColorControlKind) -> bool {
+    matches!(
+        cmd,
+        DrawCmd::Custom(draw) if draw.node == COLOR_CONTROL_NODE_ID && draw.cache_group == kind.id()
+    )
+}
+
+pub fn register_capy_render_nodes(renderer: &mut UiRenderer) {
+    renderer.register_custom_node(COLOR_CONTROL_NODE_ID, Box::new(ColorControlNode::default()));
+    renderer.register_custom_node(GRADIENT_BAR_NODE_ID, Box::new(GradientBarNode::default()));
+}
+
+fn push_f32s(buf: &mut Vec<u8>, values: &[f32]) {
+    for &v in values {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+const COLOR_CONTROL_COMMON_WGSL: &str = r#"
+fn oklab_to_linear_srgb(lab: vec3<f32>) -> vec3<f32> {
+    let l = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    let m = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    let s = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    let ll = l * l * l;
+    let mm = m * m * m;
+    let ss = s * s * s;
+    return vec3<f32>(
+        4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss,
+        -1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss,
+        -0.0041960863 * ll - 0.7034186147 * mm + 1.7076147010 * ss,
+    );
+}
+
+fn map_hdr_shoulder(rgb: vec3<f32>, headroom: f32) -> vec3<f32> {
+    let peak = max(max(abs(rgb.r), abs(rgb.g)), abs(rgb.b));
+    if peak <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let knee = headroom * 0.75;
+    let mapped = select(
+        headroom - (headroom - knee) * (headroom - knee) / (peak + headroom - 2.0 * knee),
+        peak,
+        peak <= knee,
+    );
+    return rgb * (mapped / peak);
+}
+
+fn map_picker_linear(rgb: vec3<f32>, headroom: f32, exposure_ev: f32, rendition_headroom: f32) -> vec3<f32> {
+    if headroom < 0.0 {
+        return max(rgb, vec3<f32>(0.0));
+    }
+    if headroom == 0.0 {
+        return clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if headroom > 1.0 {
+        return max(map_hdr_shoulder(rgb, headroom), vec3<f32>(0.0));
+    }
+    let exposed = max(rgb, vec3<f32>(0.0)) * exp2(exposure_ev);
+    let max_in = max(exp2(max(rendition_headroom, 0.5)), 1.5);
+    let peak = max(max(exposed.r, exposed.g), exposed.b);
+    if peak <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let knee = 0.6;
+    let mapped = select(
+        knee + (1.0 - knee) * (peak - knee) / ((peak - knee) + (max_in - knee) * 0.35),
+        peak,
+        peak <= knee,
+    );
+    return clamp(exposed * (mapped / peak), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn checker_value(pt: vec2<f32>, cell: f32) -> f32 {
+    let c = max(cell, 1.0);
+    let ix = i32(floor(pt.x / c));
+    let iy = i32(floor(pt.y / c));
+    return select(0.58, 0.42, ((ix + iy) & 1) == 1);
+}
+"#;
+
+const COLOR_CONTROL_WGSL: &str = r#"
+struct ColorControlInstance {
+    bounds: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    params2: vec4<f32>,
+    clip_rect: vec4<f32>,
+    clip_radii: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<ColorControlInstance>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p_and_t: vec4<f32>,
+    @location(1) @interpolate(flat) ctrl_info: vec2<u32>,
+    @location(2) @interpolate(flat) params0: vec4<f32>,
+    @location(3) @interpolate(flat) params1: vec4<f32>,
+    @location(4) @interpolate(flat) params2: vec4<f32>,
+    @location(5) clip_p: vec2<f32>,
+    @location(6) @interpolate(flat) clip_packed: vec3<u32>,
+    @location(7) @interpolate(flat) extra: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let pixel = (inst.bounds.xy - vec2<f32>(1.0)) + c * (inst.bounds.zw + vec2<f32>(2.0));
+    let half = inst.bounds.zw * 0.5;
+    let local_p = pixel - (inst.bounds.xy + half);
+    let t = (pixel - inst.bounds.xy) / max(inst.bounds.zw, vec2<f32>(1.0));
+    let kind = u32(round(inst.flags.x)) & 7u;
+    let has_clip = inst.clip_rect.z >= 0.0;
+    let opacity_q = u32(round(clamp(inst.flags.y, 0.0, 1.0) * 255.0)) & 0xffu;
+    let flags = kind | select(0u, 8u, has_clip) | (opacity_q << 8u);
+    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
+    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
+    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    return VertexOut(
+        pixel_to_ndc(pixel),
+        vec4<f32>(local_p, t),
+        vec2<u32>(pack_half_u16(half), flags),
+        inst.params0,
+        inst.params1,
+        inst.params2,
+        clip_p,
+        vec3<u32>(
+            pack_half_u16(clip_half_xy),
+            pack2x16float(clip_r.xy),
+            pack2x16float(clip_r.zw),
+        ),
+        inst.flags.zw,
+    );
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> vec3<f32> {
+    let k = vec3<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0);
+    let p = abs(fract(vec3<f32>(h) + k) * 6.0 - 3.0);
+    return v * mix(vec3<f32>(1.0), clamp(p - 1.0, vec3<f32>(0.0), vec3<f32>(1.0)), s);
+}
+
+fn hue_deg_to_rgb(deg: f32) -> vec3<f32> {
+    return hsv_to_rgb(fract(deg / 360.0), 1.0, 1.0);
+}
+
+fn okhsv_toe_inv(x: f32) -> f32 {
+    return (x * x + 0.206 * x) / ((1.206 / 1.03) * (x + 0.03));
+}
+
+fn okhsv_linear_rgb(s: f32, v: f32, ab_st: vec4<f32>) -> vec3<f32> {
+    if v <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    if s <= 0.0 || ab_st.z <= 0.0001 {
+        let y = okhsv_toe_inv(v);
+        return vec3<f32>(y * y * y);
+    }
+    let k = 1.0 - 0.5 / ab_st.z;
+    let divisor = 0.5 + ab_st.w - ab_st.w * k * s;
+    let lv = 1.0 - s * 0.5 / max(divisor, 0.0001);
+    let cv = s * ab_st.w * 0.5 / max(divisor, 0.0001);
+    let chroma = cv / max(lv, 0.0001);
+    let rgb = oklab_to_linear_srgb(vec3<f32>(1.0, ab_st.x * chroma, ab_st.y * chroma));
+    let maximum = max(max(rgb.r, rgb.g), max(rgb.b, 0.0001));
+    let t_lv = okhsv_toe_inv(lv);
+    let t_vlv = okhsv_toe_inv(v * lv);
+    let ratio = t_vlv / max(t_lv, 0.0001);
+    let factor = (ratio * ratio * ratio) / maximum;
+    return max(rgb, vec3<f32>(0.0)) * factor;
+}
+
+fn okhsv_hue_preview_linear(hue_deg: f32) -> vec3<f32> {
+    let rad = fract(hue_deg / 360.0) * 6.28318530718;
+    let a = cos(rad);
+    let b = sin(rad);
+    let denom = 7.44778970
+        + 4.15901240 * b
+        + a * (-2.19557347
+            + 1.75198401 * b
+            + a * (-2.13704948 - 10.02301043 * b
+                + a * (-4.24894561 + 5.38770819 * b + 4.69891013 * a)));
+    let slope = 0.95 * (0.11516993 + 1.0 / denom);
+    let rgb = oklab_to_linear_srgb(vec3<f32>(1.0, slope * a, slope * b));
+    let maximum = max(max(rgb.r, rgb.g), max(rgb.b, 0.0001));
+    return max(rgb, vec3<f32>(0.0)) / maximum;
+}
+
+fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
+    let e0 = p1 - p0;
+    let e1 = p2 - p1;
+    let e2 = p0 - p2;
+    let v0 = p - p0;
+    let v1 = p - p1;
+    let v2 = p - p2;
+    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.000001), 0.0, 1.0);
+    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.000001), 0.0, 1.0);
+    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.000001), 0.0, 1.0);
+    let s = sign(e0.x * e2.y - e0.y * e2.x);
+    let d0 = vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+    let d1 = vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+    let d2 = vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+    let d = min(min(d0, d1), d2);
+    return -sqrt(d.x) * sign(d.y);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let half = unpack_half_u16(in.ctrl_info.x);
+    let flags = in.ctrl_info.y;
+    var clip = 1.0;
+    if (flags & 8u) != 0u {
+        let clip_half = unpack_half_u16(in.clip_packed.x);
+        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
+        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+    }
+    let kind = flags & 7u;
+    let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
+
+    if kind == 0u {
+        let rel = in.local_p_and_t.xy;
+        let size = min(half.x, half.y) * 2.0;
+        let outer = size * 0.49;
+        let inner = size * 0.38;
+        let shape = u32(round(in.params0.y));
+        let dist = length(rel);
+        let ring_cov = clamp(0.5 - max(dist - outer, inner - dist), 0.0, 1.0);
+
+        var out_col = vec4<f32>(0.0);
+        if ring_cov > 0.0 {
+            let hue_start = select(-150.0, -174.0, shape == 0u);
+            let deg = fract((atan2(rel.y, rel.x) * 57.2957795131 - hue_start) / 360.0) * 360.0;
+            let ring_lin = select(
+                sdr_decode(hue_deg_to_rgb(deg)),
+                okhsv_hue_preview_linear(deg),
+                shape == 0u,
+            );
+            out_col = linear_srgb_to_output(ring_lin, ring_cov);
+        }
+
+        var field_cov = 0.0;
+        var base_lin = vec3<f32>(0.0);
+        if shape == 0u {
+            let disc_r = size * 0.38 * 0.86;
+            field_cov = clamp(0.5 - (dist - disc_r), 0.0, 1.0);
+            if field_cov > 0.0 {
+                var nx = rel.x / max(disc_r, 1.0);
+                var ny = rel.y / max(disc_r, 1.0);
+                let r2 = nx * nx + ny * ny;
+                if r2 > 0.999999 {
+                    let inv_r = inverseSqrt(r2);
+                    nx *= inv_r;
+                    ny *= inv_r;
+                }
+                let t_xy = nx * nx - ny * ny;
+                let k = 2.8284271247;
+                let a_ell = (sqrt(max(2.0 + t_xy + k * nx, 0.0)) - sqrt(max(2.0 + t_xy - k * nx, 0.0))) * 0.5;
+                let b_ell = (sqrt(max(2.0 - t_xy + k * ny, 0.0)) - sqrt(max(2.0 - t_xy - k * ny, 0.0))) * 0.5;
+                let s = clamp((a_ell + 1.0) * 0.5, 0.0, 1.0);
+                let v = clamp((1.0 - b_ell) * 0.5, 0.0, 1.0);
+                base_lin = okhsv_linear_rgb(s, v, in.params1);
+            }
+        } else if shape == 1u {
+            let r_tri = size * 0.38 * 0.94;
+            let half_sq = r_tri * 0.7071067812;
+            let sq_r = min(size * 0.02, 6.0 * max(in.params2.z, 1.0));
+            field_cov = clamp(0.5 - local_shape_sdf(rel, vec2<f32>(half_sq), vec4<f32>(sq_r), true), 0.0, 1.0);
+            if field_cov > 0.0 {
+                let s = clamp((rel.x + half_sq) / max(2.0 * half_sq, 1.0), 0.0, 1.0);
+                let v = clamp(1.0 - (rel.y + half_sq) / max(2.0 * half_sq, 1.0), 0.0, 1.0);
+                base_lin = sdr_decode(hsv_to_rgb(fract(in.params0.x / 360.0), s, v));
+            }
+        } else {
+            let r_tri = size * 0.38 * 0.94;
+            let v0 = vec2<f32>(-0.5 * r_tri, -0.8660254038 * r_tri);
+            let v1 = vec2<f32>(-0.5 * r_tri, 0.8660254038 * r_tri);
+            let v2 = vec2<f32>(r_tri, 0.0);
+            field_cov = clamp(0.5 - sd_triangle(rel, v0, v1, v2), 0.0, 1.0);
+            if field_cov > 0.0 {
+                let area = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
+                let w0_raw = ((v1.x - rel.x) * (v2.y - rel.y) - (v1.y - rel.y) * (v2.x - rel.x)) / area;
+                let w1_raw = ((v2.x - rel.x) * (v0.y - rel.y) - (v2.y - rel.y) * (v0.x - rel.x)) / area;
+                let w2_raw = 1.0 - w0_raw - w1_raw;
+                let cw = max(vec3<f32>(w0_raw, w1_raw, w2_raw), vec3<f32>(0.0));
+                let w = cw / max(cw.x + cw.y + cw.z, 0.000001);
+                let hue_rgb = hue_deg_to_rgb(in.params0.x);
+                let enc = clamp(vec3<f32>(w.x) + vec3<f32>(w.z) * hue_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+                base_lin = sdr_decode(enc);
+            }
+        }
+
+        if field_cov > 0.0 {
+            let mapped = map_picker_linear(
+                base_lin * in.params0.z,
+                in.params0.w,
+                in.params2.x,
+                in.params2.y,
+            );
+            let field_out = linear_srgb_to_output(mapped, field_cov);
+            out_col = field_out + out_col * (1.0 - field_out.a);
+        }
+        return out_col * (clip * opacity);
+    }
+
+    if kind == 4u {
+        let pt = in.local_p_and_t.xy + half;
+        let center = in.params2.xy;
+        let rad = in.params1.y;
+        let half_w = in.params1.z * 0.5;
+        let end_a = in.params1.w;
+        let span = max(3.14159265359 - end_a * 2.0, 0.0001);
+        let rel = pt - center;
+        let ang = atan2(max(rel.y, 0.0), rel.x);
+        let frac = clamp((3.14159265359 - end_a - ang) / span, 0.0, 1.0);
+        let clamped_a = 3.14159265359 - end_a - frac * span;
+        let closest = center + vec2<f32>(rad * cos(clamped_a), rad * sin(clamped_a));
+        let dist = length(pt - closest);
+        let cov = clamp(half_w - dist + 0.5, 0.0, 1.0);
+        if cov <= 0.0 {
+            return vec4<f32>(0.0);
+        }
+        let ev = mix(in.params0.w, in.params1.x, frac);
+        let lin = in.params0.rgb * exp2(ev);
+        let mapped = map_picker_linear(lin, in.params2.z, in.extra.x, in.params2.w);
+        return linear_srgb_to_output(mapped, cov * clip * opacity);
+    }
+
+    if kind == 5u {
+        let radius = in.params1.x;
+        let is_circle = in.params1.y > 0.5;
+        let sd = local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(radius), is_circle);
+        let cov = clamp(0.5 - sd, 0.0, 1.0);
+        if cov <= 0.0 {
+            return vec4<f32>(0.0);
+        }
+        let pt = in.local_p_and_t.xy + half;
+        let chk = checker_value(pt, in.params1.w);
+        let mapped = map_picker_linear(in.params0.rgb, in.params1.z, in.params2.x, in.params2.y);
+        let a = clamp(in.params0.a, 0.0, 1.0);
+        let body_lin = mapped * a + vec3<f32>(chk) * (1.0 - a);
+        return linear_srgb_to_output(body_lin, cov * clip * opacity);
+    }
+
+    let t = clamp(in.local_p_and_t.z, 0.0, 1.0);
+
+    if kind == 1u {
+        let r = select(min(half.x, half.y), in.params1.z, in.params1.z > 0.0);
+        let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), false), 0.0, 1.0);
+        let ev = mix(in.params0.w, in.params1.x, t);
+        let lin = in.params0.rgb * exp2(ev);
+        let mapped = map_picker_linear(lin, in.params1.y, in.params2.x, in.params2.y);
+        return linear_srgb_to_output(mapped, pill_cov * clip * opacity);
+    }
+
+    let r = select(min(half.x, half.y), in.params0.w, in.params0.w > 0.0);
+    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, vec4<f32>(r), false), 0.0, 1.0);
+    let ty = clamp(in.local_p_and_t.w, 0.0, 1.0);
+    let sv_lin = sdr_decode(hsv_to_rgb(fract(in.params0.x / 360.0), t, 1.0 - ty)) * max(in.params0.y, 0.0);
+    let mapped = map_picker_linear(sv_lin, in.params0.z, in.params1.x, in.params1.y);
+    return linear_srgb_to_output(mapped, pill_cov * clip * opacity);
+}
+"#;
+
+const GRADIENT_BAR_WGSL: &str = r#"
+struct GradientBarInstance {
+    bounds: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    radii: vec4<f32>,
+    clip_rect: vec4<f32>,
+    clip_radii: vec4<f32>,
+};
+
+struct GradientStopGpu {
+    rgba_linear: vec4<f32>,
+    coord_and_pos: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<GradientBarInstance>;
+@group(2) @binding(0) var<storage, read> gradient_stops: array<GradientStopGpu>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p_and_t: vec4<f32>,
+    @location(1) @interpolate(flat) ctrl_info: vec2<u32>,
+    @location(2) @interpolate(flat) params0: vec4<f32>,
+    @location(3) @interpolate(flat) params1: vec4<f32>,
+    @location(4) @interpolate(flat) radii: vec4<f32>,
+    @location(5) clip_p: vec2<f32>,
+    @location(6) @interpolate(flat) clip_packed: vec3<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let pixel = (inst.bounds.xy - vec2<f32>(1.0)) + c * (inst.bounds.zw + vec2<f32>(2.0));
+    let half = inst.bounds.zw * 0.5;
+    let local_p = pixel - (inst.bounds.xy + half);
+    let t = (pixel - inst.bounds.xy) / max(inst.bounds.zw, vec2<f32>(1.0));
+    let has_clip = inst.clip_rect.z >= 0.0;
+    let opacity_q = u32(round(clamp(inst.params1.w, 0.0, 1.0) * 255.0)) & 0xffu;
+    let flags = select(0u, 1u, has_clip) | (opacity_q << 8u);
+    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
+    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
+    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    return VertexOut(
+        pixel_to_ndc(pixel),
+        vec4<f32>(local_p, t),
+        vec2<u32>(pack_half_u16(half), flags),
+        inst.params0,
+        inst.params1,
+        inst.radii,
+        clip_p,
+        vec3<u32>(
+            pack_half_u16(clip_half_xy),
+            pack2x16float(clip_r.xy),
+            pack2x16float(clip_r.zw),
+        ),
+    );
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let half = unpack_half_u16(in.ctrl_info.x);
+    let flags = in.ctrl_info.y;
+    var clip = 1.0;
+    if (flags & 1u) != 0u {
+        let clip_half = unpack_half_u16(in.clip_packed.x);
+        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
+        clip = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+    }
+    let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
+    let pill_cov = clamp(0.5 - local_shape_sdf(in.local_p_and_t.xy, half, in.radii, false), 0.0, 1.0);
+    if pill_cov <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let t = clamp(in.local_p_and_t.z, 0.0, 1.0);
+    let stop_offset = u32(round(in.params0.x));
+    let stop_count = min(u32(round(in.params0.y)), 32u);
+    let interp = u32(round(in.params0.z));
+    var sample_lin = vec3<f32>(0.0);
+    var sample_a = 1.0;
+    if stop_count >= 2u {
+        var idx = 0u;
+        for (var i = 0u; i + 1u < stop_count; i = i + 1u) {
+            if gradient_stops[stop_offset + i + 1u].coord_and_pos.w >= t {
+                idx = i;
+                break;
+            }
+            idx = i;
+        }
+        let sa = gradient_stops[stop_offset + idx];
+        let sb = gradient_stops[stop_offset + min(idx + 1u, stop_count - 1u)];
+        let pa = sa.coord_and_pos.w;
+        let pb = sb.coord_and_pos.w;
+        if t <= pa || pb <= pa + 0.000001 {
+            sample_lin = sa.rgba_linear.rgb;
+            sample_a = sa.rgba_linear.a;
+        } else if t >= pb {
+            sample_lin = sb.rgba_linear.rgb;
+            sample_a = sb.rgba_linear.a;
+        } else {
+            let u = clamp((t - pa) / (pb - pa), 0.0, 1.0);
+            let aa = clamp(sa.rgba_linear.a, 0.0, 1.0);
+            let ab = clamp(sb.rgba_linear.a, 0.0, 1.0);
+            sample_a = mix(aa, ab, u);
+            if sample_a <= 0.00001 {
+                sample_lin = vec3<f32>(0.0);
+            } else {
+                let mixed = (sa.coord_and_pos.xyz * aa * (1.0 - u) + sb.coord_and_pos.xyz * ab * u) / sample_a;
+                if interp == 0u {
+                    sample_lin = oklab_to_linear_srgb(mixed);
+                } else if interp == 2u {
+                    sample_lin = sdr_decode(mixed);
+                } else {
+                    sample_lin = mixed;
+                }
+            }
+        }
+    }
+    let mapped = map_picker_linear(sample_lin, in.params1.x, in.params1.y, in.params1.z);
+    let pt = in.local_p_and_t.xy + half;
+    let chk = checker_value(pt, in.params0.w);
+    let a = clamp(sample_a, 0.0, 1.0);
+    let comp = mapped * a + vec3<f32>(chk) * (1.0 - a);
+    return linear_srgb_to_output(comp, pill_cov * clip * opacity);
+}
+"#;
+
+#[derive(Default)]
+pub struct ColorControlNode {
+    pipelines: CustomPipelineSlot,
+    bake_buf: Option<CustomStorageBuffer>,
+    direct_buf: Option<CustomStorageBuffer>,
+    bake_instances: Vec<[f32; 28]>,
+    direct_instances: Vec<[f32; 28]>,
+    sorted_direct: Vec<[f32; 28]>,
+    upload_scratch: Vec<u8>,
+}
+
+impl ColorControlNode {
+    fn wgsl_body() -> String {
+        format!("{COLOR_CONTROL_COMMON_WGSL}\n{COLOR_CONTROL_WGSL}")
+    }
+
+    fn build_instance(spec: &CustomDrawSpec<'_>) -> [f32; 28] {
+        let p = spec.cmd.params;
+        let mut params0 = [p[0], p[1], p[2], p[3]];
+        let mut params1 = [p[4], p[5], p[6], p[7]];
+        let mut params2 = [p[8], p[9], p[10], p[11]];
+        let kind_id = spec.cmd.cache_group;
+        match kind_id {
+            0 => params2[2] = spec.scale,
+            1 => params1[2] *= spec.scale,
+            3 => params0[3] *= spec.scale,
+            4 => {
+                params1[1] *= spec.scale;
+                params1[2] *= spec.scale;
+                params2[0] *= spec.scale;
+                params2[1] *= spec.scale;
+            }
+            5 => {
+                params1[0] *= spec.scale;
+                params1[3] *= spec.scale;
+            }
+            _ => {}
+        }
+        let b = spec.px_bounds.to_array();
+        [
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            params0[0],
+            params0[1],
+            params0[2],
+            params0[3],
+            params1[0],
+            params1[1],
+            params1[2],
+            params1[3],
+            params2[0],
+            params2[1],
+            params2[2],
+            params2[3],
+            spec.clip_rect[0],
+            spec.clip_rect[1],
+            spec.clip_rect[2],
+            spec.clip_rect[3],
+            spec.clip_radii[0],
+            spec.clip_radii[1],
+            spec.clip_radii[2],
+            spec.clip_radii[3],
+            kind_id as f32,
+            spec.opacity,
+            0.0,
+            0.0,
+        ]
+    }
+}
+
+impl CustomRenderNode for ColorControlNode {
+    fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        queue: &mut PrewarmQueue,
+    ) {
+        self.pipelines.prewarm(
+            device,
+            info,
+            queue,
+            "capy color_control",
+            &[info.storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+    }
+
+    fn pipelines_ready(&self) -> bool {
+        self.pipelines.is_ready()
+    }
+
+    fn begin_frame(&mut self) {
+        self.bake_instances.clear();
+        self.direct_instances.clear();
+        self.sorted_direct.clear();
+    }
+
+    fn prepare_bake(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_bake(
+            device,
+            info,
+            "capy color_control",
+            &[info.storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+        let idx = self.bake_instances.len() as u32;
+        self.bake_instances.push(Self::build_instance(spec));
+        idx
+    }
+
+    fn upload_bakes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        if self.bake_instances.is_empty() {
+            return;
+        }
+        self.upload_scratch.clear();
+        for inst in &self.bake_instances {
+            push_f32s(&mut self.upload_scratch, inst);
+        }
+        let buf = self.bake_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "capy color bake", 2048)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+    }
+
+    fn draw_bake<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bake_index: u32) {
+        let (Some(pipe), Some(buf)) = (self.pipelines.bake(), self.bake_buf.as_ref()) else {
+            return;
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(1, buf.bind_group(), &[]);
+        pass.draw(0..6, bake_index..bake_index + 1);
+    }
+
+    fn prepare_direct(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_direct(
+            device,
+            info,
+            "capy color_control",
+            &[info.storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+        let idx = self.direct_instances.len() as u32;
+        self.direct_instances.push(Self::build_instance(spec));
+        idx
+    }
+
+    fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
+        let start = self.sorted_direct.len() as u32;
+        for &(s, c) in slices {
+            let a = s as usize;
+            self.sorted_direct
+                .extend_from_slice(&self.direct_instances[a..a + c as usize]);
+        }
+        (start, self.sorted_direct.len() as u32 - start)
+    }
+
+    fn upload_direct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        if self.sorted_direct.is_empty() {
+            return;
+        }
+        self.upload_scratch.clear();
+        for inst in &self.sorted_direct {
+            push_f32s(&mut self.upload_scratch, inst);
+        }
+        let buf = self.direct_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "capy color direct", 4096)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+    }
+
+    fn draw_direct<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, start: u32, count: u32) {
+        let (Some(pipe), Some(buf)) = (self.pipelines.direct(), self.direct_buf.as_ref()) else {
+            return;
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(1, buf.bind_group(), &[]);
+        pass.draw(0..6, start..start + count);
+    }
+
+    fn estimated_gpu_bytes(&self) -> u64 {
+        self.bake_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+            + self.direct_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+    }
+}
+
+#[derive(Default)]
+pub struct GradientBarNode {
+    pipelines: CustomPipelineSlot,
+    bake_buf: Option<CustomStorageBuffer>,
+    bake_stops_buf: Option<CustomStorageBuffer>,
+    direct_buf: Option<CustomStorageBuffer>,
+    direct_stops_buf: Option<CustomStorageBuffer>,
+    bake_instances: Vec<[f32; 24]>,
+    bake_stops: Vec<[f32; 8]>,
+    direct_instances: Vec<[f32; 24]>,
+    sorted_direct: Vec<[f32; 24]>,
+    direct_stops: Vec<[f32; 8]>,
+    upload_scratch: Vec<u8>,
+}
+
+impl GradientBarNode {
+    fn wgsl_body() -> String {
+        format!("{COLOR_CONTROL_COMMON_WGSL}\n{GRADIENT_BAR_WGSL}")
+    }
+
+    fn decode_and_push_stops(
+        extra: Option<&[u8]>,
+        interp_id: u32,
+        out_stops: &mut Vec<[f32; 8]>,
+    ) -> (u32, u32) {
+        let offset = out_stops.len() as u32;
+        let Some(bytes) = extra else {
+            return (offset, 0);
+        };
+        let mut count = 0u32;
+        for chunk in bytes.chunks_exact(20).take(32) {
+            let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let pos = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let coord = match interp_id {
+                0 => {
+                    let lab = oklab::to_lab([f64::from(r), f64::from(g), f64::from(b)]);
+                    [lab[0] as f32, lab[1] as f32, lab[2] as f32]
+                }
+                2 => [
+                    RgbSpace::Srgb.encode(f64::from(r)) as f32,
+                    RgbSpace::Srgb.encode(f64::from(g)) as f32,
+                    RgbSpace::Srgb.encode(f64::from(b)) as f32,
+                ],
+                _ => [r, g, b],
+            };
+            out_stops.push([r, g, b, a, coord[0], coord[1], coord[2], pos.clamp(0.0, 1.0)]);
+            count += 1;
+        }
+        (offset, count)
+    }
+
+    fn build_instance(spec: &CustomDrawSpec<'_>, out_stops: &mut Vec<[f32; 8]>) -> [f32; 24] {
+        let p = spec.cmd.params;
+        let interp_id = p[4].round().max(0.0) as u32;
+        let checker_px = p[5] * spec.scale;
+        let (stop_offset, stop_count) =
+            Self::decode_and_push_stops(spec.cmd.extra.as_deref(), interp_id, out_stops);
+        let radii = Radii([
+            p[0] * spec.scale,
+            p[1] * spec.scale,
+            p[2] * spec.scale,
+            p[3] * spec.scale,
+        ])
+        .clamped(spec.px_bounds.width, spec.px_bounds.height)
+        .0;
+        let b = spec.px_bounds.to_array();
+        [
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            stop_offset as f32,
+            stop_count as f32,
+            interp_id as f32,
+            checker_px,
+            -1.0,
+            0.0,
+            2.3,
+            spec.opacity,
+            radii[0],
+            radii[1],
+            radii[2],
+            radii[3],
+            spec.clip_rect[0],
+            spec.clip_rect[1],
+            spec.clip_rect[2],
+            spec.clip_rect[3],
+            spec.clip_radii[0],
+            spec.clip_radii[1],
+            spec.clip_radii[2],
+            spec.clip_radii[3],
+        ]
+    }
+}
+
+impl CustomRenderNode for GradientBarNode {
+    fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        queue: &mut PrewarmQueue,
+    ) {
+        self.pipelines.prewarm(
+            device,
+            info,
+            queue,
+            "capy gradient_bar",
+            &[info.storage_layout, info.frag_storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+    }
+
+    fn pipelines_ready(&self) -> bool {
+        self.pipelines.is_ready()
+    }
+
+    fn begin_frame(&mut self) {
+        self.bake_instances.clear();
+        self.bake_stops.clear();
+        self.direct_instances.clear();
+        self.sorted_direct.clear();
+        self.direct_stops.clear();
+    }
+
+    fn prepare_bake(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_bake(
+            device,
+            info,
+            "capy gradient_bar",
+            &[info.storage_layout, info.frag_storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+        let idx = self.bake_instances.len() as u32;
+        let inst = Self::build_instance(spec, &mut self.bake_stops);
+        self.bake_instances.push(inst);
+        idx
+    }
+
+    fn upload_bakes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        if self.bake_instances.is_empty() {
+            return;
+        }
+        self.upload_scratch.clear();
+        for inst in &self.bake_instances {
+            push_f32s(&mut self.upload_scratch, inst);
+        }
+        let buf = self.bake_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "capy grad bake", 2048)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+
+        self.upload_scratch.clear();
+        if self.bake_stops.is_empty() {
+            push_f32s(&mut self.upload_scratch, &[0.0; 8]);
+        } else {
+            for s in &self.bake_stops {
+                push_f32s(&mut self.upload_scratch, s);
+            }
+        }
+        let sbuf = self.bake_stops_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.frag_storage_layout, "capy grad bake stops", 2048)
+        });
+        sbuf.upload_bytes(
+            device,
+            queue,
+            info.frag_storage_layout,
+            &self.upload_scratch,
+            allocs,
+        );
+    }
+
+    fn draw_bake<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bake_index: u32) {
+        let (Some(pipe), Some(buf), Some(sbuf)) = (
+            self.pipelines.bake(),
+            self.bake_buf.as_ref(),
+            self.bake_stops_buf.as_ref(),
+        ) else {
+            return;
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(1, buf.bind_group(), &[]);
+        pass.set_bind_group(2, sbuf.bind_group(), &[]);
+        pass.draw(0..6, bake_index..bake_index + 1);
+    }
+
+    fn prepare_direct(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_direct(
+            device,
+            info,
+            "capy gradient_bar",
+            &[info.storage_layout, info.frag_storage_layout],
+            Self::wgsl_body,
+            "vs_main",
+            "fs_main",
+        );
+        let idx = self.direct_instances.len() as u32;
+        let inst = Self::build_instance(spec, &mut self.direct_stops);
+        self.direct_instances.push(inst);
+        idx
+    }
+
+    fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
+        let start = self.sorted_direct.len() as u32;
+        for &(s, c) in slices {
+            let a = s as usize;
+            self.sorted_direct
+                .extend_from_slice(&self.direct_instances[a..a + c as usize]);
+        }
+        (start, self.sorted_direct.len() as u32 - start)
+    }
+
+    fn upload_direct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        if self.sorted_direct.is_empty() {
+            return;
+        }
+        self.upload_scratch.clear();
+        for inst in &self.sorted_direct {
+            push_f32s(&mut self.upload_scratch, inst);
+        }
+        let buf = self.direct_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "capy grad direct", 2048)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+
+        self.upload_scratch.clear();
+        if self.direct_stops.is_empty() {
+            push_f32s(&mut self.upload_scratch, &[0.0; 8]);
+        } else {
+            for s in &self.direct_stops {
+                push_f32s(&mut self.upload_scratch, s);
+            }
+        }
+        let sbuf = self.direct_stops_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(
+                device,
+                info.frag_storage_layout,
+                "capy grad direct stops",
+                4096,
+            )
+        });
+        sbuf.upload_bytes(
+            device,
+            queue,
+            info.frag_storage_layout,
+            &self.upload_scratch,
+            allocs,
+        );
+    }
+
+    fn draw_direct<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, start: u32, count: u32) {
+        let (Some(pipe), Some(buf), Some(sbuf)) = (
+            self.pipelines.direct(),
+            self.direct_buf.as_ref(),
+            self.direct_stops_buf.as_ref(),
+        ) else {
+            return;
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(1, buf.bind_group(), &[]);
+        pass.set_bind_group(2, sbuf.bind_group(), &[]);
+        pass.draw(0..6, start..start + count);
+    }
+
+    fn estimated_gpu_bytes(&self) -> u64 {
+        self.bake_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+            + self.bake_stops_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+            + self.direct_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+            + self.direct_stops_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_tests {
+    use super::*;
+    use ctk_render::{CompositorDriver, SurfaceColorSpace, UiRenderer};
+    use ctk_scene::{
+        DisplayList, EffectTree, HitTestRegions, SceneTransaction, ScrollTree, Size, TransformTree,
+    };
+
+    fn headless_device() -> (wgpu::Device, wgpu::Queue) {
+        static SHARED: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> =
+            std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let instance =
+                    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let adapter =
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        ..Default::default()
+                    }))
+                    .expect("hardware GPU adapter required");
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("layer-ui-app color shader test device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: adapter.limits(),
+                    memory_hints: Default::default(),
+                    trace: Default::default(),
+                    experimental_features: Default::default(),
+                }))
+                .expect("device creation failed")
+            })
+            .clone()
+    }
+
+    fn create_target_with_format(
+        device: &wgpu::Device,
+        extent: [u32; 2],
+        format: wgpu::TextureFormat,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capy color test target"),
+            size: wgpu::Extent3d {
+                width: extent[0],
+                height: extent[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn readback_bytes(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+        bpp: u32,
+    ) -> Vec<u8> {
+        let row_bytes = extent[0] * bpp;
+        let bytes_per_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capy color test readback"),
+            size: u64::from(bytes_per_row) * u64::from(extent[1]),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(extent[1]),
+                },
+            },
+            wgpu::Extent3d {
+                width: extent[0],
+                height: extent[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (row_bytes * extent[1]) as usize];
+        for y in 0..extent[1] as usize {
+            let src = y * bytes_per_row as usize;
+            let dst = y * row_bytes as usize;
+            out[dst..dst + row_bytes as usize]
+                .copy_from_slice(&mapped[src..src + row_bytes as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        out
+    }
+
+    fn readback_rgba16f(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+    ) -> Vec<[f32; 4]> {
+        let raw = readback_bytes(device, queue, texture, extent, 8);
+        raw.chunks_exact(8)
+            .map(|c| {
+                [
+                    layer_core::color::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32(),
+                    layer_core::color::f16::from_bits(u16::from_le_bytes([c[2], c[3]])).to_f32(),
+                    layer_core::color::f16::from_bits(u16::from_le_bytes([c[4], c[5]])).to_f32(),
+                    layer_core::color::f16::from_bits(u16::from_le_bytes([c[6], c[7]])).to_f32(),
+                ]
+            })
+            .collect()
+    }
+
+    fn readback_rgb10a2(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+    ) -> Vec<[f32; 4]> {
+        let raw = readback_bytes(device, queue, texture, extent, 4);
+        raw.chunks_exact(4)
+            .map(|c| {
+                let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                [
+                    (word & 0x3ff) as f32 / 1023.0,
+                    ((word >> 10) & 0x3ff) as f32 / 1023.0,
+                    ((word >> 20) & 0x3ff) as f32 / 1023.0,
+                    ((word >> 30) & 0x3) as f32 / 3.0,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hdr_color_wheel_all_shapes_and_ev_preserve_extended_linear_and_pq() {
+        let (device, queue) = headless_device();
+        let extent = [256u32, 288u32];
+        let ok = layer_color::okhsv_hue_parameters(RgbSpace::Srgb, 30.0);
+
+        let mut sdr_renders: Vec<Vec<u8>> = Vec::new();
+        let mut sdr_renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        register_capy_render_nodes(&mut sdr_renderer);
+        let mut sdr_driver = CompositorDriver::new(&device, &queue, sdr_renderer);
+        let (sdr_tex, sdr_view) =
+            create_target_with_format(&device, extent, wgpu::TextureFormat::Rgba8Unorm);
+        for shape_id in [0.0_f32, 1.0_f32, 2.0_f32] {
+            let mut list = DisplayList::new(Size::new(256.0, 288.0), 1.0);
+            list.push(color_control_cmd(
+                Rect::new(16.0, 16.0, 224.0, 224.0),
+                ColorControlKind::Wheel,
+                [
+                    30.0, shape_id, 1.0, 0.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
+                ],
+                TransformId(0),
+                None,
+                EffectId(0),
+            ));
+            let tx = SceneTransaction {
+                display_list: list,
+                transforms: TransformTree::new(),
+                clips: Default::default(),
+                effects: EffectTree::new(),
+                scrolls: ScrollTree::new(),
+                hit_regions: HitTestRegions::default(),
+                dirty_rects: Vec::new(),
+                full_redraw: true,
+            };
+            sdr_driver.render(&device, &queue, &sdr_view, extent, 0, None, Some(&tx));
+            let px = readback_bytes(&device, &queue, &sdr_tex, extent, 4);
+            let center_idx = (128 * 256 + 128) * 4;
+            assert_eq!(px[center_idx + 3], 255);
+            sdr_renders.push(px);
+        }
+        assert_ne!(sdr_renders[0], sdr_renders[1]);
+        assert_ne!(sdr_renders[1], sdr_renders[2]);
+        assert_ne!(sdr_renders[0], sdr_renders[2]);
+
+        let mut hdr_renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba16Float,
+            SurfaceColorSpace::ExtendedLinearSrgb,
+            None,
+        );
+        register_capy_render_nodes(&mut hdr_renderer);
+        let mut hdr_driver = CompositorDriver::new(&device, &queue, hdr_renderer);
+        let (hdr_tex, hdr_view) =
+            create_target_with_format(&device, extent, wgpu::TextureFormat::Rgba16Float);
+        let arc = layer_color::HdrIntensityArc::new(224.0).unwrap();
+        let mut hdr_list = DisplayList::new(Size::new(256.0, 288.0), 1.0);
+        hdr_list.push(color_control_cmd(
+            Rect::new(16.0, 16.0, 224.0, 224.0),
+            ColorControlKind::Wheel,
+            [
+                30.0, 0.0, 4.0, 4.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
+            ],
+            TransformId(0),
+            None,
+            EffectId(0),
+        ));
+        hdr_list.push(color_control_cmd(
+            Rect::new(16.0, 16.0, 224.0, 256.0),
+            ColorControlKind::HdrArc,
+            [
+                0.5,
+                0.5,
+                0.5,
+                -2.0,
+                6.0,
+                arc.radius,
+                arc.width,
+                arc.end_angle(),
+                arc.center[0],
+                arc.center[1],
+                4.0,
+                2.3,
+            ],
+            TransformId(0),
+            None,
+            EffectId(0),
+        ));
+        let hdr_tx = SceneTransaction {
+            display_list: hdr_list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, None, Some(&hdr_tx));
+        let f16_px = readback_rgba16f(&device, &queue, &hdr_tex, extent);
+        let mut wheel_peak = 0.0_f32;
+        for y in 64..192usize {
+            for x in 64..192usize {
+                let p = f16_px[y * 256 + x];
+                wheel_peak = wheel_peak.max(p[0].max(p[1]).max(p[2]));
+            }
+        }
+        assert!(
+            wheel_peak > 2.5,
+            "Rgba16Float HDR wheel peak should exceed 2.5 linear, got {wheel_peak}"
+        );
+        let arc_hi = arc.point(0.95);
+        let arc_lo = arc.point(0.05);
+        let hi_px =
+            f16_px[(16 + arc_hi[1].round() as usize) * 256 + (16 + arc_hi[0].round() as usize)];
+        let lo_px =
+            f16_px[(16 + arc_lo[1].round() as usize) * 256 + (16 + arc_lo[0].round() as usize)];
+        assert!(hi_px[0] > 2.5 && hi_px[3] > 0.9, "HDR arc high end {hi_px:?}");
+        assert!(lo_px[0] < 0.5 && lo_px[3] > 0.9, "HDR arc low end {lo_px:?}");
+
+        let mut sw_list = DisplayList::new(Size::new(256.0, 288.0), 1.0);
+        sw_list.push(color_control_cmd(
+            Rect::new(32.0, 32.0, 64.0, 64.0),
+            ColorControlKind::HdrSwatch,
+            [8.0, 8.0, 8.0, 0.5, 32.0, 1.0, 4.0, 8.0, 0.0, 2.3, 0.0, 0.0],
+            TransformId(0),
+            None,
+            EffectId(0),
+        ));
+        let sw_tx = SceneTransaction {
+            display_list: sw_list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, None, Some(&sw_tx));
+        let sw_px = readback_rgba16f(&device, &queue, &hdr_tex, extent);
+        let sample_a = sw_px[60 * 256 + 60][0];
+        let expected_shoulder = 4.0 - 1.0 / 6.0;
+        let exp0 = expected_shoulder * 0.5 + 0.58 * 0.5;
+        let exp1 = expected_shoulder * 0.5 + 0.42 * 0.5;
+        assert!(
+            (sample_a - exp0).abs() < 0.03 || (sample_a - exp1).abs() < 0.03,
+            "HDR alpha swatch sample {sample_a} did not match shoulder-over-checker ({exp0} / {exp1})"
+        );
+
+        let mut pq_renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            SurfaceColorSpace::Bt2100Pq,
+            None,
+        );
+        register_capy_render_nodes(&mut pq_renderer);
+        let mut pq_driver = CompositorDriver::new(&device, &queue, pq_renderer);
+        let (pq_tex, pq_view) =
+            create_target_with_format(&device, [256, 64], wgpu::TextureFormat::Rgb10a2Unorm);
+        let mut pq_list = DisplayList::new(Size::new(256.0, 64.0), 1.0);
+        pq_list.push(color_control_cmd(
+            Rect::new(8.0, 16.0, 240.0, 32.0),
+            ColorControlKind::EvRamp,
+            [1.0, 1.0, 1.0, -2.0, 4.0, 8.0, 8.0, 0.0, 0.0, 2.3, 0.0, 0.0],
+            TransformId(0),
+            None,
+            EffectId(0),
+        ));
+        let pq_tx = SceneTransaction {
+            display_list: pq_list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        pq_driver.render(&device, &queue, &pq_view, [256, 64], 0, None, Some(&pq_tx));
+        let pq_px = readback_rgb10a2(&device, &queue, &pq_tex, [256, 64]);
+        let pq_left = pq_px[32 * 256 + 24][0];
+        let pq_right = pq_px[32 * 256 + 232][0];
+        assert!(pq_left.is_finite() && pq_right.is_finite());
+        assert!(
+            pq_right > 0.65 && pq_right > pq_left + 0.15,
+            "BT.2100 PQ EV ramp did not exceed SDR white: left={pq_left} right={pq_right}"
+        );
+    }
+
+    #[test]
+    fn gradient_bar_32_stops_renders_accurately_with_zero_steady_allocs() {
+        let (device, queue) = headless_device();
+        let extent = [320u32, 80u32];
+        let (tex, view) =
+            create_target_with_format(&device, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        register_capy_render_nodes(&mut renderer);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+        let stops: Vec<GradientBarStop> = (0..32)
+            .map(|i| {
+                let t = i as f32 / 31.0;
+                GradientBarStop {
+                    position: t,
+                    linear_rgba: [
+                        1.0 - t,
+                        (t * 2.0).min(1.0) * (1.0 - t),
+                        t,
+                        if i > 24 { 0.0 } else { 1.0 },
+                    ],
+                }
+            })
+            .collect();
+        let mut list = DisplayList::new(Size::new(320.0, 80.0), 1.0);
+        list.push(gradient_bar_cmd(
+            Rect::new(16.0, 16.0, 288.0, 32.0),
+            Radii::uniform(6.0),
+            &stops,
+            GradientInterpolation::Oklab,
+            layer_color::TRANSPARENCY_CHECKER_CELL,
+            TransformId(0),
+            None,
+            EffectId(0),
+        ));
+        let tx = SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        let p0 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        let p1 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        assert_eq!(
+            p1.alloc_count, 0,
+            "steady-state gradient redraw allocated GPU buffers (p0={})",
+            p0.alloc_count
+        );
+
+        let px = readback_bytes(&device, &queue, &tex, extent, 4);
+        let grad_left = &px[(32 * 320 + 18) * 4..][..4];
+        let grad_mid = &px[(32 * 320 + 160) * 4..][..4];
+        let grad_right = &px[(32 * 320 + 292) * 4..][..4];
+        assert!(grad_left[0] > 240 && grad_left[2] < 30, "left stop {grad_left:?}");
+        assert!(
+            grad_mid[2] > 60 && grad_mid[0] != grad_left[0],
+            "mid stop {grad_mid:?}"
+        );
+        assert!(
+            grad_right[3] == 255
+                && grad_right[0] > 140
+                && grad_right[1] > 140
+                && grad_right[2] > 140,
+            "checkerboard alpha {grad_right:?}"
+        );
+    }
+
+    #[test]
+    fn color_control_cache_reuses_layer_and_updates_on_param_change() {
+        let (device, queue) = headless_device();
+        let extent = [256u32, 256u32];
+        let (tex, view) =
+            create_target_with_format(&device, extent, wgpu::TextureFormat::Rgba8Unorm);
+        let mut renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        register_capy_render_nodes(&mut renderer);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+        let make_wheel = |hue: f32| {
+            let ok = layer_color::okhsv_hue_parameters(RgbSpace::Srgb, hue);
+            let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+            list.push(color_control_cmd(
+                Rect::new(16.0, 16.0, 224.0, 224.0),
+                ColorControlKind::Wheel,
+                [
+                    hue, 0.0, 1.0, 0.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
+                ],
+                TransformId(0),
+                None,
+                EffectId(0),
+            ));
+            SceneTransaction {
+                display_list: list,
+                transforms: TransformTree::new(),
+                clips: Default::default(),
+                effects: EffectTree::new(),
+                scrolls: ScrollTree::new(),
+                hit_regions: HitTestRegions::default(),
+                dirty_rects: Vec::new(),
+                full_redraw: true,
+            }
+        };
+
+        let tx0 = make_wheel(0.0);
+        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+        let px0 = readback_bytes(&device, &queue, &tex, extent, 4);
+        let p_hit = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+        assert_eq!(p_hit.alloc_count, 0);
+        let px_hit = readback_bytes(&device, &queue, &tex, extent, 4);
+        assert_eq!(px0, px_hit);
+
+        let tx1 = make_wheel(180.0);
+        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx1));
+        let px1 = readback_bytes(&device, &queue, &tex, extent, 4);
+        assert_ne!(px0, px1);
+
+        let bytes_after_two = driver.renderer.estimated_gpu_bytes();
+        for step in 2..14u32 {
+            let tx = make_wheel((step as f32) * 25.0);
+            let prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+            assert_eq!(
+                prof.alloc_count, 0,
+                "continuous hue drag step {step} allocated GPU memory"
+            );
+        }
+        assert!(driver.renderer.estimated_gpu_bytes() <= bytes_after_two);
+    }
+
+    #[test]
+    fn off_thread_prewarm_compiles_capy_and_shadow_pipelines() {
+        let (device, queue) = headless_device();
+        for (format, space) in [
+            (wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb),
+            (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                SurfaceColorSpace::Bt2100Pq,
+            ),
+        ] {
+            let mut renderer = UiRenderer::new(&device, &queue, format, space, None);
+            register_capy_render_nodes(&mut renderer);
+            assert!(!renderer.pipelines_ready());
+            renderer.prewarm_pipelines(&device).wait();
+            assert!(
+                renderer.pipelines_ready(),
+                "prewarm did not ready all pipelines for ({format:?}, {space:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn bt2100_pq_cached_color_wheel_preserves_smooth_alpha_edges() {
+        assert_eq!(
+            ctk_render::custom_cache_format(wgpu::TextureFormat::Rgb10a2Unorm),
+            wgpu::TextureFormat::Rgba16Float
+        );
+
+        let (device, queue) = headless_device();
+        let extent = [256u32, 288u32];
+        let (tex, view) =
+            create_target_with_format(&device, extent, wgpu::TextureFormat::Rgb10a2Unorm);
+        let mut renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            SurfaceColorSpace::Bt2100Pq,
+            None,
+        );
+        register_capy_render_nodes(&mut renderer);
+        renderer.prewarm_pipelines(&device).wait();
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+        let ok = layer_color::okhsv_hue_parameters(RgbSpace::Srgb, 30.0);
+        let arc = layer_color::HdrIntensityArc::new(224.0).unwrap();
+        let make_scene = |cached: bool| {
+            let mut list = DisplayList::new(Size::new(256.0, 288.0), 1.0);
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(0.0, 0.0, 256.0, 288.0),
+                radii: Radii::ZERO,
+                shape: ShapeKind::Squircle,
+                fill: [0.25, 0.25, 0.25, 1.0],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                transform: TransformId(0),
+                clip: None,
+                effect: EffectId(0),
+            });
+            let mut wheel = color_control_cmd(
+                Rect::new(16.0, 16.0, 224.0, 224.0),
+                ColorControlKind::Wheel,
+                [
+                    30.0, 0.0, 4.0, 4.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
+                ],
+                TransformId(0),
+                None,
+                EffectId(0),
+            );
+            let mut hdr_arc = color_control_cmd(
+                Rect::new(16.0, 16.0, 224.0, 256.0),
+                ColorControlKind::HdrArc,
+                [
+                    0.5,
+                    0.5,
+                    0.5,
+                    -2.0,
+                    6.0,
+                    arc.radius,
+                    arc.width,
+                    arc.end_angle(),
+                    arc.center[0],
+                    arc.center[1],
+                    4.0,
+                    2.3,
+                ],
+                TransformId(0),
+                None,
+                EffectId(0),
+            );
+            if !cached {
+                if let DrawCmd::Custom(ref mut draw) = wheel {
+                    draw.cache_key = None;
+                }
+                if let DrawCmd::Custom(ref mut draw) = hdr_arc {
+                    draw.cache_key = None;
+                }
+            }
+            list.push(wheel);
+            list.push(hdr_arc);
+            SceneTransaction {
+                display_list: list,
+                transforms: TransformTree::new(),
+                clips: Default::default(),
+                effects: EffectTree::new(),
+                scrolls: ScrollTree::new(),
+                hit_regions: HitTestRegions::default(),
+                dirty_rects: Vec::new(),
+                full_redraw: true,
+            }
+        };
+
+        let cached_tx = make_scene(true);
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&cached_tx));
+        assert_eq!(driver.renderer.custom_cache_len(), 2);
+        let cached_px = readback_rgb10a2(&device, &queue, &tex, extent);
+
+        let direct_tx = make_scene(false);
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&direct_tx));
+        let direct_px = readback_rgb10a2(&device, &queue, &tex, extent);
+
+        let bg = direct_px[4 * 256 + 4];
+        let mut max_rgb_diff = 0.0_f32;
+        let mut edge_levels = std::collections::BTreeSet::new();
+        for y in 0..extent[1] as usize {
+            for x in 0..extent[0] as usize {
+                let idx = y * extent[0] as usize + x;
+                let c = cached_px[idx];
+                let d = direct_px[idx];
+                for ch in 0..3 {
+                    max_rgb_diff = max_rgb_diff.max((c[ch] - d[ch]).abs());
+                }
+                let dx = (x as f32 + 0.5) - 128.0;
+                let dy = (y as f32 + 0.5) - 128.0;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if (dist - 109.76).abs() <= 1.25 {
+                    let delta = (c[0] - bg[0])
+                        .abs()
+                        .max((c[1] - bg[1]).abs())
+                        .max((c[2] - bg[2]).abs());
+                    if delta > 0.01 {
+                        edge_levels.insert((c[0] * 1023.0).round() as u32);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_rgb_diff <= 0.015,
+            "cached PQ wheel/arc diverged from direct draw: max_rgb_diff={max_rgb_diff}"
+        );
+        assert!(
+            edge_levels.len() >= 12,
+            "cached PQ wheel outer edge showed stepped alpha: only {} distinct red levels",
+            edge_levels.len()
+        );
+    }
+}

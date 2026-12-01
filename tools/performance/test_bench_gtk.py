@@ -152,18 +152,25 @@ class OutputSchema(unittest.TestCase):
 
 
 class PassOrder(unittest.TestCase):
-    def run_order(self, *argv):
-        builds = {version: {"label": version, "commit": version * 4, "sha256": "s", "executable": "/e"} for version in ("A", "B")}
+    def run_order(self, *argv, versions="A,B"):
+        builds = {
+            (version, host): {"label": version if host == "gtk" else f"{version}-{host}", "commit": version * 4, "sha256": "s", "executable": "/e", "host": host}
+            for version in ("A", "B", "93fcd6660", "WORKTREE")
+            for host in ("gtk", "gpu-wayland")
+        }
         order = []
+        cli = ["--run-id", "r", *argv]
+        if versions is not None:
+            cli = ["--versions", versions, *cli]
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(bench_gtk, "RUNS", Path(directory)), \
-                patch.object(bench_gtk, "build", lambda version: builds[version]), \
+                patch.object(bench_gtk, "build", lambda version, host="gtk": builds[(version, host)]), \
                 patch.object(bench_gtk, "documents", lambda chain, steps, spec: {}), \
                 patch.object(bench_gtk, "run_pass", lambda build, entry, *_: order.append((build["label"], entry["pass"], entry["cold"])) or
                              dict(entry, exit_code=0, error=None, failed_steps=[], seconds=1)), \
                 patch.object(bench_gtk, "analyze_run", lambda run_dir: {}), patch.object(bench_gtk, "format_table", lambda summary: ""), \
                 patch.object(bench_gtk, "gpu_name", lambda: None), contextlib.redirect_stdout(io.StringIO()):
-            code = bench_gtk.run(bench_gtk.parse(["--versions", "A,B", "--run-id", "r", *argv]))
+            code = bench_gtk.run(bench_gtk.parse(cli))
             record = json.loads((Path(directory) / "r/run.json").read_text())
         return code, order, record
 
@@ -177,6 +184,56 @@ class PassOrder(unittest.TestCase):
         _, order, record = self.run_order("--quick", "--steps", "nav.pan")
         self.assertEqual(order, [("A", 1, False), ("B", 1, False)])
         self.assertEqual(record["devices"]["gtk"]["steps"], ["launch", "open.photo", "nav.pan"])
+
+    def test_dual_host_defaults_to_gtk_control_and_worktree_gpu_wayland(self):
+        code, order, record = self.run_order("--host", "gtk,gpu-wayland", "--quick", versions=None)
+        self.assertEqual(code, 0)
+        self.assertEqual(order, [("93fcd6660", 1, False), ("WORKTREE-gpu-wayland", 1, False)])
+        self.assertEqual(record["versions"], ["93fcd6660", "WORKTREE-gpu-wayland"])
+
+    def test_window_frames_pairs_feed_ui_input_to_present_completions(self):
+        ms = 1_000_000
+        j = journey()
+        drag = step("ui.slider", 3000 * ms, 3200 * ms, surface="window",
+                    contacts=[{"down_ns": 3010 * ms, "up_ns": 3090 * ms}],
+                    motion=[{"begin_ns": 3010 * ms, "end_ns": 3090 * ms}], settled_ns=3120 * ms,
+                    extra={"samples_ns": [3010 * ms, 3020 * ms, 3030 * ms]})
+        j["steps"].append(drag)
+        j["window_frames"] = [[3018 * ms, 3010 * ms], [3035 * ms, 3030 * ms]]
+        record, frames = bench_gtk.normalize(j, OutputSchema.info, [])
+        ui_step = next(s for s in record["steps"] if s["id"] == "ui.slider")
+        self.assertEqual(ui_step["completions"], [
+            {"complete_ns": 3018 * ms, "input_ns": 3010 * ms},
+            {"complete_ns": 3035 * ms, "input_ns": 3030 * ms},
+        ])
+        self.assertEqual([f["t_ns"] for f in frames if f["surface"] == "window"], [3018 * ms, 3035 * ms])
+        self.assertEqual(ui_step["extra"]["input_samples"], 3)
+
+    def test_ui_input_to_present_latency_is_unambiguous_at_4ms_cadence(self):
+        ms = 1_000_000
+        j = journey()
+        samples = [4000 * ms + 4 * i * ms + 250_000 for i in range(50)]
+        drag = step("ui.panel-drag", 3990 * ms, 4250 * ms, surface="window",
+                    contacts=[{"down_ns": samples[0], "up_ns": samples[-1]}],
+                    motion=[{"begin_ns": samples[0], "end_ns": samples[-1]}], settled_ns=4230 * ms,
+                    extra={"samples_ns": samples})
+        window = []
+        for idx in range(0, len(samples), 2):
+            event_ms = (samples[idx] + 100_000) // ms
+            bucket = event_ms * ms + 999_999
+            presented = samples[idx] + 8 * ms + (idx % 3) * ms
+            window.append([presented, bucket])
+        j["steps"].append(drag)
+        j["window_frames"] = window
+        record, frames = bench_gtk.normalize(j, OutputSchema.info, [])
+        ui_step = next(s for s in record["steps"] if s["id"] == "ui.panel-drag")
+        self.assertEqual(len(ui_step["completions"]), len(window))
+        for k, comp in enumerate(ui_step["completions"]):
+            self.assertEqual(comp["input_ns"], samples[k * 2])
+            self.assertEqual(comp["complete_ns"], window[k][0])
+        metrics = bench_analyze.step_metrics(ui_step, {"window": [f["t_ns"] for f in frames if f["surface"] == "window"]}, [], False)
+        self.assertAlmostEqual(bench_analyze.statistic("median", metrics["input_to_present_p50_ms"]["samples"]), 9.0)
+        self.assertAlmostEqual(bench_analyze.statistic("p99", metrics["input_to_present_p99_ms"]["samples"]), 10.0)
 
 
 if __name__ == "__main__":

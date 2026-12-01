@@ -1,0 +1,2869 @@
+use std::sync::Arc;
+
+use layer_ui::{
+    BubbleAction, BubbleGrab, CommandId, ContactPhase, CustomizationAction, DockItem, LayerAction,
+    Localizer, Panel, Platform, PointerButton, PreparedWorkspace, ToolVariant, UiAction, UiChange,
+    UiLanguage, UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+};
+use ctk_scene::{DrawCmd, GlassMode, TransformId};
+
+use ctk::{
+    CompositorMotionState, GlassOwnership, GlassSurfaceId, GlassSurfaceState,
+    ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollKey, SpringBubbleAnim,
+    TransformAnim, ZEN_FADE_DURATION_NS,
+};
+
+use crate::inventory::ElementKind;
+use crate::{
+    BRUSH_STAMP_TEXTURE_BASE, HitTarget, PROOF_DIAL_TEXTURE_ID, WorkspaceHost,
+    measure_header_action, measure_panel_batch,
+};
+
+#[derive(Default)]
+struct DummyRenderer;
+
+impl layer_render::CanvasRenderer for DummyRenderer {
+    type Error = std::io::Error;
+
+    fn wet_status(&mut self) -> layer_render::WetStatus {
+        Default::default()
+    }
+
+    fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+
+    fn set_display_rate(&mut self, _: u32) {}
+
+    fn resize_surface(&mut self, _width: u32, _height: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn prepare_asset(
+        &mut self,
+        _asset: &layer_core::AssetId,
+        _image: layer_render::HostImage<'_>,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn release_asset(&mut self, _asset: &layer_core::AssetId) {}
+
+    fn submit(&mut self, _packet: layer_render::FramePacket<'_>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+fn test_session() -> UiSession<DummyRenderer> {
+    let mut session = UiSession::blank_localized(
+        DummyRenderer,
+        [1600, 1000],
+        Platform::Gtk,
+        Localizer::shared(UiLanguage::English),
+    )
+    .unwrap();
+    let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+    let capture = WorkspaceCapture::from_template(&layout).unwrap();
+    let prepared = PreparedWorkspace::new(capture).unwrap();
+    let _ = session.adopt_workspace(prepared).unwrap();
+    let _ = session.finish_workspace_startup();
+    session
+}
+
+fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
+    let change = UiChange {
+        revision: session.state().revision,
+        regions: regions::ALL,
+        ..Default::default()
+    };
+    let snap = match prev {
+        Some(p) => p.publish_session(session, change, seq),
+        None => {
+            let base = UiSnapshot::from_state(session.state(), change, 0);
+            base.publish_session(session, change, seq)
+        }
+    };
+    Arc::new(snap)
+}
+
+#[test]
+fn glass_ownership_handoff_prevents_premature_still_switch_and_syncs_only_when_required() {
+    let mut glass = GlassOwnership::new();
+    let panel = GlassSurfaceId::Group(16);
+
+    assert_eq!(glass.mode_for(panel), GlassMode::StillCanvasBlur);
+    assert!(glass.include_in_canvas_backdrops(panel));
+    assert!(!glass.need_full_cache());
+    assert!(!glass.need_subsurface_sync(false));
+    assert!(!glass.need_subsurface_sync(true));
+
+    assert!(glass.mark_moving(panel));
+    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
+    assert!(!glass.include_in_canvas_backdrops(panel));
+    assert!(glass.need_full_cache());
+    assert!(!glass.need_subsurface_sync(false));
+    assert!(glass.need_subsurface_sync(true));
+
+    assert!(glass.mark_settled(panel, 5));
+    assert_eq!(
+        glass.state(panel),
+        GlassSurfaceState::Settling {
+            handoff_chrome_rev: 5
+        }
+    );
+    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
+    assert!(glass.include_in_canvas_backdrops(panel));
+    assert!(glass.need_full_cache());
+    assert!(glass.need_subsurface_sync(false));
+
+    assert!(!glass.ack_chrome_presented(4));
+    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
+
+    assert!(glass.ack_chrome_presented(5));
+    assert_eq!(glass.mode_for(panel), GlassMode::StillCanvasBlur);
+    assert!(glass.include_in_canvas_backdrops(panel));
+    assert!(!glass.need_full_cache());
+    assert!(!glass.need_subsurface_sync(false));
+    assert!(!glass.need_subsurface_sync(true));
+}
+
+#[test]
+fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_reconciles() {
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 0);
+    assert!(host.update_snapshot(snap0.clone(), 0));
+
+    let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    assert!(!built0.still_backdrops.is_empty());
+    assert!(!built0.need_full_cache);
+    assert!(!built0.need_subsurface_sync);
+
+    let grip = host.query_target("grip:layers").expect("grip:layers target");
+    assert!(grip[2] >= 20.0 && grip[3] >= 20.0);
+
+    let edge = host
+        .query_target("edge:right-column")
+        .expect("edge:right-column target");
+    let zen = host.query_target("zen").expect("zen target");
+    assert!(zen[2] > 0.0 && zen[3] > 0.0);
+
+    let start = [edge[0] + edge[2] * 0.5, edge[1] + edge[3] * 0.5];
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        start,
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(down.consumed);
+    assert!(host.has_active_drag());
+    assert!(down
+        .actions
+        .iter()
+        .any(|a| matches!(a, UiAction::DragDivider { phase: ContactPhase::Down, .. })));
+
+    let moved_pos = [start[0] - 80.0, start[1]];
+    let moved = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        moved_pos,
+        [1600.0, 1000.0],
+        9_000_000,
+    );
+    assert!(moved.needs_rebuild);
+    let built_moving = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_000);
+    assert!(built_moving.need_full_cache);
+    let edge_moved = host.query_target("edge:right-column").unwrap();
+    assert!(
+        edge_moved[0] < edge[0] - 40.0,
+        "optimistic divider drag should move column immediately without owner ack: before={} after={}",
+        edge[0],
+        edge_moved[0]
+    );
+
+    let up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        moved_pos,
+        [1600.0, 1000.0],
+        17_000_000,
+    );
+    assert!(host.has_active_drag());
+    for action in down.actions.into_iter().chain(moved.actions).chain(up.actions) {
+        let _ = session.dispatch(action);
+    }
+
+    let stale_snap = snap_from(&mut session, Some(&snap0), 0);
+    host.update_snapshot(stale_snap.clone(), 18_000_000);
+    assert!(host.has_active_drag());
+
+    let acked_snap = snap_from(&mut session, Some(&stale_snap), 10);
+    host.update_snapshot(acked_snap, 20_000_000);
+    assert!(!host.has_active_drag());
+}
+
+#[test]
+fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let grip = host.query_target("group-grip:layers").unwrap();
+    let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        start,
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::DragWorkspace {
+            item: DockItem::Group { .. },
+            phase: ContactPhase::Down,
+            ..
+        }
+    )));
+
+    let target = [800.0, 500.0];
+    let mv = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        target,
+        [1600.0, 1000.0],
+        9_000_000,
+    );
+    assert!(mv.compositor_override.is_some());
+    let (tx_id, offset) = mv.compositor_override.unwrap();
+    assert_ne!(tx_id, TransformId(0));
+    assert!((offset[0] - (target[0] - start[0])).abs() < 0.1);
+    assert!((offset[1] - (target[1] - start[1])).abs() < 0.1);
+
+    for action in down.actions.into_iter().chain(mv.actions) {
+        let _ = session.dispatch(action);
+    }
+    let snap1 = snap_from(&mut session, Some(&snap0), 1);
+    assert!(snap1.workspace_update.drag.is_some());
+    host.update_snapshot(snap1, 10_000_000);
+    let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
+    assert!(built.need_full_cache);
+    assert!(built
+        .scene
+        .display_list
+        .commands
+        .iter()
+        .any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::MovingOwnsBlur, .. })));
+}
+
+#[test]
+fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let zen = host.query_target("zen").unwrap();
+    let click = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5],
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(click.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Invoke {
+            command: CommandId::ZenMode
+        }
+    )));
+    for a in click.actions {
+        session.dispatch(a).unwrap();
+    }
+    let snap1 = snap_from(&mut session, Some(&snap0), 1);
+    assert!(snap1.layout.workspace.zen_mode);
+    host.update_snapshot(snap1, 10_000_000);
+    let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
+    assert!(built.motion.is_active());
+
+    let mut comp_motion = built.motion;
+    let mut scene = built.scene;
+    let mid = comp_motion.apply_and_step(10_000_000 + ZEN_FADE_DURATION_NS / 2, &mut scene);
+    assert!(mid.changed);
+    assert!(mid.any_active);
+    let op_mid = scene.effects.effective_opacity(built.zen_effect);
+    assert!(op_mid > 0.01 && op_mid < 0.99, "mid opacity={op_mid}");
+
+    let end = comp_motion.apply_and_step(10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000, &mut scene);
+    assert!(end.changed);
+    assert!(!end.any_active);
+    assert_eq!(scene.effects.effective_opacity(built.zen_effect), 0.0);
+}
+
+#[test]
+fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+
+    let grab = BubbleGrab::Variant {
+        variant: ToolVariant::BrushPreset { id: 1 },
+    };
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Down,
+            position: [120.0, 200.0],
+            viewport: [1600.0, 1000.0],
+        },
+    });
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Move,
+            position: [400.0, 300.0],
+            viewport: [1600.0, 1000.0],
+        },
+    });
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Up,
+            position: [400.0, 300.0],
+            viewport: [1600.0, 1000.0],
+        },
+    });
+
+    let snap = snap_from(&mut session, None, 1);
+    assert!(!snap.bubbles.is_empty());
+    let bubble_id = snap.bubbles[0].view.id;
+    host.set_stamp_texture(bubble_id, Some(BRUSH_STAMP_TEXTURE_BASE + bubble_id as u64));
+    host.update_snapshot(snap, 0);
+    let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    assert!(host.query_target(&format!("bubble:{bubble_id}")).is_some());
+
+    let mut spring = SpringBubbleAnim::new(
+        bubble_id,
+        TransformId(1),
+        [400.0, 300.0],
+        [520.0, 360.0],
+        0,
+    );
+    let mut t_ns = 0u64;
+    for _ in 0..120 {
+        t_ns += 8_333_333;
+        if !spring.step(t_ns) {
+            break;
+        }
+    }
+    assert!(spring.is_settled());
+    assert!((spring.position[0] - 520.0).abs() < 0.5);
+    assert!((spring.position[1] - 360.0).abs() < 0.5);
+
+    let mut comp = CompositorMotionState::new();
+    comp.start_transform(TransformAnim {
+        id: TransformId(1),
+        from_translation: [0.0, 0.0],
+        to_translation: [40.0, 20.0],
+        from_scale: [1.0, 1.0],
+        to_scale: [1.0, 1.0],
+        start_ns: 0,
+        duration_ns: 160_000_000,
+    });
+    let mut scene = built.scene;
+    let res = comp.apply_and_step(80_000_000, &mut scene);
+    assert!(res.changed);
+    assert!(!res.dirty_rects.is_empty());
+}
+
+#[test]
+fn collapsed_column_drawer_opens_with_animation_and_settles() {
+    let mut session = test_session();
+    let layers_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .unwrap();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetColumnCollapsed {
+            group: layers_group,
+            collapsed: true,
+        },
+    });
+    let col_id = session.state().workspace.layout.collapsed[0].root;
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetColumnDrawers {
+            column: col_id,
+            drawers: true,
+        },
+    });
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let icon_rect = host
+        .query_target("collapsed:layers")
+        .expect("collapsed:layers icon");
+    let click = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(click.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer { panel: Panel::Layers, .. }
+        }
+    )));
+    for a in click.actions {
+        let _ = session.dispatch(a);
+    }
+    let snap1 = snap_from(&mut session, Some(&snap0), 2);
+    assert!(!snap1.customization.column_drawers.is_empty());
+    host.update_snapshot(snap1, 10_000_000);
+    let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
+    assert!(host.has_animating_drawers());
+    assert!(mid.need_full_cache);
+
+    let done = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
+    assert!(!host.has_animating_drawers());
+    assert!(done.need_subsurface_sync);
+    assert!(host.ack_chrome_presented(100));
+    let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 410_000_000);
+    assert!(!settled.need_subsurface_sync);
+}
+
+#[test]
+fn measure_column_drawers_action_enables_column_drawer_drag() {
+    let mut session = test_session();
+    let layers_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .unwrap();
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnCollapsed {
+                group: layers_group,
+                collapsed: true,
+            },
+        })
+        .unwrap();
+    let col_id = session.state().workspace.layout.collapsed[0].root;
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnDrawers {
+                column: col_id,
+                drawers: true,
+            },
+        })
+        .unwrap();
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer {
+                group: layers_group,
+                panel: Panel::Layers,
+            },
+        })
+        .unwrap();
+
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 1);
+    let measure = crate::measure_column_drawers_action(&snap, [1600.0, 1000.0]);
+    session.dispatch(measure).unwrap();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
+
+    let grip = host.query_target("drawer:layers").expect("drawer:layers");
+    let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
+    let center = [800.0, 500.0];
+    let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
+    assert!(down.consumed);
+    for a in down.actions {
+        session.dispatch(a).expect("drawer drag down must succeed");
+    }
+    let mv = host.touch_event(1, ContactPhase::Move, center, [1600.0, 1000.0], 426_000_000);
+    for a in mv.actions {
+        session.dispatch(a).expect("drawer drag move must succeed");
+    }
+    let up = host.touch_event(1, ContactPhase::Up, center, [1600.0, 1000.0], 442_000_000);
+    for a in up.actions {
+        session.dispatch(a).expect("drawer drag up must succeed");
+    }
+}
+
+#[test]
+fn float_and_return_panel_drag_restores_exact_dock_placement_in_light_and_dark() {
+    for dark in [false, true] {
+        let mut session = test_session();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 0u64;
+        let mut snap = snap_from(&mut session, None, seq);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(dark), 0);
+
+        let before_bands = session.state().workspace.layout.bands.clone();
+        let before_floating = session.state().workspace.layout.floating.clone();
+        let grip = host.query_target("grip:layers").expect("grip:layers");
+        let start = [grip[0] + grip[2] * 0.25, grip[1] + grip[3] * 0.5];
+        let float_pt = [800.0, 500.0];
+
+        let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| -> bool {
+            let out = host.touch_event(1, phase, pos, [1600.0, 1000.0], t);
+            for a in out.actions {
+                let _ = session.dispatch(a);
+                seq += 1;
+            }
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), t);
+            let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(dark), t);
+            snap.workspace_update.drag.is_some()
+        };
+
+        step_touch(ContactPhase::Down, start, 1_000_000);
+        let mut dragging = false;
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            dragging = step_touch(
+                ContactPhase::Move,
+                [
+                    start[0] + (float_pt[0] - start[0]) * t,
+                    start[1] + (float_pt[1] - start[1]) * t,
+                ],
+                (1 + i as u64) * 8_000_000,
+            );
+        }
+        assert!(dragging);
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            step_touch(
+                ContactPhase::Move,
+                [
+                    float_pt[0] + (start[0] - float_pt[0]) * t,
+                    float_pt[1] + (start[1] - float_pt[1]) * t,
+                ],
+                (12 + i as u64) * 8_000_000,
+            );
+        }
+        step_touch(ContactPhase::Up, start, 200_000_000);
+        assert_eq!(session.state().workspace.layout.bands, before_bands);
+        assert_eq!(session.state().workspace.layout.floating, before_floating);
+        assert!(!host.has_active_drag());
+    }
+}
+
+fn snap_with_n_layers(base: &UiSnapshot, count: usize) -> Arc<UiSnapshot> {
+    let template = base.document.layers[0].clone();
+    let mut layers = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut row = template.clone();
+        row.id = 100 + i as u64;
+        row.label = format!("Layer {i}");
+        row.selected = i == 0;
+        row.editing = i == 0;
+        row.has_thumbnail = true;
+        row.paint_revision = 1 + i as u64;
+        layers.push(row);
+    }
+    let mut doc = (*base.document).clone();
+    doc.layers = Arc::from(layers);
+    let mut next = base.clone();
+    next.document = Arc::new(doc);
+    Arc::new(next)
+}
+
+#[test]
+fn virtualized_layer_list_caps_rendered_rows_and_thumbnails_at_10x_scale() {
+    let mut session = test_session();
+    let base = snap_from(&mut session, None, 0);
+    let snap_100 = snap_with_n_layers(&base, 100);
+    let snap_1000 = snap_with_n_layers(&base, 1000);
+
+    let mut host_100 = WorkspaceHost::new();
+    host_100.update_snapshot(snap_100, 0);
+    let built_100 = host_100.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let mut host_1000 = WorkspaceHost::new();
+    host_1000.update_snapshot(snap_1000, 0);
+    let built_1000 = host_1000.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    assert!(
+        !built_1000.requested_thumbnails.is_empty(),
+        "visible layers must request thumbnails"
+    );
+    assert!(
+        built_1000.requested_thumbnails.len() <= MAX_POOLED_VISIBLE_ROWS,
+        "requested {} thumbnails > {}",
+        built_1000.requested_thumbnails.len(),
+        MAX_POOLED_VISIBLE_ROWS
+    );
+    assert_eq!(
+        built_100.requested_thumbnails.len(),
+        built_1000.requested_thumbnails.len()
+    );
+    assert_eq!(
+        built_100.scene.display_list.commands.len(),
+        built_1000.scene.display_list.commands.len()
+    );
+
+    let iters = 200u32;
+    let t0 = std::time::Instant::now();
+    for i in 0..iters {
+        let _ = host_100.build_scene([1600.0, 1000.0], 1.0, Some(true), i as u64 * 8_000_000);
+    }
+    let d100 = t0.elapsed().as_nanos() as f64;
+    let t1 = std::time::Instant::now();
+    for i in 0..iters {
+        let _ = host_1000.build_scene([1600.0, 1000.0], 1.0, Some(true), i as u64 * 8_000_000);
+    }
+    let d1000 = t1.elapsed().as_nanos() as f64;
+    let ratio = d1000 / d100.max(1.0);
+    #[cfg(not(debug_assertions))]
+    assert!(
+        ratio <= 1.25,
+        "10x layer list build_scene ratio {ratio:.3}x exceeded 1.25x budget"
+    );
+    assert!(ratio < 2.0, "10x layer list ratio unexpectedly linear: {ratio:.3}x");
+}
+
+#[test]
+fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconcile() {
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible {
+            panel: Panel::ToolSettings,
+            visible: true,
+        },
+    });
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let opacity_rect = host
+        .query_target("slider:layer-opacity")
+        .expect("slider:layer-opacity");
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [
+            opacity_rect[0] + opacity_rect[2] * 0.5,
+            opacity_rect[1] + opacity_rect[3] * 0.5,
+        ],
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(down.consumed);
+    assert!(down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Effect {
+            action: layer_ui::EffectAction::Gesture {
+                phase: ContactPhase::Down,
+                ..
+            }
+        }
+    )));
+    let mv = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [
+            opacity_rect[0] + opacity_rect[2] * 0.25,
+            opacity_rect[1] + opacity_rect[3] * 0.5,
+        ],
+        [1600.0, 1000.0],
+        9_000_000,
+    );
+    assert!(mv.needs_rebuild);
+    let up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [
+            opacity_rect[0] + opacity_rect[2] * 0.25,
+            opacity_rect[1] + opacity_rect[3] * 0.5,
+        ],
+        [1600.0, 1000.0],
+        17_000_000,
+    );
+    let mut seq = 0u64;
+    for a in down.actions.into_iter().chain(mv.actions).chain(up.actions) {
+        session.dispatch(a).unwrap();
+        seq += 1;
+    }
+    let snap1 = snap_from(&mut session, Some(&snap0), seq + 10);
+    host.update_snapshot(snap1, 20_000_000);
+    assert!(!host.has_active_drag());
+    assert!(session.state().layers[0].opacity < 0.4);
+}
+
+#[test]
+fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::SelectBrush { id: 1 });
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible {
+            panel: Panel::Brushes,
+            visible: true,
+        },
+    });
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap0, 0);
+    let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    let list_rect = host.query_target("list:brushes").expect("list:brushes");
+    assert!(built0.scene.scrolls.len() >= 1);
+
+    let x = list_rect[0] + list_rect[2] * 0.5;
+    let y0 = list_rect[1] + list_rect[3] * 0.75;
+    let y1 = list_rect[1] + list_rect[3] * 0.25;
+    let down = host.touch_event(7, ContactPhase::Down, [x, y0], [1600.0, 1000.0], 1_000_000);
+    assert!(down.consumed);
+    let mv = host.touch_event(7, ContactPhase::Move, [x, y1], [1600.0, 1000.0], 25_000_000);
+    assert!(mv.consumed);
+    let up = host.touch_event(7, ContactPhase::Up, [x, y1], [1600.0, 1000.0], 35_000_000);
+    let fling = up
+        .start_scroll_fling
+        .expect("brushes swipe must launch compositor scroll fling");
+    let mut comp = host.motion().clone();
+    let mut scene = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 35_000_000).scene;
+    let step1 = comp.apply_and_step(35_000_000 + 8_000_000, &mut scene);
+    assert!(step1.changed);
+    assert!(!step1.scroll_updates.is_empty());
+    assert_eq!(step1.scroll_updates[0].0, fling.key);
+}
+
+#[test]
+fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible {
+            panel: Panel::Proof,
+            visible: true,
+        },
+    });
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Proof) {
+        let _ = session.dispatch(UiAction::SelectPanelTab {
+            group,
+            panel: Panel::Proof,
+        });
+    }
+    let mut host = WorkspaceHost::new();
+    host.set_proof_texture_ready(true);
+    let snap0 = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap0, 0);
+    let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+        c,
+        DrawCmd::Image {
+            texture_id,
+            ..
+        } if *texture_id == PROOF_DIAL_TEXTURE_ID
+    )));
+
+    let dial = host.query_target("proof:dial").expect("proof:dial");
+    let center = [dial[0] + dial[2] * 0.5, dial[1] + dial[3] * 0.5];
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center,
+        [1600.0, 1000.0],
+        1_000_000,
+    );
+    assert!(down.consumed);
+    assert!(!down.proof_actions.is_empty());
+    let mv = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [center[0] + 18.0, center[1] - 12.0],
+        [1600.0, 1000.0],
+        9_000_000,
+    );
+    assert!(!mv.proof_actions.is_empty());
+    assert!(mv.needs_rebuild);
+    let up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [center[0] + 18.0, center[1] - 12.0],
+        [1600.0, 1000.0],
+        17_000_000,
+    );
+    assert!(!up.proof_actions.is_empty());
+}
+
+fn apply_host_measurements(
+    session: &mut UiSession<DummyRenderer>,
+    viewport: [f32; 2],
+    scale: f32,
+    generation: u64,
+) -> Arc<UiSnapshot> {
+    let physical = [
+        (viewport[0] * scale).round().max(1.0) as u32,
+        (viewport[1] * scale).round().max(1.0) as u32,
+    ];
+    let _ = session.set_viewport(viewport, physical).unwrap();
+    let snap0 = snap_from(session, None, 0);
+    let header = measure_header_action(&snap0, viewport[0]);
+    let _ = session.dispatch(header).unwrap();
+    let snap1 = snap_from(session, Some(&snap0), 1);
+    let batch = measure_panel_batch(&snap1, viewport, scale, true, generation);
+    let _ = session
+        .dispatch(UiAction::MeasurePanels {
+            measurements: batch,
+        })
+        .unwrap();
+    snap_from(session, Some(&snap1), 2)
+}
+
+#[test]
+fn l1e_work_area_and_panel_rectangles_match_gtk_measurements_at_1x_and_2x() {
+    for (viewport, scale, expected_work_h) in [
+        ([1600.0_f32, 1000.0_f32], 1.0_f32, 904.0_f32),
+        ([800.0_f32, 500.0_f32], 2.0_f32, 290.0_f32),
+    ] {
+        for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+            let mut session = test_session();
+            let layout = preset.layout(Platform::Gtk);
+            let capture = WorkspaceCapture::from_template(&layout).unwrap();
+            let prepared = PreparedWorkspace::new(capture).unwrap();
+            let _ = session.adopt_workspace(prepared).unwrap();
+            let _ = session.finish_workspace_startup();
+
+            let snap = apply_host_measurements(&mut session, viewport, scale, 1);
+            assert!(
+                snap.layout.workspace.layout.header_presentation.height > 0.0,
+                "header measurement missing for {preset:?} scale={scale}"
+            );
+            let shared_resolved = session
+                .layout_resolve_input()
+                .resolve(viewport)
+                .with_panel_bridges();
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snap.clone(), 0);
+            let (_built, inv) = host.build_scene_with_inventory(viewport, scale, Some(true), 0);
+
+            if preset == WorkspacePreset::Illustrator {
+                assert!(
+                    (inv.work_area[3] - expected_work_h).abs() <= 0.5,
+                    "Illustrator work_area height {} != expected {expected_work_h} at scale={scale}",
+                    inv.work_area[3]
+                );
+                let session_work_h = session.state().camera.work_area[3] / scale;
+                assert!(
+                    (session_work_h - expected_work_h).abs() <= 0.5,
+                    "session camera work_area height {session_work_h} != expected {expected_work_h} at scale={scale}"
+                );
+            }
+            assert!(
+                (inv.work_area[0] - shared_resolved.work_area.x).abs() <= 0.01
+                    && (inv.work_area[1] - shared_resolved.work_area.y).abs() <= 0.01
+                    && (inv.work_area[2] - shared_resolved.work_area.width).abs() <= 0.01
+                    && (inv.work_area[3] - shared_resolved.work_area.height).abs() <= 0.01,
+                "GPU work_area {:?} diverged from shared layout {:?}",
+                inv.work_area,
+                shared_resolved.work_area
+            );
+            for group in &shared_resolved.groups {
+                if group.bounds.width < 1.0 || group.bounds.height < 1.0 {
+                    continue;
+                }
+                let key = format!("{:?}", group.active);
+                let panel_inv = inv
+                    .panels
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("missing panel {key} in {preset:?} scale={scale}"));
+                let expected = [
+                    group.bounds.x,
+                    group.bounds.y,
+                    group.bounds.width,
+                    group.bounds.height,
+                ];
+                for i in 0..4 {
+                    assert!(
+                        (panel_inv.rect[i] - expected[i]).abs() <= 0.5,
+                        "panel {key} rect {:?} != shared {:?} in {preset:?} scale={scale}",
+                        panel_inv.rect,
+                        expected
+                    );
+                }
+                assert!(
+                    panel_inv.total_elements() > 0,
+                    "panel {key} rendered zero elements in {preset:?} scale={scale}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn l1e_all_content_panels_render_real_elements_and_reflow_on_resize() {
+    let all_content_panels = [
+        Panel::Brushes,
+        Panel::BrushSets,
+        Panel::SculptSets,
+        Panel::Tools,
+        Panel::ToolSettings,
+        Panel::Sizes,
+        Panel::Color,
+        Panel::Palettes,
+        Panel::Navigator,
+        Panel::Proof,
+        Panel::Properties,
+        Panel::Layers,
+        Panel::Adjustments,
+        Panel::FilterTypes,
+        Panel::Histogram,
+        Panel::Waveform,
+        Panel::Stats,
+    ];
+    for panel in all_content_panels {
+        let mut session = test_session();
+        let _ = session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible {
+                panel,
+                visible: true,
+            },
+        });
+        if let Some(group) = session.state().workspace.layout.panel_group(panel) {
+            let _ = session.dispatch(UiAction::SelectPanelTab { group, panel });
+        }
+        let snap = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        host.set_proof_texture_ready(true);
+        host.update_snapshot(snap, 0);
+        let (_built, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+        let key = format!("{panel:?}");
+        let panel_inv = inv
+            .panels
+            .get(&key)
+            .unwrap_or_else(|| panic!("content panel {key} not present in inventory"));
+        assert!(
+            panel_inv.total_elements() >= 2,
+            "content panel {key} rendered only {} elements: {:?}",
+            panel_inv.total_elements(),
+            panel_inv.counts
+        );
+        if panel != Panel::Navigator {
+            assert!(
+                panel_inv.count(ElementKind::TextRun) > 0,
+                "content panel {key} rendered no text runs: {:?}",
+                panel_inv.counts
+            );
+        }
+    }
+
+    let mut session = test_session();
+    let snap_wide = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap_wide, 0);
+    let (wide_built, wide_inv) =
+        host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let snap_narrow = apply_host_measurements(&mut session, [800.0, 500.0], 2.0, 2);
+    host.update_snapshot(snap_narrow, 16_000_000);
+    let (narrow_built, narrow_inv) =
+        host.build_scene_with_inventory([800.0, 500.0], 2.0, Some(true), 16_000_000);
+
+    let wide_text_count = wide_built
+        .scene
+        .display_list
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::TextRun(_)))
+        .count();
+    let narrow_text_count = narrow_built
+        .scene
+        .display_list
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::TextRun(_)))
+        .count();
+    assert!(wide_text_count >= 15, "expected rich text runs at 1x, got {wide_text_count}");
+    assert!(narrow_text_count >= 10, "expected rich text runs at 2x, got {narrow_text_count}");
+    let wide_layers = &wide_inv.panels["Layers"];
+    let narrow_layers = &narrow_inv.panels["Layers"];
+    assert!(narrow_layers.rect[3] < wide_layers.rect[3]);
+}
+
+#[test]
+fn color_wheel_hdr_arc_and_navigator_interactions() {
+    let mut session = test_session();
+    for panel in [Panel::Color, Panel::Navigator] {
+        let _ = session.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetPanelVisible {
+                panel,
+                visible: true,
+            },
+        });
+    }
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Color) {
+        let _ = session.dispatch(UiAction::SelectPanelTab {
+            group,
+            panel: Panel::Color,
+        });
+    }
+    let sdr_snap = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(sdr_snap.clone(), 0);
+    let built_sdr = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    assert!(host.query_target("color:wheel").is_some());
+    assert!(host.query_target("color:hdr-arc").is_none());
+    assert!(
+        built_sdr
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .any(|c| crate::is_color_control_cmd(c, crate::ColorControlKind::Wheel))
+    );
+
+    let mut hdr_snap = (*sdr_snap).clone();
+    hdr_snap.is_float_document = true;
+    hdr_snap.display_headroom = 4.0;
+    Arc::make_mut(&mut hdr_snap.brush)
+        .colors
+        .set_document_depth(layer_core::color::SampleDepth::F16)
+        .unwrap();
+    let hdr_arc = Arc::new(hdr_snap);
+    host.update_snapshot(hdr_arc, 1_000_000);
+    let built_hdr = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 1_000_000);
+    assert!(
+        built_hdr
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .any(|c| crate::is_color_control_cmd(c, crate::ColorControlKind::HdrArc))
+    );
+
+    let wheel = host.query_target("color:wheel").expect("color:wheel");
+    let geom = layer_ui::ColorWheelGeometry::new(wheel[2]).unwrap();
+    let hue_pt = geom.hue_marker(120.0);
+    let hue_world = [wheel[0] + hue_pt[0], wheel[1] + hue_pt[1]];
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        hue_world,
+        [1600.0, 1000.0],
+        2_000_000,
+    );
+    assert!(down.consumed);
+    assert!(down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Color {
+            action: layer_ui::ColorAction::PickWheel {
+                part: layer_ui::ColorWheelPart::Hue,
+                ..
+            }
+        }
+    )));
+    let up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        hue_world,
+        [1600.0, 1000.0],
+        3_000_000,
+    );
+    assert!(up.actions.iter().any(|a| matches!(
+        a,
+        UiAction::ColorContact {
+            phase: ContactPhase::Up
+        }
+    )));
+
+    let stage = host.query_target("color:hdr-arc").expect("color:hdr-arc");
+    let arc_geom = layer_ui::HdrIntensityArc::new(stage[2]).unwrap();
+    let p_hi = arc_geom.point(0.75);
+    let world_hi = [stage[0] + p_hi[0], stage[1] + p_hi[1]];
+    let arc_down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        world_hi,
+        [1600.0, 1000.0],
+        10_000_000,
+    );
+    assert!(arc_down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Color {
+            action: layer_ui::ColorAction::HdrIntensity { stops }
+        } if *stops > 2.0
+    )));
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        world_hi,
+        [1600.0, 1000.0],
+        15_000_000,
+    );
+    let arc_dbl = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        world_hi,
+        [1600.0, 1000.0],
+        100_000_000,
+    );
+    assert!(arc_dbl.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Color {
+            action: layer_ui::ColorAction::HdrIntensity { stops }
+        } if (*stops - 0.0).abs() < 1e-4
+    )));
+
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Navigator) {
+        let _ = session.dispatch(UiAction::SelectPanelTab {
+            group,
+            panel: Panel::Navigator,
+        });
+    }
+    let nav_snap = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 2);
+    host.update_snapshot(nav_snap, 200_000_000);
+    let built_nav = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 200_000_000);
+    assert_eq!(built_nav.navigator_overviews.len(), 1);
+    assert!(
+        built_nav
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .any(|c| matches!(c, DrawCmd::PunchHole { .. }))
+    );
+    let nav = host.query_target("navigator:overview").expect("navigator:overview");
+    let nav_center = [nav[0] + nav[2] * 0.5, nav[1] + nav[3] * 0.5];
+    let nav_down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        nav_center,
+        [1600.0, 1000.0],
+        210_000_000,
+    );
+    assert!(nav_down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Navigator {
+            phase: ContactPhase::Down,
+            ..
+        }
+    )));
+    let nav_mv = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [nav_center[0] + 18.0, nav_center[1] + 10.0],
+        [1600.0, 1000.0],
+        220_000_000,
+    );
+    assert!(nav_mv.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Navigator {
+            phase: ContactPhase::Move,
+            ..
+        }
+    )));
+    let nav_up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [nav_center[0] + 18.0, nav_center[1] + 10.0],
+        [1600.0, 1000.0],
+        230_000_000,
+    );
+    assert!(nav_up.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Navigator {
+            phase: ContactPhase::Up,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 0);
+    host.update_snapshot(snap, 1_000_000);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 1_000_000);
+
+    let menu_btn = host.query_target("menu:main").expect("menu:main");
+    let mc = [menu_btn[0] + menu_btn[2] * 0.5, menu_btn[1] + menu_btn[3] * 0.5];
+    let open = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        mc,
+        [1600.0, 1000.0],
+        2_000_000,
+    );
+    assert!(open.popup_changed);
+    let popup = host.active_menu_popup().expect("active menu popup").clone();
+    assert!(popup.grab && !popup.items.is_empty());
+    let popup_scene = host.build_popup_scene(&popup, Some(true), 1.0);
+    assert!(!popup_scene.display_list.commands.is_empty());
+
+    let esc = host.key_event(
+        &KeyPress {
+            keysym: crate::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        },
+        3_000_000,
+    );
+    assert!(esc.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+
+    let zen = host.query_target("zen").expect("zen");
+    let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
+    let tip_open = host.pointer_hover(Some(zc), 4_000_000);
+    assert!(tip_open.popup_changed);
+    assert!(host.active_tooltip_popup().is_some());
+    let tip_close = host.pointer_hover(None, 5_000_000);
+    assert!(tip_close.popup_changed);
+    assert!(host.active_tooltip_popup().is_none());
+
+    let first_id = session.state().layers[0].id;
+    let row = host
+        .query_target(&format!("layer-row:{first_id}"))
+        .expect("layer row");
+    let rc = [row[0] + row[2] * 0.6, row[1] + row[3] * 0.5];
+    let _ = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        rc,
+        [1600.0, 1000.0],
+        10_000_000,
+    );
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        rc,
+        [1600.0, 1000.0],
+        20_000_000,
+    );
+    let dbl = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        rc,
+        [1600.0, 1000.0],
+        100_000_000,
+    );
+    assert!(dbl.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Layer {
+            action: layer_ui::LayerAction::BeginRename { id }
+        } if *id == first_id
+    )));
+    assert!(host.is_renaming_layer());
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
+    assert!(host.query_target("layer-rename-input").is_some());
+
+    let preedit_out = host.ime_event(
+        &ImeEvent {
+            preedit: Some("にほん".to_owned()),
+            preedit_cursor: Some((0, "にほん".len() as i32)),
+            ..Default::default()
+        },
+        120_000_000,
+    );
+    assert!(preedit_out.ime_changed);
+    let ime_state = host.ime_state();
+    assert!(ime_state.enabled && ime_state.composing);
+    assert!(ime_state.cursor_rect.width >= 2.0 && ime_state.cursor_rect.height >= 2.0);
+
+    let commit_out = host.ime_event(
+        &ImeEvent {
+            commit: Some("日本".to_owned()),
+            ..Default::default()
+        },
+        130_000_000,
+    );
+    assert!(commit_out.ime_changed);
+    assert_eq!(
+        host.inline_rename_editor().unwrap().display_text(),
+        "日本"
+    );
+
+    let tree = host.build_accessibility_tree();
+    assert!(tree.nodes.iter().any(|(id, n)| {
+        *id == crate::a11y::LAYER_RENAME_NODE_ID && n.value() == Some("日本")
+    }));
+
+    let enter = host.key_event(
+        &KeyPress {
+            keysym: crate::text_edit::KEYSYM_RETURN,
+            utf8: "\r".to_owned(),
+            modifiers: KeyModifiers::default(),
+        },
+        140_000_000,
+    );
+    assert!(enter.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Layer {
+            action: layer_ui::LayerAction::Rename { id, name }
+        } if *id == first_id && name == "日本"
+    )));
+    assert!(!host.is_renaming_layer());
+    let _ = session.dispatch(enter.actions[0].clone());
+}
+
+#[test]
+fn l1e_layout_parity_across_1600x1000_1100x760_and_2x_800x500() {
+    let mut resize_session = UiSession::blank_localized(
+        DummyRenderer,
+        [1100, 760],
+        Platform::Gtk,
+        Localizer::shared(UiLanguage::English),
+    )
+    .unwrap();
+    let _ = resize_session.finish_workspace_startup();
+    let snap_resize = apply_host_measurements(&mut resize_session, [1100.0, 760.0], 1.0, 1);
+    let mut host_resize = WorkspaceHost::new();
+    host_resize.update_snapshot(snap_resize, 0);
+    let (_built, inv_resize) =
+        host_resize.build_scene_with_inventory([1100.0, 760.0], 1.0, Some(true), 0);
+    assert!((inv_resize.work_area[0] - 334.0).abs() <= 0.5);
+    assert!((inv_resize.work_area[1] - 90.0).abs() <= 0.5);
+    assert!((inv_resize.work_area[2] - 512.0).abs() <= 0.5);
+    assert!((inv_resize.work_area[3] - 664.0).abs() <= 0.5);
+    let expected_zoom = resize_session.state().camera.zoom;
+    assert!((expected_zoom - 0.32).abs() < 0.01);
+
+    for (viewport, scale, expected_wa) in [
+        ([1600.0_f32, 1000.0_f32], 1.0_f32, [334.0_f32, 90.0, 932.0, 904.0]),
+        ([1100.0_f32, 760.0_f32], 1.0_f32, [334.0_f32, 90.0, 470.0, 664.0]),
+        ([800.0_f32, 500.0_f32], 2.0_f32, [334.0_f32, 204.0, 170.0, 290.0]),
+    ] {
+        let mut s = test_session();
+        let snap = apply_host_measurements(&mut s, viewport, scale, 1);
+        let shared = s.layout_resolve_input().resolve(viewport).with_panel_bridges();
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let (_built, inv) = host.build_scene_with_inventory(viewport, scale, Some(true), 0);
+        for i in 0..4 {
+            assert!(
+                (inv.work_area[i] - expected_wa[i]).abs() <= 0.5,
+                "viewport={viewport:?} scale={scale}: work_area {:?} != {:?}",
+                inv.work_area,
+                expected_wa
+            );
+        }
+        for group in &shared.groups {
+            if group.bounds.width < 1.0 || group.bounds.height < 1.0 {
+                continue;
+            }
+            let key = format!("{:?}", group.active);
+            let panel = inv.panels.get(&key).unwrap_or_else(|| {
+                panic!("missing panel {key} at viewport={viewport:?} scale={scale}")
+            });
+            assert!((panel.rect[0] - group.bounds.x).abs() <= 2.0);
+            assert!((panel.rect[1] - group.bounds.y).abs() <= 2.0);
+            assert!((panel.rect[2] - group.bounds.width).abs() <= 2.0);
+            assert!((panel.rect[3] - group.bounds.height).abs() <= 2.0);
+        }
+    }
+}
+
+#[test]
+fn panel_drag_2x_returns_layers_in_place_without_offsetting_source_group() {
+    let viewport = [800.0_f32, 500.0_f32];
+    let mut session = test_session();
+    let mut snap = apply_host_measurements(&mut session, viewport, 2.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 0);
+    let before = format!(
+        "{:?}|{:?}|{:?}",
+        session.state().workspace.layout.bands,
+        session.state().workspace.layout.floating,
+        session.state().workspace.layout.collapsed
+    );
+    let grip = host.query_target("grip:layers").expect("grip:layers");
+    let start = [grip[0] + grip[2] * 0.25, grip[1] + grip[3] * 0.5];
+    let wa = session.layout(viewport).work_area;
+    let float = [wa.x + wa.width * 0.5, wa.y + wa.height * 0.5];
+    let radius = 0.1 * wa.width.min(wa.height);
+    let lerp = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    let mut seq = 10u64;
+    let steps = 120usize;
+
+    let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
+        let out = host.touch_event(1, phase, pos, viewport, t);
+        for action in out.actions {
+            if let UiAction::DragWorkspace {
+                phase: ContactPhase::Move,
+                ref tabs,
+                ..
+            } = action
+            {
+                if let Some(tab16) = tabs.iter().find(|tab| tab.group == 16) {
+                    assert!(
+                        tab16.bounds.x >= 500.0,
+                        "stationary source group 16 tab hit was dragged off-dock: {:?}",
+                        tab16.bounds
+                    );
+                }
+            }
+            seq += 1;
+            let _ = session.dispatch(action);
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), t);
+        }
+        let _ = host.build_scene(viewport, 2.0, Some(true), t);
+    };
+
+    step_touch(ContactPhase::Down, start, 1_000_000);
+    for i in 1..=steps {
+        let p = i as f32 / steps as f32;
+        let pos = if p < 0.25 {
+            lerp(start, float, p / 0.25)
+        } else if p < 0.75 {
+            let q = 2.0 * std::f32::consts::PI * (p - 0.25) / 0.5;
+            [float[0] + radius * q.sin(), float[1] - radius * (1.0 - q.cos())]
+        } else {
+            lerp(float, start, (p - 0.75) / 0.25)
+        };
+        step_touch(ContactPhase::Move, pos, 1_000_000 + i as u64 * 8_000_000);
+    }
+    step_touch(
+        ContactPhase::Up,
+        start,
+        1_000_000 + (steps as u64 + 1) * 8_000_000,
+    );
+    let after = format!(
+        "{:?}|{:?}|{:?}",
+        session.state().workspace.layout.bands,
+        session.state().workspace.layout.floating,
+        session.state().workspace.layout.collapsed
+    );
+    assert_eq!(before, after, "2x panel-drag did not return Layers in place");
+}
+
+#[test]
+fn panel_resize_after_panel_drag_returns_to_starting_width_at_1x_and_2x() {
+    for (viewport, scale) in [([1600.0_f32, 1000.0_f32], 1.0_f32), ([800.0, 500.0], 2.0)] {
+        let mut session = test_session();
+        let mut snap = apply_host_measurements(&mut session, viewport, scale, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, scale, Some(true), 0);
+        let wa_before = session.layout(viewport).work_area;
+        let edge = host.query_target("edge:right-column").expect("edge:right-column");
+        let start = [edge[0] + edge[2] * 0.5, edge[1] + edge[3] * 0.5];
+        let mut seq = 10u64;
+        let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
+            let out = host.touch_event(1, phase, pos, viewport, t);
+            for action in out.actions {
+                seq += 1;
+                let _ = session.dispatch(action);
+                snap = snap_from(&mut session, Some(&snap), seq);
+                host.update_snapshot(snap.clone(), t);
+            }
+            let _ = host.build_scene(viewport, scale, Some(true), t);
+        };
+        step_touch(ContactPhase::Down, start, 1_000_000);
+        for i in 1..=313 {
+            let p = i as f64 / 313.0;
+            let x = ((start[0] as f64 - 120.0 * (std::f64::consts::PI * p).sin()) * 256.0).round()
+                as f32
+                / 256.0;
+            step_touch(ContactPhase::Move, [x, start[1]], 1_000_000 + i as u64 * 4_000_000);
+        }
+        step_touch(ContactPhase::Up, start, 1_000_000 + 314 * 4_000_000);
+        let wa_after = session.layout(viewport).work_area;
+        assert!(
+            (wa_after.width - wa_before.width).abs() < 0.1,
+            "scale={scale}: work_area drifted from {wa_before:?} to {wa_after:?}"
+        );
+    }
+}
+
+#[test]
+fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
+    for (viewport, scale) in [([1600.0_f32, 1000.0_f32], 1.0_f32), ([800.0, 500.0], 2.0)] {
+        let mut session = test_session();
+        let snap = apply_host_measurements(&mut session, viewport, scale, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(viewport, scale, Some(true), 0);
+        let slider = host.query_target("slider:size").expect("slider:size");
+        let cx = slider[0] + slider[2] * 0.5;
+        let cy = slider[1] + slider[3] * 0.5;
+        let span = (slider[2] * 0.42).min(120.0);
+        let down = host.touch_event(1, ContactPhase::Down, [cx, cy], viewport, 1_000_000);
+        assert!(down.consumed);
+        let mut clamped_steps = 0usize;
+        let mut prev_val = None;
+        for i in 1..=100 {
+            let p = i as f32 / 100.0;
+            let x = cx + span * (std::f32::consts::PI * p).sin();
+            let mv = host.touch_event(1, ContactPhase::Move, [x, cy], viewport, 1_000_000 + i as u64 * 10_000_000);
+            if mv.actions.is_empty() && prev_val.is_some() {
+                clamped_steps += 1;
+            }
+            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.actions.last() {
+                prev_val = Some(format!("{action:?}"));
+            } else if let Some(a) = mv.actions.last() {
+                prev_val = Some(format!("{a:?}"));
+            }
+        }
+        let _ = host.touch_event(1, ContactPhase::Up, [cx, cy], viewport, 2_000_000_000);
+        assert!(
+            clamped_steps <= 2,
+            "scale={scale}: slider clamped for {clamped_steps} steps (slider={slider:?}, span={span})"
+        );
+    }
+}
+
+#[test]
+fn touch_menu_popup_does_not_leak_captured_touch() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let menu = host.query_target("menu:main").expect("menu:main");
+    let mc = [menu[0] + menu[2] * 0.5, menu[1] + menu[3] * 0.5];
+    let first = host.touch_event(1, ContactPhase::Down, mc, viewport, 1_000_000);
+    assert!(first.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+    assert!(host.close_menu_popup());
+
+    let second = host.touch_event(2, ContactPhase::Down, mc, viewport, 2_000_000);
+    assert!(second.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+    assert!(host.close_menu_popup());
+
+    let slider = host.query_target("slider:size").expect("slider:size");
+    let sc = [slider[0] + slider[2] * 0.5, slider[1] + slider[3] * 0.5];
+    let drag = host.touch_event(3, ContactPhase::Down, sc, viewport, 3_000_000);
+    assert!(drag.consumed);
+}
+
+#[test]
+fn document_only_opacity_update_uses_partial_damage_rects() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
+    assert!(built0.scene.full_redraw);
+
+    let c1 = session
+        .dispatch(UiAction::SetLayerOpacity {
+            id: None,
+            opacity: 0.75,
+        })
+        .unwrap();
+    let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
+    assert!(host.update_snapshot(snap1.clone(), 10_000_000));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+
+    let c2 = session
+        .dispatch(UiAction::SetLayerOpacity {
+            id: None,
+            opacity: 0.5,
+        })
+        .unwrap();
+    let snap2 = Arc::new(snap1.publish_session(&mut session, c2, 2));
+    assert!(host.update_snapshot(snap2, 20_000_000));
+    let built2 = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
+    assert!(!built2.scene.full_redraw);
+    assert!(!built2.scene.dirty_rects.is_empty());
+    let total_dirty_area: f32 = built2
+        .scene
+        .dirty_rects
+        .iter()
+        .map(|r| r.width * r.height)
+        .sum();
+    assert!(
+        total_dirty_area < viewport[0] * viewport[1] * 0.4,
+        "expected partial right-column damage, got area={total_dirty_area}"
+    );
+}
+
+#[test]
+fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let layer_slider = host
+        .query_target("slider:layer-opacity")
+        .expect("slider:layer-opacity");
+    let p0 = [
+        layer_slider[0] + layer_slider[2] * 0.5,
+        layer_slider[1] + layer_slider[3] * 0.5,
+    ];
+    let down = host.touch_event(1, ContactPhase::Down, p0, viewport, 1_000_000);
+    assert!(down.consumed);
+    assert!(host.has_pointer_capture());
+    assert!(host.has_active_drag());
+
+    let mv = host.touch_event(
+        1,
+        ContactPhase::Move,
+        [layer_slider[0] + layer_slider[2] * 0.25, p0[1]],
+        viewport,
+        8_000_000,
+    );
+    assert!(mv.consumed);
+    assert!(host.has_pointer_capture());
+
+    let cancel = host.touch_event(
+        1,
+        ContactPhase::Cancel,
+        [layer_slider[0] + layer_slider[2] * 0.25, p0[1]],
+        viewport,
+        12_000_000,
+    );
+    assert!(cancel.consumed);
+    assert!(!host.has_pointer_capture());
+    assert!(!host.has_active_drag());
+    assert!(cancel.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Effect {
+            action: layer_ui::EffectAction::Gesture {
+                phase: ContactPhase::Cancel,
+                ..
+            }
+        }
+    )));
+
+    let size_slider = host.query_target("slider:size").expect("slider:size");
+    let s0 = [
+        size_slider[0] + size_slider[2] * 0.4,
+        size_slider[1] + size_slider[3] * 0.5,
+    ];
+    let s1 = [size_slider[0] + size_slider[2] * 0.7, s0[1]];
+    let other_down = host.touch_event(2, ContactPhase::Down, s0, viewport, 20_000_000);
+    assert!(other_down.consumed);
+    assert!(host.has_pointer_capture());
+    let other_mv = host.touch_event(2, ContactPhase::Move, s1, viewport, 28_000_000);
+    assert!(other_mv.consumed);
+    assert!(!other_mv.actions.is_empty());
+    let other_up = host.touch_event(2, ContactPhase::Up, s1, viewport, 36_000_000);
+    assert!(other_up.consumed);
+    assert!(!host.has_pointer_capture());
+    for action in other_down
+        .actions
+        .into_iter()
+        .chain(other_mv.actions)
+        .chain(other_up.actions)
+    {
+        let _ = session.dispatch(action);
+    }
+    let ack_seq = host.next_action_seq();
+    let snap2 = snap_from(&mut session, Some(&snap), ack_seq);
+    host.update_snapshot(snap2, 37_000_000);
+    assert!(!host.has_active_drag());
+
+    let color_wheel = host.query_target("color:wheel").expect("color:wheel");
+    let geom = layer_ui::ColorWheelGeometry::new(color_wheel[2]).unwrap();
+    let pt = geom.hue_marker(90.0);
+    let world = [color_wheel[0] + pt[0], color_wheel[1] + pt[1]];
+    let c_down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        world,
+        viewport,
+        40_000_000,
+    );
+    assert!(c_down.consumed);
+    assert!(host.has_pointer_capture());
+    let leave = host.pointer_leave(viewport, 44_000_000);
+    assert!(leave.consumed);
+    assert!(!host.has_pointer_capture());
+    assert!(!host.has_active_drag());
+    assert!(leave.actions.iter().any(|a| matches!(
+        a,
+        UiAction::ColorContact {
+            phase: ContactPhase::Cancel,
+            ..
+        }
+    )));
+
+    let before_popup = host.touch_event(3, ContactPhase::Down, p0, viewport, 50_000_000);
+    assert!(before_popup.consumed);
+    assert!(host.has_pointer_capture());
+    assert!(host.open_menu_popup(
+        layer_ui::ApplicationMenu::File,
+        ctk_scene::Rect::new(12.0, 8.0, 48.0, 24.0),
+        52_000_000,
+    ));
+    assert!(!host.has_pointer_capture());
+    assert!(!host.has_active_drag());
+    assert!(host.close_menu_popup());
+
+    let after_popup = host.touch_event(4, ContactPhase::Down, s0, viewport, 60_000_000);
+    assert!(after_popup.consumed);
+    assert!(host.has_pointer_capture());
+    let _ = host.touch_event(4, ContactPhase::Up, s0, viewport, 65_000_000);
+    assert!(!host.has_pointer_capture());
+}
+
+#[test]
+fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
+    assert!(built0.scene.full_redraw);
+
+    let layers_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .expect("layers group");
+    let header_rev0 = host.header_revision();
+    let group_revs0 = host.group_revisions();
+    assert!(group_revs0.len() >= 3);
+
+    let c1 = session
+        .dispatch(UiAction::SetLayerOpacity {
+            id: None,
+            opacity: 0.65,
+        })
+        .unwrap();
+    let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
+    assert!(host.update_snapshot(snap1, 10_000_000));
+    let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+
+    assert!(!built1.scene.full_redraw);
+    assert_eq!(host.header_revision(), header_rev0);
+
+    let group_revs1 = host.group_revisions();
+    let mut rebuilt_groups = Vec::new();
+    for (&gid, &rev0) in &group_revs0 {
+        let rev1 = group_revs1[&gid];
+        if rev1 != rev0 {
+            rebuilt_groups.push(gid);
+        }
+    }
+    assert!(rebuilt_groups.contains(&layers_group));
+    for &gid in &rebuilt_groups {
+        let active = host
+            .resolved_layout()
+            .unwrap()
+            .groups
+            .iter()
+            .find(|g| g.id == gid)
+            .unwrap()
+            .active;
+        assert!(
+            matches!(active, Panel::Layers | Panel::Properties),
+            "unexpected panel rebuilt on opacity change: {active:?}"
+        );
+    }
+    assert!(
+        rebuilt_groups.len() < group_revs0.len(),
+        "untouched panels must stay cached: rebuilt={rebuilt_groups:?} total={}",
+        group_revs0.len()
+    );
+
+    assert_eq!(built1.scene.dirty_rects.len(), rebuilt_groups.len());
+    let layers_bounds = host
+        .resolved_layout()
+        .unwrap()
+        .groups
+        .iter()
+        .find(|g| g.id == layers_group)
+        .unwrap()
+        .bounds;
+    let dirty = built1.scene.dirty_rects[0];
+    assert!(dirty.width <= layers_bounds.width + 12.0);
+    assert!(dirty.height <= layers_bounds.height + 12.0);
+}
+
+#[test]
+fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let header_rev0 = host.header_revision();
+    let revs0 = host.group_revisions();
+
+    let layer_slider = host
+        .query_target("slider:layer-opacity")
+        .expect("slider:layer-opacity");
+    let p0 = [
+        layer_slider[0] + layer_slider[2] * 0.5,
+        layer_slider[1] + layer_slider[3] * 0.5,
+    ];
+    let (_, owner, _, _) = host.hits().hit_test_owned(p0).expect("slider owner");
+    let crate::ComponentKey::Panel(owning_panel) = owner else {
+        panic!("expected panel owner for opacity slider, got {owner:?}");
+    };
+    let owning_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(owning_panel)
+        .expect("owning group");
+
+    if let Some(layer_id) = snap0.document.layer_properties.layer {
+        let sid = ctk::SliderId::LayerOpacity(layer_id);
+        if let (Some(layers_tx), Some(props_tx)) = (
+            host.panel_slider_transform(Panel::Layers, &sid),
+            host.panel_slider_transform(Panel::Properties, &sid),
+        ) {
+            assert_ne!(layers_tx, props_tx);
+        }
+    }
+
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        p0,
+        viewport,
+        1_000_000,
+    );
+    let (thumb_tx, _) = down
+        .compositor_override
+        .expect("slider down must emit thumb transform override");
+    assert_ne!(thumb_tx, TransformId(0));
+
+    let built1 = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    assert!(!built1.scene.full_redraw);
+    assert_eq!(host.header_revision(), header_rev0);
+    let revs1 = host.group_revisions();
+    for (&gid, &r0) in &revs0 {
+        if gid == owning_group {
+            assert_eq!(revs1[&gid], r0 + 1);
+        } else {
+            assert_eq!(revs1[&gid], r0, "sibling group {gid} rebuilt unexpectedly");
+        }
+    }
+    assert_eq!(built1.scene.dirty_rects.len(), 1);
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        p0,
+        viewport,
+        3_000_000,
+    );
+
+    let size_slider = host.query_target("slider:size").expect("slider:size");
+    let s0 = [
+        size_slider[0] + size_slider[2] * 0.35,
+        size_slider[1] + size_slider[3] * 0.5,
+    ];
+    let (_, size_owner, _, _) = host.hits().hit_test_owned(s0).expect("size slider owner");
+    let crate::ComponentKey::Panel(size_panel) = size_owner else {
+        panic!("expected panel owner for size slider, got {size_owner:?}");
+    };
+    let size_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(size_panel)
+        .expect("size group");
+    assert_ne!(size_group, owning_group);
+    let s_down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        s0,
+        viewport,
+        10_000_000,
+    );
+    assert!(s_down.compositor_override.is_some());
+    let built2 = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
+    assert!(!built2.scene.full_redraw);
+    let revs2 = host.group_revisions();
+    for (&gid, &r1) in &revs1 {
+        if gid == size_group {
+            assert_eq!(revs2[&gid], r1 + 1);
+        } else {
+            assert_eq!(revs2[&gid], r1, "non-owning group {gid} rebuilt unexpectedly");
+        }
+    }
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        s0,
+        viewport,
+        15_000_000,
+    );
+}
+
+#[test]
+fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let layers_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .expect("layers group");
+    let layers_tx = host
+        .group_transform(layers_group)
+        .expect("stable group transform");
+    assert_ne!(layers_tx, TransformId(0));
+
+    let grip = host.query_target("group-grip:layers").unwrap();
+    let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
+    let _ = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        start,
+        viewport,
+        1_000_000,
+    );
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let rev_after_down = host.group_revision(layers_group).unwrap();
+    let sibling_revs = host.group_revisions();
+    let header_rev = host.header_revision();
+
+    for step in 1..=5 {
+        let pos = [start[0] - step as f32 * 25.0, start[1] + step as f32 * 10.0];
+        let _ = host.pointer_event(
+            ContactPhase::Move,
+            PointerButton::Primary,
+            pos,
+            viewport,
+            (step + 2) as u64 * 8_000_000,
+        );
+        let built = host.build_scene(viewport, 1.0, Some(true), (step + 2) as u64 * 8_000_000);
+        assert_eq!(host.group_transform(layers_group), Some(layers_tx));
+        assert_eq!(
+            host.group_revision(layers_group),
+            Some(rev_after_down),
+            "dragging a panel group must reuse cached commands on move step {step}"
+        );
+        assert_eq!(host.header_revision(), header_rev);
+        for (&gid, &r0) in &sibling_revs {
+            assert_eq!(host.group_revision(gid), Some(r0));
+        }
+        assert!(!built.scene.full_redraw);
+        assert!(!built.scene.dirty_rects.is_empty());
+        let world_off = built.scene.transforms.world_offset(layers_tx);
+        assert!((world_off[0] - (pos[0] - start[0])).abs() < 0.01);
+        assert!((world_off[1] - (pos[1] - start[1])).abs() < 0.01);
+    }
+
+    let _ = host.pointer_event(
+        ContactPhase::Cancel,
+        PointerButton::Primary,
+        start,
+        viewport,
+        100_000_000,
+    );
+
+    let grab = BubbleGrab::Variant {
+        variant: ToolVariant::BrushPreset { id: 1 },
+    };
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Down,
+            position: [120.0, 200.0],
+            viewport,
+        },
+    });
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Move,
+            position: [400.0, 300.0],
+            viewport,
+        },
+    });
+    let _ = session.dispatch(UiAction::Bubble {
+        action: BubbleAction::Drag {
+            grab,
+            phase: ContactPhase::Up,
+            position: [400.0, 300.0],
+            viewport,
+        },
+    });
+    let b_snap = snap_from(&mut session, None, 20);
+    let bubble_id = b_snap.bubbles[0].view.id;
+    host.update_snapshot(b_snap, 110_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 110_000_000);
+    let b_tx = host.bubble_transform(bubble_id).expect("bubble transform");
+    let b_rect = host.query_target(&format!("bubble:{bubble_id}")).unwrap();
+    let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
+    let _ = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        bc,
+        viewport,
+        120_000_000,
+    );
+    let _ = host.build_scene(viewport, 1.0, Some(true), 121_000_000);
+    let b_rev = host.bubble_revision(bubble_id).unwrap();
+    let _ = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [bc[0] + 60.0, bc[1] + 40.0],
+        viewport,
+        128_000_000,
+    );
+    let b_built = host.build_scene(viewport, 1.0, Some(true), 128_000_000);
+    assert_eq!(host.bubble_transform(bubble_id), Some(b_tx));
+    assert_eq!(host.bubble_revision(bubble_id), Some(b_rev));
+    assert!(!b_built.scene.full_redraw);
+}
+
+#[test]
+fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_directly() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible {
+            panel: Panel::Brushes,
+            visible: true,
+        },
+    });
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let layers_group = session
+        .state()
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .expect("layers group");
+    let group_tx = built0
+        .property_nodes
+        .group_transform(layers_group)
+        .expect("group property node");
+    assert_eq!(host.group_transform(layers_group), Some(group_tx));
+    assert_ne!(group_tx, TransformId(0));
+
+    let scroll_tx = built0
+        .property_nodes
+        .scroll_transform(crate::scroll_keys::LAYERS)
+        .expect("layers scroll property node");
+    assert_eq!(host.scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
+    assert_ne!(scroll_tx, TransformId(0));
+
+    let layer_id = session.state().layers[0].id;
+    let slider_id = ctk::SliderId::LayerOpacity(layer_id);
+    let slider_binding = built0
+        .property_nodes
+        .slider_binding(&slider_id)
+        .expect("layer opacity slider property node");
+    assert_eq!(host.slider_binding(&slider_id), Some(slider_binding));
+    assert_eq!(host.slider_transform(&slider_id), Some(slider_binding.transform_id));
+    assert_ne!(slider_binding.transform_id, TransformId(0));
+
+    let slider_rect = host.query_target("slider:layer-opacity").unwrap();
+    let slider_pt = [
+        slider_rect[0] + slider_rect[2] * 0.5,
+        slider_rect[1] + slider_rect[3] * 0.5,
+    ];
+    let slider_hit = host
+        .hits()
+        .hit_test_slider(slider_pt)
+        .expect("hit_test_slider");
+    let (_, slider_owner, _, _) = host
+        .hits()
+        .hit_test_owned(slider_pt)
+        .expect("hit_test_owned slider");
+    let crate::ComponentKey::Panel(slider_panel) = slider_owner else {
+        panic!("expected panel owner for slider, got {slider_owner:?}");
+    };
+    let panel_slider = built0
+        .property_nodes
+        .panel_slider_binding(slider_panel, &slider_id)
+        .expect("panel slider binding");
+    assert_eq!(slider_hit.1, panel_slider.transform_id);
+    assert_eq!(
+        host.panel_slider_transform(slider_panel, &slider_id),
+        Some(panel_slider.transform_id)
+    );
+
+    let grip = host.query_target("group-grip:layers").unwrap();
+    let panel_hit = host
+        .hits()
+        .hit_test_movable_panel([grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5])
+        .expect("hit_test_movable_panel");
+    assert_eq!(panel_hit.0, layers_group);
+    assert_eq!(panel_hit.1, group_tx);
+
+    let c1 = session
+        .dispatch(UiAction::SetLayerOpacity {
+            id: None,
+            opacity: 0.4,
+        })
+        .unwrap();
+    let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
+    host.update_snapshot(snap1, 10_000_000);
+    let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+
+    assert_eq!(built1.property_nodes.group_transform(layers_group), Some(group_tx));
+    assert_eq!(
+        built1.property_nodes.scroll_transform(crate::scroll_keys::LAYERS),
+        Some(scroll_tx)
+    );
+    assert_eq!(
+        built1.property_nodes.slider_transform(&slider_id),
+        Some(slider_binding.transform_id)
+    );
+
+    let mut scene = built1.scene;
+    let mut comp = CompositorMotionState::new();
+    comp.set_local_offset(slider_binding.transform_id, [slider_binding.track.width * 0.8, 0.0]);
+    let step_slider = comp.apply_and_step(16_000_000, &mut scene);
+    assert!(step_slider.changed);
+    assert!(!step_slider.dirty_rects.is_empty());
+
+    let mut comp_panel = CompositorMotionState::new();
+    comp_panel.set_local_offset(group_tx, [-60.0, 30.0]);
+    let step_panel = comp_panel.apply_and_step(24_000_000, &mut scene);
+    assert!(step_panel.changed);
+    assert!(!step_panel.dirty_rects.is_empty());
+    assert_eq!(scene.transforms.world_offset(group_tx), [-60.0, 30.0]);
+}
+
+#[test]
+fn measure_panel_batch_derives_platform_style_from_snapshot_and_covers_all_registered_panels() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let base = snap_from(&mut session, None, 0);
+
+    for (platform, expected_prefix) in [
+        (Platform::Windows, "gpu:windows:"),
+        (Platform::Mac, "gpu:mac:"),
+        (Platform::Web, "gpu:web:"),
+        (Platform::Android, "gpu:android:"),
+        (Platform::Ios, "gpu:ios:"),
+        (Platform::Gtk, "gpu:gtk:"),
+    ] {
+        let mut snap = (*base).clone();
+        let mut settings = (*snap.settings).clone();
+        settings.platform = platform;
+        snap.settings = Arc::new(settings);
+        let batch = measure_panel_batch(&snap, viewport, 2.0, true, 1);
+        assert!(
+            batch.context.style.starts_with(expected_prefix),
+            "expected style starting with {expected_prefix}, got {}",
+            batch.context.style
+        );
+        assert!(!batch.context.style.contains("gpu-wayland"));
+    }
+
+    let registered = crate::registered_content_panels();
+    assert_eq!(registered.len(), 17);
+    for expected in [
+        Panel::Layers,
+        Panel::Brushes,
+        Panel::Tools,
+        Panel::BrushSets,
+        Panel::SculptSets,
+        Panel::ToolSettings,
+        Panel::Sizes,
+        Panel::Color,
+        Panel::Palettes,
+        Panel::Properties,
+        Panel::Adjustments,
+        Panel::FilterTypes,
+        Panel::Navigator,
+        Panel::Histogram,
+        Panel::Waveform,
+        Panel::Stats,
+        Panel::Proof,
+    ] {
+        assert!(
+            registered.contains(&expected),
+            "missing registered panel {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    for _ in 0..24 {
+        let _ = session
+            .dispatch(UiAction::Invoke {
+                command: layer_ui::CommandId::AddLayer,
+            })
+            .unwrap();
+    }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let layer_rows: Vec<(u64, ctk_scene::Rect)> = host
+        .hits()
+        .iter()
+        .filter_map(|(rect, target)| match target {
+            HitTarget::LayerRow { id, .. } => Some((*id, *rect)),
+            _ => None,
+        })
+        .collect();
+    assert!(layer_rows.len() >= 3);
+    let (id0, rect0) = layer_rows[0];
+    let (id1, rect1) = layer_rows[1];
+    assert_ne!(id0, id1);
+    let click_pt = [rect0.x + rect0.width * 0.5, rect0.y + rect0.height * 0.5];
+
+    let delta_y = 30.0_f32;
+    assert!(delta_y < 44.0);
+    assert!(
+        click_pt[1] >= rect1.y - delta_y && click_pt[1] <= rect1.max_y() - delta_y,
+        "expected row1 to shift under click_pt after 30px scroll"
+    );
+    let scroll_out = host.scroll_event(click_pt, [0.0, delta_y], 10_000_000);
+    assert!(scroll_out.consumed);
+    assert!(!scroll_out.needs_rebuild);
+    assert_eq!(
+        scroll_out.scroll_update,
+        Some((crate::scroll_keys::LAYERS, delta_y))
+    );
+
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        click_pt,
+        viewport,
+        20_000_000,
+    );
+    assert!(down.consumed);
+    let up = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        click_pt,
+        viewport,
+        30_000_000,
+    );
+    assert!(
+        up.actions.iter().any(|a| matches!(
+            a,
+            UiAction::Layer {
+                action: LayerAction::Select { id, mask: false }
+            } if *id == id1
+        )),
+        "expected click after 30px wheel scroll to select row {id1}, got {:?}",
+        up.actions
+    );
+}
+
+#[test]
+fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    for _ in 0..24 {
+        let _ = session
+            .dispatch(UiAction::Invoke {
+                command: layer_ui::CommandId::AddLayer,
+            })
+            .unwrap();
+    }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let row_rect = host
+        .hits()
+        .iter()
+        .find_map(|(rect, target)| match target {
+            HitTarget::LayerRow {
+                can_swipe_left: true,
+                ..
+            } => Some(*rect),
+            _ => None,
+        })
+        .expect("swipeable layer row");
+    let start = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        start,
+        viewport,
+        1_000_000,
+    );
+    assert!(down.consumed);
+    assert!(host.has_active_drag());
+    assert!(host.active_direct_gesture().is_none());
+
+    let _ = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [start[0], start[1] - 24.0],
+        viewport,
+        2_000_000,
+    );
+    assert!(matches!(
+        host.active_direct_gesture(),
+        Some(crate::DirectGestureBinding::Scroll { key, .. })
+            if key == crate::scroll_keys::LAYERS
+    ));
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [start[0], start[1] - 24.0],
+        viewport,
+        3_000_000,
+    );
+    assert!(!host.has_active_drag());
+
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+    let layers_vp = host
+        .hits()
+        .iter()
+        .find_map(|(rect, target)| match target {
+            HitTarget::ScrollArea { key, .. } if *key == crate::scroll_keys::LAYERS => Some(*rect),
+            _ => None,
+        })
+        .expect("layers scroll viewport");
+    let swipe_row = host
+        .hits()
+        .iter()
+        .find_map(|(rect, target)| match target {
+            HitTarget::LayerRow {
+                can_swipe_left: true,
+                ..
+            } if layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("visible swipeable layer row after scroll");
+    let swipe_start = [
+        swipe_row.x + swipe_row.width * 0.5,
+        swipe_row.y + swipe_row.height * 0.5,
+    ];
+    let _ = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        swipe_start,
+        viewport,
+        1_005_000_000,
+    );
+    assert!(host.has_active_drag());
+    assert!(host.active_direct_gesture().is_none());
+    let _ = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [swipe_start[0] - 24.0, swipe_start[1]],
+        viewport,
+        1_006_000_000,
+    );
+    assert!(matches!(
+        host.active_direct_gesture(),
+        Some(crate::DirectGestureBinding::Translate { .. })
+    ));
+}
+
+#[test]
+fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overlays() {
+    let mut hits = crate::SceneHits::new();
+    let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
+    hits.push(
+        shared_rect,
+        true,
+        Some(ctk_scene::ScrollId(1)),
+        crate::ComponentKey::Panel(Panel::Brushes),
+        HitTarget::ScrollArea {
+            key: crate::scroll_keys::BRUSHES,
+            scroll_id: ctk_scene::ScrollId(1),
+            transform_id: TransformId(1),
+            max_scroll_y: 120.0,
+        },
+    );
+    hits.push(
+        shared_rect,
+        true,
+        Some(ctk_scene::ScrollId(2)),
+        crate::ComponentKey::Panel(Panel::Layers),
+        HitTarget::ScrollArea {
+            key: crate::scroll_keys::LAYERS,
+            scroll_id: ctk_scene::ScrollId(2),
+            transform_id: TransformId(2),
+            max_scroll_y: 80.0,
+        },
+    );
+    hits.push(
+        shared_rect,
+        true,
+        Some(ctk_scene::ScrollId(3)),
+        crate::ComponentKey::Panel(Panel::ToolSettings),
+        HitTarget::ScrollArea {
+            key: crate::scroll_keys::TOOL_SETTINGS,
+            scroll_id: ctk_scene::ScrollId(3),
+            transform_id: TransformId(3),
+            max_scroll_y: 0.0,
+        },
+    );
+    let point = [150.0, 200.0];
+    let picked = hits.hit_test_scroll(point).expect("topmost scrollable");
+    assert_eq!(picked.1, crate::scroll_keys::LAYERS);
+
+    let targets: Vec<(ScrollKey, ctk_scene::Rect, f32)> = hits
+        .iter()
+        .filter_map(|(rect, t)| match t {
+            HitTarget::ScrollArea {
+                key, max_scroll_y, ..
+            } => Some((*key, *rect, *max_scroll_y)),
+            _ => None,
+        })
+        .collect();
+    let idx = ctk::select_scrollable_index(&targets, point, |t| t.1, |t| t.2).unwrap();
+    assert_eq!(targets[idx].0, picked.1);
+}
+
+#[test]
+fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radius() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+    let mut theme_fills = Vec::new();
+    for dark in [false, true] {
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap.clone(), 0);
+        let built = host.build_scene(viewport, 1.0, Some(dark), 0);
+
+        assert_eq!(
+            built.scene.display_list.corner_radius,
+            crate::FLOATING_WINDOW_CORNER_RADIUS
+        );
+
+        let min_rect = host.query_target("window:minimize").expect("window:minimize");
+        let max_rect = host.query_target("window:maximize").expect("window:maximize");
+        let close_rect = host.query_target("window:close").expect("window:close");
+        let drag_rect = host.query_target("header:drag").expect("header:drag");
+
+        assert!(min_rect[0] < max_rect[0] && max_rect[0] < close_rect[0]);
+        assert!((close_rect[0] + close_rect[2] - (viewport[0] - 6.0)).abs() < 0.5);
+        assert!(drag_rect[2] >= viewport[0] - 1.0 && drag_rect[3] > 0.0);
+
+        let icons: Vec<&str> = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::Icon { name, .. } if name.starts_with("window-") => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            icons,
+            vec!["window-minimize", "window-maximize", "window-close"]
+        );
+
+        let disc_fill = built
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf {
+                    rect,
+                    shape: ctk_scene::ShapeKind::Circle,
+                    fill,
+                    ..
+                } if rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
+                    Some(*fill)
+                }
+                _ => None,
+            })
+            .expect("minimize disc command");
+        theme_fills.push(disc_fill);
+
+        let hover_out = host.pointer_hover(
+            Some([
+                min_rect[0] + min_rect[2] * 0.5,
+                min_rect[1] + min_rect[3] * 0.5,
+            ]),
+            10_000_000,
+        );
+        assert!(hover_out.needs_rebuild);
+        let built_hover = host.build_scene(viewport, 1.0, Some(dark), 10_000_000);
+        let hover_fill = built_hover
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf {
+                    rect,
+                    shape: ctk_scene::ShapeKind::Circle,
+                    fill,
+                    ..
+                } if rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
+                    Some(*fill)
+                }
+                _ => None,
+            })
+            .expect("hovered minimize disc");
+        assert_ne!(hover_fill, disc_fill);
+
+        let caps = crate::WindowCapabilities::default();
+        host.set_window_chrome(crate::WindowChromeState::from_flags(
+            true,
+            false,
+            crate::TiledEdges::default(),
+            caps,
+        ));
+        let built_max = host.build_scene(viewport, 1.0, Some(dark), 20_000_000);
+        assert_eq!(built_max.scene.display_list.corner_radius, 0.0);
+        let max_icons: Vec<&str> = built_max
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCmd::Icon { name, .. } if name.starts_with("window-") => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            max_icons,
+            vec!["window-minimize", "window-restore", "window-close"]
+        );
+
+        host.set_window_chrome(crate::WindowChromeState::from_flags(
+            false,
+            false,
+            crate::TiledEdges {
+                left: true,
+                ..Default::default()
+            },
+            caps,
+        ));
+        let built_tiled = host.build_scene(viewport, 1.0, Some(dark), 30_000_000);
+        assert_eq!(built_tiled.scene.display_list.corner_radius, 0.0);
+
+        host.set_window_chrome(crate::WindowChromeState::from_flags(
+            false,
+            false,
+            crate::TiledEdges::default(),
+            crate::WindowCapabilities {
+                minimize: false,
+                maximize: true,
+                window_menu: true,
+            },
+        ));
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 35_000_000);
+        assert!(host.query_target("window:minimize").is_none());
+        assert!(host.query_target("window:maximize").is_some());
+        assert!(host.query_target("window:close").is_some());
+
+        host.set_window_chrome(crate::WindowChromeState::from_flags(
+            false,
+            true,
+            crate::TiledEdges::default(),
+            caps,
+        ));
+        let built_fs = host.build_scene(viewport, 1.0, Some(dark), 40_000_000);
+        assert_eq!(built_fs.scene.display_list.corner_radius, 0.0);
+        assert!(host.query_target("window:close").is_none());
+    }
+
+    assert_ne!(theme_fills[0], theme_fills[1]);
+}
+
+#[test]
+fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let center = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+    let min_c = center(host.query_target("window:minimize").unwrap());
+    let max_c = center(host.query_target("window:maximize").unwrap());
+    let close_c = center(host.query_target("window:close").unwrap());
+
+    for (pt, expected) in [
+        (min_c, ctk::WindowCommand::Minimize),
+        (max_c, ctk::WindowCommand::ToggleMaximize),
+        (close_c, ctk::WindowCommand::Close),
+    ] {
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
+        assert!(down.consumed);
+        assert_eq!(down.window_command, None);
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
+        assert!(up.consumed);
+        assert_eq!(up.window_command, Some(expected));
+    }
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_c, viewport, 3_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 200.0], viewport, 4_000_000);
+    let canceled = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 200.0], viewport, 5_000_000);
+    assert_eq!(canceled.window_command, None);
+
+    let drag_pt = (100..1500)
+        .step_by(10)
+        .map(|x| [x as f32, 22.0])
+        .find(|&pt| {
+            matches!(
+                host.hits().hit_test(pt),
+                Some((_, crate::HitTarget::HeaderDragRegion, _))
+            )
+        })
+        .expect("empty header drag point");
+    let d1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 10_000_000);
+    assert!(d1.consumed);
+    assert_eq!(d1.window_command, None);
+    let m1 = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [drag_pt[0] + 10.0, drag_pt[1]],
+        viewport,
+        15_000_000,
+    );
+    assert_eq!(m1.window_command, Some(ctk::WindowCommand::StartMove));
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 20_000_000);
+
+    let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 100_000_000);
+    assert_eq!(c1.window_command, None);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 110_000_000);
+    let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 200_000_000);
+    assert_eq!(
+        c2.window_command,
+        Some(ctk::WindowCommand::ToggleMaximize)
+    );
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 210_000_000);
+
+    let menu_out = host.secondary_click(drag_pt, 300_000_000);
+    assert!(menu_out.consumed);
+    assert_eq!(
+        menu_out.window_command,
+        Some(ctk::WindowCommand::ShowWindowMenu { position: drag_pt })
+    );
+
+    let on_button_secondary = host.secondary_click(close_c, 310_000_000);
+    assert_eq!(on_button_secondary.window_command, None);
+
+    let a11y_close = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: crate::a11y::WINDOW_CLOSE_NODE_ID,
+            data: None,
+        },
+        320_000_000,
+    );
+    assert_eq!(
+        a11y_close.window_command,
+        Some(ctk::WindowCommand::Close)
+    );
+
+    let td = host.touch_event(10, ContactPhase::Down, drag_pt, viewport, 400_000_000);
+    assert!(td.consumed);
+    let tm = host.touch_event(
+        10,
+        ContactPhase::Move,
+        [drag_pt[0] + 12.0, drag_pt[1]],
+        viewport,
+        410_000_000,
+    );
+    assert_eq!(tm.window_command, Some(ctk::WindowCommand::StartMove));
+    let next_down = host.touch_event(11, ContactPhase::Down, close_c, viewport, 420_000_000);
+    assert!(next_down.consumed);
+    let next_up = host.touch_event(11, ContactPhase::Up, close_c, viewport, 430_000_000);
+    assert_eq!(
+        next_up.window_command,
+        Some(ctk::WindowCommand::Close)
+    );
+}
+
+#[test]
+fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit() {
+    let mut session = test_session();
+    let _ = session
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AddLayer,
+        })
+        .unwrap();
+    let _ = session.request_document_close().unwrap();
+    let (req_id, _) =
+        layer_ui::pending_close_confirm(&session.state().requests).expect("confirm close request");
+
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 1_000_000);
+    let viewport = [1280.0, 820.0];
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+
+    let cancel_rect = host
+        .query_target("close-confirm:cancel")
+        .expect("close-confirm:cancel");
+    let discard_rect = host
+        .query_target("close-confirm:discard")
+        .expect("close-confirm:discard");
+    let save_rect = host
+        .query_target("close-confirm:save")
+        .expect("close-confirm:save");
+    let center = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+
+    let cancel_out = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center(cancel_rect),
+        viewport,
+        2_000_000,
+    );
+    assert_eq!(
+        cancel_out.close_confirm_response,
+        Some((req_id, layer_ui::CloseDecision::Cancel))
+    );
+
+    let discard_out = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center(discard_rect),
+        viewport,
+        3_000_000,
+    );
+    assert_eq!(
+        discard_out.close_confirm_response,
+        Some((req_id, layer_ui::CloseDecision::Discard))
+    );
+
+    let save_out = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center(save_rect),
+        viewport,
+        3_500_000,
+    );
+    assert_eq!(
+        save_out.close_confirm_response,
+        Some((req_id, layer_ui::CloseDecision::Save))
+    );
+
+    let esc_out = host.key_event(
+        &KeyPress {
+            keysym: crate::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        },
+        4_000_000,
+    );
+    assert_eq!(
+        esc_out.close_confirm_response,
+        Some((req_id, layer_ui::CloseDecision::Cancel))
+    );
+
+    let enter_out = host.key_event(
+        &KeyPress {
+            keysym: crate::text_edit::KEYSYM_RETURN,
+            utf8: "\r".into(),
+            modifiers: KeyModifiers::default(),
+        },
+        4_500_000,
+    );
+    assert_eq!(
+        enter_out.close_confirm_response,
+        Some((req_id, layer_ui::CloseDecision::Save))
+    );
+
+    let tree = host.build_accessibility_tree();
+    assert_eq!(tree.focus, crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID);
+    let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+    assert_eq!(
+        nodes[&crate::a11y::CLOSE_CONFIRM_DIALOG_NODE_ID].role(),
+        accesskit::Role::AlertDialog
+    );
+    for (node_id, expected) in [
+        (
+            crate::a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
+            layer_ui::CloseDecision::Cancel,
+        ),
+        (
+            crate::a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
+            layer_ui::CloseDecision::Discard,
+        ),
+        (
+            crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
+            layer_ui::CloseDecision::Save,
+        ),
+    ] {
+        assert_eq!(nodes[&node_id].role(), accesskit::Role::Button);
+        let a11y_out = host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node_id,
+                data: None,
+            },
+            5_000_000,
+        );
+        assert_eq!(a11y_out.close_confirm_response, Some((req_id, expected)));
+    }
+
+    assert!(host.set_workspace_close_recovery(true));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 6_000_000);
+    let keep_rect = host
+        .query_target("workspace-close:keep-open")
+        .expect("workspace-close:keep-open");
+    let discard_ws_rect = host
+        .query_target("workspace-close:discard")
+        .expect("workspace-close:discard");
+    let keep_out = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center(keep_rect),
+        viewport,
+        6_100_000,
+    );
+    assert_eq!(keep_out.workspace_close_recovery, Some(false));
+    let discard_ws_out = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        center(discard_ws_rect),
+        viewport,
+        6_200_000,
+    );
+    assert_eq!(discard_ws_out.workspace_close_recovery, Some(true));
+
+    let recovery_tree = host.build_accessibility_tree();
+    assert_eq!(
+        recovery_tree.focus,
+        crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID
+    );
+    let recovery_nodes: std::collections::HashMap<_, _> =
+        recovery_tree.nodes.into_iter().collect();
+    assert_eq!(
+        recovery_nodes[&crate::a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID].role(),
+        accesskit::Role::AlertDialog
+    );
+    for (node_id, expected) in [
+        (crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, false),
+        (crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID, true),
+    ] {
+        assert_eq!(recovery_nodes[&node_id].role(), accesskit::Role::Button);
+        let a11y_out = host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node_id,
+                data: None,
+            },
+            6_300_000,
+        );
+        assert_eq!(a11y_out.workspace_close_recovery, Some(expected));
+    }
+}

@@ -1,0 +1,208 @@
+use crate::clock::{DEFAULT_INITIAL_TIME_NS, DEFAULT_REFRESH_HZ};
+use crate::input::ImeState;
+use crate::surface::{PopupSlot, PresentationMode};
+
+#[derive(Clone, Debug)]
+pub struct HeadlessWindowConfig {
+    pub app_id: String,
+    pub initial_size: [u32; 2],
+    pub maximized_size: [u32; 2],
+    pub scale: f64,
+    pub refresh_hz: f64,
+    pub initial_time_ns: u64,
+    pub presentation_mode: PresentationMode,
+    pub surface_format: wgpu::TextureFormat,
+}
+
+impl Default for HeadlessWindowConfig {
+    fn default() -> Self {
+        Self {
+            app_id: "ctk.headless".into(),
+            initial_size: [1200, 900],
+            maximized_size: [1600, 1000],
+            scale: 1.0,
+            refresh_hz: DEFAULT_REFRESH_HZ,
+            initial_time_ns: DEFAULT_INITIAL_TIME_NS,
+            presentation_mode: PresentationMode::Auto,
+            surface_format: wgpu::TextureFormat::Bgra8Unorm,
+        }
+    }
+}
+
+impl HeadlessWindowConfig {
+    pub fn with_initial_size(mut self, size: [u32; 2]) -> Self {
+        self.initial_size = size;
+        self
+    }
+
+    pub fn with_maximized_size(mut self, size: [u32; 2]) -> Self {
+        self.maximized_size = size;
+        self
+    }
+
+    pub fn with_scale(mut self, scale: f64) -> Self {
+        self.scale = scale;
+        self
+    }
+
+    pub fn with_refresh_hz(mut self, refresh_hz: f64) -> Self {
+        self.refresh_hz = refresh_hz;
+        self
+    }
+
+    pub fn with_presentation_mode(mut self, mode: PresentationMode) -> Self {
+        self.presentation_mode = mode;
+        self
+    }
+
+    pub fn clamped_scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActivePopupState {
+    pub generation: u64,
+    pub logical_size: [u32; 2],
+    pub opened_input_ns: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct HeadlessWindowState {
+    pub logical_size: [u32; 2],
+    pub unmaximized_size: [u32; 2],
+    pub maximized_size: [u32; 2],
+    pub scale: f64,
+    pub maximized: bool,
+    pub activated: bool,
+    pub configured: bool,
+    pub closed: bool,
+    configure_serial: u32,
+    active_menu: Option<ActivePopupState>,
+    active_tooltip: Option<ActivePopupState>,
+    pub ime_state: ImeState,
+}
+
+impl HeadlessWindowState {
+    pub fn new(config: &HeadlessWindowConfig) -> Self {
+        let size = [config.initial_size[0].max(280), config.initial_size[1].max(280)];
+        Self {
+            logical_size: size,
+            unmaximized_size: size,
+            maximized_size: [
+                config.maximized_size[0].max(280),
+                config.maximized_size[1].max(280),
+            ],
+            scale: config.clamped_scale(),
+            maximized: false,
+            activated: false,
+            configured: false,
+            closed: false,
+            configure_serial: 0,
+            active_menu: None,
+            active_tooltip: None,
+            ime_state: ImeState::default(),
+        }
+    }
+
+    pub fn next_serial(&mut self) -> u32 {
+        self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
+        self.configure_serial
+    }
+
+    pub fn apply_configure(
+        &mut self,
+        logical_size: [u32; 2],
+        scale: f64,
+        maximized: bool,
+        activated: bool,
+    ) -> bool {
+        let focus_changed = self.activated != activated;
+        self.logical_size = [logical_size[0].max(280), logical_size[1].max(280)];
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale;
+        }
+        self.maximized = maximized;
+        self.activated = activated;
+        self.configured = true;
+        focus_changed
+    }
+
+    pub fn maximize(&mut self) -> u32 {
+        if !self.maximized {
+            self.unmaximized_size = self.logical_size;
+        }
+        let target = self.maximized_size;
+        self.apply_configure(target, self.scale, true, self.activated);
+        self.next_serial()
+    }
+
+    pub fn unmaximize(&mut self) -> u32 {
+        let target = self.unmaximized_size;
+        self.apply_configure(target, self.scale, false, self.activated);
+        self.next_serial()
+    }
+
+    pub fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
+        match slot {
+            PopupSlot::Menu => self.active_menu,
+            PopupSlot::Tooltip => self.active_tooltip,
+        }
+    }
+
+    pub fn popup_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupState> {
+        match slot {
+            PopupSlot::Menu => &mut self.active_menu,
+            PopupSlot::Tooltip => &mut self.active_tooltip,
+        }
+    }
+
+    pub fn open_popup(
+        &mut self,
+        slot: PopupSlot,
+        generation: u64,
+        logical_size: [u32; 2],
+        opened_input_ns: u64,
+    ) -> (Vec<(PopupSlot, u64)>, u32, [u32; 2]) {
+        let mut closed = Vec::new();
+        if slot == PopupSlot::Menu {
+            if let Some(prev) = self.active_tooltip.take() {
+                closed.push((PopupSlot::Tooltip, prev.generation));
+            }
+        }
+        if let Some(prev) = self.popup_mut(slot).take() {
+            closed.push((slot, prev.generation));
+        }
+        let size = [logical_size[0].max(1), logical_size[1].max(1)];
+        *self.popup_mut(slot) = Some(ActivePopupState {
+            generation,
+            logical_size: size,
+            opened_input_ns,
+        });
+        let serial = self.next_serial();
+        (closed, serial, size)
+    }
+
+    pub fn close_popup(&mut self, slot: PopupSlot) -> Option<ActivePopupState> {
+        self.popup_mut(slot).take()
+    }
+
+    pub fn close_all_popups(&mut self) -> Vec<(PopupSlot, ActivePopupState)> {
+        let mut closed = Vec::new();
+        if let Some(tip) = self.active_tooltip.take() {
+            closed.push((PopupSlot::Tooltip, tip));
+        }
+        if let Some(menu) = self.active_menu.take() {
+            closed.push((PopupSlot::Menu, menu));
+        }
+        closed
+    }
+
+    pub fn has_any_popup(&self) -> bool {
+        self.active_menu.is_some() || self.active_tooltip.is_some()
+    }
+}

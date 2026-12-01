@@ -416,3 +416,8 @@ native-color-stroke-recording-compression-failed = Impossibile comprimere la reg
 native-color-stroke-recording-save-failed = Non è stato possibile salvare la registrazione dei tratti.
 
 native-color-save-stroke-recording = Salva registrazione dei tratti
+
+
+common-window-minimize = Minimizza
+common-window-maximize = Massimizza
+common-window-restore = Ripristina

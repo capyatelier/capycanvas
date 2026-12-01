@@ -1,0 +1,16 @@
+[package]
+name = "ctk-runtime"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ctk-scene = { path = "../ctk-scene" }
+ctk-render = { path = "../ctk-render" }
+ctk = { path = "../ctk" }
+wgpu.workspace = true
+pollster = "0.4"
+arc-swap = "1.9"
+serde = { version = "1", features = ["derive"] }
+accesskit = "0.25"

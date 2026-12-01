@@ -1,0 +1,13 @@
+[package]
+name = "ctk"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ctk-scene = { path = "../ctk-scene" }
+parley = { version = "0.13", default-features = false, features = ["std", "complex-scripts"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+parley = { version = "0.13", default-features = false, features = ["std", "system", "complex-scripts"] }

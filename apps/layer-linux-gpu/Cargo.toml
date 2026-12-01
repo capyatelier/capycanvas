@@ -1,0 +1,33 @@
+[package]
+name = "layer-linux-gpu"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+release-identity = ["layer-linux-common/release-identity"]
+
+[dependencies]
+layer-core = { path = "../../crates/layer-core" }
+layer-ui = { path = "../../crates/layer-ui" }
+layer-linux-common = { path = "../../crates/layer-linux-common" }
+layer-ui-owner = { path = "../../crates/layer-ui-owner" }
+ctk-wayland = { path = "../../crates/ctk-wayland" }
+
+[dev-dependencies]
+layer-core = { path = "../../crates/layer-core", features = ["test-support"] }
+layer-render = { path = "../../crates/layer-render" }
+layer-render-wgpu = { path = "../../crates/layer-render-wgpu", features = ["test-support"] }
+layer-linux-common = { path = "../../crates/layer-linux-common", features = ["test-support"] }
+layer-ui-app = { path = "../../crates/layer-ui-app" }
+layer-ui-owner = { path = "../../crates/layer-ui-owner", features = ["test-support"] }
+layer-ui-driver = { path = "../../crates/layer-ui-driver" }
+ctk-scene = { path = "../../crates/ctk-scene" }
+ctk = { path = "../../crates/ctk" }
+accesskit = "0.25"
+pollster = "0.4"
+atspi = "0.29"
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+async-io = "2"
+futures-lite = "2"

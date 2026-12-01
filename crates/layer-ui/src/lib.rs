@@ -6,6 +6,8 @@
 
 mod numeric_labels;
 pub use numeric_labels::NumericLabels;
+pub mod snapshot;
+pub use snapshot::UiSnapshot;
 mod battery;
 pub use battery::{Battery, BatteryCharge, BatteryReading};
 mod document_delivery_copy;
@@ -166,7 +168,7 @@ pub use session::{
     AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, ClipboardCapture, CloseDecision,
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
-    DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice,
+    DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
     FilterLoadState, FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };

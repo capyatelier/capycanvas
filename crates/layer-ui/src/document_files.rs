@@ -258,6 +258,15 @@ pub enum CloseDecision {
     Cancel,
 }
 
+pub fn pending_close_confirm(requests: &[HostRequest]) -> Option<(u32, &str)> {
+    requests.iter().find_map(|req| match &req.kind {
+        HostRequestKind::Document {
+            request: DocumentRequest::ConfirmClose { title },
+        } => Some((req.id, title.as_str())),
+        _ => None,
+    })
+}
+
 pub const DEFAULT_DOCUMENT_EXTENT: [u32; 2] = [2048, 1536];
 pub const MAX_NEW_DOCUMENT_DIMENSION: u32 = 8192;
 

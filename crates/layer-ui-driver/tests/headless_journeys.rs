@@ -1,0 +1,1262 @@
+use accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
+use layer_ui::{CommandId, ContactPhase, LayerAction, Panel, UiAction, pending_close_confirm};
+use layer_ui_app::a11y::{
+    CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
+    ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
+};
+use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
+use layer_ui_driver::protocol::{DriverInput, JourneySession};
+use ctk_headless::{
+    HeadlessEvent, ImeEvent, KEYSYM_ESCAPE, KeyEvent, KeyModifiers, PopupSlot, PresentationMode,
+};
+use std::time::{Duration, Instant};
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cond()
+}
+
+fn rect_center(rect: [f32; 4]) -> [f32; 2] {
+    [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
+}
+
+#[test]
+fn launch_initial_scene_and_offscreen_pixel_readback() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]))
+        .expect("launch headless app");
+    let query = headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("initial headless readiness");
+
+    assert!(query.startup_complete);
+    assert!(query.paint_ready);
+    assert!(query.frames_rendered > 0);
+    assert!(headless.app().layout().configured);
+    assert_eq!(headless.app().layout().logical_size, [1200, 900]);
+    assert!(headless.app().ui_presents() > 0);
+    assert!(headless.presentation().main_presents() > 0);
+    assert!(headless.canvas().presents() > 0);
+
+    for target in ["menu:main", "zen", "slider:size"] {
+        let rect = headless
+            .app()
+            .query_target(target)
+            .unwrap_or_else(|| panic!("missing target {target}"));
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "empty rect for {target}: {rect:?}");
+        assert!(
+            rect[0] >= 0.0
+                && rect[1] >= 0.0
+                && rect[0] + rect[2] <= 1200.5
+                && rect[1] + rect[3] <= 900.5,
+            "target {target} outside viewport: {rect:?}"
+        );
+    }
+
+    let (extent, bgra) = headless
+        .readback_main_bgra8()
+        .expect("main offscreen texture snapshot");
+    assert_eq!(extent, [1200, 900]);
+    assert_eq!(bgra.len(), (1200 * 900 * 4) as usize);
+    let opaque_pixels = bgra.chunks_exact(4).filter(|px| px[3] > 0).count();
+    assert!(
+        opaque_pixels > 1000,
+        "expected rendered offscreen chrome pixels, got {opaque_pixels}"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn dispatch_action_snapshot_and_presented_frame() {
+    let headless = HeadlessApp::launch_default().expect("launch headless app");
+    let initial = headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+    let initial_layers = initial.layer_labels.len();
+    assert!(!initial.zen_mode);
+
+    let presents_before = headless.app().ui_presents();
+    headless.app().clear_window_frames();
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AddLayer,
+        })
+        .expect("dispatch AddLayer");
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::ZenMode,
+        })
+        .expect("dispatch ZenMode");
+
+    headless
+        .wait_ui_present(presents_before, Duration::from_secs(10))
+        .expect("UI frame after dispatch");
+    let after = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    assert_eq!(after.layer_labels.len(), initial_layers + 1);
+    assert!(after.zen_mode);
+
+    let frames = headless.app().window_frames();
+    assert!(!frames.is_empty());
+    assert!(
+        frames.iter().any(|f| f.ui_build_ns > 0),
+        "expected recorded ui_build_ns in window frames"
+    );
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::ZenMode,
+        })
+        .expect("restore ZenMode");
+    let restored = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    assert!(!restored.zen_mode);
+
+    headless.close();
+}
+
+#[test]
+fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
+        .expect("launch headless app");
+    let initial = headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+    let size_before = initial.active_brush_diameter;
+    let slider = headless
+        .app()
+        .query_target("slider:size")
+        .expect("slider:size target");
+    let vertical = slider[3] > slider[2];
+    let center = rect_center(slider);
+    let end = if vertical {
+        [center[0], (slider[1] + slider[3] * 0.15).max(slider[1] + 2.0)]
+    } else {
+        [
+            (slider[0] + slider[2] * 0.85).min(slider[0] + slider[2] - 2.0),
+            center[1],
+        ]
+    };
+
+    headless.app().clear_window_frames();
+    headless.app().clear_action_to_snapshot_ns();
+    headless.touch_drag(0, center, end, 24, 4);
+    headless.sync_shell();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .app()
+                .query_owner()
+                .is_ok_and(|q| (q.active_brush_diameter - size_before).abs() > 0.5)
+        }),
+        "slider drag did not change brush diameter from {size_before}"
+    );
+
+    let frames = headless.app().window_frames();
+    let tagged: Vec<_> = frames.iter().filter(|f| f.newest_input_ns > 0).collect();
+    assert!(
+        !tagged.is_empty(),
+        "slider drag produced no input-tagged frames"
+    );
+    assert!(
+        tagged.iter().all(|f| f.presented_ns >= f.newest_input_ns),
+        "presented_ns must not precede newest_input_ns"
+    );
+    assert!(
+        !headless.app().action_to_snapshot_ns().is_empty(),
+        "expected action_to_snapshot_ns samples from slider drag"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn scripted_scroll_and_fling_journey() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 720]))
+        .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    headless
+        .app()
+        .dispatch(UiAction::SelectBrush { id: 1 })
+        .expect("select scrollable brush group");
+    headless
+        .app()
+        .dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible {
+                panel: Panel::Brushes,
+                visible: true,
+            },
+        })
+        .expect("show Brushes panel");
+    if let Some(snap) = headless.app().shared.snapshot.load_full().as_ref() {
+        if let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes) {
+            let _ = headless.app().dispatch(UiAction::SelectPanelTab {
+                group,
+                panel: Panel::Brushes,
+            });
+        }
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("list:brushes").is_some()
+        }),
+        "list:brushes never appeared"
+    );
+
+    let list = headless
+        .app()
+        .query_target("list:brushes")
+        .expect("list:brushes target");
+    let center = rect_center(list);
+
+    headless.app().clear_window_frames();
+    for _ in 0..4 {
+        let before = headless.app().ui_presents();
+        headless.scroll(center, [0.0, 48.0]);
+        headless.sync_shell();
+        headless
+            .wait_ui_present(before, Duration::from_secs(10))
+            .expect("scroll step present");
+        headless.advance_ms(8);
+    }
+
+    let frames_after_scroll = headless.app().window_frames().len();
+    let from = [center[0], list[1] + list[3] * 0.75];
+    let to = [center[0], list[1] + list[3] * 0.25];
+    headless.touch_drag(1, from, to, 12, 4);
+    headless.sync_shell();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let frames = headless.app().window_frames();
+            frames.len() > frames_after_scroll + 1
+                && frames.iter().filter(|f| f.newest_input_ns > 0).count() >= 4
+        }),
+        "scroll and fling produced insufficient frames"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn scripted_popup_open_present_and_dismiss_journey() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
+        .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    let menu_rect = headless
+        .app()
+        .query_target("menu:main")
+        .expect("menu:main target");
+    let menu_center = rect_center(menu_rect);
+
+    headless.app().clear_popup_frames();
+    let click_ns = headless.clock().now_ns();
+    headless.pointer_click(menu_center);
+    headless.sync_shell();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().menu_popup_mapped()
+                && headless
+                    .app()
+                    .popup_frames()
+                    .iter()
+                    .any(|f| f.is_menu && f.presented_ns >= click_ns)
+        }),
+        "menu popup did not map and present"
+    );
+    assert!(headless.presentation().popup_presents() > 0);
+    assert!(
+        headless
+            .presentation()
+            .acked_popup_configures()
+            .iter()
+            .any(|(slot, _, _)| *slot == PopupSlot::Menu)
+    );
+
+    headless.press_escape();
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
+        "menu popup did not dismiss on Escape"
+    );
+
+    let zen_rect = headless.app().query_target("zen").expect("zen target");
+    headless.pointer_move(rect_center(zen_rect));
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().tooltip_popup_mapped()
+        }),
+        "tooltip popup did not map on hover"
+    );
+
+    let area = headless
+        .app()
+        .query_owner()
+        .expect("query owner")
+        .work_area_logical;
+    headless.pointer_move([
+        (area[0] + area[2] * 0.5) as f32,
+        (area[1] + area[3] * 0.5) as f32,
+    ]);
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !headless.app().tooltip_popup_mapped()
+        }),
+        "tooltip popup did not dismiss when moving onto canvas"
+    );
+
+    headless.advance_ms(400);
+    headless.pointer_click(menu_center);
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || headless.app().menu_popup_mapped()),
+        "menu popup did not reopen"
+    );
+    headless.dismiss_popup(PopupSlot::Menu);
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
+        "menu popup did not dismiss on explicit PopupDismiss"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn scripted_inline_rename_ime_and_key_journey() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
+        .expect("launch headless app");
+    let query = headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+    let layer_id = query.layer_labels[0].0;
+
+    headless
+        .app()
+        .dispatch(UiAction::Layer {
+            action: LayerAction::BeginRename { id: layer_id },
+        })
+        .expect("begin rename");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_rename_text().is_some() && headless.ime_state().enabled
+        }),
+        "inline rename did not enable IME state"
+    );
+
+    headless.ime_event(ImeEvent {
+        preedit: Some("にほん".into()),
+        preedit_cursor: Some((0, "にほん".len() as i32)),
+        ..Default::default()
+    });
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_rename_text().as_deref() == Some("にほん")
+        }),
+        "IME preedit was not reflected in rename editor"
+    );
+
+    headless.ime_event(ImeEvent {
+        commit: Some("日本".into()),
+        ..Default::default()
+    });
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_rename_text().as_deref() == Some("日本")
+        }),
+        "IME commit was not reflected in rename editor"
+    );
+
+    headless.press_enter();
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .app()
+                .query_owner()
+                .is_ok_and(|q| q.layer_labels[0].1 == "日本")
+                && !headless.ime_state().enabled
+        }),
+        "Enter did not commit IME rename and disable IME"
+    );
+
+    headless
+        .app()
+        .dispatch(UiAction::Layer {
+            action: LayerAction::BeginRename { id: layer_id },
+        })
+        .expect("reopen rename");
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.app().query_rename_text().is_some()
+    }));
+    headless.key_press(KeyEvent {
+        keysym: 0x0078,
+        utf8: "x".into(),
+        modifiers: KeyModifiers::default(),
+    });
+    headless.key_press(KeyEvent {
+        keysym: KEYSYM_ESCAPE,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    });
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_rename_text().is_none()
+        }),
+        "Escape did not close rename editor"
+    );
+    assert_eq!(
+        headless.app().query_owner().unwrap().layer_labels[0].1,
+        "日本"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn scripted_window_resize_and_maximize_journey() {
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1100, 760])
+            .with_maximized_size([1600, 1000]),
+    )
+    .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    let reconfig_initial = headless.app().swapchain_reconfigures();
+    headless.resize([1140, 768], 1.0, true);
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .presentation()
+                .last_main_frame()
+                .is_some_and(|f| f.extent == [1140, 768])
+        }),
+        "in-bucket resize did not present [1140, 768]"
+    );
+    assert_eq!(headless.app().layout().logical_size, [1140, 768]);
+    assert_eq!(
+        headless.app().swapchain_reconfigures(),
+        reconfig_initial,
+        "resize inside 128px bucket must not reconfigure swapchain"
+    );
+
+    headless.resize([1320, 920], 1.0, true);
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .presentation()
+                .last_main_frame()
+                .is_some_and(|f| f.extent == [1320, 920])
+        }),
+        "cross-bucket resize did not present [1320, 920]"
+    );
+    assert_eq!(headless.app().layout().logical_size, [1320, 920]);
+    assert!(headless.app().swapchain_reconfigures() > reconfig_initial);
+
+    headless.app().maximize();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let layout = headless.app().layout();
+            layout.maximized && layout.logical_size == [1600, 1000]
+        }),
+        "maximize did not apply configured maximized_size"
+    );
+
+    headless.app().unmaximize();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let layout = headless.app().layout();
+            !layout.maximized && layout.logical_size == [1320, 920]
+        }),
+        "unmaximize did not restore pre-maximize size"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn manual_synthetic_clock_and_driver_stage_timing_journey() {
+    let config = HeadlessAppConfig::default()
+        .with_initial_size([1600, 1000])
+        .with_refresh_hz(120.0)
+        .with_presentation_mode(PresentationMode::Manual);
+    let period_ns = (1_000_000_000.0_f64 / 120.0).round() as u64;
+    let headless = HeadlessApp::launch(config).expect("launch headless app in manual mode");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready in manual mode");
+
+    let (app, controller) = headless.into_parts();
+    let mut session = JourneySession::from_parts(app, HeadlessInputDriver::new(controller));
+    session.clear_frames().expect("clear frames");
+
+    let slider = session
+        .query_target("slider:size")
+        .expect("query_target")
+        .expect("slider:size");
+    let center = rect_center(slider);
+    let vertical = slider[3] > slider[2];
+
+    let mut presented_stamps = Vec::new();
+    for step in 0..3 {
+        let offset = (step as f64 + 1.0) * 14.0;
+        let pt = if vertical {
+            [center[0] as f64, center[1] as f64 - offset]
+        } else {
+            [center[0] as f64 + offset, center[1] as f64]
+        };
+        let phase = if step == 0 {
+            ContactPhase::Down
+        } else {
+            ContactPhase::Move
+        };
+        let inject_ns = session.inject(&[DriverInput::Touch {
+            phase,
+            slot: Some(0),
+            point: Some(pt),
+        }])[0];
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                if session
+                    .app()
+                    .unwrap()
+                    .shared
+                    .telemetry
+                    .pending_feedback
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|meta| meta.newest_input_ns >= inject_ns)
+                {
+                    return true;
+                }
+                if session
+                    .input()
+                    .controller()
+                    .presentation()
+                    .pending_main_feedback_count()
+                    > 0
+                {
+                    let t = session.input().controller().tick_vblank();
+                    presented_stamps.push(t);
+                }
+                false
+            }),
+            "compositor did not queue pending presentation for step {step}"
+        );
+        let t = session.input().controller().tick_vblank();
+        presented_stamps.push(t);
+    }
+    session.inject(&[DriverInput::Touch {
+        phase: ContactPhase::Up,
+        slot: Some(0),
+        point: Some([center[0] as f64, center[1] as f64]),
+    }]);
+    if wait_until(Duration::from_millis(500), || {
+        session
+            .input()
+            .controller()
+            .presentation()
+            .pending_main_feedback_count()
+            > 0
+    }) {
+        let t = session.input().controller().tick_vblank();
+        presented_stamps.push(t);
+    }
+
+    let inspection = session.close();
+    assert!(
+        inspection.summary.frame_count >= 3,
+        "expected >= 3 presented frames, got {}",
+        inspection.summary.frame_count
+    );
+    assert!(inspection.summary.tagged_input_frames >= 3);
+    assert!(inspection.summary.ui_build_frames >= 1);
+    assert!(
+        (inspection.summary.moving_hz - 120.0).abs() < 1.0,
+        "manual 120Hz vblank clock should yield ~120 Hz, got {:.2}",
+        inspection.summary.moving_hz
+    );
+    for pair in presented_stamps.windows(2) {
+        assert_eq!(pair[1] - pair[0], period_ns);
+    }
+    for frame in &inspection.window_frames {
+        assert!(frame.cpu_prepare_ns > 0 || frame.cpu_encode_ns > 0 || frame.cpu_submit_ns > 0);
+        if let Some(lat) = frame.input_to_present_ns {
+            assert!(
+                lat > 0 && lat % period_ns == 0,
+                "expected positive integer multiple of vblank period ({period_ns} ns), got {lat} ns"
+            );
+        }
+    }
+}
+
+#[test]
+fn accesskit_updates_and_action_roundtrip_journey() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 820]))
+        .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    assert!(headless.accessibility().update_count() > 0);
+    assert_eq!(headless.accessibility().root_bounds(), Some([1280.0, 820.0]));
+    assert!(headless.accessibility().focused());
+
+    let tree = headless
+        .accessibility()
+        .latest_tree()
+        .expect("initial AccessKit tree");
+    let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+    assert_eq!(nodes[&ROOT_NODE_ID].role(), Role::Window);
+    assert_eq!(nodes[&ZEN_NODE_ID].toggled(), Some(Toggled::False));
+
+    let updates_before = headless.accessibility().update_count();
+    assert!(headless.accessibility().send_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: ZEN_NODE_ID,
+        data: None,
+    }));
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_owner().is_ok_and(|q| q.zen_mode)
+                && headless.accessibility().update_count() > updates_before
+        }),
+        "AccessKit Click on ZEN_NODE_ID did not toggle Zen mode and publish updated tree"
+    );
+
+    let updated = headless
+        .accessibility()
+        .latest_tree()
+        .expect("updated AccessKit tree");
+    let updated_nodes: std::collections::HashMap<_, _> = updated.nodes.into_iter().collect();
+    assert_eq!(updated_nodes[&ZEN_NODE_ID].toggled(), Some(Toggled::True));
+
+    headless.inject(HeadlessEvent::WindowFocus(false));
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !headless.accessibility().focused()
+        }),
+        "WindowFocus(false) did not propagate to AccessibilityPlatform"
+    );
+
+    headless.close();
+}
+
+#[test]
+fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
+        .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    headless
+        .app()
+        .dispatch(UiAction::SelectBrush { id: 1 })
+        .expect("select brush");
+    headless
+        .app()
+        .dispatch(UiAction::SetBrushSize { value: 64.0 })
+        .expect("set brush size");
+    let before = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    let area = before.work_area_logical;
+    let start = [
+        (area[0] + area[2] * 0.5) as f32,
+        (area[1] + area[3] * 0.5) as f32,
+    ];
+    let over_panel = [1520.0_f32, start[1]];
+    assert!(!headless.app().blocks_canvas(start));
+    assert!(headless.app().blocks_canvas(over_panel));
+
+    headless.advance_ms(16);
+    headless.app().clear_window_frames();
+    let stroke_start_ns = headless.clock().now_ns();
+    let canvas_before = headless.canvas().presents();
+    let mut last_pos = start;
+    for i in 0..=20 {
+        let t = i as f32 / 20.0;
+        let x = start[0] + (over_panel[0] - start[0]) * t;
+        let y = start[1] + 20.0 * (t * std::f32::consts::TAU).sin();
+        last_pos = [x, y];
+        if i > 0 {
+            headless.advance_ms(4);
+        }
+        headless.inject(HeadlessEvent::Pen {
+            phase: if i == 0 {
+                ctk_headless::PenPhase::Down
+            } else {
+                ctk_headless::PenPhase::Move
+            },
+            position_logical: last_pos,
+            pressure: 0.75,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+            tool: ctk_headless::PenTool::Pen,
+        });
+    }
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.canvas().presents() > canvas_before
+        }),
+        "canvas did not present active pen stroke"
+    );
+    assert!(
+        headless
+            .app()
+            .shared
+            .telemetry
+            .newest_ui_input_ns
+            .load(std::sync::atomic::Ordering::Acquire)
+            < stroke_start_ns,
+        "pen stroke crossing panel leaked input to UI thread"
+    );
+    assert!(
+        headless
+            .app()
+            .window_frames()
+            .iter()
+            .all(|f| f.newest_input_ns < stroke_start_ns),
+        "active pen stroke crossing panel triggered input-tagged UI presents"
+    );
+
+    headless.advance_ms(4);
+    headless.inject(HeadlessEvent::Pen {
+        phase: ctk_headless::PenPhase::Up,
+        position_logical: last_pos,
+        pressure: 0.0,
+        tilt_radians: [0.0, 0.0],
+        twist_radians: 0.0,
+        distance: 0.0,
+        tool: ctk_headless::PenTool::Pen,
+    });
+    headless.inject(HeadlessEvent::PenLeave);
+    headless.sync_shell();
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            headless
+                .app()
+                .query_owner()
+                .is_ok_and(|q| q.document_revision > before.document_revision && q.frames_idle)
+        }),
+        "scripted pen stroke did not commit on canvas"
+    );
+
+    headless.close();
+}
+
+fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "capy-headless-{tag}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp workspaces dir");
+    dir
+}
+
+#[test]
+fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
+    let workspaces_dir = unique_workspaces_dir("close-keep-drawings");
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1280, 820])
+            .with_workspaces_dir(workspaces_dir.clone()),
+    )
+    .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    let before_visible = headless
+        .app()
+        .shared
+        .snapshot
+        .load()
+        .as_ref()
+        .as_ref()
+        .expect("initial snapshot")
+        .layout
+        .workspace
+        .layout
+        .panel_group(Panel::Histogram)
+        .is_some();
+    let desired_visible = !before_visible;
+
+    headless
+        .app()
+        .dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible {
+                panel: Panel::Histogram,
+                visible: desired_visible,
+            },
+        })
+        .expect("toggle Histogram panel visibility");
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AddLayer,
+        })
+        .expect("modify drawing before window close");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .app()
+                .shared
+                .snapshot
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|s| {
+                    s.document.document_file.modified
+                        && s.layout.workspace.layout.panel_group(Panel::Histogram).is_some()
+                            == desired_visible
+                })
+        }),
+        "edits did not reach snapshot"
+    );
+
+    let close_rect = headless
+        .app()
+        .query_target("window:close")
+        .expect("window:close target");
+    headless.pointer_click(rect_center(close_rect));
+    headless.sync_shell();
+
+    assert!(
+        wait_until(Duration::from_secs(15), || !headless.app().is_open()),
+        "window close must keep drawings without prompt and close after workspace write"
+    );
+    let closed_snap = headless
+        .app()
+        .shared
+        .snapshot
+        .load()
+        .as_ref()
+        .as_ref()
+        .expect("snapshot after close")
+        .clone();
+    assert!(closed_snap.document.document_file.close_ready);
+    assert!(pending_close_confirm(&closed_snap.host.requests).is_none());
+    headless.close();
+
+    let reopened = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1280, 820])
+            .with_workspaces_dir(workspaces_dir.clone()),
+    )
+    .expect("relaunch headless app");
+    reopened
+        .wait_ready(Duration::from_secs(30))
+        .expect("relaunch ready");
+    let reloaded_visible = reopened
+        .app()
+        .shared
+        .snapshot
+        .load()
+        .as_ref()
+        .as_ref()
+        .expect("reloaded snapshot")
+        .layout
+        .workspace
+        .layout
+        .panel_group(Panel::Histogram)
+        .is_some();
+    assert!(reopened.accessibility().send_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: WINDOW_CLOSE_NODE_ID,
+        data: None,
+    }));
+    assert!(
+        wait_until(Duration::from_secs(15), || !reopened.app().is_open()),
+        "AccessKit window close did not finish shared session close"
+    );
+    reopened.close();
+    let _ = std::fs::remove_dir_all(&workspaces_dir);
+
+    assert_eq!(
+        reloaded_visible, desired_visible,
+        "workspace edit made before closing was not persisted"
+    );
+}
+
+#[test]
+fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
+    let workspaces_dir = unique_workspaces_dir("close-drawing");
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1280, 820])
+            .with_workspaces_dir(workspaces_dir.clone()),
+    )
+    .expect("launch headless app");
+    let initial = headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+    let initial_layers = initial.layer_labels.len();
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AddLayer,
+        })
+        .expect("modify drawing");
+    let modified = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    assert_eq!(modified.layer_labels.len(), initial_layers + 1);
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::CloseDocument,
+        })
+        .expect("request per-drawing close");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .app()
+                .shared
+                .snapshot
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|s| pending_close_confirm(&s.host.requests).is_some())
+                && headless.app().query_target("close-confirm:cancel").is_some()
+                && headless.app().query_target("close-confirm:discard").is_some()
+                && headless.app().query_target("close-confirm:save").is_some()
+        }),
+        "CommandId::CloseDocument on modified drawing did not open Save/Discard/Cancel prompt"
+    );
+    assert!(headless.app().is_open());
+
+    assert!(headless.accessibility().send_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: CLOSE_CONFIRM_SAVE_NODE_ID,
+        data: None,
+    }));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless
+                .app()
+                .shared
+                .snapshot
+                .load()
+                .as_ref()
+                .as_ref()
+                .is_some_and(|s| {
+                    pending_close_confirm(&s.host.requests).is_none()
+                        && s.document.document_file.modified
+                })
+        }),
+        "Save on untitled drawing must keep modified drawing safely open"
+    );
+    assert_eq!(
+        headless.app().query_owner().unwrap().layer_labels.len(),
+        initial_layers + 1
+    );
+    assert!(headless.app().is_open());
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::CloseDocument,
+        })
+        .expect("reopen close confirm");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("close-confirm:cancel").is_some()
+        })
+    );
+    assert!(headless.accessibility().send_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: CLOSE_CONFIRM_CANCEL_NODE_ID,
+        data: None,
+    }));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("close-confirm:cancel").is_none()
+        }),
+        "Cancel did not dismiss close confirmation"
+    );
+    assert_eq!(
+        headless.app().query_owner().unwrap().layer_labels.len(),
+        initial_layers + 1
+    );
+    assert!(headless.app().is_open());
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::CloseDocument,
+        })
+        .expect("reopen close confirm for discard");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("close-confirm:discard").is_some()
+        })
+    );
+    assert!(headless.accessibility().send_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: CLOSE_CONFIRM_DISCARD_NODE_ID,
+        data: None,
+    }));
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            headless
+                .app()
+                .query_owner()
+                .is_ok_and(|q| q.layer_labels.len() == initial_layers && q.frames_idle)
+                && headless
+                    .app()
+                    .shared
+                    .snapshot
+                    .load()
+                    .as_ref()
+                    .as_ref()
+                    .is_some_and(|s| !s.document.document_file.modified)
+        }),
+        "Discard did not close the modified drawing cleanly"
+    );
+    assert!(
+        headless.app().is_open(),
+        "per-drawing close must not close the window"
+    );
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AddLayer,
+        })
+        .expect("modify fresh drawing");
+    let _ = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::CloseDocument,
+        })
+        .expect("open prompt before window close");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("close-confirm:cancel").is_some()
+        })
+    );
+
+    headless.inject(HeadlessEvent::CloseWindow);
+    headless.sync_shell();
+    assert!(
+        headless.app().is_open(),
+        "window close during active prompt must wait until prompt resolves"
+    );
+
+    let cancel_rect = headless
+        .app()
+        .query_target("close-confirm:cancel")
+        .expect("close-confirm:cancel");
+    headless.pointer_click(rect_center(cancel_rect));
+    headless.sync_shell();
+    assert!(
+        wait_until(Duration::from_secs(15), || !headless.app().is_open()),
+        "queued window close did not execute once the prompt resolved"
+    );
+
+    headless.close();
+    let _ = std::fs::remove_dir_all(&workspaces_dir);
+}
+
+#[test]
+fn column_drawer_pull_and_workspace_switch_journey() {
+    let workspaces_dir = unique_workspaces_dir("drawer-pull-switch");
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size([1600, 1000])
+            .with_workspaces_dir(workspaces_dir.clone()),
+    )
+    .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("ready");
+
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            headless
+                .app()
+                .query_owner()
+                .is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }),
+        "workspaces never became ready"
+    );
+
+    let (column, group, was_drawers, other_workspace) = {
+        let snap = headless
+            .app()
+            .shared
+            .snapshot
+            .load_full()
+            .as_ref()
+            .clone()
+            .expect("workspace snapshot");
+        let group = snap
+            .layout
+            .workspace
+            .layout
+            .panel_group(Panel::Layers)
+            .expect("Layers panel group");
+        let column = snap
+            .layout
+            .workspace
+            .layout
+            .column_for_group(group)
+            .or_else(|| snap.layout.workspace.layout.collapsed_column_for_group(group))
+            .expect("Layers column");
+        let was_drawers = snap.layout.workspace.layout.column_stack(column).drawers;
+        let current_ws = headless
+            .app()
+            .query_owner()
+            .ok()
+            .and_then(|q| q.workspace_id);
+        let other_ws = if current_ws.as_deref() == Some("builtin:workspace:photographer") {
+            "builtin:workspace:illustrator".to_owned()
+        } else {
+            "builtin:workspace:photographer".to_owned()
+        };
+        (column, group, was_drawers, other_ws)
+    };
+
+    if !was_drawers {
+        headless
+            .app()
+            .dispatch(UiAction::Customize {
+                action: layer_ui::CustomizationAction::SetColumnDrawers {
+                    column,
+                    drawers: true,
+                },
+            })
+            .expect("enable column drawers");
+        let _ = headless.wait_idle(Duration::from_secs(10)).expect("idle after drawers mode");
+    }
+
+    headless
+        .app()
+        .dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::ToggleColumnDrawer {
+                group,
+                panel: Panel::Layers,
+            },
+        })
+        .expect("open Layers column drawer");
+    let settled = headless
+        .wait_idle(Duration::from_secs(10))
+        .expect("idle after opening Layers drawer");
+
+    let snap_before_drag = headless
+        .app()
+        .shared
+        .snapshot
+        .load_full()
+        .as_ref()
+        .clone()
+        .expect("snapshot before drawer pull");
+    assert!(
+        !snap_before_drag.customization.column_drawers.is_empty(),
+        "Layers column drawer should be open before pull"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().query_target("drawer:layers").is_some()
+        }),
+        "drawer:layers grip did not appear"
+    );
+    let grip = headless
+        .app()
+        .query_target("drawer:layers")
+        .expect("drawer:layers grip");
+    let start = rect_center(grip);
+    let area = settled.work_area_logical;
+    let center = [
+        (area[0] + area[2] * 0.5) as f32,
+        (area[1] + area[3] * 0.5) as f32,
+    ];
+
+    headless.touch_drag(1, start, center, 10, 8);
+    headless.sync_shell();
+    let after_drag = headless
+        .wait_idle(Duration::from_secs(10))
+        .expect("idle after drawer pull");
+    assert_eq!(
+        after_drag.host_error, None,
+        "drawer pull must not surface a host error"
+    );
+    let snap_after_drag = headless
+        .app()
+        .shared
+        .snapshot
+        .load_full()
+        .as_ref()
+        .clone()
+        .expect("snapshot after drawer pull");
+    assert!(
+        snap_after_drag
+            .layout
+            .workspace
+            .layout
+            .floating
+            .iter()
+            .any(|g| g.root.id() == group),
+        "dragging Layers drawer to canvas center should float its group"
+    );
+
+    headless
+        .app()
+        .switch_workspace(other_workspace.clone())
+        .expect("switch workspace after drawer pull");
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            headless.app().query_owner().is_ok_and(|q| {
+                q.workspace_id.as_deref() == Some(other_workspace.as_str())
+                    && q.workspace_ready
+                    && !q.workspace_busy
+                    && q.host_error.is_none()
+            })
+        }),
+        "workspace switch after drawer pull did not complete cleanly"
+    );
+
+    headless.close();
+    let _ = std::fs::remove_dir_all(&workspaces_dir);
+}

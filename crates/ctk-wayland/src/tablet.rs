@@ -1,0 +1,301 @@
+use ctk_runtime::router::{PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use wayland_client::backend::ObjectId;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2;
+
+#[derive(Clone, Debug, Default)]
+pub struct TabletMetadata {
+    pub name: String,
+    pub vid: Option<u32>,
+    pub pid: Option<u32>,
+    pub indirect_pointer: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolState {
+    pub device_id: u64,
+    pub tool_type: PenToolKind,
+    pub hardware_serial: u64,
+    pub hardware_id_wacom: u64,
+    pub has_pressure: bool,
+    pub has_tilt: bool,
+    pub has_rotation: bool,
+    pub has_distance: bool,
+    pub active_tablet: Option<ObjectId>,
+    pub on_toplevel: bool,
+    pub is_down: bool,
+    pub pending_down: bool,
+    pub pending_down_serial: Option<u32>,
+    pub pending_up: bool,
+    pub pending_leave: bool,
+    pub pending_motion: bool,
+    pub logical_position: [f32; 2],
+    pub pressure: f32,
+    pub tilt_deg: [f32; 2],
+    pub rotation_deg: f32,
+    pub distance: f32,
+    pub buttons: Vec<(u32, bool)>,
+    pub button_serials: Vec<(u32, bool, u32)>,
+    pub descriptor: Option<Arc<PenDeviceDescriptor>>,
+}
+
+impl ToolState {
+    pub fn new(device_id: u64) -> Self {
+        Self {
+            device_id,
+            tool_type: PenToolKind::Pen,
+            hardware_serial: 0,
+            hardware_id_wacom: 0,
+            has_pressure: false,
+            has_tilt: false,
+            has_rotation: false,
+            has_distance: false,
+            active_tablet: None,
+            on_toplevel: false,
+            is_down: false,
+            pending_down: false,
+            pending_down_serial: None,
+            pending_up: false,
+            pending_leave: false,
+            pending_motion: false,
+            logical_position: [0.0, 0.0],
+            pressure: 0.0,
+            tilt_deg: [0.0, 0.0],
+            rotation_deg: 0.0,
+            distance: 0.0,
+            buttons: Vec::new(),
+            button_serials: Vec::new(),
+            descriptor: None,
+        }
+    }
+
+    pub fn set_type(&mut self, kind: zwp_tablet_tool_v2::Type) {
+        self.tool_type = match kind {
+            zwp_tablet_tool_v2::Type::Eraser => PenToolKind::Eraser,
+            _ => PenToolKind::Pen,
+        };
+    }
+
+    pub fn ensure_descriptor(&mut self, tablet: Option<&TabletMetadata>) -> Arc<PenDeviceDescriptor> {
+        if let Some(desc) = &self.descriptor {
+            return desc.clone();
+        }
+        let vendor_hex = tablet.and_then(|t| t.vid).map(|v| format!("{v:04x}"));
+        let product_hex = tablet.and_then(|t| t.pid).map(|p| format!("{p:04x}"));
+        let name = tablet
+            .map(|t| t.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Wayland Tablet".to_owned());
+        let indirect_pointer = tablet.is_some_and(|t| t.indirect_pointer);
+        let desc = Arc::new(PenDeviceDescriptor {
+            device_id: self.device_id,
+            vendor_hex,
+            product_hex,
+            name,
+            hardware_serial: self.hardware_serial,
+            hardware_id_wacom: self.hardware_id_wacom,
+            indirect_pointer,
+        });
+        self.descriptor = Some(desc.clone());
+        desc
+    }
+}
+
+#[derive(Default)]
+pub struct TabletRegistry {
+    pub tablets: HashMap<ObjectId, TabletMetadata>,
+    pub tools: HashMap<ObjectId, ToolState>,
+    next_device_id: u64,
+    next_sequence: u64,
+}
+
+pub struct CommittedPenFrame {
+    pub device_id: u64,
+    pub logical_position: [f32; 2],
+    pub sample: Option<PenSample>,
+    pub button_serials: Vec<(u32, bool, u32)>,
+    pub down_serial: Option<u32>,
+    pub left: bool,
+}
+
+impl TabletRegistry {
+    pub fn register_tablet(&mut self, id: ObjectId) {
+        self.tablets.entry(id).or_default();
+    }
+
+    pub fn register_tool(&mut self, id: ObjectId) {
+        let device_id = self.next_device_id.max(2);
+        self.next_device_id = device_id + 1;
+        self.tools.entry(id).or_insert_with(|| ToolState::new(device_id));
+    }
+
+    pub fn finalize_tablet(&mut self, id: &ObjectId) {
+        if let Some(meta) = self.tablets.get_mut(id) {
+            let vendor = meta.vid.map(|v| format!("{v:04x}"));
+            let product = meta.pid.map(|p| format!("{p:04x}"));
+            meta.indirect_pointer = tablet_is_indirect_pointer(
+                Path::new("/sys/class/input"),
+                vendor.as_deref(),
+                product.as_deref(),
+                &meta.name,
+            );
+        }
+    }
+
+    pub fn commit_frame(
+        &mut self,
+        tool_id: &ObjectId,
+        canvas_origin_logical: [f32; 2],
+        scale: f32,
+        timestamp_ns: u64,
+    ) -> Option<CommittedPenFrame> {
+        let tool = self.tools.get_mut(tool_id)?;
+        let device_id = tool.device_id;
+        let tablet = tool
+            .active_tablet
+            .as_ref()
+            .and_then(|tid| self.tablets.get(tid))
+            .cloned();
+        let device = tool.ensure_descriptor(tablet.as_ref());
+        let buttons = std::mem::take(&mut tool.buttons);
+        let button_serials = std::mem::take(&mut tool.button_serials);
+        let down_serial = tool.pending_down_serial.take();
+        let left = tool.pending_leave;
+        let phase = if tool.pending_down {
+            tool.is_down = true;
+            Some(PenContactPhase::Down)
+        } else if tool.pending_up {
+            tool.is_down = false;
+            Some(PenContactPhase::Up)
+        } else if tool.pending_leave {
+            if tool.is_down {
+                tool.is_down = false;
+                Some(PenContactPhase::Cancel)
+            } else {
+                None
+            }
+        } else if tool.is_down {
+            Some(PenContactPhase::Move)
+        } else if tool.pending_motion || tool.on_toplevel {
+            Some(PenContactPhase::Hover)
+        } else {
+            None
+        };
+
+        tool.pending_down = false;
+        tool.pending_up = false;
+        tool.pending_leave = false;
+        tool.pending_motion = false;
+
+        let logical_position = tool.logical_position;
+        let sample = phase.map(|phase| {
+            self.next_sequence += 1;
+            PenSample {
+                device,
+                sequence: self.next_sequence,
+                timestamp_ns,
+                phase,
+                position_physical: [
+                    (logical_position[0] - canvas_origin_logical[0]) * scale,
+                    (logical_position[1] - canvas_origin_logical[1]) * scale,
+                ],
+                pressure: if tool.has_pressure {
+                    tool.pressure
+                } else if tool.is_down {
+                    1.0
+                } else {
+                    0.0
+                },
+                tilt_radians: [
+                    tool.tilt_deg[0].to_radians(),
+                    tool.tilt_deg[1].to_radians(),
+                ],
+                twist_radians: tool.rotation_deg.to_radians(),
+                distance: tool.distance,
+                tool: tool.tool_type,
+                has_tilt: tool.has_tilt,
+                has_rotation: tool.has_rotation,
+                buttons,
+            }
+        });
+
+        Some(CommittedPenFrame {
+            device_id,
+            logical_position,
+            sample,
+            button_serials,
+            down_serial,
+            left,
+        })
+    }
+}
+
+fn bit(bitmap: &str, index: usize) -> bool {
+    let width = usize::BITS as usize;
+    bitmap
+        .split_whitespace()
+        .rev()
+        .nth(index / width)
+        .and_then(|word| usize::from_str_radix(word, 16).ok())
+        .is_some_and(|word| word & (1 << (index % width)) != 0)
+}
+
+pub fn tablet_is_indirect_pointer(
+    root: &Path,
+    vendor: Option<&str>,
+    product: Option<&str>,
+    name: &str,
+) -> bool {
+    let hex = |value: &str| u16::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok();
+    let ids = vendor.and_then(hex).zip(product.and_then(hex));
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("input") {
+            continue;
+        }
+        let path = entry.path();
+        let read = |file| std::fs::read_to_string(path.join(file)).unwrap_or_default();
+        let same_name = read("name").trim() == name;
+        let same_ids = ids.is_some_and(|(vendor, product)| {
+            hex(&read("id/vendor")) == Some(vendor) && hex(&read("id/product")) == Some(product)
+        });
+        if !(same_ids || (ids.is_none() && same_name)) {
+            continue;
+        }
+        let keys = read("capabilities/key");
+        if !bit(&keys, 0x140) && !bit(&keys, 0x141) {
+            continue;
+        }
+        let properties = read("properties");
+        matches.push((same_name, bit(&properties, 0)));
+    }
+    let exact_name = matches.iter().any(|(same_name, _)| *same_name);
+    let mut matches = matches
+        .iter()
+        .filter(|(same_name, _)| !exact_name || *same_name)
+        .peekable();
+    matches.peek().is_some() && matches.all(|(_, indirect)| *indirect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tablet_flags_detects_indirect_pointer_property() {
+        let root = std::env::temp_dir().join(format!("ctk-wayland-tablet-{}", std::process::id()));
+        let input0 = root.join("input0");
+        std::fs::create_dir_all(input0.join("id")).unwrap();
+        std::fs::create_dir_all(input0.join("capabilities")).unwrap();
+        std::fs::write(input0.join("name"), "Test Indirect Pen\n").unwrap();
+        std::fs::write(input0.join("id/vendor"), "056a\n").unwrap();
+        std::fs::write(input0.join("id/product"), "abcd\n").unwrap();
+        std::fs::write(input0.join("capabilities/key"), "1 0 0 0 0 0\n").unwrap();
+        std::fs::write(input0.join("properties"), "1\n").unwrap();
+        let indirect = tablet_is_indirect_pointer(&root, Some("056a"), Some("abcd"), "Test Indirect Pen");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(indirect);
+    }
+}

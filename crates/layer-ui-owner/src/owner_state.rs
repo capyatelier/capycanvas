@@ -1,0 +1,132 @@
+pub use ctk_runtime::state::GesturePhase;
+use layer_engine::PenEvent;
+use layer_ui::proof_panel::ProofAction;
+use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+pub enum OwnerMsg {
+    Pen {
+        event: PenEvent,
+        info: Arc<PenDeviceInfo>,
+        buttons: Vec<(u32, bool)>,
+    },
+    PointerHover(Option<PenEvent>),
+    Touch {
+        id: u64,
+        phase: ContactPhase,
+        position_physical: [f32; 2],
+        time_ns: u64,
+    },
+    Pointer {
+        id: u64,
+        phase: ContactPhase,
+        button: PointerButton,
+        position_physical: [f32; 2],
+        time_ns: u64,
+    },
+    Pinch {
+        phase: GesturePhase,
+        origin_physical: [f32; 2],
+        delta_physical: [f32; 2],
+        scale: f32,
+        rotation: f32,
+    },
+    CanvasGeometry {
+        logical_size: [u32; 2],
+        scale: f64,
+    },
+    ChromeChanged,
+    Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
+    DispatchAsync {
+        action: UiAction,
+        seq: u64,
+        accepted_ns: u64,
+    },
+    DispatchProofAsync {
+        action: ProofAction,
+        seq: u64,
+        accepted_ns: u64,
+    },
+    RequestThumbnails(Vec<(u64, u64, bool)>),
+    WorkspaceTick,
+    SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),
+    OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
+    Query(mpsc::Sender<OwnerQuery>),
+    LocalWork(Box<dyn FnOnce() + Send>),
+    RequestClose,
+    RespondDocumentClose {
+        id: u32,
+        decision: layer_ui::CloseDecision,
+        reply: Option<mpsc::Sender<Result<(), String>>>,
+    },
+    RespondWorkspaceCloseRecovery {
+        discard: bool,
+    },
+    #[cfg(any(test, feature = "test-support"))]
+    InjectStallMs(u64),
+    #[cfg(any(test, feature = "test-support"))]
+    OpenProject(Box<layer_core::Document>, mpsc::Sender<Result<[u32; 2], String>>),
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub struct OwnerQuery {
+    pub startup_complete: bool,
+    pub paint_ready: bool,
+    pub frames_rendered: u64,
+    pub frames_idle: bool,
+    pub pending_document_edits: bool,
+    pub document_revision: u64,
+    pub camera_revision: u64,
+    pub active_canvas: Option<[u32; 2]>,
+    pub active_brush_preset: u32,
+    pub active_brush_diameter: f32,
+    pub camera_zoom: f32,
+    pub camera_translation: [f32; 2],
+    pub editing_layer: Option<u64>,
+    pub layer_labels: Vec<(u64, String)>,
+    pub host_error: Option<String>,
+    pub camera_json: serde_json::Value,
+    pub work_area_logical: [f64; 4],
+    pub brush_tool: String,
+    pub zen_mode: bool,
+    pub placement_json: serde_json::Value,
+    pub workspace_id: Option<String>,
+    pub workspace_ready: bool,
+    pub workspace_busy: bool,
+    pub bubble_count: usize,
+    pub color_shape: layer_ui::ColorShape,
+    pub color_slot: layer_ui::ColorSlot,
+    pub hdr_intensity: f32,
+    pub is_float_document: bool,
+    pub color_linear_srgb: [f32; 4],
+    pub overviews_count: usize,
+    pub next_presentation_ns: u64,
+    pub frame_period_ns: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    pub stats: Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>,
+}
+
+pub fn dark_theme_override_from_env() -> Option<bool> {
+    if let Ok(value) = std::env::var("CAPY_NATIVE_TEST_THEME") {
+        let lower = value.to_ascii_lowercase();
+        if lower == "light" {
+            return Some(false);
+        }
+        if lower == "dark" {
+            return Some(true);
+        }
+    }
+    None
+}
+
+pub fn dark_theme_from_env(snapshot: Option<&UiSnapshot>) -> bool {
+    if let Some(over) = dark_theme_override_from_env() {
+        return over;
+    }
+    if let Some(snap) = snapshot {
+        return !matches!(snap.settings.theme, layer_ui::Theme::Light);
+    }
+    true
+}

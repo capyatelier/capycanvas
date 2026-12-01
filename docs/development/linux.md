@@ -116,6 +116,8 @@ report and exits before GTK or the GPU initializes. It honors `CAPY_STORAGE_DIR`
 use a private folder for tests. The [compatibility runner](testing.md#saved-data-compatibility)
 checks copies instead.
 
+To run or test the development GPU UI client directly on Wayland, use `cargo run --locked --profile dev-perf -p layer-linux-gpu` and `cargo test --locked -p layer-ui-driver --test headless_journeys`.
+
 External photo import decodes in `capy-photo-reader`, a confined helper that
 requires seccomp and `/proc`; without confinement the import is refused. The
 package ships the helper beside the application, and `run.sh` builds it.

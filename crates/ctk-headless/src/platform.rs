@@ -1,0 +1,1075 @@
+use crate::{
+    HeadlessAccessibility, HeadlessAccessibilityHandle, HeadlessEvent, HeadlessPresentationDriver,
+    HeadlessWindowConfig, HeadlessWindowState, ImeEvent as HeadlessImeEvent,
+    ImeState as HeadlessImeState, InputPhase, KeyEvent, MouseButton as HeadlessMouseButton,
+    OffscreenFrameSnapshot, PenPhase as HeadlessPenPhase, PenTool, PinchPhase,
+    PopupSlot as HeadlessPopupSlot, PresentationCompletion, PresentationMode, SyntheticClock,
+};
+use accesskit::{ActionRequest, TreeUpdate};
+use ctk::{
+    ImeCursorState, ImeEvent as WidgetImeEvent, KeyModifiers as WidgetKeyModifiers,
+    KeyPress as WidgetKeyPress, MouseButton as CtkMouseButton, PointerPhase, TiledEdges,
+    WindowCapabilities,
+};
+use ctk_runtime::platform::{
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck,
+    RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady,
+};
+use ctk_runtime::router::{
+    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor,
+    PenSample, PenToolKind, RoutedContentEvent, RouterInput, dispatch_content_action,
+};
+use ctk_runtime::state::{
+    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot as RuntimePopupSlot,
+    RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+struct RuntimeClockAdapter(Arc<SyntheticClock>);
+
+impl RuntimeClock for RuntimeClockAdapter {
+    fn now_ns(&self) -> u64 {
+        self.0.now_ns()
+    }
+}
+
+struct HeadlessLoopWaker {
+    clock: Arc<SyntheticClock>,
+    driver: HeadlessPresentationDriver,
+    signaled: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl HeadlessLoopWaker {
+    fn new(clock: Arc<SyntheticClock>, driver: HeadlessPresentationDriver) -> Self {
+        Self {
+            clock,
+            driver,
+            signaled: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+impl LoopWaker for HeadlessLoopWaker {
+    fn wake(&self) {
+        let mut signaled = self.signaled.lock().unwrap();
+        *signaled = true;
+        self.cv.notify_all();
+    }
+
+    fn wait_until(&self, deadline_ns: Option<u64>) {
+        let mut signaled = self.signaled.lock().unwrap();
+        if *signaled {
+            *signaled = false;
+            return;
+        }
+        match deadline_ns {
+            None => {
+                while !*signaled {
+                    signaled = self.cv.wait(signaled).unwrap();
+                }
+                *signaled = false;
+            }
+            Some(target) => {
+                let now = self.clock.now_ns();
+                if target <= now {
+                    return;
+                }
+                let step = (target - now).min(2_000_000);
+                let wait = Duration::from_nanos(step);
+                let (mut guard, timeout) = self.cv.wait_timeout(signaled, wait).unwrap();
+                let was_signaled = *guard;
+                *guard = false;
+                if timeout.timed_out()
+                    && !was_signaled
+                    && self.driver.mode() == PresentationMode::Auto
+                {
+                    self.clock.advance_to(now.saturating_add(step));
+                }
+            }
+        }
+    }
+}
+
+struct AccessibilityAdapter(HeadlessAccessibility);
+
+impl AccessibilityPlatform for AccessibilityAdapter {
+    fn update_tree(&mut self, update: TreeUpdate) {
+        self.0.update_tree(update);
+    }
+
+    fn set_root_bounds(&mut self, width: f64, height: f64) {
+        self.0.set_root_bounds(width, height);
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.0.set_focused(focused);
+    }
+}
+
+fn to_headless_slot(slot: RuntimePopupSlot) -> HeadlessPopupSlot {
+    match slot {
+        RuntimePopupSlot::Menu => HeadlessPopupSlot::Menu,
+        RuntimePopupSlot::Tooltip => HeadlessPopupSlot::Tooltip,
+    }
+}
+
+fn to_runtime_slot(slot: HeadlessPopupSlot) -> RuntimePopupSlot {
+    match slot {
+        HeadlessPopupSlot::Menu => RuntimePopupSlot::Menu,
+        HeadlessPopupSlot::Tooltip => RuntimePopupSlot::Tooltip,
+    }
+}
+
+fn to_ctk_button(button: HeadlessMouseButton) -> CtkMouseButton {
+    match button {
+        HeadlessMouseButton::Primary => CtkMouseButton::Primary,
+        HeadlessMouseButton::Secondary => CtkMouseButton::Secondary,
+        HeadlessMouseButton::Middle => CtkMouseButton::Middle,
+        HeadlessMouseButton::Other(_) => CtkMouseButton::Other,
+    }
+}
+
+fn to_pointer_phase(phase: InputPhase) -> PointerPhase {
+    match phase {
+        InputPhase::Down => PointerPhase::Down,
+        InputPhase::Move => PointerPhase::Move,
+        InputPhase::Up => PointerPhase::Up,
+        InputPhase::Cancel => PointerPhase::Cancel,
+    }
+}
+
+fn to_pen_contact_phase(phase: HeadlessPenPhase) -> PenContactPhase {
+    match phase {
+        HeadlessPenPhase::Hover => PenContactPhase::Hover,
+        HeadlessPenPhase::Down => PenContactPhase::Down,
+        HeadlessPenPhase::Move => PenContactPhase::Move,
+        HeadlessPenPhase::Up => PenContactPhase::Up,
+        HeadlessPenPhase::Cancel => PenContactPhase::Cancel,
+    }
+}
+
+fn to_pen_tool(tool: PenTool) -> PenToolKind {
+    match tool {
+        PenTool::Pen => PenToolKind::Pen,
+        PenTool::Eraser => PenToolKind::Eraser,
+    }
+}
+
+fn to_gesture_phase(phase: PinchPhase) -> GesturePhase {
+    match phase {
+        PinchPhase::Begin => GesturePhase::Begin,
+        PinchPhase::Update => GesturePhase::Update,
+        PinchPhase::End => GesturePhase::End,
+    }
+}
+
+fn to_widget_key(key: KeyEvent) -> WidgetKeyPress {
+    WidgetKeyPress {
+        keysym: key.keysym,
+        utf8: key.utf8,
+        modifiers: WidgetKeyModifiers {
+            ctrl: key.modifiers.ctrl,
+            shift: key.modifiers.shift,
+            alt: key.modifiers.alt,
+            logo: key.modifiers.logo,
+        },
+    }
+}
+
+fn to_widget_ime(ime: HeadlessImeEvent) -> WidgetImeEvent {
+    WidgetImeEvent {
+        delete_before: ime.delete_before,
+        delete_after: ime.delete_after,
+        commit: ime.commit,
+        preedit: ime.preedit,
+        preedit_cursor: ime.preedit_cursor,
+    }
+}
+
+fn to_headless_ime_state(state: &ImeCursorState) -> HeadlessImeState {
+    HeadlessImeState {
+        enabled: state.enabled,
+        cursor_rect: [
+            state.cursor_rect.x,
+            state.cursor_rect.y,
+            state.cursor_rect.width,
+            state.cursor_rect.height,
+        ],
+        surrounding_text: state.surrounding_text.clone(),
+        cursor_byte: state.cursor_byte as usize,
+        anchor_byte: state.anchor_byte as usize,
+    }
+}
+
+fn apply_completion(
+    telemetry: &SharedTelemetry,
+    comp_tx: &CompSender,
+    completion: PresentationCompletion,
+) {
+    for seq in completion.main_feedback_seqs {
+        if let Some(meta) = telemetry.pending_feedback.lock().unwrap().remove(&seq) {
+            let stamp = completion.presented_ns.max(meta.frame_end_ns);
+            telemetry
+                .window_frames
+                .lock()
+                .unwrap()
+                .push(meta.into_sample(stamp));
+        }
+    }
+    for (_slot, seq) in completion.popup_feedback_seqs {
+        if let Some(meta) = telemetry
+            .pending_popup_feedback
+            .lock()
+            .unwrap()
+            .remove(&seq)
+        {
+            let stamp = completion.presented_ns.max(meta.presented_fallback_ns);
+            telemetry
+                .popup_frames
+                .lock()
+                .unwrap()
+                .push(PopupFrameSample {
+                    is_menu: meta.slot == RuntimePopupSlot::Menu,
+                    generation: meta.generation,
+                    opened_input_ns: meta.opened_input_ns,
+                    presented_ns: stamp,
+                });
+        }
+    }
+    if completion.fire_frame_callback {
+        let _ = comp_tx.send(CompMsg::FrameCallbackDone);
+    }
+}
+
+struct HeadlessPopupAckAdapter {
+    slot: HeadlessPopupSlot,
+    driver: HeadlessPresentationDriver,
+}
+
+impl PopupAck for HeadlessPopupAckAdapter {
+    fn ack(&self, serial: u32, logical: [u32; 2]) {
+        self.driver.ack_popup_configure(self.slot, serial, logical);
+    }
+}
+
+struct HeadlessCompositorAdapter {
+    driver: HeadlessPresentationDriver,
+    telemetry: Arc<SharedTelemetry>,
+    comp_tx: CompSender,
+}
+
+impl CompositorPlatform for HeadlessCompositorAdapter {
+    fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(self.driver.format())
+    }
+
+    fn on_offscreen_present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: Option<RuntimePopupSlot>,
+        texture: &wgpu::Texture,
+        extent: [u32; 2],
+        damage: &[wgpu::SurfaceDamageRect],
+    ) {
+        let snapshot = OffscreenFrameSnapshot::new(
+            device.clone(),
+            queue.clone(),
+            texture.clone(),
+            extent,
+            damage.to_vec(),
+        );
+        if let Some(completion) = self
+            .driver
+            .record_present(slot.map(to_headless_slot), snapshot)
+        {
+            apply_completion(&self.telemetry, &self.comp_tx, completion);
+        }
+    }
+
+    fn create_main_surface(
+        &self,
+        _instance: &wgpu::Instance,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        Err("headless compositor renders offscreen".into())
+    }
+
+    fn create_popup_surface(
+        &self,
+        _instance: &wgpu::Instance,
+        _slot: RuntimePopupSlot,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        Err("headless compositor renders offscreen".into())
+    }
+
+    fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
+        self.driver.set_main_viewport(source, dest);
+    }
+
+    fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
+        self.driver.ack_main_configure(serial, logical);
+    }
+
+    fn request_main_frame_callback(&self) {
+        self.driver.request_main_frame_callback();
+    }
+
+    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
+        self.driver.request_main_feedback(seq);
+        true
+    }
+
+    fn set_popup_viewport(
+        &self,
+        slot: RuntimePopupSlot,
+        source: (f64, f64, f64, f64),
+        dest: (i32, i32),
+    ) {
+        self.driver
+            .set_popup_viewport(to_headless_slot(slot), source, dest);
+    }
+
+    fn request_popup_presentation_feedback(&self, slot: RuntimePopupSlot, seq: u64) -> bool {
+        self.driver
+            .request_popup_feedback(to_headless_slot(slot), seq);
+        true
+    }
+
+    fn commit_main_only(&self) {}
+
+    fn flush(&self) {}
+}
+
+enum ShellMessage {
+    Cmd(ShellCmd),
+    Event {
+        event: HeadlessEvent,
+        timestamp_ns: u64,
+    },
+    Sync(mpsc::Sender<()>),
+    Stop,
+}
+
+struct HeadlessShellHandle {
+    tx: mpsc::Sender<ShellMessage>,
+}
+
+impl ShellHandle for HeadlessShellHandle {
+    fn send(&self, cmd: ShellCmd) {
+        let _ = self.tx.send(ShellMessage::Cmd(cmd));
+    }
+
+    fn stop(&self) {
+        let _ = self.tx.send(ShellMessage::Stop);
+    }
+}
+
+pub struct HeadlessEmbeddedHost {
+    pub driver: HeadlessPresentationDriver,
+    pub clock: Arc<SyntheticClock>,
+    pub initial_scale: f64,
+}
+
+pub struct HeadlessShellController {
+    tx: mpsc::Sender<ShellMessage>,
+    clock: Arc<SyntheticClock>,
+    driver: HeadlessPresentationDriver,
+    telemetry: Arc<SharedTelemetry>,
+    comp_tx: CompSender,
+    wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
+    a11y: HeadlessAccessibilityHandle,
+    ime_state: Arc<Mutex<HeadlessImeState>>,
+}
+
+impl HeadlessShellController {
+    pub fn clock(&self) -> &Arc<SyntheticClock> {
+        &self.clock
+    }
+
+    pub fn presentation(&self) -> &HeadlessPresentationDriver {
+        &self.driver
+    }
+
+    pub fn accessibility(&self) -> &HeadlessAccessibilityHandle {
+        &self.a11y
+    }
+
+    pub fn ime_state(&self) -> HeadlessImeState {
+        self.ime_state.lock().unwrap().clone()
+    }
+
+    pub fn inject(&self, event: HeadlessEvent) -> u64 {
+        let timestamp_ns = self.clock.now_ns();
+        let _ = self.tx.send(ShellMessage::Event {
+            event,
+            timestamp_ns,
+        });
+        timestamp_ns
+    }
+
+    pub fn sync_shell(&self) {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(ShellMessage::Sync(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    pub fn wake_wakers(&self) {
+        for waker in self.wakers.lock().unwrap().iter() {
+            waker.wake();
+        }
+    }
+
+    pub fn tick_vblank(&self) -> u64 {
+        let completion = self.driver.tick_vblank();
+        let presented_ns = completion.presented_ns;
+        apply_completion(&self.telemetry, &self.comp_tx, completion);
+        self.wake_wakers();
+        presented_ns
+    }
+}
+
+pub struct HeadlessRuntimePlatform {
+    window: HeadlessWindowConfig,
+    clock: Arc<SyntheticClock>,
+    driver: HeadlessPresentationDriver,
+    wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
+    a11y: HeadlessAccessibilityHandle,
+    ime_state: Arc<Mutex<HeadlessImeState>>,
+    controller_tx: Mutex<Option<mpsc::Sender<HeadlessShellController>>>,
+}
+
+impl HeadlessRuntimePlatform {
+    pub fn new(
+        window: HeadlessWindowConfig,
+    ) -> (Box<Self>, mpsc::Receiver<HeadlessShellController>) {
+        let clock = Arc::new(SyntheticClock::new(
+            window.initial_time_ns,
+            window.refresh_hz,
+        ));
+        let driver = HeadlessPresentationDriver::new(
+            clock.clone(),
+            window.presentation_mode,
+            window.surface_format,
+        );
+        let wakers = Arc::new(Mutex::new(Vec::new()));
+        let a11y = HeadlessAccessibilityHandle::default();
+        let ime_state = Arc::new(Mutex::new(HeadlessImeState::default()));
+        let (controller_tx, controller_rx) = mpsc::channel();
+        (
+            Box::new(Self {
+                window,
+                clock,
+                driver,
+                wakers,
+                a11y,
+                ime_state,
+                controller_tx: Mutex::new(Some(controller_tx)),
+            }),
+            controller_rx,
+        )
+    }
+}
+
+impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::new(RuntimeClockAdapter(self.clock.clone()))
+    }
+
+    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
+        let waker = Arc::new(HeadlessLoopWaker::new(
+            self.clock.clone(),
+            self.driver.clone(),
+        ));
+        self.wakers.lock().unwrap().push(waker.clone());
+        Ok(waker)
+    }
+
+    fn accessibility_factory(&self) -> AccessibilityFactory {
+        let handle = self.a11y.clone();
+        Box::new(
+            move |initial: TreeUpdate,
+                  on_action: Box<dyn Fn(ActionRequest) + Send + Sync>,
+                  _on_activate: Box<dyn Fn() + Send + Sync>| {
+                Box::new(AccessibilityAdapter(handle.bind(initial, on_action)))
+            },
+        )
+    }
+
+    fn spawn_shell(
+        self: Box<Self>,
+        _config: ShellLaunchConfig,
+        shared: Arc<RuntimeCore>,
+        comp_tx: CompSender,
+        ui_tx: ShellUiSender,
+    ) -> Result<
+        (
+            ShellReady<HeadlessEmbeddedHost>,
+            mpsc::Sender<Arc<dyn ContentEventSink>>,
+            JoinHandle<()>,
+        ),
+        String,
+    > {
+        let (tx, rx) = mpsc::channel::<ShellMessage>();
+        let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
+        let compositor: Box<dyn CompositorPlatform> = Box::new(HeadlessCompositorAdapter {
+            driver: self.driver.clone(),
+            telemetry: shared.telemetry.clone(),
+            comp_tx: comp_tx.clone(),
+        });
+        let shell_handle: Arc<dyn ShellHandle> = Arc::new(HeadlessShellHandle { tx: tx.clone() });
+
+        let controller = HeadlessShellController {
+            tx,
+            clock: self.clock.clone(),
+            driver: self.driver.clone(),
+            telemetry: shared.telemetry.clone(),
+            comp_tx: comp_tx.clone(),
+            wakers: self.wakers.clone(),
+            a11y: self.a11y.clone(),
+            ime_state: self.ime_state.clone(),
+        };
+        if let Some(sender) = self.controller_tx.lock().unwrap().take() {
+            let _ = sender.send(controller);
+        }
+
+        let initial_scale = self.window.clamped_scale();
+        let embedded = HeadlessEmbeddedHost {
+            driver: self.driver.clone(),
+            clock: self.clock.clone(),
+            initial_scale,
+        };
+        let window_config = self.window;
+        let clock = self.clock;
+        let driver = self.driver;
+        let ime_state = self.ime_state;
+
+        let thread = std::thread::Builder::new()
+            .name("ctk-headless-shell".into())
+            .spawn(move || {
+                run_headless_shell(
+                    window_config,
+                    clock,
+                    driver,
+                    shared,
+                    comp_tx,
+                    ui_tx,
+                    ime_state,
+                    content_bind_rx,
+                    rx,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+
+        Ok((
+            ShellReady {
+                embedded,
+                compositor,
+                shell: shell_handle,
+                initial_scale,
+            },
+            content_bind_tx,
+            thread,
+        ))
+    }
+}
+
+struct ShellBridge {
+    window: HeadlessWindowState,
+    router: InputRouter,
+    clock: Arc<SyntheticClock>,
+    driver: HeadlessPresentationDriver,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+    content_sink: Option<Arc<dyn ContentEventSink>>,
+    pending_close_request: bool,
+    ime_state: Arc<Mutex<HeadlessImeState>>,
+    pen_sequence: u64,
+    pen_device: Arc<PenDeviceDescriptor>,
+}
+
+impl ShellBridge {
+    fn route_input(&mut self, input: RouterInput) {
+        let mut dismiss = None;
+        let sink = self.content_sink.as_ref();
+        self.router.handle(input, |action| {
+            if let Some(slot) = dispatch_content_action(sink, action) {
+                dismiss = Some(slot);
+            }
+        });
+        if let Some(slot) = dismiss {
+            self.close_popup(to_headless_slot(slot), false);
+        }
+    }
+
+    fn publish_layout(&self) {
+        self.shared.layout.store(Arc::new(ShellLayout {
+            logical_size: self.window.logical_size,
+            scale: self.window.scale,
+            refresh_hz: self.clock.refresh_hz(),
+            maximized: self.window.maximized,
+            fullscreen: false,
+            tiled: TiledEdges::default(),
+            capabilities: WindowCapabilities::default(),
+            activated: self.window.activated,
+            configured: self.window.configured,
+        }));
+    }
+
+    fn send_configure(&mut self, serial: u32, resizing: bool, focus_changed: bool, input_ns: u64) {
+        self.publish_layout();
+        let chrome = self.shared.layout.load().window_chrome();
+        if focus_changed {
+            self.ui_tx
+                .send(ShellUiMsg::WindowFocus(self.window.activated));
+        }
+        self.shared
+            .telemetry
+            .newest_ui_input_ns
+            .store(input_ns, Ordering::Release);
+        let _ = self.comp_tx.send(CompMsg::Configure {
+            serial,
+            logical_size: self.window.logical_size,
+            scale: self.window.scale,
+            resizing,
+            input_ns,
+        });
+        self.ui_tx.send(ShellUiMsg::WindowChrome(chrome));
+        self.ui_tx.send(ShellUiMsg::Viewport {
+            logical_size: self.window.logical_size,
+            scale: self.window.scale,
+        });
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+                logical_size: self.window.logical_size,
+                scale: self.window.scale,
+            });
+        }
+    }
+
+    fn request_close(&mut self) {
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::RequestClose);
+        } else {
+            self.pending_close_request = true;
+        }
+    }
+
+    fn close_window(&mut self) {
+        self.close_all_popups(false);
+        self.window.closed = true;
+        self.shared.telemetry.closed.store(true, Ordering::Release);
+    }
+
+    fn set_popup_mapped_flag(&self, slot: HeadlessPopupSlot, mapped: bool) {
+        match slot {
+            HeadlessPopupSlot::Menu => self
+                .shared
+                .telemetry
+                .menu_popup_mapped
+                .store(mapped, Ordering::Release),
+            HeadlessPopupSlot::Tooltip => self
+                .shared
+                .telemetry
+                .tooltip_popup_mapped
+                .store(mapped, Ordering::Release),
+        }
+    }
+
+    fn close_popup(&mut self, slot: HeadlessPopupSlot, notify_ui: bool) {
+        let removed = self.window.close_popup(slot);
+        let rt_slot = to_runtime_slot(slot);
+        self.set_popup_mapped_flag(slot, false);
+        self.router.set_popup_open(rt_slot, false);
+        if let Some(active) = removed {
+            let _ = self.comp_tx.send(CompMsg::PopupClose {
+                slot: rt_slot,
+                generation: active.generation,
+            });
+            if notify_ui {
+                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot: rt_slot });
+            }
+        }
+    }
+
+    fn close_all_popups(&mut self, notify_ui: bool) {
+        for (slot, active) in self.window.close_all_popups() {
+            let rt_slot = to_runtime_slot(slot);
+            self.set_popup_mapped_flag(slot, false);
+            self.router.set_popup_open(rt_slot, false);
+            let _ = self.comp_tx.send(CompMsg::PopupClose {
+                slot: rt_slot,
+                generation: active.generation,
+            });
+            if notify_ui {
+                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot: rt_slot });
+            }
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: ShellCmd) {
+        match cmd {
+            ShellCmd::Minimize | ShellCmd::StartMove | ShellCmd::ShowWindowMenu(_) => {}
+            ShellCmd::Maximize => {
+                let serial = self.window.maximize();
+                let now = self.clock.now_ns();
+                self.send_configure(serial, false, false, now);
+            }
+            ShellCmd::Unmaximize => {
+                let serial = self.window.unmaximize();
+                let now = self.clock.now_ns();
+                self.send_configure(serial, false, false, now);
+            }
+            ShellCmd::ToggleMaximize => {
+                let serial = if self.window.maximized {
+                    self.window.unmaximize()
+                } else {
+                    self.window.maximize()
+                };
+                let now = self.clock.now_ns();
+                self.send_configure(serial, false, false, now);
+            }
+            ShellCmd::SetLogicalSize(size) => {
+                let focus_changed = self.window.apply_configure(
+                    size,
+                    self.window.scale,
+                    self.window.maximized,
+                    self.window.activated,
+                );
+                let now = self.clock.now_ns();
+                self.send_configure(0, false, focus_changed, now);
+            }
+            ShellCmd::OpenPopup(spec) => {
+                let slot = to_headless_slot(spec.slot);
+                let (closed, serial, size) = self.window.open_popup(
+                    slot,
+                    spec.generation,
+                    spec.logical_size,
+                    spec.opened_input_ns,
+                );
+                for (closed_slot, generation) in closed {
+                    let rt_slot = to_runtime_slot(closed_slot);
+                    self.set_popup_mapped_flag(closed_slot, false);
+                    self.router.set_popup_open(rt_slot, false);
+                    let _ = self.comp_tx.send(CompMsg::PopupClose {
+                        slot: rt_slot,
+                        generation,
+                    });
+                }
+                self.router.set_popup_open(spec.slot, true);
+                let _ = self.comp_tx.send(CompMsg::PopupConfigure {
+                    slot: spec.slot,
+                    generation: spec.generation,
+                    serial,
+                    ack: Box::new(HeadlessPopupAckAdapter {
+                        slot,
+                        driver: self.driver.clone(),
+                    }),
+                    logical_size: size,
+                    scale: self.window.scale,
+                    opened_input_ns: spec.opened_input_ns,
+                });
+            }
+            ShellCmd::ClosePopup(slot) => {
+                self.close_popup(to_headless_slot(slot), false);
+            }
+            ShellCmd::SetImeState(ime) => {
+                let state = to_headless_ime_state(&ime);
+                self.window.ime_state = state.clone();
+                *self.ime_state.lock().unwrap() = state;
+            }
+            ShellCmd::RequestClose => {
+                self.request_close();
+            }
+            ShellCmd::CloseWindow => {
+                self.close_window();
+            }
+        }
+    }
+
+    fn handle_event(&mut self, event: HeadlessEvent, now: u64) {
+        let scale = self.window.scale as f32;
+        let time = InputTimestamp::same(now);
+        match event {
+            HeadlessEvent::PointerMove { position_logical } => {
+                self.route_input(RouterInput::PointerMove {
+                    position_logical,
+                    scale,
+                    time,
+                });
+            }
+            HeadlessEvent::PointerButton { button, pressed } => {
+                if pressed
+                    && button == HeadlessMouseButton::Secondary
+                    && self.router.pointer_surface().is_none()
+                {
+                    let mut dismiss = None;
+                    let sink = self.content_sink.as_ref();
+                    if self.router.try_secondary_click(None, now, |action| {
+                        if let Some(slot) = dispatch_content_action(sink, action) {
+                            dismiss = Some(slot);
+                        }
+                    }) {
+                        if let Some(slot) = dismiss {
+                            self.close_popup(to_headless_slot(slot), false);
+                        }
+                        return;
+                    }
+                }
+                self.route_input(RouterInput::PointerButton {
+                    button: to_ctk_button(button),
+                    pressed,
+                    scale,
+                    time,
+                });
+            }
+            HeadlessEvent::PointerLeave => {
+                self.route_input(RouterInput::PointerLeave { time_ns: now });
+            }
+            HeadlessEvent::PopupPointerMove {
+                slot,
+                position_logical,
+            } => {
+                self.route_input(RouterInput::PopupPointerMotion {
+                    slot: to_runtime_slot(slot),
+                    position_logical,
+                });
+            }
+            HeadlessEvent::PopupPointerClick {
+                slot,
+                position_logical,
+            } => {
+                self.route_input(RouterInput::PopupPointerClick {
+                    slot: to_runtime_slot(slot),
+                    position_logical,
+                    time_ns: now,
+                });
+            }
+            HeadlessEvent::PopupConfigure { slot, logical_size } => {
+                let serial = self.window.next_serial();
+                let info = self.window.popup_mut(slot).as_mut().map(|active| {
+                    active.logical_size = [logical_size[0].max(1), logical_size[1].max(1)];
+                    (active.generation, active.logical_size, active.opened_input_ns)
+                });
+                if let Some((generation, sz, opened_input_ns)) = info {
+                    let _ = self.comp_tx.send(CompMsg::PopupConfigure {
+                        slot: to_runtime_slot(slot),
+                        generation,
+                        serial,
+                        ack: Box::new(HeadlessPopupAckAdapter {
+                            slot,
+                            driver: self.driver.clone(),
+                        }),
+                        logical_size: sz,
+                        scale: self.window.scale,
+                        opened_input_ns,
+                    });
+                }
+            }
+            HeadlessEvent::PopupDismiss { slot } => {
+                self.close_popup(slot, true);
+            }
+            HeadlessEvent::Touch {
+                slot,
+                phase,
+                position_logical,
+            } => {
+                self.route_input(RouterInput::Touch {
+                    slot,
+                    surface: None,
+                    phase: to_pointer_phase(phase),
+                    position_logical: Some(position_logical),
+                    scale,
+                    time,
+                });
+            }
+            HeadlessEvent::Pen {
+                phase,
+                position_logical,
+                pressure,
+                tilt_radians,
+                twist_radians,
+                distance,
+                tool,
+            } => {
+                let pen_phase = to_pen_contact_phase(phase);
+                let mut dismiss = None;
+                let sink = self.content_sink.as_ref();
+                let deliver_to_canvas = self.router.route_pen(
+                    self.pen_device.device_id,
+                    pen_phase,
+                    position_logical,
+                    now,
+                    |action| {
+                        if let Some(slot) = dispatch_content_action(sink, action) {
+                            dismiss = Some(slot);
+                        }
+                    },
+                );
+                if let Some(slot) = dismiss {
+                    self.close_popup(to_headless_slot(slot), false);
+                }
+                if deliver_to_canvas {
+                    self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
+                    let sample = PenSample {
+                        device: self.pen_device.clone(),
+                        sequence: self.pen_sequence,
+                        timestamp_ns: now,
+                        phase: pen_phase,
+                        position_physical: [position_logical[0] * scale, position_logical[1] * scale],
+                        pressure,
+                        tilt_radians,
+                        twist_radians,
+                        distance,
+                        tool: to_pen_tool(tool),
+                        has_tilt: false,
+                        has_rotation: false,
+                        buttons: Vec::new(),
+                    };
+                    if let Some(sink) = &self.content_sink {
+                        sink.on_content_event(RoutedContentEvent::Pen(sample));
+                    }
+                }
+            }
+            HeadlessEvent::PenLeave => {
+                let sink = self.content_sink.as_ref();
+                self.router
+                    .pen_leave(self.pen_device.device_id, now, |action| {
+                        let _ = dispatch_content_action(sink, action);
+                    });
+            }
+            HeadlessEvent::Scroll {
+                position_logical,
+                delta_logical,
+            } => {
+                self.route_input(RouterInput::Scroll {
+                    position_logical: Some(position_logical),
+                    delta_logical,
+                    time_ns: now,
+                });
+            }
+            HeadlessEvent::Pinch {
+                phase,
+                origin_logical,
+                delta_logical,
+                scale: gesture_scale,
+                rotation,
+            } => {
+                self.route_input(RouterInput::Pinch {
+                    phase: to_gesture_phase(phase),
+                    origin_logical: Some(origin_logical),
+                    delta_logical,
+                    scale_factor: scale,
+                    gesture_scale: Some(gesture_scale),
+                    rotation_radians: rotation,
+                });
+            }
+            HeadlessEvent::Key { key } => {
+                self.route_input(RouterInput::Key {
+                    key: to_widget_key(key),
+                    time_ns: now,
+                });
+            }
+            HeadlessEvent::Ime { ime } => {
+                self.route_input(RouterInput::Ime {
+                    ime: to_widget_ime(ime),
+                    time_ns: now,
+                });
+            }
+            HeadlessEvent::WindowConfigure {
+                logical_size,
+                scale,
+                resizing,
+                maximized,
+                activated,
+            } => {
+                let focus_changed =
+                    self.window
+                        .apply_configure(logical_size, scale, maximized, activated);
+                let serial = self.window.next_serial();
+                self.send_configure(serial, resizing, focus_changed, now);
+            }
+            HeadlessEvent::WindowFocus(focused) => {
+                if self.window.activated != focused {
+                    self.window.activated = focused;
+                    self.publish_layout();
+                    self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
+                }
+            }
+            HeadlessEvent::CloseWindow => {
+                self.request_close();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_headless_shell(
+    config: HeadlessWindowConfig,
+    clock: Arc<SyntheticClock>,
+    driver: HeadlessPresentationDriver,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+    ime_state: Arc<Mutex<HeadlessImeState>>,
+    content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
+    rx: mpsc::Receiver<ShellMessage>,
+) {
+    let pen_device = Arc::new(PenDeviceDescriptor {
+        device_id: 2,
+        vendor_hex: None,
+        product_hex: None,
+        name: "Headless Pen".into(),
+        hardware_serial: 0,
+        hardware_id_wacom: 0,
+        indirect_pointer: false,
+    });
+    let Ok(sink) = content_bind_rx.recv() else {
+        return;
+    };
+    let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
+    let mut bridge = ShellBridge {
+        window: HeadlessWindowState::new(&config),
+        router,
+        clock,
+        driver,
+        shared,
+        comp_tx,
+        ui_tx,
+        content_sink: Some(sink),
+        pending_close_request: false,
+        ime_state,
+        pen_sequence: 0,
+        pen_device,
+    };
+
+    let focus_changed = bridge.window.apply_configure(
+        bridge.window.logical_size,
+        bridge.window.scale,
+        false,
+        true,
+    );
+    let serial = bridge.window.next_serial();
+    let initial_now = bridge.clock.now_ns();
+    bridge.send_configure(serial, false, focus_changed, initial_now);
+
+    while !bridge.window.closed {
+        match rx.recv() {
+            Ok(ShellMessage::Cmd(cmd)) => bridge.handle_cmd(cmd),
+            Ok(ShellMessage::Event {
+                event,
+                timestamp_ns,
+            }) => bridge.handle_event(event, timestamp_ns),
+            Ok(ShellMessage::Sync(reply)) => {
+                let _ = reply.send(());
+            }
+            Ok(ShellMessage::Stop) | Err(_) => break,
+        }
+    }
+    bridge.close_all_popups(false);
+}

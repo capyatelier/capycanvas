@@ -1,0 +1,16 @@
+[package]
+name = "ctk-headless"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ctk-scene = { path = "../ctk-scene" }
+ctk = { path = "../ctk" }
+ctk-runtime = { path = "../ctk-runtime" }
+accesskit = "0.25"
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"

@@ -92,6 +92,10 @@ def step_metrics(step, frames, memory, first_use, shown_evidence="presented"):
             add("first_use_pen_down_ms", "median", [value for value in downs[:1] if value is not None], "completed")
             downs = downs[1:]
         add("pen_down_ms", "median", [value for value in downs if value is not None], "completed")
+        input_latencies = [(row["complete_ns"] - row["input_ns"]) / 1e6 for row in done
+                           if row["complete_ns"] >= row["input_ns"]]
+        add("input_to_present_p50_ms", "median", input_latencies, shown_evidence)
+        add("input_to_present_p99_ms", "p99", input_latencies, shown_evidence)
     ends = [contact["up_ns"] for contact in contacts] or [window["end_ns"] for window in windows]
     if step.get("settled_ns") and ends:
         add("catch_up_ms", "median", [(step["settled_ns"] - max(ends)) / 1e6], "completed")
@@ -150,6 +154,8 @@ def rule(step_id, name, base, few, rate, period):
         return False, budget, budget, period
     if metric.endswith("pen_down_ms"):
         return False, budget, budget, max(.1 * base, period)
+    if metric in ("input_to_present_p50_ms", "input_to_present_p99_ms"):
+        return False, None, None, max(.1 * base, period)
     if one_shot(step_id, name):
         return False, None, None, max(.2 * base, 200) if few else .1 * base
     if metric in ("latency_ms", "catch_up_ms", "settle_ms"):

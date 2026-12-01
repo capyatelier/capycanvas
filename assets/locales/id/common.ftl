@@ -716,3 +716,8 @@ native-color-stroke-recording-compression-failed = Rekaman gagal dikompresi
 native-color-stroke-recording-save-failed = Rekaman goresan tidak dapat disimpan.
 
 native-color-save-stroke-recording = Simpan rekaman goresan
+
+
+common-window-minimize = Perkecil
+common-window-maximize = Perbesar
+common-window-restore = Pulihkan

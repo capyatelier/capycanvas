@@ -1,0 +1,350 @@
+use std::num::NonZeroUsize;
+
+use ctk_scene::Rect;
+use parley::{
+    Alignment, FontContext, FontFamily, FontFamilyName, GenericFamily, LayoutContext, PlainEditor,
+    StyleProperty,
+};
+
+pub const KEYSYM_BACKSPACE: u32 = 0xff08;
+pub const KEYSYM_RETURN: u32 = 0xff0d;
+pub const KEYSYM_ESCAPE: u32 = 0xff1b;
+pub const KEYSYM_HOME: u32 = 0xff50;
+pub const KEYSYM_LEFT: u32 = 0xff51;
+pub const KEYSYM_RIGHT: u32 = 0xff53;
+pub const KEYSYM_END: u32 = 0xff57;
+pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
+pub const KEYSYM_DELETE: u32 = 0xffff;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyModifiers {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub logo: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPress {
+    pub keysym: u32,
+    pub utf8: String,
+    pub modifiers: KeyModifiers,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImeEvent {
+    pub delete_before: u32,
+    pub delete_after: u32,
+    pub commit: Option<String>,
+    pub preedit: Option<String>,
+    pub preedit_cursor: Option<(i32, i32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImeCursorState {
+    pub enabled: bool,
+    pub cursor_rect: Rect,
+    pub surrounding_text: String,
+    pub cursor_byte: u32,
+    pub anchor_byte: u32,
+    pub composing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineEditResult {
+    Continue,
+    Commit(String),
+    Cancel,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InlineEditorGeometry {
+    pub display_text: String,
+    pub selection_rects: Vec<Rect>,
+    pub caret_rect: Option<Rect>,
+    pub preedit_underline: Option<Rect>,
+    pub is_composing: bool,
+}
+
+pub struct InlineTextEditor {
+    pub layer_id: u64,
+    pub original: String,
+    pub box_rect: Rect,
+    scale: f32,
+    editor: PlainEditor<[f32; 4]>,
+    font_cx: FontContext,
+    layout_cx: LayoutContext<[f32; 4]>,
+}
+
+impl InlineTextEditor {
+    pub fn new(layer_id: u64, initial_text: &str, font_size: f32, scale: f32) -> Self {
+        let scale = scale.max(0.5);
+        let mut editor = PlainEditor::new(font_size);
+        editor.set_scale(scale);
+        editor.set_alignment(Alignment::Start);
+        editor.edit_styles().insert(StyleProperty::FontFamily(
+            FontFamily::List(std::borrow::Cow::Borrowed(&[
+                FontFamilyName::Generic(GenericFamily::SansSerif),
+                FontFamilyName::Generic(GenericFamily::Emoji),
+            ])),
+        ));
+        editor.set_text(initial_text);
+        let mut font_cx = FontContext::new();
+        let mut layout_cx = LayoutContext::new();
+        {
+            let mut drv = editor.driver(&mut font_cx, &mut layout_cx);
+            drv.refresh_layout();
+            drv.select_all();
+        }
+        Self {
+            layer_id,
+            original: initial_text.to_owned(),
+            box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
+            scale,
+            editor,
+            font_cx,
+            layout_cx,
+        }
+    }
+
+    pub fn set_box_rect(&mut self, rect: Rect, scale: f32) {
+        let scale = scale.max(0.5);
+        self.box_rect = rect;
+        if (self.scale - scale).abs() > 1e-3 {
+            self.scale = scale;
+            self.editor.set_scale(scale);
+        }
+        self.editor.set_width(None);
+        self.editor
+            .driver(&mut self.font_cx, &mut self.layout_cx)
+            .refresh_layout();
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.editor.is_composing()
+    }
+
+    pub fn display_text(&self) -> String {
+        self.editor.raw_text().to_owned()
+    }
+
+    pub fn committed_text(&self) -> String {
+        self.editor.text().to_string()
+    }
+
+    pub fn preedit_text(&self) -> Option<&str> {
+        let range = self.editor.raw_compose().as_ref()?;
+        self.editor.raw_text().get(range.clone())
+    }
+
+    pub fn handle_key(&mut self, key: &KeyPress) -> InlineEditResult {
+        match key.keysym {
+            KEYSYM_RETURN | KEYSYM_KP_ENTER => {
+                if self.editor.is_composing() {
+                    return InlineEditResult::Continue;
+                }
+                return InlineEditResult::Commit(self.committed_text());
+            }
+            KEYSYM_ESCAPE => {
+                if self.editor.is_composing() {
+                    self.editor
+                        .driver(&mut self.font_cx, &mut self.layout_cx)
+                        .clear_compose();
+                    return InlineEditResult::Continue;
+                }
+                return InlineEditResult::Cancel;
+            }
+            KEYSYM_BACKSPACE => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.ctrl {
+                    drv.backdelete_word();
+                } else {
+                    drv.backdelete();
+                }
+            }
+            KEYSYM_DELETE => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.ctrl {
+                    drv.delete_word();
+                } else {
+                    drv.delete();
+                }
+            }
+            KEYSYM_LEFT => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.shift {
+                    drv.select_left();
+                } else {
+                    drv.move_left();
+                }
+            }
+            KEYSYM_RIGHT => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.shift {
+                    drv.select_right();
+                } else {
+                    drv.move_right();
+                }
+            }
+            KEYSYM_HOME => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.shift {
+                    drv.select_to_text_start();
+                } else {
+                    drv.move_to_text_start();
+                }
+            }
+            KEYSYM_END => {
+                let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+                if key.modifiers.shift {
+                    drv.select_to_text_end();
+                } else {
+                    drv.move_to_text_end();
+                }
+            }
+            _ => {
+                if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo {
+                    if matches!(key.keysym, 0x0061 | 0x0041) {
+                        self.editor
+                            .driver(&mut self.font_cx, &mut self.layout_cx)
+                            .select_all();
+                    }
+                } else if !key.modifiers.ctrl
+                    && !key.modifiers.alt
+                    && !key.modifiers.logo
+                    && !key.utf8.is_empty()
+                    && !key.utf8.chars().all(char::is_control)
+                {
+                    let filtered: String = key
+                        .utf8
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if !filtered.is_empty() {
+                        self.editor
+                            .driver(&mut self.font_cx, &mut self.layout_cx)
+                            .insert_or_replace_selection(&filtered);
+                    }
+                }
+            }
+        }
+        InlineEditResult::Continue
+    }
+
+    pub fn apply_ime(&mut self, ime: &ImeEvent) {
+        let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+        drv.clear_compose();
+        if let Some(before) = NonZeroUsize::new(ime.delete_before as usize) {
+            drv.delete_bytes_before_selection(before);
+        }
+        if let Some(after) = NonZeroUsize::new(ime.delete_after as usize) {
+            drv.delete_bytes_after_selection(after);
+        }
+        if let Some(commit) = &ime.commit {
+            if !commit.is_empty() {
+                drv.insert_or_replace_selection(commit);
+            }
+        }
+        if let Some(preedit) = &ime.preedit {
+            if !preedit.is_empty() {
+                let cursor = ime.preedit_cursor.and_then(|(b, e)| {
+                    if b < 0 || e < 0 {
+                        None
+                    } else {
+                        let start = floor_char_boundary(preedit, (b as usize).min(preedit.len()));
+                        let end = floor_char_boundary(preedit, (e as usize).min(preedit.len()));
+                        Some((start.min(end), start.max(end)))
+                    }
+                });
+                drv.set_compose(preedit, cursor);
+            }
+        }
+        drv.refresh_layout();
+    }
+
+    pub fn set_text_and_select_end(&mut self, text: &str) {
+        self.editor.set_text(text);
+        let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
+        drv.refresh_layout();
+        drv.move_to_text_end();
+    }
+
+    pub fn ime_state(&mut self) -> ImeCursorState {
+        self.editor
+            .driver(&mut self.font_cx, &mut self.layout_cx)
+            .refresh_layout();
+        let inv_scale = 1.0 / self.scale.max(0.5);
+        let area = self.editor.ime_cursor_area();
+        let x0 = (area.x0 as f32 * inv_scale).clamp(0.0, self.box_rect.width.max(1.0));
+        let x1 = (area.x1 as f32 * inv_scale).clamp(x0, self.box_rect.width.max(1.0));
+        let y0 = (area.y0 as f32 * inv_scale).clamp(0.0, self.box_rect.height.max(1.0));
+        let y1 = (area.y1 as f32 * inv_scale).clamp(y0, self.box_rect.height.max(1.0));
+        let rect = Rect::new(
+            self.box_rect.x + x0,
+            self.box_rect.y + y0,
+            (x1 - x0).max(2.0),
+            (y1 - y0).max(self.box_rect.height.min(18.0)).max(2.0),
+        );
+        let sel = self.editor.raw_selection();
+        let committed = self.committed_text();
+        let max_b = committed.len();
+        let cursor_byte = sel.focus().index().min(max_b) as u32;
+        let anchor_byte = sel.anchor().index().min(max_b) as u32;
+        ImeCursorState {
+            enabled: true,
+            cursor_rect: rect,
+            surrounding_text: committed,
+            cursor_byte,
+            anchor_byte,
+            composing: self.editor.is_composing(),
+        }
+    }
+
+    pub fn paint_geometry(&mut self) -> InlineEditorGeometry {
+        self.editor
+            .driver(&mut self.font_cx, &mut self.layout_cx)
+            .refresh_layout();
+        let inv_scale = 1.0 / self.scale.max(0.5);
+        let max_w = (self.box_rect.width - 8.0).max(4.0);
+        let box_h = self.box_rect.height.max(14.0);
+        let selection_rects: Vec<Rect> = self
+            .editor
+            .selection_geometry()
+            .into_iter()
+            .filter_map(|(bb, _)| {
+                let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
+                let w = ((bb.x1 - bb.x0) as f32 * inv_scale).clamp(0.0, max_w - x);
+                let y = (bb.y0 as f32 * inv_scale).clamp(0.0, box_h);
+                let h = ((bb.y1 - bb.y0) as f32 * inv_scale).clamp(10.0, box_h - y);
+                (w > 0.5).then_some(Rect::new(x, y, w, h))
+            })
+            .collect();
+        let caret_rect = self.editor.cursor_geometry(1.5 * self.scale).map(|bb| {
+            let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
+            let y = (bb.y0 as f32 * inv_scale).clamp(0.0, (box_h - 10.0).max(0.0));
+            let h = ((bb.y1 - bb.y0) as f32 * inv_scale).clamp(12.0, box_h);
+            Rect::new(x, y, 1.5, h)
+        });
+        let preedit_underline = self.editor.raw_compose().as_ref().map(|_| {
+            let bb = self.editor.ime_cursor_area();
+            let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
+            let x1 = (bb.x1 as f32 * inv_scale).clamp(x + 4.0, max_w.max(x + 4.0));
+            Rect::new(x, (box_h - 3.0).max(2.0), (x1 - x).max(8.0), 1.5)
+        });
+        InlineEditorGeometry {
+            display_text: self.display_text(),
+            selection_rects,
+            caret_rect,
+            preedit_underline,
+            is_composing: self.editor.is_composing(),
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}

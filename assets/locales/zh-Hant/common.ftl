@@ -457,3 +457,8 @@ native-color-stroke-recording-compression-failed = 錄製壓縮失敗
 native-color-stroke-recording-save-failed = 無法儲存筆畫錄製檔。
 
 native-color-save-stroke-recording = 儲存筆畫錄製
+
+
+common-window-minimize = 最小化
+common-window-maximize = 最大化
+common-window-restore = 還原

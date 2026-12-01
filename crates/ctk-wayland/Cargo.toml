@@ -1,0 +1,21 @@
+[package]
+name = "ctk-wayland"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ctk-scene = { path = "../ctk-scene" }
+ctk = { path = "../ctk" }
+ctk-runtime = { path = "../ctk-runtime" }
+wgpu.workspace = true
+libc = "0.2"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+raw-window-handle = "0.6"
+accesskit = "0.25"
+accesskit_unix = "0.24"
+xkbcommon = { version = "0.8", features = ["wayland"] }

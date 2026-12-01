@@ -102,7 +102,7 @@ An accepted ready raster replacement updates any queued history restore for its
 target. Pending raster operations retain the earlier revision they need to replay.
 
 Android, Apple and Windows use `NativeHost`, in `layer-host`, to share session and
-renderer integration. GTK and web integrate `UiSession` directly. The host layer
+renderer integration. GTK and web integrate `UiSession` directly. On Linux, `layer-canvas-host` and `layer-linux-common` share the Wayland canvas render thread and platform services between GTK (`layer-linux`) and the GPU UI client (`layer-linux-gpu`), which layers Capy's workspace (`layer-ui-app`, `layer-ui-owner`) on the reusable `ctk-*` UI toolkit (`ctk-scene`, `ctk-render`, `ctk`, `ctk-runtime`, `ctk-wayland`, `ctk-headless`). The host layer
 is not another document model and does not own native surfaces or widgets.
 The shared native GPU factory keeps renderers on the heap during construction
 and transfer to their owning sessions, leaving room on native thread stacks.

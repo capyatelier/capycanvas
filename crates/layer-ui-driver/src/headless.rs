@@ -1,0 +1,820 @@
+use crate::protocol::{DriverInput, InputDriver, PenInputPhase};
+use ctk_headless::{
+    HeadlessAccessibilityHandle, HeadlessEmbeddedHost, HeadlessEvent, HeadlessPresentationDriver,
+    HeadlessRuntimePlatform, HeadlessShellController, HeadlessWindowConfig,
+    ImeEvent as HeadlessImeEvent, ImeState as HeadlessImeState, InputPhase, KEYSYM_ESCAPE,
+    KEYSYM_RETURN, KeyEvent, KeyModifiers, MouseButton, PenPhase as HeadlessPenPhase, PenTool,
+    PopupSlot as HeadlessPopupSlot, PresentationMode, SyntheticClock,
+};
+use layer_canvas_host::display_color::ViewColor;
+use layer_canvas_host::frame_clock::FrameClock;
+use layer_canvas_host::pacing::StrokeTarget;
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
+use layer_color::screen::ScreenColor;
+use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
+use layer_ui_owner::{
+    CanvasHostInit, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
+};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct HeadlessAppConfig {
+    pub window: HeadlessWindowConfig,
+    pub workspaces_dir: Option<PathBuf>,
+    pub screen: Option<ScreenInfo>,
+}
+
+impl Default for HeadlessAppConfig {
+    fn default() -> Self {
+        let mut window = HeadlessWindowConfig::default();
+        window.app_id = "art.capycanvas.Headless".into();
+        Self {
+            window,
+            workspaces_dir: None,
+            screen: Some(ScreenInfo {
+                extent: [1600, 1000],
+                ppi: Some(96),
+            }),
+        }
+    }
+}
+
+impl HeadlessAppConfig {
+    pub fn with_initial_size(mut self, size: [u32; 2]) -> Self {
+        self.window = self.window.with_initial_size(size);
+        self
+    }
+
+    pub fn with_maximized_size(mut self, size: [u32; 2]) -> Self {
+        self.window = self.window.with_maximized_size(size);
+        self
+    }
+
+    pub fn with_scale(mut self, scale: f64) -> Self {
+        self.window = self.window.with_scale(scale);
+        self
+    }
+
+    pub fn with_refresh_hz(mut self, refresh_hz: f64) -> Self {
+        self.window = self.window.with_refresh_hz(refresh_hz);
+        self
+    }
+
+    pub fn with_presentation_mode(mut self, mode: PresentationMode) -> Self {
+        self.window = self.window.with_presentation_mode(mode);
+        self
+    }
+
+    pub fn with_workspaces_dir(mut self, dir: PathBuf) -> Self {
+        self.workspaces_dir = Some(dir);
+        self
+    }
+}
+
+struct HeadlessCanvasShared {
+    driver: HeadlessPresentationDriver,
+    presents: AtomicU64,
+    last_extent: Mutex<[u32; 2]>,
+}
+
+#[derive(Clone)]
+pub struct HeadlessCanvasHandle {
+    shared: Arc<HeadlessCanvasShared>,
+}
+
+impl HeadlessCanvasHandle {
+    pub fn presents(&self) -> u64 {
+        self.shared.presents.load(Ordering::Acquire)
+    }
+
+    pub fn last_extent(&self) -> [u32; 2] {
+        *self.shared.last_extent.lock().unwrap()
+    }
+}
+
+struct HeadlessCanvasParent {
+    shared: Arc<HeadlessCanvasShared>,
+}
+
+impl HeadlessCanvasParent {
+    fn new(driver: HeadlessPresentationDriver) -> (Arc<Self>, HeadlessCanvasHandle) {
+        let shared = Arc::new(HeadlessCanvasShared {
+            driver,
+            presents: AtomicU64::new(0),
+            last_extent: Mutex::new([0, 0]),
+        });
+        (
+            Arc::new(Self {
+                shared: shared.clone(),
+            }),
+            HeadlessCanvasHandle { shared },
+        )
+    }
+}
+
+impl CanvasParent for HeadlessCanvasParent {
+    fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+        Ok(Box::new(HeadlessCanvasSurface {
+            shared: self.shared.clone(),
+            frame_clock: clock,
+            last_geometry: None,
+            initial_commit_requested: AtomicBool::new(false),
+            initial_applied: false,
+            pending_launch: Mutex::new(VecDeque::new()),
+            pending_feedback: VecDeque::new(),
+            presented: Vec::new(),
+            camera_feedback: Vec::new(),
+            seen_vblank_epoch: self.shared.driver.vblank_epoch(),
+        }))
+    }
+}
+
+struct PendingCanvasFeedback {
+    id: u64,
+    camera: Option<([f32; 6], u64, u64, Option<usize>)>,
+}
+
+struct HeadlessCanvasSurface {
+    shared: Arc<HeadlessCanvasShared>,
+    frame_clock: Arc<FrameClock>,
+    last_geometry: Option<Geometry>,
+    initial_commit_requested: AtomicBool,
+    initial_applied: bool,
+    pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
+    pending_feedback: VecDeque<PendingCanvasFeedback>,
+    presented: Vec<[u64; 4]>,
+    camera_feedback: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>,
+    seen_vblank_epoch: u64,
+}
+
+impl HeadlessCanvasSurface {
+    fn complete_commit(&mut self) {
+        if self.initial_commit_requested.swap(false, Ordering::AcqRel) {
+            self.initial_applied = true;
+        }
+        let mut launch = self.pending_launch.lock().unwrap();
+        while let Some(completion) = launch.pop_front() {
+            completion.parent_committed();
+        }
+    }
+
+    fn complete_feedback(&mut self) {
+        let period = self.shared.driver.clock().period_ns();
+        let present_ns = self.shared.driver.clock().now_ns();
+        while let Some(entry) = self.pending_feedback.pop_front() {
+            self.frame_clock.observe(present_ns, period);
+            self.presented.push([entry.id, present_ns, period, 1]);
+            if let Some((matrix, rev, chrome_rev, queued)) = entry.camera {
+                self.camera_feedback
+                    .push((entry.id, matrix, rev, chrome_rev, queued));
+            }
+        }
+    }
+}
+
+impl CanvasSurface for HeadlessCanvasSurface {
+    fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
+        Some(self.shared.driver.format())
+    }
+
+    fn on_offscreen_present(&mut self, extent: [u32; 2]) {
+        *self.shared.last_extent.lock().unwrap() = extent;
+        self.shared.presents.fetch_add(1, Ordering::AcqRel);
+        self.complete_commit();
+        if self.shared.driver.mode() == PresentationMode::Auto {
+            self.complete_feedback();
+        }
+    }
+
+    fn compositor_gpu(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn target(&self) -> wgpu::SurfaceTargetUnsafe {
+        unreachable!("headless canvas surface renders offscreen")
+    }
+
+    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
+        Ok(None)
+    }
+
+    fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn describe_sdr(&mut self) -> Result<ViewColor, String> {
+        Ok(ViewColor::Srgb)
+    }
+
+    fn dispatch(&mut self) -> Result<(), String> {
+        let epoch = self.shared.driver.vblank_epoch();
+        if epoch != self.seen_vblank_epoch {
+            self.seen_vblank_epoch = epoch;
+            self.complete_commit();
+            self.complete_feedback();
+        }
+        Ok(())
+    }
+
+    fn take_initial_commit(&mut self) -> bool {
+        std::mem::take(&mut self.initial_applied)
+    }
+
+    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn screen_color(&self) -> (u64, ScreenColor) {
+        (1, ScreenColor::default())
+    }
+
+    fn take_presented(&mut self) -> Vec<[u64; 4]> {
+        std::mem::take(&mut self.presented)
+    }
+
+    fn take_camera_feedback(&mut self) -> Vec<(u64, [f32; 6], u64, u64, Option<usize>)> {
+        std::mem::take(&mut self.camera_feedback)
+    }
+
+    fn feedback_pending(&self) -> bool {
+        !self.pending_feedback.is_empty()
+    }
+
+    fn watching_display(&self) -> bool {
+        false
+    }
+
+    fn observe_draw_work(&self, elapsed_ns: u64) {
+        self.frame_clock.observe_draw_work(elapsed_ns);
+    }
+
+    fn set_clock(&mut self, clock: Arc<FrameClock>) {
+        self.frame_clock = clock;
+    }
+
+    fn has_viewport(&self) -> bool {
+        true
+    }
+
+    fn geometry(&mut self, geometry: Geometry) -> bool {
+        let changed = self.last_geometry != Some(geometry);
+        self.last_geometry = Some(geometry);
+        changed
+    }
+
+    fn initial_commit(&self) {
+        self.initial_commit_requested.store(true, Ordering::Release);
+    }
+
+    fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
+        self.pending_launch.lock().unwrap().push_back(completion);
+    }
+
+    fn feedback(&mut self, id: u64, _stroke: Option<StrokeTarget>) {
+        self.pending_feedback
+            .push_back(PendingCanvasFeedback { id, camera: None });
+    }
+
+    fn feedback_camera(
+        &mut self,
+        id: u64,
+        _stroke: Option<StrokeTarget>,
+        matrix: [f32; 6],
+        revision: u64,
+        chrome_revision: u64,
+        queued_frames_at_chrome_admission: Option<usize>,
+    ) {
+        self.pending_feedback.push_back(PendingCanvasFeedback {
+            id,
+            camera: Some((
+                matrix,
+                revision,
+                chrome_revision,
+                queued_frames_at_chrome_admission,
+            )),
+        });
+    }
+
+    fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: i32) {}
+}
+
+struct HeadlessHostServices {
+    workspaces_dir: Option<PathBuf>,
+}
+
+impl HostServices for HeadlessHostServices {
+    fn workspaces_dir(&self) -> Option<PathBuf> {
+        self.workspaces_dir.clone()
+    }
+
+    fn import_photo(
+        &self,
+        path: &Path,
+        _policy: layer_ui::PhotoOpenPolicy,
+        _localization: &layer_ui::Localizer,
+    ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
+        Err(format!(
+            "headless host services does not run external photo decoder for {}",
+            path.display()
+        ))
+    }
+}
+
+pub struct HeadlessController {
+    shell: HeadlessShellController,
+    canvas: HeadlessCanvasHandle,
+}
+
+impl HeadlessController {
+    pub fn clock(&self) -> &Arc<SyntheticClock> {
+        self.shell.clock()
+    }
+
+    pub fn presentation(&self) -> &HeadlessPresentationDriver {
+        self.shell.presentation()
+    }
+
+    pub fn canvas(&self) -> &HeadlessCanvasHandle {
+        &self.canvas
+    }
+
+    pub fn accessibility(&self) -> &HeadlessAccessibilityHandle {
+        self.shell.accessibility()
+    }
+
+    pub fn ime_state(&self) -> HeadlessImeState {
+        self.shell.ime_state()
+    }
+
+    pub fn inject(&self, event: HeadlessEvent) -> u64 {
+        self.shell.inject(event)
+    }
+
+    pub fn sync_shell(&self) {
+        self.shell.sync_shell();
+    }
+
+    pub fn wake_wakers(&self) {
+        self.shell.wake_wakers();
+    }
+
+    pub fn tick_vblank(&self) -> u64 {
+        self.shell.tick_vblank()
+    }
+}
+
+pub struct HeadlessInputDriver {
+    controller: HeadlessController,
+    last_pointer: [f32; 2],
+}
+
+impl HeadlessInputDriver {
+    pub fn new(controller: HeadlessController) -> Self {
+        Self {
+            controller,
+            last_pointer: [0.0, 0.0],
+        }
+    }
+
+    pub fn controller(&self) -> &HeadlessController {
+        &self.controller
+    }
+}
+
+impl InputDriver for HeadlessInputDriver {
+    fn perform(&mut self, events: &[DriverInput]) -> Vec<u64> {
+        let mut timestamps = Vec::new();
+        for event in events {
+            match event {
+                DriverInput::PointerMove { point } => {
+                    let pos = [point[0] as f32, point[1] as f32];
+                    self.last_pointer = pos;
+                    timestamps.push(self.controller.inject(HeadlessEvent::PointerMove {
+                        position_logical: pos,
+                    }));
+                }
+                DriverInput::PointerButton { down } => {
+                    timestamps.push(self.controller.inject(HeadlessEvent::PointerButton {
+                        button: MouseButton::Primary,
+                        pressed: *down,
+                    }));
+                }
+                DriverInput::Touch { phase, slot, point } => {
+                    let pos = point
+                        .map(|p| [p[0] as f32, p[1] as f32])
+                        .unwrap_or([f32::NAN, f32::NAN]);
+                    let headless_phase = match phase {
+                        ContactPhase::Down => InputPhase::Down,
+                        ContactPhase::Move => InputPhase::Move,
+                        ContactPhase::Up => InputPhase::Up,
+                        ContactPhase::Cancel => InputPhase::Cancel,
+                    };
+                    timestamps.push(self.controller.inject(HeadlessEvent::Touch {
+                        slot: slot.unwrap_or(0),
+                        phase: headless_phase,
+                        position_logical: pos,
+                    }));
+                }
+                DriverInput::Pen {
+                    phase,
+                    point,
+                    pressure,
+                } => {
+                    let stamp = if *phase == PenInputPhase::Leave {
+                        self.controller.inject(HeadlessEvent::PenLeave)
+                    } else {
+                        let pen_phase = match phase {
+                            PenInputPhase::Down => HeadlessPenPhase::Down,
+                            PenInputPhase::Move => HeadlessPenPhase::Move,
+                            PenInputPhase::Up => HeadlessPenPhase::Up,
+                            PenInputPhase::Leave => unreachable!(),
+                        };
+                        let pos = point
+                            .map(|p| [p[0] as f32, p[1] as f32])
+                            .unwrap_or(self.last_pointer);
+                        self.controller.inject(HeadlessEvent::Pen {
+                            phase: pen_phase,
+                            position_logical: pos,
+                            pressure: pressure.unwrap_or(1.0) as f32,
+                            tilt_radians: [0.0, 0.0],
+                            twist_radians: 0.0,
+                            distance: 0.0,
+                            tool: PenTool::Pen,
+                        })
+                    };
+                    timestamps.push(stamp);
+                }
+                DriverInput::Wheel { delta } => {
+                    timestamps.push(self.controller.inject(HeadlessEvent::Scroll {
+                        position_logical: self.last_pointer,
+                        delta_logical: [delta[0] as f32 * 24.0, delta[1] as f32 * 24.0],
+                    }));
+                }
+                DriverInput::Key { keysym, down } => {
+                    if *down {
+                        timestamps.push(self.controller.inject(HeadlessEvent::Key {
+                            key: KeyEvent {
+                                keysym: *keysym,
+                                utf8: if *keysym == KEYSYM_RETURN {
+                                    "\r".into()
+                                } else {
+                                    String::new()
+                                },
+                                modifiers: KeyModifiers::default(),
+                            },
+                        }));
+                    }
+                }
+                DriverInput::WaitMs { ms } => {
+                    self.controller.clock().advance_ms(*ms);
+                }
+                DriverInput::Capture { .. } => {}
+            }
+        }
+        self.controller.sync_shell();
+        timestamps
+    }
+}
+
+pub struct HeadlessApp {
+    app: GpuApp,
+    controller: HeadlessController,
+}
+
+impl HeadlessApp {
+    pub fn launch(config: HeadlessAppConfig) -> Result<Self, String> {
+        let app_id = config.window.app_id.clone();
+        let initial_size = config.window.initial_size;
+        let screen = Some(config.screen.unwrap_or(ScreenInfo {
+            extent: initial_size,
+            ppi: Some(96),
+        }));
+        let services: Arc<dyn HostServices> = Arc::new(HeadlessHostServices {
+            workspaces_dir: config.workspaces_dir,
+        });
+        let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
+        let canvas_slot = Arc::new(Mutex::new(None));
+        let canvas_slot_init = canvas_slot.clone();
+        let app = GpuApp::launch_with_platform(
+            &app_id,
+            initial_size,
+            services,
+            platform,
+            move |embedded: HeadlessEmbeddedHost| {
+                let (parent, handle) = HeadlessCanvasParent::new(embedded.driver);
+                *canvas_slot_init.lock().unwrap() = Some(handle);
+                Ok(CanvasHostInit {
+                    parent,
+                    surface_lease: Arc::new(()),
+                    screen,
+                    pen_info_fn: Arc::new(headless_pen_device_info),
+                })
+            },
+        )?;
+        let shell = controller_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "headless shell did not publish controller".to_string())?;
+        let canvas = canvas_slot
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "headless canvas handle not initialized".to_string())?;
+        Ok(Self {
+            app,
+            controller: HeadlessController { shell, canvas },
+        })
+    }
+
+    pub fn launch_default() -> Result<Self, String> {
+        Self::launch(HeadlessAppConfig::default())
+    }
+
+    pub fn app(&self) -> &GpuApp {
+        &self.app
+    }
+
+    pub fn controller(&self) -> &HeadlessController {
+        &self.controller
+    }
+
+    pub fn clock(&self) -> &Arc<SyntheticClock> {
+        self.controller.clock()
+    }
+
+    pub fn presentation(&self) -> &HeadlessPresentationDriver {
+        self.controller.presentation()
+    }
+
+    pub fn canvas(&self) -> &HeadlessCanvasHandle {
+        self.controller.canvas()
+    }
+
+    pub fn accessibility(&self) -> &HeadlessAccessibilityHandle {
+        self.controller.accessibility()
+    }
+
+    pub fn ime_state(&self) -> HeadlessImeState {
+        self.controller.ime_state()
+    }
+
+    pub fn advance_ns(&self, delta_ns: u64) -> u64 {
+        let next = self.controller.clock().advance_ns(delta_ns);
+        self.controller.wake_wakers();
+        next
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
+        let next = self.controller.clock().advance_ms(delta_ms);
+        self.controller.wake_wakers();
+        next
+    }
+
+    pub fn advance_frame(&self) -> u64 {
+        let next = self.controller.clock().advance_frame();
+        self.controller.wake_wakers();
+        next
+    }
+
+    pub fn tick_vblank(&self) -> u64 {
+        self.controller.tick_vblank()
+    }
+
+    pub fn inject(&self, event: HeadlessEvent) -> u64 {
+        self.controller.inject(event)
+    }
+
+    pub fn sync_shell(&self) {
+        self.controller.sync_shell();
+    }
+
+    pub fn pointer_move(&self, position_logical: [f32; 2]) {
+        self.inject(HeadlessEvent::PointerMove { position_logical });
+    }
+
+    pub fn pointer_press(&self, button: MouseButton, position_logical: [f32; 2]) {
+        self.pointer_move(position_logical);
+        self.inject(HeadlessEvent::PointerButton {
+            button,
+            pressed: true,
+        });
+    }
+
+    pub fn pointer_release(&self, button: MouseButton, position_logical: [f32; 2]) {
+        self.pointer_move(position_logical);
+        self.inject(HeadlessEvent::PointerButton {
+            button,
+            pressed: false,
+        });
+    }
+
+    pub fn pointer_click(&self, position_logical: [f32; 2]) {
+        self.pointer_press(MouseButton::Primary, position_logical);
+        self.advance_ms(16);
+        self.pointer_release(MouseButton::Primary, position_logical);
+    }
+
+    pub fn touch_drag(
+        &self,
+        slot: i32,
+        from: [f32; 2],
+        to: [f32; 2],
+        steps: usize,
+        step_ms: u64,
+    ) {
+        let steps = steps.max(1);
+        self.inject(HeadlessEvent::Touch {
+            slot,
+            phase: InputPhase::Down,
+            position_logical: from,
+        });
+        for i in 1..=steps {
+            self.advance_ms(step_ms);
+            let t = i as f32 / steps as f32;
+            let pos = [
+                from[0] + (to[0] - from[0]) * t,
+                from[1] + (to[1] - from[1]) * t,
+            ];
+            self.inject(HeadlessEvent::Touch {
+                slot,
+                phase: InputPhase::Move,
+                position_logical: pos,
+            });
+        }
+        self.advance_ms(step_ms);
+        self.inject(HeadlessEvent::Touch {
+            slot,
+            phase: InputPhase::Up,
+            position_logical: to,
+        });
+    }
+
+    pub fn pen_stroke(&self, points: &[([f32; 2], f32)], step_ms: u64) {
+        if points.is_empty() {
+            return;
+        }
+        for (idx, &(pos, pressure)) in points.iter().enumerate() {
+            if idx > 0 {
+                self.advance_ms(step_ms);
+            }
+            let phase = if idx == 0 {
+                HeadlessPenPhase::Down
+            } else {
+                HeadlessPenPhase::Move
+            };
+            self.inject(HeadlessEvent::Pen {
+                phase,
+                position_logical: pos,
+                pressure,
+                tilt_radians: [0.0, 0.0],
+                twist_radians: 0.0,
+                distance: 0.0,
+                tool: PenTool::Pen,
+            });
+        }
+        let &(last_pos, _) = points.last().unwrap();
+        self.advance_ms(step_ms);
+        self.inject(HeadlessEvent::Pen {
+            phase: HeadlessPenPhase::Up,
+            position_logical: last_pos,
+            pressure: 0.0,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+            tool: PenTool::Pen,
+        });
+        self.inject(HeadlessEvent::PenLeave);
+    }
+
+    pub fn scroll(&self, position_logical: [f32; 2], delta_logical: [f32; 2]) {
+        self.inject(HeadlessEvent::Scroll {
+            position_logical,
+            delta_logical,
+        });
+    }
+
+    pub fn key_press(&self, key: KeyEvent) {
+        self.inject(HeadlessEvent::Key { key });
+    }
+
+    pub fn press_escape(&self) {
+        self.key_press(KeyEvent {
+            keysym: KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        });
+    }
+
+    pub fn press_enter(&self) {
+        self.key_press(KeyEvent {
+            keysym: KEYSYM_RETURN,
+            utf8: "\r".into(),
+            modifiers: KeyModifiers::default(),
+        });
+    }
+
+    pub fn ime_event(&self, ime: HeadlessImeEvent) {
+        self.inject(HeadlessEvent::Ime { ime });
+    }
+
+    pub fn resize(&self, logical_size: [u32; 2], scale: f64, resizing: bool) {
+        let layout = self.app.layout();
+        self.inject(HeadlessEvent::WindowConfigure {
+            logical_size,
+            scale,
+            resizing,
+            maximized: layout.maximized,
+            activated: layout.activated,
+        });
+    }
+
+    pub fn dismiss_popup(&self, slot: HeadlessPopupSlot) {
+        self.inject(HeadlessEvent::PopupDismiss { slot });
+    }
+
+    pub fn wait_ready(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.presentation().mode() == PresentationMode::Manual
+                && (self.presentation().pending_main_feedback_count() > 0
+                    || self.presentation().main_frame_callback_pending())
+            {
+                self.tick_vblank();
+            }
+            if self.app.layout().configured && self.app.ui_presents() > 0 {
+                let query = self.app.query_owner()?;
+                if let Some(error) = &query.host_error {
+                    return Err(error.clone());
+                }
+                if query.startup_complete
+                    && query.paint_ready
+                    && query.frames_rendered > 0
+                    && query.frames_idle
+                    && query.workspace_ready
+                    && !query.workspace_busy
+                    && !query.pending_document_edits
+                    && self.app.query_target("menu:main").is_some()
+                {
+                    if self.presentation().mode() == PresentationMode::Manual {
+                        self.tick_vblank();
+                    }
+                    return Ok(query);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out waiting for headless app ready".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn wait_ui_present(&self, after_count: u64, timeout: Duration) -> Result<u64, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let count = self.app.ui_presents();
+            if count > after_count {
+                return Ok(count);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Timed out waiting for UI present > {after_count} (stuck at {count})"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn wait_idle(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        let deadline = Instant::now() + timeout;
+        let _ = self.app.query_target("");
+        loop {
+            let query = self.app.query_owner()?;
+            if let Some(error) = &query.host_error {
+                return Err(error.clone());
+            }
+            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy {
+                return Ok(query);
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out waiting for headless app idle".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn readback_main_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
+        let frame = self.presentation().last_main_frame()?;
+        Some((frame.extent, frame.readback_bgra8()))
+    }
+
+    pub fn into_parts(self) -> (GpuApp, HeadlessController) {
+        (self.app, self.controller)
+    }
+
+    pub fn close(self) {
+        self.app.close();
+    }
+}

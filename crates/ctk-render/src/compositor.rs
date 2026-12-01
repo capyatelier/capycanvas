@@ -1,0 +1,3417 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
+
+use etagere::{AtlasAllocator, size2};
+use ctk_scene::{
+    CustomDraw, CustomNodeId, DamageTracker, DrawCmd, GlassMode, PixelRect, Radii, Rect,
+    SceneTransaction, ShapeKind, f32_key,
+};
+
+use crate::custom::{
+    CustomDrawSpec, CustomRenderInfo, CustomRenderNode, PrewarmHandle, PrewarmQueue,
+    custom_cache_format,
+};
+use crate::icons::IconAtlas;
+use crate::layer_cache::{LayerCache, LayerHandle, bucket_size};
+use crate::shaders::{
+    GlassInstance, GlobalsUniform, GlyphInstance, ImageInstance, PipelineKind, QuadInstance,
+    ShadowInstance, SurfaceColorSpace, UiPipelines, slice_as_bytes,
+};
+use crate::text::GlyphAtlas;
+
+const INITIAL_INSTANCE_BYTES: u64 = 16 * 1024;
+const SHADOW_ATLAS_SIZE: u32 = 512;
+const MAX_CUSTOM_CACHE_ENTRIES: usize = 8;
+const CUSTOM_CACHE_IDLE_FRAMES: u64 = 4;
+const TIMESTAMP_SLOTS: usize = 8;
+const SLOT_IDLE: u8 = 0;
+const SLOT_MAPPING: u8 = 1;
+const SLOT_READY: u8 = 2;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct Clock(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Clock {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        self.0.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct Clock;
+
+#[cfg(target_arch = "wasm32")]
+impl Clock {
+    fn start() -> Self {
+        Self
+    }
+
+    fn elapsed_ns(&self) -> u64 {
+        0
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BackdropBinding<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub blur_size: [u32; 2],
+    pub reprojection: [f32; 6],
+}
+
+impl<'a> BackdropBinding<'a> {
+    pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+    pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6]) -> Self {
+        Self {
+            view,
+            blur_size,
+            reprojection,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FrameProfile {
+    pub cpu_prepare_ns: u64,
+    pub cpu_encode_ns: u64,
+    pub cpu_submit_ns: u64,
+    pub gpu_pass_ns: Option<u64>,
+    pub alloc_count: u64,
+    pub damage_px: u64,
+    pub full_redraw: bool,
+    pub draw_calls: u32,
+    pub present_damage: Vec<PixelRect>,
+}
+
+struct StoragePool {
+    label: &'static str,
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    capacity: u64,
+}
+
+impl StoragePool {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        label: &'static str,
+        initial_bytes: u64,
+    ) -> Self {
+        let capacity = initial_bytes.max(256).next_power_of_two();
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        Self {
+            label,
+            buffer,
+            bind_group,
+            capacity,
+        }
+    }
+
+    fn upload<T: Copy>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        data: &[T],
+        allocs: &mut u64,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let bytes = slice_as_bytes(data);
+        let needed = bytes.len() as u64;
+        if needed > self.capacity {
+            self.capacity = needed.next_power_of_two().max(self.capacity * 2);
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: self.capacity,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(self.label),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.buffer.as_entire_binding(),
+                }],
+            });
+            *allocs = allocs.saturating_add(1);
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DrawBatch {
+    pipeline: PipelineKind,
+    texture_id: u64,
+    start: u32,
+    count: u32,
+    bounds: PixelRect,
+}
+
+#[derive(Clone, Copy)]
+struct BatchSlice {
+    start: u32,
+    count: u32,
+    bounds: PixelRect,
+}
+
+struct MergedBatch {
+    pipeline: PipelineKind,
+    texture_id: u64,
+    bounds: PixelRect,
+    slices: Vec<BatchSlice>,
+}
+
+struct TimestampSlot {
+    query_set: wgpu::QuerySet,
+    resolve_buffer: wgpu::Buffer,
+    readback_buffer: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+    result_ns: Arc<Mutex<Option<u64>>>,
+}
+
+enum TimestampMode {
+    None,
+    PassOnly,
+    Encoder,
+}
+
+struct TimestampRing {
+    mode: TimestampMode,
+    period_ns: f64,
+    slots: Vec<TimestampSlot>,
+    completed: VecDeque<u64>,
+}
+
+impl TimestampRing {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let features = device.features();
+        let mode = if features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+            && features.contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            TimestampMode::Encoder
+        } else if features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            TimestampMode::PassOnly
+        } else {
+            TimestampMode::None
+        };
+
+        let period_ns = if matches!(mode, TimestampMode::None) {
+            0.0
+        } else {
+            f64::from(queue.get_timestamp_period())
+        };
+
+        let slots = if period_ns > 0.0 {
+            (0..TIMESTAMP_SLOTS)
+                .map(|_| TimestampSlot {
+                    query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                        label: Some("ui gpu timestamps"),
+                        ty: wgpu::QueryType::Timestamp,
+                        count: 2,
+                    }),
+                    resolve_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ui timestamp resolve"),
+                        size: 256,
+                        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: false,
+                    }),
+                    readback_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("ui timestamp readback"),
+                        size: 16,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+                    result_ns: Arc::new(Mutex::new(None)),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            mode,
+            period_ns,
+            slots,
+            completed: VecDeque::with_capacity(64),
+        }
+    }
+
+    fn harvest(&mut self, device: &wgpu::Device) -> Option<u64> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut latest = None;
+        for slot in &self.slots {
+            if slot.state.load(Ordering::Acquire) == SLOT_READY {
+                if let Some(ns) = slot.result_ns.lock().unwrap().take() {
+                    self.completed.push_back(ns);
+                    latest = Some(ns);
+                }
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+            }
+        }
+        latest
+    }
+
+    fn acquire_slot(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.state.load(Ordering::Acquire) == SLOT_IDLE)
+    }
+
+    fn begin_encoder(&self, slot_idx: usize, encoder: &mut wgpu::CommandEncoder) {
+        if matches!(self.mode, TimestampMode::Encoder) {
+            encoder.write_timestamp(&self.slots[slot_idx].query_set, 0);
+        }
+    }
+
+    fn pass_writes(&self, slot_idx: usize) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        if matches!(self.mode, TimestampMode::PassOnly) {
+            Some(wgpu::RenderPassTimestampWrites {
+                query_set: &self.slots[slot_idx].query_set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn end_and_resolve(&self, slot_idx: usize, encoder: &mut wgpu::CommandEncoder) {
+        let slot = &self.slots[slot_idx];
+        if matches!(self.mode, TimestampMode::Encoder) {
+            encoder.write_timestamp(&slot.query_set, 1);
+        }
+        encoder.resolve_query_set(&slot.query_set, 0..2, &slot.resolve_buffer, 0);
+        encoder.copy_buffer_to_buffer(&slot.resolve_buffer, 0, &slot.readback_buffer, 0, 16);
+    }
+
+    fn start_async_read(&self, slot_idx: usize) {
+        let slot = &self.slots[slot_idx];
+        slot.state.store(SLOT_MAPPING, Ordering::Release);
+        let state = slot.state.clone();
+        let result_ns = slot.result_ns.clone();
+        let period = self.period_ns;
+        let readback = slot.readback_buffer.clone();
+        slot.readback_buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok()
+                    && let Ok(mapped) = readback.slice(..).get_mapped_range()
+                {
+                    let start = u64::from_le_bytes(mapped[0..8].try_into().unwrap());
+                    let end = u64::from_le_bytes(mapped[8..16].try_into().unwrap());
+                    drop(mapped);
+                    readback.unmap();
+                    if end > start {
+                        let ns = ((end - start) as f64 * period).round() as u64;
+                        *result_ns.lock().unwrap() = Some(ns);
+                    }
+                } else if res.is_ok() {
+                    readback.unmap();
+                }
+                state.store(SLOT_READY, Ordering::Release);
+            });
+    }
+
+    fn drain_completed(&mut self) -> Vec<u64> {
+        self.completed.drain(..).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CustomCacheKey {
+    node: CustomNodeId,
+    group: u32,
+    width_bits: u32,
+    height_bits: u32,
+    scale_bits: u32,
+    content_key: u64,
+}
+
+struct CachedCustomEntry {
+    handle: LayerHandle,
+    last_used_frame: u64,
+    extra: Option<Arc<[u8]>>,
+}
+
+struct PendingCustomBake {
+    node: CustomNodeId,
+    handle: LayerHandle,
+    bake_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShadowPatchKey {
+    patch_w_q: u32,
+    patch_h_q: u32,
+    radii_q: [u32; 4],
+    off_x_q: i32,
+    off_y_q: i32,
+    blur_q: u32,
+    spread_px: u32,
+    is_circle: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ShadowPatchEntry {
+    atlas_x: f32,
+    atlas_y: f32,
+    patch_w: f32,
+    patch_h: f32,
+    pad_l: f32,
+    pad_r: f32,
+    pad_t: f32,
+    pad_b: f32,
+    cap_l: f32,
+    cap_r: f32,
+    cap_t: f32,
+    cap_b: f32,
+    slice_x: bool,
+    slice_y: bool,
+    last_used_frame: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedClip {
+    rect: Rect,
+    radii: [f32; 4],
+    is_int: bool,
+    safe_inner: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedClip {
+    Culled,
+    Unclipped,
+    Aabb([f32; 4]),
+    Rounded([f32; 4], [f32; 4], Option<[f32; 4]>),
+}
+
+impl ResolvedClip {
+    fn to_shader_clip(self) -> Option<([f32; 4], [f32; 4])> {
+        match self {
+            Self::Culled => None,
+            Self::Unclipped => Some(([0.0, 0.0, -1.0, -1.0], [0.0; 4])),
+            Self::Aabb(aabb) => Some((
+                [aabb[0], aabb[1], aabb[2] - aabb[0], aabb[3] - aabb[1]],
+                [0.0; 4],
+            )),
+            Self::Rounded(cr, cr_r, _) => Some((cr, cr_r)),
+        }
+    }
+
+    fn clip_inner_box(self, b: [f32; 4]) -> Option<[f32; 4]> {
+        match self {
+            Self::Unclipped => Some(b),
+            Self::Aabb(aabb) => Some(intersect_box(b, aabb)),
+            Self::Rounded(_, _, Some(safe)) => Some(intersect_box(b, safe)),
+            Self::Rounded(_, _, None) | Self::Culled => None,
+        }
+    }
+}
+
+pub struct UiRenderer {
+    pipelines: UiPipelines,
+    compile_ms: f64,
+    globals_buffer: wgpu::Buffer,
+    globals_bind_group: wgpu::BindGroup,
+    bake_globals_buffer: wgpu::Buffer,
+    bake_globals_bind_group: wgpu::BindGroup,
+    linear_sampler: wgpu::Sampler,
+    fallback_backdrop_bind_group: wgpu::BindGroup,
+    icon_bind_group: wgpu::BindGroup,
+    glyph_bind_group: wgpu::BindGroup,
+    shadow_atlas_handle: LayerHandle,
+    shadow_atlas_bind_group: wgpu::BindGroup,
+    shadow_allocator: AtlasAllocator,
+    shadow_patches: HashMap<ShadowPatchKey, ShadowPatchEntry>,
+    shadow_atlas_needs_clear: bool,
+    shadow_atlas_full: bool,
+    pending_shadow_bakes: Vec<ShadowInstance>,
+    bake_shadow_pool: StoragePool,
+    custom_nodes: HashMap<CustomNodeId, Box<dyn CustomRenderNode>>,
+    custom_cache: HashMap<CustomCacheKey, CachedCustomEntry>,
+    layer_bind_groups: HashMap<u64, wgpu::BindGroup>,
+    pending_custom_bakes: Vec<PendingCustomBake>,
+    custom_bake_nodes: Vec<CustomNodeId>,
+    custom_direct_nodes: Vec<CustomNodeId>,
+    custom_slice_scratch: Vec<(u32, u32)>,
+    external_textures: HashMap<u64, wgpu::BindGroup>,
+    quad_pool: StoragePool,
+    shadow_pool: StoragePool,
+    glass_pool: StoragePool,
+    glyph_pool: StoragePool,
+    image_pool: StoragePool,
+    quads: Vec<QuadInstance>,
+    shadows: Vec<ShadowInstance>,
+    glasses: Vec<GlassInstance>,
+    glyphs: Vec<GlyphInstance>,
+    images: Vec<ImageInstance>,
+    sorted_quads: Vec<QuadInstance>,
+    sorted_shadows: Vec<ShadowInstance>,
+    sorted_glasses: Vec<GlassInstance>,
+    sorted_glyphs: Vec<GlyphInstance>,
+    sorted_images: Vec<ImageInstance>,
+    occluders: Vec<(usize, [f32; 4])>,
+    resolved_clips: Vec<Option<CachedClip>>,
+    merged_batches: Vec<MergedBatch>,
+    merged_batch_count: usize,
+    batches: Vec<DrawBatch>,
+    pub glyph_atlas: GlyphAtlas,
+    pub icon_atlas: IconAtlas,
+    pub layer_cache: LayerCache,
+    window_clip_px: [f32; 3],
+    total_allocs: u64,
+}
+
+impl UiRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        color_space: SurfaceColorSpace,
+        saved_pipelines: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        let timer = Clock::start();
+        let pipelines = UiPipelines::compile(device, format, color_space, saved_pipelines);
+        let compile_ms = timer.elapsed_ms();
+
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui globals uniform"),
+            size: std::mem::size_of::<GlobalsUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui globals bind group"),
+            layout: &pipelines.globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals_buffer.as_entire_binding(),
+            }],
+        });
+
+        let bake_globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui bake globals uniform"),
+            size: std::mem::size_of::<GlobalsUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bake_globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui bake globals bind group"),
+            layout: &pipelines.globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: bake_globals_buffer.as_entire_binding(),
+            }],
+        });
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui linear sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let fallback_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui fallback backdrop"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &fallback_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[32, 32, 36, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_backdrop_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui fallback backdrop group"),
+            layout: &pipelines.tex_sampler_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&fallback_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
+        });
+
+        let glyph_atlas = GlyphAtlas::new(device);
+        let icon_atlas = IconAtlas::new(device);
+        let mut layer_cache = LayerCache::default();
+        let shadow_atlas_handle = layer_cache.acquire(
+            device,
+            SHADOW_ATLAS_SIZE,
+            SHADOW_ATLAS_SIZE,
+            wgpu::TextureFormat::R8Unorm,
+        );
+
+        let icon_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui icon atlas group"),
+            layout: &pipelines.tex_sampler_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(icon_atlas.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
+        });
+
+        let glyph_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui glyph atlas group"),
+            layout: &pipelines.glyph_atlas_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(glyph_atlas.alpha_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(glyph_atlas.color_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
+        });
+
+        let shadow_atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui shadow atlas group"),
+            layout: &pipelines.glyph_atlas_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        layer_cache.view(shadow_atlas_handle.id).unwrap(),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(glyph_atlas.color_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
+        });
+
+        let quad_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui quad instances",
+            INITIAL_INSTANCE_BYTES * 2,
+        );
+        let shadow_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui shadow instances",
+            INITIAL_INSTANCE_BYTES,
+        );
+        let glass_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui glass instances",
+            INITIAL_INSTANCE_BYTES,
+        );
+        let glyph_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui glyph instances",
+            INITIAL_INSTANCE_BYTES * 4,
+        );
+        let image_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui image instances",
+            INITIAL_INSTANCE_BYTES,
+        );
+        let bake_shadow_pool = StoragePool::new(
+            device,
+            &pipelines.storage_layout,
+            "ui bake shadow instances",
+            4096,
+        );
+
+        Self {
+            pipelines,
+            compile_ms,
+            globals_buffer,
+            globals_bind_group,
+            bake_globals_buffer,
+            bake_globals_bind_group,
+            linear_sampler,
+            fallback_backdrop_bind_group,
+            icon_bind_group,
+            glyph_bind_group,
+            shadow_atlas_handle,
+            shadow_atlas_bind_group,
+            shadow_allocator: AtlasAllocator::new(size2(
+                SHADOW_ATLAS_SIZE as i32,
+                SHADOW_ATLAS_SIZE as i32,
+            )),
+            shadow_patches: HashMap::new(),
+            shadow_atlas_needs_clear: true,
+            shadow_atlas_full: false,
+            pending_shadow_bakes: Vec::with_capacity(16),
+            bake_shadow_pool,
+            custom_nodes: HashMap::new(),
+            custom_cache: HashMap::new(),
+            layer_bind_groups: HashMap::new(),
+            pending_custom_bakes: Vec::with_capacity(4),
+            custom_bake_nodes: Vec::with_capacity(4),
+            custom_direct_nodes: Vec::with_capacity(4),
+            custom_slice_scratch: Vec::with_capacity(16),
+            external_textures: HashMap::new(),
+            quad_pool,
+            shadow_pool,
+            glass_pool,
+            glyph_pool,
+            image_pool,
+            quads: Vec::with_capacity(512),
+            shadows: Vec::with_capacity(64),
+            glasses: Vec::with_capacity(64),
+            glyphs: Vec::with_capacity(1024),
+            images: Vec::with_capacity(256),
+            sorted_quads: Vec::with_capacity(512),
+            sorted_shadows: Vec::with_capacity(64),
+            sorted_glasses: Vec::with_capacity(64),
+            sorted_glyphs: Vec::with_capacity(1024),
+            sorted_images: Vec::with_capacity(256),
+            occluders: Vec::with_capacity(64),
+            resolved_clips: Vec::with_capacity(32),
+            merged_batches: Vec::with_capacity(32),
+            merged_batch_count: 0,
+            batches: Vec::with_capacity(128),
+            glyph_atlas,
+            icon_atlas,
+            layer_cache,
+            window_clip_px: [0.0; 3],
+            total_allocs: 0,
+        }
+    }
+
+    pub fn compile_ms(&self) -> f64 {
+        self.compile_ms
+    }
+
+    pub fn estimated_gpu_bytes(&self) -> u64 {
+        let custom_bytes: u64 = self
+            .custom_nodes
+            .values()
+            .map(|n| n.estimated_gpu_bytes())
+            .sum();
+        self.glyph_atlas.estimated_bytes()
+            + self.icon_atlas.estimated_bytes()
+            + self.layer_cache.total_bytes()
+            + self.quad_pool.capacity
+            + self.shadow_pool.capacity
+            + self.glass_pool.capacity
+            + self.glyph_pool.capacity
+            + self.image_pool.capacity
+            + self.bake_shadow_pool.capacity
+            + custom_bytes
+            + std::mem::size_of::<GlobalsUniform>() as u64 * 2
+    }
+
+    pub fn register_custom_node(&mut self, id: CustomNodeId, node: Box<dyn CustomRenderNode>) {
+        self.custom_nodes.insert(id, node);
+    }
+
+    pub fn prewarm_pipelines(&mut self, device: &wgpu::Device) -> PrewarmHandle {
+        let mut queue = PrewarmQueue::new();
+        {
+            let info = custom_render_info(&self.pipelines);
+            for node in self.custom_nodes.values_mut() {
+                node.prewarm(device, &info, &mut queue);
+            }
+        }
+        self.pipelines.enqueue_shadow_sdf_prewarm(device, &mut queue);
+        queue.spawn()
+    }
+
+    pub fn pipelines_ready(&self) -> bool {
+        self.pipelines.shadow_sdf().is_some()
+            && self.custom_nodes.values().all(|n| n.pipelines_ready())
+    }
+
+    pub fn custom_cache_len(&self) -> usize {
+        self.custom_cache.len()
+    }
+
+    pub fn unregister_custom_node(&mut self, id: CustomNodeId) {
+        self.custom_nodes.remove(&id);
+        let layer_cache = &mut self.layer_cache;
+        self.custom_cache.retain(|k, v| {
+            if k.node == id {
+                layer_cache.release(v.handle.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.layer_cache.evict_over_budget();
+        self.layer_bind_groups
+            .retain(|hid, _| self.layer_cache.contains(*hid));
+    }
+
+    pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui registered texture"),
+            layout: &self.pipelines.tex_sampler_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        self.external_textures.insert(id, group);
+    }
+
+    pub fn unregister_texture(&mut self, id: u64) {
+        self.external_textures.remove(&id);
+    }
+
+    fn push_batch(
+        &mut self,
+        pipeline: PipelineKind,
+        texture_id: u64,
+        start: u32,
+        count: u32,
+        bounds: PixelRect,
+    ) {
+        if count == 0 || bounds.is_empty() {
+            return;
+        }
+        let slice = BatchSlice {
+            start,
+            count,
+            bounds,
+        };
+        let mut target_idx = None;
+        for idx in (0..self.merged_batch_count).rev() {
+            let batch = &self.merged_batches[idx];
+            if batch.pipeline == pipeline && batch.texture_id == texture_id {
+                target_idx = Some(idx);
+                break;
+            }
+            if !batch.bounds.intersect(bounds).is_empty()
+                && batch
+                    .slices
+                    .iter()
+                    .any(|s| !s.bounds.intersect(bounds).is_empty())
+            {
+                break;
+            }
+        }
+        if let Some(idx) = target_idx {
+            let batch = &mut self.merged_batches[idx];
+            batch.slices.push(slice);
+            batch.bounds = batch.bounds.union(bounds);
+            return;
+        }
+        if self.merged_batch_count < self.merged_batches.len() {
+            let batch = &mut self.merged_batches[self.merged_batch_count];
+            batch.pipeline = pipeline;
+            batch.texture_id = texture_id;
+            batch.bounds = bounds;
+            batch.slices.clear();
+            batch.slices.push(slice);
+        } else {
+            let mut slices = Vec::with_capacity(16);
+            slices.push(slice);
+            self.merged_batches.push(MergedBatch {
+                pipeline,
+                texture_id,
+                bounds,
+                slices,
+            });
+        }
+        self.merged_batch_count += 1;
+    }
+
+    fn emit_quad_solid_pieces(
+        &mut self,
+        cmd_idx: usize,
+        inner: [f32; 4],
+        fill_rgba: [f32; 4],
+        target_extent: [u32; 2],
+        damage_cull: Option<PixelRect>,
+    ) {
+        if fill_rgba[3] <= 0.0 {
+            return;
+        }
+        let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
+        let pipe = if fill_rgba[3] >= 0.999 {
+            PipelineKind::QuadSolidOpaque
+        } else {
+            PipelineKind::QuadSolid
+        };
+        for piece in pieces.iter().take(count) {
+            let px = Rect::new(
+                piece[0],
+                piece[1],
+                piece[2] - piece[0],
+                piece[3] - piece[1],
+            )
+            .to_pixel_rect(1.0, target_extent);
+            if px.is_empty() {
+                continue;
+            }
+            if let Some(cull) = damage_cull
+                && px.intersect(cull).is_empty()
+            {
+                continue;
+            }
+            let start = self.quads.len() as u32;
+            self.quads.push(QuadInstance {
+                fill: fill_rgba,
+                draw_rect: *piece,
+                ..Default::default()
+            });
+            self.push_batch(pipe, 0, start, 1, px);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_quad_cmd(
+        &mut self,
+        cmd_idx: usize,
+        px_bounds: Rect,
+        r_px: [f32; 4],
+        bw_px: f32,
+        shape: ShapeKind,
+        fill_rgba: [f32; 4],
+        border_rgba: [f32; 4],
+        resolved_clip: ResolvedClip,
+        target_extent: [u32; 2],
+        damage_cull: Option<PixelRect>,
+    ) {
+        let is_circle = shape == ShapeKind::Circle;
+        let clamped_r = Radii(r_px).clamped(px_bounds.width, px_bounds.height).0;
+        let max_r = clamped_r[0]
+            .max(clamped_r[1])
+            .max(clamped_r[2])
+            .max(clamped_r[3]);
+        let has_border = bw_px > 0.0 && border_rgba[3] > 0.0;
+
+        let (clip_rect, clip_radii, aabb_clip) = match resolved_clip {
+            ResolvedClip::Culled => return,
+            ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], [0.0; 4]),
+            ResolvedClip::Aabb(aabb) => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], aabb),
+            ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, [0.0; 4]),
+        };
+
+        if !has_border
+            && max_r <= 0.0
+            && is_int_rect(px_bounds)
+            && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
+        {
+            let mut solid = [
+                px_bounds.x.round(),
+                px_bounds.y.round(),
+                px_bounds.max_x().round(),
+                px_bounds.max_y().round(),
+            ];
+            if let ResolvedClip::Aabb(aabb) = resolved_clip {
+                solid = intersect_box(solid, aabb);
+            }
+            if solid[2] > solid[0] && solid[3] > solid[1] {
+                self.emit_quad_solid_pieces(cmd_idx, solid, fill_rgba, target_extent, damage_cull);
+            }
+            return;
+        }
+
+        let mut outer_rect = px_bounds.expand(1.5);
+        if let ResolvedClip::Aabb(aabb) = resolved_clip {
+            outer_rect = outer_rect.intersect(Rect::from_min_max(aabb[0], aabb[1], aabb[2], aabb[3]));
+            if outer_rect.is_empty() {
+                return;
+            }
+        }
+        let px_rect = outer_rect.to_pixel_rect(1.0, target_extent);
+        if px_rect.is_empty() {
+            return;
+        }
+        if let Some(cull) = damage_cull
+            && px_rect.intersect(cull).is_empty()
+        {
+            return;
+        }
+        if is_fully_occluded(
+            [
+                px_rect.x as f32,
+                px_rect.y as f32,
+                px_rect.max_x() as f32,
+                px_rect.max_y() as f32,
+            ],
+            cmd_idx,
+            &self.occluders,
+        ) {
+            return;
+        }
+
+        let hollow = hollow_interior_rect(
+            px_bounds,
+            clamped_r,
+            if has_border { bw_px } else { 0.0 },
+            is_circle,
+            12.0,
+            512.0,
+        )
+        .and_then(|inner| resolved_clip.clip_inner_box(inner))
+        .filter(|inner| {
+            let iw = inner[2] - inner[0];
+            let ih = inner[3] - inner[1];
+            iw >= 12.0 && ih >= 12.0 && iw * ih >= 512.0
+        });
+
+        if let Some(inner) = hollow {
+            let start = self.quads.len() as u32;
+            self.quads.push(QuadInstance {
+                bounds: px_bounds.to_array(),
+                radii: clamped_r,
+                fill: fill_rgba,
+                border_color: border_rgba,
+                clip_rect,
+                clip_radii,
+                params: [
+                    bw_px,
+                    if is_circle { 1.0 } else { 0.0 },
+                    1.0,
+                    0.0,
+                ],
+                draw_rect: inner,
+                aabb_clip,
+            });
+            self.push_batch(PipelineKind::QuadHollow, 0, start, 1, px_rect);
+            self.emit_quad_solid_pieces(cmd_idx, inner, fill_rgba, target_extent, damage_cull);
+        } else {
+            let start = self.quads.len() as u32;
+            self.quads.push(QuadInstance {
+                bounds: px_bounds.to_array(),
+                radii: clamped_r,
+                fill: fill_rgba,
+                border_color: border_rgba,
+                clip_rect,
+                clip_radii,
+                params: [
+                    bw_px,
+                    if is_circle { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
+                draw_rect: [0.0; 4],
+                aabb_clip,
+            });
+            self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px_rect);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_emit_cached_shadow(
+        &mut self,
+        px_bounds: Rect,
+        r_px: [f32; 4],
+        off_px: [f32; 2],
+        blur_px: f32,
+        spread: f32,
+        is_circle: bool,
+        color_rgba: [f32; 4],
+        resolved_clip: ResolvedClip,
+        target_extent: [u32; 2],
+        damage_cull: Option<PixelRect>,
+    ) -> bool {
+        if self.pipelines.format == wgpu::TextureFormat::Rgba16Float
+            || blur_px <= 0.001
+            || spread > 64.0
+            || off_px[0].abs() >= spread
+            || off_px[1].abs() >= spread
+        {
+            return false;
+        }
+        let w = px_bounds.width;
+        let h = px_bounds.height;
+        if is_circle && (w > 128.0 || h > 128.0) {
+            return false;
+        }
+        let r = Radii(r_px).clamped(w, h).0;
+        let cap_l = (r[0].max(r[3]) + off_px[0].max(0.0) + 1.0).ceil();
+        let cap_r = (r[1].max(r[2]) + (-off_px[0]).max(0.0) + 1.0).ceil();
+        let cap_t = (r[0].max(r[1]) + off_px[1].max(0.0) + 1.0).ceil();
+        let cap_b = (r[2].max(r[3]) + (-off_px[1]).max(0.0) + 1.0).ceil();
+        let slice_x = !is_circle && (w - cap_l - cap_r) >= 2.0;
+        let slice_y = !is_circle && (h - cap_t - cap_b) >= 2.0;
+        let patch_w = if slice_x { cap_l + 2.0 + cap_r } else { w };
+        let patch_h = if slice_y { cap_t + 2.0 + cap_b } else { h };
+        let pad_l = (spread - off_px[0]).max(0.0).ceil();
+        let pad_r = (spread + off_px[0]).max(0.0).ceil();
+        let pad_t = (spread - off_px[1]).max(0.0).ceil();
+        let pad_b = (spread + off_px[1]).max(0.0).ceil();
+        let tex_w = (pad_l + patch_w + pad_r).ceil() as u32;
+        let tex_h = (pad_t + patch_h + pad_b).ceil() as u32;
+        if tex_w + 2 > 256 || tex_h + 2 > 256 {
+            return false;
+        }
+
+        let key = ShadowPatchKey {
+            patch_w_q: (patch_w * 16.0).round() as u32,
+            patch_h_q: (patch_h * 16.0).round() as u32,
+            radii_q: [
+                (r[0] * 16.0).round() as u32,
+                (r[1] * 16.0).round() as u32,
+                (r[2] * 16.0).round() as u32,
+                (r[3] * 16.0).round() as u32,
+            ],
+            off_x_q: (off_px[0] * 16.0).round() as i32,
+            off_y_q: (off_px[1] * 16.0).round() as i32,
+            blur_q: (blur_px * 16.0).round() as u32,
+            spread_px: spread.ceil() as u32,
+            is_circle,
+        };
+
+        let frame = self.layer_cache.frame();
+        let entry = if let Some(cached) = self.shadow_patches.get_mut(&key) {
+            cached.last_used_frame = frame;
+            *cached
+        } else {
+            let Some(alloc) = self
+                .shadow_allocator
+                .allocate(size2((tex_w + 2) as i32, (tex_h + 2) as i32))
+            else {
+                self.shadow_atlas_full = true;
+                return false;
+            };
+            let px0 = alloc.rectangle.min.x as f32 + 1.0;
+            let py0 = alloc.rectangle.min.y as f32 + 1.0;
+            let entry = ShadowPatchEntry {
+                atlas_x: px0,
+                atlas_y: py0,
+                patch_w,
+                patch_h,
+                pad_l,
+                pad_r,
+                pad_t,
+                pad_b,
+                cap_l,
+                cap_r,
+                cap_t,
+                cap_b,
+                slice_x,
+                slice_y,
+                last_used_frame: frame,
+            };
+            self.pending_shadow_bakes.push(ShadowInstance {
+                bounds: [px0 + pad_l, py0 + pad_t, patch_w, patch_h],
+                radii: r,
+                color: [1.0, 1.0, 1.0, 1.0],
+                clip_rect: [0.0, 0.0, -1.0, -1.0],
+                clip_radii: [0.0; 4],
+                params: [
+                    off_px[0],
+                    off_px[1],
+                    blur_px,
+                    if is_circle { 1.0 } else { 0.0 },
+                ],
+                hole_rect: [0.0; 4],
+                outer_rect: [px0, py0, px0 + tex_w as f32, py0 + tex_h as f32],
+            });
+            self.shadow_patches.insert(key, entry);
+            entry
+        };
+
+        let (clip_rect, clip_radii, aabb_clip) = match resolved_clip {
+            ResolvedClip::Culled => return true,
+            ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], None),
+            ResolvedClip::Aabb(aabb) => ([0.0, 0.0, -1.0, -1.0], [0.0; 4], Some(aabb)),
+            ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, None),
+        };
+
+        let inv = 1.0 / SHADOW_ATLAS_SIZE as f32;
+        let bx = px_bounds.x;
+        let by = px_bounds.y;
+        let sx0 = bx - entry.pad_l;
+        let sx3 = bx + w + entry.pad_r;
+        let sy0 = by - entry.pad_t;
+        let sy3 = by + h + entry.pad_b;
+
+        let ax0 = entry.atlas_x;
+        let ay0 = entry.atlas_y;
+        let ax3 = ax0 + entry.pad_l + entry.patch_w + entry.pad_r;
+        let ay3 = ay0 + entry.pad_t + entry.patch_h + entry.pad_b;
+
+        let start = self.glyphs.len() as u32;
+        let mut group_bounds = Rect::ZERO;
+        let mut push_slice = |s: [f32; 4], a: [f32; 4]| {
+            if s[2] <= s[0] || s[3] <= s[1] {
+                return;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (s[0], s[1], s[2], s[3]);
+            let (mut u0, mut v0, mut u1, mut v1) = (a[0], a[1], a[2], a[3]);
+            if let Some(aabb) = aabb_clip {
+                let cx0 = x0.max(aabb[0]);
+                let cy0 = y0.max(aabb[1]);
+                let cx1 = x1.min(aabb[2]);
+                let cy1 = y1.min(aabb[3]);
+                if cx1 <= cx0 || cy1 <= cy0 {
+                    return;
+                }
+                let sw = x1 - x0;
+                let sh = y1 - y0;
+                let nu0 = u0 + (u1 - u0) * ((cx0 - x0) / sw);
+                let nu1 = u0 + (u1 - u0) * ((cx1 - x0) / sw);
+                let nv0 = v0 + (v1 - v0) * ((cy0 - y0) / sh);
+                let nv1 = v0 + (v1 - v0) * ((cy1 - y0) / sh);
+                x0 = cx0;
+                y0 = cy0;
+                x1 = cx1;
+                y1 = cy1;
+                u0 = nu0;
+                u1 = nu1;
+                v0 = nv0;
+                v1 = nv1;
+            }
+            let r_slice = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            if let Some(cull) = damage_cull
+                && r_slice.to_pixel_rect(1.0, target_extent).intersect(cull).is_empty()
+            {
+                return;
+            }
+            self.glyphs.push(GlyphInstance {
+                bounds: [x0, y0, x1 - x0, y1 - y0],
+                uv: [u0 * inv, v0 * inv, u1 * inv, v1 * inv],
+                color: color_rgba,
+                clip_rect,
+                clip_radii,
+                params: [0.0; 4],
+            });
+            group_bounds = group_bounds.union(r_slice);
+        };
+
+        match (entry.slice_x, entry.slice_y) {
+            (true, true) => {
+                let sx1 = bx + entry.cap_l;
+                let sx2 = bx + w - entry.cap_r;
+                let sy1 = by + entry.cap_t;
+                let sy2 = by + h - entry.cap_b;
+                let ax1 = ax0 + entry.pad_l + entry.cap_l;
+                let ax_mid = ax1 + 1.0;
+                let ax2 = ax1 + 2.0;
+                let ay1 = ay0 + entry.pad_t + entry.cap_t;
+                let ay_mid = ay1 + 1.0;
+                let ay2 = ay1 + 2.0;
+
+                push_slice([sx0, sy0, sx1, sy1], [ax0, ay0, ax1, ay1]);
+                push_slice([sx2, sy0, sx3, sy1], [ax2, ay0, ax3, ay1]);
+                push_slice([sx0, sy2, sx1, sy3], [ax0, ay2, ax1, ay3]);
+                push_slice([sx2, sy2, sx3, sy3], [ax2, ay2, ax3, ay3]);
+
+                push_slice(
+                    [sx1, sy0, sx2, by + 1.0],
+                    [ax_mid, ay0, ax_mid, ay0 + entry.pad_t + 1.0],
+                );
+                push_slice(
+                    [sx1, by + h - 1.0, sx2, sy3],
+                    [ax_mid, ay0 + entry.pad_t + entry.patch_h - 1.0, ax_mid, ay3],
+                );
+                push_slice(
+                    [sx0, sy1, bx + 1.0, sy2],
+                    [ax0, ay_mid, ax0 + entry.pad_l + 1.0, ay_mid],
+                );
+                push_slice(
+                    [bx + w - 1.0, sy1, sx3, sy2],
+                    [ax0 + entry.pad_l + entry.patch_w - 1.0, ay_mid, ax3, ay_mid],
+                );
+            }
+            (false, true) => {
+                let sy1 = by + entry.cap_t;
+                let sy2 = by + h - entry.cap_b;
+                let ay1 = ay0 + entry.pad_t + entry.cap_t;
+                let ay_mid = ay1 + 1.0;
+                let ay2 = ay1 + 2.0;
+
+                push_slice([sx0, sy0, sx3, sy1], [ax0, ay0, ax3, ay1]);
+                push_slice([sx0, sy2, sx3, sy3], [ax0, ay2, ax3, ay3]);
+                if w >= 2.0 {
+                    push_slice(
+                        [sx0, sy1, bx + 1.0, sy2],
+                        [ax0, ay_mid, ax0 + entry.pad_l + 1.0, ay_mid],
+                    );
+                    push_slice(
+                        [bx + w - 1.0, sy1, sx3, sy2],
+                        [ax0 + entry.pad_l + entry.patch_w - 1.0, ay_mid, ax3, ay_mid],
+                    );
+                } else {
+                    push_slice([sx0, sy1, sx3, sy2], [ax0, ay_mid, ax3, ay_mid]);
+                }
+            }
+            (true, false) => {
+                let sx1 = bx + entry.cap_l;
+                let sx2 = bx + w - entry.cap_r;
+                let ax1 = ax0 + entry.pad_l + entry.cap_l;
+                let ax_mid = ax1 + 1.0;
+                let ax2 = ax1 + 2.0;
+
+                push_slice([sx0, sy0, sx1, sy3], [ax0, ay0, ax1, ay3]);
+                push_slice([sx2, sy0, sx3, sy3], [ax2, ay0, ax3, ay3]);
+                if h >= 2.0 {
+                    push_slice(
+                        [sx1, sy0, sx2, by + 1.0],
+                        [ax_mid, ay0, ax_mid, ay0 + entry.pad_t + 1.0],
+                    );
+                    push_slice(
+                        [sx1, by + h - 1.0, sx2, sy3],
+                        [ax_mid, ay0 + entry.pad_t + entry.patch_h - 1.0, ax_mid, ay3],
+                    );
+                } else {
+                    push_slice([sx1, sy0, sx2, sy3], [ax_mid, ay0, ax_mid, ay3]);
+                }
+            }
+            (false, false) => {
+                if let Some(hole) = hollow_interior_rect(px_bounds, r, 0.0, is_circle, 8.0, 128.0) {
+                    let hx0 = hole[0].clamp(sx0, sx3);
+                    let hy0 = hole[1].clamp(sy0, sy3);
+                    let hx1 = hole[2].clamp(sx0, sx3);
+                    let hy1 = hole[3].clamp(sy0, sy3);
+                    let ahx0 = ax0 + (hx0 - sx0);
+                    let ahy0 = ay0 + (hy0 - sy0);
+                    let ahx1 = ax0 + (hx1 - sx0);
+                    let ahy1 = ay0 + (hy1 - sy0);
+                    push_slice([sx0, sy0, sx3, hy0], [ax0, ay0, ax3, ahy0]);
+                    push_slice([sx0, hy1, sx3, sy3], [ax0, ahy1, ax3, ay3]);
+                    push_slice([sx0, hy0, hx0, hy1], [ax0, ahy0, ahx0, ahy1]);
+                    push_slice([hx1, hy0, sx3, hy1], [ahx1, ahy0, ax3, ahy1]);
+                } else {
+                    push_slice([sx0, sy0, sx3, sy3], [ax0, ay0, ax3, ay3]);
+                }
+            }
+        }
+
+        let count = self.glyphs.len() as u32 - start;
+        if count > 0 {
+            let px_rect = group_bounds.to_pixel_rect(1.0, target_extent);
+            self.push_batch(PipelineKind::ShadowBlit, 0, start, count, px_rect);
+        }
+        true
+    }
+
+    fn touch_cached_custom(&mut self, key: CustomCacheKey, extra: &Option<Arc<[u8]>>) {
+        let frame = self.layer_cache.frame();
+        if let Some(entry) = self.custom_cache.get_mut(&key)
+            && entry.extra == *extra
+        {
+            entry.last_used_frame = frame;
+            self.layer_cache.touch(entry.handle.id);
+        }
+    }
+
+    fn release_stale_custom_cache(&mut self) {
+        let frame = self.layer_cache.frame();
+        let layer_cache = &mut self.layer_cache;
+        self.custom_cache.retain(|_, entry| {
+            if entry.last_used_frame < frame {
+                layer_cache.release(entry.handle.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.layer_cache.evict_over_budget();
+        self.layer_cache.evict_idle(CUSTOM_CACHE_IDLE_FRAMES);
+        self.layer_bind_groups
+            .retain(|id, _| self.layer_cache.contains(*id));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_cached_custom(
+        &mut self,
+        device: &wgpu::Device,
+        key: CustomCacheKey,
+        cw: u32,
+        ch: u32,
+        px_bounds: Rect,
+        scale: f32,
+        cmd: &CustomDraw,
+        frame_allocs: &mut u64,
+    ) -> Option<LayerHandle> {
+        let frame = self.layer_cache.frame();
+        if let Some(entry) = self.custom_cache.get_mut(&key) {
+            if entry.extra == cmd.extra {
+                entry.last_used_frame = frame;
+                let handle = entry.handle;
+                self.layer_cache.touch(handle.id);
+                return Some(handle);
+            }
+            if entry.last_used_frame == frame {
+                return None;
+            }
+            if let Some(prev) = self.custom_cache.remove(&key) {
+                self.layer_cache.release(prev.handle.id);
+            }
+        }
+
+        let cache_format = custom_cache_format(self.pipelines.format);
+        let target_bw = bucket_size(cw);
+        let target_bh = bucket_size(ch);
+        while self.custom_cache.len() >= MAX_CUSTOM_CACHE_ENTRIES
+            || !self
+                .layer_cache
+                .can_acquire_within_budget(cw, ch, cache_format)
+        {
+            let victim_key = self
+                .custom_cache
+                .iter()
+                .filter(|(_, e)| {
+                    e.last_used_frame < frame
+                        && e.handle.bucket_width == target_bw
+                        && e.handle.bucket_height == target_bh
+                        && e.handle.format == cache_format
+                })
+                .min_by_key(|(_, e)| e.last_used_frame)
+                .map(|(k, _)| *k)
+                .or_else(|| {
+                    self.custom_cache
+                        .iter()
+                        .filter(|(_, e)| e.last_used_frame < frame)
+                        .min_by_key(|(_, e)| e.last_used_frame)
+                        .map(|(k, _)| *k)
+                });
+            let Some(vk) = victim_key else {
+                return None;
+            };
+            if let Some(removed) = self.custom_cache.remove(&vk) {
+                self.layer_cache.release(removed.handle.id);
+            }
+        }
+
+        let info = custom_render_info(&self.pipelines);
+        let bake_spec = CustomDrawSpec {
+            px_bounds: Rect::new(1.0, 1.0, px_bounds.width, px_bounds.height),
+            scale,
+            opacity: 1.0,
+            clip_rect: [0.0, 0.0, -1.0, -1.0],
+            clip_radii: [0.0; 4],
+            cmd,
+        };
+        let bake_index = self
+            .custom_nodes
+            .get_mut(&cmd.node)?
+            .prepare_bake(device, &info, &bake_spec);
+
+        let allocs_before = self.layer_cache.alloc_count();
+        let handle = self
+            .layer_cache
+            .acquire(device, cw, ch, cache_format);
+        let alloc_delta = self.layer_cache.alloc_count().saturating_sub(allocs_before);
+        *frame_allocs = frame_allocs.saturating_add(alloc_delta);
+
+        self.layer_bind_groups
+            .retain(|id, _| self.layer_cache.contains(*id));
+        if !self.layer_bind_groups.contains_key(&handle.id) {
+            let view = self.layer_cache.view(handle.id).unwrap();
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui cached layer group"),
+                layout: &self.pipelines.tex_sampler_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            });
+            self.layer_bind_groups.insert(handle.id, group);
+        }
+
+        if !self.custom_bake_nodes.contains(&cmd.node) {
+            self.custom_bake_nodes.push(cmd.node);
+        }
+        self.pending_custom_bakes.push(PendingCustomBake {
+            node: cmd.node,
+            handle,
+            bake_index,
+        });
+        if let Some(prev) = self.custom_cache.insert(
+            key,
+            CachedCustomEntry {
+                handle,
+                last_used_frame: frame,
+                extra: cmd.extra.clone(),
+            },
+        ) {
+            self.layer_cache.release(prev.handle.id);
+        }
+        Some(handle)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cached_layer_blit(
+        &mut self,
+        handle: LayerHandle,
+        px_bounds: Rect,
+        cw: u32,
+        ch: u32,
+        opacity: f32,
+        clip_rect: [f32; 4],
+        clip_radii: [f32; 4],
+        px_rect: PixelRect,
+    ) {
+        let start = self.images.len() as u32;
+        self.images.push(ImageInstance {
+            bounds: [px_bounds.x - 1.0, px_bounds.y - 1.0, cw as f32, ch as f32],
+            uv: [
+                0.0,
+                0.0,
+                cw as f32 / handle.bucket_width as f32,
+                ch as f32 / handle.bucket_height as f32,
+            ],
+            tint: [1.0, 1.0, 1.0, opacity],
+            radii: [-1.0, 0.0, 0.0, 0.0],
+            clip_rect,
+            clip_radii,
+        });
+        self.push_batch(PipelineKind::CachedLayer, handle.id, start, 1, px_rect);
+    }
+
+    fn flush_pending_bakes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_allocs: &mut u64,
+    ) {
+        if !self.pending_shadow_bakes.is_empty() {
+            let bake_globals = GlobalsUniform {
+                viewport_and_blur: [
+                    1.0 / SHADOW_ATLAS_SIZE as f32,
+                    1.0 / SHADOW_ATLAS_SIZE as f32,
+                    0.0,
+                    0.0,
+                ],
+                reproj_linear: [1.0, 0.0, 0.0, 1.0],
+                reproj_offset: [0.0; 4],
+                window_clip: [0.0; 4],
+            };
+            queue.write_buffer(&self.bake_globals_buffer, 0, slice_as_bytes(&[bake_globals]));
+            self.bake_shadow_pool.upload(
+                device,
+                queue,
+                &self.pipelines.storage_layout,
+                &self.pending_shadow_bakes,
+                frame_allocs,
+            );
+            let count = self.pending_shadow_bakes.len() as u32;
+            let load = if self.shadow_atlas_needs_clear {
+                self.shadow_atlas_needs_clear = false;
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let view = self.layer_cache.view(self.shadow_atlas_handle.id).unwrap();
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui shadow atlas bake"),
+            });
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ui shadow mask bake pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.pipelines.shadow_mask);
+                pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
+                pass.set_bind_group(1, &self.bake_shadow_pool.bind_group, &[]);
+                pass.draw(0..6, 0..count);
+            }
+            queue.submit(Some(encoder.finish()));
+            self.pending_shadow_bakes.clear();
+        }
+
+        if !self.pending_custom_bakes.is_empty() {
+            let info = custom_render_info(&self.pipelines);
+            for &node_id in &self.custom_bake_nodes {
+                if let Some(node) = self.custom_nodes.get_mut(&node_id) {
+                    node.upload_bakes(device, queue, &info, frame_allocs);
+                }
+            }
+            for bake in self.pending_custom_bakes.drain(..) {
+                let Some(node) = self.custom_nodes.get(&bake.node) else {
+                    continue;
+                };
+                let bake_globals = GlobalsUniform {
+                    viewport_and_blur: [
+                        1.0 / bake.handle.bucket_width.max(1) as f32,
+                        1.0 / bake.handle.bucket_height.max(1) as f32,
+                        0.0,
+                        0.0,
+                    ],
+                    reproj_linear: [1.0, 0.0, 0.0, 1.0],
+                    reproj_offset: [0.0; 4],
+                    window_clip: [0.0; 4],
+                };
+                queue.write_buffer(&self.bake_globals_buffer, 0, slice_as_bytes(&[bake_globals]));
+                let view = self.layer_cache.view(bake.handle.id).unwrap();
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ui custom cache bake"),
+                });
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("ui custom cache bake pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
+                    node.draw_bake(&mut pass, bake.bake_index);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+            self.custom_bake_nodes.clear();
+        }
+    }
+
+    pub fn prepare_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        backdrop: Option<BackdropBinding<'_>>,
+        damage_cull: Option<PixelRect>,
+    ) -> u64 {
+        let mut frame_allocs = 0u64;
+        self.layer_cache.begin_frame();
+        if self.shadow_atlas_full {
+            self.shadow_atlas_full = false;
+            let cur = self.layer_cache.frame();
+            if self
+                .shadow_patches
+                .values()
+                .any(|e| e.last_used_frame + 1 < cur)
+            {
+                self.shadow_allocator.clear();
+                self.shadow_patches.clear();
+                self.shadow_atlas_needs_clear = true;
+            }
+        }
+        self.quads.clear();
+        self.shadows.clear();
+        self.glasses.clear();
+        self.glyphs.clear();
+        self.images.clear();
+        self.custom_bake_nodes.clear();
+        self.custom_direct_nodes.clear();
+        for node in self.custom_nodes.values_mut() {
+            node.begin_frame();
+        }
+        self.occluders.clear();
+        self.resolved_clips.clear();
+        self.merged_batch_count = 0;
+        self.batches.clear();
+
+        let scale = tx.display_list.scale.max(0.1);
+        let clip_count = tx.clips.len();
+        self.resolved_clips.reserve(clip_count);
+        for cid in 0..clip_count {
+            let entry = tx
+                .clips
+                .resolved(ctk_scene::ClipId(cid as u32), &tx.transforms)
+                .map(|(rect, radii)| {
+                    let cr = rect.scale(scale);
+                    let r = radii.scale(scale).clamped(cr.width, cr.height).0;
+                    let is_int = is_int_rect(cr);
+                    let safe_inner = hollow_interior_rect(cr, r, 0.0, false, 1.0, 1.0);
+                    CachedClip {
+                        rect: cr,
+                        radii: r,
+                        is_int,
+                        safe_inner,
+                    }
+                });
+            self.resolved_clips.push(entry);
+        }
+        let has_backdrop = backdrop.is_some();
+        let (blur_uv_scale, reproj_linear, reproj_offset) = match backdrop {
+            Some(b) => {
+                let [a, b_c, c, d, tx_x, ty_y] = b.reprojection;
+                (
+                    [
+                        0.25 / b.blur_size[0].max(1) as f32,
+                        0.25 / b.blur_size[1].max(1) as f32,
+                    ],
+                    [a, b_c, c, d],
+                    [tx_x, ty_y, 1.0, 0.0],
+                )
+            }
+            None => ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+        };
+
+        let win_w = tx.display_list.viewport.width * scale;
+        let win_h = tx.display_list.viewport.height * scale;
+        let win_r = tx.display_list.corner_radius.max(0.0) * scale;
+        self.window_clip_px = [win_w, win_h, win_r];
+
+        let globals = GlobalsUniform {
+            viewport_and_blur: [
+                1.0 / target_extent[0].max(1) as f32,
+                1.0 / target_extent[1].max(1) as f32,
+                blur_uv_scale[0],
+                blur_uv_scale[1],
+            ],
+            reproj_linear,
+            reproj_offset,
+            window_clip: [win_w, win_h, win_r, 0.0],
+        };
+        queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
+
+        for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+            match cmd {
+                DrawCmd::PunchHole {
+                    rect,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    if tx.effects.effective_opacity(*effect) <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let x0 = (world.x * scale).ceil();
+                    let y0 = (world.y * scale).ceil();
+                    let x1 = ((world.x + world.width) * scale).floor();
+                    let y1 = ((world.y + world.height) * scale).floor();
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
+                    let Some(occ) =
+                        resolve_cached_clip(&self.resolved_clips, *clip, snapped)
+                            .clip_inner_box([x0, y0, x1, y1])
+                    else {
+                        continue;
+                    };
+                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
+                        self.occluders.push((cmd_idx, occ));
+                    }
+                }
+                DrawCmd::QuadSdf {
+                    rect,
+                    radii,
+                    shape,
+                    fill,
+                    border_width,
+                    transform,
+                    clip,
+                    effect,
+                    ..
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if fill[3] * opacity < 0.999 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
+                    let bw_px = *border_width * r_scale;
+                    let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
+                    let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
+                        Some([
+                            px_bounds.x.round(),
+                            px_bounds.y.round(),
+                            px_bounds.max_x().round(),
+                            px_bounds.max_y().round(),
+                        ])
+                    } else {
+                        hollow_interior_rect(
+                            px_bounds,
+                            r_px,
+                            bw_px,
+                            *shape == ShapeKind::Circle,
+                            16.0,
+                            512.0,
+                        )
+                    };
+                    let Some(occ) = base.and_then(|b| {
+                        resolve_cached_clip(&self.resolved_clips, *clip, px_bounds).clip_inner_box(b)
+                    }) else {
+                        continue;
+                    };
+                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
+                        self.occluders.push((cmd_idx, occ));
+                    }
+                }
+                DrawCmd::GlassPanel {
+                    rect,
+                    radii,
+                    border_width,
+                    mode,
+                    transform,
+                    clip,
+                    effect,
+                    ..
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if !matches!(mode, GlassMode::MovingOwnsBlur) || !has_backdrop || opacity < 0.999
+                    {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
+                    let bw_px = *border_width * r_scale;
+                    let Some(occ) =
+                        hollow_interior_rect(px_bounds, r_px, bw_px, false, 16.0, 512.0).and_then(
+                            |b| {
+                                resolve_cached_clip(&self.resolved_clips, *clip, px_bounds)
+                                    .clip_inner_box(b)
+                            },
+                        )
+                    else {
+                        continue;
+                    };
+                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
+                        self.occluders.push((cmd_idx, occ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let cutoff = shadow_cutoff(self.pipelines.format);
+
+        for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+            match cmd {
+                DrawCmd::QuadSdf {
+                    rect,
+                    radii,
+                    shape,
+                    fill,
+                    border_color,
+                    border_width,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_px = radii.scale(r_scale).0;
+                    let bw_px = *border_width * r_scale;
+                    let fill_rgba = [fill[0], fill[1], fill[2], fill[3] * opacity];
+                    let border_rgba = [
+                        border_color[0],
+                        border_color[1],
+                        border_color[2],
+                        border_color[3] * opacity,
+                    ];
+                    if fill_rgba[3] <= 0.0 && (bw_px <= 0.0 || border_rgba[3] <= 0.0) {
+                        continue;
+                    }
+                    self.emit_quad_cmd(
+                        cmd_idx,
+                        px_bounds,
+                        r_px,
+                        bw_px,
+                        *shape,
+                        fill_rgba,
+                        border_rgba,
+                        resolved_clip,
+                        target_extent,
+                        damage_cull,
+                    );
+                }
+
+                DrawCmd::ShadowSdf {
+                    rect,
+                    radii,
+                    shape,
+                    color,
+                    offset,
+                    blur_radius,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    let eff_alpha = color[3] * opacity;
+                    if eff_alpha <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let px_bounds = world.scale(scale);
+                    let blur_px = blur_radius.max(0.0) * r_scale;
+                    let spread = shadow_spread_px(blur_px, eff_alpha, cutoff);
+                    if spread <= 0.0 {
+                        continue;
+                    }
+                    let off_px = [offset[0] * scale * wscale[0], offset[1] * scale * wscale[1]];
+                    let mut shadow_rect_f = Rect::new(
+                        px_bounds.x + off_px[0] - spread,
+                        px_bounds.y + off_px[1] - spread,
+                        px_bounds.width + spread * 2.0,
+                        px_bounds.height + spread * 2.0,
+                    );
+                    let resolved_clip =
+                        resolve_cached_clip(&self.resolved_clips, *clip, shadow_rect_f);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    if let ResolvedClip::Aabb(aabb) = resolved_clip {
+                        shadow_rect_f = shadow_rect_f
+                            .intersect(Rect::from_min_max(aabb[0], aabb[1], aabb[2], aabb[3]));
+                        if shadow_rect_f.is_empty() {
+                            continue;
+                        }
+                    }
+                    let px_rect = shadow_rect_f.to_pixel_rect(1.0, target_extent);
+                    if px_rect.is_empty() {
+                        continue;
+                    }
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        continue;
+                    }
+                    if is_fully_occluded(
+                        [
+                            px_rect.x as f32,
+                            px_rect.y as f32,
+                            px_rect.max_x() as f32,
+                            px_rect.max_y() as f32,
+                        ],
+                        cmd_idx,
+                        &self.occluders,
+                    ) {
+                        continue;
+                    }
+                    let r_px = radii.scale(r_scale).0;
+                    let is_circle = *shape == ShapeKind::Circle;
+                    let color_rgba = [color[0], color[1], color[2], eff_alpha];
+                    if self.try_emit_cached_shadow(
+                        px_bounds,
+                        r_px,
+                        off_px,
+                        blur_px,
+                        spread,
+                        is_circle,
+                        color_rgba,
+                        resolved_clip,
+                        target_extent,
+                        damage_cull,
+                    ) {
+                        continue;
+                    }
+                    let _ = self.pipelines.ensure_shadow_sdf(device);
+                    let (clip_rect, clip_radii) = match resolved_clip {
+                        ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
+                        _ => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
+                    };
+                    let hole_rect =
+                        hollow_interior_rect(px_bounds, r_px, 0.0, is_circle, 4.0, 64.0)
+                            .unwrap_or([0.0; 4]);
+                    let start = self.shadows.len() as u32;
+                    self.shadows.push(ShadowInstance {
+                        bounds: px_bounds.to_array(),
+                        radii: r_px,
+                        color: color_rgba,
+                        clip_rect,
+                        clip_radii,
+                        params: [
+                            off_px[0],
+                            off_px[1],
+                            blur_px,
+                            if is_circle { 1.0 } else { 0.0 },
+                        ],
+                        hole_rect,
+                        outer_rect: [
+                            shadow_rect_f.x,
+                            shadow_rect_f.y,
+                            shadow_rect_f.max_x(),
+                            shadow_rect_f.max_y(),
+                        ],
+                    });
+                    self.push_batch(PipelineKind::ShadowSdf, 0, start, 1, px_rect);
+                }
+
+                DrawCmd::GlassPanel {
+                    rect,
+                    radii,
+                    tint,
+                    border_color,
+                    border_width,
+                    mode,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_px = radii.scale(r_scale).0;
+                    let bw_px = *border_width * r_scale;
+                    let sample_backdrop = matches!(mode, GlassMode::MovingOwnsBlur) && has_backdrop;
+                    if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
+                        let fill_rgba = [tint[0], tint[1], tint[2], tint[3] * opacity];
+                        let border_rgba = [
+                            border_color[0],
+                            border_color[1],
+                            border_color[2],
+                            border_color[3] * opacity,
+                        ];
+                        self.emit_quad_cmd(
+                            cmd_idx,
+                            px_bounds,
+                            r_px,
+                            bw_px,
+                            ShapeKind::Squircle,
+                            fill_rgba,
+                            border_rgba,
+                            resolved_clip,
+                            target_extent,
+                            damage_cull,
+                        );
+                        continue;
+                    }
+                    let px_rect = px_bounds.expand(1.5).to_pixel_rect(1.0, target_extent);
+                    if px_rect.is_empty() {
+                        continue;
+                    }
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        continue;
+                    }
+                    let Some((mut clip_rect, mut clip_radii)) = resolved_clip.to_shader_clip()
+                    else {
+                        continue;
+                    };
+                    let hollow = if clip_rect[2] < 0.0 {
+                        hollow_interior_rect(px_bounds, r_px, bw_px, false, 12.0, 512.0)
+                    } else {
+                        None
+                    };
+                    if let Some(inner) = hollow {
+                        clip_rect = [0.0, 0.0, -2.0, -2.0];
+                        clip_radii = inner;
+                    }
+                    let start = self.glasses.len() as u32;
+                    self.glasses.push(GlassInstance {
+                        bounds: px_bounds.to_array(),
+                        radii: r_px,
+                        tint: *tint,
+                        border_color: *border_color,
+                        clip_rect,
+                        clip_radii,
+                        params: [
+                            bw_px,
+                            if sample_backdrop { 1.0 } else { 0.0 },
+                            opacity,
+                            if has_backdrop { 1.0 } else { 0.0 },
+                        ],
+                    });
+                    if let Some(inner) = hollow {
+                        self.push_batch(PipelineKind::GlassHollow, 0, start, 1, px_rect);
+                        let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
+                        for piece in pieces.iter().take(count) {
+                            let inner_px = Rect::new(
+                                piece[0],
+                                piece[1],
+                                piece[2] - piece[0],
+                                piece[3] - piece[1],
+                            )
+                            .to_pixel_rect(1.0, target_extent);
+                            if inner_px.is_empty() {
+                                continue;
+                            }
+                            if let Some(cull) = damage_cull
+                                && inner_px.intersect(cull).is_empty()
+                            {
+                                continue;
+                            }
+                            let piece_start = if *piece == inner {
+                                start
+                            } else {
+                                let idx = self.glasses.len() as u32;
+                                self.glasses.push(GlassInstance {
+                                    bounds: px_bounds.to_array(),
+                                    radii: r_px,
+                                    tint: *tint,
+                                    border_color: *border_color,
+                                    clip_rect: [0.0, 0.0, -2.0, -2.0],
+                                    clip_radii: *piece,
+                                    params: [
+                                        bw_px,
+                                        if sample_backdrop { 1.0 } else { 0.0 },
+                                        opacity,
+                                        if has_backdrop { 1.0 } else { 0.0 },
+                                    ],
+                                });
+                                idx
+                            };
+                            self.push_batch(PipelineKind::GlassInterior, 0, piece_start, 1, inner_px);
+                        }
+                    } else {
+                        self.push_batch(PipelineKind::Glass, 0, start, 1, px_rect);
+                    }
+                }
+
+                DrawCmd::TextRun(run) => {
+                    let opacity = tx.effects.effective_opacity(run.effect);
+                    if opacity <= 0.0 || run.text.is_empty() {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(run.transform, run.rect);
+                    let run_px = world.scale(scale);
+                    let run_clip = resolve_cached_clip(&self.resolved_clips, run.clip, run_px);
+                    if matches!(run_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    if let Some(cull) = damage_cull {
+                        let approx = world
+                            .expand(run.font_size.max(8.0))
+                            .to_pixel_rect(scale, target_extent);
+                        if approx.intersect(cull).is_empty() {
+                            continue;
+                        }
+                    }
+                    let origin_px = [world.x * scale, world.y * scale];
+                    let run_unclipped = matches!(run_clip, ResolvedClip::Unclipped);
+                    let shaped = self.glyph_atlas.shape_text_run(run, scale).glyphs.clone();
+                    let start = self.glyphs.len() as u32;
+                    let mut group_bounds = Rect::ZERO;
+                    for sg in shaped {
+                        let abs_x = origin_px[0] + sg.x_px;
+                        let abs_y = origin_px[1] + sg.y_px;
+                        let Some(cached) = self.glyph_atlas.rasterize_glyph(
+                            queue,
+                            sg.font_id,
+                            sg.glyph_id,
+                            sg.size_px,
+                            abs_x.fract(),
+                        ) else {
+                            continue;
+                        };
+                        if cached.empty || cached.width == 0 || cached.height == 0 {
+                            continue;
+                        }
+                        let mut gx = abs_x.floor() + cached.bearing_x;
+                        let mut gy = abs_y.round() + cached.bearing_y;
+                        let mut gw = cached.width as f32;
+                        let mut gh = cached.height as f32;
+                        let mut uv = cached.uv;
+                        let (clip_rect, clip_radii) = if run_unclipped {
+                            ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
+                        } else {
+                            match resolve_cached_clip(
+                                &self.resolved_clips,
+                                run.clip,
+                                Rect::new(gx, gy, gw, gh),
+                            ) {
+                                ResolvedClip::Culled => continue,
+                                ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
+                                ResolvedClip::Aabb(aabb) => {
+                                    let Some((clipped_b, clipped_uv)) =
+                                        clip_uv_rect([gx, gy, gw, gh], uv, aabb)
+                                    else {
+                                        continue;
+                                    };
+                                    gx = clipped_b[0];
+                                    gy = clipped_b[1];
+                                    gw = clipped_b[2];
+                                    gh = clipped_b[3];
+                                    uv = clipped_uv;
+                                    ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
+                                }
+                                ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
+                            }
+                        };
+                        self.glyphs.push(GlyphInstance {
+                            bounds: [gx, gy, gw, gh],
+                            uv,
+                            color: [
+                                run.color[0],
+                                run.color[1],
+                                run.color[2],
+                                run.color[3] * opacity,
+                            ],
+                            clip_rect,
+                            clip_radii,
+                            params: [if cached.is_color { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                        });
+                        group_bounds = group_bounds.union(Rect::new(gx, gy, gw, gh));
+                    }
+                    let count = self.glyphs.len() as u32 - start;
+                    if count > 0 {
+                        let px_rect = group_bounds.to_pixel_rect(1.0, target_extent);
+                        self.push_batch(PipelineKind::Glyph, 0, start, count, px_rect);
+                    }
+                }
+
+                DrawCmd::GlyphRun {
+                    glyphs,
+                    color,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 || glyphs.is_empty() {
+                        continue;
+                    }
+                    let offset = tx.transforms.world_offset(*transform);
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let Some((clip_rect, clip_radii)) = resolve_cached_clip(
+                        &self.resolved_clips,
+                        *clip,
+                        Rect::new(0.0, 0.0, f32::MAX, f32::MAX),
+                    )
+                    .to_shader_clip() else {
+                        continue;
+                    };
+                    let start = self.glyphs.len() as u32;
+                    let mut group_bounds = Rect::ZERO;
+                    for g in glyphs {
+                        let abs_x = (g.x * wscale[0] + offset[0]) * scale;
+                        let abs_y = (g.y * wscale[1] + offset[1]) * scale;
+                        let Some(cached) = self.glyph_atlas.rasterize_glyph(
+                            queue,
+                            g.font_index,
+                            g.glyph_id,
+                            g.size_px * scale,
+                            abs_x.fract(),
+                        ) else {
+                            continue;
+                        };
+                        if cached.empty || cached.width == 0 || cached.height == 0 {
+                            continue;
+                        }
+                        let gx = abs_x.floor() + cached.bearing_x;
+                        let gy = abs_y.round() + cached.bearing_y;
+                        let gw = cached.width as f32;
+                        let gh = cached.height as f32;
+                        self.glyphs.push(GlyphInstance {
+                            bounds: [gx, gy, gw, gh],
+                            uv: cached.uv,
+                            color: [color[0], color[1], color[2], color[3] * opacity],
+                            clip_rect,
+                            clip_radii,
+                            params: [
+                                if cached.is_color || g.is_color {
+                                    1.0
+                                } else {
+                                    0.0
+                                },
+                                0.0,
+                                0.0,
+                                0.0,
+                            ],
+                        });
+                        group_bounds = group_bounds.union(Rect::new(gx, gy, gw, gh));
+                    }
+                    let count = self.glyphs.len() as u32 - start;
+                    if count > 0 {
+                        let px_rect = group_bounds.to_pixel_rect(1.0, target_extent);
+                        self.push_batch(PipelineKind::Glyph, 0, start, count, px_rect);
+                    }
+                }
+
+                DrawCmd::Icon {
+                    rect,
+                    name,
+                    tint,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let px_rect = world.to_pixel_rect(scale, target_extent);
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        continue;
+                    }
+                    let icon_px = px_bounds.width.max(px_bounds.height).round().max(1.0) as u32;
+                    let Some(entry) = self.icon_atlas.get_or_rasterize(queue, name, icon_px) else {
+                        continue;
+                    };
+                    let mut bounds = px_bounds.to_array();
+                    let mut uv = entry.uv;
+                    let (clip_rect, clip_radii) = match resolved_clip {
+                        ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
+                        ResolvedClip::Aabb(aabb) => {
+                            let Some((cb, cuv)) = clip_uv_rect(bounds, uv, aabb) else {
+                                continue;
+                            };
+                            bounds = cb;
+                            uv = cuv;
+                            ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
+                        }
+                        ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
+                        ResolvedClip::Culled => continue,
+                    };
+                    let start = self.images.len() as u32;
+                    self.images.push(ImageInstance {
+                        bounds,
+                        uv,
+                        tint: [tint[0], tint[1], tint[2], tint[3] * opacity],
+                        radii: [0.0; 4],
+                        clip_rect,
+                        clip_radii,
+                    });
+                    self.push_batch(PipelineKind::Image, 0, start, 1, px_rect);
+                }
+
+                DrawCmd::Image {
+                    rect,
+                    uv,
+                    texture_id,
+                    tint,
+                    radii,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let px_bounds = world.scale(scale);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let px_rect = world.to_pixel_rect(scale, target_extent);
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        continue;
+                    }
+                    let wscale = tx.transforms.world_scale(*transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
+                        continue;
+                    };
+                    let start = self.images.len() as u32;
+                    self.images.push(ImageInstance {
+                        bounds: px_bounds.to_array(),
+                        uv: *uv,
+                        tint: [tint[0], tint[1], tint[2], tint[3] * opacity],
+                        radii: radii.scale(r_scale).0,
+                        clip_rect,
+                        clip_radii,
+                    });
+                    self.push_batch(PipelineKind::Image, *texture_id, start, 1, px_rect);
+                }
+
+                DrawCmd::Custom(draw) => {
+                    let opacity = tx.effects.effective_opacity(draw.effect);
+                    if opacity <= 0.0 || !self.custom_nodes.contains_key(&draw.node) {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(draw.transform, draw.rect);
+                    let px_bounds = world.scale(scale);
+                    let resolved_clip =
+                        resolve_cached_clip(&self.resolved_clips, draw.clip, px_bounds);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let px_rect = world.expand(1.5).to_pixel_rect(scale, target_extent);
+                    if px_rect.is_empty() {
+                        continue;
+                    }
+                    let wscale = tx.transforms.world_scale(draw.transform);
+                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let cw = px_bounds.width.ceil().max(1.0) as u32 + 2;
+                    let ch = px_bounds.height.ceil().max(1.0) as u32 + 2;
+                    let cache_key = draw
+                        .cache_key
+                        .filter(|_| cw <= 1024 && ch <= 1024)
+                        .map(|content_key| CustomCacheKey {
+                            node: draw.node,
+                            group: draw.cache_group,
+                            width_bits: f32_key(px_bounds.width),
+                            height_bits: f32_key(px_bounds.height),
+                            scale_bits: f32_key(r_scale),
+                            content_key,
+                        });
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        if let Some(key) = cache_key {
+                            self.touch_cached_custom(key, &draw.extra);
+                        }
+                        continue;
+                    }
+                    if is_fully_occluded(
+                        [
+                            px_rect.x as f32,
+                            px_rect.y as f32,
+                            px_rect.max_x() as f32,
+                            px_rect.max_y() as f32,
+                        ],
+                        cmd_idx,
+                        &self.occluders,
+                    ) {
+                        continue;
+                    }
+                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
+                        continue;
+                    };
+                    if let Some(key) = cache_key
+                        && let Some(handle) = self.acquire_cached_custom(
+                            device,
+                            key,
+                            cw,
+                            ch,
+                            px_bounds,
+                            r_scale,
+                            draw,
+                            &mut frame_allocs,
+                        )
+                    {
+                        self.emit_cached_layer_blit(
+                            handle,
+                            px_bounds,
+                            cw,
+                            ch,
+                            opacity,
+                            clip_rect,
+                            clip_radii,
+                            px_rect,
+                        );
+                        continue;
+                    }
+
+                    let info = custom_render_info(&self.pipelines);
+                    let spec = CustomDrawSpec {
+                        px_bounds,
+                        scale: r_scale,
+                        opacity,
+                        clip_rect,
+                        clip_radii,
+                        cmd: draw,
+                    };
+                    if let Some(node) = self.custom_nodes.get_mut(&draw.node) {
+                        let start = node.prepare_direct(device, &info, &spec);
+                        if !self.custom_direct_nodes.contains(&draw.node) {
+                            self.custom_direct_nodes.push(draw.node);
+                        }
+                        self.push_batch(
+                            PipelineKind::CustomDirect,
+                            u64::from(draw.node.0),
+                            start,
+                            1,
+                            px_rect,
+                        );
+                    }
+                }
+
+                DrawCmd::PunchHole {
+                    rect,
+                    transform,
+                    clip,
+                    effect,
+                } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0.0 {
+                        continue;
+                    }
+                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let x0 = (world.x * scale).ceil();
+                    let y0 = (world.y * scale).ceil();
+                    let x1 = ((world.x + world.width) * scale).floor();
+                    let y1 = ((world.y + world.height) * scale).floor();
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, snapped);
+                    if matches!(resolved_clip, ResolvedClip::Culled) {
+                        continue;
+                    }
+                    let px_rect = snapped.to_pixel_rect(1.0, target_extent);
+                    if let Some(cull) = damage_cull
+                        && px_rect.intersect(cull).is_empty()
+                    {
+                        continue;
+                    }
+                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
+                        continue;
+                    };
+                    let start = self.quads.len() as u32;
+                    self.quads.push(QuadInstance {
+                        bounds: snapped.to_array(),
+                        clip_rect,
+                        clip_radii,
+                        ..Default::default()
+                    });
+                    self.push_batch(PipelineKind::PunchHole, 0, start, 1, px_rect);
+                }
+            }
+        }
+
+        self.release_stale_custom_cache();
+        self.flush_pending_bakes(device, queue, &mut frame_allocs);
+
+        self.sorted_quads.clear();
+        self.sorted_shadows.clear();
+        self.sorted_glasses.clear();
+        self.sorted_glyphs.clear();
+        self.sorted_images.clear();
+
+        for idx in 0..self.merged_batch_count {
+            let batch = &self.merged_batches[idx];
+            let (start, count) = match batch.pipeline {
+                PipelineKind::QuadSdf
+                | PipelineKind::QuadHollow
+                | PipelineKind::QuadSolid
+                | PipelineKind::QuadSolidOpaque
+                | PipelineKind::PunchHole => {
+                    let start = self.sorted_quads.len() as u32;
+                    for s in &batch.slices {
+                        let a = s.start as usize;
+                        self.sorted_quads
+                            .extend_from_slice(&self.quads[a..a + s.count as usize]);
+                    }
+                    (start, self.sorted_quads.len() as u32 - start)
+                }
+                PipelineKind::ShadowSdf => {
+                    let start = self.sorted_shadows.len() as u32;
+                    for s in &batch.slices {
+                        let a = s.start as usize;
+                        self.sorted_shadows
+                            .extend_from_slice(&self.shadows[a..a + s.count as usize]);
+                    }
+                    (start, self.sorted_shadows.len() as u32 - start)
+                }
+                PipelineKind::Glass | PipelineKind::GlassHollow | PipelineKind::GlassInterior => {
+                    let start = self.sorted_glasses.len() as u32;
+                    for s in &batch.slices {
+                        let a = s.start as usize;
+                        self.sorted_glasses
+                            .extend_from_slice(&self.glasses[a..a + s.count as usize]);
+                    }
+                    (start, self.sorted_glasses.len() as u32 - start)
+                }
+                PipelineKind::Glyph | PipelineKind::ShadowBlit => {
+                    let start = self.sorted_glyphs.len() as u32;
+                    for s in &batch.slices {
+                        let a = s.start as usize;
+                        self.sorted_glyphs
+                            .extend_from_slice(&self.glyphs[a..a + s.count as usize]);
+                    }
+                    (start, self.sorted_glyphs.len() as u32 - start)
+                }
+                PipelineKind::Image | PipelineKind::CachedLayer => {
+                    let start = self.sorted_images.len() as u32;
+                    for s in &batch.slices {
+                        let a = s.start as usize;
+                        self.sorted_images
+                            .extend_from_slice(&self.images[a..a + s.count as usize]);
+                    }
+                    (start, self.sorted_images.len() as u32 - start)
+                }
+                PipelineKind::CustomDirect => {
+                    self.custom_slice_scratch.clear();
+                    for s in &batch.slices {
+                        self.custom_slice_scratch.push((s.start, s.count));
+                    }
+                    let node_id = CustomNodeId(batch.texture_id as u32);
+                    if let Some(node) = self.custom_nodes.get_mut(&node_id) {
+                        node.compact_direct(&self.custom_slice_scratch)
+                    } else {
+                        (0, 0)
+                    }
+                }
+            };
+            if count > 0 {
+                self.batches.push(DrawBatch {
+                    pipeline: batch.pipeline,
+                    texture_id: batch.texture_id,
+                    start,
+                    count,
+                    bounds: batch.bounds,
+                });
+            }
+        }
+
+        self.quad_pool.upload(
+            device,
+            queue,
+            &self.pipelines.storage_layout,
+            &self.sorted_quads,
+            &mut frame_allocs,
+        );
+        self.shadow_pool.upload(
+            device,
+            queue,
+            &self.pipelines.storage_layout,
+            &self.sorted_shadows,
+            &mut frame_allocs,
+        );
+        self.glass_pool.upload(
+            device,
+            queue,
+            &self.pipelines.storage_layout,
+            &self.sorted_glasses,
+            &mut frame_allocs,
+        );
+        self.glyph_pool.upload(
+            device,
+            queue,
+            &self.pipelines.storage_layout,
+            &self.sorted_glyphs,
+            &mut frame_allocs,
+        );
+        self.image_pool.upload(
+            device,
+            queue,
+            &self.pipelines.storage_layout,
+            &self.sorted_images,
+            &mut frame_allocs,
+        );
+        if !self.custom_direct_nodes.is_empty() {
+            let info = custom_render_info(&self.pipelines);
+            for &node_id in &self.custom_direct_nodes {
+                if let Some(node) = self.custom_nodes.get_mut(&node_id) {
+                    node.upload_direct(device, queue, &info, &mut frame_allocs);
+                }
+            }
+            self.custom_direct_nodes.clear();
+        }
+
+        self.total_allocs = self.total_allocs.saturating_add(frame_allocs);
+        frame_allocs
+    }
+
+    pub fn encode_pass(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        redraw_rects: &[PixelRect],
+        is_full: bool,
+        backdrop: Option<BackdropBinding<'_>>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> u32 {
+        let backdrop_bind_group = backdrop.map(|b| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ui frame backdrop"),
+                layout: &self.pipelines.tex_sampler_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(b.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                ],
+            })
+        });
+        let glass_tex_group = backdrop_bind_group
+            .as_ref()
+            .unwrap_or(&self.fallback_backdrop_bind_group);
+
+        let mut damage_union = PixelRect::EMPTY;
+        if !is_full {
+            for rect in redraw_rects {
+                damage_union = damage_union.union(*rect);
+            }
+        }
+        #[allow(unused_mut)]
+        let mut narrow_clear = false;
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if !is_full && !damage_union.is_empty() {
+            unsafe {
+                if let Some(hal_view) = target_view.as_hal::<wgpu::hal::api::Vulkan>() {
+                    hal_view.set_damage_render_area(Some([
+                        damage_union.x,
+                        damage_union.y,
+                        damage_union.width,
+                        damage_union.height,
+                    ]));
+                    narrow_clear = redraw_rects.len() == 1;
+                }
+            }
+        }
+
+        let load = if is_full || narrow_clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui render pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let mut draw_calls = 0u32;
+
+        for rect in redraw_rects {
+            if rect.is_empty() {
+                continue;
+            }
+            pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
+            if !is_full && !narrow_clear {
+                pass.set_pipeline(&self.pipelines.scissor_clear);
+                pass.draw(0..3, 0..1);
+                draw_calls += 1;
+            }
+
+            let mut active_pipeline: Option<u8> = None;
+            let mut active_texture: Option<(bool, u64)> = None;
+
+            for batch in &self.batches {
+                if !is_full && batch.bounds.intersect(*rect).is_empty() {
+                    continue;
+                }
+                if batch.pipeline == PipelineKind::CustomDirect {
+                    if let Some(node) = self
+                        .custom_nodes
+                        .get(&CustomNodeId(batch.texture_id as u32))
+                    {
+                        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                        node.draw_direct(&mut pass, batch.start, batch.count);
+                        active_pipeline = None;
+                        active_texture = None;
+                        draw_calls += 1;
+                    }
+                    continue;
+                }
+                let pipe_id = match batch.pipeline {
+                    PipelineKind::QuadSdf | PipelineKind::QuadHollow => 0,
+                    PipelineKind::QuadSolid => 1,
+                    PipelineKind::QuadSolidOpaque => 2,
+                    PipelineKind::ShadowSdf => 3,
+                    PipelineKind::ShadowBlit => 4,
+                    PipelineKind::Glass | PipelineKind::GlassHollow => 5,
+                    PipelineKind::GlassInterior => 6,
+                    PipelineKind::Glyph => 7,
+                    PipelineKind::Image | PipelineKind::CachedLayer => 8,
+                    PipelineKind::PunchHole => 9,
+                    PipelineKind::CustomDirect => unreachable!(),
+                };
+                if active_pipeline != Some(pipe_id) {
+                    active_pipeline = Some(pipe_id);
+                    active_texture = None;
+                    match pipe_id {
+                        0 => {
+                            pass.set_pipeline(&self.pipelines.quad_sdf);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.quad_pool.bind_group, &[]);
+                        }
+                        1 => {
+                            pass.set_pipeline(&self.pipelines.quad_solid);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.quad_pool.bind_group, &[]);
+                        }
+                        2 => {
+                            pass.set_pipeline(&self.pipelines.quad_solid_opaque);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.quad_pool.bind_group, &[]);
+                        }
+                        3 => {
+                            let Some(shadow_pipe) = self.pipelines.shadow_sdf() else {
+                                continue;
+                            };
+                            pass.set_pipeline(shadow_pipe);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.shadow_pool.bind_group, &[]);
+                        }
+                        4 => {
+                            pass.set_pipeline(&self.pipelines.glyph);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.glyph_pool.bind_group, &[]);
+                            pass.set_bind_group(2, &self.shadow_atlas_bind_group, &[]);
+                        }
+                        5 => {
+                            pass.set_pipeline(&self.pipelines.glass);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.glass_pool.bind_group, &[]);
+                            pass.set_bind_group(2, glass_tex_group, &[]);
+                        }
+                        6 => {
+                            pass.set_pipeline(&self.pipelines.glass_interior);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.glass_pool.bind_group, &[]);
+                            pass.set_bind_group(2, glass_tex_group, &[]);
+                        }
+                        7 => {
+                            pass.set_pipeline(&self.pipelines.glyph);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.glyph_pool.bind_group, &[]);
+                            pass.set_bind_group(2, &self.glyph_bind_group, &[]);
+                        }
+                        8 => {
+                            pass.set_pipeline(&self.pipelines.image);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.image_pool.bind_group, &[]);
+                        }
+                        _ => {
+                            pass.set_pipeline(&self.pipelines.punch_hole);
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                            pass.set_bind_group(1, &self.quad_pool.bind_group, &[]);
+                        }
+                    }
+                }
+
+                if matches!(batch.pipeline, PipelineKind::Image | PipelineKind::CachedLayer) {
+                    let is_cached = batch.pipeline == PipelineKind::CachedLayer;
+                    let tex_key = (is_cached, batch.texture_id);
+                    if active_texture != Some(tex_key) {
+                        let group = if is_cached {
+                            self.layer_bind_groups
+                                .get(&batch.texture_id)
+                                .unwrap_or(&self.icon_bind_group)
+                        } else if batch.texture_id == 0 {
+                            &self.icon_bind_group
+                        } else if let Some(ext) = self.external_textures.get(&batch.texture_id) {
+                            ext
+                        } else {
+                            &self.icon_bind_group
+                        };
+                        pass.set_bind_group(2, group, &[]);
+                        active_texture = Some(tex_key);
+                    }
+                }
+
+                let verts = match batch.pipeline {
+                    PipelineKind::ShadowSdf
+                    | PipelineKind::QuadHollow
+                    | PipelineKind::GlassHollow => 0..24,
+                    _ => 0..6,
+                };
+                pass.draw(verts, batch.start..batch.start + batch.count);
+                draw_calls += 1;
+            }
+            if self.window_clip_px[2] > 0.0
+                && (is_full || window_corners_intersect(self.window_clip_px, *rect))
+            {
+                pass.set_pipeline(&self.pipelines.window_corner_mask);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.draw(0..24, 0..1);
+                draw_calls += 1;
+            }
+        }
+
+        draw_calls
+    }
+}
+
+fn window_corners_intersect(window_clip_px: [f32; 3], rect: PixelRect) -> bool {
+    let [w, h, r] = window_clip_px;
+    if r <= 0.0 || w <= 0.0 || h <= 0.0 || rect.is_empty() {
+        return false;
+    }
+    let r_clamped = r.min(0.5 * w.min(h));
+    let span_x = (r_clamped.ceil() + 1.0).min(w * 0.5);
+    let span_y = (r_clamped.ceil() + 1.0).min(h * 0.5);
+    let rx0 = rect.x as f32;
+    let ry0 = rect.y as f32;
+    let rx1 = rect.max_x() as f32;
+    let ry1 = rect.max_y() as f32;
+    let in_x = rx0 < span_x || rx1 > w - span_x;
+    let in_y = ry0 < span_y || ry1 > h - span_y;
+    in_x && in_y
+}
+
+fn custom_render_info(pipelines: &UiPipelines) -> CustomRenderInfo<'_> {
+    CustomRenderInfo {
+        format: pipelines.format,
+        cache_format: custom_cache_format(pipelines.format),
+        color_space: pipelines.color_space,
+        globals_layout: &pipelines.globals_layout,
+        storage_layout: &pipelines.storage_layout,
+        frag_storage_layout: &pipelines.frag_storage_layout,
+        shader_prelude: &pipelines.shader_prelude,
+        pipeline_cache: pipelines.saved_cache.as_ref(),
+    }
+}
+
+fn is_int_coord(v: f32) -> bool {
+    (v - v.round()).abs() <= 1e-3
+}
+
+fn is_int_rect(r: Rect) -> bool {
+    is_int_coord(r.x) && is_int_coord(r.y) && is_int_coord(r.max_x()) && is_int_coord(r.max_y())
+}
+
+fn intersect_box(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    if x1 <= x0 || y1 <= y0 {
+        [0.0; 4]
+    } else {
+        [x0, y0, x1, y1]
+    }
+}
+
+fn shadow_cutoff(format: wgpu::TextureFormat) -> f32 {
+    match format {
+        wgpu::TextureFormat::Rgba16Float => 0.5 / 1024.0,
+        _ => 0.5 / 255.0,
+    }
+}
+
+fn shadow_spread_px(blur_px: f32, alpha: f32, cutoff: f32) -> f32 {
+    if alpha <= cutoff {
+        return 0.0;
+    }
+    if blur_px <= 0.001 {
+        return 1.0;
+    }
+    let k = (0.5 * (alpha / cutoff).ln()).sqrt();
+    (blur_px * k + 0.5).ceil()
+}
+
+fn clip_uv_rect(bounds: [f32; 4], uv: [f32; 4], aabb: [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+    let x0 = bounds[0];
+    let y0 = bounds[1];
+    let x1 = x0 + bounds[2];
+    let y1 = y0 + bounds[3];
+    let cx0 = x0.max(aabb[0]);
+    let cy0 = y0.max(aabb[1]);
+    let cx1 = x1.min(aabb[2]);
+    let cy1 = y1.min(aabb[3]);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    let sw = bounds[2];
+    let sh = bounds[3];
+    let cu0 = uv[0] + (uv[2] - uv[0]) * ((cx0 - x0) / sw);
+    let cu1 = uv[0] + (uv[2] - uv[0]) * ((cx1 - x0) / sw);
+    let cv0 = uv[1] + (uv[3] - uv[1]) * ((cy0 - y0) / sh);
+    let cv1 = uv[1] + (uv[3] - uv[1]) * ((cy1 - y0) / sh);
+    Some(([cx0, cy0, cx1 - cx0, cy1 - cy0], [cu0, cv0, cu1, cv1]))
+}
+
+fn resolve_cached_clip(
+    clips: &[Option<CachedClip>],
+    clip: Option<ctk_scene::ClipId>,
+    item_px: Rect,
+) -> ResolvedClip {
+    let Some(cached) = clip.and_then(|id| clips.get(id.0 as usize).copied().flatten()) else {
+        return ResolvedClip::Unclipped;
+    };
+    let cr = cached.rect;
+    if cr.is_empty() {
+        return ResolvedClip::Culled;
+    }
+    let expanded = item_px.expand(1.5);
+    let vis = expanded.intersect(cr);
+    if vis.is_empty() {
+        return ResolvedClip::Culled;
+    }
+    let r = cached.radii;
+    let touches_corner = (r[0] > 0.0 && vis.x < cr.x + r[0] + 1.0 && vis.y < cr.y + r[0] + 1.0)
+        || (r[1] > 0.0 && vis.max_x() > cr.max_x() - r[1] - 1.0 && vis.y < cr.y + r[1] + 1.0)
+        || (r[2] > 0.0
+            && vis.max_x() > cr.max_x() - r[2] - 1.0
+            && vis.max_y() > cr.max_y() - r[2] - 1.0)
+        || (r[3] > 0.0 && vis.x < cr.x + r[3] + 1.0 && vis.max_y() > cr.max_y() - r[3] - 1.0);
+    if touches_corner {
+        return ResolvedClip::Rounded(cr.to_array(), r, cached.safe_inner);
+    }
+    if cached.is_int {
+        if item_px.x >= cr.x - 1e-3
+            && item_px.y >= cr.y - 1e-3
+            && item_px.max_x() <= cr.max_x() + 1e-3
+            && item_px.max_y() <= cr.max_y() + 1e-3
+        {
+            ResolvedClip::Unclipped
+        } else {
+            ResolvedClip::Aabb([
+                cr.x.round(),
+                cr.y.round(),
+                cr.max_x().round(),
+                cr.max_y().round(),
+            ])
+        }
+    } else if expanded.x >= cr.x + 1.5
+        && expanded.y >= cr.y + 1.5
+        && expanded.max_x() <= cr.max_x() - 1.5
+        && expanded.max_y() <= cr.max_y() - 1.5
+    {
+        ResolvedClip::Unclipped
+    } else {
+        ResolvedClip::Rounded(cr.to_array(), r, cached.safe_inner)
+    }
+}
+
+fn hollow_interior_rect(
+    px_bounds: Rect,
+    radii: [f32; 4],
+    border_px: f32,
+    is_circle: bool,
+    min_dim: f32,
+    min_area: f32,
+) -> Option<[f32; 4]> {
+    let r = Radii(radii).clamped(px_bounds.width, px_bounds.height).0;
+    let max_r = r[0].max(r[1]).max(r[2]).max(r[3]);
+    let edge_pad = if border_px > 0.0 {
+        border_px + 1.5
+    } else {
+        1.0
+    };
+    let mut best: Option<([f32; 4], f32)> = None;
+    let mut consider = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let iw = x1 - x0;
+        let ih = y1 - y0;
+        let area = iw * ih;
+        if iw >= min_dim && ih >= min_dim && area >= min_area && best.is_none_or(|(_, ba)| area > ba)
+        {
+            best = Some(([x0, y0, x1, y1], area));
+        }
+    };
+
+    let corner_inset = if is_circle {
+        (0.293 * max_r + 0.71 * edge_pad).max(edge_pad)
+    } else {
+        (0.16 * max_r + 0.85 * edge_pad).max(edge_pad)
+    };
+    consider(
+        (px_bounds.x + corner_inset).ceil(),
+        (px_bounds.y + corner_inset).ceil(),
+        (px_bounds.max_x() - corner_inset).floor(),
+        (px_bounds.max_y() - corner_inset).floor(),
+    );
+
+    if !is_circle && max_r > 0.0 {
+        let rx_l = r[0].max(r[3]);
+        let rx_r = r[1].max(r[2]);
+        let pad_l = if rx_l > 0.0 {
+            rx_l.max(edge_pad) + 0.5
+        } else {
+            edge_pad
+        };
+        let pad_r = if rx_r > 0.0 {
+            rx_r.max(edge_pad) + 0.5
+        } else {
+            edge_pad
+        };
+        consider(
+            (px_bounds.x + pad_l).ceil(),
+            (px_bounds.y + edge_pad).ceil(),
+            (px_bounds.max_x() - pad_r).floor(),
+            (px_bounds.max_y() - edge_pad).floor(),
+        );
+
+        let ry_t = r[0].max(r[1]);
+        let ry_b = r[2].max(r[3]);
+        let pad_t = if ry_t > 0.0 {
+            ry_t.max(edge_pad) + 0.5
+        } else {
+            edge_pad
+        };
+        let pad_b = if ry_b > 0.0 {
+            ry_b.max(edge_pad) + 0.5
+        } else {
+            edge_pad
+        };
+        consider(
+            (px_bounds.x + edge_pad).ceil(),
+            (px_bounds.y + pad_t).ceil(),
+            (px_bounds.max_x() - edge_pad).floor(),
+            (px_bounds.max_y() - pad_b).floor(),
+        );
+    }
+
+    best.map(|(rect, _)| rect)
+}
+
+fn is_fully_occluded(rect: [f32; 4], cmd_idx: usize, occluders: &[(usize, [f32; 4])]) -> bool {
+    for &(occ_idx, occ) in occluders {
+        if occ_idx > cmd_idx
+            && occ[0] <= rect[0]
+            && occ[1] <= rect[1]
+            && occ[2] >= rect[2]
+            && occ[3] >= rect[3]
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn subtract_occluders(
+    rect: [f32; 4],
+    cmd_idx: usize,
+    occluders: &[(usize, [f32; 4])],
+) -> ([[f32; 4]; 8], usize) {
+    let mut out = [[0.0_f32; 4]; 8];
+    out[0] = rect;
+    let mut count = 1usize;
+
+    for &(occ_idx, occ) in occluders {
+        if occ_idx <= cmd_idx || count == 0 {
+            continue;
+        }
+        let mut any_hit = false;
+        for p in out.iter().take(count) {
+            if p[0] < occ[2] && p[2] > occ[0] && p[1] < occ[3] && p[3] > occ[1] {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit {
+            continue;
+        }
+        let mut next = [[0.0_f32; 4]; 8];
+        let mut next_count = 0usize;
+        let mut overflow = false;
+        for p in out.iter().take(count) {
+            let ix0 = p[0].max(occ[0]);
+            let iy0 = p[1].max(occ[1]);
+            let ix1 = p[2].min(occ[2]);
+            let iy1 = p[3].min(occ[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                if next_count >= 8 {
+                    overflow = true;
+                    break;
+                }
+                next[next_count] = *p;
+                next_count += 1;
+                continue;
+            }
+            let strips = [
+                [p[0], p[1], p[2], iy0],
+                [p[0], iy1, p[2], p[3]],
+                [p[0], iy0, ix0, iy1],
+                [ix1, iy0, p[2], iy1],
+            ];
+            for s in strips {
+                if s[2] > s[0] && s[3] > s[1] {
+                    if next_count >= 8 {
+                        overflow = true;
+                        break;
+                    }
+                    next[next_count] = s;
+                    next_count += 1;
+                }
+            }
+            if overflow {
+                break;
+            }
+        }
+        if !overflow {
+            out = next;
+            count = next_count;
+        }
+    }
+
+    (out, count)
+}
+
+pub struct CompositorDriver {
+    pub renderer: UiRenderer,
+    pub damage: DamageTracker,
+    timestamps: TimestampRing,
+    last_tx: Option<SceneTransaction>,
+}
+
+impl CompositorDriver {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, renderer: UiRenderer) -> Self {
+        let timestamps = TimestampRing::new(device, queue);
+        Self {
+            renderer,
+            damage: DamageTracker::new(),
+            timestamps,
+            last_tx: None,
+        }
+    }
+
+    pub fn take_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<u64> {
+        self.timestamps.harvest(device);
+        self.timestamps.drain_completed()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        target_extent: [u32; 2],
+        buffer_age: u32,
+        backdrop: Option<BackdropBinding<'_>>,
+        tx: Option<&SceneTransaction>,
+    ) -> FrameProfile {
+        let gpu_pass_ns = self.timestamps.harvest(device);
+        let prep_clock = Clock::start();
+
+        let (scene, explicit_full, present_damage) = match tx {
+            Some(scene) => {
+                let scale = scene.display_list.scale.max(0.1);
+                let mut present = Vec::with_capacity(scene.dirty_rects.len());
+                for r in &scene.dirty_rects {
+                    let px = r.to_pixel_rect(scale, target_extent).align_16(target_extent);
+                    if !px.is_empty() {
+                        present.push(px);
+                    }
+                }
+                (Some(scene), scene.full_redraw, present)
+            }
+            None => (self.last_tx.as_ref(), false, Vec::new()),
+        };
+
+        let (redraw_rects, is_full) = if explicit_full {
+            (vec![PixelRect::full(target_extent)], true)
+        } else {
+            self.damage
+                .redraw_damage(&present_damage, buffer_age, target_extent)
+        };
+
+        let damage_cull = if is_full {
+            None
+        } else {
+            let mut u = PixelRect::EMPTY;
+            for r in &redraw_rects {
+                u = u.union(*r);
+            }
+            (!u.is_empty()).then_some(u)
+        };
+
+        let mut alloc_count = 0u64;
+        if let Some(active_scene) = scene {
+            if !redraw_rects.is_empty() {
+                alloc_count = self.renderer.prepare_scene(
+                    device,
+                    queue,
+                    active_scene,
+                    target_extent,
+                    backdrop,
+                    damage_cull,
+                );
+            }
+        }
+        let cpu_prepare_ns = prep_clock.elapsed_ns();
+
+        let encode_clock = Clock::start();
+        let mut draw_calls = 0u32;
+        let mut command_buffer = None;
+        let mut used_ts_slot = None;
+
+        if scene.is_some() && !redraw_rects.is_empty() {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui compositor encoder"),
+            });
+            let ts_slot = self.timestamps.acquire_slot();
+            if let Some(slot_idx) = ts_slot {
+                self.timestamps.begin_encoder(slot_idx, &mut encoder);
+            }
+            let pass_ts = ts_slot.and_then(|s| self.timestamps.pass_writes(s));
+            draw_calls = self.renderer.encode_pass(
+                device,
+                &mut encoder,
+                target_view,
+                &redraw_rects,
+                is_full,
+                backdrop,
+                pass_ts,
+            );
+            if let Some(slot_idx) = ts_slot {
+                self.timestamps.end_and_resolve(slot_idx, &mut encoder);
+                used_ts_slot = Some(slot_idx);
+            }
+            command_buffer = Some(encoder.finish());
+        }
+        let cpu_encode_ns = encode_clock.elapsed_ns();
+
+        let submit_clock = Clock::start();
+        if let Some(cmd) = command_buffer {
+            queue.submit(Some(cmd));
+            if let Some(slot_idx) = used_ts_slot {
+                self.timestamps.start_async_read(slot_idx);
+            }
+        }
+        let cpu_submit_ns = submit_clock.elapsed_ns();
+
+        let recorded_present = if explicit_full {
+            vec![PixelRect::full(target_extent)]
+        } else {
+            present_damage
+        };
+        self.damage.push_frame(&recorded_present, target_extent);
+        if let Some(scene) = tx {
+            self.last_tx = Some(scene.clone());
+        }
+
+        let damage_px: u64 = redraw_rects.iter().map(|r| r.area()).sum();
+        FrameProfile {
+            cpu_prepare_ns,
+            cpu_encode_ns,
+            cpu_submit_ns,
+            gpu_pass_ns,
+            alloc_count,
+            damage_px,
+            full_redraw: is_full,
+            draw_calls,
+            present_damage: recorded_present,
+        }
+    }
+}
+
+#[cfg(test)]
+mod corner_mask_tests {
+    use super::*;
+
+    #[test]
+    fn window_corners_intersect_checks_only_corner_boxes_and_zero_radius() {
+        let clip = [1600.0, 1000.0, 12.0];
+        assert!(!window_corners_intersect([1600.0, 1000.0, 0.0], PixelRect::new(0, 0, 1600, 1000)));
+        assert!(window_corners_intersect(clip, PixelRect::new(0, 0, 8, 8)));
+        assert!(window_corners_intersect(clip, PixelRect::new(1590, 0, 10, 10)));
+        assert!(window_corners_intersect(clip, PixelRect::new(0, 990, 10, 10)));
+        assert!(window_corners_intersect(clip, PixelRect::new(1590, 990, 10, 10)));
+        assert!(!window_corners_intersect(clip, PixelRect::new(200, 200, 400, 300)));
+        assert!(!window_corners_intersect(clip, PixelRect::new(200, 0, 400, 40)));
+        assert!(!window_corners_intersect(clip, PixelRect::new(0, 200, 40, 400)));
+    }
+}

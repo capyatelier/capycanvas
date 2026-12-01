@@ -633,3 +633,8 @@ native-color-stroke-recording-compression-failed = Kayıt sıkıştırılamadı
 native-color-stroke-recording-save-failed = Fırça darbesi kaydı kaydedilemedi.
 
 native-color-save-stroke-recording = Fırça darbesi kaydını kaydet
+
+
+common-window-minimize = Küçült
+common-window-maximize = Ekranı Kapla
+common-window-restore = Geri Yükle

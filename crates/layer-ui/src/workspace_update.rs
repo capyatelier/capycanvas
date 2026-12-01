@@ -34,7 +34,7 @@
 use crate::{Bounds, DropHint, Panel, TabDragPreview};
 use serde::Serialize;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct WorkspaceUpdate {
     pub revision: u64,
     pub model_revision: u64,

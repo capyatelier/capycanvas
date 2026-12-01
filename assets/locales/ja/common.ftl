@@ -457,3 +457,8 @@ native-color-stroke-recording-compression-failed = 記録を圧縮できませ�
 native-color-stroke-recording-save-failed = ストローク記録を保存できませんでした。
 
 native-color-save-stroke-recording = ストローク記録を保存
+
+
+common-window-minimize = 最小化
+common-window-maximize = 最大化
+common-window-restore = 元のサイズに戻す

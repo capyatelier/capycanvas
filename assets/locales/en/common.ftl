@@ -639,3 +639,8 @@ native-color-stroke-recording-compression-failed = Recording compression failed
 native-color-stroke-recording-save-failed = Could not save the stroke recording.
 
 native-color-save-stroke-recording = Save stroke recording
+
+
+common-window-minimize = Minimize
+common-window-maximize = Maximize
+common-window-restore = Restore

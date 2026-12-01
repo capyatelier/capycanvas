@@ -1,0 +1,221 @@
+pub mod a11y;
+pub mod clock;
+pub mod input;
+pub mod platform;
+pub mod surface;
+pub mod window;
+
+pub use a11y::{HeadlessAccessibility, HeadlessAccessibilityHandle};
+pub use clock::{DEFAULT_INITIAL_TIME_NS, DEFAULT_REFRESH_HZ, SyntheticClock};
+pub use input::{
+    HeadlessEvent, ImeEvent, ImeState, InputPhase, KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_RETURN,
+    KeyEvent, KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,
+};
+pub use platform::{
+    HeadlessEmbeddedHost, HeadlessRuntimePlatform, HeadlessShellController,
+};
+pub use surface::{
+    HeadlessPresentationDriver, OffscreenFrameSnapshot, OffscreenSurface, PopupSlot,
+    PresentationCompletion, PresentationMode,
+};
+pub use window::{ActivePopupState, HeadlessWindowConfig, HeadlessWindowState};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+    use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn synthetic_clock_steps_deterministically() {
+        let clock = SyntheticClock::new(1_000_000_000, 120.0);
+        assert_eq!(clock.now_ns(), 1_000_000_000);
+        assert_eq!(clock.period_ns(), 8_333_333);
+        assert_eq!(clock.advance_frame(), 1_008_333_333);
+        assert_eq!(clock.advance_ms(4), 1_012_333_333);
+        assert_eq!(clock.advance_to(1_010_000_000), 1_012_333_333);
+        assert_eq!(clock.advance_to(1_015_000_000), 1_015_000_000);
+        clock.set_refresh_hz(60.0);
+        assert_eq!(clock.period_ns(), 16_666_667);
+        assert_eq!(clock.advance_frame(), 1_031_666_667);
+    }
+
+    #[test]
+    fn presentation_driver_handles_auto_and_manual_modes() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .expect("hardware GPU adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("headless surface test device"),
+            ..Default::default()
+        }))
+        .expect("device creation");
+
+        let mut surface =
+            OffscreenSurface::new(wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::empty());
+        let tex = surface.configure(&device, [64, 48]);
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear offscreen"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.25,
+                            g: 0.5,
+                            b: 0.75,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        queue.submit(Some(encoder.finish()));
+
+        let snapshot = surface
+            .snapshot(&device, &queue, Vec::new())
+            .expect("offscreen snapshot");
+        let pixels = snapshot.readback_bgra8();
+        assert_eq!(pixels.len(), 64 * 48 * 4);
+        assert!((pixels[0] as i32 - 191).abs() <= 2);
+        assert!((pixels[1] as i32 - 128).abs() <= 2);
+        assert!((pixels[2] as i32 - 64).abs() <= 2);
+        assert_eq!(pixels[3], 255);
+
+        let clock = Arc::new(SyntheticClock::new(2_000_000_000, 120.0));
+        let driver = HeadlessPresentationDriver::new(
+            clock.clone(),
+            PresentationMode::Manual,
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+        driver.request_main_frame_callback();
+        driver.request_main_feedback(7);
+        assert!(driver.record_present(None, snapshot.clone()).is_none());
+        assert_eq!(driver.pending_main_feedback_count(), 1);
+        assert!(driver.main_frame_callback_pending());
+
+        let completion = driver.tick_vblank();
+        assert_eq!(completion.presented_ns, 2_008_333_333);
+        assert_eq!(completion.main_feedback_seqs, vec![7]);
+        assert!(completion.fire_frame_callback);
+        assert_eq!(driver.pending_main_feedback_count(), 0);
+        assert!(!driver.main_frame_callback_pending());
+
+        driver.set_mode(PresentationMode::Auto);
+        driver.request_main_frame_callback();
+        driver.request_main_feedback(8);
+        let auto = driver
+            .record_present(None, snapshot)
+            .expect("auto mode completes immediately");
+        assert_eq!(auto.presented_ns, 2_016_666_666);
+        assert_eq!(auto.main_feedback_seqs, vec![8]);
+        assert!(auto.fire_frame_callback);
+    }
+
+    #[test]
+    fn window_state_tracks_maximize_and_popups() {
+        let config = HeadlessWindowConfig::default()
+            .with_initial_size([1100, 760])
+            .with_maximized_size([1600, 1000]);
+        let mut state = HeadlessWindowState::new(&config);
+        let focus_changed = state.apply_configure([1100, 760], 1.0, false, true);
+        assert!(focus_changed);
+        assert!(state.configured && state.activated);
+
+        state.maximize();
+        assert!(state.maximized);
+        assert_eq!(state.logical_size, [1600, 1000]);
+        state.unmaximize();
+        assert!(!state.maximized);
+        assert_eq!(state.logical_size, [1100, 760]);
+
+        let (closed, serial, size) = state.open_popup(PopupSlot::Tooltip, 1, [120, 32], 100);
+        assert!(closed.is_empty());
+        assert!(serial > 0);
+        assert_eq!(size, [120, 32]);
+        let (closed, _, _) = state.open_popup(PopupSlot::Menu, 2, [220, 300], 200);
+        assert_eq!(closed, vec![(PopupSlot::Tooltip, 1)]);
+        assert!(state.popup(PopupSlot::Tooltip).is_none());
+        assert_eq!(state.popup(PopupSlot::Menu).unwrap().generation, 2);
+    }
+
+    #[test]
+    fn accessibility_handle_records_updates_and_dispatches_actions() {
+        let handle = HeadlessAccessibilityHandle::default();
+        let (tx, rx) = mpsc::channel();
+        let root = NodeId(1);
+        let initial = TreeUpdate {
+            nodes: vec![(root, Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(root)),
+            tree_id: TreeId::ROOT,
+            focus: root,
+        };
+        let mut a11y = handle.bind(
+            initial,
+            Box::new(move |req| {
+                let _ = tx.send(req);
+            }),
+        );
+        a11y.set_root_bounds(1200.0, 900.0);
+        a11y.set_focused(true);
+        assert_eq!(handle.update_count(), 1);
+        assert_eq!(handle.root_bounds(), Some([1200.0, 900.0]));
+        assert!(handle.focused());
+
+        assert!(handle.send_action(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: root,
+            data: None,
+        }));
+        assert_eq!(rx.try_recv().unwrap().target_node, root);
+    }
+
+    #[test]
+    fn accessibility_handle_materializes_delta_updates_and_prunes_removed_nodes() {
+        let handle = HeadlessAccessibilityHandle::default();
+        let root = NodeId(1);
+        let child_a = NodeId(2);
+        let child_b = NodeId(3);
+        let mut root_node = Node::new(Role::Window);
+        root_node.set_children(vec![child_a, child_b]);
+        let mut a11y = handle.bind(
+            TreeUpdate {
+                nodes: vec![
+                    (root, root_node),
+                    (child_a, Node::new(Role::Button)),
+                    (child_b, Node::new(Role::Button)),
+                ],
+                tree: Some(TreeInfo::new(root)),
+                tree_id: TreeId::ROOT,
+                focus: root,
+            },
+            Box::new(|_| {}),
+        );
+
+        let mut updated_root = Node::new(Role::Window);
+        updated_root.set_children(vec![child_a]);
+        a11y.update_tree(TreeUpdate {
+            nodes: vec![(root, updated_root)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: child_a,
+        });
+
+        assert_eq!(handle.update_count(), 2);
+        let tree = handle.latest_tree().expect("materialized tree");
+        let ids: Vec<NodeId> = tree.nodes.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![root, child_a]);
+        assert_eq!(tree.focus, child_a);
+        assert_eq!(tree.tree.unwrap().root, root);
+    }
+}

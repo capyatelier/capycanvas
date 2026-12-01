@@ -1,0 +1,1962 @@
+use ctk_scene::{
+    Color, CustomDraw, CustomNodeId, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
+    HitTestRegions, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextRun,
+    TransformId, TransformTree,
+};
+
+use crate::{
+    BackdropBinding, CompositorDriver, CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo,
+    CustomRenderNode, CustomStorageBuffer, LayerCache, PrewarmQueue, SurfaceColorSpace, UiRenderer,
+    bucket_size,
+};
+
+const CORNER_FIT: f32 = 0.54;
+const TEST_SURFACE_RADIUS: f32 = 18.0;
+
+fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneTransaction {
+    let mut transforms = TransformTree::new();
+    let moving_tx = transforms.push(Some(TransformId(0)), offset, [1.0, 1.0]);
+    transforms.resolve();
+    let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
+
+    let left_panel = Rect::new(24.0, 48.0, 220.0, 420.0);
+    list.push(DrawCmd::ShadowSdf {
+        rect: left_panel,
+        radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.24],
+        offset: [0.0, 4.0],
+        blur_radius: 10.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::GlassPanel {
+        rect: left_panel,
+        radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        tint: [0.16, 0.17, 0.20, 0.88],
+        border_color: [1.0, 1.0, 1.0, 0.12],
+        border_width: 1.0,
+        mode: GlassMode::StillCanvasBlur,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::TextRun(TextRun::new(
+        "Layers",
+        Rect::new(40.0, 64.0, 180.0, 20.0),
+        13.0,
+        [0.95, 0.95, 0.97, 1.0],
+        TransformId(0),
+        None,
+        EffectId(0),
+    )));
+
+    let moving_panel = Rect::new(520.0, 120.0, 220.0, 260.0);
+    list.push(DrawCmd::ShadowSdf {
+        rect: moving_panel,
+        radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.24],
+        offset: [0.0, 4.0],
+        blur_radius: 10.0,
+        transform: moving_tx,
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::GlassPanel {
+        rect: moving_panel,
+        radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        tint: [0.18, 0.19, 0.23, 0.88],
+        border_color: [1.0, 1.0, 1.0, 0.14],
+        border_width: 1.0,
+        mode: GlassMode::MovingOwnsBlur,
+        transform: moving_tx,
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(536.0, 176.0, 188.0, 32.0),
+        radii: Radii::uniform(8.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.30, 0.52, 0.88, 0.92],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: moving_tx,
+        clip: None,
+        effect: EffectId(0),
+    });
+    let dirty_rect = moving_panel.translate(offset[0], offset[1]).expand(32.0);
+    SceneTransaction {
+        display_list: list,
+        transforms,
+        clips: Default::default(),
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: vec![dirty_rect],
+        full_redraw: true,
+    }
+}
+
+fn headless_device() -> (wgpu::Device, wgpu::Queue) {
+    static SHARED: std::sync::OnceLock<(wgpu::Device, wgpu::Queue)> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+                .expect("hardware GPU adapter required");
+            let features = adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ctk-render test device"),
+                required_features: features,
+                required_limits: adapter.limits(),
+                memory_hints: Default::default(),
+                trace: Default::default(),
+                experimental_features: Default::default(),
+            }))
+            .expect("device creation failed")
+        })
+        .clone()
+}
+
+fn create_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ui test target"),
+        size: wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_backdrop(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    extent: [u32; 2],
+) -> (wgpu::Texture, wgpu::TextureView, [u32; 2]) {
+    let bw = extent[0].div_ceil(4).max(1);
+    let bh = extent[1].div_ceil(4).max(1);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ui test backdrop"),
+        size: wgpu::Extent3d {
+            width: bw,
+            height: bh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut pixels = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        for x in 0..bw {
+            let i = ((y * bw + x) * 4) as usize;
+            pixels[i] = ((x * 255) / bw.max(1)) as u8;
+            pixels[i + 1] = ((y * 255) / bh.max(1)) as u8;
+            pixels[i + 2] = 140;
+            pixels[i + 3] = 255;
+        }
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bw * 4),
+            rows_per_image: Some(bh),
+        },
+        wgpu::Extent3d {
+            width: bw,
+            height: bh,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view, [bw, bh])
+}
+
+fn readback_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: [u32; 2],
+) -> Vec<u8> {
+    let bytes_per_row = (extent[0] * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ui test readback"),
+        size: u64::from(bytes_per_row) * u64::from(extent[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(extent[1]),
+            },
+        },
+        wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    rx.recv().unwrap().unwrap();
+
+    let mapped = slice.get_mapped_range().unwrap();
+    let row_len = (extent[0] * 4) as usize;
+    let mut out = vec![0u8; row_len * extent[1] as usize];
+    for y in 0..extent[1] as usize {
+        let src_start = y * bytes_per_row as usize;
+        let dst_start = y * row_len;
+        out[dst_start..dst_start + row_len]
+            .copy_from_slice(&mapped[src_start..src_start + row_len]);
+    }
+    drop(mapped);
+    buffer.unmap();
+    out
+}
+
+fn squircle_sdf_cpu(p: [f32; 2], bounds: [f32; 4], radii: [f32; 4]) -> f32 {
+    let norm = |vx: f32, vy: f32| -> f32 {
+        let qx = vx * vx;
+        let qy = vy * vy;
+        (qx * qx + qy * qy).sqrt().sqrt()
+    };
+    let half = [bounds[2] * 0.5, bounds[3] * 0.5];
+    let q = [p[0] - bounds[0] - half[0], p[1] - bounds[1] - half[1]];
+    let factors = [
+        bounds[2] / (radii[0] + radii[1]).max(0.0001),
+        bounds[2] / (radii[2] + radii[3]).max(0.0001),
+        bounds[3] / (radii[0] + radii[3]).max(0.0001),
+        bounds[3] / (radii[1] + radii[2]).max(0.0001),
+    ];
+    let f = factors.into_iter().fold(1.0_f32, f32::min);
+    let r = radii.map(|v| v.max(0.0) * f);
+    let mut field = (q[0].abs() - half[0]).max(q[1].abs() - half[1]);
+    let far = [bounds[0] + bounds[2], bounds[1] + bounds[3]];
+    if p[0] < bounds[0] + r[0] && p[1] < bounds[1] + r[0] {
+        field = field.max(norm(p[0] - bounds[0] - r[0], p[1] - bounds[1] - r[0]) - r[0]);
+    }
+    if p[0] > far[0] - r[1] && p[1] < bounds[1] + r[1] {
+        field = field.max(norm(p[0] - (far[0] - r[1]), p[1] - (bounds[1] + r[1])) - r[1]);
+    }
+    if p[0] > far[0] - r[2] && p[1] > far[1] - r[2] {
+        field = field.max(norm(p[0] - far[0] + r[2], p[1] - far[1] + r[2]) - r[2]);
+    }
+    if p[0] < bounds[0] + r[3] && p[1] > far[1] - r[3] {
+        field = field.max(norm(p[0] - (bounds[0] + r[3]), p[1] - (far[1] - r[3])) - r[3]);
+    }
+    field
+}
+
+#[test]
+fn incremental_damage_matches_full_redraw() {
+    let (device, queue) = headless_device();
+    let extent = [960, 640];
+    let viewport = [extent[0] as f32, extent[1] as f32];
+    let scale = 1.0;
+
+    let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+
+    let (inc_tex, inc_view) = create_target(&device, extent);
+    let (full_tex, full_view) = create_target(&device, extent);
+
+    let renderer_inc = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver_inc = CompositorDriver::new(&device, &queue, renderer_inc);
+
+    let scene1 = test_damage_scene(viewport, scale, [0.0, 0.0]);
+    let old_dirty = scene1.dirty_rects[0];
+    let p1 = driver_inc.render(
+        &device,
+        &queue,
+        &inc_view,
+        extent,
+        0,
+        Some(backdrop),
+        Some(&scene1),
+    );
+    assert!(p1.full_redraw);
+
+    let mut scene2 = test_damage_scene(viewport, scale, [-36.0, 22.0]);
+    let new_dirty = scene2.dirty_rects[0];
+    scene2.dirty_rects = vec![old_dirty.union(new_dirty)];
+    scene2.full_redraw = false;
+
+    let p2 = driver_inc.render(
+        &device,
+        &queue,
+        &inc_view,
+        extent,
+        1,
+        Some(backdrop),
+        Some(&scene2),
+    );
+    assert!(!p2.full_redraw);
+    assert!(p2.damage_px > 0);
+    assert!(p2.damage_px < u64::from(extent[0]) * u64::from(extent[1]));
+
+    let renderer_full = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver_full = CompositorDriver::new(&device, &queue, renderer_full);
+    let mut scene2_full = scene2.clone();
+    scene2_full.full_redraw = true;
+    let p_full = driver_full.render(
+        &device,
+        &queue,
+        &full_view,
+        extent,
+        0,
+        Some(backdrop),
+        Some(&scene2_full),
+    );
+    assert!(p_full.full_redraw);
+
+    let inc_bytes = readback_rgba8(&device, &queue, &inc_tex, extent);
+    let full_bytes = readback_rgba8(&device, &queue, &full_tex, extent);
+    assert_eq!(inc_bytes.len(), full_bytes.len());
+
+    let mut mismatches = 0usize;
+    for (idx, (a, b)) in inc_bytes.chunks_exact(4).zip(full_bytes.chunks_exact(4)).enumerate() {
+        if a != b {
+            mismatches += 1;
+            if mismatches <= 5 {
+                let x = idx as u32 % extent[0];
+                let y = idx as u32 / extent[0];
+                eprintln!("pixel mismatch at ({x},{y}): inc={a:?} full={b:?}");
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "incremental damage diverged from full redraw");
+
+    let mut scene3 = test_damage_scene(viewport, scale, [-48.0, 26.0]);
+    let s3_dirty = scene3.dirty_rects[0];
+    scene3.dirty_rects = vec![new_dirty.union(s3_dirty)];
+    scene3.full_redraw = false;
+    let p3 = driver_inc.render(
+        &device,
+        &queue,
+        &inc_view,
+        extent,
+        2,
+        Some(backdrop),
+        Some(&scene3),
+    );
+    assert!(
+        !p3.full_redraw,
+        "double-buffered age=2 frame must remain incremental after a prior full frame"
+    );
+}
+
+#[test]
+fn squircle_corners_match_superellipse_and_corner_fit() {
+    let (device, queue) = headless_device();
+
+    for &scale in &[1.0_f32, 2.0_f32] {
+        for &(dark, fill) in &[
+            (false, [0.95_f32, 0.95, 0.96, 1.0]),
+            (true, [0.14_f32, 0.15, 0.17, 1.0]),
+        ] {
+            let extent = [(128.0 * scale) as u32, (128.0 * scale) as u32];
+            let (tex, view) = create_target(&device, extent);
+            let renderer = UiRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8Unorm,
+                SurfaceColorSpace::Srgb,
+                None,
+            );
+            let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+            let rect = Rect::new(16.0, 16.0, 96.0, 96.0);
+            let mut list = DisplayList::new(Size::new(128.0, 128.0), scale);
+            list.push(DrawCmd::QuadSdf {
+                rect,
+                radii: Radii::uniform(TEST_SURFACE_RADIUS),
+                shape: ShapeKind::Squircle,
+                fill,
+                border_color: Color::TRANSPARENT.to_array(),
+                border_width: 0.0,
+                transform: TransformId(0),
+                clip: None,
+                effect: EffectId(0),
+            });
+            let tx = SceneTransaction {
+                display_list: list,
+                transforms: TransformTree::new(),
+                clips: Default::default(),
+                effects: EffectTree::new(),
+                scrolls: ScrollTree::new(),
+                hit_regions: HitTestRegions::default(),
+                dirty_rects: Vec::new(),
+                full_redraw: true,
+            };
+
+            driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+            let bytes = readback_rgba8(&device, &queue, &tex, extent);
+
+            let px_bounds = [
+                rect.x * scale,
+                rect.y * scale,
+                rect.width * scale,
+                rect.height * scale,
+            ];
+            let px_r = TEST_SURFACE_RADIUS * scale;
+            let fitted_r = px_r * CORNER_FIT;
+
+            let mut max_err = 0i32;
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let px = x as f32 + 0.5;
+                    let py = y as f32 + 0.5;
+                    let sdf = squircle_sdf_cpu([px, py], px_bounds, [px_r; 4]);
+                    let expected_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    let expected_a = (expected_cov * 255.0).round() as i32;
+                    let idx = ((y * extent[0] + x) * 4) as usize;
+                    let actual_a = i32::from(bytes[idx + 3]);
+                    let err = (actual_a - expected_a).abs();
+                    max_err = max_err.max(err);
+
+                    if px < px_bounds[0] + fitted_r && py < px_bounds[1] + fitted_r {
+                        let cx = px_bounds[0] + fitted_r;
+                        let cy = px_bounds[1] + fitted_r;
+                        let circle_d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - fitted_r;
+                        if circle_d > 0.6 {
+                            assert_eq!(
+                                actual_a, 0,
+                                "squircle pixel ({x},{y}) escaped CORNER_FIT circle at scale {scale} dark={dark}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                max_err <= 1,
+                "squircle corner error {max_err}/255 exceeded 1/255 at scale {scale} dark={dark}"
+            );
+        }
+    }
+}
+
+#[test]
+fn text_shapes_and_rasterizes_15_languages_and_emoji() {
+    let (device, queue) = headless_device();
+    let extent = [640, 760];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let samples = [
+        ("en", "English Brush Layers"),
+        ("ja", "日本語 レイヤー ブラシ"),
+        ("zh-Hans", "简体中文 图层 画笔"),
+        ("zh-Hant", "繁體中文 圖層 畫筆"),
+        ("ko", "한국어 레이어 브러시"),
+        ("es", "Español Pincel Capas"),
+        ("pt-BR", "Português (Brasil) Pincel"),
+        ("id", "Bahasa Indonesia Kuas"),
+        ("fr", "Français Pinceau Calques"),
+        ("de", "Deutsch Pinsel Ebenen"),
+        ("ru", "Русский Кисть Слои"),
+        ("th", "ไทย แปรง เลเยอร์"),
+        ("vi", "Tiếng Việt Cọ vẽ Lớp"),
+        ("tr", "Türkçe Fırça Katmanlar"),
+        ("it", "Italiano Pennello Livelli"),
+        ("bidi", "العربية עברית 123"),
+        ("emoji", "Paint 🎨✨"),
+    ];
+
+    let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+    let mut color_glyphs_seen = 0usize;
+    for (i, (_code, sample)) in samples.iter().enumerate() {
+        let run = TextRun::new(
+            *sample,
+            Rect::new(16.0, 12.0 + i as f32 * 40.0, 608.0, 32.0),
+            20.0,
+            [1.0, 1.0, 1.0, 1.0],
+            TransformId(0),
+            None,
+            EffectId(0),
+        );
+        let shaped = driver.renderer.glyph_atlas.shape_text_run(&run, 1.0);
+        assert!(
+            !shaped.glyphs.is_empty(),
+            "no shaped glyphs produced for sample: {sample}"
+        );
+        let glyphs_copy = shaped.glyphs.clone();
+        let mut rasterized_any = false;
+        for g in glyphs_copy {
+            if let Some(cached) = driver.renderer.glyph_atlas.rasterize_glyph(
+                &queue,
+                g.font_id,
+                g.glyph_id,
+                g.size_px,
+                0.0,
+            ) {
+                if !cached.empty && cached.width > 0 && cached.height > 0 {
+                    rasterized_any = true;
+                    if cached.is_color {
+                        color_glyphs_seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            rasterized_any,
+            "no non-empty rasterized glyphs for sample: {sample}"
+        );
+        list.push(DrawCmd::TextRun(run));
+    }
+    assert!(
+        color_glyphs_seen > 0,
+        "expected color emoji glyph to rasterize into color atlas"
+    );
+
+    let tx = SceneTransaction {
+        display_list: list,
+        transforms: TransformTree::new(),
+        clips: Default::default(),
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    };
+
+    let shapes_after_prewarm = driver.renderer.glyph_atlas.shape_count();
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+
+    assert_eq!(
+        driver.renderer.glyph_atlas.shape_count(),
+        shapes_after_prewarm
+    );
+
+    let shapes_steady = driver.renderer.glyph_atlas.shape_count();
+    let rasters_steady = driver.renderer.glyph_atlas.raster_count();
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    assert_eq!(driver.renderer.glyph_atlas.shape_count(), shapes_steady);
+    assert_eq!(driver.renderer.glyph_atlas.raster_count(), rasters_steady);
+
+    let bytes = readback_rgba8(&device, &queue, &tex, extent);
+    let lit_pixels = bytes.chunks_exact(4).filter(|px| px[3] > 20).count();
+    assert!(
+        lit_pixels > 2_000,
+        "expected substantial rendered text pixels across 15 languages + emoji, got {lit_pixels}"
+    );
+}
+
+#[test]
+fn steady_resize_within_bucket_zero_allocations() {
+    let (device, _queue) = headless_device();
+    let mut cache = LayerCache::default();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+
+    assert_eq!(bucket_size(1), 128);
+    assert_eq!(bucket_size(128), 128);
+    assert_eq!(bucket_size(129), 256);
+    assert_eq!(bucket_size(300), 384);
+    assert_eq!(bucket_size(400), 512);
+
+    cache.begin_frame();
+    let initial = cache.acquire(&device, 300, 400, format);
+    assert_eq!(initial.bucket_width, 384);
+    assert_eq!(initial.bucket_height, 512);
+    assert_eq!(cache.alloc_count(), 1);
+    cache.release(initial.id);
+
+    let allocs_before = cache.alloc_count();
+    for frame in 0..20u32 {
+        cache.begin_frame();
+        let w = 260 + (frame * 6) % 120;
+        let h = 390 + (frame * 5) % 120;
+        let handle = cache.acquire(&device, w, h, format);
+        assert_eq!(handle.bucket_width, 384);
+        assert_eq!(handle.bucket_height, 512);
+        assert_eq!(handle.id, initial.id);
+        cache.release(handle.id);
+    }
+    assert_eq!(cache.alloc_count() - allocs_before, 0);
+}
+
+#[test]
+fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
+    let (device, queue) = headless_device();
+    for (format, space) in [
+        (wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb),
+        (wgpu::TextureFormat::Bgra8Unorm, SurfaceColorSpace::DisplayP3),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            SurfaceColorSpace::ExtendedLinearSrgb,
+        ),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            SurfaceColorSpace::ExtendedSrgb,
+        ),
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            SurfaceColorSpace::WindowsScrgb,
+        ),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::Bt2100Pq),
+    ] {
+        let renderer = UiRenderer::new(&device, &queue, format, space, None);
+        assert!(renderer.compile_ms() >= 0.0);
+    }
+
+    let extent = [128, 128];
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr shadow test target"),
+        size: wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba16Float,
+        SurfaceColorSpace::ExtendedLinearSrgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(128.0, 128.0), 1.0);
+    for (i, &(radius, blur)) in [
+        (0.0_f32, 0.0_f32),
+        (9.72, 24.0),
+        (18.0, 0.0005),
+        (18.0, 8.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rect = Rect::new(24.0 + i as f32 * 4.0, 24.0, 48.0, 48.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect,
+            radii: Radii::uniform(radius),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.16],
+            offset: [0.0, 2.0],
+            blur_radius: blur,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        });
+    }
+    let tx = SceneTransaction {
+        display_list: list,
+        transforms: TransformTree::new(),
+        clips: Default::default(),
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+
+    let bytes_per_row = (extent[0] * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hdr shadow readback"),
+        size: u64::from(bytes_per_row) * u64::from(extent[1]),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(extent[1]),
+            },
+        },
+        wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+    let slice = buf.slice(..);
+    let (stx, srx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = stx.send(res);
+    });
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(10)),
+        })
+        .unwrap();
+    srx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range().unwrap();
+    let mut non_zero_alpha = 0usize;
+    for y in 0..extent[1] as usize {
+        let row = &mapped[y * bytes_per_row as usize..y * bytes_per_row as usize + extent[0] as usize * 8];
+        for px in row.chunks_exact(8) {
+            for c in 0..4 {
+                let bits = u16::from_le_bytes([px[c * 2], px[c * 2 + 1]]);
+                assert_ne!(bits & 0x7c00, 0x7c00, "non-finite f16 in shadow output: 0x{bits:04x}");
+                if c == 3 && (bits & 0x7fff) != 0 {
+                    non_zero_alpha += 1;
+                }
+            }
+        }
+    }
+    drop(mapped);
+    buf.unmap();
+    assert!(non_zero_alpha > 100);
+}
+
+#[test]
+fn damage_render_area_does_not_stick_to_reused_view() {
+    let (device, queue) = headless_device();
+    let extent = [256, 256];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let make_quad_scene = |rect: Rect, fill: [f32; 4], full: bool, dirty: Vec<Rect>| {
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect,
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill,
+            border_color: Color::TRANSPARENT.to_array(),
+            border_width: 0.0,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        });
+        SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: dirty,
+            full_redraw: full,
+        }
+    };
+
+    let init = make_quad_scene(Rect::new(0.0, 0.0, 256.0, 256.0), [0.1, 0.1, 0.8, 1.0], true, vec![]);
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&init));
+
+    let partial = make_quad_scene(
+        Rect::new(0.0, 0.0, 64.0, 64.0),
+        [0.9, 0.1, 0.1, 1.0],
+        false,
+        vec![Rect::new(0.0, 0.0, 64.0, 64.0)],
+    );
+    let p_part = driver.render(&device, &queue, &view, extent, 1, None, Some(&partial));
+    assert!(!p_part.full_redraw);
+
+    let after_partial = readback_rgba8(&device, &queue, &tex, extent);
+    let outside_i = (200 * extent[0] as usize + 200) * 4;
+    assert!(
+        after_partial[outside_i + 2] > 180 && after_partial[outside_i] < 40,
+        "pixel outside partial damage rect must retain earlier blue fill: {:?}",
+        &after_partial[outside_i..outside_i + 4]
+    );
+
+    let full_green = make_quad_scene(
+        Rect::new(0.0, 0.0, 256.0, 256.0),
+        [0.1, 0.85, 0.2, 1.0],
+        true,
+        vec![],
+    );
+    let p_full = driver.render(&device, &queue, &view, extent, 0, None, Some(&full_green));
+    assert!(p_full.full_redraw);
+
+    let bytes = readback_rgba8(&device, &queue, &tex, extent);
+    for (x, y) in [(16usize, 16usize), (128, 128), (240, 240)] {
+        let i = (y * extent[0] as usize + x) * 4;
+        assert!(
+            bytes[i + 1] > 200 && bytes[i] < 40 && bytes[i + 3] == 255,
+            "pixel ({x},{y}) after full pass on reused view was {:?}",
+            &bytes[i..i + 4]
+        );
+    }
+
+    let partial2 = make_quad_scene(
+        Rect::new(0.0, 0.0, 64.0, 64.0),
+        [0.9, 0.1, 0.1, 1.0],
+        false,
+        vec![Rect::new(0.0, 0.0, 64.0, 64.0)],
+    );
+    let p_part2 = driver.render(&device, &queue, &view, extent, 1, None, Some(&partial2));
+    assert!(!p_part2.full_redraw);
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("full load check on reused view"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.2,
+                        g: 0.4,
+                        b: 0.9,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    queue.submit(Some(enc.finish()));
+    let cleared = readback_rgba8(&device, &queue, &tex, extent);
+    for (x, y) in [(16usize, 16usize), (200, 200)] {
+        let i = (y * extent[0] as usize + x) * 4;
+        assert!(
+            cleared[i + 2] > 200 && cleared[i] < 80,
+            "pixel ({x},{y}) on reused view after partial pass must not stay clipped: {:?}",
+            &cleared[i..i + 4]
+        );
+    }
+}
+
+#[test]
+fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
+    let (device, queue) = headless_device();
+    let extent = [640u32, 480u32];
+    let viewport = [extent[0] as f32, extent[1] as f32];
+    let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+
+    let (moving_tex, moving_view) = create_target(&device, extent);
+    let (still_tex, still_view) = create_target(&device, extent);
+    let (full_tex, full_view) = create_target(&device, extent);
+
+    let tint = [0.22_f32, 0.24, 0.28, 0.78];
+    let border = [1.0_f32, 1.0, 1.0, 0.12];
+    let panel_rect = Rect::new(80.0, 60.0, 200.0, 220.0);
+
+    let build_panel_scene = |offset: [f32; 2], mode: ctk_scene::GlassMode, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx = transforms.push(Some(TransformId(0)), offset, [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), 1.0);
+        list.push(DrawCmd::GlassPanel {
+            rect: panel_rect,
+            radii: Radii::uniform(TEST_SURFACE_RADIUS),
+            tint,
+            border_color: border,
+            border_width: 1.0,
+            mode,
+            transform: tx,
+            clip: None,
+            effect: EffectId(0),
+        });
+        SceneTransaction {
+            display_list: list,
+            transforms,
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: dirty,
+            full_redraw: full,
+        }
+    };
+
+    let renderer_m = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver_m = CompositorDriver::new(&device, &queue, renderer_m);
+
+    let s0 = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::MovingOwnsBlur, vec![], true);
+    driver_m.render(&device, &queue, &moving_view, extent, 0, Some(backdrop), Some(&s0));
+
+    let renderer_s = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver_s = CompositorDriver::new(&device, &queue, renderer_s);
+    let s_still = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::StillCanvasBlur, vec![], true);
+    driver_s.render(&device, &queue, &still_view, extent, 0, Some(backdrop), Some(&s_still));
+
+    let moving_px = readback_rgba8(&device, &queue, &moving_tex, extent);
+    let still_px = readback_rgba8(&device, &queue, &still_tex, extent);
+
+    for y in 90..250usize {
+        for x in 110..250usize {
+            let i = (y * extent[0] as usize + x) * 4;
+            let m = &moving_px[i..i + 4];
+            let s = &still_px[i..i + 4];
+            assert_eq!(m[3], 255, "MovingOwnsBlur interior ({x},{y}) must be opaque");
+            let u = (x as f32 + 0.5) / extent[0] as f32;
+            let v = (y as f32 + 0.5) / extent[1] as f32;
+            let bx = (u * blur_size[0] as f32).clamp(0.0, (blur_size[0] - 1) as f32);
+            let by = (v * blur_size[1] as f32).clamp(0.0, (blur_size[1] - 1) as f32);
+            let blur_r = (bx / blur_size[0] as f32) * 255.0;
+            let blur_g = (by / blur_size[1] as f32) * 255.0;
+            let blur_b = 140.0_f32;
+            let a = s[3] as f32 / 255.0;
+            let comp_r = (s[0] as f32 + blur_r * (1.0 - a)).round().clamp(0.0, 255.0);
+            let comp_g = (s[1] as f32 + blur_g * (1.0 - a)).round().clamp(0.0, 255.0);
+            let comp_b = (s[2] as f32 + blur_b * (1.0 - a)).round().clamp(0.0, 255.0);
+            assert!(
+                (m[0] as f32 - comp_r).abs() <= 4.0
+                    && (m[1] as f32 - comp_g).abs() <= 4.0
+                    && (m[2] as f32 - comp_b).abs() <= 4.0,
+                "glass mismatch at ({x},{y}): moving={m:?} expected=({comp_r:.0},{comp_g:.0},{comp_b:.0})"
+            );
+        }
+    }
+
+    let offset1 = [180.0_f32, 110.0_f32];
+    let dirty_union = panel_rect.expand(4.0).union(panel_rect.translate(offset1[0], offset1[1]).expand(4.0));
+    let s1 = build_panel_scene(
+        offset1,
+        ctk_scene::GlassMode::MovingOwnsBlur,
+        vec![dirty_union],
+        false,
+    );
+    let p1 = driver_m.render(&device, &queue, &moving_view, extent, 1, Some(backdrop), Some(&s1));
+    assert!(!p1.full_redraw);
+
+    let renderer_f = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver_f = CompositorDriver::new(&device, &queue, renderer_f);
+    let s1_full = build_panel_scene(offset1, ctk_scene::GlassMode::MovingOwnsBlur, vec![], true);
+    driver_f.render(&device, &queue, &full_view, extent, 0, Some(backdrop), Some(&s1_full));
+
+    let moved_px = readback_rgba8(&device, &queue, &moving_tex, extent);
+    let full_px = readback_rgba8(&device, &queue, &full_tex, extent);
+    assert_eq!(moved_px, full_px, "incremental MovingOwnsBlur diverged from full redraw");
+
+    for y in 70..150usize {
+        for x in 90..220usize {
+            let i = (y * extent[0] as usize + x) * 4;
+            assert_eq!(
+                &moved_px[i..i + 4],
+                &[0, 0, 0, 0],
+                "vacated region ({x},{y}) kept trailing glass pixel: {:?}",
+                &moved_px[i..i + 4]
+            );
+        }
+    }
+}
+
+#[test]
+fn text_clips_and_reflows_inside_narrowing_panel_rect() {
+    let (device, _queue) = headless_device();
+    let mut atlas = crate::text::GlyphAtlas::new(&device);
+    let wide = TextRun::new(
+        "Unsharp Mask And Very Long Panel Control Label",
+        Rect::new(10.0, 10.0, 260.0, 18.0),
+        12.0,
+        [1.0, 1.0, 1.0, 1.0],
+        TransformId(0),
+        None,
+        EffectId(0),
+    )
+    .with_max_lines(Some(1));
+    let narrow = TextRun::new(
+        "Unsharp Mask And Very Long Panel Control Label",
+        Rect::new(10.0, 10.0, 64.0, 18.0),
+        12.0,
+        [1.0, 1.0, 1.0, 1.0],
+        TransformId(0),
+        None,
+        EffectId(0),
+    )
+    .with_max_lines(Some(1));
+
+    let wide_count = atlas.shape_text_run(&wide, 1.0).glyphs.len();
+    let narrow_glyphs = atlas.shape_text_run(&narrow, 1.0).glyphs.clone();
+    assert!(wide_count > narrow_glyphs.len());
+    assert!(!narrow_glyphs.is_empty());
+    for g in &narrow_glyphs {
+        assert!(
+            g.x_px <= narrow.rect.width + 1.0,
+            "glyph x_px={} overflowed narrow rect width {}",
+            g.x_px,
+            narrow.rect.width
+        );
+    }
+
+    let wrapped = TextRun::new(
+        "Unsharp Mask And Very Long Panel Control Label",
+        Rect::new(10.0, 10.0, 96.0, 60.0),
+        12.0,
+        [1.0, 1.0, 1.0, 1.0],
+        TransformId(0),
+        None,
+        EffectId(0),
+    )
+    .with_max_lines(Some(3));
+    let wrapped_glyphs = atlas.shape_text_run(&wrapped, 1.0).glyphs.clone();
+    let min_y = wrapped_glyphs
+        .iter()
+        .map(|g| g.y_px)
+        .fold(f32::INFINITY, f32::min);
+    let max_y = wrapped_glyphs
+        .iter()
+        .map(|g| g.y_px)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(max_y - min_y >= 10.0, "multi-line text did not wrap into multiple lines");
+}
+
+#[test]
+fn punch_hole_clears_alpha_to_zero() {
+    let (device, queue) = headless_device();
+    let extent = [320u32, 160u32];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(320.0, 160.0), 1.0);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(16.0, 32.0, 288.0, 96.0),
+        radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.25, 0.28, 0.32, 0.95],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::PunchHole {
+        rect: Rect::new(64.0, 56.0, 160.0, 48.0),
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    let tx = SceneTransaction {
+        display_list: list,
+        transforms: TransformTree::new(),
+        clips: Default::default(),
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    for y in 58..102usize {
+        for x in 66..222usize {
+            let p = &px[(y * 320 + x) * 4..][..4];
+            assert_eq!(p, &[0, 0, 0, 0], "PunchHole failed to clear ({x},{y}): {p:?}");
+        }
+    }
+    let outside = &px[(80 * 320 + 32) * 4..][..4];
+    assert!(outside[3] > 200, "surrounding panel alpha erased: {outside:?}");
+}
+
+#[test]
+fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
+    let (device, queue) = headless_device();
+    let cases: [([u32; 2], Rect, [f32; 4], f32, [f32; 2]); 4] = [
+        ([320, 320], Rect::new(40.0, 40.0, 180.0, 180.0), [18.0; 4], 8.0, [0.0, 2.0]),
+        ([320, 128], Rect::new(32.0, 32.0, 200.0, 36.0), [18.0; 4], 8.0, [0.0, 2.0]),
+        ([128, 320], Rect::new(32.0, 32.0, 36.0, 200.0), [18.0; 4], 8.0, [0.0, 2.0]),
+        ([128, 128], Rect::new(40.0, 40.0, 36.0, 36.0), [18.0; 4], 8.0, [0.0, 2.0]),
+    ];
+
+    for (extent, rect, radii, blur, offset) in cases {
+        let scale = 2.0_f32;
+        let phys_extent = [extent[0] * 2, extent[1] * 2];
+        let (tex, view) = create_target(&device, phys_extent);
+        let renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), scale);
+        let alpha = 0.16_f32;
+        list.push(DrawCmd::ShadowSdf {
+            rect,
+            radii: Radii(radii),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, alpha],
+            offset,
+            blur_radius: blur,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        });
+        let tx = SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        };
+        let _ = driver.render(&device, &queue, &view, phys_extent, 0, None, Some(&tx));
+        let p1 = driver.render(&device, &queue, &view, phys_extent, 0, None, Some(&tx));
+        assert_eq!(p1.alloc_count, 0);
+
+        let px = readback_rgba8(&device, &queue, &tex, phys_extent);
+        let b = [
+            rect.x * scale,
+            rect.y * scale,
+            rect.width * scale,
+            rect.height * scale,
+        ];
+        let sb = [
+            (rect.x + offset[0]) * scale,
+            (rect.y + offset[1]) * scale,
+            rect.width * scale,
+            rect.height * scale,
+        ];
+        let r_px = radii.map(|v| v * scale);
+        let blur_px = blur * scale;
+        let inv_denom = 1.0 / (0.5 * blur_px * blur_px);
+
+        let mut max_err = 0i32;
+        let mut lit = 0usize;
+        for y in 0..phys_extent[1] {
+            for x in 0..phys_extent[0] {
+                let pt = [x as f32 + 0.5, y as f32 + 0.5];
+                let panel_d = squircle_sdf_cpu(pt, b, r_px);
+                let mask = 1.0 - (0.5 - panel_d).clamp(0.0, 1.0);
+                let shadow_d = squircle_sdf_cpu(pt, sb, r_px).max(0.0);
+                let falloff = (-(shadow_d * shadow_d) * inv_denom).exp();
+                let expected = (alpha * falloff * mask * 255.0).round() as i32;
+                let actual = i32::from(px[((y * phys_extent[0] + x) * 4 + 3) as usize]);
+                if actual > 0 {
+                    lit += 1;
+                }
+                max_err = max_err.max((actual - expected).abs());
+            }
+        }
+        assert!(lit > 500, "cached shadow produced too few lit pixels for {rect:?}");
+        assert!(
+            max_err <= 1,
+            "cached shadow max error {max_err}/255 exceeded 1/255 for {rect:?}"
+        );
+    }
+}
+
+const TEST_CUSTOM_NODE: CustomNodeId = CustomNodeId(42);
+const TEST_CUSTOM_WGSL: &str = r#"
+struct TestCustomInst {
+    bounds: vec4<f32>,
+    color: vec4<f32>,
+};
+@group(1) @binding(0) var<storage, read> instances: array<TestCustomInst>;
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let pixel = inst.bounds.xy + c * inst.bounds.zw;
+    return VOut(pixel_to_ndc(pixel), ui_to_output(inst.color));
+}
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
+#[derive(Default)]
+struct TestColorNode {
+    pipelines: CustomPipelineSlot,
+    bake_buf: Option<CustomStorageBuffer>,
+    direct_buf: Option<CustomStorageBuffer>,
+    bake_data: Vec<[f32; 8]>,
+    direct_data: Vec<[f32; 8]>,
+    sorted_direct: Vec<[f32; 8]>,
+    bytes: Vec<u8>,
+    bake_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl CustomRenderNode for TestColorNode {
+    fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        queue: &mut PrewarmQueue,
+    ) {
+        self.pipelines.prewarm(
+            device,
+            info,
+            queue,
+            "test custom node",
+            &[info.storage_layout],
+            || TEST_CUSTOM_WGSL.to_string(),
+            "vs_main",
+            "fs_main",
+        );
+    }
+
+    fn pipelines_ready(&self) -> bool {
+        self.pipelines.is_ready()
+    }
+
+    fn begin_frame(&mut self) {
+        self.bake_data.clear();
+        self.direct_data.clear();
+        self.sorted_direct.clear();
+    }
+
+    fn prepare_bake(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_bake(
+            device,
+            info,
+            "test custom node",
+            &[info.storage_layout],
+            || TEST_CUSTOM_WGSL.to_string(),
+            "vs_main",
+            "fs_main",
+        );
+        self.bake_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let idx = self.bake_data.len() as u32;
+        let b = spec.px_bounds.to_array();
+        let p = spec.cmd.params;
+        self.bake_data
+            .push([b[0], b[1], b[2], b[3], p[0], p[1], p[2], spec.opacity]);
+        idx
+    }
+
+    fn upload_bakes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        self.bytes.clear();
+        for row in &self.bake_data {
+            for f in row {
+                self.bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let buf = self.bake_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "test bake buf", 512)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.bytes, allocs);
+    }
+
+    fn draw_bake<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bake_index: u32) {
+        pass.set_pipeline(self.pipelines.bake().unwrap());
+        pass.set_bind_group(1, self.bake_buf.as_ref().unwrap().bind_group(), &[]);
+        pass.draw(0..6, bake_index..bake_index + 1);
+    }
+
+    fn prepare_direct(
+        &mut self,
+        device: &wgpu::Device,
+        info: &CustomRenderInfo<'_>,
+        spec: &CustomDrawSpec<'_>,
+    ) -> u32 {
+        let _ = self.pipelines.ensure_direct(
+            device,
+            info,
+            "test custom node",
+            &[info.storage_layout],
+            || TEST_CUSTOM_WGSL.to_string(),
+            "vs_main",
+            "fs_main",
+        );
+        let idx = self.direct_data.len() as u32;
+        let b = spec.px_bounds.to_array();
+        let p = spec.cmd.params;
+        self.direct_data
+            .push([b[0], b[1], b[2], b[3], p[0], p[1], p[2], spec.opacity]);
+        idx
+    }
+
+    fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
+        let start = self.sorted_direct.len() as u32;
+        for &(s, c) in slices {
+            let a = s as usize;
+            self.sorted_direct
+                .extend_from_slice(&self.direct_data[a..a + c as usize]);
+        }
+        (start, self.sorted_direct.len() as u32 - start)
+    }
+
+    fn upload_direct(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>,
+        allocs: &mut u64,
+    ) {
+        self.bytes.clear();
+        for row in &self.sorted_direct {
+            for f in row {
+                self.bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let buf = self.direct_buf.get_or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
+            CustomStorageBuffer::new(device, info.storage_layout, "test direct buf", 512)
+        });
+        buf.upload_bytes(device, queue, info.storage_layout, &self.bytes, allocs);
+    }
+
+    fn draw_direct<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, start: u32, count: u32) {
+        pass.set_pipeline(self.pipelines.direct().unwrap());
+        pass.set_bind_group(1, self.direct_buf.as_ref().unwrap().bind_group(), &[]);
+        pass.draw(0..6, start..start + count);
+    }
+
+    fn estimated_gpu_bytes(&self) -> u64 {
+        self.bake_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+            + self
+                .direct_buf
+                .as_ref()
+                .map_or(0, CustomStorageBuffer::capacity)
+    }
+}
+
+#[test]
+fn custom_render_node_caches_layer_and_supports_direct_draw() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 256u32];
+    let (tex, view) = create_target(&device, extent);
+    let mut renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let make_scene = |step: u64, rgb: [f32; 3], direct_rgb: [f32; 3]| {
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(DrawCmd::Custom(CustomDraw {
+            node: TEST_CUSTOM_NODE,
+            rect: Rect::new(16.0, 16.0, 160.0, 160.0),
+            cache_key: Some(step),
+            cache_group: 0,
+            params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            extra: None,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        }));
+        list.push(DrawCmd::Custom(CustomDraw {
+            node: TEST_CUSTOM_NODE,
+            rect: Rect::new(192.0, 192.0, 48.0, 48.0),
+            cache_key: None,
+            cache_group: 1,
+            params: [
+                direct_rgb[0],
+                direct_rgb[1],
+                direct_rgb[2],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            extra: None,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        }));
+        SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(),
+            full_redraw: true,
+        }
+    };
+
+    let tx0 = make_scene(1, [0.9, 0.2, 0.1], [0.1, 0.8, 0.2]);
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+    let px0 = readback_rgba8(&device, &queue, &tex, extent);
+    let cached_px0 = &px0[(96 * 256 + 96) * 4..][..4];
+    let direct_px0 = &px0[(216 * 256 + 216) * 4..][..4];
+    assert!(cached_px0[0] > 210 && cached_px0[1] < 70 && cached_px0[3] == 255);
+    assert!(direct_px0[1] > 180 && direct_px0[0] < 60 && direct_px0[3] == 255);
+
+    let p_hit = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+    assert_eq!(p_hit.alloc_count, 0);
+    assert_eq!(px0, readback_rgba8(&device, &queue, &tex, extent));
+
+    let tx1 = make_scene(2, [0.1, 0.3, 0.95], [0.9, 0.8, 0.1]);
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx1));
+    let px1 = readback_rgba8(&device, &queue, &tex, extent);
+    let cached_px1 = &px1[(96 * 256 + 96) * 4..][..4];
+    assert!(cached_px1[2] > 220 && cached_px1[0] < 60);
+
+    let bytes_after_two = driver.renderer.estimated_gpu_bytes();
+    for step in 3..15u64 {
+        let t = (step as f32) / 15.0;
+        let tx = make_scene(step, [t, 1.0 - t, 0.5], [0.2, t, 0.8]);
+        let prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        assert_eq!(prof.alloc_count, 0, "custom cache allocated on step {step}");
+    }
+    assert_eq!(driver.renderer.estimated_gpu_bytes(), bytes_after_two);
+}
+
+#[test]
+fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
+    use std::sync::atomic::Ordering;
+
+    let (device, queue) = headless_device();
+    let extent = [256u32, 256u32];
+    let (tex, view) = create_target(&device, extent);
+    let mut renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let node = TestColorNode::default();
+    let bake_calls = node.bake_calls.clone();
+    renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(node));
+    assert!(!renderer.pipelines_ready());
+    renderer.prewarm_pipelines(&device).wait();
+    assert!(renderer.pipelines_ready());
+
+    let baseline_in_use = renderer.layer_cache.in_use_bytes();
+    let baseline_total = renderer.layer_cache.total_bytes();
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let make_tx = |cmds: Vec<DrawCmd>, full_redraw: bool, dirty_rects: Vec<Rect>| {
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        for cmd in cmds {
+            list.push(cmd);
+        }
+        SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects,
+            full_redraw,
+        }
+    };
+    let custom_cmd = |rect: Rect, key: u64, rgb: [f32; 3]| {
+        DrawCmd::Custom(CustomDraw {
+            node: TEST_CUSTOM_NODE,
+            rect,
+            cache_key: Some(key),
+            cache_group: 0,
+            params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            extra: None,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        })
+    };
+
+    let open_tx = make_tx(
+        vec![custom_cmd(Rect::new(16.0, 16.0, 160.0, 160.0), 1, [0.9, 0.2, 0.1])],
+        true,
+        Vec::new(),
+    );
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&open_tx));
+    assert_eq!(driver.renderer.custom_cache_len(), 1);
+    assert!(driver.renderer.layer_cache.in_use_bytes() > baseline_in_use);
+    assert_eq!(bake_calls.load(Ordering::Relaxed), 1);
+
+    let inc_tx = make_tx(
+        vec![
+            custom_cmd(Rect::new(16.0, 16.0, 160.0, 160.0), 1, [0.9, 0.2, 0.1]),
+            DrawCmd::QuadSdf {
+                rect: Rect::new(200.0, 200.0, 40.0, 40.0),
+                radii: Radii::ZERO,
+                shape: ShapeKind::Squircle,
+                fill: [0.1, 0.8, 0.2, 1.0],
+                border_color: Color::TRANSPARENT.to_array(),
+                border_width: 0.0,
+                transform: TransformId(0),
+                clip: None,
+                effect: EffectId(0),
+            },
+        ],
+        false,
+        vec![Rect::new(200.0, 200.0, 40.0, 40.0)],
+    );
+    for _ in 0..8 {
+        let p = driver.render(&device, &queue, &view, extent, 1, None, Some(&inc_tx));
+        assert!(!p.full_redraw);
+        assert_eq!(driver.renderer.custom_cache_len(), 1);
+    }
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&open_tx));
+    assert_eq!(bake_calls.load(Ordering::Relaxed), 1);
+
+    let empty_tx = make_tx(Vec::new(), true, Vec::new());
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx));
+    assert_eq!(driver.renderer.custom_cache_len(), 0);
+    assert_eq!(driver.renderer.layer_cache.in_use_bytes(), baseline_in_use);
+    for _ in 0..6 {
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx));
+    }
+    assert_eq!(driver.renderer.layer_cache.total_bytes(), baseline_total);
+
+    let mut twelve_cmds = Vec::new();
+    for i in 0..12u64 {
+        let col = (i % 4) as f32;
+        let row = (i / 4) as f32;
+        let rgb = [
+            if i % 3 == 0 { 0.9 } else { 0.15 },
+            if i % 3 == 1 { 0.9 } else { 0.15 },
+            if i % 3 == 2 { 0.9 } else { 0.15 },
+        ];
+        twelve_cmds.push(custom_cmd(
+            Rect::new(col * 64.0 + 4.0, row * 80.0 + 4.0, 56.0, 56.0),
+            100 + i,
+            rgb,
+        ));
+    }
+    let twelve_tx = make_tx(twelve_cmds, true, Vec::new());
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&twelve_tx));
+    assert!(driver.renderer.custom_cache_len() <= 8);
+    assert!(
+        driver.renderer.layer_cache.total_bytes() <= driver.renderer.layer_cache.budget_bytes()
+    );
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    for i in 0..12usize {
+        let cx = (i % 4) * 64 + 32;
+        let cy = (i / 4) * 80 + 32;
+        let off = (cy * extent[0] as usize + cx) * 4;
+        let expected_channel = i % 3;
+        assert!(
+            px[off + expected_channel] > 200 && px[off + 3] == 255,
+            "tile {i} at ({cx},{cy}) rendered {:?}, expected channel {expected_channel}",
+            &px[off..off + 4]
+        );
+    }
+
+    let pq_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pq budget test target"),
+        size: wgpu::Extent3d {
+            width: extent[0],
+            height: extent[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgb10a2Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let pq_view = pq_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut pq_renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgb10a2Unorm,
+        SurfaceColorSpace::Bt2100Pq,
+        None,
+    );
+    pq_renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
+    let pq_baseline = pq_renderer.layer_cache.total_bytes();
+    let mut pq_driver = CompositorDriver::new(&device, &queue, pq_renderer);
+
+    let huge_cmds: Vec<DrawCmd> = (0..10u64)
+        .map(|i| custom_cmd(Rect::new(0.0, 0.0, 1022.0, 1022.0), 500 + i, [0.5, 0.4, 0.3]))
+        .collect();
+    let huge_tx = make_tx(huge_cmds, true, Vec::new());
+    pq_driver.render(&device, &queue, &pq_view, extent, 0, None, Some(&huge_tx));
+    assert!(
+        pq_driver.renderer.layer_cache.total_bytes()
+            <= pq_driver.renderer.layer_cache.budget_bytes(),
+        "PQ custom cache exceeded 64 MiB budget: {} > {}",
+        pq_driver.renderer.layer_cache.total_bytes(),
+        pq_driver.renderer.layer_cache.budget_bytes()
+    );
+    for _ in 0..6 {
+        pq_driver.render(&device, &queue, &pq_view, extent, 0, None, Some(&empty_tx));
+    }
+    assert_eq!(pq_driver.renderer.custom_cache_len(), 0);
+    assert_eq!(pq_driver.renderer.layer_cache.total_bytes(), pq_baseline);
+}
+
+#[test]
+fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 256u32];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut clips = ctk_scene::ClipTree::new();
+    let aabb_clip = clips.push(ctk_scene::ClipNode {
+        parent: None,
+        rect: Rect::new(32.0, 32.0, 160.0, 160.0),
+        radii: Radii::ZERO,
+        transform: TransformId(0),
+    });
+
+    let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(16.0, 16.0, 224.0, 224.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        fill: [0.15, 0.25, 0.45, 0.9],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(20.0, 48.0, 184.0, 64.0),
+        radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.85, 0.35, 0.20, 1.0],
+        border_color: [1.0, 1.0, 1.0, 1.0],
+        border_width: 2.0,
+        transform: TransformId(0),
+        clip: Some(aabb_clip),
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(200.0, 200.0, 40.0, 40.0),
+        radii: Radii::uniform(6.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.0, 1.0, 0.0, 1.0],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId(0),
+        clip: Some(aabb_clip),
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(64.0, 64.0, 96.0, 96.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        fill: [0.20, 0.70, 0.35, 1.0],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+
+    let tx = SceneTransaction {
+        display_list: list,
+        transforms: TransformTree::new(),
+        clips,
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * extent[0] as usize + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+
+    let outside_clip_left = at(24, 80);
+    assert!(
+        outside_clip_left[2] > outside_clip_left[0] && outside_clip_left[3] > 200,
+        "clipped quad leaked left of AABB clip: {outside_clip_left:?}"
+    );
+    let inside_clipped_red = at(48, 80);
+    assert!(
+        inside_clipped_red[0] > 180 && inside_clipped_red[1] < 120 && inside_clipped_red[3] == 255,
+        "clipped quad interior missing: {inside_clipped_red:?}"
+    );
+    let culled_spot = at(216, 216);
+    assert!(
+        culled_spot[1] < 90 && culled_spot[2] > 90,
+        "fully clipped-out green quad leaked: {culled_spot:?}"
+    );
+    let occluded_green = at(112, 112);
+    assert!(
+        occluded_green[1] > 160 && occluded_green[0] < 80 && occluded_green[3] == 255,
+        "opaque occluder failed: {occluded_green:?}"
+    );
+    let surrounding_blue = at(24, 24);
+    assert!(
+        surrounding_blue[2] > 90 && surrounding_blue[1] < 80,
+        "surrounding quad around occluder corrupted: {surrounding_blue:?}"
+    );
+}
+
+#[test]
+fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
+    let (device, queue) = headless_device();
+    let mut atlas = crate::text::GlyphAtlas::new(&device);
+    let labels = [
+        ("New Document", "Ctrl+N"),
+        ("Open…", "Ctrl+O"),
+        ("Save", "Ctrl+S"),
+        ("Save As…", "Ctrl+Shift+S"),
+        ("Export…", "Ctrl+Shift+E"),
+        ("Undo", "Ctrl+Z"),
+        ("Redo", "Ctrl+Shift+Z"),
+        ("Preferences", "Ctrl+,"),
+    ];
+    for &scale in &[1.0_f32, 2.0_f32] {
+        for (i, (label, shortcut)) in labels.iter().enumerate() {
+            let r0 = TextRun::new(
+                *label,
+                Rect::new(12.0, 8.0 + i as f32 * 28.0, 140.0, 15.0),
+                12.0,
+                [1.0; 4],
+                TransformId(0),
+                None,
+                EffectId(0),
+            );
+            let r1 = TextRun::new(
+                *shortcut,
+                Rect::new(152.0, 8.0 + i as f32 * 28.0, 72.0, 14.0),
+                11.0,
+                [0.8, 0.8, 0.8, 1.0],
+                TransformId(0),
+                None,
+                EffectId(0),
+            );
+            for run in [&r0, &r1] {
+                let shaped = atlas.shape_text_run(run, scale).glyphs.clone();
+                assert!(!shaped.is_empty());
+                for sg in shaped {
+                    let _ = atlas.rasterize_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, sg.x_px.fract());
+                }
+            }
+        }
+    }
+    let shapes_after = atlas.shape_count();
+    let rasters_after = atlas.raster_count();
+    assert!(rasters_after > 30);
+    let repeat = TextRun::new(
+        "Save As…",
+        Rect::new(12.0, 92.0, 140.0, 15.0),
+        12.0,
+        [1.0; 4],
+        TransformId(0),
+        None,
+        EffectId(0),
+    );
+    let shaped = atlas.shape_text_run(&repeat, 1.0).glyphs.clone();
+    for sg in shaped {
+        let _ = atlas.rasterize_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, sg.x_px.fract());
+    }
+    assert_eq!(atlas.shape_count(), shapes_after);
+    assert_eq!(atlas.raster_count(), rasters_after);
+}
+
+#[test]
+fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
+    let (device, queue) = headless_device();
+    let extent = [128u32, 128];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let make_scene = |corner_radius: f32, full_redraw: bool, dirty_rects: Vec<Rect>| {
+        let mut list = DisplayList::new(Size::new(128.0, 128.0), 1.0)
+            .with_corner_radius(corner_radius);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 128.0, 128.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: [1.0, 0.0, 0.0, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        });
+        SceneTransaction {
+            display_list: list,
+            transforms: TransformTree::new(),
+            clips: Default::default(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            hit_regions: HitTestRegions::default(),
+            dirty_rects,
+            full_redraw,
+        }
+    };
+
+    let at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * extent[0] + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    let tx_round = make_scene(12.0, true, Vec::new());
+    let round_prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_round));
+    let round_px = readback_rgba8(&device, &queue, &tex, extent);
+    for (x, y) in [(0, 0), (127, 0), (0, 127), (127, 127)] {
+        assert_eq!(at(&round_px, x, y), [0, 0, 0, 0], "corner ({x},{y}) not transparent");
+    }
+    for (x, y) in [(64, 0), (0, 64), (127, 64), (64, 127), (64, 64)] {
+        assert_eq!(at(&round_px, x, y), [255, 0, 0, 255], "interior/edge ({x},{y}) altered");
+    }
+    let arc_before = at(&round_px, 3, 3);
+    assert!(arc_before[3] > 0 && arc_before[3] < 255, "arc pixel not anti-aliased: {arc_before:?}");
+    assert!((arc_before[0] as i32 - arc_before[3] as i32).abs() <= 1);
+
+    let tx_mid_damage = make_scene(12.0, false, vec![Rect::new(40.0, 40.0, 48.0, 48.0)]);
+    let mid_prof = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx_mid_damage));
+    let mid_px = readback_rgba8(&device, &queue, &tex, extent);
+    assert_eq!(at(&mid_px, 3, 3), arc_before, "unrelated partial damage darkened corner arc");
+
+    let tx_corner_damage = make_scene(12.0, false, vec![Rect::new(104.0, 0.0, 24.0, 24.0)]);
+    let corner_prof = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx_corner_damage));
+    let corner_px = readback_rgba8(&device, &queue, &tex, extent);
+    assert_eq!(at(&corner_px, 127, 0), [0, 0, 0, 0]);
+    let tr_arc = at(&corner_px, 124, 3);
+    assert!(tr_arc[3] > 0 && tr_arc[3] < 255, "top-right arc pixel lost on partial damage: {tr_arc:?}");
+    assert_eq!(
+        corner_prof.draw_calls,
+        mid_prof.draw_calls + 1,
+        "corner mask should run only when partial damage intersects a corner"
+    );
+
+    let tx_square = make_scene(0.0, true, Vec::new());
+    let sq_prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_square));
+    let sq_px = readback_rgba8(&device, &queue, &tex, extent);
+    for (x, y) in [(0, 0), (127, 0), (0, 127), (127, 127)] {
+        assert_eq!(at(&sq_px, x, y), [255, 0, 0, 255], "square corner ({x},{y}) clipped");
+    }
+    assert_eq!(
+        round_prof.draw_calls,
+        sq_prof.draw_calls + 1,
+        "zero radius should skip corner mask pass"
+    );
+}

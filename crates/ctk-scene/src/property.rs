@@ -1,0 +1,503 @@
+use crate::geometry::{Radii, Rect, Size};
+use crate::tree::NodeId;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TransformId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformNode {
+    pub parent: Option<TransformId>,
+    pub translation: [f32; 2],
+    pub scale: [f32; 2],
+    pub world_offset: [f32; 2],
+}
+
+impl Default for TransformNode {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl TransformNode {
+    pub const fn identity() -> Self {
+        Self {
+            parent: None,
+            translation: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            world_offset: [0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformTree {
+    nodes: Vec<TransformNode>,
+    world_scales: Vec<[f32; 2]>,
+}
+
+impl Default for TransformTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransformTree {
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![TransformNode::identity()],
+            world_scales: vec![[1.0, 1.0]],
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        parent: Option<TransformId>,
+        translation: [f32; 2],
+        scale: [f32; 2],
+    ) -> TransformId {
+        let id = TransformId(self.nodes.len() as u32);
+        self.nodes.push(TransformNode {
+            parent,
+            translation,
+            scale,
+            world_offset: translation,
+        });
+        self.world_scales.push(scale);
+        id
+    }
+
+    pub fn get(&self, id: TransformId) -> Option<&TransformNode> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    pub fn get_mut(&mut self, id: TransformId) -> Option<&mut TransformNode> {
+        self.nodes.get_mut(id.0 as usize)
+    }
+
+    pub fn set_translation(&mut self, id: TransformId, translation: [f32; 2]) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+            node.translation = translation;
+        }
+    }
+
+    pub fn set_scale(&mut self, id: TransformId, scale: [f32; 2]) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+            node.scale = scale;
+        }
+    }
+
+    pub fn resolve(&mut self) {
+        let count = self.nodes.len();
+        self.world_scales.resize(count, [1.0, 1.0]);
+        let mut state = vec![0u8; count];
+        for i in 0..count {
+            self.resolve_index(i, &mut state);
+        }
+    }
+
+    fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
+        if state[index] != 0 {
+            return;
+        }
+        state[index] = 1;
+        let parent = self.nodes[index].parent;
+        let (parent_offset, parent_scale) = match parent {
+            Some(pid) if (pid.0 as usize) < self.nodes.len() && pid.0 as usize != index => {
+                let pi = pid.0 as usize;
+                self.resolve_index(pi, state);
+                (self.nodes[pi].world_offset, self.world_scales[pi])
+            }
+            _ => ([0.0, 0.0], [1.0, 1.0]),
+        };
+        let node = &mut self.nodes[index];
+        node.world_offset = [
+            parent_offset[0] + node.translation[0] * parent_scale[0],
+            parent_offset[1] + node.translation[1] * parent_scale[1],
+        ];
+        self.world_scales[index] = [
+            parent_scale[0] * node.scale[0],
+            parent_scale[1] * node.scale[1],
+        ];
+        state[index] = 2;
+    }
+
+    pub fn world_offset(&self, id: TransformId) -> [f32; 2] {
+        self.nodes
+            .get(id.0 as usize)
+            .map_or([0.0, 0.0], |n| n.world_offset)
+    }
+
+    pub fn world_scale(&self, id: TransformId) -> [f32; 2] {
+        self.world_scales
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or([1.0, 1.0])
+    }
+
+    pub fn transform_rect(&self, id: TransformId, rect: Rect) -> Rect {
+        let offset = self.world_offset(id);
+        let scale = self.world_scale(id);
+        Rect::new(
+            rect.x * scale[0] + offset[0],
+            rect.y * scale[1] + offset[1],
+            rect.width * scale[0],
+            rect.height * scale[1],
+        )
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn nodes(&self) -> &[TransformNode] {
+        &self.nodes
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClipId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipNode {
+    pub parent: Option<ClipId>,
+    pub rect: Rect,
+    pub radii: Radii,
+    pub transform: TransformId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClipTree {
+    nodes: Vec<ClipNode>,
+}
+
+impl ClipTree {
+    pub fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    pub fn push(&mut self, node: ClipNode) -> ClipId {
+        let id = ClipId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
+    }
+
+    pub fn get(&self, id: ClipId) -> Option<&ClipNode> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    pub fn get_mut(&mut self, id: ClipId) -> Option<&mut ClipNode> {
+        self.nodes.get_mut(id.0 as usize)
+    }
+
+    pub fn resolved(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii)> {
+        let node = self.get(id)?;
+        let scale = transforms.world_scale(node.transform);
+        let avg_scale = (scale[0] + scale[1]) * 0.5;
+        let mut rect = transforms.transform_rect(node.transform, node.rect);
+        let radii = node.radii.scale(avg_scale);
+        let mut parent = node.parent;
+        let mut depth = 0usize;
+        while let Some(pid) = parent {
+            if depth >= self.nodes.len() {
+                break;
+            }
+            depth += 1;
+            let Some(pnode) = self.get(pid) else {
+                break;
+            };
+            rect = rect.intersect(transforms.transform_rect(pnode.transform, pnode.rect));
+            parent = pnode.parent;
+        }
+        Some((rect, radii))
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct EffectId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectNode {
+    pub parent: Option<EffectId>,
+    pub opacity: f32,
+    pub effective_opacity: f32,
+}
+
+impl Default for EffectNode {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            opacity: 1.0,
+            effective_opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectTree {
+    nodes: Vec<EffectNode>,
+}
+
+impl Default for EffectTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EffectTree {
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![EffectNode::default()],
+        }
+    }
+
+    pub fn push(&mut self, parent: Option<EffectId>, opacity: f32) -> EffectId {
+        let id = EffectId(self.nodes.len() as u32);
+        let clamped = opacity.clamp(0.0, 1.0);
+        self.nodes.push(EffectNode {
+            parent,
+            opacity: clamped,
+            effective_opacity: clamped,
+        });
+        id
+    }
+
+    pub fn get(&self, id: EffectId) -> Option<&EffectNode> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    pub fn get_mut(&mut self, id: EffectId) -> Option<&mut EffectNode> {
+        self.nodes.get_mut(id.0 as usize)
+    }
+
+    pub fn set_opacity(&mut self, id: EffectId, opacity: f32) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+            node.opacity = opacity.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn resolve(&mut self) {
+        let count = self.nodes.len();
+        let mut state = vec![0u8; count];
+        for i in 0..count {
+            self.resolve_index(i, &mut state);
+        }
+    }
+
+    fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
+        if state[index] != 0 {
+            return;
+        }
+        state[index] = 1;
+        let parent_opacity = match self.nodes[index].parent {
+            Some(pid) if (pid.0 as usize) < self.nodes.len() && pid.0 as usize != index => {
+                let pi = pid.0 as usize;
+                self.resolve_index(pi, state);
+                self.nodes[pi].effective_opacity
+            }
+            _ => 1.0,
+        };
+        let node = &mut self.nodes[index];
+        node.effective_opacity = (parent_opacity * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        state[index] = 2;
+    }
+
+    pub fn effective_opacity(&self, id: EffectId) -> f32 {
+        self.nodes
+            .get(id.0 as usize)
+            .map_or(1.0, |n| n.effective_opacity)
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScrollId(pub u32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SyncedScrollOffset {
+    pub base: [f32; 2],
+    pub pending_delta: [f32; 2],
+    pub active_delta: [f32; 2],
+}
+
+impl SyncedScrollOffset {
+    pub const fn new(base: [f32; 2]) -> Self {
+        Self {
+            base,
+            pending_delta: [0.0, 0.0],
+            active_delta: [0.0, 0.0],
+        }
+    }
+
+    pub fn current(&self) -> [f32; 2] {
+        [
+            self.base[0] + self.pending_delta[0] + self.active_delta[0],
+            self.base[1] + self.pending_delta[1] + self.active_delta[1],
+        ]
+    }
+
+    pub fn apply_compositor_delta(&mut self, delta: [f32; 2], max_scroll: [f32; 2]) -> [f32; 2] {
+        for axis in 0..2 {
+            let max_v = max_scroll[axis].max(0.0);
+            let target =
+                (self.base[axis] + self.pending_delta[axis] + self.active_delta[axis] + delta[axis])
+                    .clamp(0.0, max_v);
+            self.active_delta[axis] = target - self.base[axis] - self.pending_delta[axis];
+        }
+        self.current()
+    }
+
+    pub fn pull_delta_for_main(&mut self) -> [f32; 2] {
+        self.pending_delta[0] += self.active_delta[0];
+        self.pending_delta[1] += self.active_delta[1];
+        self.active_delta = [0.0, 0.0];
+        self.pending_delta
+    }
+
+    pub fn reconcile_main_ack(&mut self, acked_base: [f32; 2]) {
+        self.base = acked_base;
+        self.pending_delta = [0.0, 0.0];
+    }
+
+    pub fn reconcile_partial_ack(&mut self, acked_base: [f32; 2], applied_delta: [f32; 2]) {
+        self.base = acked_base;
+        self.pending_delta[0] -= applied_delta[0];
+        self.pending_delta[1] -= applied_delta[1];
+        if self.pending_delta[0].abs() < 1e-5 {
+            self.pending_delta[0] = 0.0;
+        }
+        if self.pending_delta[1].abs() < 1e-5 {
+            self.pending_delta[1] = 0.0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollNode {
+    pub offset: SyncedScrollOffset,
+    pub content_size: Size,
+    pub viewport_size: Size,
+    pub transform: TransformId,
+}
+
+impl ScrollNode {
+    pub fn max_scroll(&self) -> [f32; 2] {
+        [
+            (self.content_size.width - self.viewport_size.width).max(0.0),
+            (self.content_size.height - self.viewport_size.height).max(0.0),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScrollTree {
+    nodes: Vec<ScrollNode>,
+}
+
+impl ScrollTree {
+    pub fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    pub fn push(&mut self, node: ScrollNode) -> ScrollId {
+        let id = ScrollId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
+    }
+
+    pub fn get(&self, id: ScrollId) -> Option<&ScrollNode> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    pub fn get_mut(&mut self, id: ScrollId) -> Option<&mut ScrollNode> {
+        self.nodes.get_mut(id.0 as usize)
+    }
+
+    pub fn scroll_by(
+        &mut self,
+        id: ScrollId,
+        delta: [f32; 2],
+        transforms: &mut TransformTree,
+    ) -> [f32; 2] {
+        let Some(node) = self.nodes.get_mut(id.0 as usize) else {
+            return [0.0, 0.0];
+        };
+        let max_scroll = node.max_scroll();
+        let current = node.offset.apply_compositor_delta(delta, max_scroll);
+        transforms.set_translation(node.transform, [-current[0], -current[1]]);
+        transforms.resolve();
+        current
+    }
+
+    pub fn sync_transforms(&self, transforms: &mut TransformTree) {
+        for node in &self.nodes {
+            let current = node.offset.current();
+            transforms.set_translation(node.transform, [-current[0], -current[1]]);
+        }
+        transforms.resolve();
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OptimisticContact {
+    pub widget_id: NodeId,
+    pub contact_gen: u64,
+    pub origin: [f32; 2],
+    pub optimistic_value: f32,
+    pub release_pending_seq: Option<u64>,
+}
+
+impl OptimisticContact {
+    pub const fn begin(
+        widget_id: NodeId,
+        contact_gen: u64,
+        origin: [f32; 2],
+        optimistic_value: f32,
+    ) -> Self {
+        Self {
+            widget_id,
+            contact_gen,
+            origin,
+            optimistic_value,
+            release_pending_seq: None,
+        }
+    }
+
+    pub fn update(&mut self, value: f32) {
+        self.optimistic_value = value;
+    }
+
+    pub fn release(&mut self, action_seq: u64) {
+        self.release_pending_seq = Some(action_seq);
+    }
+
+    pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
+        matches!(self.release_pending_seq, Some(seq) if acked_action_seq >= seq)
+    }
+}

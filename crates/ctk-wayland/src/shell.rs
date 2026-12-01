@@ -1,0 +1,2922 @@
+use crate::a11y::AccessibilityBridge;
+use crate::clock::{EventFdLoopWaker, LinuxClock, monotonic_ns, thread_cpu_ms, wayland_event_bucket_ns};
+use crate::tablet::TabletRegistry;
+use calloop::channel::Event as ChannelEvent;
+use calloop::{EventLoop, LoopHandle, LoopSignal};
+use calloop_wayland_source::WaylandSource;
+use ctk::{
+    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, TiledEdges,
+    WindowCapabilities,
+};
+use ctk_runtime::platform::{
+    AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
+    ShellHandle, ShellLaunchConfig, ShellReady,
+};
+use ctk_runtime::router::{
+    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, RoutedContentEvent,
+    RouterInput, dispatch_content_action,
+};
+use ctk_runtime::state::{
+    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, RuntimeCore,
+    ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+};
+use raw_window_handle::{
+    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::protocol::wl_touch::{self, WlTouch};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape as CursorShape, WpCursorShapeDeviceV1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{
+    self, ZwpPointerGesturePinchV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use wayland_protocols::wp::presentation_time::client::wp_presentation::{self, WpPresentation};
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
+    self, WpPresentationFeedback,
+};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_manager_v2::ZwpTabletManagerV2;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_group_v2::{self, ZwpTabletPadGroupV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2;
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::{self, ZwpTabletPadV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::{self, ZwpTabletSeatV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::{self, ZwpTabletToolV2};
+use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::{self, ZwpTabletV2};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+    self, ContentHint, ContentPurpose, ZwpTextInputV3,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
+use wayland_protocols::xdg::shell::client::xdg_positioner::{
+    Anchor, ConstraintAdjustment, Gravity, XdgPositioner,
+};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, ResizeEdge, XdgToplevel};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use xkbcommon::xkb;
+
+const CSD_RESIZE_BORDER: f32 = 6.0;
+const CSD_RESIZE_CORNER: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToplevelStateFlags {
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub tiled: TiledEdges,
+    pub activated: bool,
+    pub resizing: bool,
+}
+
+pub(crate) fn parse_toplevel_states(states: &[u8]) -> ToplevelStateFlags {
+    let mut flags = ToplevelStateFlags::default();
+    for chunk in states.chunks_exact(4) {
+        let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if raw == xdg_toplevel::State::Maximized as u32 {
+            flags.maximized = true;
+        } else if raw == xdg_toplevel::State::Fullscreen as u32 {
+            flags.fullscreen = true;
+        } else if raw == xdg_toplevel::State::TiledLeft as u32 {
+            flags.tiled.left = true;
+        } else if raw == xdg_toplevel::State::TiledRight as u32 {
+            flags.tiled.right = true;
+        } else if raw == xdg_toplevel::State::TiledTop as u32 {
+            flags.tiled.top = true;
+        } else if raw == xdg_toplevel::State::TiledBottom as u32 {
+            flags.tiled.bottom = true;
+        } else if raw == xdg_toplevel::State::Activated as u32 {
+            flags.activated = true;
+        } else if raw == xdg_toplevel::State::Resizing as u32 {
+            flags.resizing = true;
+        }
+    }
+    flags
+}
+
+pub(crate) fn parse_wm_capabilities(raw: &[u8]) -> WindowCapabilities {
+    let mut caps = WindowCapabilities {
+        window_menu: false,
+        maximize: false,
+        minimize: false,
+    };
+    for chunk in raw.chunks_exact(4) {
+        let value = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if value == xdg_toplevel::WmCapabilities::WindowMenu as u32 {
+            caps.window_menu = true;
+        } else if value == xdg_toplevel::WmCapabilities::Maximize as u32 {
+            caps.maximize = true;
+        } else if value == xdg_toplevel::WmCapabilities::Minimize as u32 {
+            caps.minimize = true;
+        }
+    }
+    caps
+}
+
+pub(crate) fn resolve_configured_size(
+    current_size: [u32; 2],
+    floating_size: &mut [u32; 2],
+    was_floating: bool,
+    is_floating: bool,
+    pending_size: Option<[u32; 2]>,
+    configure_bounds: Option<[u32; 2]>,
+) -> [u32; 2] {
+    if was_floating && !is_floating {
+        *floating_size = [current_size[0].max(280), current_size[1].max(280)];
+    }
+    let next = match pending_size {
+        Some(sz) => [sz[0].max(280), sz[1].max(280)],
+        None if is_floating && !was_floating => match configure_bounds {
+            Some(bounds) => [
+                floating_size[0].min(bounds[0]).max(280),
+                floating_size[1].min(bounds[1]).max(280),
+            ],
+            None => [floating_size[0].max(280), floating_size[1].max(280)],
+        },
+        None => match configure_bounds {
+            Some(bounds) => [
+                current_size[0].min(bounds[0]).max(280),
+                current_size[1].min(bounds[1]).max(280),
+            ],
+            None => [current_size[0].max(280), current_size[1].max(280)],
+        },
+    };
+    if is_floating {
+        *floating_size = next;
+    }
+    next
+}
+
+pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Option<ResizeEdge> {
+    if layout.maximized || layout.fullscreen {
+        return None;
+    }
+    let w = layout.logical_size[0] as f32;
+    let h = layout.logical_size[1] as f32;
+    if !pos[0].is_finite()
+        || !pos[1].is_finite()
+        || pos[0] < 0.0
+        || pos[1] < 0.0
+        || pos[0] > w
+        || pos[1] > h
+    {
+        return None;
+    }
+    let on_left = !layout.tiled.left && pos[0] < CSD_RESIZE_BORDER;
+    let on_right = !layout.tiled.right && pos[0] >= w - CSD_RESIZE_BORDER;
+    let on_top = !layout.tiled.top && pos[1] < CSD_RESIZE_BORDER;
+    let on_bottom = !layout.tiled.bottom && pos[1] >= h - CSD_RESIZE_BORDER;
+    if !on_left && !on_right && !on_top && !on_bottom {
+        return None;
+    }
+    let near_left = !layout.tiled.left && pos[0] < CSD_RESIZE_CORNER;
+    let near_right = !layout.tiled.right && pos[0] >= w - CSD_RESIZE_CORNER;
+    let near_top = !layout.tiled.top && pos[1] < CSD_RESIZE_CORNER;
+    let near_bottom = !layout.tiled.bottom && pos[1] >= h - CSD_RESIZE_CORNER;
+    if (on_left && near_top) || (on_top && near_left) {
+        Some(ResizeEdge::TopLeft)
+    } else if (on_right && near_top) || (on_top && near_right) {
+        Some(ResizeEdge::TopRight)
+    } else if (on_left && near_bottom) || (on_bottom && near_left) {
+        Some(ResizeEdge::BottomLeft)
+    } else if (on_right && near_bottom) || (on_bottom && near_right) {
+        Some(ResizeEdge::BottomRight)
+    } else if on_left {
+        Some(ResizeEdge::Left)
+    } else if on_right {
+        Some(ResizeEdge::Right)
+    } else if on_top {
+        Some(ResizeEdge::Top)
+    } else if on_bottom {
+        Some(ResizeEdge::Bottom)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn cursor_shape_for_edge(edge: Option<ResizeEdge>) -> CursorShape {
+    match edge {
+        Some(ResizeEdge::Top) => CursorShape::NResize,
+        Some(ResizeEdge::Bottom) => CursorShape::SResize,
+        Some(ResizeEdge::Left) => CursorShape::WResize,
+        Some(ResizeEdge::Right) => CursorShape::EResize,
+        Some(ResizeEdge::TopLeft) => CursorShape::NwResize,
+        Some(ResizeEdge::TopRight) => CursorShape::NeResize,
+        Some(ResizeEdge::BottomLeft) => CursorShape::SwResize,
+        Some(ResizeEdge::BottomRight) => CursorShape::SeResize,
+        _ => CursorShape::Default,
+    }
+}
+
+pub(crate) fn resolve_chrome_cursor_update(
+    current: Option<CursorShape>,
+    on_popup: bool,
+    resize_edge: Option<ResizeEdge>,
+    over_chrome: bool,
+) -> (Option<CursorShape>, Option<CursorShape>) {
+    let desired = if on_popup {
+        Some(CursorShape::Default)
+    } else if let Some(edge) = resize_edge {
+        Some(cursor_shape_for_edge(Some(edge)))
+    } else if over_chrome {
+        Some(CursorShape::Default)
+    } else {
+        None
+    };
+    match desired {
+        Some(shape) if current != Some(shape) => (Some(shape), Some(shape)),
+        Some(_) => (current, None),
+        None => match current {
+            Some(shape) if shape != CursorShape::Default => (None, Some(CursorShape::Default)),
+            _ => (None, None),
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FeedbackTag {
+    pub seq: u64,
+    pub popup_slot: Option<PopupSlot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupTag {
+    pub slot: PopupSlot,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupGrabSource {
+    Pointer,
+    Keyboard,
+    Touch(i32),
+    Pen(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveMoveDevice {
+    Pointer,
+    Touch(i32),
+    Pen(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuSerialSource {
+    Pointer,
+    Pen,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InputSerials {
+    pointer_primary: Option<u32>,
+    pointer_secondary: Option<u32>,
+    touch_down: HashMap<i32, u32>,
+    pen_down: HashMap<u64, u32>,
+    pen_secondary: Option<u32>,
+    keyboard: Option<u32>,
+    last_move_source: Option<ActiveMoveDevice>,
+    last_menu_source: Option<MenuSerialSource>,
+    last_popup_grab: Option<(u32, PopupGrabSource)>,
+}
+
+impl InputSerials {
+    pub(crate) fn record_pointer_primary(&mut self, serial: u32) {
+        self.pointer_primary = Some(serial);
+        self.last_move_source = Some(ActiveMoveDevice::Pointer);
+        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
+    }
+
+    pub(crate) fn record_pointer_popup_grab(&mut self, serial: u32) {
+        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
+    }
+
+    pub(crate) fn clear_pointer_primary(&mut self) {
+        self.pointer_primary = None;
+        if self.last_move_source == Some(ActiveMoveDevice::Pointer) {
+            self.last_move_source = None;
+        }
+    }
+
+    pub(crate) fn record_pointer_secondary(&mut self, serial: u32) {
+        self.pointer_secondary = Some(serial);
+        self.last_menu_source = Some(MenuSerialSource::Pointer);
+        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
+    }
+
+    pub(crate) fn record_touch_down(&mut self, slot: i32, serial: u32) {
+        self.touch_down.insert(slot, serial);
+        self.last_move_source = Some(ActiveMoveDevice::Touch(slot));
+        self.last_popup_grab = Some((serial, PopupGrabSource::Touch(slot)));
+    }
+
+    pub(crate) fn clear_touch_down(&mut self, slot: i32) {
+        self.touch_down.remove(&slot);
+        if self.last_move_source == Some(ActiveMoveDevice::Touch(slot)) {
+            self.last_move_source = None;
+        }
+        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(id))) if id == slot) {
+            self.last_popup_grab = None;
+        }
+    }
+
+    pub(crate) fn clear_all_touches(&mut self) {
+        self.touch_down.clear();
+        if matches!(self.last_move_source, Some(ActiveMoveDevice::Touch(_))) {
+            self.last_move_source = None;
+        }
+        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(_)))) {
+            self.last_popup_grab = None;
+        }
+    }
+
+    pub(crate) fn record_pen_down(&mut self, device_id: u64, serial: u32) {
+        self.pen_down.insert(device_id, serial);
+        self.last_move_source = Some(ActiveMoveDevice::Pen(device_id));
+        self.last_popup_grab = Some((serial, PopupGrabSource::Pen(device_id)));
+    }
+
+    pub(crate) fn clear_pen_down(&mut self, device_id: u64) {
+        self.pen_down.remove(&device_id);
+        if self.last_move_source == Some(ActiveMoveDevice::Pen(device_id)) {
+            self.last_move_source = None;
+        }
+        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Pen(id))) if id == device_id) {
+            self.last_popup_grab = None;
+        }
+    }
+
+    pub(crate) fn record_pen_secondary(&mut self, device_id: u64, serial: u32) {
+        self.pen_secondary = Some(serial);
+        self.last_menu_source = Some(MenuSerialSource::Pen);
+        self.last_popup_grab = Some((serial, PopupGrabSource::Pen(device_id)));
+    }
+
+    pub(crate) fn record_keyboard(&mut self, serial: u32) {
+        self.keyboard = Some(serial);
+        self.last_popup_grab = Some((serial, PopupGrabSource::Keyboard));
+    }
+
+    pub(crate) fn move_serial(&self) -> Option<u32> {
+        let preferred = match self.last_move_source {
+            Some(ActiveMoveDevice::Pointer) => self.pointer_primary,
+            Some(ActiveMoveDevice::Touch(slot)) => self.touch_down.get(&slot).copied(),
+            Some(ActiveMoveDevice::Pen(device_id)) => self.pen_down.get(&device_id).copied(),
+            None => None,
+        };
+        preferred
+            .or(self.pointer_primary)
+            .or_else(|| self.touch_down.values().next().copied())
+            .or_else(|| self.pen_down.values().next().copied())
+    }
+
+    pub(crate) fn window_menu_serial(&self) -> Option<u32> {
+        match self.last_menu_source {
+            Some(MenuSerialSource::Pointer) => self.pointer_secondary.or(self.pen_secondary),
+            Some(MenuSerialSource::Pen) => self.pen_secondary.or(self.pointer_secondary),
+            None => self.pointer_secondary.or(self.pen_secondary),
+        }
+    }
+
+    pub(crate) fn popup_grab_serial(&self) -> Option<u32> {
+        match self.last_popup_grab {
+            Some((serial, PopupGrabSource::Pointer | PopupGrabSource::Keyboard)) => Some(serial),
+            _ => None,
+        }
+    }
+}
+
+struct ActiveWaylandPopup {
+    generation: u64,
+    xdg_surface: XdgSurface,
+    xdg_popup: XdgPopup,
+    logical_size: [u32; 2],
+    opened_input_ns: u64,
+}
+
+#[derive(Default)]
+struct PendingImeBuffer {
+    delete_before: u32,
+    delete_after: u32,
+    commit: Option<String>,
+    preedit: Option<String>,
+    preedit_cursor: Option<(i32, i32)>,
+}
+
+struct WaylandShellHandle {
+    cmd_tx: calloop::channel::Sender<ShellCmd>,
+    loop_signal: LoopSignal,
+}
+
+impl ShellHandle for WaylandShellHandle {
+    fn send(&self, cmd: ShellCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+    fn stop(&self) {
+        self.loop_signal.stop();
+    }
+}
+
+struct WaylandPopupAck(XdgSurface);
+
+impl PopupAck for WaylandPopupAck {
+    fn ack(&self, serial: u32, logical: [u32; 2]) {
+        self.0
+            .set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
+        if serial != 0 {
+            self.0.ack_configure(serial);
+        }
+    }
+}
+
+struct WaylandCompositorPlatform {
+    conn: Connection,
+    qh: QueueHandle<ShellState>,
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    viewport: Option<WpViewport>,
+    presentation: Option<WpPresentation>,
+    menu_surface: WlSurface,
+    menu_viewport: Option<WpViewport>,
+    tooltip_surface: WlSurface,
+    tooltip_viewport: Option<WpViewport>,
+}
+
+impl WaylandCompositorPlatform {
+    fn create_surface(
+        &self,
+        instance: &wgpu::Instance,
+        wl_surface: &WlSurface,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+            NonNull::new(self.conn.backend().display_ptr().cast())
+                .ok_or("null Wayland display pointer")?,
+        ));
+        let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
+            NonNull::new(wl_surface.id().as_ptr().cast())
+                .ok_or("null Wayland surface pointer")?,
+        ));
+        unsafe {
+            instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(raw_display_handle),
+                    raw_window_handle,
+                })
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+impl CompositorPlatform for WaylandCompositorPlatform {
+    fn create_main_surface(
+        &self,
+        instance: &wgpu::Instance,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        self.create_surface(instance, &self.surface)
+    }
+
+    fn create_popup_surface(
+        &self,
+        instance: &wgpu::Instance,
+        slot: PopupSlot,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        let surface = match slot {
+            PopupSlot::Menu => &self.menu_surface,
+            PopupSlot::Tooltip => &self.tooltip_surface,
+        };
+        self.create_surface(instance, surface)
+    }
+
+    fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
+        if let Some(viewport) = &self.viewport {
+            viewport.set_source(source.0, source.1, source.2, source.3);
+            viewport.set_destination(dest.0, dest.1);
+        }
+    }
+
+    fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
+        self.xdg_surface
+            .set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
+        if serial != 0 {
+            self.xdg_surface.ack_configure(serial);
+        }
+    }
+
+    fn request_main_frame_callback(&self) {
+        let _ = self.surface.frame(&self.qh, ());
+    }
+
+    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
+        let Some(pres) = &self.presentation else {
+            return false;
+        };
+        let _ = pres.feedback(
+            &self.surface,
+            &self.qh,
+            FeedbackTag {
+                seq,
+                popup_slot: None,
+            },
+        );
+        true
+    }
+
+    fn set_popup_viewport(
+        &self,
+        slot: PopupSlot,
+        source: (f64, f64, f64, f64),
+        dest: (i32, i32),
+    ) {
+        let viewport = match slot {
+            PopupSlot::Menu => &self.menu_viewport,
+            PopupSlot::Tooltip => &self.tooltip_viewport,
+        };
+        if let Some(viewport) = viewport {
+            viewport.set_source(source.0, source.1, source.2, source.3);
+            viewport.set_destination(dest.0, dest.1);
+        }
+    }
+
+    fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
+        let Some(pres) = &self.presentation else {
+            return false;
+        };
+        let surface = match slot {
+            PopupSlot::Menu => &self.menu_surface,
+            PopupSlot::Tooltip => &self.tooltip_surface,
+        };
+        let _ = pres.feedback(
+            surface,
+            &self.qh,
+            FeedbackTag {
+                seq,
+                popup_slot: Some(slot),
+            },
+        );
+        true
+    }
+
+    fn commit_main_only(&self) {
+        self.surface.commit();
+        let _ = self.conn.flush();
+    }
+
+    fn flush(&self) {
+        let _ = self.conn.flush();
+    }
+}
+
+pub struct WaylandEmbeddedSurface {
+    pub display_ptr: usize,
+    pub surface_ptr: usize,
+    pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
+    pub screen_extent: Option<[u32; 2]>,
+    pub screen_ppi: Option<u32>,
+}
+
+pub struct WaylandRuntimePlatform;
+
+impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::new(LinuxClock)
+    }
+
+    fn thread_cpu_ms(&self) -> f64 {
+        thread_cpu_ms()
+    }
+
+    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
+        Ok(Arc::new(EventFdLoopWaker::new()?))
+    }
+
+    fn accessibility_factory(&self) -> AccessibilityFactory {
+        Box::new(|initial, on_action, on_activate| {
+            Box::new(AccessibilityBridge::new_lazy(initial, on_action, on_activate))
+        })
+    }
+
+    fn spawn_shell(
+        self: Box<Self>,
+        config: ShellLaunchConfig,
+        shared: Arc<RuntimeCore>,
+        comp_tx: CompSender,
+        ui_tx: ShellUiSender,
+    ) -> Result<
+        (
+            ShellReady<WaylandEmbeddedSurface>,
+            mpsc::Sender<Arc<dyn ContentEventSink>>,
+            JoinHandle<()>,
+        ),
+        String,
+    > {
+        spawn_shell_thread(config, shared, comp_tx, ui_tx)
+    }
+}
+
+pub struct ShellState {
+    pub shared: Arc<RuntimeCore>,
+    pub comp_tx: CompSender,
+    pub ui_tx: ShellUiSender,
+    pub router: InputRouter,
+    pub content_sink: Option<Arc<dyn ContentEventSink>>,
+    pub qh: QueueHandle<ShellState>,
+    pub wm_base: XdgWmBase,
+    pub surface: WlSurface,
+    pub xdg_surface: XdgSurface,
+    pub xdg_toplevel: XdgToplevel,
+    pub menu_surface: WlSurface,
+    pub tooltip_surface: WlSurface,
+    pub menu_viewport: Option<WpViewport>,
+    pub tooltip_viewport: Option<WpViewport>,
+    active_menu: Option<ActiveWaylandPopup>,
+    active_tooltip: Option<ActiveWaylandPopup>,
+    pub seat: Option<WlSeat>,
+    pub pointer: Option<WlPointer>,
+    pub touch: Option<WlTouch>,
+    pub keyboard: Option<WlKeyboard>,
+    pub pinch: Option<ZwpPointerGesturePinchV1>,
+    pub tablet_manager: Option<ZwpTabletManagerV2>,
+    pub tablet_seat: Option<ZwpTabletSeatV2>,
+    pub pointer_gestures: Option<ZwpPointerGesturesV1>,
+    pub text_input_manager: Option<ZwpTextInputManagerV3>,
+    pub text_input: Option<ZwpTextInputV3>,
+    pub cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    pub cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    pub fractional_scale: Option<WpFractionalScaleV1>,
+    pub presentation: Option<WpPresentation>,
+    pub presentation_monotonic: bool,
+    pub viewport: Option<WpViewport>,
+    pub tablet: TabletRegistry,
+    xkb_context: xkb::Context,
+    xkb_state: Option<xkb::State>,
+    ime_entered: bool,
+    ime_enabled_sent: bool,
+    ime_desired: ImeCursorState,
+    pending_ime: PendingImeBuffer,
+    serials: InputSerials,
+    pointer_enter_serial: Option<u32>,
+    current_cursor_shape: Option<CursorShape>,
+    pub logical_size: [u32; 2],
+    pub floating_logical_size: [u32; 2],
+    pub configure_bounds: Option<[u32; 2]>,
+    pub pending_size: Option<[u32; 2]>,
+    pub pending_maximized: bool,
+    pub pending_fullscreen: bool,
+    pub pending_tiled: TiledEdges,
+    pub pending_capabilities: WindowCapabilities,
+    pub pending_activated: bool,
+    pub pending_resizing: bool,
+    pub scale: f64,
+    pub has_fractional_scale: bool,
+    pub refresh_hz: f64,
+    pub output_extent: Option<[u32; 2]>,
+    pub output_width_mm: i32,
+    pub running: bool,
+    pending_close_request: bool,
+    pub loop_signal: LoopSignal,
+}
+
+impl ShellState {
+    fn resize_edge_at(&self, pos: [f32; 2]) -> Option<ResizeEdge> {
+        resize_edge_for_layout(&self.shared.layout.load(), pos)
+    }
+
+    fn update_cursor_shape(&mut self, conn: &Connection) {
+        let (Some(device), Some(serial)) = (&self.cursor_shape_device, self.pointer_enter_serial)
+        else {
+            return;
+        };
+        let on_popup = self.router.pointer_surface().is_some();
+        let pos = self.router.pointer_logical();
+        let resize_edge = if on_popup {
+            None
+        } else {
+            self.resize_edge_at(pos)
+        };
+        let over_chrome = !on_popup && self.router.hits_ui(pos);
+        let (next, emit) = resolve_chrome_cursor_update(
+            self.current_cursor_shape,
+            on_popup,
+            resize_edge,
+            over_chrome,
+        );
+        self.current_cursor_shape = next;
+        if let Some(shape) = emit {
+            device.set_shape(serial, shape);
+            let _ = conn.flush();
+        }
+    }
+
+    fn bind_content_sink(&mut self, sink: Arc<dyn ContentEventSink>) {
+        if std::mem::take(&mut self.pending_close_request) {
+            sink.on_content_event(RoutedContentEvent::RequestClose);
+        }
+        self.content_sink = Some(sink);
+    }
+
+    fn request_close(&mut self) {
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::RequestClose);
+        } else {
+            self.pending_close_request = true;
+        }
+    }
+
+    fn notify_canvas_geometry(&self) {
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+                logical_size: self.logical_size,
+                scale: self.scale,
+            });
+        }
+    }
+
+    fn close_window(&mut self, conn: &Connection) {
+        self.close_all_popups(conn, false);
+        self.running = false;
+        self.shared.telemetry.closed.store(true, Ordering::Release);
+        self.loop_signal.stop();
+    }
+
+    fn cancel_ui_captures(&mut self, now_ns: u64) {
+        if self.router.pointer_captured_by_ui() {
+            self.serials.clear_pointer_primary();
+        }
+        let (touch_slots, pen_tools) = self.router.cancel_ui_captures(now_ns);
+        for slot in touch_slots {
+            self.serials.clear_touch_down(slot);
+        }
+        for tool_id in pen_tools {
+            self.serials.clear_pen_down(tool_id);
+        }
+    }
+
+    fn start_interactive_resize(
+        &mut self,
+        edge: ResizeEdge,
+        serial: u32,
+        event_ns: u64,
+        conn: &Connection,
+    ) -> bool {
+        let Some(seat) = self.seat.clone() else {
+            return false;
+        };
+        self.router.note_ui_input(event_ns);
+        self.cancel_ui_captures(event_ns);
+        self.xdg_toplevel.resize(&seat, serial, edge);
+        let _ = conn.flush();
+        true
+    }
+
+    fn route_input(&mut self, input: RouterInput, conn: &Connection) {
+        let mut dismiss = None;
+        let sink = self.content_sink.as_ref();
+        self.router.handle(input, |action| {
+            if let Some(slot) = dispatch_content_action(sink, action) {
+                dismiss = Some(slot);
+            }
+        });
+        if let Some(slot) = dismiss {
+            self.close_popup(slot, conn, false);
+        }
+    }
+
+    fn try_secondary_click(
+        &mut self,
+        position_logical: Option<[f32; 2]>,
+        input_ns: u64,
+        conn: &Connection,
+    ) -> bool {
+        let mut dismiss = None;
+        let sink = self.content_sink.as_ref();
+        let handled = self
+            .router
+            .try_secondary_click(position_logical, input_ns, |action| {
+                if let Some(slot) = dispatch_content_action(sink, action) {
+                    dismiss = Some(slot);
+                }
+            });
+        if let Some(slot) = dismiss {
+            self.close_popup(slot, conn, false);
+        }
+        handled
+    }
+
+    fn update_layout(&self, configured: bool) {
+        self.shared.layout.store(Arc::new(ShellLayout {
+            logical_size: self.logical_size,
+            scale: self.scale,
+            refresh_hz: self.refresh_hz,
+            maximized: self.pending_maximized,
+            fullscreen: self.pending_fullscreen,
+            tiled: self.pending_tiled,
+            capabilities: self.pending_capabilities,
+            activated: self.pending_activated,
+            configured,
+        }));
+    }
+
+    fn popup_surface_for(&self, slot: PopupSlot) -> &WlSurface {
+        match slot {
+            PopupSlot::Menu => &self.menu_surface,
+            PopupSlot::Tooltip => &self.tooltip_surface,
+        }
+    }
+
+    fn popup_slot_mut(&mut self, slot: PopupSlot) -> &mut Option<ActiveWaylandPopup> {
+        match slot {
+            PopupSlot::Menu => &mut self.active_menu,
+            PopupSlot::Tooltip => &mut self.active_tooltip,
+        }
+    }
+
+    fn set_popup_mapped_flag(&self, slot: PopupSlot, mapped: bool) {
+        match slot {
+            PopupSlot::Menu => self
+                .shared
+                .telemetry
+                .menu_popup_mapped
+                .store(mapped, Ordering::Release),
+            PopupSlot::Tooltip => self
+                .shared
+                .telemetry
+                .tooltip_popup_mapped
+                .store(mapped, Ordering::Release),
+        }
+    }
+
+    fn close_popup(&mut self, slot: PopupSlot, conn: &Connection, notify_ui: bool) {
+        let removed = self.popup_slot_mut(slot).take();
+        self.set_popup_mapped_flag(slot, false);
+        self.router.set_popup_open(slot, false);
+        if let Some(active) = removed {
+            let _ = self.comp_tx.send(CompMsg::PopupClose {
+                slot,
+                generation: active.generation,
+            });
+            active.xdg_popup.destroy();
+            active.xdg_surface.destroy();
+            let surf = self.popup_surface_for(slot);
+            surf.attach(None, 0, 0);
+            surf.commit();
+            let _ = conn.flush();
+            if notify_ui {
+                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot });
+            }
+        }
+    }
+
+    fn close_all_popups(&mut self, conn: &Connection, notify_ui: bool) {
+        self.close_popup(PopupSlot::Tooltip, conn, notify_ui);
+        self.close_popup(PopupSlot::Menu, conn, notify_ui);
+    }
+
+    fn open_popup(&mut self, spec: PopupOpenSpec, conn: &Connection) {
+        if spec.slot == PopupSlot::Menu {
+            self.close_popup(PopupSlot::Tooltip, conn, false);
+        }
+        self.close_popup(spec.slot, conn, false);
+        if !self.shared.layout.load().configured {
+            return;
+        }
+        let pos = self.wm_base.create_positioner(&self.qh, ());
+        let w = spec.logical_size[0].max(1) as i32;
+        let h = spec.logical_size[1].max(1) as i32;
+        let ax = spec.anchor_rect.x.round() as i32;
+        let ay = spec.anchor_rect.y.round() as i32;
+        let aw = spec.anchor_rect.width.round().max(1.0) as i32;
+        let ah = spec.anchor_rect.height.round().max(1.0) as i32;
+        pos.set_size(w, h);
+        pos.set_anchor_rect(ax, ay, aw, ah);
+        pos.set_anchor(Anchor::BottomLeft);
+        pos.set_gravity(Gravity::BottomRight);
+        pos.set_constraint_adjustment(
+            ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::FlipY
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::SlideY
+                | ConstraintAdjustment::ResizeX
+                | ConstraintAdjustment::ResizeY,
+        );
+
+        let tag = PopupTag {
+            slot: spec.slot,
+            generation: spec.generation,
+        };
+        let surf = self.popup_surface_for(spec.slot).clone();
+        let xdg_surface = self.wm_base.get_xdg_surface(&surf, &self.qh, tag);
+        let xdg_popup = xdg_surface.get_popup(Some(&self.xdg_surface), &pos, &self.qh, tag);
+        pos.destroy();
+        if spec.grab {
+            let live_serial = self.serials.popup_grab_serial();
+            if let (Some(serial), Some(seat)) = (live_serial, &self.seat) {
+                xdg_popup.grab(seat, serial);
+            }
+        }
+        surf.commit();
+        let _ = conn.flush();
+
+        *self.popup_slot_mut(spec.slot) = Some(ActiveWaylandPopup {
+            generation: spec.generation,
+            xdg_surface,
+            xdg_popup,
+            logical_size: [w as u32, h as u32],
+            opened_input_ns: spec.opened_input_ns,
+        });
+        self.router.set_popup_open(spec.slot, true);
+    }
+
+    fn sync_text_input(&mut self, conn: &Connection) {
+        if !self.ime_entered {
+            return;
+        }
+        let Some(ti) = &self.text_input else {
+            return;
+        };
+        if self.ime_desired.enabled {
+            if !self.ime_enabled_sent {
+                ti.enable();
+                self.ime_enabled_sent = true;
+            }
+            ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
+            let mut text = self.ime_desired.surrounding_text.clone();
+            if text.len() > 3800 {
+                let mut limit = 3800;
+                while limit > 0 && !text.is_char_boundary(limit) {
+                    limit -= 1;
+                }
+                text.truncate(limit);
+            }
+            let max_b = text.len() as i32;
+            let cursor = (self.ime_desired.cursor_byte as i32).clamp(0, max_b);
+            let anchor = (self.ime_desired.anchor_byte as i32).clamp(0, max_b);
+            ti.set_surrounding_text(text, cursor, anchor);
+            let r = self.ime_desired.cursor_rect;
+            ti.set_cursor_rectangle(
+                r.x.round() as i32,
+                r.y.round() as i32,
+                r.width.round().max(1.0) as i32,
+                r.height.round().max(1.0) as i32,
+            );
+            ti.commit();
+            let _ = conn.flush();
+        } else if self.ime_enabled_sent {
+            ti.disable();
+            ti.commit();
+            self.ime_enabled_sent = false;
+            let _ = conn.flush();
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: ShellCmd, conn: &Connection) {
+        match cmd {
+            ShellCmd::Minimize => {
+                if self.pending_capabilities.minimize {
+                    self.xdg_toplevel.set_minimized();
+                    let _ = conn.flush();
+                }
+            }
+            ShellCmd::Maximize => {
+                if self.pending_capabilities.maximize {
+                    self.xdg_toplevel.set_maximized();
+                    let _ = conn.flush();
+                }
+            }
+            ShellCmd::Unmaximize => {
+                if self.pending_capabilities.maximize {
+                    self.xdg_toplevel.unset_maximized();
+                    let _ = conn.flush();
+                }
+            }
+            ShellCmd::ToggleMaximize => {
+                if self.pending_capabilities.maximize {
+                    if self.pending_maximized {
+                        self.xdg_toplevel.unset_maximized();
+                    } else {
+                        self.xdg_toplevel.set_maximized();
+                    }
+                    let _ = conn.flush();
+                }
+            }
+            ShellCmd::StartMove => {
+                let grab_serial = self.serials.move_serial();
+                if let (Some(seat), Some(serial)) = (self.seat.clone(), grab_serial) {
+                    let now = monotonic_ns();
+                    self.cancel_ui_captures(now);
+                    self.xdg_toplevel._move(&seat, serial);
+                    let _ = conn.flush();
+                }
+            }
+            ShellCmd::ShowWindowMenu(pos) => {
+                if self.pending_capabilities.window_menu {
+                    if let (Some(seat), Some(serial)) =
+                        (&self.seat, self.serials.window_menu_serial())
+                    {
+                        self.xdg_toplevel.show_window_menu(
+                            seat,
+                            serial,
+                            pos[0].round() as i32,
+                            pos[1].round() as i32,
+                        );
+                        let _ = conn.flush();
+                    }
+                }
+            }
+            ShellCmd::SetLogicalSize(size) => {
+                self.logical_size = [size[0].max(280), size[1].max(280)];
+                if !self.pending_maximized
+                    && !self.pending_fullscreen
+                    && !self.pending_tiled.any()
+                {
+                    self.floating_logical_size = self.logical_size;
+                }
+                self.update_layout(true);
+                self.ui_tx.send(ShellUiMsg::Viewport {
+                    logical_size: self.logical_size,
+                    scale: self.scale,
+                });
+                self.notify_canvas_geometry();
+                let input_ns = monotonic_ns();
+                let _ = self.comp_tx.send(CompMsg::Configure {
+                    serial: 0,
+                    logical_size: self.logical_size,
+                    scale: self.scale,
+                    resizing: false,
+                    input_ns,
+                });
+                let _ = conn.flush();
+            }
+            ShellCmd::OpenPopup(spec) => {
+                self.open_popup(spec, conn);
+            }
+            ShellCmd::ClosePopup(slot) => {
+                self.close_popup(slot, conn, false);
+            }
+            ShellCmd::SetImeState(ime) => {
+                self.ime_desired = ime;
+                self.sync_text_input(conn);
+            }
+            ShellCmd::RequestClose => {
+                self.request_close();
+            }
+            ShellCmd::CloseWindow => {
+                self.close_window(conn);
+            }
+        }
+    }
+}
+
+pub fn spawn_shell_thread(
+    config: ShellLaunchConfig,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+) -> Result<
+    (
+        ShellReady<WaylandEmbeddedSurface>,
+        mpsc::Sender<Arc<dyn ContentEventSink>>,
+        JoinHandle<()>,
+    ),
+    String,
+> {
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
+
+    let thread = std::thread::Builder::new()
+        .name("ctk-shell".into())
+        .spawn(move || {
+            if let Err(err) = run_shell(
+                config,
+                shared,
+                comp_tx,
+                ui_tx,
+                ready_tx,
+                content_bind_rx,
+            ) {
+                eprintln!("ctk-shell error: {err}");
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    let ready = ready_rx
+        .recv()
+        .map_err(|_| "ctk-shell exited before initialization".to_string())??;
+    Ok((ready, content_bind_tx, thread))
+}
+
+fn run_shell(
+    config: ShellLaunchConfig,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+    ready_tx: mpsc::Sender<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
+    content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
+) -> Result<(), String> {
+    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
+    let (globals, event_queue) = registry_queue_init::<ShellState>(&conn).map_err(|e| e.to_string())?;
+    let qh = event_queue.handle();
+
+    let compositor: WlCompositor = globals
+        .bind(&qh, 4..=6, ())
+        .or_else(|_| globals.bind(&qh, 1..=3, ()))
+        .map_err(|e| e.to_string())?;
+    let wm_base: XdgWmBase = globals
+        .bind(&qh, 1..=6, ())
+        .map_err(|e| e.to_string())?;
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let fractional_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
+    let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
+    let pointer_gestures: Option<ZwpPointerGesturesV1> = globals.bind(&qh, 1..=3, ()).ok();
+    let text_input_manager: Option<ZwpTextInputManagerV3> = globals.bind(&qh, 1..=1, ()).ok();
+    let cursor_shape_manager: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=2, ()).ok();
+    let seat: Option<WlSeat> = globals
+        .bind(&qh, 5..=9, ())
+        .or_else(|_| globals.bind(&qh, 1..=4, ()))
+        .ok();
+    let _outputs: Vec<WlOutput> = globals.contents().with_list(|list| {
+        list.iter()
+            .filter(|g| g.interface == "wl_output")
+            .map(|g| {
+                globals
+                    .registry()
+                    .bind::<WlOutput, _, _>(g.name, g.version.min(4), &qh, ())
+            })
+            .collect()
+    });
+
+    let mut event_queue = event_queue;
+    let surface = compositor.create_surface(&qh, ());
+    let menu_surface = compositor.create_surface(&qh, PopupSlot::Menu);
+    let tooltip_surface = compositor.create_surface(&qh, PopupSlot::Tooltip);
+    let viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
+    let menu_viewport = viewporter
+        .as_ref()
+        .map(|vp| vp.get_viewport(&menu_surface, &qh, ()));
+    let tooltip_viewport = viewporter
+        .as_ref()
+        .map(|vp| vp.get_viewport(&tooltip_surface, &qh, ()));
+    let fractional_scale = fractional_mgr
+        .as_ref()
+        .map(|mgr| mgr.get_fractional_scale(&surface, &qh, ()));
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    xdg_toplevel.set_title(config.title);
+    xdg_toplevel.set_app_id(config.app_id);
+    xdg_toplevel.set_min_size(config.min_size[0] as i32, config.min_size[1] as i32);
+
+    let tablet_seat = seat
+        .as_ref()
+        .zip(tablet_manager.as_ref())
+        .map(|(s, mgr)| mgr.get_tablet_seat(s, &qh, ()));
+    let text_input = seat
+        .as_ref()
+        .zip(text_input_manager.as_ref())
+        .map(|(s, mgr)| mgr.get_text_input(s, &qh, ()));
+
+    let mut event_loop: EventLoop<ShellState> =
+        EventLoop::try_new().map_err(|e| e.to_string())?;
+    let loop_handle: LoopHandle<ShellState> = event_loop.handle();
+    let loop_signal = event_loop.get_signal();
+
+    let (cmd_tx, cmd_rx) = calloop::channel::channel::<ShellCmd>();
+    let conn_for_cmd = conn.clone();
+    loop_handle
+        .insert_source(cmd_rx, move |event, _, state| {
+            if let ChannelEvent::Msg(cmd) = event {
+                state.handle_cmd(cmd, &conn_for_cmd);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+
+    let display_ptr = conn.backend().display_ptr() as usize;
+    let surface_ptr = surface.id().as_ptr() as usize;
+
+    let compositor = Box::new(WaylandCompositorPlatform {
+        conn: conn.clone(),
+        qh: qh.clone(),
+        surface: surface.clone(),
+        xdg_surface: xdg_surface.clone(),
+        viewport: viewport.clone(),
+        presentation: presentation.clone(),
+        menu_surface: menu_surface.clone(),
+        menu_viewport: menu_viewport.clone(),
+        tooltip_surface: tooltip_surface.clone(),
+        tooltip_viewport: tooltip_viewport.clone(),
+    });
+
+    let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
+    let initial_size = config.initial_size;
+    let mut state = ShellState {
+        shared,
+        comp_tx,
+        ui_tx,
+        router,
+        content_sink: None,
+        qh: qh.clone(),
+        wm_base,
+        surface: surface.clone(),
+        xdg_surface,
+        xdg_toplevel,
+        menu_surface,
+        tooltip_surface,
+        menu_viewport,
+        tooltip_viewport,
+        active_menu: None,
+        active_tooltip: None,
+        seat,
+        pointer: None,
+        touch: None,
+        keyboard: None,
+        pinch: None,
+        tablet_manager,
+        tablet_seat,
+        pointer_gestures,
+        text_input_manager,
+        text_input,
+        cursor_shape_manager,
+        cursor_shape_device: None,
+        fractional_scale,
+        presentation,
+        presentation_monotonic: false,
+        viewport,
+        tablet: TabletRegistry::default(),
+        xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        xkb_state: None,
+        ime_entered: false,
+        ime_enabled_sent: false,
+        ime_desired: ImeCursorState::default(),
+        pending_ime: PendingImeBuffer::default(),
+        serials: InputSerials::default(),
+        pointer_enter_serial: None,
+        current_cursor_shape: None,
+        logical_size: initial_size,
+        floating_logical_size: [initial_size[0].max(280), initial_size[1].max(280)],
+        configure_bounds: None,
+        pending_size: None,
+        pending_maximized: false,
+        pending_fullscreen: false,
+        pending_tiled: TiledEdges::default(),
+        pending_capabilities: WindowCapabilities::default(),
+        pending_activated: false,
+        pending_resizing: false,
+        scale: 1.0,
+        has_fractional_scale: false,
+        refresh_hz: 60.0,
+        output_extent: None,
+        output_width_mm: 0,
+        running: true,
+        pending_close_request: false,
+        loop_signal: loop_signal.clone(),
+    };
+
+    let _ = event_queue.roundtrip(&mut state);
+    let screen_extent = state.output_extent;
+    let screen_ppi = screen_extent.and_then(|extent| {
+        (state.output_width_mm > 0).then(|| {
+            (f64::from(extent[0]) / (f64::from(state.output_width_mm) / 25.4)).round() as u32
+        })
+    });
+    let initial_scale = state.scale;
+
+    state.surface.commit();
+    let _ = conn.flush();
+
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(loop_handle)
+        .map_err(|e| e.to_string())?;
+
+    let _ = ready_tx.send(Ok(ShellReady {
+        embedded: WaylandEmbeddedSurface {
+            display_ptr,
+            surface_ptr,
+            surface_lease: Arc::new(surface),
+            screen_extent,
+            screen_ppi,
+        },
+        compositor,
+        shell: Arc::new(WaylandShellHandle {
+            cmd_tx,
+            loop_signal,
+        }),
+        initial_scale,
+    }));
+
+    match content_bind_rx.recv() {
+        Ok(sink) => state.bind_content_sink(sink),
+        Err(_) => state.running = false,
+    }
+
+    while state.running {
+        if let Err(err) = event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state) {
+            eprintln!("ctk-shell dispatch error: {err}");
+            break;
+        }
+        let _ = conn.flush();
+    }
+
+    state.close_all_popups(&conn, false);
+    if let Some(dev) = state.cursor_shape_device.take() {
+        dev.destroy();
+    }
+    if let Some(ti) = state.text_input.take() {
+        ti.destroy();
+    }
+    state.xdg_toplevel.destroy();
+    state.xdg_surface.destroy();
+    if let Some(vp) = state.viewport.take() {
+        vp.destroy();
+    }
+    if let Some(vp) = state.menu_viewport.take() {
+        vp.destroy();
+    }
+    if let Some(vp) = state.tooltip_viewport.take() {
+        vp.destroy();
+    }
+    if let Some(fs) = state.fractional_scale.take() {
+        fs.destroy();
+    }
+    state.menu_surface.destroy();
+    state.tooltip_surface.destroy();
+    state.surface.destroy();
+    let _ = conn.flush();
+    Ok(())
+}
+
+delegate_noop!(ShellState: ignore WlCompositor);
+delegate_noop!(ShellState: ignore WpViewporter);
+delegate_noop!(ShellState: ignore WpViewport);
+delegate_noop!(ShellState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(ShellState: ignore ZwpTabletManagerV2);
+delegate_noop!(ShellState: ignore ZwpTabletPadRingV2);
+delegate_noop!(ShellState: ignore ZwpTabletPadStripV2);
+delegate_noop!(ShellState: ignore ZwpPointerGesturesV1);
+delegate_noop!(ShellState: ignore ZwpTextInputManagerV3);
+delegate_noop!(ShellState: ignore WpCursorShapeManagerV1);
+delegate_noop!(ShellState: ignore WpCursorShapeDeviceV1);
+delegate_noop!(ShellState: ignore XdgPositioner);
+
+impl Dispatch<WlSurface, PopupSlot> for ShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSurface,
+        _event: wl_surface::Event,
+        _data: &PopupSlot,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgPopup, PopupTag> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgPopup,
+        event: xdg_popup::Event,
+        tag: &PopupTag,
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_popup::Event::Configure { width, height, .. } => {
+                if width > 0 && height > 0 {
+                    if let Some(active) = state.popup_slot_mut(tag.slot).as_mut() {
+                        if active.generation == tag.generation {
+                            active.logical_size = [width as u32, height as u32];
+                        }
+                    }
+                }
+            }
+            xdg_popup::Event::PopupDone => {
+                let matches_active = state
+                    .popup_slot_mut(tag.slot)
+                    .as_ref()
+                    .is_some_and(|a| a.generation == tag.generation);
+                if matches_active {
+                    state.close_popup(tag.slot, conn, true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, PopupTag> for ShellState {
+    fn event(
+        state: &mut Self,
+        proxy: &XdgSurface,
+        event: xdg_surface::Event,
+        tag: &PopupTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            let scale = state.scale;
+            let active_info = state
+                .popup_slot_mut(tag.slot)
+                .as_ref()
+                .filter(|active| active.generation == tag.generation)
+                .map(|active| (active.logical_size, active.opened_input_ns));
+            if let Some((logical_size, opened_input_ns)) = active_info {
+                let _ = state.comp_tx.send(CompMsg::PopupConfigure {
+                    slot: tag.slot,
+                    generation: tag.generation,
+                    serial,
+                    ack: Box::new(WaylandPopupAck(proxy.clone())),
+                    logical_size,
+                    scale,
+                    opened_input_ns,
+                });
+            }
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, GlobalListContents> for ShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlSurface, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlSurface,
+        event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            if !state.has_fractional_scale && factor > 0 {
+                let new_scale = factor as f64;
+                if (state.scale - new_scale).abs() > 1e-4 {
+                    state.scale = new_scale;
+                    let configured = state.shared.layout.load().configured;
+                    state.update_layout(configured);
+                    if configured {
+                        state.ui_tx.send(ShellUiMsg::Viewport {
+                            logical_size: state.logical_size,
+                            scale: state.scale,
+                        });
+                        state.notify_canvas_geometry();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlCallback,
+        event: wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            let _ = state.comp_tx.send(CompMsg::FrameCallbackDone);
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for ShellState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                if width > 0 && height > 0 {
+                    state.pending_size = Some([width as u32, height as u32]);
+                }
+                let flags = parse_toplevel_states(&states);
+                let prev_activated = state.pending_activated;
+                state.pending_maximized = flags.maximized;
+                state.pending_fullscreen = flags.fullscreen;
+                state.pending_tiled = flags.tiled;
+                state.pending_activated = flags.activated;
+                state.pending_resizing = flags.resizing;
+                if flags.activated != prev_activated {
+                    state.ui_tx.send(ShellUiMsg::WindowFocus(flags.activated));
+                }
+            }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                if width > 0 && height > 0 {
+                    state.configure_bounds = Some([width as u32, height as u32]);
+                }
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.pending_capabilities = parse_wm_capabilities(&capabilities);
+            }
+            xdg_toplevel::Event::Close => {
+                state.request_close();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            let prev = state.shared.layout.load();
+            let was_floating = !prev.maximized && !prev.fullscreen && !prev.tiled.any();
+            let is_floating =
+                !state.pending_maximized && !state.pending_fullscreen && !state.pending_tiled.any();
+            let pending_size = state.pending_size.take();
+            state.logical_size = resolve_configured_size(
+                state.logical_size,
+                &mut state.floating_logical_size,
+                was_floating,
+                is_floating,
+                pending_size,
+                state.configure_bounds,
+            );
+            state.update_layout(true);
+            let chrome = state.shared.layout.load().window_chrome();
+            state.update_cursor_shape(conn);
+            let input_ns = state
+                .shared
+                .telemetry
+                .newest_ui_input_ns
+                .load(Ordering::Acquire);
+            let _ = state.comp_tx.send(CompMsg::Configure {
+                serial,
+                logical_size: state.logical_size,
+                scale: state.scale,
+                resizing: state.pending_resizing,
+                input_ns,
+            });
+            state.ui_tx.send(ShellUiMsg::WindowChrome(chrome));
+            state.ui_tx.send(ShellUiMsg::Viewport {
+                logical_size: state.logical_size,
+                scale: state.scale,
+            });
+            state.notify_canvas_geometry();
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale > 0 {
+                state.has_fractional_scale = true;
+                let new_scale = scale as f64 / 120.0;
+                if (state.scale - new_scale).abs() > 1e-4 {
+                    state.scale = new_scale;
+                    let configured = state.shared.layout.load().configured;
+                    state.update_layout(configured);
+                    if configured {
+                        state.ui_tx.send(ShellUiMsg::Viewport {
+                            logical_size: state.logical_size,
+                            scale: state.scale,
+                        });
+                        state.notify_canvas_geometry();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlOutput,
+        event: wl_output::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Geometry { physical_width, .. } => {
+                if physical_width > 0 && state.output_width_mm == 0 {
+                    state.output_width_mm = physical_width;
+                }
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => {
+                if let WEnum::Value(f) = flags {
+                    if f.contains(wl_output::Mode::Current) {
+                        if width > 0 && height > 0 && state.output_extent.is_none() {
+                            state.output_extent = Some([width as u32, height as u32]);
+                        }
+                        if refresh > 0 {
+                            let hz = refresh as f64 / 1000.0;
+                            if hz >= 30.0 {
+                                state.refresh_hz = hz;
+                                state.update_layout(state.shared.layout.load().configured);
+                            }
+                        }
+                    }
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                if !state.has_fractional_scale && factor > 0 {
+                    let new_scale = factor as f64;
+                    if (state.scale - new_scale).abs() > 1e-4 {
+                        state.scale = new_scale;
+                        let configured = state.shared.layout.load().configured;
+                        state.update_layout(configured);
+                        if configured {
+                            state.ui_tx.send(ShellUiMsg::Viewport {
+                                logical_size: state.logical_size,
+                                scale: state.scale,
+                            });
+                            state.notify_canvas_geometry();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpPresentation, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentation,
+        event: wp_presentation::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.presentation_monotonic = clk_id == libc::CLOCK_MONOTONIC as u32;
+        }
+    }
+}
+
+impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        tag: &FeedbackTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                ..
+            } => {
+                let sec = ((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64);
+                let presented_ns = sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(tv_nsec as u64);
+                if refresh > 0 {
+                    let hz = 1_000_000_000.0 / refresh as f64;
+                    if (30.0..=500.0).contains(&hz) {
+                        state.refresh_hz = hz;
+                    }
+                }
+                if tag.popup_slot.is_some() {
+                    if let Some(meta) = state
+                        .shared
+                        .telemetry
+                        .pending_popup_feedback
+                        .lock()
+                        .unwrap()
+                        .remove(&tag.seq)
+                    {
+                        state
+                            .shared
+                            .telemetry
+                            .popup_frames
+                            .lock()
+                            .unwrap()
+                            .push(PopupFrameSample {
+                                is_menu: meta.slot == PopupSlot::Menu,
+                                generation: meta.generation,
+                                opened_input_ns: meta.opened_input_ns,
+                                presented_ns,
+                            });
+                    }
+                    return;
+                }
+                let pending = state
+                    .shared
+                    .telemetry
+                    .pending_feedback
+                    .lock()
+                    .unwrap()
+                    .remove(&tag.seq);
+                if state.presentation_monotonic {
+                    let target_present_ns = pending.as_ref().map_or(0, |m| m.target_present_ns);
+                    state.shared.observe_ui_presentation(
+                        presented_ns,
+                        u64::from(refresh),
+                        target_present_ns,
+                    );
+                }
+                if let Some(meta) = pending {
+                    state
+                        .shared
+                        .telemetry
+                        .window_frames
+                        .lock()
+                        .unwrap()
+                        .push(meta.into_sample(presented_ns));
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                if tag.popup_slot.is_some() {
+                    state
+                        .shared
+                        .telemetry
+                        .pending_popup_feedback
+                        .lock()
+                        .unwrap()
+                        .remove(&tag.seq);
+                } else {
+                    state
+                        .shared
+                        .telemetry
+                        .pending_feedback
+                        .lock()
+                        .unwrap()
+                        .remove(&tag.seq);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            let mut bound = false;
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                let ptr = seat.get_pointer(qh, ());
+                if let Some(mgr) = &state.pointer_gestures {
+                    state.pinch = Some(mgr.get_pinch_gesture(&ptr, qh, ()));
+                }
+                if let Some(mgr) = &state.cursor_shape_manager {
+                    state.cursor_shape_device = Some(mgr.get_pointer(&ptr, qh, ()));
+                }
+                state.pointer = Some(ptr);
+                bound = true;
+            }
+            if caps.contains(wl_seat::Capability::Touch) && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+                bound = true;
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+                bound = true;
+            }
+            if state.tablet_seat.is_none() {
+                if let Some(mgr) = &state.tablet_manager {
+                    state.tablet_seat = Some(mgr.get_tablet_seat(seat, qh, ()));
+                    bound = true;
+                }
+            }
+            if state.text_input.is_none() {
+                if let Some(mgr) = &state.text_input_manager {
+                    state.text_input = Some(mgr.get_text_input(seat, qh, ()));
+                    bound = true;
+                }
+            }
+            if bound {
+                let _ = conn.flush();
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_enter_serial = Some(serial);
+                state.current_cursor_shape = None;
+                let surface = if surface == state.menu_surface {
+                    Some(PopupSlot::Menu)
+                } else if surface == state.tooltip_surface {
+                    Some(PopupSlot::Tooltip)
+                } else {
+                    None
+                };
+                state.route_input(
+                    RouterInput::PointerEnter {
+                        surface,
+                        position_logical: [surface_x as f32, surface_y as f32],
+                    },
+                    conn,
+                );
+                state.update_cursor_shape(conn);
+            }
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => {
+                let now = monotonic_ns();
+                let event_ns = wayland_event_bucket_ns(now, time);
+                let position_logical = [surface_x as f32, surface_y as f32];
+                if state.router.pointer_surface().is_none()
+                    && (state.pending_resizing || state.resize_edge_at(position_logical).is_some())
+                {
+                    state.router.note_ui_input(event_ns);
+                }
+                let scale = state.scale as f32;
+                state.route_input(
+                    RouterInput::PointerMove {
+                        position_logical,
+                        scale,
+                        time: InputTimestamp::new(event_ns, now),
+                    },
+                    conn,
+                );
+                if !state.router.has_pointer_capture() {
+                    state.update_cursor_shape(conn);
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_enter_serial = None;
+                state.current_cursor_shape = None;
+                if !state.router.pointer_captured_by_ui() {
+                    state.serials.clear_pointer_primary();
+                }
+                state.route_input(
+                    RouterInput::PointerLeave {
+                        time_ns: monotonic_ns(),
+                    },
+                    conn,
+                );
+            }
+            wl_pointer::Event::Button {
+                serial,
+                time,
+                button,
+                state: WEnum::Value(btn_state),
+            } => {
+                let now = monotonic_ns();
+                let event_ns = wayland_event_bucket_ns(now, time);
+                let pressed = btn_state == wl_pointer::ButtonState::Pressed;
+                if pressed {
+                    state.serials.record_pointer_popup_grab(serial);
+                } else if button == 272 {
+                    state.serials.clear_pointer_primary();
+                }
+                if state.router.pointer_surface().is_none() && pressed {
+                    if button == 272 {
+                        if let Some(edge) = state.resize_edge_at(state.router.pointer_logical()) {
+                            if state.active_menu.is_some() {
+                                state.close_popup(PopupSlot::Menu, conn, true);
+                            }
+                            if state.start_interactive_resize(edge, serial, event_ns, conn) {
+                                return;
+                            }
+                        }
+                        if state.router.hits_ui(state.router.pointer_logical()) {
+                            state.serials.record_pointer_primary(serial);
+                        }
+                    } else if button == 273
+                        && state.try_secondary_click(None, event_ns, conn)
+                    {
+                        state.serials.record_pointer_secondary(serial);
+                        return;
+                    }
+                }
+                let mapped_button = match button {
+                    272 => MouseButton::Primary,
+                    273 => MouseButton::Secondary,
+                    274 => MouseButton::Middle,
+                    _ => MouseButton::Other,
+                };
+                let scale = state.scale as f32;
+                state.route_input(
+                    RouterInput::PointerButton {
+                        button: mapped_button,
+                        pressed,
+                        scale,
+                        time: InputTimestamp::new(event_ns, now),
+                    },
+                    conn,
+                );
+            }
+            wl_pointer::Event::Axis {
+                time,
+                axis: WEnum::Value(axis),
+                value,
+            } => {
+                let now = monotonic_ns();
+                let event_ns = wayland_event_bucket_ns(now, time);
+                let delta_logical = match axis {
+                    wl_pointer::Axis::VerticalScroll => [0.0, value as f32],
+                    wl_pointer::Axis::HorizontalScroll => [value as f32, 0.0],
+                    _ => [0.0, 0.0],
+                };
+                state.route_input(
+                    RouterInput::Scroll {
+                        position_logical: None,
+                        delta_logical,
+                        time_ns: event_ns,
+                    },
+                    conn,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let now = monotonic_ns();
+        let scale = state.scale as f32;
+        match event {
+            wl_touch::Event::Down { serial, time, surface, id, x, y } => {
+                let event_ns = wayland_event_bucket_ns(now, time);
+                let pos = [x as f32, y as f32];
+                let surface = (surface == state.menu_surface).then_some(PopupSlot::Menu);
+                if surface.is_none() {
+                    if let Some(edge) = state.resize_edge_at(pos) {
+                        if state.active_menu.is_some() {
+                            state.close_popup(PopupSlot::Menu, conn, true);
+                        }
+                        if state.start_interactive_resize(edge, serial, event_ns, conn) {
+                            return;
+                        }
+                    }
+                    if state.router.hits_ui(pos) {
+                        state.serials.record_touch_down(id, serial);
+                    }
+                }
+                state.route_input(
+                    RouterInput::Touch {
+                        slot: id,
+                        surface,
+                        phase: PointerPhase::Down,
+                        position_logical: Some(pos),
+                        scale,
+                        time: InputTimestamp::new(event_ns, now),
+                    },
+                    conn,
+                );
+            }
+            wl_touch::Event::Motion { time, id, x, y } => {
+                let event_ns = wayland_event_bucket_ns(now, time);
+                state.route_input(
+                    RouterInput::Touch {
+                        slot: id,
+                        surface: None,
+                        phase: PointerPhase::Move,
+                        position_logical: Some([x as f32, y as f32]),
+                        scale,
+                        time: InputTimestamp::new(event_ns, now),
+                    },
+                    conn,
+                );
+            }
+            wl_touch::Event::Up { time, id, .. } => {
+                state.serials.clear_touch_down(id);
+                let event_ns = wayland_event_bucket_ns(now, time);
+                state.route_input(
+                    RouterInput::Touch {
+                        slot: id,
+                        surface: None,
+                        phase: PointerPhase::Up,
+                        position_logical: None,
+                        scale,
+                        time: InputTimestamp::new(event_ns, now),
+                    },
+                    conn,
+                );
+            }
+            wl_touch::Event::Cancel => {
+                state.serials.clear_all_touches();
+                state.route_input(
+                    RouterInput::TouchCancelAll { scale, time: InputTimestamp::same(now) },
+                    conn,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                if let Ok(Some(keymap)) = unsafe {
+                    xkb::Keymap::new_from_fd(
+                        &state.xkb_context,
+                        fd,
+                        size as usize,
+                        xkb::KEYMAP_FORMAT_TEXT_V1,
+                        xkb::KEYMAP_COMPILE_NO_FLAGS,
+                    )
+                } {
+                    state.xkb_state = Some(xkb::State::new(&keymap));
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(kb) = state.xkb_state.as_mut() {
+                    kb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
+            wl_keyboard::Event::Key {
+                serial,
+                time,
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            } => {
+                let now = monotonic_ns();
+                let event_ns = wayland_event_bucket_ns(now, time);
+                state.serials.record_keyboard(serial);
+                let (keysym, utf8, modifiers) = if let Some(kb) = state.xkb_state.as_ref() {
+                    let kc = xkb::Keycode::new(key + 8);
+                    let sym: u32 = kb.key_get_one_sym(kc).into();
+                    let text = kb.key_get_utf8(kc);
+                    let mods = KeyModifiers {
+                        ctrl: kb.mod_name_is_active(
+                            xkb::MOD_NAME_CTRL,
+                            xkb::STATE_MODS_EFFECTIVE,
+                        ),
+                        shift: kb.mod_name_is_active(
+                            xkb::MOD_NAME_SHIFT,
+                            xkb::STATE_MODS_EFFECTIVE,
+                        ),
+                        alt: kb.mod_name_is_active(
+                            xkb::MOD_NAME_ALT,
+                            xkb::STATE_MODS_EFFECTIVE,
+                        ),
+                        logo: kb.mod_name_is_active(
+                            xkb::MOD_NAME_LOGO,
+                            xkb::STATE_MODS_EFFECTIVE,
+                        ),
+                    };
+                    (sym, text, mods)
+                } else {
+                    let sym = match key {
+                        1 => ctk::text_edit::KEYSYM_ESCAPE,
+                        14 => ctk::text_edit::KEYSYM_BACKSPACE,
+                        28 => ctk::text_edit::KEYSYM_RETURN,
+                        _ => 0,
+                    };
+                    (sym, String::new(), KeyModifiers::default())
+                };
+                state.route_input(
+                    RouterInput::Key {
+                        key: KeyPress {
+                            keysym,
+                            utf8,
+                            modifiers,
+                        },
+                        time_ns: event_ns,
+                    },
+                    conn,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                state.ime_entered = true;
+                state.ime_enabled_sent = false;
+                state.sync_text_input(conn);
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.ime_entered = false;
+                state.ime_enabled_sent = false;
+                state.pending_ime = PendingImeBuffer::default();
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state.pending_ime.preedit = text;
+                state.pending_ime.preedit_cursor = Some((cursor_begin, cursor_end));
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.pending_ime.commit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.pending_ime.delete_before = before_length;
+                state.pending_ime.delete_after = after_length;
+            }
+            zwp_text_input_v3::Event::Done { .. } => {
+                let pending = std::mem::take(&mut state.pending_ime);
+                state.route_input(
+                    RouterInput::Ime {
+                        ime: ImeEvent {
+                            delete_before: pending.delete_before,
+                            delete_after: pending.delete_after,
+                            commit: pending.commit,
+                            preedit: pending.preedit,
+                            preedit_cursor: pending.preedit_cursor,
+                        },
+                        time_ns: monotonic_ns(),
+                    },
+                    conn,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPointerGesturePinchV1, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpPointerGesturePinchV1,
+        event: zwp_pointer_gesture_pinch_v1::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let scale_factor = state.scale as f32;
+        let input = match event {
+            zwp_pointer_gesture_pinch_v1::Event::Begin { .. } => RouterInput::Pinch {
+                phase: GesturePhase::Begin,
+                origin_logical: None,
+                delta_logical: [0.0, 0.0],
+                scale_factor,
+                gesture_scale: Some(1.0),
+                rotation_radians: 0.0,
+            },
+            zwp_pointer_gesture_pinch_v1::Event::Update {
+                dx,
+                dy,
+                scale,
+                rotation,
+                ..
+            } => RouterInput::Pinch {
+                phase: GesturePhase::Update,
+                origin_logical: None,
+                delta_logical: [dx as f32, dy as f32],
+                scale_factor,
+                gesture_scale: Some(scale as f32),
+                rotation_radians: (rotation as f32).to_radians(),
+            },
+            zwp_pointer_gesture_pinch_v1::Event::End { .. } => RouterInput::Pinch {
+                phase: GesturePhase::End,
+                origin_logical: None,
+                delta_logical: [0.0, 0.0],
+                scale_factor,
+                gesture_scale: None,
+                rotation_radians: 0.0,
+            },
+            _ => return,
+        };
+        state.route_input(input, conn);
+    }
+}
+
+impl Dispatch<ZwpTabletSeatV2, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTabletSeatV2,
+        event: zwp_tablet_seat_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_tablet_seat_v2::Event::TabletAdded { id } => {
+                state.tablet.register_tablet(id.id());
+            }
+            zwp_tablet_seat_v2::Event::ToolAdded { id } => {
+                state.tablet.register_tool(id.id());
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(ShellState, ZwpTabletSeatV2, [
+        zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
+        zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
+        zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE => (ZwpTabletPadV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletPadV2, ()> for ShellState {
+    fn event(
+        _state: &mut Self,
+        pad: &ZwpTabletPadV2,
+        event: zwp_tablet_pad_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_tablet_pad_v2::Event::Removed = event {
+            pad.destroy();
+        }
+    }
+
+    wayland_client::event_created_child!(ShellState, ZwpTabletPadV2, [
+        zwp_tablet_pad_v2::EVT_GROUP_OPCODE => (ZwpTabletPadGroupV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletPadGroupV2, ()> for ShellState {
+    fn event(
+        _state: &mut Self,
+        _group: &ZwpTabletPadGroupV2,
+        _event: zwp_tablet_pad_group_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(ShellState, ZwpTabletPadGroupV2, [
+        zwp_tablet_pad_group_v2::EVT_RING_OPCODE => (ZwpTabletPadRingV2, ()),
+        zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE => (ZwpTabletPadStripV2, ()),
+    ]);
+}
+
+impl Dispatch<ZwpTabletV2, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        tablet: &ZwpTabletV2,
+        event: zwp_tablet_v2::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let tid = tablet.id();
+        match event {
+            zwp_tablet_v2::Event::Name { name } => {
+                if let Some(meta) = state.tablet.tablets.get_mut(&tid) {
+                    meta.name = name;
+                }
+            }
+            zwp_tablet_v2::Event::Id { vid, pid } => {
+                if let Some(meta) = state.tablet.tablets.get_mut(&tid) {
+                    meta.vid = if vid == 0 { None } else { Some(vid) };
+                    meta.pid = if pid == 0 { None } else { Some(pid) };
+                }
+            }
+            zwp_tablet_v2::Event::Done => {
+                state.tablet.finalize_tablet(&tid);
+            }
+            zwp_tablet_v2::Event::Removed => {
+                state.tablet.tablets.remove(&tid);
+                tablet.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        tool: &ZwpTabletToolV2,
+        event: zwp_tablet_tool_v2::Event,
+        _data: &(),
+        conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let tid = tool.id();
+        match event {
+            zwp_tablet_tool_v2::Event::Type {
+                tool_type: WEnum::Value(kind),
+            } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.set_type(kind);
+                }
+            }
+            zwp_tablet_tool_v2::Event::HardwareSerial {
+                hardware_serial_hi,
+                hardware_serial_lo,
+            } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.hardware_serial =
+                        ((hardware_serial_hi as u64) << 32) | (hardware_serial_lo as u64);
+                }
+            }
+            zwp_tablet_tool_v2::Event::HardwareIdWacom {
+                hardware_id_hi,
+                hardware_id_lo,
+            } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.hardware_id_wacom =
+                        ((hardware_id_hi as u64) << 32) | (hardware_id_lo as u64);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Capability {
+                capability: WEnum::Value(cap),
+            } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    match cap {
+                        zwp_tablet_tool_v2::Capability::Tilt => t.has_tilt = true,
+                        zwp_tablet_tool_v2::Capability::Rotation => t.has_rotation = true,
+                        zwp_tablet_tool_v2::Capability::Distance => t.has_distance = true,
+                        _ => {}
+                    }
+                }
+            }
+            zwp_tablet_tool_v2::Event::ProximityIn {
+                tablet, surface, ..
+            } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.active_tablet = Some(tablet.id());
+                    t.on_toplevel = surface == state.surface;
+                }
+            }
+            zwp_tablet_tool_v2::Event::ProximityOut => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.on_toplevel = false;
+                    t.pending_leave = true;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Down { serial } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.pending_down = true;
+                    t.pending_down_serial = Some(serial);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Up => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.pending_up = true;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Motion { x, y } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.logical_position = [x as f32, y as f32];
+                    t.pending_motion = true;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Pressure { pressure } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.has_pressure = true;
+                    t.pressure = (pressure as f32 / 65535.0).clamp(0.0, 1.0);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Distance { distance } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.has_distance = true;
+                    t.distance = (distance as f32 / 65535.0).clamp(0.0, 1.0);
+                }
+            }
+            zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.has_tilt = true;
+                    t.tilt_deg = [tilt_x as f32, tilt_y as f32];
+                }
+            }
+            zwp_tablet_tool_v2::Event::Rotation { degrees } => {
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.has_rotation = true;
+                    t.rotation_deg = degrees as f32;
+                }
+            }
+            zwp_tablet_tool_v2::Event::Button {
+                serial,
+                button,
+                state: WEnum::Value(btn_state),
+            } => {
+                let pressed = btn_state == zwp_tablet_tool_v2::ButtonState::Pressed;
+                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                    t.buttons.push((button, pressed));
+                    t.button_serials.push((button, pressed, serial));
+                }
+            }
+            zwp_tablet_tool_v2::Event::Frame { .. } => {
+                let now = monotonic_ns();
+                let scale = state.scale as f32;
+                if let Some(committed) = state.tablet.commit_frame(&tid, [0.0, 0.0], scale, now) {
+                    let tool_id = committed.device_id;
+                    let pen_secondary_serial = committed
+                        .button_serials
+                        .iter()
+                        .rev()
+                        .find_map(|&(btn, pressed, serial)| {
+                            (pressed && (btn == 332 || btn == 273)).then_some(serial)
+                        });
+                    if let Some(sample) = committed.sample {
+                        let phase = sample.phase;
+                        if phase == PenContactPhase::Down {
+                            if state.active_menu.is_some() {
+                                state.close_popup(PopupSlot::Menu, conn, true);
+                            }
+                            if let (Some(edge), Some(serial)) = (
+                                state.resize_edge_at(committed.logical_position),
+                                committed.down_serial,
+                            ) {
+                                if state.start_interactive_resize(edge, serial, now, conn) {
+                                    state.router.capture_pen_for_ui(tool_id);
+                                    return;
+                                }
+                            }
+                        }
+                        let mut dismiss = None;
+                        let sink = state.content_sink.as_ref();
+                        let deliver_to_canvas = state.router.route_pen(
+                            tool_id,
+                            phase,
+                            committed.logical_position,
+                            now,
+                            |action| {
+                                if let Some(slot) = dispatch_content_action(sink, action) {
+                                    dismiss = Some(slot);
+                                }
+                            },
+                        );
+                        if let Some(slot) = dismiss {
+                            state.close_popup(slot, conn, false);
+                        }
+                        if deliver_to_canvas {
+                            if let Some(sink) = &state.content_sink {
+                                sink.on_content_event(RoutedContentEvent::Pen(sample));
+                            }
+                        } else {
+                            if let Some(serial) = pen_secondary_serial {
+                                if state.try_secondary_click(
+                                    Some(committed.logical_position),
+                                    now,
+                                    conn,
+                                ) {
+                                    state.serials.record_pen_secondary(tool_id, serial);
+                                }
+                            }
+                            match phase {
+                                PenContactPhase::Down => {
+                                    if let Some(serial) = committed.down_serial {
+                                        state.serials.record_pen_down(tool_id, serial);
+                                    }
+                                }
+                                PenContactPhase::Up | PenContactPhase::Cancel => {
+                                    state.serials.clear_pen_down(tool_id);
+                                }
+                                PenContactPhase::Move | PenContactPhase::Hover => {}
+                            }
+                        }
+                    } else if committed.left {
+                        state.serials.clear_pen_down(tool_id);
+                        let sink = state.content_sink.as_ref();
+                        state.router.pen_leave(tool_id, now, |action| {
+                            let _ = dispatch_content_action(sink, action);
+                        });
+                    } else if let Some(serial) = pen_secondary_serial {
+                        if state.try_secondary_click(
+                            Some(committed.logical_position),
+                            now,
+                            conn,
+                        ) {
+                            state.serials.record_pen_secondary(tool_id, serial);
+                        }
+                    }
+                }
+            }
+            zwp_tablet_tool_v2::Event::Removed => {
+                if let Some(removed) = state.tablet.tools.remove(&tid) {
+                    state.serials.clear_pen_down(removed.device_id);
+                    state.router.pen_removed(removed.device_id);
+                }
+                tool.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tablet_seat_accepts_every_object_a_pad_tablet_creates() {
+        let (socket, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<ShellState>();
+        let qh = queue.handle();
+        for opcode in [
+            zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE,
+            zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE,
+            zwp_tablet_seat_v2::EVT_PAD_ADDED_OPCODE,
+        ] {
+            <ShellState as Dispatch<ZwpTabletSeatV2, ()>>::event_created_child(opcode, &qh);
+        }
+        <ShellState as Dispatch<ZwpTabletPadV2, ()>>::event_created_child(zwp_tablet_pad_v2::EVT_GROUP_OPCODE, &qh);
+        for opcode in [zwp_tablet_pad_group_v2::EVT_RING_OPCODE, zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE] {
+            <ShellState as Dispatch<ZwpTabletPadGroupV2, ()>>::event_created_child(opcode, &qh);
+        }
+    }
+
+    fn encode_states(states: &[xdg_toplevel::State]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(states.len() * 4);
+        for &state in states {
+            raw.extend_from_slice(&(state as u32).to_ne_bytes());
+        }
+        raw
+    }
+
+    fn encode_capabilities(caps: &[xdg_toplevel::WmCapabilities]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity(caps.len() * 4);
+        for &cap in caps {
+            raw.extend_from_slice(&(cap as u32).to_ne_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn toplevel_states_drive_floating_vs_square_outer_corner_radius() {
+        let floating = parse_toplevel_states(&encode_states(&[xdg_toplevel::State::Activated]));
+        let mut layout = ShellLayout {
+            maximized: floating.maximized,
+            fullscreen: floating.fullscreen,
+            tiled: floating.tiled,
+            ..ShellLayout::default()
+        };
+        assert_eq!(layout.outer_corner_radius(), 15.0);
+
+        for state in [
+            xdg_toplevel::State::Maximized,
+            xdg_toplevel::State::Fullscreen,
+            xdg_toplevel::State::TiledLeft,
+            xdg_toplevel::State::TiledRight,
+            xdg_toplevel::State::TiledTop,
+            xdg_toplevel::State::TiledBottom,
+        ] {
+            let flags = parse_toplevel_states(&encode_states(&[state]));
+            layout.maximized = flags.maximized;
+            layout.fullscreen = flags.fullscreen;
+            layout.tiled = flags.tiled;
+            assert_eq!(
+                layout.outer_corner_radius(),
+                0.0,
+                "expected square corners for {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resize_edge_hit_testing_covers_all_eight_edges_and_disables_when_maximized_or_fullscreen() {
+        let layout = ShellLayout {
+            logical_size: [1200, 800],
+            ..ShellLayout::default()
+        };
+
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 2.0]), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [12.0, 2.0]), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 12.0]), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 2.0]), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1188.0, 2.0]), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 12.0]), Some(ResizeEdge::TopRight));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 798.0]), Some(ResizeEdge::BottomLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [12.0, 798.0]), Some(ResizeEdge::BottomLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 798.0]), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 788.0]), Some(ResizeEdge::BottomRight));
+
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 2.0]), Some(ResizeEdge::Top));
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 798.0]), Some(ResizeEdge::Bottom));
+        assert_eq!(resize_edge_for_layout(&layout, [2.0, 400.0]), Some(ResizeEdge::Left));
+        assert_eq!(resize_edge_for_layout(&layout, [1198.0, 400.0]), Some(ResizeEdge::Right));
+
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 400.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1176.0, 24.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [1193.0, 7.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [7.0, 7.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [-1.0, 10.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [f32::NAN, 2.0]), None);
+
+        let maximized = ShellLayout {
+            maximized: true,
+            ..layout.clone()
+        };
+        assert_eq!(resize_edge_for_layout(&maximized, [1.0, 1.0]), None);
+        assert_eq!(resize_edge_for_layout(&maximized, [600.0, 1.0]), None);
+
+        let fullscreen = ShellLayout {
+            fullscreen: true,
+            ..layout.clone()
+        };
+        assert_eq!(resize_edge_for_layout(&fullscreen, [1199.0, 799.0]), None);
+
+        let half_left_tiled = ShellLayout {
+            tiled: parse_toplevel_states(&encode_states(&[
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ]))
+            .tiled,
+            ..layout.clone()
+        };
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 400.0]), None);
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 2.0]), None);
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [600.0, 798.0]), None);
+        assert_eq!(resize_edge_for_layout(&half_left_tiled, [2.0, 2.0]), None);
+        assert_eq!(
+            resize_edge_for_layout(&half_left_tiled, [1198.0, 400.0]),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            resize_edge_for_layout(&half_left_tiled, [1198.0, 2.0]),
+            Some(ResizeEdge::Right)
+        );
+
+        let top_left_quarter_tiled = ShellLayout {
+            tiled: parse_toplevel_states(&encode_states(&[
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledTop,
+            ]))
+            .tiled,
+            ..layout
+        };
+        assert_eq!(
+            resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 798.0]),
+            Some(ResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            resize_edge_for_layout(&top_left_quarter_tiled, [1198.0, 2.0]),
+            Some(ResizeEdge::Right)
+        );
+        assert_eq!(
+            resize_edge_for_layout(&top_left_quarter_tiled, [2.0, 798.0]),
+            Some(ResizeEdge::Bottom)
+        );
+    }
+
+    #[test]
+    fn wm_capabilities_parses_compositor_flags() {
+        let none = parse_wm_capabilities(&encode_capabilities(&[]));
+        assert_eq!(
+            none,
+            WindowCapabilities {
+                window_menu: false,
+                maximize: false,
+                minimize: false,
+            }
+        );
+
+        let no_minimize = parse_wm_capabilities(&encode_capabilities(&[
+            xdg_toplevel::WmCapabilities::WindowMenu,
+            xdg_toplevel::WmCapabilities::Maximize,
+            xdg_toplevel::WmCapabilities::Fullscreen,
+        ]));
+        assert_eq!(
+            no_minimize,
+            WindowCapabilities {
+                window_menu: true,
+                maximize: true,
+                minimize: false,
+            }
+        );
+    }
+
+    #[test]
+    fn floating_size_is_remembered_and_restored_on_zero_configure() {
+        let mut floating = [1100, 760];
+        let mut current = [1100, 760];
+
+        current = resolve_configured_size(current, &mut floating, true, true, Some([1180, 820]), None);
+        assert_eq!(current, [1180, 820]);
+        assert_eq!(floating, [1180, 820]);
+
+        current = resolve_configured_size(current, &mut floating, true, false, Some([1920, 1080]), None);
+        assert_eq!(current, [1920, 1080]);
+        assert_eq!(floating, [1180, 820]);
+
+        current = resolve_configured_size(current, &mut floating, false, false, Some([2560, 1440]), None);
+        assert_eq!(current, [2560, 1440]);
+        assert_eq!(floating, [1180, 820]);
+
+        current = resolve_configured_size(current, &mut floating, false, true, None, None);
+        assert_eq!(current, [1180, 820]);
+        assert_eq!(floating, [1180, 820]);
+
+        current = resolve_configured_size(current, &mut floating, true, false, Some([1920, 1080]), None);
+        assert_eq!(current, [1920, 1080]);
+        current = resolve_configured_size(
+            current,
+            &mut floating,
+            false,
+            true,
+            None,
+            Some([1000, 700]),
+        );
+        assert_eq!(current, [1000, 700]);
+    }
+
+    #[test]
+    fn input_serials_are_isolated_per_device_and_preserve_pen_and_touch_presses() {
+        let mut serials = InputSerials::default();
+        serials.record_touch_down(3, 101);
+        serials.record_keyboard(102);
+        assert_eq!(serials.move_serial(), Some(101));
+        assert_eq!(serials.popup_grab_serial(), Some(102));
+
+        serials.clear_touch_down(3);
+        assert_eq!(serials.move_serial(), None);
+
+        serials.record_pen_down(7, 201);
+        serials.record_keyboard(202);
+        assert_eq!(serials.move_serial(), Some(201));
+
+        serials.record_pen_secondary(7, 203);
+        serials.record_keyboard(204);
+        assert_eq!(serials.window_menu_serial(), Some(203));
+
+        serials.record_pointer_secondary(301);
+        assert_eq!(serials.window_menu_serial(), Some(301));
+
+        serials.clear_pen_down(7);
+        assert_eq!(serials.move_serial(), None);
+        serials.record_pointer_primary(401);
+        serials.record_keyboard(402);
+        assert_eq!(serials.move_serial(), Some(401));
+    }
+
+    #[test]
+    fn chrome_cursor_updates_do_not_override_canvas_cursor() {
+        assert_eq!(
+            resolve_chrome_cursor_update(None, false, None, false),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(None, false, Some(ResizeEdge::Right), false),
+            (Some(CursorShape::EResize), Some(CursorShape::EResize))
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(
+                Some(CursorShape::EResize),
+                false,
+                Some(ResizeEdge::Right),
+                false,
+            ),
+            (Some(CursorShape::EResize), None)
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(Some(CursorShape::EResize), false, None, false),
+            (None, Some(CursorShape::Default))
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(None, false, None, false),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(None, false, None, true),
+            (Some(CursorShape::Default), Some(CursorShape::Default))
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(Some(CursorShape::Default), false, None, false),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(Some(CursorShape::NResize), false, None, true),
+            (Some(CursorShape::Default), Some(CursorShape::Default))
+        );
+        assert_eq!(
+            resolve_chrome_cursor_update(None, true, None, false),
+            (Some(CursorShape::Default), Some(CursorShape::Default))
+        );
+    }
+
+    #[test]
+    fn cursor_shape_maps_all_resize_edges_and_default_interior() {
+        assert_eq!(cursor_shape_for_edge(None), CursorShape::Default);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Top)), CursorShape::NResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Bottom)), CursorShape::SResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Left)), CursorShape::WResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Right)), CursorShape::EResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::TopLeft)), CursorShape::NwResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::TopRight)), CursorShape::NeResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::BottomLeft)), CursorShape::SwResize);
+        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::BottomRight)), CursorShape::SeResize);
+    }
+}

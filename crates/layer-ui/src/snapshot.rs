@@ -1,0 +1,825 @@
+use crate::{
+    AdjustmentChoice, BrushState, BubblePlacement, BubblePresentation, Camera, CanvasBarView,
+    ColorLibrary, ColorPickerState, ColorState, CommandSearchView, CommandState,
+    CustomizationState, DocumentFileState, DocumentTab, FillGestureView, FilterCategoryChoice,
+    FilterLoadState, FilterPickerState, HistogramView, HostRequest, LayerPropertiesView,
+    LayerState, LayersView, Localizer, NewDrawingDialogView, Notice, PhoneState, Platform,
+    PreferencesState, PressureCalibrationView, ScreenState, Settings, Theme, ThemePalette,
+    TiltCalibrationView, ToolOption, ToolPanels, ToolSetView, ToolSetting, ToolSettingAction,
+    UiChange, UiSession, UiState, WorkspaceState, WorkspaceUpdate, regions,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Debug)]
+pub struct LayoutSnapshot {
+    pub workspace: WorkspaceState,
+    pub phone: PhoneState,
+    pub workspace_ready: bool,
+    pub fullscreen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BrushSnapshot {
+    pub brush: BrushState,
+    pub colors: ColorState,
+    pub color_library: ColorLibrary,
+    pub color_picker: ColorPickerState,
+    pub tool_settings: Vec<ToolSetting>,
+    pub tool_extra: Vec<ToolOption>,
+    pub toolbar_context_generation: u64,
+    pub tool_actions: Vec<ToolSettingAction>,
+    pub tool_set: ToolSetView,
+    pub tool_panels: ToolPanels,
+    pub tool_options: Vec<ToolOption>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentSnapshot {
+    pub layers: Arc<[LayerState]>,
+    pub layer_tools: LayersView,
+    pub layer_properties: LayerPropertiesView,
+    pub tabs: Vec<DocumentTab>,
+    pub document_file: DocumentFileState,
+    pub new_drawing: Option<NewDrawingDialogView>,
+    pub adjustments: Vec<AdjustmentChoice>,
+    pub filter_picker: FilterPickerState,
+    pub filter_categories: Vec<FilterCategoryChoice>,
+    pub filter_catalog_revision: u64,
+    pub filter_load: FilterLoadState,
+    pub fill_gesture: Option<FillGestureView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SettingsSnapshot {
+    pub settings: Settings,
+    pub theme: Theme,
+    pub palette: ThemePalette,
+    pub settings_open: bool,
+    pub preferences: PreferencesState,
+    pub soft_proof: bool,
+    pub preview_sdr: bool,
+    pub hdr_display_available: bool,
+    pub screen: ScreenState,
+    pub gamut_warning: bool,
+    pub platform: Platform,
+    pub localization: Arc<Localizer>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostSnapshot {
+    pub requests: Vec<HostRequest>,
+    pub host_error: Option<String>,
+    pub notice: Option<Notice>,
+    pub screen: ScreenState,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistogramSnapshot {
+    pub histogram: HistogramView,
+    pub waveform: HistogramView,
+    pub tonal_histogram: HistogramView,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiSnapshot {
+    pub revision: u64,
+    pub change: UiChange,
+    pub acked_action_seq: u64,
+    pub workspace_ready: bool,
+    pub fullscreen: bool,
+    pub settings_open: bool,
+    pub soft_proof: bool,
+    pub preview_sdr: bool,
+    pub hdr_display_available: bool,
+    pub gamut_warning: bool,
+    pub toolbar_context_generation: u64,
+    pub filter_catalog_revision: u64,
+    pub layout: Arc<LayoutSnapshot>,
+    pub brush: Arc<BrushSnapshot>,
+    pub document: Arc<DocumentSnapshot>,
+    pub commands: Arc<[CommandState]>,
+    pub settings: Arc<SettingsSnapshot>,
+    pub camera: Arc<Camera>,
+    pub host: Arc<HostSnapshot>,
+    pub customization: Arc<CustomizationState>,
+    pub command_search: Arc<Option<CommandSearchView>>,
+    pub canvas_bar: Arc<Option<CanvasBarView>>,
+    pub histograms: Arc<HistogramSnapshot>,
+    pub pressure_calibration: Arc<Option<PressureCalibrationView>>,
+    pub tilt_calibration: Arc<Option<TiltCalibrationView>>,
+    pub workspace_update: Arc<WorkspaceUpdate>,
+    pub bubbles: Arc<[BubblePresentation]>,
+    pub bubble_placements: Arc<[BubblePlacement]>,
+    pub sdr_rendition: layer_core::color::hdr::SdrRendition,
+    pub is_float_document: bool,
+    pub display_headroom: f32,
+    pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
+    pub stats: Arc<Option<crate::StatsView>>,
+    pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
+}
+
+impl UiSnapshot {
+    pub fn application_menu(&self, menu: crate::ApplicationMenu) -> Option<&crate::ContextMenu> {
+        self.application_menus
+            .iter()
+            .find_map(|(id, model)| (*id == menu).then_some(model))
+    }
+
+    pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
+        Self {
+            revision: state.revision,
+            change,
+            acked_action_seq,
+            workspace_ready: state.workspace_ready,
+            fullscreen: state.fullscreen,
+            settings_open: state.settings_open,
+            soft_proof: state.soft_proof,
+            preview_sdr: state.preview_sdr,
+            hdr_display_available: state.hdr_display_available,
+            gamut_warning: state.gamut_warning,
+            toolbar_context_generation: state.toolbar_context_generation,
+            filter_catalog_revision: state.filter_catalog_revision,
+            layout: Arc::new(LayoutSnapshot {
+                workspace: state.workspace.clone(),
+                phone: state.phone.clone(),
+                workspace_ready: state.workspace_ready,
+                fullscreen: state.fullscreen,
+            }),
+            brush: Arc::new(BrushSnapshot {
+                brush: state.brush.clone(),
+                colors: state.colors.clone(),
+                color_library: state.color_library.clone(),
+                color_picker: state.color_picker.clone(),
+                tool_settings: state.tool_settings.clone(),
+                tool_extra: state.tool_extra.clone(),
+                toolbar_context_generation: state.toolbar_context_generation,
+                tool_actions: state.tool_actions.clone(),
+                tool_set: state.tool_set.clone(),
+                tool_panels: state.tool_panels.clone(),
+                tool_options: state.tool_options(),
+            }),
+            document: Arc::new(DocumentSnapshot {
+                layers: Arc::from(state.layers.clone()),
+                layer_tools: state.layer_tools.clone(),
+                layer_properties: state.layer_properties.clone(),
+                tabs: state.tabs.clone(),
+                document_file: state.document_file.clone(),
+                new_drawing: state.new_drawing.clone(),
+                adjustments: state.adjustments.clone(),
+                filter_picker: state.filter_picker.clone(),
+                filter_categories: state.filter_categories.clone(),
+                filter_catalog_revision: state.filter_catalog_revision,
+                filter_load: state.filter_load.clone(),
+                fill_gesture: state.fill_gesture.clone(),
+            }),
+            commands: Arc::from(state.commands.clone()),
+            settings: Arc::new(SettingsSnapshot {
+                settings: state.settings.clone(),
+                theme: state.theme,
+                palette: state.palette,
+                settings_open: state.settings_open,
+                preferences: state.preferences.clone(),
+                soft_proof: state.soft_proof,
+                preview_sdr: state.preview_sdr,
+                hdr_display_available: state.hdr_display_available,
+                screen: state.screen.clone(),
+                gamut_warning: state.gamut_warning,
+                platform: state.platform,
+                localization: state.localization.clone(),
+            }),
+            camera: Arc::new(state.camera.clone()),
+            host: Arc::new(HostSnapshot {
+                requests: state.requests.clone(),
+                host_error: state.host_error.clone(),
+                notice: state.notice.clone(),
+                screen: state.screen.clone(),
+            }),
+            customization: Arc::new(state.customization.clone()),
+            command_search: Arc::new(state.command_search.clone()),
+            canvas_bar: Arc::new(state.canvas_bar.clone()),
+            histograms: Arc::new(HistogramSnapshot {
+                histogram: state.histogram.clone(),
+                waveform: state.waveform.clone(),
+                tonal_histogram: state.tonal_histogram.clone(),
+            }),
+            pressure_calibration: Arc::new(state.pressure_calibration.clone()),
+            tilt_calibration: Arc::new(state.tilt_calibration.as_deref().cloned()),
+            workspace_update: Arc::new(WorkspaceUpdate::default()),
+            bubbles: Arc::from([]),
+            bubble_placements: Arc::from([]),
+            sdr_rendition: layer_core::color::hdr::SdrRendition::default(),
+            is_float_document: false,
+            display_headroom: 1.0,
+            layout_input: Arc::new(
+                crate::LayoutResolveInput::from(state.workspace.layout.clone())
+                    .with_phone(state.phone.clone()),
+            ),
+            stats: Arc::new(None),
+            application_menus: Arc::from([]),
+        }
+    }
+
+    pub fn publish_delta(&self, state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
+        let mask = change.regions;
+        let has = |bit: u32| mask & bit != 0;
+        let settings_dirty = has(
+            regions::SETTINGS
+                | regions::PRESSURE_CALIBRATION
+                | regions::TILT_CALIBRATION,
+        ) || self.settings_open != state.settings_open
+            || self.soft_proof != state.soft_proof
+            || self.preview_sdr != state.preview_sdr
+            || self.hdr_display_available != state.hdr_display_available
+            || self.gamut_warning != state.gamut_warning
+            || (has(regions::HOST) && self.host.screen != state.screen);
+        let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
+            || self.workspace_ready != state.workspace_ready
+            || self.fullscreen != state.fullscreen;
+        let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW)
+            || self.toolbar_context_generation != state.toolbar_context_generation;
+        let doc_dirty =
+            has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision;
+        let host_dirty = has(regions::HOST)
+            || (has(regions::SETTINGS | regions::DOCUMENT | regions::LAYOUT)
+                && self.host.screen != state.screen);
+        Self {
+            revision: state.revision,
+            change,
+            acked_action_seq,
+            workspace_ready: state.workspace_ready,
+            fullscreen: state.fullscreen,
+            settings_open: state.settings_open,
+            soft_proof: state.soft_proof,
+            preview_sdr: state.preview_sdr,
+            hdr_display_available: state.hdr_display_available,
+            gamut_warning: state.gamut_warning,
+            toolbar_context_generation: state.toolbar_context_generation,
+            filter_catalog_revision: state.filter_catalog_revision,
+            layout: if layout_dirty {
+                Arc::new(LayoutSnapshot {
+                    workspace: state.workspace.clone(),
+                    phone: state.phone.clone(),
+                    workspace_ready: state.workspace_ready,
+                    fullscreen: state.fullscreen,
+                })
+            } else {
+                Arc::clone(&self.layout)
+            },
+            brush: if brush_dirty {
+                Arc::new(BrushSnapshot {
+                    brush: state.brush.clone(),
+                    colors: state.colors.clone(),
+                    color_library: state.color_library.clone(),
+                    color_picker: state.color_picker.clone(),
+                    tool_settings: state.tool_settings.clone(),
+                    tool_extra: state.tool_extra.clone(),
+                    toolbar_context_generation: state.toolbar_context_generation,
+                    tool_actions: state.tool_actions.clone(),
+                    tool_set: state.tool_set.clone(),
+                    tool_panels: state.tool_panels.clone(),
+                    tool_options: state.tool_options(),
+                })
+            } else {
+                Arc::clone(&self.brush)
+            },
+            document: if doc_dirty {
+                Arc::new(DocumentSnapshot {
+                    layers: Arc::from(state.layers.clone()),
+                    layer_tools: state.layer_tools.clone(),
+                    layer_properties: state.layer_properties.clone(),
+                    tabs: state.tabs.clone(),
+                    document_file: state.document_file.clone(),
+                    new_drawing: state.new_drawing.clone(),
+                    adjustments: state.adjustments.clone(),
+                    filter_picker: state.filter_picker.clone(),
+                    filter_categories: state.filter_categories.clone(),
+                    filter_catalog_revision: state.filter_catalog_revision,
+                    filter_load: state.filter_load.clone(),
+                    fill_gesture: state.fill_gesture.clone(),
+                })
+            } else {
+                Arc::clone(&self.document)
+            },
+            commands: if has(regions::COMMANDS) {
+                Arc::from(state.commands.clone())
+            } else {
+                Arc::clone(&self.commands)
+            },
+            settings: if settings_dirty {
+                Arc::new(SettingsSnapshot {
+                    settings: state.settings.clone(),
+                    theme: state.theme,
+                    palette: state.palette,
+                    settings_open: state.settings_open,
+                    preferences: state.preferences.clone(),
+                    soft_proof: state.soft_proof,
+                    preview_sdr: state.preview_sdr,
+                    hdr_display_available: state.hdr_display_available,
+                    screen: state.screen.clone(),
+                    gamut_warning: state.gamut_warning,
+                    platform: state.platform,
+                    localization: state.localization.clone(),
+                })
+            } else {
+                Arc::clone(&self.settings)
+            },
+            camera: if has(regions::CAMERA) {
+                Arc::new(state.camera.clone())
+            } else {
+                Arc::clone(&self.camera)
+            },
+            host: if host_dirty {
+                Arc::new(HostSnapshot {
+                    requests: state.requests.clone(),
+                    host_error: state.host_error.clone(),
+                    notice: state.notice.clone(),
+                    screen: state.screen.clone(),
+                })
+            } else {
+                Arc::clone(&self.host)
+            },
+            customization: if has(regions::CUSTOMIZATION) {
+                Arc::new(state.customization.clone())
+            } else {
+                Arc::clone(&self.customization)
+            },
+            command_search: if has(regions::COMMAND_SEARCH) {
+                Arc::new(state.command_search.clone())
+            } else {
+                Arc::clone(&self.command_search)
+            },
+            canvas_bar: if has(regions::CANVAS_BAR | regions::CANVAS_BAR_GEOMETRY) {
+                Arc::new(state.canvas_bar.clone())
+            } else {
+                Arc::clone(&self.canvas_bar)
+            },
+            histograms: if has(regions::HISTOGRAM) {
+                Arc::new(HistogramSnapshot {
+                    histogram: state.histogram.clone(),
+                    waveform: state.waveform.clone(),
+                    tonal_histogram: state.tonal_histogram.clone(),
+                })
+            } else {
+                Arc::clone(&self.histograms)
+            },
+            pressure_calibration: if has(regions::PRESSURE_CALIBRATION) {
+                Arc::new(state.pressure_calibration.clone())
+            } else {
+                Arc::clone(&self.pressure_calibration)
+            },
+            tilt_calibration: if has(regions::TILT_CALIBRATION) {
+                Arc::new(state.tilt_calibration.as_deref().cloned())
+            } else {
+                Arc::clone(&self.tilt_calibration)
+            },
+            workspace_update: Arc::clone(&self.workspace_update),
+            bubbles: Arc::clone(&self.bubbles),
+            bubble_placements: Arc::clone(&self.bubble_placements),
+            sdr_rendition: self.sdr_rendition,
+            is_float_document: self.is_float_document,
+            display_headroom: self.display_headroom,
+            layout_input: if layout_dirty {
+                Arc::new(
+                    crate::LayoutResolveInput::from(state.workspace.layout.clone())
+                        .with_phone(state.phone.clone()),
+                )
+            } else {
+                Arc::clone(&self.layout_input)
+            },
+            stats: Arc::clone(&self.stats),
+            application_menus: Arc::clone(&self.application_menus),
+        }
+    }
+
+    pub fn publish_session<R: layer_render::CanvasRenderer>(
+        &self,
+        session: &mut UiSession<R>,
+        change: UiChange,
+        acked_action_seq: u64,
+    ) -> Self {
+        let mut next = self.publish_delta(session.state(), change, acked_action_seq);
+        let mask = change.regions;
+        let drag_active = self.workspace_update.drag.is_some();
+        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::CANVAS_BAR | regions::CANVAS_BAR_GEOMETRY)) != 0
+            || drag_active
+        {
+            next.workspace_update = Arc::new(session.workspace_update());
+        }
+        if (mask & (regions::LAYOUT | regions::BUBBLES)) != 0 || self.revision == 0 {
+            next.layout_input = Arc::new(session.layout_resolve_input().into_owned());
+        }
+        let has_bubbles = !session.state().workspace.layout.bubbles.bubbles.is_empty();
+        if (mask & (regions::BUBBLES | regions::LAYOUT | regions::BRUSH | regions::SETTINGS)) != 0
+            || (has_bubbles && (mask & regions::CAMERA) != 0)
+            || (!has_bubbles && !self.bubbles.is_empty())
+        {
+            next.bubbles = Arc::from(session.bubble_presentations());
+            next.bubble_placements = Arc::from(session.bubble_placements());
+        }
+        if (mask & (regions::DOCUMENT | regions::SETTINGS)) != 0 || self.revision == 0 {
+            next.sdr_rendition = session.effective_sdr_rendition();
+            next.is_float_document = session.engine().document().composition().color.depth.is_float();
+        }
+        let stats_active = session
+            .state()
+            .workspace
+            .layout
+            .active_panel(crate::Panel::Stats)
+            == Some(crate::Panel::Stats);
+        if self.stats.is_none() || (stats_active && (mask & (regions::LAYOUT | regions::HOST)) != 0)
+        {
+            next.stats = Arc::new(Some(session.renderer_stats()));
+        }
+        if self.application_menus.is_empty()
+            || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0
+        {
+            let mut menus = Vec::with_capacity(crate::ApplicationMenu::ALL.len() + 1);
+            for menu in crate::ApplicationMenu::ALL {
+                menus.push((menu, session.application_menu(menu)));
+            }
+            menus.push((
+                crate::ApplicationMenu::Primary,
+                session.application_menu(crate::ApplicationMenu::Primary),
+            ));
+            next.application_menus = Arc::from(menus);
+        }
+        next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::test_support::Recorder;
+    use crate::{Localizer, Platform, UiLanguage, UiSession};
+
+    #[test]
+    fn delta_publish_reuses_unchanged_arcs_and_updates_changed_region() {
+        let session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let initial = UiSnapshot::from_state(
+            session.state(),
+            UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() },
+            0,
+        );
+        let camera_only = initial.publish_delta(
+            session.state(),
+            UiChange { revision: session.state().revision + 1, regions: regions::CAMERA, ..Default::default() },
+            1,
+        );
+        assert!(!Arc::ptr_eq(&initial.camera, &camera_only.camera));
+        assert!(Arc::ptr_eq(&initial.layout, &camera_only.layout));
+        assert!(Arc::ptr_eq(&initial.brush, &camera_only.brush));
+        assert!(Arc::ptr_eq(&initial.document, &camera_only.document));
+        assert!(Arc::ptr_eq(&initial.commands, &camera_only.commands));
+        assert!(Arc::ptr_eq(&initial.settings, &camera_only.settings));
+        assert!(Arc::ptr_eq(&initial.host, &camera_only.host));
+        assert!(Arc::ptr_eq(&initial.customization, &camera_only.customization));
+        assert!(Arc::ptr_eq(&initial.command_search, &camera_only.command_search));
+        assert!(Arc::ptr_eq(&initial.canvas_bar, &camera_only.canvas_bar));
+        assert!(Arc::ptr_eq(&initial.histograms, &camera_only.histograms));
+        assert!(Arc::ptr_eq(&initial.pressure_calibration, &camera_only.pressure_calibration));
+        assert!(Arc::ptr_eq(&initial.tilt_calibration, &camera_only.tilt_calibration));
+        assert_eq!(camera_only.acked_action_seq, 1);
+
+        let unchanged = camera_only.publish_delta(
+            session.state(),
+            UiChange { revision: session.state().revision + 1, regions: 0, ..Default::default() },
+            2,
+        );
+        assert!(Arc::ptr_eq(&camera_only.camera, &unchanged.camera));
+        assert!(Arc::ptr_eq(&camera_only.document, &unchanged.document));
+    }
+
+    #[test]
+    fn delta_publish_camera_and_noop_latency() {
+        let session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let mut snap = UiSnapshot::from_state(
+            session.state(),
+            UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() },
+            0,
+        );
+        let iterations = 10_000u64;
+        let t0 = std::time::Instant::now();
+        for i in 1..=iterations {
+            snap = snap.publish_delta(
+                session.state(),
+                UiChange { revision: i, regions: 0, ..Default::default() },
+                i,
+            );
+        }
+        let noop_ns = t0.elapsed().as_nanos() as f64 / iterations as f64;
+        let t1 = std::time::Instant::now();
+        for i in 1..=iterations {
+            snap = snap.publish_delta(
+                session.state(),
+                UiChange { revision: i, regions: regions::CAMERA, ..Default::default() },
+                i,
+            );
+        }
+        let camera_ns = t1.elapsed().as_nanos() as f64 / iterations as f64;
+        eprintln!("UiSnapshot publish_delta: noop={noop_ns:.1}ns camera={camera_ns:.1}ns");
+        assert!(snap.acked_action_seq == iterations);
+    }
+
+    fn assert_snapshot_matches(step: &str, delta: &UiSnapshot, fresh: &UiSnapshot) {
+        assert_eq!(delta.revision, fresh.revision, "{step}: revision");
+        assert_eq!(delta.acked_action_seq, fresh.acked_action_seq, "{step}: acked_action_seq");
+        assert_eq!(format!("{:?}", delta.layout), format!("{:?}", fresh.layout), "{step}: layout");
+        assert_eq!(format!("{:?}", delta.brush), format!("{:?}", fresh.brush), "{step}: brush");
+        assert_eq!(format!("{:?}", delta.document), format!("{:?}", fresh.document), "{step}: document");
+        assert_eq!(format!("{:?}", delta.commands), format!("{:?}", fresh.commands), "{step}: commands");
+        assert_eq!(format!("{:?}", delta.settings), format!("{:?}", fresh.settings), "{step}: settings");
+        assert_eq!(format!("{:?}", delta.camera), format!("{:?}", fresh.camera), "{step}: camera");
+        assert_eq!(format!("{:?}", delta.host), format!("{:?}", fresh.host), "{step}: host");
+        assert_eq!(
+            format!("{:?}", delta.customization),
+            format!("{:?}", fresh.customization),
+            "{step}: customization"
+        );
+        assert_eq!(
+            format!("{:?}", delta.command_search),
+            format!("{:?}", fresh.command_search),
+            "{step}: command_search"
+        );
+        assert_eq!(
+            format!("{:?}", delta.canvas_bar),
+            format!("{:?}", fresh.canvas_bar),
+            "{step}: canvas_bar"
+        );
+        assert_eq!(
+            format!("{:?}", delta.histograms),
+            format!("{:?}", fresh.histograms),
+            "{step}: histograms"
+        );
+        assert_eq!(
+            format!("{:?}", delta.pressure_calibration),
+            format!("{:?}", fresh.pressure_calibration),
+            "{step}: pressure_calibration"
+        );
+        assert_eq!(
+            format!("{:?}", delta.tilt_calibration),
+            format!("{:?}", fresh.tilt_calibration),
+            "{step}: tilt_calibration"
+        );
+    }
+
+    #[test]
+    fn delta_publish_matches_from_state_across_scripted_session() {
+        use crate::{ColorAction, CommandId, LayerAction, UiAction};
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let mut snap = UiSnapshot::from_state(
+            session.state(),
+            UiChange {
+                revision: session.state().revision,
+                regions: regions::ALL,
+                ..Default::default()
+            },
+            0,
+        );
+        let mut seq = 0u64;
+        let mut apply = |label: &str, session: &mut UiSession<Recorder>, action: UiAction| {
+            let change = session.dispatch(action).unwrap();
+            seq += 1;
+            let delta = snap.publish_delta(session.state(), change, seq);
+            let fresh = UiSnapshot::from_state(session.state(), change, seq);
+            assert_snapshot_matches(label, &delta, &fresh);
+            snap = delta;
+        };
+
+        apply(
+            "layer_new_1",
+            &mut session,
+            UiAction::Layer {
+                action: LayerAction::New {
+                    group: false,
+                    clipped: false,
+                },
+            },
+        );
+        let layer_id = session.state().layers[0].id;
+        apply(
+            "layer_opacity",
+            &mut session,
+            UiAction::SetLayerOpacity {
+                id: Some(layer_id),
+                opacity: 0.65,
+            },
+        );
+        apply(
+            "layer_visibility_off",
+            &mut session,
+            UiAction::SetLayerVisibility {
+                id: layer_id,
+                visible: false,
+            },
+        );
+        apply(
+            "layer_visibility_on",
+            &mut session,
+            UiAction::SetLayerVisibility {
+                id: layer_id,
+                visible: true,
+            },
+        );
+        apply(
+            "layer_rename_begin",
+            &mut session,
+            UiAction::Layer {
+                action: LayerAction::BeginRename { id: layer_id },
+            },
+        );
+        apply(
+            "layer_rename_cancel",
+            &mut session,
+            UiAction::Layer {
+                action: LayerAction::CancelRename,
+            },
+        );
+        apply(
+            "layer_duplicate",
+            &mut session,
+            UiAction::Layer {
+                action: LayerAction::DuplicateSelected,
+            },
+        );
+        apply("brush_size", &mut session, UiAction::SetBrushSize { value: 42.0 });
+        apply(
+            "brush_opacity",
+            &mut session,
+            UiAction::SetBrushOpacity { value: 0.8 },
+        );
+        apply(
+            "color_set",
+            &mut session,
+            UiAction::SetColor {
+                rgba: [0.2, 0.5, 0.9, 1.0],
+            },
+        );
+        apply(
+            "color_swap",
+            &mut session,
+            UiAction::Color {
+                action: ColorAction::Swap,
+            },
+        );
+        apply("camera_zoom", &mut session, UiAction::SetZoom { zoom: 1.5 });
+        apply(
+            "camera_rotation",
+            &mut session,
+            UiAction::SetRotation { rotation: 0.25 },
+        );
+        apply(
+            "camera_zoom_lock",
+            &mut session,
+            UiAction::SetZoomLocked { locked: true },
+        );
+        apply(
+            "camera_zoom_unlock",
+            &mut session,
+            UiAction::SetZoomLocked { locked: false },
+        );
+        apply(
+            "settings_dark",
+            &mut session,
+            UiAction::SetTheme {
+                theme: Some(Theme::Dark),
+            },
+        );
+        apply(
+            "settings_light",
+            &mut session,
+            UiAction::SetTheme {
+                theme: Some(Theme::Light),
+            },
+        );
+        apply(
+            "settings_clipped",
+            &mut session,
+            UiAction::ShowClippedColors { visible: true },
+        );
+        apply(
+            "workspace_zen_on",
+            &mut session,
+            UiAction::Invoke {
+                command: CommandId::ZenMode,
+            },
+        );
+        apply(
+            "workspace_zen_off",
+            &mut session,
+            UiAction::Invoke {
+                command: CommandId::ZenMode,
+            },
+        );
+        apply(
+            "workspace_fullscreen",
+            &mut session,
+            UiAction::WindowFullscreen { fullscreen: true },
+        );
+        apply(
+            "workspace_unfullscreen",
+            &mut session,
+            UiAction::WindowFullscreen { fullscreen: false },
+        );
+        apply(
+            "notice_flatten",
+            &mut session,
+            UiAction::Invoke {
+                command: CommandId::FlattenImage,
+            },
+        );
+        if let Some(notice) = session.state().notice.as_ref() {
+            let notice_id = notice.id;
+            apply(
+                "notice_decline",
+                &mut session,
+                UiAction::Notice {
+                    id: notice_id,
+                    accept: false,
+                    action: None,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn delta_publish_1000_layers_document_clone_cost() {
+        use crate::{LayerAction, UiAction};
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        for _ in 0..999 {
+            session
+                .dispatch(UiAction::Layer {
+                    action: LayerAction::New {
+                        group: false,
+                        clipped: false,
+                    },
+                })
+                .unwrap();
+        }
+        assert!(session.state().layers.len() >= 1000);
+        let mut snap = UiSnapshot::from_state(
+            session.state(),
+            UiChange {
+                revision: session.state().revision,
+                regions: regions::ALL,
+                ..Default::default()
+            },
+            0,
+        );
+        let layer_id = session.state().layers[0].id;
+        let iterations = 100u64;
+        let mut total_publish_ns = 0u128;
+        let mut total_action_and_publish_ns = 0u128;
+        for i in 1..=iterations {
+            let opacity = 0.2 + ((i % 80) as f32) * 0.01;
+            let t0 = std::time::Instant::now();
+            let change = session
+                .dispatch(UiAction::SetLayerOpacity {
+                    id: Some(layer_id),
+                    opacity,
+                })
+                .unwrap();
+            let t1 = std::time::Instant::now();
+            snap = snap.publish_delta(session.state(), change, i);
+            let t2 = std::time::Instant::now();
+            total_publish_ns += t2.duration_since(t1).as_nanos();
+            total_action_and_publish_ns += t2.duration_since(t0).as_nanos();
+        }
+        let publish_us = total_publish_ns as f64 / iterations as f64 / 1000.0;
+        let total_us = total_action_and_publish_ns as f64 / iterations as f64 / 1000.0;
+        eprintln!(
+            "UiSnapshot 1000-layer document change: publish_delta={publish_us:.1}us action+publish={total_us:.1}us layers={}",
+            snap.document.layers.len()
+        );
+        assert_eq!(snap.document.layers.len(), session.state().layers.len());
+        #[cfg(not(debug_assertions))]
+        assert!(
+            total_us < 2000.0,
+            "1000-layer SetLayerOpacity + publish_delta took {total_us:.1} us (>= 2000 us budget)"
+        );
+    }
+}
