@@ -14,12 +14,12 @@
   </picture>
 </p>
 
-<h3 align="center">
+<p align="center">
   <a href="https://capycanvas.art/">Website</a> ·
   <a href="https://editor.capycanvas.art/">Web Demo</a> ·
   <a href="https://capycanvas.art/docs/">Artist guide</a> ·
   <a href="docs/engineering.md">Engineering</a>
-</h3>
+</p>
 
 <p align="center">
   <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/flatpak.png" height="40" align="middle" alt="Get it with Flatpak"></a>
