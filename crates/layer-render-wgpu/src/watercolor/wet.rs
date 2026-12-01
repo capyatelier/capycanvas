@@ -32,7 +32,7 @@ pub(crate) fn painting<'a>(packet: FramePacket<'a>) -> impl Iterator<Item = &'a 
 }
 
 fn transport(style: &DabStyle) -> [f32; 4] {
-    style.transport.as_ref().map_or([0.52, 0.16, 26., 0.86], |t| [t.wet_flow, t.dry_flow, t.distance, t.water_load])
+    style.transport.as_ref().map_or([0.52, 0.16, 13., 0.86], |t| [t.wet_flow, t.dry_flow, t.distance, t.water_load])
 }
 
 impl Look {
@@ -62,7 +62,7 @@ impl Dab {
             hardness: dab.hardness,
             water: 0.25 + 0.5 * transport(style)[3],
             absorbance: [r, g, b].map(|c| -c.clamp((-5f32).exp(), 1.).ln() * load),
-            pickup: style.wet_mix.pull,
+            pickup: 1. - (1. - style.wet_mix.pull).powf(style.spacing.min(1.)),
             flow: dab.flow,
         }
     }

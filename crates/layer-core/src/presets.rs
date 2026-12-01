@@ -401,7 +401,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 contrast: 0.75,
                 wet_flow: 0.52,
                 dry_flow: 0.16,
-                distance: 26.0,
+                distance: 13.0,
                 water_load: 0.86,
             }),
             ..painter_brush(PainterBrushSpec {
@@ -436,7 +436,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 contrast: 0.82,
                 wet_flow: 0.76,
                 dry_flow: 0.28,
-                distance: 28.0,
+                distance: 24.0,
                 water_load: 0.92,
             }),
             ..painter_brush(PainterBrushSpec {
@@ -450,7 +450,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 grain: None,
                 rendering: BrushRendering {
                     accumulation: BrushAccumulation::Uniform,
-                    wet_edge: 0.56,
+                    wet_edge: 0.35,
                     burnt_edge: 0.12,
                     edge_width: 8.0,
                     ..BrushRendering::default()

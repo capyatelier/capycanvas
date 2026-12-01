@@ -7,7 +7,6 @@ use std::f32::consts::{PI, TAU};
 pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(directory)?;
     for theme in ["dark", "light"] {
-        let tones = Tones::of(theme);
         for choice in layer_ui::brush_catalog() {
             if let Ok(ids) = std::env::var("CAPY_BRUSH_PREVIEW_IDS")
                 && !ids.split(',').any(|id| id.parse::<u32>().ok() == Some(choice.id))
@@ -20,6 +19,8 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                 continue;
             }
             let preset = layer_ui::preset(choice.id)?;
+            let subtractive = choice.group == layer_ui::ToolGroup::Watercolor;
+            let tones = if subtractive { Tones::INK } else { Tones::of(theme) };
             let mut canvas = Canvas::configured([400, 80], [0.0; 4])?;
             match choice.group {
                 _ if choice.group.tool() == layer_ui::Tool::Blend => blender(&mut canvas, preset, &tones)?,
@@ -31,7 +32,14 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                     stroke(&mut canvas, -3.0)?;
                 }
             }
-            canvas.write_webp(&directory.join(format!("{}-{theme}.webp", choice.id)))?;
+            let ([width, height], mut rgba) = canvas.settled_rgba()?;
+            if subtractive {
+                for pixel in rgba.chunks_exact_mut(4) {
+                    let gray = ((u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2])) / 3) as u8;
+                    pixel[..3].fill(if theme == "dark" { 255 - gray } else { gray });
+                }
+            }
+            fs::write(directory.join(format!("{}-{theme}.webp", choice.id)), layer_render_wgpu::bundled_preview_webp(width, height, &rgba)?)?;
             eprintln!("swatch: {} ({theme})", choice.label);
         }
     }
@@ -43,6 +51,8 @@ struct Tones {
 }
 
 impl Tones {
+    const INK: Self = Self { strong: [0.012, 0.012, 0.012, 1.0] };
+
     fn of(theme: &str) -> Self {
         Self { strong: if theme == "dark" { [0.9, 0.9, 0.9, 1.0] } else { [0.012, 0.012, 0.014, 1.0] } }
     }
@@ -76,6 +86,7 @@ fn trace(canvas: &mut Canvas, points: &[(f32, f32, f32)]) -> Result<(), String> 
             canvas.draw()?;
         }
     }
+    canvas.drain_submitted()?;
     canvas.wait_idle()
 }
 

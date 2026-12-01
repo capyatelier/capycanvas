@@ -709,7 +709,7 @@ const DEFINITIONS: &[Definition] = &[
         id: "distance",
         label: MessageId::TOOL_SETTING_DISTANCE,
         group: Some(MessageId::TOOL_SETTING_GROUP_BLEED),
-        numeric: || NumericControl::number(0.0, 96.0, 1.0, 1).unit("px"),
+        numeric: || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"),
         field: |b| b.transport.as_mut().map(|t| &mut t.distance),
     },
     Definition {

@@ -6445,6 +6445,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
     pub(crate) fn test_style(execution: BrushExecution) -> DabStyle {
         DabStyle {
             diameter: 48.,
+            spacing: 0.12,
             opacity: 1.,
             alpha_locked: false,
             selection: None,

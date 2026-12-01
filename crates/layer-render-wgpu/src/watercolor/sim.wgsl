@@ -11,8 +11,10 @@ const WET: f32 = 0.002;
 const MOBILE: f32 = 6.1035156e-5;
 const EVAPORATION: f32 = 0.09;
 const EDGE_EVAPORATION: f32 = 12.0;
-const DEPOSIT: f32 = 0.55;
+const DEPOSIT: f32 = 0.25;
 const GRANULATION: f32 = 1.4;
+const WET_GRANULATION: f32 = 0.5;
+const PAPER_BLOCKING: f32 = 0.3;
 const LIFT: f32 = 1.5;
 const SETTLE: f32 = 0.012;
 const GAIN_CAP: f32 = 16.0;
@@ -156,7 +158,7 @@ fn own_code(word: u32) -> u32 { return word & 255u; }
 fn link_code(word: u32, direction: u32) -> u32 { return (word >> (6u * direction + 8u)) & 63u; }
 fn height_of(word: u32) -> f32 { return 1.0 - f32(own_code(word)) / 255.0; }
 fn blocking_code(code: u32) -> u32 { return min(code >> 2u, CLOSED_LINK - 1u); }
-fn kappa(code: u32) -> f32 { return 1.0 - min(1.0, params.spread * (1.0 - clamp(params.blocking * (0.7 + 0.6 * f32(code) / 63.0), 0.0, 0.95))); }
+fn kappa(code: u32) -> f32 { return 1.0 - min(1.0, params.spread * (1.0 - clamp(params.blocking * (1.0 + PAPER_BLOCKING * (f32(code) / 63.0 - 0.5)), 0.0, 0.95))); }
 fn capacity(paper_height: f32) -> f32 { return CAP * (0.6 + 0.8 * (1.0 - paper_height)); }
 fn conc_of(s: vec4<f32>) -> vec3<f32> { return s.yzw / max(s.x, 1e-5); }
 
@@ -358,7 +360,7 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         let thin = clamp(1.0 - film / (CAP * 0.6), 0.08, 1.0);
         let arrival = clamp((w2 - c.x) / CAP, 0.0, 1.0) * select(0.0, 1.0, film <= 0.02);
         let decayed = deposit.w * params.rim_decay;
-        let base_rate = clamp(params.dt * params.deposit * DEPOSIT * thin * (1.0 + GRANULATION * (0.5 - paper_height)), 0.0, 1.0);
+        let base_rate = clamp(params.dt * params.deposit * DEPOSIT * thin * (1.0 + WET_GRANULATION * (0.5 - paper_height)), 0.0, 1.0);
         let rate = 1.0 - (1.0 - base_rate) * exp(-params.wet_edge * decayed);
         let moved = select(pigment * rate, pigment, w2 < SETTLE);
         let lift = deposit.xyz * clamp(params.dt * LIFT * params.lift * clamp(film / CAP, 0.0, 1.0), 0.0, 1.0);

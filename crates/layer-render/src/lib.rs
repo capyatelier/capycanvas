@@ -277,6 +277,7 @@ pub enum DabMode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DabStyle {
     pub diameter: f32,
+    pub spacing: f32,
     /// Maximum contribution of this stroke over its starting paint.
     pub opacity: f32,
     pub alpha_locked: bool,
@@ -304,6 +305,7 @@ impl DabStyle {
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
         Self {
             diameter: brush.diameter,
+            spacing: brush.spacing,
             opacity: brush.opacity.clamp(brush.bounds.minimum_opacity, brush.bounds.maximum_opacity),
             alpha_locked: false,
             selection: None,

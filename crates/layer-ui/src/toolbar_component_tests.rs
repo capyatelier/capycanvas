@@ -1668,7 +1668,8 @@ fn toolbar_brush_metadata_updates_while_raster_backing_is_pending() {
 
 #[test]
 fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
-    let same = |a: &layer_render::BrushStampRequest, b: &layer_render::BrushStampRequest| a.style == b.style && a.dabs == b.dabs && a.shape_strength == b.shape_strength;
+    let same = |a: &layer_render::BrushStampRequest, b: &layer_render::BrushStampRequest|
+        layer_render::DabStyle { spacing: b.style.spacing, ..a.style.clone() } == b.style && a.dabs == b.dabs && a.shape_strength == b.shape_strength;
     let mut s = session(Platform::Gtk);
     let mut seen = std::collections::BTreeSet::new();
     for choice in brush_catalog().collect::<Vec<_>>() {

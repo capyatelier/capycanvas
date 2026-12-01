@@ -468,11 +468,6 @@ impl Canvas {
         Ok(())
     }
 
-    fn write_webp(&mut self, path: &Path) -> Result<(), Box<dyn Error>> {
-        let ([width, height], rgba) = self.settled_rgba()?;
-        Ok(fs::write(path, layer_render_wgpu::bundled_preview_webp(width, height, &rgba)?)?)
-    }
-
     fn settled_rgba(&mut self) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
         let deadline = Instant::now() + Duration::from_secs(30);
         while self.engine.has_pending_input() || self.engine.has_pending_document_edits() {

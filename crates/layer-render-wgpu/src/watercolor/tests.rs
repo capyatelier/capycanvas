@@ -159,6 +159,20 @@ fn stroke(from: [f32; 2], to: [f32; 2], radius: f32) -> Vec<Dab> {
 }
 
 #[test]
+fn a_pass_lifts_its_pull_whatever_the_brush_spacing() {
+    let wash = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    let dab = crate::tests::test_dab([64.; 2], [0.5; 4], 1.);
+    for pull in [0., 0.22, 0.6, 1.] {
+        for spacing in [0.02, 0.07, 0.25, 1., 1.5] {
+            let brush = layer_core::BrushSnapshot { spacing, wet_mix: layer_core::BrushWetMix { pull, ..wash.wet_mix }, ..wash.clone() };
+            let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+            let lifted = 1. - (1. - Dab::of(&dab, &style).pickup).powf(1. / spacing.min(1.));
+            assert!((lifted - pull).abs() < 1e-5, "Pull {pull} at spacing {spacing} lifts {lifted} in one pass");
+        }
+    }
+}
+
+#[test]
 fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [2, 0], [0, 1], [1, 1], [2, 1]];
@@ -673,7 +687,7 @@ fn a_closed_gate_keeps_pigment_and_an_open_one_takes_its_share() {
         });
         h.steps(&mut layer, 0..1, Rate::Sixty, TRANSPORT);
         let cells = h.tile_rgba(&layer, 0, [0, 0]);
-        let kappa = 0.75 * (0.7 + 0.6 * (127 >> 2) as f32 / 63.);
+        let kappa = 0.75 * (1. + 0.3 * ((127 >> 2) as f32 / 63. - 0.5));
         let share = (1. - kappa) * 0.5 / 6.;
         let received = cells[32 * 64 + 33][1];
         assert!(if open { (received - share).abs() < 1e-7 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
