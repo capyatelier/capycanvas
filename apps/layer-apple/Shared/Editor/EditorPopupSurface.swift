@@ -1,14 +1,6 @@
 import SwiftUI
 
 #if os(iOS)
-struct PhoneSystemOverlays: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            content.statusBarHidden().persistentSystemOverlays(.hidden)
-        } else { content }
-    }
-}
-
 @available(iOS 18.0, *)
 private struct EditorPreferredPresentationSizing: PresentationSizing {
     func proposedSize(for root: PresentationSizingRoot, context: PresentationSizingContext) -> ProposedViewSize {
@@ -251,7 +243,7 @@ private struct EditorSheet<Sheet: View>: ViewModifier {
                         .placed(presentation["bounds"])
                 }
             }.ignoresSafeArea(.container)
-                .modifier(PhoneSystemOverlays())
+                .statusBarHidden().persistentSystemOverlays(.hidden)
         }.modifier(EditorAlertSurface(store: store, presented: presented && alert, onDismiss: dismissed) { size in
             sheet().environment(\.editorDialogPage, false).environment(\.editorDialogAvailableHeight, size.height)
         }).onChange(of: presented) { _, shown in if !shown { closing = false } }

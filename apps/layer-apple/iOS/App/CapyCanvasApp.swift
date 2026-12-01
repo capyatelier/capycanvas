@@ -38,7 +38,7 @@ private struct IPadEditorScene: View {
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
         }.ignoresSafeArea()
             .statusBarHidden()
-            .modifier(PhoneSystemOverlays())
+            .persistentSystemOverlays(.hidden)
             .defersSystemGestures(on: deferredEdges)
             .onChange(of: store.bootstrap["launch_mark"]["icon"].string) { previous, icon in
                 if !previous.isEmpty && !icon.isEmpty { HomeScreenIcon.show(icon) }

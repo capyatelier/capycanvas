@@ -324,7 +324,7 @@ private struct ShowcaseRoot: View {
         GeometryReader { geometry in
             EditorView(store: store) { MetalCanvas(store: store) }
                 .frame(width: geometry.size.width, height: geometry.size.height)
-        }.ignoresSafeArea().statusBarHidden().modifier(PhoneSystemOverlays())
+        }.ignoresSafeArea().statusBarHidden().persistentSystemOverlays(.hidden)
             .environment(\.scenePhase, lifecycle.phase)
     }
 }
