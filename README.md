@@ -11,18 +11,16 @@
 <h1 align="center">Capy Canvas</h1>
 
 <p align="center">
-  <a href="https://capycanvas.art/download/">Linux</a> ·
-  <a href="https://play.google.com/store/apps/details?id=art.capycanvas.editor">Android</a> ·
-  <a href="https://apps.apple.com/app/id6819141246">iPhone &amp; iPad</a> ·
-  <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK">Windows</a> ·
-  <a href="https://capycanvas.art/download/">macOS</a> ·
-  <a href="https://editor.capycanvas.art/">Web</a>
+  <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/flatpak.png" height="40" align="middle" alt="Get it with Flatpak"></a>
+  <a href="https://apps.apple.com/app/id6819141246"><img src="docs/assets/badges/app-store.svg" height="40" align="middle" alt="Download on the App Store"></a>
+  <a href="https://play.google.com/store/apps/details?id=art.capycanvas.editor"><img src="docs/assets/badges/google-play.png" height="60" align="middle" alt="Get it on Google Play"></a>
+  <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK"><img src="docs/assets/badges/microsoft-store.svg" height="40" align="middle" alt="Download from the Microsoft Store"></a>
+  <a href="https://capycanvas.art/download/"><img src="docs/assets/badges/mac-app-store.svg" height="40" align="middle" alt="Download on the Mac App Store"></a>
 </p>
 
 <p align="center">
   <a href="https://capycanvas.art/">Website</a> ·
-  <strong><a href="https://capycanvas.art/download/">Download</a></strong> ·
-  <a href="https://editor.capycanvas.art/">Try in your browser</a> ·
+  <a href="https://editor.capycanvas.art/">Web Demo</a> ·
   <a href="https://capycanvas.art/docs/">Artist guide</a> ·
   <a href="docs/engineering.md">Engineering</a>
 </p>

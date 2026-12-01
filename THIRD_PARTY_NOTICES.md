@@ -5,6 +5,23 @@ Capy Canvas's original code and non-brand assets are licensed under
 retains its own terms; our dual license does not relicense dependencies.
 The project-owned capybara mark is a separate exception under [BRANDING.md](BRANDING.md).
 
+## README store badges
+
+The badges in `docs/assets/badges/` are excluded from our MIT/Apache and branding
+grants, and their use does not imply endorsement.
+
+- `app-store.svg` and `mac-app-store.svg` are Apple's official badges, unmodified,
+  from <https://toolbox.marketingtools.apple.com/>. Apple owns the App Store and
+  Mac App Store marks.
+- `google-play.png` is Google's official badge, unmodified, from
+  <https://play.google.com/intl/en_us/badges/>. Google Play and the Google Play
+  logo are trademarks of Google LLC.
+- `microsoft-store.svg` is Microsoft's official badge, unmodified, from
+  <https://get.microsoft.com/>. Microsoft owns the Microsoft Store mark.
+- `flatpak.png` uses the Flatpak logo from <https://flatpak.org/press/>, by the
+  Flatpak project. The logo file states CC BY-SA 4.0 (the press page says CC BY
+  3.0), so this badge is shared under CC BY-SA 4.0.
+
 ## Linux decoder confinement
 
 The unmodified crates.io `seccompiler` 0.5.0 uses Apache-2.0 OR BSD-3-Clause.
