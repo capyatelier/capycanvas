@@ -31,9 +31,7 @@ use layer_core::{
     AssetId, BrushAccumulation, BrushBlendMode, BrushExecution,
     BrushTip,
     LiquifyMode,
-    StrokeId, WATERCOLOR_TIP_TEXTURE_ASSET, WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
-    WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET, WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET,
-    WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET,
+    StrokeId, WATERCOLOR_TIP_TEXTURE_ASSET,
 };
 use layer_core::authored::{OccurrenceHandle, OccurrenceContent, SourceTarget, EvaluationContext};
 use layer_core::{SceneView, SceneSnapshot, SceneScope};
@@ -6468,89 +6466,6 @@ fn procedural_watercolor_tip() -> Vec<u8> {
         let broad = periodic_value_noise(x, y, 11, 9, 0xa714_2fd3);
         silhouette * (0.68 + 0.22 * coarse + 0.10 * broad)
     })
-}
-
-#[derive(Clone, Copy)]
-enum TransportFieldKind {
-    LongNarrow,
-    LongBroad,
-    ShortNarrow,
-    ShortBroad,
-}
-
-fn procedural_transport_field(kind: TransportFieldKind) -> Vec<u8> {
-    let (coarse_cells, ridge_width) = match kind {
-        TransportFieldKind::LongNarrow => (4, 0.060),
-        TransportFieldKind::LongBroad => (4, 0.125),
-        TransportFieldKind::ShortNarrow => (8, 0.055),
-        TransportFieldKind::ShortBroad => (8, 0.115),
-    };
-    procedural_grain(|x, y| {
-        // A continuously warped Voronoi boundary is a connected capillary
-        // graph on the tiled plane. Smaller independent graphs add tributaries
-        // without breaking the coarse paths, producing a multi-scale web rather
-        // than the disconnected contour loops of a scalar noise threshold.
-        let warp_x = (periodic_value_noise(x, y, 3, 3, 0x315b_49a7) - 0.5) * 0.18;
-        let warp_y = (periodic_value_noise(x, y, 3, 3, 0x5f23_c871) - 0.5) * 0.18;
-        let warped_x = (x + warp_x).rem_euclid(1.0);
-        let warped_y = (y + warp_y).rem_euclid(1.0);
-
-        let coarse =
-            periodic_voronoi_web(warped_x, warped_y, coarse_cells, ridge_width, 0x72d9_184b);
-        let middle = periodic_voronoi_web(
-            warped_x,
-            warped_y,
-            coarse_cells * 2,
-            ridge_width * 0.82,
-            0xa197_4d2b,
-        ) * 0.62;
-        let fine = periodic_voronoi_web(
-            warped_x,
-            warped_y,
-            coarse_cells * 4,
-            ridge_width * 0.70,
-            0x81d3_4b27,
-        ) * 0.34;
-        let web = coarse.max(middle).max(fine);
-        let paper_breakup = 0.84 + 0.16 * periodic_value_noise(x, y, 32, 32, 0xc4e1_75a9);
-        (0.01 + 0.99 * web * paper_breakup).clamp(0.0, 1.0)
-    })
-}
-
-fn periodic_voronoi_web(
-    normalized_x: f32,
-    normalized_y: f32,
-    cells: u32,
-    ridge_width: f32,
-    seed: u32,
-) -> f32 {
-    let grid_x = normalized_x * cells as f32;
-    let grid_y = normalized_y * cells as f32;
-    let base_x = grid_x.floor() as i32;
-    let base_y = grid_y.floor() as i32;
-    let mut nearest_squared = f32::INFINITY;
-    let mut second_squared = f32::INFINITY;
-    for offset_y in -1..=1 {
-        for offset_x in -1..=1 {
-            let cell_x = (base_x + offset_x).rem_euclid(cells as i32) as u32;
-            let cell_y = (base_y + offset_y).rem_euclid(cells as i32) as u32;
-            let jitter_x = 0.12 + 0.76 * lattice_noise(cell_x, cell_y, seed);
-            let jitter_y = 0.12 + 0.76 * lattice_noise(cell_x, cell_y, seed ^ 0x9e37_79b9);
-            let feature_x = (base_x + offset_x) as f32 + jitter_x;
-            let feature_y = (base_y + offset_y) as f32 + jitter_y;
-            let delta_x = grid_x - feature_x;
-            let delta_y = grid_y - feature_y;
-            let distance_squared = delta_x * delta_x + delta_y * delta_y;
-            if distance_squared < nearest_squared {
-                second_squared = nearest_squared;
-                nearest_squared = distance_squared;
-            } else if distance_squared < second_squared {
-                second_squared = distance_squared;
-            }
-        }
-    }
-    let border_distance = second_squared.sqrt() - nearest_squared.sqrt();
-    (-(border_distance / ridge_width).powi(2)).exp()
 }
 
 fn procedural_grain(mut sample: impl FnMut(f32, f32) -> f32) -> Vec<u8> {

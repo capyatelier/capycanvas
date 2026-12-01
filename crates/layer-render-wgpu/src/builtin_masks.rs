@@ -61,7 +61,7 @@ impl Masks {
 
 // Recipes are cheap to enumerate. Procedural textures are generated only when
 // selected by the startup dependency queue (or immediately by eager hosts).
-pub(super) fn builtin_masks() -> [(&'static str, Generate); 8] {
+pub(super) fn builtin_masks() -> [(&'static str, Generate); 4] {
     fn square(pixels: Vec<u8>) -> Result<Pixels, GpuRasterError> {
         Ok((PROCEDURAL_GRAIN_SIZE, PROCEDURAL_GRAIN_SIZE, pixels))
     }
@@ -71,18 +71,6 @@ pub(super) fn builtin_masks() -> [(&'static str, Generate); 8] {
         (bristle_table::FIELD_ASSET, || Ok(bristle_table::field())),
         (WATERCOLOR_TIP_TEXTURE_ASSET, || {
             square(procedural_watercolor_tip())
-        }),
-        (WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET, || {
-            square(procedural_transport_field(TransportFieldKind::LongNarrow))
-        }),
-        (WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET, || {
-            square(procedural_transport_field(TransportFieldKind::LongBroad))
-        }),
-        (WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET, || {
-            square(procedural_transport_field(TransportFieldKind::ShortNarrow))
-        }),
-        (WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET, || {
-            square(procedural_transport_field(TransportFieldKind::ShortBroad))
         }),
     ]
 }
