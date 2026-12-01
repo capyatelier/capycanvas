@@ -28,8 +28,6 @@ const FINALIZATION_LAG_MICROS: u32 = 8_000;
 const PREDICTION_DISTANCE_PX: f32 = 96.0;
 /// Below this physical-pixel velocity, the engine does not extrapolate.
 const MINIMUM_PREDICTION_SPEED: f32 = 12.0;
-/// Suppression applied as recent motion approaches a right-angle turn.
-const CORNER_SUPPRESSION: f32 = 1.0;
 
 /// Runtime-tunable instant-feedback policy. This is interaction state, not part
 /// of a brush preset or persisted stroke.
@@ -107,7 +105,6 @@ impl TipEstimate {
 pub(crate) struct PredictionState {
     correction_field: Option<output::CorrectionField>,
     pressure: VecDeque<(u64, f32)>,
-    lead: Option<(u32, f32, Point)>,
     output: Option<output::Output>,
     immediate: MotionState,
     sustained: MotionState,
@@ -396,7 +393,6 @@ impl PredictionState {
             self.output = None;
             self.immediate = MotionState::default();
             self.sustained = MotionState::default();
-            self.lead = None;
             self.last_motion = None;
             self.continuing = false;
             return Some(TipEstimate::new(latest, TipSource::Real));
@@ -410,7 +406,6 @@ impl PredictionState {
                 .iter()
                 .any(|p| p.elapsed_micros > latest.elapsed_micros);
         if !native {
-            self.lead = None;
             let measured =
                 motion_fit::MotionFit::fit(real, transform, config.timestamp_resolution_micros);
             // Model-window selection can briefly fail on correlated report noise.
@@ -488,6 +483,9 @@ impl PredictionState {
         self.correction_field = None;
         self.last_motion = None;
         self.continuing = false;
+        if stopped_or_turned(real, transform) {
+            return Some(TipEstimate::new(latest, TipSource::Real));
+        }
         let mut estimate = estimate_tip(real, platform, limited, transform, config)?;
         if let Some(distance) = motion_fit::braking_distance(
             real,
@@ -500,51 +498,9 @@ impl PredictionState {
         ) {
             estimate.point = clamp_prediction(latest, estimate.point, transform, distance);
         }
-        let delta = Point {
-            x: estimate.point.position.x - latest.position.x,
-            y: estimate.point.position.y - latest.position.y,
-        };
-        let surface = transform_vector(transform, delta);
-        let distance = surface.x.hypot(surface.y);
-        // Retreat immediately for loss of motion, corners and impending lift.
-        // Smooth extension only. A shorter forecast or braking bound always
-        // wins immediately; old preview state must never lengthen it.
-        let unsafe_motion = motion_confidence(real, transform) < 0.5;
-        let mut lead = distance;
-        if let Some((time, old, direction)) = self.lead {
-            let agreement = direction.x * surface.x + direction.y * surface.y;
-            if distance > old
-                && (old == 0.0 || agreement > 0.0)
-                && !unsafe_motion
-                && limited == requested
-            {
-                let dt = requested.saturating_sub(time).min(32_000) as f32;
-                let tau = 32_000.0;
-                let filtered = old + (distance - old) * (1.0 - (-dt / tau).exp());
-                lead = filtered
-                    .min(distance)
-                    .min(old + dt * 0.0008)
-                    .min(PREDICTION_DISTANCE_PX);
-            }
+        if surface_distance(latest.position, estimate.point.position, transform) == 0.0 {
+            return Some(TipEstimate::new(latest, TipSource::Real));
         }
-        if unsafe_motion && estimate.source == TipSource::Platform {
-            // A native predictor may still supply a long tail after a real
-            // stop/reversal. Only real samples decide this safety veto.
-            if real.len() >= 3 {
-                lead = 0.0;
-            }
-        }
-        if distance > 0.0 {
-            let scale = lead / distance;
-            estimate.point.position = Point {
-                x: latest.position.x + delta.x * scale,
-                y: latest.position.y + delta.y * scale,
-            };
-        }
-        if lead == 0.0 {
-            estimate = TipEstimate::new(latest, TipSource::Real);
-        }
-        self.lead = Some((requested, lead, surface));
         Some(estimate)
     }
 
@@ -647,7 +603,13 @@ fn estimate_tip(
         );
         let point = clamp_prediction(
             latest,
-            sample_at_time(latest, &platform[first..], target_time),
+            continue_motion(
+                real,
+                sample_at_time(latest, &platform[first..], target_time),
+                target_time,
+                document_to_surface,
+                config.timestamp_resolution_micros,
+            ),
             document_to_surface,
             PREDICTION_DISTANCE_PX,
         );
@@ -687,51 +649,73 @@ fn sample_at_time(anchor: StrokePoint, predicted: &[StrokePoint], target: u32) -
     previous
 }
 
-fn motion_confidence(real: &[StrokePoint], document_to_surface: [f32; 6]) -> f32 {
-    let Some(&current) = real.last() else {
-        return 0.0;
+fn continue_motion(
+    real: &[StrokePoint],
+    from: StrokePoint,
+    target: u32,
+    document_to_surface: [f32; 6],
+    timestamp_resolution: u32,
+) -> StrokePoint {
+    let Some(latest) = real.last() else {
+        return from;
     };
-    let Some(previous_index) = (0..real.len().saturating_sub(1))
-        .rev()
-        .find(|&i| real[i].elapsed_micros < current.elapsed_micros)
+    if target <= from.elapsed_micros {
+        return from;
+    }
+    let Some(motion) = motion_fit::MotionFit::fit(real, document_to_surface, timestamp_resolution)
     else {
-        return 1.0;
+        return from;
     };
-    let previous = real[previous_index];
-    let elapsed = (current.elapsed_micros - previous.elapsed_micros) as f32;
-    let surface_velocity = transform_vector(
-        document_to_surface,
-        Point {
-            x: (current.position.x - previous.position.x) / elapsed,
-            y: (current.position.y - previous.position.y) / elapsed,
-        },
+    let start = from.elapsed_micros.saturating_sub(latest.elapsed_micros);
+    let end = motion.motion_horizon(
+        motion.confidence_horizon(target.saturating_sub(latest.elapsed_micros)),
+        PREDICTION_DISTANCE_PX,
     );
-    if surface_velocity.x.hypot(surface_velocity.y) * 1_000_000.0 < MINIMUM_PREDICTION_SPEED {
-        return 0.0;
+    if end <= start {
+        return from;
     }
-    let mut confidence = 1.0;
-    if previous_index > 0 {
-        let older = real[previous_index - 1];
-        let older_elapsed = previous.elapsed_micros.saturating_sub(older.elapsed_micros) as f32;
-        if older_elapsed > 0.0 {
-            let prior_velocity = Point {
-                x: (previous.position.x - older.position.x) / older_elapsed,
-                y: (previous.position.y - older.position.y) / older_elapsed,
-            };
-            let prior_surface = transform_vector(document_to_surface, prior_velocity);
-            let prior_speed = prior_surface.x.hypot(prior_surface.y);
-            let current_speed = surface_velocity.x.hypot(surface_velocity.y);
-            if prior_speed > f32::EPSILON && current_speed > f32::EPSILON {
-                let direction_agreement = ((prior_surface.x * surface_velocity.x
-                    + prior_surface.y * surface_velocity.y)
-                    / (prior_speed * current_speed))
-                    .clamp(0.0, 1.0);
-                confidence *= 1.0 - CORNER_SUPPRESSION * (1.0 - direction_agreement);
-                confidence *= (current_speed / prior_speed).clamp(0.0, 1.0);
-            }
-        }
+    let (before, after) = (motion.point_at(start), motion.point_at(end));
+    StrokePoint {
+        position: Point {
+            x: from.position.x + after.position.x - before.position.x,
+            y: from.position.y + after.position.y - before.position.y,
+        },
+        elapsed_micros: latest.elapsed_micros + end,
+        ..from
     }
-    confidence
+}
+
+fn stopped_or_turned(real: &[StrokePoint], document_to_surface: [f32; 6]) -> bool {
+    let Some(&current) = real.last() else {
+        return false;
+    };
+    let before = |time: u32| {
+        real.iter()
+            .rev()
+            .find(|point| point.elapsed_micros < time)
+            .copied()
+    };
+    let Some(previous) = before(current.elapsed_micros) else {
+        return false;
+    };
+    let Some(older) = before(previous.elapsed_micros) else {
+        return false;
+    };
+    let velocity = |from: StrokePoint, to: StrokePoint| {
+        let elapsed = (to.elapsed_micros - from.elapsed_micros) as f32 / 1_000_000.0;
+        transform_vector(
+            document_to_surface,
+            Point {
+                x: (to.position.x - from.position.x) / elapsed,
+                y: (to.position.y - from.position.y) / elapsed,
+            },
+        )
+    };
+    let recent = velocity(previous, current);
+    let prior = velocity(older, previous);
+    recent.x.hypot(recent.y) < MINIMUM_PREDICTION_SPEED
+        || (prior.x.hypot(prior.y) >= MINIMUM_PREDICTION_SPEED
+            && recent.x * prior.x + recent.y * prior.y <= 0.0)
 }
 
 fn clamp_prediction(
@@ -823,59 +807,118 @@ mod tests {
     }
 
     #[test]
-    fn native_lead_filter_reduces_jitter_and_bounds_extension_at_different_frame_rates_and_zoom() {
+    fn platform_tip_reaches_the_requested_time_at_full_length_at_different_frame_rates_and_zoom() {
         let config = InstantFeedbackConfig::default();
         for zoom in [0.25, 1., 4.] {
-            for step in [4_000, 8_000, 16_000] {
-                let transform = [zoom, 0., 0., zoom, 0., 0.];
-                let mut real = vec![point(0., 0., 0)];
-                let mut state = PredictionState::default();
-                let mut raw_leads = Vec::new();
-                let mut filtered_leads = Vec::new();
-                for i in 1..40 {
-                    let time = i * step;
-                    // Constant physical motion with alternating native horizon
-                    // noise. Engine fallback has its own trajectory clock.
-                    real.push(point(time as f32 * 0.001 / zoom, 0., time));
-                    let latest = *real.last().unwrap();
-                    let platform = [point(
-                        latest.position.x + if i % 2 == 0 { 16. / zoom } else { 8. / zoom },
-                        0.,
-                        time + 8_000,
-                    )];
-                    let platform = &platform[..];
-                    let raw =
-                        estimate_tip(&real, platform, time + 8_000, transform, config).unwrap();
-                    let tip = state
-                        .estimate(&real, platform, time + 8_000, transform, config)
-                        .unwrap();
-                    let lead = surface_distance(latest.position, tip.point.position, transform);
-                    if let Some(&old) = filtered_leads.last() {
-                        assert!(lead <= old + step as f32 * 0.0008 + 0.001);
+            for frame in [4_000, 8_000, 16_000] {
+                for speed in [0.3, 1.2, 6.] {
+                    let transform = [zoom, 0., 0., zoom, 0., 0.];
+                    let line = |time: u32| point(time as f32 * speed * 0.001 / zoom, 0., time);
+                    let mut state = PredictionState::default();
+                    for now in (frame..400_000).step_by(frame as usize) {
+                        let latest = now / 4_000 * 4_000;
+                        let real: Vec<_> = (0..=latest).step_by(4_000).map(line).collect();
+                        let reach = 12_000 + now % 5_000;
+                        let platform: Vec<_> = (latest + 4_000..=latest + reach)
+                            .step_by(4_000)
+                            .map(line)
+                            .collect();
+                        let requested = latest + 23_000;
+                        let tip = state
+                            .estimate_for(&real, &platform, requested, now, transform, config)
+                            .unwrap();
+                        if latest < 40_000 {
+                            continue;
+                        }
+                        let lead =
+                            surface_distance(line(latest).position, tip.point.position, transform);
+                        let label = format!("zoom {zoom}, frame {frame}, speed {speed}, now {now}");
+                        assert_eq!(tip.source, TipSource::Platform, "{label}");
+                        assert!(
+                            (lead - (speed * 23.).min(96.)).abs() < 0.01,
+                            "{label}: lead {lead}"
+                        );
+                        if speed * 23. < 96. {
+                            assert_eq!(tip.point.elapsed_micros, requested, "{label}");
+                        }
                     }
-                    raw_leads.push(surface_distance(
-                        latest.position,
-                        raw.point.position,
-                        transform,
-                    ));
-                    filtered_leads.push(lead);
-                    assert_eq!(
-                        state
-                            .estimate(&real, platform, time + 8_000, transform, config)
-                            .unwrap(),
-                        tip,
-                        "same presentation cannot advance the filter"
-                    );
                 }
-                let variation =
-                    |values: &[f32]| values.windows(2).map(|p| (p[1] - p[0]).abs()).sum::<f32>();
-                assert!(variation(&filtered_leads) < variation(&raw_leads) * 0.5);
-                assert!(
-                    filtered_leads.last().unwrap() > &6.,
-                    "keep useful lookahead"
+            }
+        }
+    }
+
+    #[test]
+    fn speed_wobble_and_gentle_curves_keep_the_full_platform_lead() {
+        let config = InstantFeedbackConfig::default();
+        let radius = 500.;
+        let arc = |travel: f32, time: u32| {
+            point(
+                radius * (travel / radius).sin(),
+                radius * (1. - (travel / radius).cos()),
+                time,
+            )
+        };
+        let mut state = PredictionState::default();
+        let mut real = Vec::new();
+        let mut travel = 0.;
+        for i in 0..100u32 {
+            let time = i * 4_000;
+            travel += if i % 3 == 0 { 1.2 } else { 3.2 };
+            real.push(arc(travel, time));
+            let platform: Vec<_> = (1..=3)
+                .map(|k| arc(travel + 2.5 * k as f32, time + 4_000 * k))
+                .collect();
+            let requested = time + 10_000;
+            let tip = state
+                .estimate(&real, &platform, requested, IDENTITY, config)
+                .unwrap();
+            if i >= 8 {
+                assert_eq!(tip.source, TipSource::Platform, "report {i}");
+                assert_eq!(
+                    tip.point,
+                    sample_at_time(real[i as usize], &platform, requested),
+                    "report {i}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn platform_continuation_stops_where_measured_braking_stops() {
+        let stop = 120_000.;
+        let position = |time: u32| {
+            let t = (time as f32).min(stop);
+            0.002 * t * (1. - t / (2. * stop))
+        };
+        let real: Vec<_> = (0..=100_000)
+            .step_by(4_000)
+            .map(|t| point(position(t), 0., t))
+            .collect();
+        let platform = [
+            point(position(104_000), 0., 104_000),
+            point(position(108_000), 0., 108_000),
+        ];
+        let tip = PredictionState::default()
+            .estimate(
+                &real,
+                &platform,
+                140_000,
+                IDENTITY,
+                InstantFeedbackConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(tip.source, TipSource::Platform);
+        assert!(
+            tip.point.position.x > platform[1].position.x + 0.5,
+            "{:?}",
+            tip.point
+        );
+        assert!(
+            tip.point.position.x <= position(120_000) + 0.05,
+            "{:?}",
+            tip.point
+        );
+        assert!(tip.point.elapsed_micros <= 120_000, "{:?}", tip.point);
     }
 
     #[test]

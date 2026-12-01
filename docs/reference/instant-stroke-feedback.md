@@ -189,13 +189,13 @@ If native samples are absent,
 the engine uses Smooth Motion with its automatic 8 ms fallback. Turning native prediction off, or
 losing support, restores the saved prediction time.
 
-## Lead stability and impending lift
+## Native lead and impending lift
 
-Native prediction owns a small preview-only history. The predicted distance from
-the latest real position is filtered using elapsed presentation time, with 32 ms
-extension and 14 ms retreat time constants, and extension limited to 0.8 physical
-pixels per millisecond. Stops, strong deceleration, sharp turns and lift handling
-bypass that filter so it cannot retain a dangerous old lead. Intermediate native
+Native samples are drawn at full length, like real input. When they end before
+the requested time, Smooth Motion's trajectory fit continues from the last native
+sample, within its confidence, braking and stop limits and the 96 px cap. A stop,
+reversal or turn of 90° or more between the newest real reports removes the
+native lead at once, and measured braking bounds its length. Intermediate native
 points obey the same limits. Smooth Motion uses the separate motion-history and
 whole-preview correction handling described above.
 
