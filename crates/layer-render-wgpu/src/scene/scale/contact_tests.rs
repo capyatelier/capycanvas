@@ -1130,7 +1130,8 @@ fn watercolor_presets_settle_into_the_paint_a_fresh_renderer_shows_through_undo_
     assert!(!presets.is_empty());
     for preset in presets {
         let BrushContact {mut engine,mut clock,before,..}=brush_contact(preset);
-        assert!(max_error(&display_pixels(engine.backend()),&before)>0.,"{preset:?} paints a mark");
+        let pigmented=layer_core::default_brush(preset).wet_mix.dilution<1.;
+        assert_eq!(max_error(&display_pixels(engine.backend()),&before)>0.,pigmented,"{preset:?} paints a mark only with pigment");
         let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
         while engine.is_wet() {
             assert!(std::time::Instant::now()<deadline,"{preset:?} settles into stored paint");

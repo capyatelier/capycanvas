@@ -486,7 +486,7 @@ function Short-FanDocumentKey{
 }
 function Invoke-ShortFanChecks{
     $document=Short-FanDocumentKey;$evidence=[Collections.Generic.List[object]]::new()
-    foreach($spec in @(@{group='watercolor';presets=@(20,21)},@{group='pencil';presets=@(2,25,26)})){
+    foreach($spec in @(@{group='watercolor';presets=@(20,21,67,68,69)},@{group='pencil';presets=@(2,25,26)})){
         $area=(Model).layout.work_area;$id=Slider-Medium $spec.group ($area.x+$area.width*.5) ($area.y+$area.height*.5)
         foreach($pose in @(@{name='center';x=.5;y=.5},@{name='corner';x=.96;y=.96})){
             $area=(Model).layout.work_area;Move-BubbleVisual $id ($area.x+$area.width*$pose.x) ($area.y+$area.height*$pose.y)

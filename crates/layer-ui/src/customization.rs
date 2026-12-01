@@ -3113,7 +3113,7 @@ mod tests {
         );
         let view = state.picker.as_ref().unwrap().view(&layout, Platform::Gtk);
         assert_eq!(view.selected_count, 1);
-        assert_eq!(view.choices.len(), 2);
+        assert_eq!(view.choices.len(), 5);
         edit(
             &mut state,
             &mut layout,

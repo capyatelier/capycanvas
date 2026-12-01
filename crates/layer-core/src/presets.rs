@@ -81,10 +81,13 @@ pub enum DefaultBrushPreset {
     LiquifyReconstruct = 64,
     BlendingStump = 65,
     Tissue = 66,
+    WatercolorDetail = 67,
+    WatercolorGlaze = 68,
+    ClearWater = 69,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 65] = [
+    pub const ALL: [Self; 68] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -98,6 +101,7 @@ impl DefaultBrushPreset {
         Self::DitherBlender, Self::BlendingKnife, Self::WetBlender, Self::ColorMixer,
         Self::MixingBrush, Self::Sharpen, Self::TextureBlender, Self::HueBlender,
         Self::LiquifyEdge, Self::LiquifyReconstruct, Self::BlendingStump, Self::Tissue,
+        Self::WatercolorDetail, Self::WatercolorGlaze, Self::ClearWater,
     ];
 }
 
@@ -461,6 +465,34 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 },
             })
         },
+        DefaultBrushPreset::WatercolorDetail => {
+            let wash = default_brush(DefaultBrushPreset::WatercolorWash);
+            BrushSnapshot {
+                diameter: 96.0,
+                transport: wash.transport.map(|t| BrushTransport { water_load: 0.55, wet_flow: 0.3, distance: 6.0, ..t }),
+                rendering: BrushRendering { wet_edge: 0.85, burnt_edge: 0.12, ..wash.rendering },
+                wet_mix: BrushWetMix { dilution: 0.15, ..wash.wet_mix },
+                ..wash
+            }
+        }
+        DefaultBrushPreset::WatercolorGlaze => {
+            let wash = default_brush(DefaultBrushPreset::WatercolorWash);
+            BrushSnapshot {
+                transport: wash.transport.map(|t| BrushTransport { water_load: 0.7, distance: 8.0, ..t }),
+                rendering: BrushRendering { wet_edge: 0.4, burnt_edge: 0.0, ..wash.rendering },
+                wet_mix: BrushWetMix { dilution: 0.45, pull: 0.0, ..wash.wet_mix },
+                ..wash
+            }
+        }
+        DefaultBrushPreset::ClearWater => {
+            let wash = default_brush(DefaultBrushPreset::WatercolorWash);
+            BrushSnapshot {
+                diameter: 320.0,
+                rendering: BrushRendering { burnt_edge: 0.4, ..wash.rendering },
+                wet_mix: BrushWetMix { dilution: 1.0, ..wash.wet_mix },
+                ..wash
+            }
+        }
         DefaultBrushPreset::LoadedOil => painter_brush(PainterBrushSpec {
             diameter: 480.0,
             aspect: 0.56,

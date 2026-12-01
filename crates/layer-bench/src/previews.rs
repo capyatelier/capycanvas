@@ -27,6 +27,7 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                 layer_ui::ToolGroup::Liquify => liquify(&mut canvas, preset, &tones)?,
                 layer_ui::ToolGroup::Retouch => retouch(&mut canvas, preset, &tones)?,
                 _ if preset == Preset::Eraser => eraser(&mut canvas, &tones)?,
+                _ if preset == Preset::ClearWater => clear_water(&mut canvas, &tones)?,
                 _ => {
                     canvas.set_brush(brush(preset, 42.0, 1.0, tones.strong))?;
                     stroke(&mut canvas, -3.0)?;
@@ -208,6 +209,11 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
 fn eraser(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
     lens(canvas, Preset::GPen, Shades::of(tones).mid, 64.0, 0.0, 14.0, 386.0)?;
     paint(canvas, Preset::Eraser, tones.strong, 22.0, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
+}
+
+fn clear_water(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
+    lens(canvas, Preset::WatercolorWash, Shades::of(tones).mid, 64.0, 0.0, 14.0, 386.0)?;
+    paint(canvas, Preset::ClearWater, tones.strong, 42.0, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
 }
 
 fn hold(at: (f32, f32), turns: f32) -> Vec<(f32, f32, f32)> {

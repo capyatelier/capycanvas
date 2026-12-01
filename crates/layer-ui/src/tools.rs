@@ -231,6 +231,9 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         MessageId::BRUSH_PRESET_WET_WATERCOLOR,
         ToolGroup::Watercolor,
     ),
+    (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
+    (DefaultBrushPreset::WatercolorGlaze, MessageId::BRUSH_PRESET_WATERCOLOR_GLAZE, ToolGroup::Watercolor),
+    (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
     (DefaultBrushPreset::LoadedOil, MessageId::BRUSH_PRESET_LOADED_OIL, ToolGroup::Oil),
     (
         DefaultBrushPreset::PaletteKnife,
@@ -860,7 +863,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 65);
+        assert_eq!(PRESETS.len(), 68);
         assert_eq!(ToolGroup::ALL.len(), 13);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {

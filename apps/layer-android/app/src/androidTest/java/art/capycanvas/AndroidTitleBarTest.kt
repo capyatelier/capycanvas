@@ -1185,8 +1185,8 @@ class AndroidTitleBarTest {
         val categories = host.catalog.array("brush_categories").objects()
         val presets = categories.flatMap { it.array("brushes").objects() }
         assertEquals(13, categories.size)
-        assertEquals(65, presets.size)
-        assertEquals(65, presets.map { it.getInt("id") }.toSet().size)
+        assertEquals(68, presets.size)
+        assertEquals(68, presets.map { it.getInt("id") }.toSet().size)
         resetPreset("builtin:workspace:illustrator")
         waitFor("Paint command groups") { snapshot().array("panels").objects().firstOrNull { it.getString("id") == "toolbar" }
             ?.array("tiles")?.objects()?.any { it.getJSONObject("control").optString("command") == "pen" } == true }

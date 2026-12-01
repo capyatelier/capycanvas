@@ -83,6 +83,9 @@ brush-preset-wet-ink = Tinta Basah
 brush-preset-wet-round = Kuas Bulat Basah
 
 brush-preset-wet-watercolor = Cat Air Basah
+brush-preset-watercolor-detail = Detail Cat Air
+brush-preset-watercolor-glaze = Sapuan Tipis Cat Air
+brush-preset-clear-water = Air Jernih
 
 tool-action-group-color-mixing = Pencampuran warna
 
