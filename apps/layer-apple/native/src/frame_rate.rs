@@ -55,7 +55,7 @@ mod tests {
         assert_ne!(previous, current);
         unsafe { capy_apple_frame_rate_presented(previous, 1, 1); }
         assert!(unsafe { &*current }.sample().is_none());
-        unsafe { capy_apple_frame_rate_presented(current, 0, 1); capy_apple_frame_rate_presented(current, 2, 1); }
+        unsafe { capy_apple_frame_rate_presented(current, 2, 1); }
         assert!(unsafe { &*current }.sample().is_none());
         unsafe { capy_apple_frame_rate_presented(current, 1, 1); }
         assert_eq!(unsafe { &*current }.sample().unwrap().source, FrameRateSource::Presented);

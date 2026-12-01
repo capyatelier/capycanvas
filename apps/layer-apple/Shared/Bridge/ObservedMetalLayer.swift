@@ -10,10 +10,7 @@ final class CanvasFrameRateObserver: @unchecked Sendable {
     }
     deinit { capy_apple_frame_rate_observer_release(handle) }
     func presented(at time: CFTimeInterval) {
-        let presented = FrameTrace.timestamp(time * 1_000_000_000)
-        let observed = FrameTrace.now()
-        guard presented > 0, observed >= presented else { return }
-        capy_apple_frame_rate_presented(handle, presented, observed)
+        capy_apple_frame_rate_presented(handle, FrameTrace.timestamp(time * 1_000_000_000), FrameTrace.now())
     }
 }
 
