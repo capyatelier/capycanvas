@@ -1084,3 +1084,14 @@ impl PresentationTimestamp {
         self == Self::INVALID_TIMESTAMP
     }
 }
+
+#[allow(missing_docs)]
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct SurfaceDamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}

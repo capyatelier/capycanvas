@@ -294,6 +294,7 @@ pub use wgt::{
     RequestAdapterError, SamplerBindingType, SamplerBorderColor, ShaderLocation, ShaderModel,
     ShaderRuntimeChecks, ShaderStages, StencilFaceState, StencilOperation, StencilState,
     StorageTextureAccess, SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces,
+    SurfaceDamageRect,
     SurfaceFormatCapabilities, SurfaceStatus, TexelCopyBufferLayout, TextureAspect, TextureChannel,
     TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures,
     TextureSampleType, TextureTransition, TextureUsages, TextureUses, TextureViewDimension, Trace,

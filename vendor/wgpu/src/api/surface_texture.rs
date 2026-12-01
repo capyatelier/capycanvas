@@ -19,6 +19,26 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
 crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
 
 impl SurfaceTexture {
+    #[allow(missing_docs)]
+    pub fn buffer_age(&self) -> u32 {
+        match &self.detail {
+            #[cfg(wgpu_core)]
+            dispatch::DispatchSurfaceOutputDetail::Core(detail) => detail.buffer_age,
+            #[cfg(any(webgpu, custom))]
+            _ => 0,
+        }
+    }
+
+    #[allow(missing_docs)]
+    pub fn image_index(&self) -> u32 {
+        match &self.detail {
+            #[cfg(wgpu_core)]
+            dispatch::DispatchSurfaceOutputDetail::Core(detail) => detail.image_index,
+            #[cfg(any(webgpu, custom))]
+            _ => 0,
+        }
+    }
+
     #[cfg(custom)]
     /// Returns custom implementation of SurfaceTexture (if custom backend and is internally T)
     pub fn as_custom<T: crate::custom::SurfaceOutputDetailInterface>(&self) -> Option<&T> {

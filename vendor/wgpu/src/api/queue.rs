@@ -393,6 +393,26 @@ impl Queue {
         self.inner.present(&surface_texture.detail);
     }
 
+    #[allow(missing_docs)]
+    pub fn present_with_damage(
+        &self,
+        mut surface_texture: SurfaceTexture,
+        damage: &[SurfaceDamageRect],
+    ) {
+        surface_texture.presented = true;
+        match &self.inner {
+            #[cfg(wgpu_core)]
+            dispatch::DispatchQueue::Core(queue) => {
+                queue.present_with_damage(&surface_texture.detail, damage);
+            }
+            #[cfg(any(webgpu, custom))]
+            _ => {
+                let _ = damage;
+                self.inner.present(&surface_texture.detail);
+            }
+        }
+    }
+
     /// Present when preceding artwork work has completed, retaining the image on deferral.
     /// Native backends check the dependency while excluding concurrent queue submissions.
     pub fn try_present(&self, mut surface_texture: SurfaceTexture) -> Result<(), SurfaceTexture> {

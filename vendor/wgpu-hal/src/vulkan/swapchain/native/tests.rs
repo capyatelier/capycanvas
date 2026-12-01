@@ -1,4 +1,4 @@
-use super::PresentState;
+use super::{clamp_damage_rects, PresentState};
 use ash::vk;
 
 #[test]
@@ -75,4 +75,19 @@ fn successful_and_suboptimal_presents_keep_the_acquisition_path_ready() {
         assert!(state.initialized);
         assert!(state.check().is_ok());
     }
+}
+
+#[test]
+fn clamp_damage_rects_clips_to_extent_and_drops_empty() {
+    let extent = wgt::Extent3d { width: 200, height: 100, depth_or_array_layers: 1 };
+    let rects = [
+        wgt::SurfaceDamageRect { x: -10, y: -5, width: 30, height: 20 },
+        wgt::SurfaceDamageRect { x: 180, y: 90, width: 50, height: 50 },
+        wgt::SurfaceDamageRect { x: 250, y: 0, width: 10, height: 10 },
+        wgt::SurfaceDamageRect { x: 10, y: 10, width: 0, height: 10 },
+    ];
+    let clamped = clamp_damage_rects(&rects, extent);
+    assert_eq!(clamped.len(), 2);
+    assert_eq!((clamped[0].offset.x, clamped[0].offset.y, clamped[0].extent.width, clamped[0].extent.height, clamped[0].layer), (0, 0, 20, 15, 0));
+    assert_eq!((clamped[1].offset.x, clamped[1].offset.y, clamped[1].extent.width, clamped[1].extent.height, clamped[1].layer), (180, 90, 20, 10, 0));
 }

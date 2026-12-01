@@ -1343,6 +1343,14 @@ pub trait Queue: WasmNotSendSync {
         surface: &<Self::A as Api>::Surface,
         texture: <Self::A as Api>::SurfaceTexture,
     ) -> Result<(), SurfaceError>;
+    unsafe fn present_with_damage(
+        &self,
+        surface: &<Self::A as Api>::Surface,
+        texture: <Self::A as Api>::SurfaceTexture,
+        _damage: &[wgt::SurfaceDamageRect],
+    ) -> Result<(), SurfaceError> {
+        unsafe { self.present(surface, texture) }
+    }
     /// Block until all previously submitted work on this queue has completed,
     /// including any pending presentations.
     ///

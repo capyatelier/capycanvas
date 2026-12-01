@@ -260,6 +260,18 @@ impl Surface {
         }
     }
 
+    pub fn set_retain_contents(&self, retain: bool) {
+        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+            surface.set_retain_contents(retain);
+        }
+    }
+
+    pub fn set_use_present_queue(&self, dedicated: bool) {
+        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+            surface.set_use_present_queue(dedicated);
+        }
+    }
+
     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,
     /// using [VK_GOOGLE_display_timing].
     ///
@@ -293,13 +305,21 @@ impl Surface {
 #[derive(Debug)]
 pub struct SurfaceTexture {
     index: u32,
+    buffer_age: u32,
     texture: Texture,
     metadata: Box<dyn swapchain::SurfaceTextureMetadata>,
 }
 
 impl crate::DynSurfaceTexture for SurfaceTexture {
     fn retains_initialized_contents(&self) -> bool {
-        self.texture.shared_present && self.texture.shared_initialized
+        (self.texture.shared_present && self.texture.shared_initialized)
+            || self.texture.retained_initialized
+    }
+    fn buffer_age(&self) -> u32 {
+        self.buffer_age
+    }
+    fn image_index(&self) -> u32 {
+        self.index
     }
 }
 
@@ -525,6 +545,8 @@ struct DeviceShared {
     family_index: u32,
     queue_index: u32,
     raw_queue: vk::Queue,
+    submit_lock: Mutex<()>,
+    present_queue_lock: Mutex<()>,
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
     enabled_extensions: Vec<&'static CStr>,
@@ -678,6 +700,7 @@ impl RelaySemaphores {
 
 pub struct Queue {
     raw: vk::Queue,
+    present_queue: Option<vk::Queue>,
     device: Arc<DeviceShared>,
     family_index: u32,
     relay_semaphores: Mutex<RelaySemaphores>,
@@ -689,6 +712,7 @@ impl fmt::Debug for Queue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             raw: _,
+            present_queue: _,
             device: _,
             family_index,
             relay_semaphores: _,
@@ -846,6 +870,7 @@ pub enum TextureMemory {
 pub struct Texture {
     shared_present: bool,
     shared_initialized: bool,
+    retained_initialized: bool,
     raw: vk::Image,
     memory: TextureMemory,
     format: wgt::TextureFormat,
@@ -878,7 +903,7 @@ impl Texture {
 
 #[derive(Debug)]
 pub struct TextureView {
-    retained_render_area: Mutex<Option<vk::Rect2D>>,
+    retained_render_area: Mutex<Option<(vk::Rect2D, bool)>>,
     shared_present: bool,
     raw_texture: vk::Image,
     raw: vk::ImageView,
@@ -901,11 +926,26 @@ impl TextureView {
     /// Only initialized shared-image LOAD passes use this rectangle.
     pub unsafe fn set_retained_render_area(&self, bounds: [u32; 4]) {
         if self.shared_present {
-            *self.retained_render_area.lock() = Some(vk::Rect2D {
-                offset: vk::Offset2D { x: bounds[0] as i32, y: bounds[1] as i32 },
-                extent: vk::Extent2D { width: bounds[2], height: bounds[3] },
-            });
+            *self.retained_render_area.lock() = Some((
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: bounds[0] as i32, y: bounds[1] as i32 },
+                    extent: vk::Extent2D { width: bounds[2], height: bounds[3] },
+                },
+                false,
+            ));
         }
+    }
+
+    pub unsafe fn set_damage_render_area(&self, bounds: Option<[u32; 4]>) {
+        *self.retained_render_area.lock() = bounds.map(|b| {
+            (
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: b[0] as i32, y: b[1] as i32 },
+                    extent: vk::Extent2D { width: b[2], height: b[3] },
+                },
+                true,
+            )
+        });
     }
     /// # Safety
     ///
@@ -1553,6 +1593,7 @@ impl crate::Queue for Queue {
         );
 
         profiling::scope!("vkQueueSubmit");
+        let _submit = self.device.submit_lock.lock();
         unsafe {
             self.device
                 .raw
@@ -1567,9 +1608,23 @@ impl crate::Queue for Queue {
         surface: &Surface,
         texture: SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
+        unsafe { self.present_with_damage(surface, texture, &[]) }
+    }
+
+    unsafe fn present_with_damage(
+        &self,
+        surface: &Surface,
+        texture: SurfaceTexture,
+        damage: &[wgt::SurfaceDamageRect],
+    ) -> Result<(), crate::SurfaceError> {
         let mut swapchain = surface.swapchain.write();
 
-        unsafe { swapchain.as_mut().unwrap().present(self, texture) }
+        unsafe {
+            swapchain
+                .as_mut()
+                .unwrap()
+                .present_with_damage(self, texture, damage)
+        }
     }
 
     unsafe fn get_timestamp_period(&self) -> f32 {
@@ -1577,8 +1632,15 @@ impl crate::Queue for Queue {
     }
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
+        let _submit = self.device.submit_lock.lock();
         unsafe { self.device.raw.queue_wait_idle(self.raw) }
-            .map_err(map_host_device_oom_and_lost_err)
+            .map_err(map_host_device_oom_and_lost_err)?;
+        if let Some(present_queue) = self.present_queue {
+            let _present = self.device.present_queue_lock.lock();
+            unsafe { self.device.raw.queue_wait_idle(present_queue) }
+                .map_err(map_host_device_oom_and_lost_err)?;
+        }
+        Ok(())
     }
 }
 

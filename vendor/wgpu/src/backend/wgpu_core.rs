@@ -621,6 +621,8 @@ pub struct CoreSurfaceOutputDetail {
     context: ContextWgpuCore,
     surface_id: wgc::id::SurfaceId,
     error_sink: ErrorSink,
+    pub(crate) buffer_age: u32,
+    pub(crate) image_index: u32,
 }
 
 type ErrorSink = Arc<Mutex<ErrorSinkRaw>>;
@@ -1985,6 +1987,28 @@ impl CoreQueue {
             Err(error) => {
                 self.context.handle_error_nolabel(&self.error_sink, error, "Queue::try_present");
                 true
+            }
+        }
+    }
+
+    pub(crate) fn present_with_damage(
+        &self,
+        detail: &dispatch::DispatchSurfaceOutputDetail,
+        damage: &[wgt::SurfaceDamageRect],
+    ) {
+        let detail = detail.as_core();
+        match self
+            .context
+            .0
+            .surface_present_with_damage(detail.surface_id, damage)
+        {
+            Ok(_status) => (),
+            Err(err) => {
+                self.context.handle_error_nolabel(
+                    &self.error_sink,
+                    err,
+                    "Queue::present_with_damage",
+                );
             }
         }
     }
@@ -4023,18 +4047,21 @@ impl dispatch::SurfaceInterface for CoreSurface {
             Arc::new(Mutex::new(ErrorSinkRaw::new()))
         };
 
-        let output_detail = CoreSurfaceOutputDetail {
-            context: self.context.clone(),
-            surface_id: self.id,
-            error_sink: error_sink.clone(),
-        }
-        .into();
-
         match self.context.0.surface_get_current_texture(self.id, None) {
             Ok(wgc::present::SurfaceOutput {
                 status,
                 texture: texture_id,
+                buffer_age,
+                image_index,
             }) => {
+                let output_detail = CoreSurfaceOutputDetail {
+                    context: self.context.clone(),
+                    surface_id: self.id,
+                    error_sink: error_sink.clone(),
+                    buffer_age,
+                    image_index,
+                }
+                .into();
                 let data = texture_id
                     .map(|id| CoreTexture {
                         context: self.context.clone(),
@@ -4046,6 +4073,14 @@ impl dispatch::SurfaceInterface for CoreSurface {
                 (data, status, output_detail)
             }
             Err(err) => {
+                let output_detail = CoreSurfaceOutputDetail {
+                    context: self.context.clone(),
+                    surface_id: self.id,
+                    error_sink: error_sink.clone(),
+                    buffer_age: 0,
+                    image_index: 0,
+                }
+                .into();
                 let error_sink = self.error_sink.lock();
                 match error_sink.as_ref() {
                     Some(error_sink) => {

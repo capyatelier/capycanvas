@@ -1,0 +1,1152 @@
+diff --git a/vendor/wgpu-core/src/device/surface_tests.rs b/vendor/wgpu-core/src/device/surface_tests.rs
+index db2a24206..8f7281408 100644
+--- a/vendor/wgpu-core/src/device/surface_tests.rs
++++ b/vendor/wgpu-core/src/device/surface_tests.rs
+@@ -315,6 +315,8 @@ struct PresentationProbe {
+     before_submit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+     presents: core::sync::atomic::AtomicUsize,
+     discards: core::sync::atomic::AtomicUsize,
++    damage: std::sync::Mutex<Vec<wgt::SurfaceDamageRect>>,
++    expect_unlocked_present: AtomicBool,
+     device: std::sync::Mutex<Option<alloc::sync::Weak<Device>>>,
+ }
+ 
+@@ -454,13 +456,35 @@ impl hal::DynQueue for PresentationQueue {
+     }
+     unsafe fn present(&self, _: &dyn hal::DynSurface, _: Box<dyn hal::DynSurfaceTexture>) -> Result<(), hal::SurfaceError> {
+         let device = self.probe.device.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+-        let admitted = std::thread::spawn(move || device.command_indices.try_write().is_some()).join().unwrap();
+-        assert!(!admitted, "background submission entered during HAL present");
++        let expect_unlocked = self.probe.expect_unlocked_present.load(Ordering::Acquire);
++        let admitted = std::thread::spawn(move || {
++            let indices_ok = device.command_indices.try_write().is_some();
++            if expect_unlocked {
++                let _snatch = device.snatchable_lock.read();
++            }
++            indices_ok
++        })
++        .join()
++        .unwrap();
++        if expect_unlocked {
++            assert!(admitted, "command_indices held during unlocked HAL present");
++        } else {
++            assert!(!admitted, "background submission entered during deferred HAL present");
++        }
+         self.probe.presents.fetch_add(1, Ordering::AcqRel);
+         if self.probe.fail_present.swap(false, Ordering::AcqRel) {
+             Err(hal::SurfaceError::Device(hal::DeviceError::Lost))
+         } else { Ok(()) }
+     }
++    unsafe fn present_with_damage(
++        &self,
++        surface: &dyn hal::DynSurface,
++        texture: Box<dyn hal::DynSurfaceTexture>,
++        damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<(), hal::SurfaceError> {
++        *self.probe.damage.lock().unwrap() = damage.to_vec();
++        unsafe { self.present(surface, texture) }
++    }
+     unsafe fn get_timestamp_period(&self) -> f32 { unsafe { self.inner.get_timestamp_period() } }
+     unsafe fn wait_for_idle(&self) -> Result<(), hal::DeviceError> { unsafe { self.inner.wait_for_idle() } }
+ }
+@@ -901,3 +925,18 @@ fn a_level_a_pass_writes_then_samples_is_submitted_writable_after_an_earlier_cop
+         .filter(|barrier| barrier.range.base_mip_level == 1).map(|barrier| barrier.usage.to).collect::<Vec<_>>();
+     assert_eq!(entering, [wgt::TextureUses::STORAGE_WRITE_ONLY], "the pass's first access to the level is a storage write");
+ }
++
++#[test]
++fn present_with_damage_forwards_rects_and_releases_device_locks() {
++    let f = PresentationFixture::new();
++    f.probe.expect_unlocked_present.store(true, Ordering::Release);
++    let rects = [
++        wgt::SurfaceDamageRect { x: 16, y: 32, width: 128, height: 64 },
++        wgt::SurfaceDamageRect { x: 256, y: 0, width: 64, height: 64 },
++    ];
++    let status = f.queue.present_with_damage(&f.surface, &rects).unwrap();
++    assert!(matches!(status, wgt::SurfaceStatus::Good));
++    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
++    assert_eq!(*f.probe.damage.lock().unwrap(), rects);
++    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
++}
+diff --git a/vendor/wgpu-core/src/present.rs b/vendor/wgpu-core/src/present.rs
+index c651b1292..9789c97b8 100644
+--- a/vendor/wgpu-core/src/present.rs
++++ b/vendor/wgpu-core/src/present.rs
+@@ -160,6 +160,8 @@ pub type ResolvedSurfaceOutput = SurfaceOutput<Arc<resource::Texture>>;
+ pub struct SurfaceOutput<T = id::TextureId> {
+     pub status: Status,
+     pub texture: Option<T>,
++    pub buffer_age: u32,
++    pub image_index: u32,
+ }
+ 
+ impl Surface {
+@@ -178,13 +180,15 @@ impl Surface {
+         };
+ 
+         let suf = self.raw(device.backend()).unwrap();
+-        let (texture, status) = match unsafe {
++        let (texture, status, buffer_age, image_index) = match unsafe {
+             suf.acquire_texture(
+                 Some(core::time::Duration::from_millis(FRAME_TIMEOUT_MS as u64)),
+                 device.fence.as_ref(),
+             )
+         } {
+             Ok(ast) => {
++                let buffer_age = ast.texture.buffer_age();
++                let image_index = ast.texture.image_index();
+                 let texture_desc = wgt::TextureDescriptor {
+                     label: hal_label(
+                         Some(alloc::borrow::Cow::Borrowed("<Surface Texture>")),
+@@ -264,7 +268,7 @@ impl Surface {
+                 } else {
+                     Status::Good
+                 };
+-                (Some(texture), status)
++                (Some(texture), status, buffer_age, image_index)
+             }
+             Err(err) => (
+                 None,
+@@ -282,17 +286,28 @@ impl Surface {
+                         Status::Lost
+                     }
+                 },
++                0,
++                0,
+             ),
+         };
+ 
+-        Ok(ResolvedSurfaceOutput { status, texture })
++        Ok(ResolvedSurfaceOutput {
++            status,
++            texture,
++            buffer_age,
++            image_index,
++        })
+     }
+ 
+     pub fn present(&self) -> Result<Status, SurfaceError> {
+-        self.present_inner(false).map(Option::unwrap)
++        self.present_inner(false, &[]).map(Option::unwrap)
++    }
++
++    pub fn present_with_damage(&self, damage: &[wgt::SurfaceDamageRect]) -> Result<Status, SurfaceError> {
++        self.present_inner(false, damage).map(Option::unwrap)
+     }
+ 
+-    fn present_inner(&self, defer: bool) -> Result<Option<Status>, SurfaceError> {
++    fn present_inner(&self, defer: bool, damage: &[wgt::SurfaceDamageRect]) -> Result<Option<Status>, SurfaceError> {
+         let (queue, texture) = {
+             let presentation = self.presentation.lock();
+             let present = presentation.as_ref().ok_or(SurfaceError::NotConfigured)?;
+@@ -300,7 +315,7 @@ impl Surface {
+                 present.acquired_texture.clone())
+         };
+         match queue {
+-            Ok(queue) => queue.present_inner(self, defer),
++            Ok(queue) => queue.present_inner(self, defer, damage),
+             Err(error) => {
+                 if let Some(texture) = texture { self.release_current(&texture); }
+                 Err(SurfaceError::from(error))
+@@ -311,11 +326,15 @@ impl Surface {
+ 
+ impl Queue {
+     pub fn present(&self, surface: &Surface) -> Result<Status, SurfaceError> {
+-        self.present_inner(surface, false).map(Option::unwrap)
++        self.present_inner(surface, false, &[]).map(Option::unwrap)
++    }
++
++    pub fn present_with_damage(&self, surface: &Surface, damage: &[wgt::SurfaceDamageRect]) -> Result<Status, SurfaceError> {
++        self.present_inner(surface, false, damage).map(Option::unwrap)
+     }
+ 
+     pub fn try_present(&self, surface: &Surface) -> Result<Option<Status>, SurfaceError> {
+-        self.present_inner(surface, true)
++        self.present_inner(surface, true, &[])
+     }
+ 
+     fn presentation_ready(&self, indices: &crate::device::resource::CommandIndices) -> Result<bool, hal::DeviceError> {
+@@ -323,7 +342,7 @@ impl Queue {
+             .map(|completed| completed >= indices.last_non_presentation_submission_index)
+     }
+ 
+-    fn present_inner(&self, surface: &Surface, defer: bool) -> Result<Option<Status>, SurfaceError> {
++    fn present_inner(&self, surface: &Surface, defer: bool, damage: &[wgt::SurfaceDamageRect]) -> Result<Option<Status>, SurfaceError> {
+         profiling::scope!("Queue::present");
+         let device = &self.device;
+         let texture = {
+@@ -402,31 +421,40 @@ impl Queue {
+                     },
+                     _ => unreachable!(),
+                 }
++            } else if defer {
++                let mut snatch = device.snatchable_lock.write();
++                let indices = device.command_indices.write();
++                match self.presentation_ready(&indices) {
++                    Err(error) => {
++                        present.acquired_texture.take();
++                        texture.inner.snatch(&mut snatch);
++                        Err(hal::SurfaceError::Device(error))
++                    }
++                    Ok(false) => return Ok(None),
++                    Ok(true) => {
++                        present.acquired_texture.take();
++                        match texture.inner.snatch(&mut snatch).maybe_valid() {
++                            None => return Err(SurfaceError::TextureDestroyed),
++                            Some(resource::TextureInner::Surface { raw }) => {
++                                let raw_surface = surface.raw(device.backend()).unwrap();
++                                unsafe { self.raw().present_with_damage(raw_surface, raw, damage) }
++                            }
++                            _ => unreachable!(),
++                        }
++                    }
++                }
+             } else {
+-            let mut snatch = device.snatchable_lock.write();
+-            let indices = device.command_indices.write();
+-            let ready = if defer {
+-                self.presentation_ready(&indices)
+-            } else { Ok(true) };
+-            match ready {
+-                Err(error) => {
+-                    present.acquired_texture.take();
+-                    texture.inner.snatch(&mut snatch);
+-                    Err(hal::SurfaceError::Device(error))
+-                },
+-                Ok(false) => return Ok(None),
+-                Ok(true) => {
++                let raw = {
++                    let mut snatch = device.snatchable_lock.write();
+                     present.acquired_texture.take();
+                     match texture.inner.snatch(&mut snatch).maybe_valid() {
+                         None => return Err(SurfaceError::TextureDestroyed),
+-                        Some(resource::TextureInner::Surface { raw }) => {
+-                            let raw_surface = surface.raw(device.backend()).unwrap();
+-                            unsafe { self.raw().present(raw_surface, raw) }
+-                        }
++                        Some(resource::TextureInner::Surface { raw }) => raw,
+                         _ => unreachable!(),
+                     }
+-                }
+-            }
++                };
++                let raw_surface = surface.raw(device.backend()).unwrap();
++                unsafe { self.raw().present_with_damage(raw_surface, raw, damage) }
+             }
+         };
+         match result {
+@@ -547,11 +575,15 @@ impl Global {
+         }
+ 
+         let status = output.status;
++        let buffer_age = output.buffer_age;
++        let image_index = output.image_index;
+         let texture_id = output.texture.map(|texture| fid.assign(texture));
+ 
+         Ok(SurfaceOutput {
+             status,
+             texture: texture_id,
++            buffer_age,
++            image_index,
+         })
+     }
+ 
+@@ -564,9 +596,22 @@ impl Global {
+         surface.present()
+     }
+ 
++    pub fn surface_present_with_damage(
++        &self,
++        surface_id: id::SurfaceId,
++        damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<Status, SurfaceError> {
++        let surface = self.surfaces.get(surface_id);
++
++        #[cfg(feature = "trace")]
++        surface.record(Action::Present(surface.to_trace()));
++
++        surface.present_with_damage(damage)
++    }
++
+     pub fn surface_try_present(&self, surface_id: id::SurfaceId) -> Result<Option<Status>, SurfaceError> {
+         let surface = self.surfaces.get(surface_id);
+-        let status = surface.present_inner(true)?;
++        let status = surface.present_inner(true, &[])?;
+         #[cfg(feature = "trace")]
+         if status.is_some() { surface.record(Action::Present(surface.to_trace())); }
+         Ok(status)
+diff --git a/vendor/wgpu-hal/src/dynamic/mod.rs b/vendor/wgpu-hal/src/dynamic/mod.rs
+index 0b88621a5..4edd0815d 100644
+--- a/vendor/wgpu-hal/src/dynamic/mod.rs
++++ b/vendor/wgpu-hal/src/dynamic/mod.rs
+@@ -112,8 +112,9 @@ pub trait DynShaderModule: DynResource + fmt::Debug {}
+ pub trait DynSurfaceTexture:
+     DynResource + core::borrow::Borrow<dyn DynTexture> + fmt::Debug
+ {
+-    /// Whether this acquisition retains initialized contents of the prior one.
+     fn retains_initialized_contents(&self) -> bool { false }
++    fn buffer_age(&self) -> u32 { 0 }
++    fn image_index(&self) -> u32 { 0 }
+ }
+ pub trait DynTexture: DynResource + fmt::Debug {}
+ pub trait DynTextureView: DynResource + fmt::Debug {}
+diff --git a/vendor/wgpu-hal/src/dynamic/queue.rs b/vendor/wgpu-hal/src/dynamic/queue.rs
+index e338e432c..6ec268026 100644
+--- a/vendor/wgpu-hal/src/dynamic/queue.rs
++++ b/vendor/wgpu-hal/src/dynamic/queue.rs
+@@ -30,6 +30,15 @@ pub trait DynQueue: DynResource {
+         surface: &dyn DynSurface,
+         texture: Box<dyn DynSurfaceTexture>,
+     ) -> Result<(), SurfaceError>;
++    unsafe fn present_with_damage(
++        &self,
++        surface: &dyn DynSurface,
++        texture: Box<dyn DynSurfaceTexture>,
++        damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<(), SurfaceError> {
++        let _ = damage;
++        unsafe { self.present(surface, texture) }
++    }
+     unsafe fn get_timestamp_period(&self) -> f32;
+     unsafe fn wait_for_idle(&self) -> Result<(), DeviceError>;
+ }
+@@ -78,6 +87,16 @@ impl<Q: Queue + DynResource> DynQueue for Q {
+         unsafe { Q::present(self, surface, texture.unbox()) }
+     }
+ 
++    unsafe fn present_with_damage(
++        &self,
++        surface: &dyn DynSurface,
++        texture: Box<dyn DynSurfaceTexture>,
++        damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<(), SurfaceError> {
++        let surface = surface.expect_downcast_ref();
++        unsafe { Q::present_with_damage(self, surface, texture.unbox(), damage) }
++    }
++
+     unsafe fn get_timestamp_period(&self) -> f32 {
+         unsafe { Q::get_timestamp_period(self) }
+     }
+diff --git a/vendor/wgpu-hal/src/lib.rs b/vendor/wgpu-hal/src/lib.rs
+index 827fedaed..f289692df 100644
+--- a/vendor/wgpu-hal/src/lib.rs
++++ b/vendor/wgpu-hal/src/lib.rs
+@@ -1343,6 +1343,14 @@ pub trait Queue: WasmNotSendSync {
+         surface: &<Self::A as Api>::Surface,
+         texture: <Self::A as Api>::SurfaceTexture,
+     ) -> Result<(), SurfaceError>;
++    unsafe fn present_with_damage(
++        &self,
++        surface: &<Self::A as Api>::Surface,
++        texture: <Self::A as Api>::SurfaceTexture,
++        _damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<(), SurfaceError> {
++        unsafe { self.present(surface, texture) }
++    }
+     /// Block until all previously submitted work on this queue has completed,
+     /// including any pending presentations.
+     ///
+diff --git a/vendor/wgpu-hal/src/vulkan/adapter.rs b/vendor/wgpu-hal/src/vulkan/adapter.rs
+index 0b6765379..979240ac6 100644
+--- a/vendor/wgpu-hal/src/vulkan/adapter.rs
++++ b/vendor/wgpu-hal/src/vulkan/adapter.rs
+@@ -2565,6 +2565,9 @@ impl super::Adapter {
+             supported_extensions.push(khr::shared_presentable_image::NAME);
+             supported_extensions.push(ext::swapchain_maintenance1::NAME);
+         }
++        if self.phd_capabilities.supports_extension(khr::incremental_present::NAME) {
++            supported_extensions.push(khr::incremental_present::NAME);
++        }
+         log::debug!("Supported extensions: {supported_extensions:?}");
+         supported_extensions
+     }
+@@ -2955,6 +2958,8 @@ impl super::Adapter {
+             family_index,
+             queue_index,
+             raw_queue,
++            submit_lock: Mutex::new(()),
++            present_queue_lock: Mutex::new(()),
+             drop_guard,
+             instance: Arc::clone(&self.instance),
+             physical_device: self.raw,
+@@ -2992,6 +2997,7 @@ impl super::Adapter {
+ 
+         let queue = super::Queue {
+             raw: raw_queue,
++            present_queue: None,
+             device: Arc::clone(&shared),
+             family_index,
+             relay_semaphores: Mutex::new(relay_semaphores),
+@@ -3057,9 +3063,19 @@ impl super::Adapter {
+         let mut enabled_phd_features = self.physical_device_features(&enabled_extensions, features);
+ 
+         let family_index = 0; //TODO
++        let queue_families = unsafe {
++            self.instance
++                .raw
++                .get_physical_device_queue_family_properties(self.raw)
++        };
++        let has_present_queue = callback.is_none()
++            && queue_families
++                .get(family_index as usize)
++                .is_some_and(|props| props.queue_count >= 2);
++        let priorities: &[f32] = if has_present_queue { &[1.0, 1.0] } else { &[1.0] };
+         let family_info = vk::DeviceQueueCreateInfo::default()
+             .queue_family_index(family_index)
+-            .queue_priorities(&[1.0]);
++            .queue_priorities(priorities);
+         let mut family_infos = Vec::from([family_info]);
+ 
+         let mut pre_info = vk::DeviceCreateInfo::default();
+@@ -3106,7 +3122,7 @@ impl super::Adapter {
+             }
+         }
+ 
+-        unsafe {
++        let mut open = unsafe {
+             self.device_from_raw(
+                 raw_device,
+                 None,
+@@ -3117,7 +3133,17 @@ impl super::Adapter {
+                 family_info.queue_family_index,
+                 0,
+             )
++        }?;
++        if has_present_queue {
++            let present_queue = unsafe {
++                open.device
++                    .shared
++                    .raw
++                    .get_device_queue(family_info.queue_family_index, 1)
++            };
++            open.queue.present_queue = Some(present_queue);
+         }
++        Ok(open)
+     }
+ }
+ 
+diff --git a/vendor/wgpu-hal/src/vulkan/command.rs b/vendor/wgpu-hal/src/vulkan/command.rs
+index a2d9a4a95..3c1c1a280 100644
+--- a/vendor/wgpu-hal/src/vulkan/command.rs
++++ b/vendor/wgpu-hal/src/vulkan/command.rs
+@@ -392,8 +392,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 && bar.usage.from.contains(wgt::TextureUses::UNINITIALIZED) {
+                 wgt::TextureUses::COLOR_TARGET
+             } else { bar.usage.from };
+-            let (src_stage, src_access) = conv::map_texture_usage_to_barrier(prior_usage);
+-            let src_layout = if bar.texture.shared_present && !prior_usage.contains(wgt::TextureUses::UNINITIALIZED) { vk::ImageLayout::SHARED_PRESENT_KHR } else { conv::derive_image_layout(prior_usage, bar.texture.format) };
++            let retained_present = bar.texture.retained_initialized
++                && !bar.texture.shared_present
++                && bar.usage.from.contains(wgt::TextureUses::UNINITIALIZED);
++            let (src_stage, src_access) = if retained_present {
++                (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::empty())
++            } else {
++                conv::map_texture_usage_to_barrier(prior_usage)
++            };
++            let src_layout = if bar.texture.shared_present && !prior_usage.contains(wgt::TextureUses::UNINITIALIZED) {
++                vk::ImageLayout::SHARED_PRESENT_KHR
++            } else if retained_present {
++                vk::ImageLayout::PRESENT_SRC_KHR
++            } else {
++                conv::derive_image_layout(prior_usage, bar.texture.format)
++            };
+             src_stages |= src_stage;
+             let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to);
+             let dst_layout = if bar.texture.shared_present { vk::ImageLayout::SHARED_PRESENT_KHR } else { conv::derive_image_layout(bar.usage.to, bar.texture.format) };
+@@ -982,16 +995,38 @@ impl crate::CommandEncoder for super::CommandEncoder {
+                 height: desc.extent.height,
+             },
+         };
+-        let render_area = desc.color_attachments.first().and_then(Option::as_ref)
+-            .and_then(|a| *a.target.view.retained_render_area.lock()).filter(|area| {
+-            desc.depth_stencil_attachment.is_none() && desc.color_attachments.len() == 1
+-                && desc.color_attachments[0].as_ref().is_some_and(|a| a.target.view.shared_present
+-                    && a.ops.contains(crate::AttachmentOps::LOAD))
+-                && area.offset.x >= 0 && area.offset.y >= 0
+-                && area.extent.width > 0 && area.extent.height > 0
+-                && area.offset.x as u64 + area.extent.width as u64 <= desc.extent.width as u64
+-                && area.offset.y as u64 + area.extent.height as u64 <= desc.extent.height as u64
+-        }).unwrap_or(render_area);
++        let render_area = desc
++            .color_attachments
++            .first()
++            .and_then(Option::as_ref)
++            .and_then(|a| {
++                let mut guard = a.target.view.retained_render_area.lock();
++                match *guard {
++                    Some((area, true)) => {
++                        *guard = None;
++                        Some((area, true))
++                    }
++                    Some((area, false)) => Some((area, false)),
++                    None => None,
++                }
++            })
++            .filter(|&(area, one_shot)| {
++                desc.depth_stencil_attachment.is_none()
++                    && desc.color_attachments.len() == 1
++                    && desc.color_attachments[0].as_ref().is_some_and(|a| {
++                        one_shot
++                            || (a.target.view.shared_present
++                                && a.ops.contains(crate::AttachmentOps::LOAD))
++                    })
++                    && area.offset.x >= 0
++                    && area.offset.y >= 0
++                    && area.extent.width > 0
++                    && area.extent.height > 0
++                    && area.offset.x as u64 + area.extent.width as u64 <= desc.extent.width as u64
++                    && area.offset.y as u64 + area.extent.height as u64 <= desc.extent.height as u64
++            })
++            .map(|(area, _)| area)
++            .unwrap_or(render_area);
+         let vk_viewports = [vk::Viewport {
+             x: 0.0,
+             y: desc.extent.height as f32,
+diff --git a/vendor/wgpu-hal/src/vulkan/device.rs b/vendor/wgpu-hal/src/vulkan/device.rs
+index d344916e3..94cfe4ebf 100644
+--- a/vendor/wgpu-hal/src/vulkan/device.rs
++++ b/vendor/wgpu-hal/src/vulkan/device.rs
+@@ -308,7 +308,7 @@ impl super::Device {
+         }
+ 
+         super::Texture {
+-            shared_present: false, shared_initialized: false,
++            shared_present: false, shared_initialized: false, retained_initialized: false,
+             raw: vk_image,
+             drop_guard,
+             memory,
+diff --git a/vendor/wgpu-hal/src/vulkan/mod.rs b/vendor/wgpu-hal/src/vulkan/mod.rs
+index 5d25972bf..82a8fd257 100644
+--- a/vendor/wgpu-hal/src/vulkan/mod.rs
++++ b/vendor/wgpu-hal/src/vulkan/mod.rs
+@@ -260,6 +260,18 @@ impl Surface {
+         }
+     }
+ 
++    pub fn set_retain_contents(&self, retain: bool) {
++        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
++            surface.set_retain_contents(retain);
++        }
++    }
++
++    pub fn set_use_present_queue(&self, dedicated: bool) {
++        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
++            surface.set_use_present_queue(dedicated);
++        }
++    }
++
+     /// Set the present timing information which will be used for the next [presentation](crate::Queue::present()) of this surface,
+     /// using [VK_GOOGLE_display_timing].
+     ///
+@@ -293,13 +305,21 @@ impl Surface {
+ #[derive(Debug)]
+ pub struct SurfaceTexture {
+     index: u32,
++    buffer_age: u32,
+     texture: Texture,
+     metadata: Box<dyn swapchain::SurfaceTextureMetadata>,
+ }
+ 
+ impl crate::DynSurfaceTexture for SurfaceTexture {
+     fn retains_initialized_contents(&self) -> bool {
+-        self.texture.shared_present && self.texture.shared_initialized
++        (self.texture.shared_present && self.texture.shared_initialized)
++            || self.texture.retained_initialized
++    }
++    fn buffer_age(&self) -> u32 {
++        self.buffer_age
++    }
++    fn image_index(&self) -> u32 {
++        self.index
+     }
+ }
+ 
+@@ -525,6 +545,8 @@ struct DeviceShared {
+     family_index: u32,
+     queue_index: u32,
+     raw_queue: vk::Queue,
++    submit_lock: Mutex<()>,
++    present_queue_lock: Mutex<()>,
+     instance: Arc<InstanceShared>,
+     physical_device: vk::PhysicalDevice,
+     enabled_extensions: Vec<&'static CStr>,
+@@ -678,6 +700,7 @@ impl RelaySemaphores {
+ 
+ pub struct Queue {
+     raw: vk::Queue,
++    present_queue: Option<vk::Queue>,
+     device: Arc<DeviceShared>,
+     family_index: u32,
+     relay_semaphores: Mutex<RelaySemaphores>,
+@@ -689,6 +712,7 @@ impl fmt::Debug for Queue {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let Self {
+             raw: _,
++            present_queue: _,
+             device: _,
+             family_index,
+             relay_semaphores: _,
+@@ -846,6 +870,7 @@ pub enum TextureMemory {
+ pub struct Texture {
+     shared_present: bool,
+     shared_initialized: bool,
++    retained_initialized: bool,
+     raw: vk::Image,
+     memory: TextureMemory,
+     format: wgt::TextureFormat,
+@@ -878,7 +903,7 @@ impl Texture {
+ 
+ #[derive(Debug)]
+ pub struct TextureView {
+-    retained_render_area: Mutex<Option<vk::Rect2D>>,
++    retained_render_area: Mutex<Option<(vk::Rect2D, bool)>>,
+     shared_present: bool,
+     raw_texture: vk::Image,
+     raw: vk::ImageView,
+@@ -901,12 +926,27 @@ impl TextureView {
+     /// Only initialized shared-image LOAD passes use this rectangle.
+     pub unsafe fn set_retained_render_area(&self, bounds: [u32; 4]) {
+         if self.shared_present {
+-            *self.retained_render_area.lock() = Some(vk::Rect2D {
+-                offset: vk::Offset2D { x: bounds[0] as i32, y: bounds[1] as i32 },
+-                extent: vk::Extent2D { width: bounds[2], height: bounds[3] },
+-            });
++            *self.retained_render_area.lock() = Some((
++                vk::Rect2D {
++                    offset: vk::Offset2D { x: bounds[0] as i32, y: bounds[1] as i32 },
++                    extent: vk::Extent2D { width: bounds[2], height: bounds[3] },
++                },
++                false,
++            ));
+         }
+     }
++
++    pub unsafe fn set_damage_render_area(&self, bounds: Option<[u32; 4]>) {
++        *self.retained_render_area.lock() = bounds.map(|b| {
++            (
++                vk::Rect2D {
++                    offset: vk::Offset2D { x: b[0] as i32, y: b[1] as i32 },
++                    extent: vk::Extent2D { width: b[2], height: b[3] },
++                },
++                true,
++            )
++        });
++    }
+     /// # Safety
+     ///
+     /// - The image view handle must not be manually destroyed
+@@ -1553,6 +1593,7 @@ impl crate::Queue for Queue {
+         );
+ 
+         profiling::scope!("vkQueueSubmit");
++        let _submit = self.device.submit_lock.lock();
+         unsafe {
+             self.device
+                 .raw
+@@ -1566,10 +1607,24 @@ impl crate::Queue for Queue {
+         &self,
+         surface: &Surface,
+         texture: SurfaceTexture,
++    ) -> Result<(), crate::SurfaceError> {
++        unsafe { self.present_with_damage(surface, texture, &[]) }
++    }
++
++    unsafe fn present_with_damage(
++        &self,
++        surface: &Surface,
++        texture: SurfaceTexture,
++        damage: &[wgt::SurfaceDamageRect],
+     ) -> Result<(), crate::SurfaceError> {
+         let mut swapchain = surface.swapchain.write();
+ 
+-        unsafe { swapchain.as_mut().unwrap().present(self, texture) }
++        unsafe {
++            swapchain
++                .as_mut()
++                .unwrap()
++                .present_with_damage(self, texture, damage)
++        }
+     }
+ 
+     unsafe fn get_timestamp_period(&self) -> f32 {
+@@ -1577,8 +1632,15 @@ impl crate::Queue for Queue {
+     }
+ 
+     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
++        let _submit = self.device.submit_lock.lock();
+         unsafe { self.device.raw.queue_wait_idle(self.raw) }
+-            .map_err(map_host_device_oom_and_lost_err)
++            .map_err(map_host_device_oom_and_lost_err)?;
++        if let Some(present_queue) = self.present_queue {
++            let _present = self.device.present_queue_lock.lock();
++            unsafe { self.device.raw.queue_wait_idle(present_queue) }
++                .map_err(map_host_device_oom_and_lost_err)?;
++        }
++        Ok(())
+     }
+ }
+ 
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/mod.rs b/vendor/wgpu-hal/src/vulkan/swapchain/mod.rs
+index 9be6002e3..52675257d 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/mod.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/mod.rs
+@@ -87,6 +87,15 @@ pub(super) trait Swapchain: Send + Sync + 'static {
+         texture: crate::vulkan::SurfaceTexture,
+     ) -> Result<(), crate::SurfaceError>;
+ 
++    unsafe fn present_with_damage(
++        &mut self,
++        queue: &super::Queue,
++        texture: crate::vulkan::SurfaceTexture,
++        _damage: &[wgt::SurfaceDamageRect],
++    ) -> Result<(), crate::SurfaceError> {
++        unsafe { self.present(queue, texture) }
++    }
++
+     /// Allows downcasting to the concrete type.
+     fn as_any(&self) -> &dyn Any;
+ 
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+index 2b8a7c90e..61f00da0a 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -2,7 +2,7 @@
+ 
+ use alloc::{boxed::Box, sync::Arc, vec::Vec};
+ use core::any::Any;
+-use core::sync::atomic::{AtomicU32, Ordering};
++use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ 
+ use ash::{khr, vk};
+ use parking_lot::{Mutex, MutexGuard};
+@@ -24,8 +24,8 @@ pub(crate) struct NativeSurface {
+     functor: khr::surface::Instance,
+     instance: Arc<InstanceShared>,
+     pre_transform: AtomicU32,
+-    /// Built from the window's `HWND` (Windows only) to answer the display-HDR
+-    /// query; `None` for non-Win32 surfaces.
++    retain_contents: AtomicBool,
++    use_present_queue: AtomicBool,
+     #[cfg(windows)]
+     hdr_source: Option<crate::auxil::dxgi::hdr::DxgiHdrSource>,
+ }
+@@ -44,11 +44,21 @@ impl NativeSurface {
+             functor,
+             instance: Arc::clone(&instance.shared),
+             pre_transform: AtomicU32::new(vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw()),
++            retain_contents: AtomicBool::new(false),
++            use_present_queue: AtomicBool::new(false),
+             #[cfg(windows)]
+             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
+         }
+     }
+ 
++    pub fn set_retain_contents(&self, retain: bool) {
++        self.retain_contents.store(retain, Ordering::Release);
++    }
++
++    pub fn set_use_present_queue(&self, dedicated: bool) {
++        self.use_present_queue.store(dedicated, Ordering::Release);
++    }
++
+     pub fn as_raw(&self) -> vk::SurfaceKHR {
+         self.raw
+     }
+@@ -299,16 +309,25 @@ impl Surface for NativeSurface {
+ 
+         // Own the swapchain before any fallible allocations so partial setup
+         // releases all fences/semaphores as well as the native swapchain.
++        let retain_contents = self.retain_contents.load(Ordering::Acquire);
++        let use_present_queue = self.use_present_queue.load(Ordering::Acquire);
++        let incremental_present = device
++            .shared
++            .enabled_extensions
++            .contains(&khr::incremental_present::NAME);
+         let mut swapchain = Box::new(NativeSwapchain {
+             raw, functor, device: Arc::clone(&device.shared), config: config.clone(),
+             images: Vec::new(), fence: None, acquire_semaphores: Vec::new(),
+             present_semaphores: Vec::new(), next_acquire_index: 0, next_present_time: None,
+             shared, shared_acquired: false, present_state: PresentState::default(),
+             present_fences: Vec::new(), present_pending: Vec::new(),
++            retain_contents, use_present_queue, incremental_present,
++            frame_generation: 0, image_last_presented: Vec::new(),
+         });
+         let setup = (|| -> Result<(), crate::SurfaceError> {
+             swapchain.images = unsafe { swapchain.functor.get_swapchain_images(raw) }
+                 .map_err(crate::vulkan::map_host_device_oom_err)?;
++            swapchain.image_last_presented = vec![0; swapchain.images.len()];
+             // DXGI acquisition pacing: https://github.com/gfx-rs/wgpu/issues/8310
+             if cfg!(target_os = "windows") {
+                 swapchain.fence = Some(unsafe { device.shared.raw.create_fence(
+@@ -354,6 +373,11 @@ impl Surface for NativeSurface {
+ pub(crate) struct NativeSwapchain {
+     shared: bool,
+     shared_acquired: bool,
++    retain_contents: bool,
++    use_present_queue: bool,
++    incremental_present: bool,
++    frame_generation: u64,
++    image_last_presented: Vec<u64>,
+     present_state: PresentState,
+     present_fences: Vec<vk::Fence>,
+     present_pending: Vec<bool>,
+@@ -418,6 +442,29 @@ struct PresentState {
+     error: Option<crate::SurfaceError>,
+ }
+ 
++pub(crate) fn clamp_damage_rects(
++    damage: &[wgt::SurfaceDamageRect],
++    extent: wgt::Extent3d,
++) -> Vec<vk::RectLayerKHR> {
++    let max_w = extent.width as i64;
++    let max_h = extent.height as i64;
++    let mut out = Vec::with_capacity(damage.len());
++    for rect in damage {
++        let x0 = (rect.x as i64).clamp(0, max_w);
++        let y0 = (rect.y as i64).clamp(0, max_h);
++        let x1 = (rect.x as i64 + rect.width as i64).clamp(x0, max_w);
++        let y1 = (rect.y as i64 + rect.height as i64).clamp(y0, max_h);
++        if x1 > x0 && y1 > y0 {
++            out.push(vk::RectLayerKHR {
++                offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 },
++                extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
++                layer: 0,
++            });
++        }
++    }
++    out
++}
++
+ impl PresentState {
+     fn check(&self) -> Result<(), crate::SurfaceError> {
+         self.error.clone().map_or(Ok(()), Err)
+@@ -468,6 +515,8 @@ impl Swapchain for NativeSwapchain {
+             profiling::scope!("vkDeviceWaitIdle");
+             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
+             // the presentation work is done, we are forced to wait until the device is idle.
++            let _submit = device.shared.submit_lock.lock();
++            let _present = device.shared.present_queue_lock.lock();
+             let _ = unsafe {
+                 device
+                     .shared
+@@ -639,11 +688,28 @@ impl Swapchain for NativeSwapchain {
+         }
+ 
+         let identity = self.device.texture_identity_factory.next();
++        let last_presented = self
++            .image_last_presented
++            .get(index as usize)
++            .copied()
++            .unwrap_or(0);
++        let buffer_age = if last_presented == 0 {
++            0
++        } else {
++            self.frame_generation
++                .saturating_sub(last_presented)
++                .saturating_add(1)
++                .min(u32::MAX as u64) as u32
++        };
++        let retained_initialized = self.retain_contents && !self.shared && last_presented != 0;
+ 
+         let texture = crate::vulkan::SurfaceTexture {
+             index,
++            buffer_age,
+             texture: crate::vulkan::Texture {
+-                shared_present: self.shared, shared_initialized: self.present_state.initialized,
++                shared_present: self.shared,
++                shared_initialized: self.present_state.initialized,
++                retained_initialized,
+                 raw: self.images[index as usize],
+                 drop_guard: None,
+                 memory: crate::vulkan::TextureMemory::External,
+@@ -679,6 +745,15 @@ impl Swapchain for NativeSwapchain {
+         &mut self,
+         queue: &crate::vulkan::Queue,
+         texture: crate::vulkan::SurfaceTexture,
++    ) -> Result<(), crate::SurfaceError> {
++        unsafe { self.present_with_damage(queue, texture, &[]) }
++    }
++
++    unsafe fn present_with_damage(
++        &mut self,
++        queue: &crate::vulkan::Queue,
++        texture: crate::vulkan::SurfaceTexture,
++        damage: &[wgt::SurfaceDamageRect],
+     ) -> Result<(), crate::SurfaceError> {
+         let metadata = texture
+             .metadata
+@@ -690,12 +765,6 @@ impl Swapchain for NativeSwapchain {
+ 
+         let wait_semaphores = present_semaphores.get_present_wait_semaphores();
+ 
+-        // Reset the acquire and present semaphores internal state
+-        // to be ready for the next frame.
+-        //
+-        // We do this before the actual call to present to ensure that
+-        // even if this method errors and early outs, we have reset
+-        // the state for next frame.
+         if !self.shared { acquire_semaphore.end_semaphore_usage(); }
+         present_semaphores.end_semaphore_usage();
+ 
+@@ -719,12 +788,20 @@ impl Swapchain for NativeSwapchain {
+             );
+             present_times = [present_time];
+             display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
+-            // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
+             vk_info.push_next(&mut display_timing)
+         } else {
+             vk_info
+         };
+ 
++        let clamped_damage = clamp_damage_rects(damage, self.config.extent);
++        let present_regions = [vk::PresentRegionKHR::default().rectangles(&clamped_damage)];
++        let mut regions_info = vk::PresentRegionsKHR::default().regions(&present_regions);
++        let vk_info = if self.incremental_present && !clamped_damage.is_empty() {
++            vk_info.push_next(&mut regions_info)
++        } else {
++            vk_info
++        };
++
+         let fence = self.present_fences.get(metadata.slot).copied();
+         let fences = fence.as_slice();
+         let mut present_fence_info = vk::SwapchainPresentFenceInfoEXT::default().fences(fences);
+@@ -735,15 +812,26 @@ impl Swapchain for NativeSwapchain {
+         } else { vk_info };
+         let result = {
+             profiling::scope!("vkQueuePresentKHR");
+-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }
++            if self.use_present_queue {
++                if let Some(present_queue) = queue.present_queue {
++                    let _guard = queue.device.present_queue_lock.lock();
++                    unsafe { self.functor.queue_present(present_queue, &vk_info) }
++                } else {
++                    let _guard = queue.device.submit_lock.lock();
++                    unsafe { self.functor.queue_present(queue.raw, &vk_info) }
++                }
++            } else {
++                let _guard = queue.device.submit_lock.lock();
++                unsafe { self.functor.queue_present(queue.raw, &vk_info) }
++            }
+         };
+         let pending = if self.shared { Some(&mut self.present_pending[metadata.slot]) } else { None };
+         let suboptimal = self.present_state.complete(result, pending)?;
++        self.frame_generation = self.frame_generation.saturating_add(1);
++        if let Some(slot) = self.image_last_presented.get_mut(texture.index as usize) {
++            *slot = self.frame_generation;
++        }
+         if suboptimal {
+-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
+-            // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
+-            // (i.e `VkSwapchainCreateInfoKHR::preTransform` not being equal to the current device orientation).
+-            // Native callers can opt into pre-rotation; other callers keep the identity transform.
+             #[cfg(not(target_os = "android"))]
+             log::debug!("Suboptimal present of frame {}", texture.index);
+         }
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+index 91674eaa1..fbe1f39f8 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+@@ -1,4 +1,4 @@
+-use super::PresentState;
++use super::{clamp_damage_rects, PresentState};
+ use ash::vk;
+ 
+ #[test]
+@@ -76,3 +76,18 @@ fn successful_and_suboptimal_presents_keep_the_acquisition_path_ready() {
+         assert!(state.check().is_ok());
+     }
+ }
++
++#[test]
++fn clamp_damage_rects_clips_to_extent_and_drops_empty() {
++    let extent = wgt::Extent3d { width: 200, height: 100, depth_or_array_layers: 1 };
++    let rects = [
++        wgt::SurfaceDamageRect { x: -10, y: -5, width: 30, height: 20 },
++        wgt::SurfaceDamageRect { x: 180, y: 90, width: 50, height: 50 },
++        wgt::SurfaceDamageRect { x: 250, y: 0, width: 10, height: 10 },
++        wgt::SurfaceDamageRect { x: 10, y: 10, width: 0, height: 10 },
++    ];
++    let clamped = clamp_damage_rects(&rects, extent);
++    assert_eq!(clamped.len(), 2);
++    assert_eq!((clamped[0].offset.x, clamped[0].offset.y, clamped[0].extent.width, clamped[0].extent.height, clamped[0].layer), (0, 0, 20, 15, 0));
++    assert_eq!((clamped[1].offset.x, clamped[1].offset.y, clamped[1].extent.width, clamped[1].extent.height, clamped[1].layer), (180, 90, 20, 10, 0));
++}
+diff --git a/vendor/wgpu-types/src/surface.rs b/vendor/wgpu-types/src/surface.rs
+index 94463d7d2..338519fe1 100644
+--- a/vendor/wgpu-types/src/surface.rs
++++ b/vendor/wgpu-types/src/surface.rs
+@@ -1084,3 +1084,14 @@ impl PresentationTimestamp {
+         self == Self::INVALID_TIMESTAMP
+     }
+ }
++
++#[allow(missing_docs)]
++#[repr(C)]
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++pub struct SurfaceDamageRect {
++    pub x: i32,
++    pub y: i32,
++    pub width: u32,
++    pub height: u32,
++}
+diff --git a/vendor/wgpu/src/api/queue.rs b/vendor/wgpu/src/api/queue.rs
+index 1aabd39d0..f4a7d708a 100644
+--- a/vendor/wgpu/src/api/queue.rs
++++ b/vendor/wgpu/src/api/queue.rs
+@@ -393,6 +393,26 @@ impl Queue {
+         self.inner.present(&surface_texture.detail);
+     }
+ 
++    #[allow(missing_docs)]
++    pub fn present_with_damage(
++        &self,
++        mut surface_texture: SurfaceTexture,
++        damage: &[SurfaceDamageRect],
++    ) {
++        surface_texture.presented = true;
++        match &self.inner {
++            #[cfg(wgpu_core)]
++            dispatch::DispatchQueue::Core(queue) => {
++                queue.present_with_damage(&surface_texture.detail, damage);
++            }
++            #[cfg(any(webgpu, custom))]
++            _ => {
++                let _ = damage;
++                self.inner.present(&surface_texture.detail);
++            }
++        }
++    }
++
+     /// Present when preceding artwork work has completed, retaining the image on deferral.
+     /// Native backends check the dependency while excluding concurrent queue submissions.
+     pub fn try_present(&self, mut surface_texture: SurfaceTexture) -> Result<(), SurfaceTexture> {
+diff --git a/vendor/wgpu/src/api/surface_texture.rs b/vendor/wgpu/src/api/surface_texture.rs
+index acb838677..3866e82c4 100644
+--- a/vendor/wgpu/src/api/surface_texture.rs
++++ b/vendor/wgpu/src/api/surface_texture.rs
+@@ -19,6 +19,26 @@ static_assertions::assert_impl_all!(SurfaceTexture: Send, Sync);
+ crate::cmp::impl_eq_ord_hash_proxy!(SurfaceTexture => .texture.inner);
+ 
+ impl SurfaceTexture {
++    #[allow(missing_docs)]
++    pub fn buffer_age(&self) -> u32 {
++        match &self.detail {
++            #[cfg(wgpu_core)]
++            dispatch::DispatchSurfaceOutputDetail::Core(detail) => detail.buffer_age,
++            #[cfg(any(webgpu, custom))]
++            _ => 0,
++        }
++    }
++
++    #[allow(missing_docs)]
++    pub fn image_index(&self) -> u32 {
++        match &self.detail {
++            #[cfg(wgpu_core)]
++            dispatch::DispatchSurfaceOutputDetail::Core(detail) => detail.image_index,
++            #[cfg(any(webgpu, custom))]
++            _ => 0,
++        }
++    }
++
+     #[cfg(custom)]
+     /// Returns custom implementation of SurfaceTexture (if custom backend and is internally T)
+     pub fn as_custom<T: crate::custom::SurfaceOutputDetailInterface>(&self) -> Option<&T> {
+diff --git a/vendor/wgpu/src/backend/wgpu_core.rs b/vendor/wgpu/src/backend/wgpu_core.rs
+index 572bd189b..013ca3bda 100644
+--- a/vendor/wgpu/src/backend/wgpu_core.rs
++++ b/vendor/wgpu/src/backend/wgpu_core.rs
+@@ -621,6 +621,8 @@ pub struct CoreSurfaceOutputDetail {
+     context: ContextWgpuCore,
+     surface_id: wgc::id::SurfaceId,
+     error_sink: ErrorSink,
++    pub(crate) buffer_age: u32,
++    pub(crate) image_index: u32,
+ }
+ 
+ type ErrorSink = Arc<Mutex<ErrorSinkRaw>>;
+@@ -1988,6 +1990,28 @@ impl CoreQueue {
+             }
+         }
+     }
++
++    pub(crate) fn present_with_damage(
++        &self,
++        detail: &dispatch::DispatchSurfaceOutputDetail,
++        damage: &[wgt::SurfaceDamageRect],
++    ) {
++        let detail = detail.as_core();
++        match self
++            .context
++            .0
++            .surface_present_with_damage(detail.surface_id, damage)
++        {
++            Ok(_status) => (),
++            Err(err) => {
++                self.context.handle_error_nolabel(
++                    &self.error_sink,
++                    err,
++                    "Queue::present_with_damage",
++                );
++            }
++        }
++    }
+ }
+ 
+ impl dispatch::QueueInterface for CoreQueue {
+@@ -4023,18 +4047,21 @@ impl dispatch::SurfaceInterface for CoreSurface {
+             Arc::new(Mutex::new(ErrorSinkRaw::new()))
+         };
+ 
+-        let output_detail = CoreSurfaceOutputDetail {
+-            context: self.context.clone(),
+-            surface_id: self.id,
+-            error_sink: error_sink.clone(),
+-        }
+-        .into();
+-
+         match self.context.0.surface_get_current_texture(self.id, None) {
+             Ok(wgc::present::SurfaceOutput {
+                 status,
+                 texture: texture_id,
++                buffer_age,
++                image_index,
+             }) => {
++                let output_detail = CoreSurfaceOutputDetail {
++                    context: self.context.clone(),
++                    surface_id: self.id,
++                    error_sink: error_sink.clone(),
++                    buffer_age,
++                    image_index,
++                }
++                .into();
+                 let data = texture_id
+                     .map(|id| CoreTexture {
+                         context: self.context.clone(),
+@@ -4046,6 +4073,14 @@ impl dispatch::SurfaceInterface for CoreSurface {
+                 (data, status, output_detail)
+             }
+             Err(err) => {
++                let output_detail = CoreSurfaceOutputDetail {
++                    context: self.context.clone(),
++                    surface_id: self.id,
++                    error_sink: error_sink.clone(),
++                    buffer_age: 0,
++                    image_index: 0,
++                }
++                .into();
+                 let error_sink = self.error_sink.lock();
+                 match error_sink.as_ref() {
+                     Some(error_sink) => {
+diff --git a/vendor/wgpu/src/lib.rs b/vendor/wgpu/src/lib.rs
+index d0df7ef65..9cddb4198 100644
+--- a/vendor/wgpu/src/lib.rs
++++ b/vendor/wgpu/src/lib.rs
+@@ -294,6 +294,7 @@ pub use wgt::{
+     RequestAdapterError, SamplerBindingType, SamplerBorderColor, ShaderLocation, ShaderModel,
+     ShaderRuntimeChecks, ShaderStages, StencilFaceState, StencilOperation, StencilState,
+     StorageTextureAccess, SurfaceCapabilities, SurfaceColorSpace, SurfaceColorSpaces,
++    SurfaceDamageRect,
+     SurfaceFormatCapabilities, SurfaceStatus, TexelCopyBufferLayout, TextureAspect, TextureChannel,
+     TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures,
+     TextureSampleType, TextureTransition, TextureUsages, TextureUses, TextureViewDimension, Trace,

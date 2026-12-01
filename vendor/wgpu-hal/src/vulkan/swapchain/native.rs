@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
@@ -24,8 +24,8 @@ pub(crate) struct NativeSurface {
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
     pre_transform: AtomicU32,
-    /// Built from the window's `HWND` (Windows only) to answer the display-HDR
-    /// query; `None` for non-Win32 surfaces.
+    retain_contents: AtomicBool,
+    use_present_queue: AtomicBool,
     #[cfg(windows)]
     hdr_source: Option<crate::auxil::dxgi::hdr::DxgiHdrSource>,
 }
@@ -44,9 +44,19 @@ impl NativeSurface {
             functor,
             instance: Arc::clone(&instance.shared),
             pre_transform: AtomicU32::new(vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw()),
+            retain_contents: AtomicBool::new(false),
+            use_present_queue: AtomicBool::new(false),
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
         }
+    }
+
+    pub fn set_retain_contents(&self, retain: bool) {
+        self.retain_contents.store(retain, Ordering::Release);
+    }
+
+    pub fn set_use_present_queue(&self, dedicated: bool) {
+        self.use_present_queue.store(dedicated, Ordering::Release);
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
@@ -299,16 +309,25 @@ impl Surface for NativeSurface {
 
         // Own the swapchain before any fallible allocations so partial setup
         // releases all fences/semaphores as well as the native swapchain.
+        let retain_contents = self.retain_contents.load(Ordering::Acquire);
+        let use_present_queue = self.use_present_queue.load(Ordering::Acquire);
+        let incremental_present = device
+            .shared
+            .enabled_extensions
+            .contains(&khr::incremental_present::NAME);
         let mut swapchain = Box::new(NativeSwapchain {
             raw, functor, device: Arc::clone(&device.shared), config: config.clone(),
             images: Vec::new(), fence: None, acquire_semaphores: Vec::new(),
             present_semaphores: Vec::new(), next_acquire_index: 0, next_present_time: None,
             shared, shared_acquired: false, present_state: PresentState::default(),
             present_fences: Vec::new(), present_pending: Vec::new(),
+            retain_contents, use_present_queue, incremental_present,
+            frame_generation: 0, image_last_presented: Vec::new(),
         });
         let setup = (|| -> Result<(), crate::SurfaceError> {
             swapchain.images = unsafe { swapchain.functor.get_swapchain_images(raw) }
                 .map_err(crate::vulkan::map_host_device_oom_err)?;
+            swapchain.image_last_presented = vec![0; swapchain.images.len()];
             // DXGI acquisition pacing: https://github.com/gfx-rs/wgpu/issues/8310
             if cfg!(target_os = "windows") {
                 swapchain.fence = Some(unsafe { device.shared.raw.create_fence(
@@ -354,6 +373,11 @@ impl Surface for NativeSurface {
 pub(crate) struct NativeSwapchain {
     shared: bool,
     shared_acquired: bool,
+    retain_contents: bool,
+    use_present_queue: bool,
+    incremental_present: bool,
+    frame_generation: u64,
+    image_last_presented: Vec<u64>,
     present_state: PresentState,
     present_fences: Vec<vk::Fence>,
     present_pending: Vec<bool>,
@@ -418,6 +442,29 @@ struct PresentState {
     error: Option<crate::SurfaceError>,
 }
 
+pub(crate) fn clamp_damage_rects(
+    damage: &[wgt::SurfaceDamageRect],
+    extent: wgt::Extent3d,
+) -> Vec<vk::RectLayerKHR> {
+    let max_w = extent.width as i64;
+    let max_h = extent.height as i64;
+    let mut out = Vec::with_capacity(damage.len());
+    for rect in damage {
+        let x0 = (rect.x as i64).clamp(0, max_w);
+        let y0 = (rect.y as i64).clamp(0, max_h);
+        let x1 = (rect.x as i64 + rect.width as i64).clamp(x0, max_w);
+        let y1 = (rect.y as i64 + rect.height as i64).clamp(y0, max_h);
+        if x1 > x0 && y1 > y0 {
+            out.push(vk::RectLayerKHR {
+                offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 },
+                extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
+                layer: 0,
+            });
+        }
+    }
+    out
+}
+
 impl PresentState {
     fn check(&self) -> Result<(), crate::SurfaceError> {
         self.error.clone().map_or(Ok(()), Err)
@@ -468,6 +515,8 @@ impl Swapchain for NativeSwapchain {
             profiling::scope!("vkDeviceWaitIdle");
             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
             // the presentation work is done, we are forced to wait until the device is idle.
+            let _submit = device.shared.submit_lock.lock();
+            let _present = device.shared.present_queue_lock.lock();
             let _ = unsafe {
                 device
                     .shared
@@ -639,11 +688,28 @@ impl Swapchain for NativeSwapchain {
         }
 
         let identity = self.device.texture_identity_factory.next();
+        let last_presented = self
+            .image_last_presented
+            .get(index as usize)
+            .copied()
+            .unwrap_or(0);
+        let buffer_age = if last_presented == 0 {
+            0
+        } else {
+            self.frame_generation
+                .saturating_sub(last_presented)
+                .saturating_add(1)
+                .min(u32::MAX as u64) as u32
+        };
+        let retained_initialized = self.retain_contents && !self.shared && last_presented != 0;
 
         let texture = crate::vulkan::SurfaceTexture {
             index,
+            buffer_age,
             texture: crate::vulkan::Texture {
-                shared_present: self.shared, shared_initialized: self.present_state.initialized,
+                shared_present: self.shared,
+                shared_initialized: self.present_state.initialized,
+                retained_initialized,
                 raw: self.images[index as usize],
                 drop_guard: None,
                 memory: crate::vulkan::TextureMemory::External,
@@ -680,6 +746,15 @@ impl Swapchain for NativeSwapchain {
         queue: &crate::vulkan::Queue,
         texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError> {
+        unsafe { self.present_with_damage(queue, texture, &[]) }
+    }
+
+    unsafe fn present_with_damage(
+        &mut self,
+        queue: &crate::vulkan::Queue,
+        texture: crate::vulkan::SurfaceTexture,
+        damage: &[wgt::SurfaceDamageRect],
+    ) -> Result<(), crate::SurfaceError> {
         let metadata = texture
             .metadata
             .as_any()
@@ -690,12 +765,6 @@ impl Swapchain for NativeSwapchain {
 
         let wait_semaphores = present_semaphores.get_present_wait_semaphores();
 
-        // Reset the acquire and present semaphores internal state
-        // to be ready for the next frame.
-        //
-        // We do this before the actual call to present to ensure that
-        // even if this method errors and early outs, we have reset
-        // the state for next frame.
         if !self.shared { acquire_semaphore.end_semaphore_usage(); }
         present_semaphores.end_semaphore_usage();
 
@@ -719,8 +788,16 @@ impl Swapchain for NativeSwapchain {
             );
             present_times = [present_time];
             display_timing = vk::PresentTimesInfoGOOGLE::default().times(&present_times);
-            // SAFETY: We know that VK_GOOGLE_display_timing is present because of the safety contract on `next_present_time`.
             vk_info.push_next(&mut display_timing)
+        } else {
+            vk_info
+        };
+
+        let clamped_damage = clamp_damage_rects(damage, self.config.extent);
+        let present_regions = [vk::PresentRegionKHR::default().rectangles(&clamped_damage)];
+        let mut regions_info = vk::PresentRegionsKHR::default().regions(&present_regions);
+        let vk_info = if self.incremental_present && !clamped_damage.is_empty() {
+            vk_info.push_next(&mut regions_info)
         } else {
             vk_info
         };
@@ -735,15 +812,26 @@ impl Swapchain for NativeSwapchain {
         } else { vk_info };
         let result = {
             profiling::scope!("vkQueuePresentKHR");
-            unsafe { self.functor.queue_present(queue.raw, &vk_info) }
+            if self.use_present_queue {
+                if let Some(present_queue) = queue.present_queue {
+                    let _guard = queue.device.present_queue_lock.lock();
+                    unsafe { self.functor.queue_present(present_queue, &vk_info) }
+                } else {
+                    let _guard = queue.device.submit_lock.lock();
+                    unsafe { self.functor.queue_present(queue.raw, &vk_info) }
+                }
+            } else {
+                let _guard = queue.device.submit_lock.lock();
+                unsafe { self.functor.queue_present(queue.raw, &vk_info) }
+            }
         };
         let pending = if self.shared { Some(&mut self.present_pending[metadata.slot]) } else { None };
         let suboptimal = self.present_state.complete(result, pending)?;
+        self.frame_generation = self.frame_generation.saturating_add(1);
+        if let Some(slot) = self.image_last_presented.get_mut(texture.index as usize) {
+            *slot = self.frame_generation;
+        }
         if suboptimal {
-            // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
-            // On Android 10+, libvulkan's `vkQueuePresentKHR` implementation returns `VK_SUBOPTIMAL_KHR` if not doing pre-rotation
-            // (i.e `VkSwapchainCreateInfoKHR::preTransform` not being equal to the current device orientation).
-            // Native callers can opt into pre-rotation; other callers keep the identity transform.
             #[cfg(not(target_os = "android"))]
             log::debug!("Suboptimal present of frame {}", texture.index);
         }

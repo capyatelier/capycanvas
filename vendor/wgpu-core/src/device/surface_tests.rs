@@ -315,6 +315,8 @@ struct PresentationProbe {
     before_submit: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     presents: core::sync::atomic::AtomicUsize,
     discards: core::sync::atomic::AtomicUsize,
+    damage: std::sync::Mutex<Vec<wgt::SurfaceDamageRect>>,
+    expect_unlocked_present: AtomicBool,
     device: std::sync::Mutex<Option<alloc::sync::Weak<Device>>>,
 }
 
@@ -454,12 +456,34 @@ impl hal::DynQueue for PresentationQueue {
     }
     unsafe fn present(&self, _: &dyn hal::DynSurface, _: Box<dyn hal::DynSurfaceTexture>) -> Result<(), hal::SurfaceError> {
         let device = self.probe.device.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
-        let admitted = std::thread::spawn(move || device.command_indices.try_write().is_some()).join().unwrap();
-        assert!(!admitted, "background submission entered during HAL present");
+        let expect_unlocked = self.probe.expect_unlocked_present.load(Ordering::Acquire);
+        let admitted = std::thread::spawn(move || {
+            let indices_ok = device.command_indices.try_write().is_some();
+            if expect_unlocked {
+                let _snatch = device.snatchable_lock.read();
+            }
+            indices_ok
+        })
+        .join()
+        .unwrap();
+        if expect_unlocked {
+            assert!(admitted, "command_indices held during unlocked HAL present");
+        } else {
+            assert!(!admitted, "background submission entered during deferred HAL present");
+        }
         self.probe.presents.fetch_add(1, Ordering::AcqRel);
         if self.probe.fail_present.swap(false, Ordering::AcqRel) {
             Err(hal::SurfaceError::Device(hal::DeviceError::Lost))
         } else { Ok(()) }
+    }
+    unsafe fn present_with_damage(
+        &self,
+        surface: &dyn hal::DynSurface,
+        texture: Box<dyn hal::DynSurfaceTexture>,
+        damage: &[wgt::SurfaceDamageRect],
+    ) -> Result<(), hal::SurfaceError> {
+        *self.probe.damage.lock().unwrap() = damage.to_vec();
+        unsafe { self.present(surface, texture) }
     }
     unsafe fn get_timestamp_period(&self) -> f32 { unsafe { self.inner.get_timestamp_period() } }
     unsafe fn wait_for_idle(&self) -> Result<(), hal::DeviceError> { unsafe { self.inner.wait_for_idle() } }
@@ -900,4 +924,19 @@ fn a_level_a_pass_writes_then_samples_is_submitted_writable_after_an_earlier_cop
     let entering = submitted.set_from_tracker_and_drain_transitions(&encoder, &guard)
         .filter(|barrier| barrier.range.base_mip_level == 1).map(|barrier| barrier.usage.to).collect::<Vec<_>>();
     assert_eq!(entering, [wgt::TextureUses::STORAGE_WRITE_ONLY], "the pass's first access to the level is a storage write");
+}
+
+#[test]
+fn present_with_damage_forwards_rects_and_releases_device_locks() {
+    let f = PresentationFixture::new();
+    f.probe.expect_unlocked_present.store(true, Ordering::Release);
+    let rects = [
+        wgt::SurfaceDamageRect { x: 16, y: 32, width: 128, height: 64 },
+        wgt::SurfaceDamageRect { x: 256, y: 0, width: 64, height: 64 },
+    ];
+    let status = f.queue.present_with_damage(&f.surface, &rects).unwrap();
+    assert!(matches!(status, wgt::SurfaceStatus::Good));
+    assert_eq!(f.probe.presents.load(Ordering::Acquire), 1);
+    assert_eq!(*f.probe.damage.lock().unwrap(), rects);
+    assert!(f.surface.presentation.lock().as_ref().unwrap().acquired_texture.is_none());
 }

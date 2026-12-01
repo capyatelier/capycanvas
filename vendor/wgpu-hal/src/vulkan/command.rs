@@ -392,8 +392,21 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 && bar.usage.from.contains(wgt::TextureUses::UNINITIALIZED) {
                 wgt::TextureUses::COLOR_TARGET
             } else { bar.usage.from };
-            let (src_stage, src_access) = conv::map_texture_usage_to_barrier(prior_usage);
-            let src_layout = if bar.texture.shared_present && !prior_usage.contains(wgt::TextureUses::UNINITIALIZED) { vk::ImageLayout::SHARED_PRESENT_KHR } else { conv::derive_image_layout(prior_usage, bar.texture.format) };
+            let retained_present = bar.texture.retained_initialized
+                && !bar.texture.shared_present
+                && bar.usage.from.contains(wgt::TextureUses::UNINITIALIZED);
+            let (src_stage, src_access) = if retained_present {
+                (vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags::empty())
+            } else {
+                conv::map_texture_usage_to_barrier(prior_usage)
+            };
+            let src_layout = if bar.texture.shared_present && !prior_usage.contains(wgt::TextureUses::UNINITIALIZED) {
+                vk::ImageLayout::SHARED_PRESENT_KHR
+            } else if retained_present {
+                vk::ImageLayout::PRESENT_SRC_KHR
+            } else {
+                conv::derive_image_layout(prior_usage, bar.texture.format)
+            };
             src_stages |= src_stage;
             let (dst_stage, dst_access) = conv::map_texture_usage_to_barrier(bar.usage.to);
             let dst_layout = if bar.texture.shared_present { vk::ImageLayout::SHARED_PRESENT_KHR } else { conv::derive_image_layout(bar.usage.to, bar.texture.format) };
@@ -982,16 +995,38 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 height: desc.extent.height,
             },
         };
-        let render_area = desc.color_attachments.first().and_then(Option::as_ref)
-            .and_then(|a| *a.target.view.retained_render_area.lock()).filter(|area| {
-            desc.depth_stencil_attachment.is_none() && desc.color_attachments.len() == 1
-                && desc.color_attachments[0].as_ref().is_some_and(|a| a.target.view.shared_present
-                    && a.ops.contains(crate::AttachmentOps::LOAD))
-                && area.offset.x >= 0 && area.offset.y >= 0
-                && area.extent.width > 0 && area.extent.height > 0
-                && area.offset.x as u64 + area.extent.width as u64 <= desc.extent.width as u64
-                && area.offset.y as u64 + area.extent.height as u64 <= desc.extent.height as u64
-        }).unwrap_or(render_area);
+        let render_area = desc
+            .color_attachments
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|a| {
+                let mut guard = a.target.view.retained_render_area.lock();
+                match *guard {
+                    Some((area, true)) => {
+                        *guard = None;
+                        Some((area, true))
+                    }
+                    Some((area, false)) => Some((area, false)),
+                    None => None,
+                }
+            })
+            .filter(|&(area, one_shot)| {
+                desc.depth_stencil_attachment.is_none()
+                    && desc.color_attachments.len() == 1
+                    && desc.color_attachments[0].as_ref().is_some_and(|a| {
+                        one_shot
+                            || (a.target.view.shared_present
+                                && a.ops.contains(crate::AttachmentOps::LOAD))
+                    })
+                    && area.offset.x >= 0
+                    && area.offset.y >= 0
+                    && area.extent.width > 0
+                    && area.extent.height > 0
+                    && area.offset.x as u64 + area.extent.width as u64 <= desc.extent.width as u64
+                    && area.offset.y as u64 + area.extent.height as u64 <= desc.extent.height as u64
+            })
+            .map(|(area, _)| area)
+            .unwrap_or(render_area);
         let vk_viewports = [vk::Viewport {
             x: 0.0,
             y: desc.extent.height as f32,

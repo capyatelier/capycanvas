@@ -87,6 +87,15 @@ pub(super) trait Swapchain: Send + Sync + 'static {
         texture: crate::vulkan::SurfaceTexture,
     ) -> Result<(), crate::SurfaceError>;
 
+    unsafe fn present_with_damage(
+        &mut self,
+        queue: &super::Queue,
+        texture: crate::vulkan::SurfaceTexture,
+        _damage: &[wgt::SurfaceDamageRect],
+    ) -> Result<(), crate::SurfaceError> {
+        unsafe { self.present(queue, texture) }
+    }
+
     /// Allows downcasting to the concrete type.
     fn as_any(&self) -> &dyn Any;
 

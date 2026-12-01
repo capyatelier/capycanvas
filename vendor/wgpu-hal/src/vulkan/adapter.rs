@@ -2565,6 +2565,9 @@ impl super::Adapter {
             supported_extensions.push(khr::shared_presentable_image::NAME);
             supported_extensions.push(ext::swapchain_maintenance1::NAME);
         }
+        if self.phd_capabilities.supports_extension(khr::incremental_present::NAME) {
+            supported_extensions.push(khr::incremental_present::NAME);
+        }
         log::debug!("Supported extensions: {supported_extensions:?}");
         supported_extensions
     }
@@ -2955,6 +2958,8 @@ impl super::Adapter {
             family_index,
             queue_index,
             raw_queue,
+            submit_lock: Mutex::new(()),
+            present_queue_lock: Mutex::new(()),
             drop_guard,
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,
@@ -2992,6 +2997,7 @@ impl super::Adapter {
 
         let queue = super::Queue {
             raw: raw_queue,
+            present_queue: None,
             device: Arc::clone(&shared),
             family_index,
             relay_semaphores: Mutex::new(relay_semaphores),
@@ -3057,9 +3063,19 @@ impl super::Adapter {
         let mut enabled_phd_features = self.physical_device_features(&enabled_extensions, features);
 
         let family_index = 0; //TODO
+        let queue_families = unsafe {
+            self.instance
+                .raw
+                .get_physical_device_queue_family_properties(self.raw)
+        };
+        let has_present_queue = callback.is_none()
+            && queue_families
+                .get(family_index as usize)
+                .is_some_and(|props| props.queue_count >= 2);
+        let priorities: &[f32] = if has_present_queue { &[1.0, 1.0] } else { &[1.0] };
         let family_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family_index)
-            .queue_priorities(&[1.0]);
+            .queue_priorities(priorities);
         let mut family_infos = Vec::from([family_info]);
 
         let mut pre_info = vk::DeviceCreateInfo::default();
@@ -3106,7 +3122,7 @@ impl super::Adapter {
             }
         }
 
-        unsafe {
+        let mut open = unsafe {
             self.device_from_raw(
                 raw_device,
                 None,
@@ -3117,7 +3133,17 @@ impl super::Adapter {
                 family_info.queue_family_index,
                 0,
             )
+        }?;
+        if has_present_queue {
+            let present_queue = unsafe {
+                open.device
+                    .shared
+                    .raw
+                    .get_device_queue(family_info.queue_family_index, 1)
+            };
+            open.queue.present_queue = Some(present_queue);
         }
+        Ok(open)
     }
 }
 

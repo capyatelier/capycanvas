@@ -308,7 +308,7 @@ impl super::Device {
         }
 
         super::Texture {
-            shared_present: false, shared_initialized: false,
+            shared_present: false, shared_initialized: false, retained_initialized: false,
             raw: vk_image,
             drop_guard,
             memory,
