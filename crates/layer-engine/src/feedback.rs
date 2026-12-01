@@ -510,18 +510,7 @@ impl PredictionState {
         if stopped_or_turned(real, transform) {
             return Some(TipEstimate::new(latest, TipSource::Real));
         }
-        let mut estimate = platform_tip(real, platform, limited, transform, config)?;
-        if let Some(distance) = motion_fit::braking_distance(
-            real,
-            transform,
-            config.timestamp_resolution_micros,
-            estimate
-                .point
-                .elapsed_micros
-                .saturating_sub(latest.elapsed_micros),
-        ) {
-            estimate.point = clamp_prediction(latest, estimate.point, transform, distance);
-        }
+        let estimate = platform_tip(real, platform, limited, transform, config)?;
         if surface_distance(latest.position, estimate.point.position, transform) == 0.0 {
             return Some(TipEstimate::new(latest, TipSource::Real));
         }
@@ -618,17 +607,21 @@ fn platform_tip(
         .iter()
         .position(|point| point.elapsed_micros > latest.elapsed_micros)
         .unwrap_or(platform.len());
+    let motion = motion_fit::MotionFit::fit(
+        real,
+        document_to_surface,
+        config.timestamp_resolution_micros,
+    );
+    let reached = sample_at_time(latest, &platform[first..], target_time);
     let point = clamp_prediction(
         latest,
-        continue_motion(
-            real,
-            sample_at_time(latest, &platform[first..], target_time),
-            target_time,
-            document_to_surface,
-            config.timestamp_resolution_micros,
-        ),
+        motion.as_ref().map_or(reached, |motion| {
+            continue_motion(motion, latest, reached, target_time)
+        }),
         document_to_surface,
-        PREDICTION_DISTANCE_PX,
+        motion.as_ref().map_or(PREDICTION_DISTANCE_PX, |motion| {
+            motion.display_distance_budget(0)
+        }),
     );
     Some(TipEstimate::new(point, TipSource::Platform))
 }
@@ -653,22 +646,14 @@ fn sample_at_time(anchor: StrokePoint, predicted: &[StrokePoint], target: u32) -
 }
 
 fn continue_motion(
-    real: &[StrokePoint],
+    motion: &motion_fit::MotionFit,
+    latest: StrokePoint,
     from: StrokePoint,
     target: u32,
-    document_to_surface: [f32; 6],
-    timestamp_resolution: u32,
 ) -> StrokePoint {
-    let Some(latest) = real.last() else {
-        return from;
-    };
     if target <= from.elapsed_micros {
         return from;
     }
-    let Some(motion) = motion_fit::MotionFit::fit(real, document_to_surface, timestamp_resolution)
-    else {
-        return from;
-    };
     let start = from.elapsed_micros.saturating_sub(latest.elapsed_micros);
     let end = motion.motion_horizon(
         motion.confidence_horizon(target.saturating_sub(latest.elapsed_micros)),

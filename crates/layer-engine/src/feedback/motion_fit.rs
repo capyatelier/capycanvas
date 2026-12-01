@@ -197,7 +197,7 @@ pub(super) fn reconstruct_times(samples: &mut [Sample], quantum: u32) {
     }
 }
 
-fn measurement_variance(samples: &[Sample], timestamp_resolution: u32, median: bool) -> f64 {
+fn measurement_variance(samples: &[Sample], timestamp_resolution: u32) -> f64 {
     let mut errors = [0.; MAX_SAMPLES];
     let mut n = 0;
     for window in samples.windows(5) {
@@ -244,12 +244,6 @@ fn measurement_variance(samples: &[Sample], timestamp_resolution: u32, median: b
     if n < 3 {
         return INITIAL_VARIANCE + clock_variance;
     }
-    if median {
-        // Preserve the legacy three-sample braking detector's robust estimate:
-        // isolated motion changes must not inflate its local derivative bound.
-        errors[..n].sort_unstable_by(f64::total_cmp);
-        return (errors[n / 2] / (2. * std::f64::consts::LN_2)).max(MIN_VARIANCE) + clock_variance;
-    }
     // Use the second moment: clock/sensor noise need not be Gaussian or
     // independent in x/y. A chi-square median can severely underestimate
     // correlated/quantized noise and force an otherwise good long fit to fail.
@@ -264,14 +258,10 @@ fn measurement_variance(samples: &[Sample], timestamp_resolution: u32, median: b
 // Overlapping residuals and non-Gaussian sensor noise make this a conservative
 // engineering reference, not a calibrated .999 coverage guarantee.
 fn tracking_variance(samples: &[Sample], timestamp_resolution: u32) -> f64 {
-    let mut variance = measurement_variance(samples, timestamp_resolution, false);
+    let mut variance = measurement_variance(samples, timestamp_resolution);
     let mut count = samples.len() / 2;
     while count >= 8 {
-        let local = measurement_variance(
-            &samples[samples.len() - count..],
-            timestamp_resolution,
-            false,
-        );
+        let local = measurement_variance(&samples[samples.len() - count..], timestamp_resolution);
         let degrees = 2. * (count - 4) as f64;
         let lower = (1. - 2. / (9. * degrees) - 3.09 * (2. / (9. * degrees)).sqrt()).powi(3);
         if lower > 0. {
@@ -280,52 +270,6 @@ fn tracking_variance(samples: &[Sample], timestamp_resolution: u32) -> f64 {
         count /= 2;
     }
     variance
-}
-
-/// Local stopping envelope for existing predictors. Chord velocities live at
-/// interval midpoints; extrapolate speed to the newest observation before
-/// integrating deceleration. Only statistically resolved braking sets a bound.
-pub(super) fn braking_distance(
-    real: &[StrokePoint],
-    transform: [f32; 6],
-    timestamp_resolution: u32,
-    horizon: u32,
-) -> Option<f32> {
-    let (samples, n) = observations(real, transform)?;
-    if n < 3 {
-        return None;
-    }
-    let [a, b, c] = samples[n - 3..n].try_into().ok()?;
-    let dt1 = f64::from(b.time - a.time) / 1000.;
-    let dt2 = f64::from(c.time - b.time) / 1000.;
-    let u = [b.position[0] - a.position[0], b.position[1] - a.position[1]];
-    let v = [c.position[0] - b.position[0], c.position[1] - b.position[1]];
-    let mid = (dt1 + dt2) * 0.5;
-    let turn = (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]) / mid;
-    let speed = |delta: Vector, dt: f64| {
-        let angle = turn * dt * 0.5;
-        let correction = if angle.abs() < 1e-6 {
-            1.
-        } else {
-            angle / angle.sin()
-        };
-        delta[0].hypot(delta[1]) / dt * correction
-    };
-    let before = speed(u, dt1);
-    let current = speed(v, dt2);
-    let acceleration = (current - before) / mid;
-    let variance = measurement_variance(&samples[..n], timestamp_resolution, true);
-    let sigma =
-        (2. * variance * (1. / dt1.powi(2) + 1. / dt2.powi(2) + 1. / (dt1 * dt2))).sqrt() / mid;
-    if acceleration + 2. * sigma >= 0. {
-        return None;
-    }
-    let velocity = (current + acceleration * dt2 * 0.5).max(0.);
-    let duration = (f64::from(horizon) / 1000.).min(velocity / -acceleration);
-    Some(
-        (velocity * duration + 0.5 * acceleration * duration * duration + 2. * variance.sqrt())
-            as f32,
-    )
 }
 
 fn equations(samples: &[Sample], p: [f64; 6], span: f64) -> (f64, Matrix, [f64; 6]) {

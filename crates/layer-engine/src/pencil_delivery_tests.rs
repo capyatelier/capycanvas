@@ -196,3 +196,14 @@ fn pencil_events_without_predictions_keep_the_platform_tip() {
     };
     assert_eq!(pencil_tip_retractions(delivery), 0);
 }
+
+#[test]
+fn pencil_sensor_noise_keeps_the_platform_tip() {
+    let delivery = PencilDelivery {
+        platform: true,
+        sensor_noise_px: 0.2,
+        late_delivery: 0.15,
+        missing_prediction: 0.08,
+    };
+    assert_eq!(pencil_tip_retractions(delivery), 0);
+}
