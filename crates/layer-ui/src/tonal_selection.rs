@@ -185,7 +185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active = self.tonal_tools.draft.take().is_some();
         self.tonal_tools.probe = None;
         if active {
-            self.region_tools.cancel();
+            self.abandon_region();
             self.tonal_tools.changed = true;
         }
         active

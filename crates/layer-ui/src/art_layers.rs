@@ -1956,7 +1956,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_ruler_gesture();
         let selection = self.selection_tools.cancel();
         let region = self.region_tools.cancellable();
-        self.region_tools.cancel();
+        self.abandon_region();
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {

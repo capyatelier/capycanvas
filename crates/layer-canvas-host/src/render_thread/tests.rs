@@ -2126,3 +2126,53 @@ fn thumbnail_idle_demand_yields_to_pending_frames_and_advances_on_progress() {
     assert_eq!(base(false, false, false, past).demand(), FrameDemand::Wait);
     assert_eq!(base(false, false, false, future).demand(), FrameDemand::WaitUntil(future));
 }
+
+#[test]
+fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() {
+    let mut harness = QuietWorker::start([64, 64], false);
+    let make_request = |request_id: u64, position: [u32; 2]| {
+        layer_render::RegionTask::Mask(layer_render::RegionRequest {
+            fill_areas: None,
+            colour_mode: Default::default(),
+            fill: None,
+            reference_count: None,
+            paper: None,
+            enclosure: None,
+            request_id,
+            contiguous: true,
+            selection: None,
+            source: layer_render::RegionSource::Scene {
+                snapshot: harness.document.snapshot(),
+                scope: layer_core::SceneScope::Raw(harness.target),
+            },
+            position,
+            tolerance: 0.1,
+            refinement: Default::default(),
+            limit: None,
+        })
+    };
+    let stale_generation = harness.worker.region_generation;
+    assert!(harness.worker.request_region(make_request(1, [8, 8])).unwrap());
+    harness.worker.cancel_region();
+    harness
+        .worker
+        .send(Command::Region(stale_generation, make_request(1, [8, 8])))
+        .unwrap();
+    assert!(harness.worker.request_region(make_request(2, [16, 16])).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut result = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(reply) = harness.worker.take_region() {
+            result = Some(reply);
+            break;
+        }
+        if harness.worker.next_frame() == FrameDemand::Work && harness.worker.can_submit() {
+            harness.submit_doc(&[], false);
+            continue;
+        }
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(50));
+    }
+    harness.stop();
+    let output = result.expect("replacement region reply arrived").expect("replacement region succeeded");
+    assert_eq!(output.request_id(), 2);
+}

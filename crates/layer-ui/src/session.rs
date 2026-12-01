@@ -4099,7 +4099,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::SetBrushSize {value} if matches!(self.layer_interaction.tool,LayerCanvasTool::PaintUnfilled {..}) => {
-                self.region_tools.edit("unfilled_size",value,&self.state.localization)?;self.refresh_tools();(BRUSH,true)
+                self.edit_region_setting("unfilled_size", value)?;self.refresh_tools();(BRUSH,true)
             }
             UiAction::SetBrushSize { value } if self.selection_brush_active() => {
                 self.selection_tools.options.brush.edit("selection_brush_size",value, &self.state.localization)?;
@@ -4305,7 +4305,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
                     && id != "opacity" && !id.starts_with("selection_")
                 {
-                    self.region_tools.edit(&id, value, &self.state.localization)?;
+                    self.edit_region_setting(&id, value)?;
                     self.refresh_tools();
                     return Ok(self.changed(BRUSH, false));
                 }
@@ -4316,7 +4316,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if id.starts_with("selection_") {
                     self.selection_tools.options.edit(&id, value, &self.state.localization)?;
-                    self.region_tools.cancel();
+                    self.abandon_region();
                     if self.tonal_active() {self.queue_tonal(None)?;}
                     self.refresh_tools();
                     return Ok(self.changed(BRUSH, true));
@@ -4642,8 +4642,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 changed |= BRUSH | COMMANDS | CUSTOMIZATION | COLOR_PREVIEW;
             }
             if !self.tonal_active() {
-                if revision==self.engine.document().revision && tool_before==(self.state.brush.tool,self.layer_interaction.tool) {self.region_tools.reconfigure();}
-                else{self.region_tools.cancel();}
+                if revision==self.engine.document().revision && tool_before==(self.state.brush.tool,self.layer_interaction.tool) {self.reconfigure_region();}
+                else{self.abandon_region();}
             } else if tool_before.1 != self.layer_interaction.tool
                 || self.tonal_tools.draft.as_ref().is_some_and(|d| d.revision != self.engine.document().revision
                 || d.target != self.selection_masks.target().unwrap_or(layer_core::SelectionTarget::Current)) {
@@ -5975,7 +5975,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::SelectionNew | CommandId::SelectionAdd | CommandId::SelectionSubtract | CommandId::SelectionIntersect
             | CommandId::SelectionAntialias | CommandId::SelectionConstrainAngles => {
-                self.region_tools.cancel();
+                self.abandon_region();
                 if self.selection_brush_active() {
                     match command {
                         CommandId::SelectionAdd => self.selection_tools.options.brush.subtract = false,
@@ -6030,7 +6030,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((BRUSH | COMMANDS, false))
             }
             CommandId::CloseGapsAuto | CommandId::CloseGapsOff | CommandId::EdgesLineMiddle | CommandId::EdgesExact | CommandId::EdgesGrowShrink => {
-                self.region_tools.cancel();
+                self.abandon_region();
                 match command {
                     CommandId::CloseGapsAuto | CommandId::CloseGapsOff => {self.region_tools.refinement.close_gaps=command==CommandId::CloseGapsAuto;self.region_tools.gap_reach=None;},
                     CommandId::EdgesLineMiddle => self.region_tools.refinement.edges = layer_render::RegionEdges::LineMiddle,
@@ -6043,12 +6043,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::FillAreasTransparent | CommandId::FillAreasTransparentOrWhite | CommandId::FillAreasAnyColour => {
                 self.cancel_layer_gesture()?;
                 self.region_tools.fill_areas=match command {CommandId::FillAreasTransparent=>FillAreas::Transparent,CommandId::FillAreasTransparentOrWhite=>FillAreas::TransparentOrWhite,_=>FillAreas::AnyColour};
-                self.region_tools.cancel();self.refresh_tools();
+                self.abandon_region();self.refresh_tools();
                 Ok((BRUSH | COMMANDS,false))
             }
             CommandId::StopAtColors => {
                 self.region_tools.stop_at_colors = !self.region_tools.stop_at_colors;
-                self.region_tools.cancel(); self.refresh_tools();
+                self.abandon_region(); self.refresh_tools();
                 Ok((BRUSH | COMMANDS, false))
             }
             CommandId::FillConnected | CommandId::FillEverywhere | CommandId::SmoothRegionEdges => {
@@ -6057,7 +6057,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     self.region_tools.scope = if command == CommandId::FillConnected { FillScope::Connected } else { FillScope::Everywhere };
                 }
-                self.region_tools.cancel();
+                self.abandon_region();
                 self.refresh_tools();
                 Ok((BRUSH | COMMANDS, false))
             }
@@ -10156,6 +10156,51 @@ mod tests {
             pixels: std::sync::Arc::new(layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x44444444]).unwrap()) });
         s.frame(3, 3).unwrap();
         assert!(!s.region_tools.busy());
+    }
+
+    #[test]
+    fn switching_tools_or_re_tapping_cancels_in_flight_region_request() {
+        let mut s = session(Platform::Gtk);
+        let target = s.engine.document().active_target().unwrap();
+        invoke(&mut s, CommandId::AutoSelect);
+        pen_at(&mut s, 10, PenPhase::Down, [48., 72.]);
+        pen_at(&mut s, 10, PenPhase::Up, [48., 72.]);
+        s.frame(1, 1).unwrap();
+        assert_eq!(s.renderer_mut().region_requests.len(), 1);
+        assert_eq!(s.renderer_mut().region_cancels, 0);
+        assert!(s.region_tools.busy());
+
+        pen_at(&mut s, 11, PenPhase::Down, [52., 80.]);
+        pen_at(&mut s, 11, PenPhase::Up, [52., 80.]);
+        s.frame(2, 2).unwrap();
+        assert_eq!(s.renderer_mut().region_cancels, 1);
+        assert_eq!(s.renderer_mut().region_requests.len(), 2);
+
+        invoke(&mut s, CommandId::Fill);
+        assert_eq!(s.renderer_mut().region_cancels, 2);
+        assert!(!s.region_tools.busy());
+
+        pen_at(&mut s, 12, PenPhase::Down, [40., 60.]);
+        pen_at(&mut s, 12, PenPhase::Up, [40., 60.]);
+        s.frame(3, 3).unwrap();
+        assert_eq!(s.renderer_mut().region_requests.len(), 3);
+
+        let request_id = s.renderer_mut().region_requests[2].request_id;
+        s.renderer_mut().region_reply = Some(layer_render::RegionResult {
+            translucent_seed: false,
+            colour_on_solid: false,
+            gaps: None,
+            underfill: None,
+            tonal_sample: None,
+            placement: layer_core::Affine::IDENTITY,
+            request_id,
+            pixels: std::sync::Arc::new(
+                layer_core::SelectionPixels::new([8, 1], [0, 0, 8, 1], vec![0x44444444]).unwrap(),
+            ),
+        });
+        s.frame(4, 4).unwrap();
+        assert!(!s.engine.document().target_operations(target).unwrap().is_empty());
+        assert!(!s.region_tools.requesting());
     }
 
     #[test]

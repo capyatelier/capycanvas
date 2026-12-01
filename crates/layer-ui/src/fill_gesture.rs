@@ -131,16 +131,16 @@ impl<R:CanvasRenderer> UiSession<R> {
         if event.phase!=PenPhase::Down && self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.device!=event.device_id){return true;}
         if matches!(event.phase,PenPhase::Move|PenPhase::Up) && self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.touch.is_some()
             && (event.surface_position.x-gesture.start.x).hypot(event.surface_position.y-gesture.start.y)>self.interaction.touch_policy.slop) {
-            self.region_tools.cancel();self.clear_fill_preview();self.layer_interaction.fill_texture=None;return true;
+            self.abandon_region();self.clear_fill_preview();self.layer_interaction.fill_texture=None;return true;
         }
         let scale=self.logical_viewport.map_or(1.,|logical|self.state.camera.viewport[0] as f32/logical[0]);
         match event.phase {
             PenPhase::Down=> {
-                self.region_tools.cancel();self.clear_fill_preview();
+                self.abandon_region();self.clear_fill_preview();
                 let point=self.state.camera.input_transform().map(event.surface_position);
                 if let Some(layer)=self.editing_vector_layer() {
                     return match self.begin_vector_fill(layer,point,event) {
-                        Ok(tap)=>!tap,Err(cause)=>{self.notify(cause);self.region_tools.cancel();self.clear_fill_preview();true},
+                        Ok(tap)=>!tap,Err(cause)=>{self.notify(cause);self.abandon_region();self.clear_fill_preview();true},
                     };
                 }
                 let previous=self.region_tools.completed.take().filter(|completed|completed.checkpoint==self.engine.checkpoint()
@@ -164,7 +164,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     let after=self.region_tools.gesture.as_ref().unwrap().before.as_ref().unwrap().1.clone();
                     let changed=layer_core::RecordChange::replace(&self.engine.document().artwork.paint,completed.before.0,Some(completed.before.1.clone()));
                     if let Err(cause)=changed.map(layer_core::Edit::Paint).map_err(str::to_string).and_then(|edit|self.engine.preview_edit(edit).map_err(error)) {
-                        self.notify(cause);self.region_tools.cancel();return true;
+                        self.notify(cause);self.abandon_region();return true;
                     }
                     let mut request=completed.request;
                     let query=request.fill.as_mut().unwrap();
@@ -185,7 +185,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     self.engine.set_fill_reveal(Some(layer_render::FillReveal {transaction,center,radius:-1.}));
                 }
                 self.request_region_at(point,None,None,None);
-                if self.region_tools.queued.is_none(){self.region_tools.cancel();self.clear_fill_preview();}
+                if self.region_tools.queued.is_none(){self.abandon_region();self.clear_fill_preview();}
             },
             PenPhase::Move=> {
                 if let Some(gesture)=&mut self.region_tools.gesture {
@@ -210,7 +210,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                 if let Err(cause)=self.commit_fill_gesture(){self.notify(cause);}
                 self.layer_interaction.fill_texture=None;
             },
-            PenPhase::Cancel=>{self.region_tools.cancel();self.clear_fill_preview();self.layer_interaction.fill_texture=None;},
+            PenPhase::Cancel=>{self.abandon_region();self.clear_fill_preview();self.layer_interaction.fill_texture=None;},
             PenPhase::Hover=>(),
         }
         true
@@ -227,7 +227,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let Some(layer)=self.editing_vector_layer() else{return Ok(false);};
         let ids=self.vector_seal_hits(layer,[f64::from(point.x),f64::from(point.y)]);if ids.is_empty(){return Ok(false);}
         let mut completed=self.region_tools.vector_completed.take().unwrap();
-        self.region_tools.cancel();self.clear_fill_preview();
+        self.abandon_region();self.clear_fill_preview();
         let excluded=completed.excluded.iter().copied().chain(ids).collect::<Vec<_>>();
         let (_,lines)=self.vector_line_sources(layer,completed.source);
         if let Some(face)=layer_core::authored::vector::vector_face(&lines,completed.point,Some(completed.reach),&excluded) {
@@ -309,7 +309,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.engine.preview_edit(restore).map_err(error)?;
         let path=vector.original.allocate_id();
         let result=self.insert_vector_fills(vector.layer,vector.faces.iter().map(|face|face.geometry.clone()).collect(),vector.style.clone(),false);
-        if let Err(cause)=result {self.region_tools.gesture=Some(gesture);self.region_tools.cancel();self.clear_fill_preview();return Err(cause);}
+        if let Err(cause)=result {self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Err(cause);}
         if let [face]=vector.faces.as_slice() {
             self.region_tools.vector_completed=Some(VectorCompleted {checkpoint:self.engine.checkpoint(),owner:gesture.owner,layer:vector.layer,source:vector.source,path,point:vector.point,
                 reach:layer_render::RegionGapMasks::STOPS[vector.active],excluded:Vec::new(),seals:face.seals.clone()});
@@ -369,7 +369,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let gesture=self.region_tools.gesture.take().unwrap();
         if self.region_tools.preview_active {self.engine.set_fill_preview(None);self.region_tools.preview_active=false;}
         if empty && gesture.amendment.is_some() {
-            self.region_tools.gesture=Some(gesture);self.region_tools.cancel();self.clear_fill_preview();return Ok(());
+            self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Ok(());
         }
         if empty {self.finish_fill_reveal();}
         if !empty && let Some((selection,operation,color))=payload {
@@ -378,7 +378,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                 operation.coverage.target=self.engine.allocate_coverage_handle();operation.coverage.use_.source=operation.coverage.target;
                 self.engine.amend_raster_operation(target,operation,*checkpoint).map_err(error).map(|()|{self.layer_interaction.changed=true;})
             }else{self.paint_operation(Some(selection),operation,color.as_slice())})();
-            if let Err(cause)=committed {self.region_tools.gesture=Some(gesture);self.region_tools.cancel();self.clear_fill_preview();return Err(cause);}
+            if let Err(cause)=committed {self.region_tools.gesture=Some(gesture);self.abandon_region();self.clear_fill_preview();return Err(cause);}
             if let (Some(before),Some(request),Some(ready))=(gesture.before,gesture.request,gesture.ready) {
                 self.region_tools.completed=Some(Completed {checkpoint:self.engine.checkpoint(),owner:self.engine.document().owner,before,request,ready});
             }
@@ -419,7 +419,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             }
             if self.region_tools.gesture.as_ref().is_some_and(|gesture|!gesture.released && gesture.touch.is_none()
                 && (kind==PointerKind::Touch || gesture.device!=id)) {
-                self.region_tools.cancel();self.clear_fill_preview();return;
+                self.abandon_region();self.clear_fill_preview();return;
             }
         }
         if kind!=PointerKind::Touch {return;}
@@ -539,7 +539,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         }
         if self.region_tools.gesture.as_ref().is_some_and(|gesture|gesture.vector.as_ref().is_some_and(|vector|
             vector.checkpoint!=self.engine.checkpoint() || gesture.owner!=self.engine.document().owner || self.engine.document().working.occurrence!=Some(vector.layer))) {
-            self.region_tools.cancel();self.restore_fill_cancel();
+            self.abandon_region();self.restore_fill_cancel();
         }
         if let Err(cause)=self.continue_vector_fill(){self.notify(cause);}
         let slot=self.region_tools.gesture.as_ref().filter(|gesture|!gesture.released && !gesture.dragging && gesture.tool!=ToolKind::Finger).and_then(|gesture|gesture.vector.as_ref())

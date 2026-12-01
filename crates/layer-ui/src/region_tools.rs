@@ -164,7 +164,6 @@ impl RegionTools {
         if id == "edge_offset" && value.fract() != 0. {
             return Err(NumericError::WholePixels { label: label.into() }.into());
         }
-        self.reconfigure();
         match id {
             "unfilled_size" => self.unfilled_size=value,
             "tolerance" => self.tolerance = value,
@@ -174,10 +173,10 @@ impl RegionTools {
         }
         Ok(())
     }
-    pub(super) fn reconfigure(&mut self) {
-        if self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..})) {self.cancel();}
+    pub(super) fn should_reconfigure(&self) -> bool {
+        self.target.as_ref().or_else(||self.trace.as_ref().map(|job|&job.target)).is_none_or(|target|!matches!(target.tool,LayerCanvasTool::PaintUnfilled {..}))
     }
-    pub fn cancel(&mut self) {
+    fn cancel(&mut self) {
         if let Some(gesture)=self.gesture.take() {
             if let Some(vector)=gesture.vector {self.rollback=Some((vector.checkpoint,gesture.owner,gesture::Rollback::Vector(vector.layer,vector.original)));}
             else if let Some((checkpoint,source))=gesture.amendment && let Some((handle,_))=gesture.before {self.rollback=Some((checkpoint,gesture.owner,gesture::Rollback::Paint(handle,source)));}
@@ -219,11 +218,26 @@ impl RegionTools {
     }
 }
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(super) fn abandon_region(&mut self) {
+        if self.region_tools.abandon() {
+            self.engine.backend_mut().cancel_region();
+        }
+    }
+    pub(super) fn reconfigure_region(&mut self) {
+        if self.region_tools.should_reconfigure() {
+            self.abandon_region();
+        }
+    }
+    pub(super) fn edit_region_setting(&mut self, id: &str, value: f32) -> Result<(), String> {
+        self.region_tools.edit(id, value, &self.state.localization)?;
+        self.reconfigure_region();
+        Ok(())
+    }
     pub(super) fn region_pen(&mut self, event: PenEvent) {
         if self.fill_pen(event) {return;}
         match event.phase {
             PenPhase::Down => {
-                self.region_tools.cancel();
+                self.abandon_region();
                 self.layer_interaction.fill_texture = matches!(self.layer_interaction.tool, LayerCanvasTool::Region { fill: true, .. }).then(|| self.capture_fill_texture());
                 self.region_tools.contact = Some(
                     self.state
@@ -240,7 +254,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.finger.admitted_pen |= event.tool.is_pen() && (self.region_tools.target.is_some() || self.engine.checkpoint() != checkpoint);
                 self.layer_interaction.fill_texture = None;
             }
-            PenPhase::Cancel => { self.region_tools.cancel(); self.layer_interaction.fill_texture = None; },
+            PenPhase::Cancel => { self.abandon_region(); self.layer_interaction.fill_texture = None; },
             _ => (),
         }
     }
@@ -354,7 +368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn advance_vector_trace(&mut self)->Result<u32,String> {
         let Some(mut job)=self.region_tools.trace.take() else{return Ok(0);};
-        if !job.target.current(self.engine.document()) {self.region_tools.cancel();return Ok(0);}
+        if !job.target.current(self.engine.document()) {self.abandon_region();return Ok(0);}
         if let Some(trace)=&mut job.marching {
             if let Some(contours)=trace.advance(262_144) {job.contours=contours.into();job.marching=None;}
             self.region_tools.trace=Some(job);return Ok(0);
@@ -687,7 +701,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let gesture=matches!(&purpose,Purpose::Region {operation:Some(_),..}).then(||self.region_tools.gesture.take()).flatten();
         let reveal=gesture.as_ref().and(self.region_tools.reveal.take());
-        self.region_tools.cancel();
+        self.abandon_region();
         self.region_tools.gesture=gesture;self.region_tools.reveal=reveal;
         request.request_id = self.region_tools.generation;
         let doc = self.engine.document();
@@ -713,7 +727,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.queue_region(request, Purpose::Region { operation: None, color: None, basis });
     }
     pub(super) fn queue_transform_selection(&mut self) -> bool {
-        self.region_tools.cancel();
+        self.abandon_region();
         let Some(request) = self.engine.transform_selection_request(0) else {
             return false;
         };
@@ -741,7 +755,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok(result) => result,
                 Err(cause) => {
                     if target.as_ref().is_some_and(|t| matches!(t.purpose, Purpose::Transform)) { self.discard_mode_actions(); }
-                    if target.is_some() {self.region_tools.cancel();}
+                    if target.is_some() {self.abandon_region();}
                     if !R::is_memory_refusal(&cause) { return Err(error(cause)); }
                     self.raise_message_notice(MessageId::DOCUMENTS_TOO_LARGE_MEMORY);
                     return Ok(regions::COMMANDS);
@@ -792,7 +806,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             } else {
-                if !queued {self.region_tools.cancel();}
+                if !queued {self.abandon_region();}
             }
         }
         if !self.region_tools.pending

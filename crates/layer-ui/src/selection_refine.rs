@@ -384,10 +384,4 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
     }
-    /// Stop the region job in progress; no result follows.
-    fn abandon_region(&mut self) {
-        if self.region_tools.abandon() {
-            self.engine.backend_mut().cancel_region();
-        }
-    }
 }

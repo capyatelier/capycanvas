@@ -704,20 +704,18 @@ mod enclose_fill_checks {
         let first = s.renderer_mut().region_requests.last().unwrap().clone();
         enclose(&mut s);
         s.frame(2, 2).unwrap();
-        assert_eq!(s.renderer_mut().region_requests.len(), 1);
-        reply(&mut s, &first);
-        s.frame(3, 3).unwrap();
+        assert_eq!(s.renderer_mut().region_cancels, 1);
         assert!(s.engine.document().target_operations(target).unwrap().is_empty());
         assert!(!s.engine.can_undo());
         assert_eq!(s.renderer_mut().region_requests.len(), 2);
         let second = s.renderer_mut().region_requests.last().unwrap().clone();
         assert_ne!(first.request_id, second.request_id);
         reply(&mut s, &second);
-        s.frame(4, 4).unwrap();
+        s.frame(3, 3).unwrap();
         assert_eq!(s.engine.document().target_operations(target).unwrap().len(), 1);
-        s.frame(5, 5).unwrap();
+        s.frame(4, 4).unwrap();
         invoke(&mut s, CommandId::Undo);
-        s.frame(6, 6).unwrap();
+        s.frame(5, 5).unwrap();
         assert!(!s.engine.can_undo());
     }
 

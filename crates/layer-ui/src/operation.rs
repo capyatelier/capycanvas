@@ -596,7 +596,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(true);
         }
         if self.region_tools.applying_transform() {
-            self.region_tools.cancel();
+            self.abandon_region();
         }
         self.operation.nudging = None;
         let Some(transaction) = self.operation.current.take() else {
@@ -655,7 +655,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if transform != t.transform {
             if self.applying_mode() { self.discard_mode_actions(); }
-            if self.region_tools.applying_transform() { self.region_tools.cancel(); }
+            if self.region_tools.applying_transform() { self.abandon_region(); }
             if self.content_bounds.baking() { self.cancel_content_bounds(); }
         }
         let t = self.operation.current.as_mut().unwrap();

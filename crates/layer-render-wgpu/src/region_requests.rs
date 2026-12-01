@@ -134,6 +134,8 @@ impl RegionRequests {
         self.scope=None;
         self.cache_request=None;self.stop_mask=None;self.fill_seed=None;
         self.waiting = None;
+        self.compiling = None;
+        self.awaiting = None;
         self.areas = None;
         self.running = None;
         self.lease = None;
@@ -1147,6 +1149,7 @@ impl WgpuRasterizer {
         requests.pending.as_ref()?;
         let incoming=requests.rx.as_ref()?.take()?;
         let region=requests.pending.take().unwrap();
+        requests.rx=None;
         requests.readback=None;
         let result=match incoming {
             Ok((_,stale)) if stale!=0=>{

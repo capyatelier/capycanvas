@@ -2572,7 +2572,7 @@ impl Worker {
                     self.renderer.cancel_region();
                 }
                 Command::Region(generation, request) => {
-                    region_generation = generation;
+                    if generation != region_generation { continue; }
                     let result = self.renderer.request_region(request);
                     if !matches!(result, Ok(true)) {
                         reply
