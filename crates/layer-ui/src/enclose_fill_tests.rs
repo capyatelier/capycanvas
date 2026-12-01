@@ -440,7 +440,7 @@ mod enclose_fill_checks {
             assert_eq!(preparation.refinement.edges,layer_render::RegionEdges::LineMiddle);
             assert!(!preparation.enclosed);
             contact(&mut opened,PenPhase::Down,[40.,60.]);
-            assert!(!opened.renderer_mut().shader_idle.0);
+            assert!(!opened.renderer_mut().shader_idle.get().0);
             assert!(opened.renderer_mut().region_preparation.is_some());
             contact(&mut opened,PenPhase::Up,[60.,60.]);
             opened.frame(1,1).unwrap();

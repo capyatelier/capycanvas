@@ -5319,6 +5319,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn frame_demand(&self) -> FrameDemand {
         if self.window_hidden { return FrameDemand::Wait; }
+        let demand = self.frame_demand_raw();
+        self.sync_shader_idle(demand);
+        demand
+    }
+    pub(crate) fn frame_demand_raw(&self) -> FrameDemand {
+        if self.window_hidden { return FrameDemand::Wait; }
         if self.ui_animating() { return FrameDemand::Animate; }
         let engine = self.engine.frame_demand();
         engine.sooner(self.ui_work_demand())
@@ -10149,7 +10155,7 @@ mod tests {
         assert_eq!(s.renderer_mut().region_requests.len(), 1);
         assert!(s.region_tools.busy());
         assert!(s.frame_demand() != layer_render::FrameDemand::Work, "the renderer, not the tool, asks for frames while its request runs");
-        assert!(!s.renderer_mut().shader_idle.1, "speculative compiles wait while a region request sleeps");
+        assert!(!s.renderer_mut().shader_idle.get().1, "speculative compiles wait while a region request sleeps");
         let request_id = s.renderer_mut().region_requests[0].request_id;
         s.renderer_mut().region_reply = Some(layer_render::RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
             tonal_sample: None, placement: layer_core::Affine::IDENTITY, request_id,
@@ -11379,7 +11385,7 @@ mod tests {
         assert!(s.state.filter_load.pending && s.filter_previews_idle());
         assert!(!s.background_readback_idle());
         assert!(s.renderer_mut().validation.is_some());
-        assert_eq!(s.engine.backend().shader_idle, (true, false), "speculative compiles hold while the validation is pending, and its required recipes still compile");
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, false), "speculative compiles hold while the validation is pending, and its required recipes still compile");
     }
 
     #[test]
@@ -11431,7 +11437,7 @@ mod tests {
     fn shader_catalogue_yields_to_canvas_motion_without_blocking_visible_previews() {
         let mut s = session(Platform::Gtk);
         s.frame(0, 0).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, true));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
         insert_effect(&mut s, "domain_warp");
         let layer = occurrence_token(s.engine.document().working.occurrence.unwrap());
         s.dispatch(UiAction::Effect { action: EffectAction::Set {
@@ -11441,38 +11447,51 @@ mod tests {
         assert!(!s.engine.document().has_animated_effects());
         assert!(s.engine.frame_demand() != layer_render::FrameDemand::Wait);
         s.frame(2, 2).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, true));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
         s.dispatch(UiAction::Effect { action: EffectAction::Set {
             layer, key: "animate".into(), value: layer_core::EffectValue::Toggle(true),
         }}).unwrap();
         s.frame(3, 3).unwrap();
         assert!(s.engine.document().has_animated_effects() && s.engine.frame_demand() != layer_render::FrameDemand::Wait);
         assert!(s.filter_previews_idle());
-        assert_eq!(s.engine.backend().shader_idle, (true, false));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, false));
         s.dispatch(UiAction::SetLayerVisibility { id: layer, visible: false }).unwrap();
         s.frame(4, 4).unwrap();
         assert!(!s.engine.document().has_animated_effects());
         assert!(s.engine.frame_demand() != layer_render::FrameDemand::Wait);
         s.frame(5, 5).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, true));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
         s.dispatch(UiAction::SetLayerVisibility { id: layer, visible: true }).unwrap();
         s.frame(6, 6).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, false));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, false));
         s.dispatch(UiAction::Effect { action: EffectAction::Set {
             layer, key: "animate".into(), value: layer_core::EffectValue::Toggle(false),
         }}).unwrap();
         s.frame(7, 7).unwrap();
         assert!(s.engine.frame_demand() != layer_render::FrameDemand::Wait);
         s.frame(8, 8).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, true));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
         s.renderer_mut().refining = true;
         s.frame(9, 9).unwrap();
         assert!(s.filter_previews_idle() && s.engine.frame_demand() != layer_render::FrameDemand::Wait);
         assert!(s.background_readback_idle());
-        assert_eq!(s.engine.backend().shader_idle, (true, false));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, false));
         s.renderer_mut().refining = false;
         s.frame(10, 10).unwrap();
-        assert_eq!(s.engine.backend().shader_idle, (true, true));
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
+    }
+
+    #[test]
+    fn frame_demand_restores_speculative_idle_when_backend_settles() {
+        let mut s = session(Platform::Gtk);
+        s.frame(0, 0).unwrap();
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
+        s.renderer_mut().refining = true;
+        s.frame(1, 1).unwrap();
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, false));
+        s.renderer_mut().refining = false;
+        assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
+        assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
     }
 
     #[test]

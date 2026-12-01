@@ -1025,7 +1025,7 @@ pub trait CanvasRenderer {
     /// Input postpones optional shader work. Shared editor state separately
     /// holds admission during a stroke/gesture or unfinished document edit.
     fn shader_input(&mut self) {}
-    fn shader_idle(&mut self, _idle: bool, _speculative_idle: bool) {}
+    fn shader_idle(&self, _idle: bool, _speculative_idle: bool) {}
     fn preparation_key(&self, _document: &layer_core::Document) -> Option<std::sync::Arc<dyn PreparationKey>> { None }
     /// Declare optional pipeline needs for the current tool context.
     fn prepare_context(&mut self, _document: &layer_core::Document, _brush: &layer_core::BrushSnapshot, _context: PreparationContext) {}

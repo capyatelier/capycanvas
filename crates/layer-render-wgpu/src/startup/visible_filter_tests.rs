@@ -1,5 +1,4 @@
 use super::*;
-use layer_render::CanvasRenderer;
 use layer_ui::{EffectAction, FilterPreviewCache, Platform, UiAction, UiSession};
 
 fn settle_picker(session: &mut UiSession<WgpuRasterizer>) {

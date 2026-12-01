@@ -2128,6 +2128,22 @@ fn thumbnail_idle_demand_yields_to_pending_frames_and_advances_on_progress() {
 }
 
 #[test]
+fn update_pending_work_wakes_host_when_work_settles_to_idle() {
+    let report = FrameReport::default();
+    let chrome = Arc::new(ChromeStatus::new(0));
+    let wake: Arc<dyn WakeHost> = Arc::new(NoopWake);
+    let initial = chrome.wakes();
+    assert!(update_pending_work(&report, true, &wake, &chrome));
+    assert_eq!(chrome.wakes(), initial + 1);
+    assert!(!update_pending_work(&report, true, &wake, &chrome));
+    assert_eq!(chrome.wakes(), initial + 1);
+    assert!(update_pending_work(&report, false, &wake, &chrome));
+    assert_eq!(chrome.wakes(), initial + 2);
+    assert!(!update_pending_work(&report, false, &wake, &chrome));
+    assert_eq!(chrome.wakes(), initial + 2);
+}
+
+#[test]
 fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() {
     let mut harness = QuietWorker::start([64, 64], false);
     let make_request = |request_id: u64, position: [u32; 2]| {

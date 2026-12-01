@@ -26,7 +26,7 @@ impl CanvasRenderer for AttachedRenderer {
         self.0.as_deref().ok_or(GpuRasterError::AdapterUnavailable)?.preflight_image_object_affine(scene, object, affine, view)
     }
     fn shader_input(&mut self) { if let Some(gpu) = &self.0 { gpu.shader_input(); } }
-    fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { if let Some(gpu) = &self.0 { gpu.shader_idle(idle, speculative_idle); } }
+    fn shader_idle(&self, idle: bool, speculative_idle: bool) { if let Some(gpu) = &self.0 { gpu.shader_idle(idle, speculative_idle); } }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<std::sync::Arc<dyn layer_render::PreparationKey>> {
         self.0.as_deref().and_then(|gpu| gpu.preparation_key(document))
     }

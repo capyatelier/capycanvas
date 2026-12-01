@@ -253,6 +253,13 @@ fn preparation_command<T>(receiver: &mpsc::Receiver<T>, ready: bool) -> Preparat
         Err(mpsc::TryRecvError::Disconnected) => PreparationCommand::Closed,
     }
 }
+fn update_pending_work(report: &FrameReport, pending: bool, wake: &Arc<dyn WakeHost>, chrome: &Arc<ChromeStatus>) -> bool {
+    let changed = report.pending_work.swap(pending, Ordering::AcqRel) != pending;
+    if changed {
+        wake_canvas(wake, chrome);
+    }
+    changed
+}
 struct ThumbnailDemand {
     ready: bool,
     progress: bool,
@@ -1456,7 +1463,7 @@ impl CanvasRenderer for RenderWorker {
     }
     fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
-    fn shader_idle(&mut self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
+    fn shader_idle(&self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
         Some(Arc::new(layer_render_wgpu::ShaderDocument::new(document)))
     }
@@ -2937,9 +2944,7 @@ impl Worker {
             && self.renderer.settled()
             && (!self.pending_present || self.hidden);
         report.settled.store(settled, Ordering::Release);
-        if report.pending_work.swap(pending, Ordering::AcqRel) != pending && pending {
-            wake_canvas(&self.wake, &self.presented_chrome);
-        }
+        update_pending_work(report, pending, &self.wake, &self.presented_chrome);
         demand
     }
     fn release_frames(&self, count: &AtomicUsize, admitted: usize) {
