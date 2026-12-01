@@ -10,7 +10,14 @@
 
 <h1 align="center">Capy Canvas</h1>
 
-<p align="center">Linux · Android · iPad · Windows · macOS · Web</p>
+<p align="center">
+  <a href="https://capycanvas.art/download/">Linux</a> ·
+  <a href="https://play.google.com/store/apps/details?id=art.capycanvas.editor">Android</a> ·
+  <a href="https://apps.apple.com/app/id6819141246">iPhone &amp; iPad</a> ·
+  <a href="https://apps.microsoft.com/detail/9N1DDPKRFXHK">Windows</a> ·
+  <a href="https://capycanvas.art/download/">macOS</a> ·
+  <a href="https://editor.capycanvas.art/">Web</a>
+</p>
 
 <p align="center">
   <a href="https://capycanvas.art/">Website</a> ·
@@ -182,9 +189,7 @@ what you were trying to do.
 
 ## Development
 
-Capy Canvas is in development. Linux and web are the most complete versions;
-we're bringing the other ports up to the same level. Painting requires a hardware
-GPU.
+Painting requires a hardware GPU.
 
 The [download page](https://capycanvas.art/download/) lists available builds.
 To build from source, choose a platform in the
