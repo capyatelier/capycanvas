@@ -1215,7 +1215,7 @@ final class NativeOwner: @unchecked Sendable {
         lastGpuClockSample = before
     }
     /// One frame may be outstanding. Completion never means drawable presentation.
-    func frame(now: UInt64, target: UInt64, completion: @escaping @Sendable (Int?, UInt64, [UInt64]) -> Void) {
+    func frame(now: UInt64, target: UInt64, presentation: UInt64? = nil, completion: @escaping @Sendable (Int?, UInt64, [UInt64]) -> Void) {
         let observation = trace.flatMap { $0.isRecording ? $0 : nil }
         queue.async { [self] in
             var costs = [UInt64](repeating: 0, count: 5)
@@ -1258,7 +1258,7 @@ final class NativeOwner: @unchecked Sendable {
                 }
                 if wantsGpuTiming, let observation { sampleGpuClock(observation) }
                 var launchTicket: UInt64 = 0
-                let result = capy_apple_frame(nativeValue(handle), now, max(now, target), &costs, &launchTicket)
+                let result = capy_apple_frame(nativeValue(handle), now, max(now, presentation ?? target), &costs, &launchTicket)
                 let delay = result == Int32(CAPY_APPLE_FRAME_IDLE) ? nil : Int(result)
                 if launchTicket == 0 { launchFrame = nil }
                 else if launchFrame?.ticket != launchTicket {

@@ -48,11 +48,12 @@ import QuartzCore
         timer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: work)
     }
-    func tick(target: TimeInterval) {
+    func tick(target: TimeInterval, presentation: TimeInterval? = nil) {
         guard canPresent() else { pause(true); return }
         guard let native = store?.native else { return }
         let now = UInt64(CACurrentMediaTime() * 1_000_000_000)
         let targetTime = UInt64(max(0, target) * 1_000_000_000)
+        let presentationTime = UInt64(max(0, presentation ?? target) * 1_000_000_000)
         let denial: UInt64 = !active ? 1 : pending ? 2 : 0
         native.observeTick(now: now, target: targetTime, admitted: denial == 0, denial: denial)
         guard denial == 0 else { return }
@@ -60,7 +61,7 @@ import QuartzCore
         store?.bubbles.tick(CACurrentMediaTime())
         let submittedGeneration = generation
         let submittedSurface = surfaceGeneration
-        native.frame(now: now, target: targetTime) { [weak self] delay, revision, costs in
+        native.frame(now: now, target: targetTime, presentation: presentationTime) { [weak self] delay, revision, costs in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending = false
