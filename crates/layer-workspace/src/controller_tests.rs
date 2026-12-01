@@ -15,7 +15,11 @@ struct Backend {
     lose_reply: Cell<bool>,
     deliveries: RefCell<Vec<String>>,
     loads: RefCell<Vec<String>>,
+    claims: RefCell<Vec<String>>,
+    releases: RefCell<Vec<String>>,
     load_gate: RefCell<Option<async_channel::Receiver<()>>>,
+    claim_gate: RefCell<Option<async_channel::Receiver<()>>>,
+    release_gate: RefCell<Option<async_channel::Receiver<()>>>,
     editing_gate: RefCell<Option<async_channel::Receiver<()>>>,
     commit_gate: RefCell<Option<async_channel::Receiver<()>>>,
     switcher_gate: RefCell<Option<async_channel::Receiver<()>>>,
@@ -37,6 +41,20 @@ impl WorkspaceStore for Store {
         if let StoreRequest::Load { id } = &request {
             self.0.loads.borrow_mut().push(id.clone());
             let gate = self.0.load_gate.borrow_mut().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+        }
+        if let StoreRequest::Claim { id, .. } = &request {
+            self.0.claims.borrow_mut().push(id.clone());
+            let gate = self.0.claim_gate.borrow_mut().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+        }
+        if let StoreRequest::Release { id, .. } = &request {
+            self.0.releases.borrow_mut().push(id.clone());
+            let gate = self.0.release_gate.borrow_mut().take();
             if let Some(gate) = gate {
                 let _ = gate.recv().await;
             }
@@ -2839,6 +2857,76 @@ fn focus_refresh_keeps_pending_and_submitted_paths_and_saves_remote_palettes_wit
     assert_eq!(c.session.editing_state().color_library,a.host.session.editing_state().color_library);
     assert!(!c.session.editing_state().region_smooth_edges);
     }
+}
+
+#[test]
+fn spawned_release_and_queued_switch_progress_without_double_tick() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_count = wakes.clone();
+    let mut f = Fixture::with_wake(
+        Platform::Web,
+        Arc::new(move || {
+            wake_count.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    let now = f.backend.now.get();
+    let original = f.controller.view.id.clone().unwrap();
+    let photo = "builtin:workspace:photographer".to_string();
+    let painter = "builtin:workspace:painter".to_string();
+    assert_ne!(original, photo);
+    assert_ne!(original, painter);
+
+    let (send_claim, recv_claim) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(recv_claim);
+    f.backend.claims.borrow_mut().clear();
+    f.backend.releases.borrow_mut().clear();
+    wakes.store(0, Ordering::Release);
+
+    f.controller
+        .input(
+            &mut f.host.session,
+            WorkspaceInput::Switch { id: photo.clone() },
+            now,
+        )
+        .unwrap();
+    assert_eq!(f.backend.claims.borrow().as_slice(), &[photo.clone()]);
+
+    let (send_release, recv_release) = async_channel::bounded(1);
+    *f.backend.release_gate.borrow_mut() = Some(recv_release);
+    send_claim.try_send(()).unwrap();
+    assert!(wakes.load(Ordering::Acquire) > 0);
+    wakes.store(0, Ordering::Release);
+
+    f.controller.tick(&mut f.host.session, now);
+    assert_eq!(f.controller.view.id.as_deref(), Some(photo.as_str()));
+    assert_eq!(f.backend.releases.borrow().as_slice(), &[original]);
+
+    let (send_next_claim, recv_next_claim) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(recv_next_claim);
+    f.controller
+        .input(
+            &mut f.host.session,
+            WorkspaceInput::Switch { id: painter.clone() },
+            now,
+        )
+        .unwrap();
+    assert_eq!(f.backend.claims.borrow().as_slice(), &[photo.clone()]);
+
+    send_release.try_send(()).unwrap();
+    assert!(wakes.load(Ordering::Acquire) > 0);
+    wakes.store(0, Ordering::Release);
+
+    f.controller.tick(&mut f.host.session, now);
+    assert_eq!(
+        f.backend.claims.borrow().as_slice(),
+        &[photo.clone(), painter.clone()]
+    );
+
+    send_next_claim.try_send(()).unwrap();
+    assert!(wakes.load(Ordering::Acquire) > 0);
+    f.controller.tick(&mut f.host.session, now);
+    assert_eq!(f.controller.view.id.as_deref(), Some(painter.as_str()));
 }
 
 #[path = "phone_restore_command_tests.rs"]

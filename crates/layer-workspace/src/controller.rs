@@ -371,6 +371,7 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     startup: Option<Startup>,
     startup_error: Option<StoreError>,
     notice: Option<WorkspaceNotice>,
+    published_switcher: Vec<String>,
 }
 impl<S: WorkspaceStore + 'static> Drop for WorkspaceController<S> {
     fn drop(&mut self) { self.stop(); }
@@ -494,6 +495,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             startup: None,
             startup_error: None,
             notice: None,
+            published_switcher: Vec::new(),
         };
         c.view.owner = c.manager.owner.id.clone();
         c.initialize(now);
@@ -518,8 +520,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             *slot = None;
         }
     }
-    fn spawn<T>(&self, future: impl Future<Output = Result<T>> + 'static) -> Option<Task<T>> {
-        Some(Task::new(&self.wake, future))
+    fn spawn<T: 'static>(&self, future: impl Future<Output = Result<T>> + 'static) -> Option<Task<T>> {
+        Some(Task::new(&self.wake, future).started())
     }
     fn run(&mut self, future: impl Future<Output = Result<Outcome>> + 'static) {
         self.task = self.spawn(future);
@@ -531,9 +533,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.quiet = true;
     }
     fn initialize(&mut self, now: u64) {
-        self.start(Startup::Stored, now);
+        self.start(Startup::Stored, now, false);
     }
-    fn start(&mut self, stage: Startup, now: u64) {
+    fn start(&mut self, stage: Startup, now: u64, start_now: bool) {
         self.startup = Some(stage);
         self.incoming = None;
         self.incoming_renew = None;
@@ -544,7 +546,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             .cloned()
             .chain([format!("window:{}", m.owner.id)])
             .collect();
-        self.run(async move {
+        let future = async move {
             match stage {
                 Startup::Stored => {}
                 Startup::SetAside => m.set_aside_storage().await?,
@@ -575,7 +577,13 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     None => m.initialize(now).await?,
                 },
             ))
-        });
+        };
+        if start_now {
+            self.run(future);
+        } else {
+            self.task = Some(Task::new(&self.wake, future));
+            self.quiet = false;
+        }
     }
     /// Returns false once startup has finished, is closing, or has no next stage.
     fn restart(&mut self, error: StoreError, now: u64) -> bool {
@@ -587,7 +595,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             return false;
         };
         self.startup_error = Some(error);
-        self.start(next, now);
+        self.start(next, now, true);
         true
     }
     fn startup_notice(&self) -> Option<StartupNotice> {
@@ -649,7 +657,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     Err(error) => Err(error),
                 }
             })
-            .map(|task| (id, read.clone(), task.started()));
+            .map(|task| (id, read.clone(), task));
     }
     /// Observe the regions of accepted host changes, ignoring camera-only motion.
     pub fn observe_regions<R: CanvasRenderer>(
@@ -1551,7 +1559,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             return Ok(UiChange::default());
         }
         if !self.view.ready {
-            self.initialize(now);
+            self.start(Startup::Stored, now, true);
             return Ok(UiChange::default());
         }
         self.close_after_task |= self.terminating;
@@ -1683,6 +1691,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 Ok(editing) => {
                     if editing.is_some() { self.refreshed_editing = editing; }
                     self.set_switcher_error(None);
+                    self.published_switcher = self.manager.switcher_ids();
                     if edited {
                         self.view.switcher_revision = self.view.switcher_revision.wrapping_add(1);
                     }
@@ -1727,13 +1736,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     let keep_prompt = matches!(outcome, Outcome::Adopt(_) | Outcome::Editing(Some(_)) | Outcome::Install(_));
                     match outcome {
                         Outcome::Adopt(incoming) => {
-                            if self
-                                .view
-                                .switcher
-                                .iter()
-                                .map(|row| &row.id)
-                                .ne(self.manager.switcher_ids().iter())
-                            {
+                            let switcher = self.manager.switcher_ids();
+                            if self.published_switcher != switcher {
+                                self.published_switcher = switcher;
                                 self.view.switcher_revision =
                                     self.view.switcher_revision.wrapping_add(1);
                             }
