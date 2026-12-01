@@ -41,7 +41,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn begin_canvas_transition(&mut self) -> UiChange {
         self.canvas_transition = Default::default();
         self.engine.set_canvas_transition(layer_render::CanvasFade::WAITING);
+        self.engine.flush_canvas_transition();
         UiChange { revision: self.state.revision, presentation_wake: true, ..Default::default() }
+    }
+
+    pub(super) fn canvas_transition_edges_changed(&self) -> bool {
+        self.canvas_transition.drawing.showing != self.engine.showing_drawing()
+            || self.canvas_transition.navigator.showing != self.engine.showing_navigator()
     }
 
     pub(super) fn advance_canvas_transition(&mut self, now_ns: u64) -> bool {
@@ -164,6 +170,50 @@ mod tests {
             s.frame(4_000_000_000, 4_000_000_000).unwrap();
             s.frame(4_075_000_000, 4_075_000_000).unwrap();
             assert_eq!(s.renderer_mut().canvas_transition.drawing, Some(0.125));
+        }
+    }
+
+    #[test]
+    fn canvas_transition_updates_before_frame_submission() {
+        for platform in Platform::ALL {
+            let mut s = session(platform);
+            s.renderer_mut().showing_drawing = true;
+            s.frame(0, 0).unwrap();
+
+            s.renderer_mut().submitted_canvas_transition = None;
+            pen_at(&mut s, 1, PenPhase::Down, [120., 120.]);
+            s.frame(75_000_000, 75_000_000).unwrap();
+            assert_eq!(
+                s.renderer_mut().submitted_canvas_transition,
+                Some(layer_render::CanvasFade {
+                    drawing: Some(0.125),
+                    navigator: Some(1.),
+                })
+            );
+            assert_eq!(
+                s.renderer_mut().canvas_transition,
+                layer_render::CanvasFade {
+                    drawing: Some(0.125),
+                    navigator: Some(1.),
+                }
+            );
+
+            pen_at(&mut s, 2, PenPhase::Up, [120., 120.]);
+            s.frame(150_000_000, 150_000_000).unwrap();
+            assert_eq!(s.renderer_mut().canvas_transition.drawing, None);
+
+            s.renderer_mut().showing_navigator = true;
+            s.frame(200_000_000, 200_000_000).unwrap();
+            s.renderer_mut().submitted_canvas_transition = None;
+            pen_at(&mut s, 3, PenPhase::Down, [180., 180.]);
+            s.frame(275_000_000, 275_000_000).unwrap();
+            assert_eq!(
+                s.renderer_mut().submitted_canvas_transition,
+                Some(layer_render::CanvasFade {
+                    drawing: None,
+                    navigator: Some(0.125),
+                })
+            );
         }
     }
 }

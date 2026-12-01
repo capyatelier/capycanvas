@@ -1093,6 +1093,7 @@ pub trait CanvasRenderer {
     fn showing_drawing(&self) -> bool { false }
     fn showing_navigator(&self) -> bool { false }
     fn set_canvas_transition(&mut self, _fade: CanvasFade) {}
+    fn flush_canvas_transition(&mut self) {}
     /// A retouching stroke whose source was not ready while the pen was down.
     /// It must be replayed once, after contact ends. Each stroke is reported
     /// once; renderers without retouch sources report none.

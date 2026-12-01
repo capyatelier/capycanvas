@@ -372,6 +372,7 @@ struct Frame {
     transform_preview: Option<layer_render::TransformPreview>,
     fill_preview: Option<layer_render::FillPreview>,
     fill_reveal: Option<layer_render::FillReveal>,
+    canvas_transition: layer_render::CanvasFade,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
@@ -735,6 +736,8 @@ pub struct RenderWorker {
     transform_preview: Option<layer_render::TransformPreview>,
     fill_preview: Option<layer_render::FillPreview>,
     fill_reveal: Option<layer_render::FillReveal>,
+    canvas_transition: layer_render::CanvasFade,
+    canvas_transition_dirty: bool,
     moving_layer: Option<OccurrenceHandle>,
     moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
     initialized: bool,
@@ -1039,6 +1042,8 @@ impl RenderWorker {
             transform_preview: None,
             fill_preview: None,
             fill_reveal: None,
+            canvas_transition: Default::default(),
+            canvas_transition_dirty: false,
             moving_layer: None,
             moving_pixels: None,
             initialized: false,
@@ -1422,7 +1427,16 @@ impl CanvasRenderer for RenderWorker {
     fn showing_drawing(&self) -> bool { self.report.showing_drawing.load(Ordering::Acquire) }
     fn showing_navigator(&self) -> bool { self.report.showing_navigator.load(Ordering::Acquire) }
     fn set_canvas_transition(&mut self, fade: layer_render::CanvasFade) {
-        let _ = self.send(Command::CanvasTransition(fade));
+        if self.canvas_transition != fade {
+            self.canvas_transition = fade;
+            self.canvas_transition_dirty = true;
+        }
+    }
+    fn flush_canvas_transition(&mut self) {
+        if self.canvas_transition_dirty {
+            self.canvas_transition_dirty = false;
+            let _ = self.send(Command::CanvasTransition(self.canvas_transition));
+        }
     }
     fn prepare_moving_layer(&mut self, layer: Option<OccurrenceHandle>) {
         if self.moving_layer != layer && self.send(Command::MovingLayer(layer)).is_ok() {
@@ -1743,6 +1757,7 @@ impl CanvasRenderer for RenderWorker {
             transform_preview: self.transform_preview.clone(),
             fill_preview: self.fill_preview.clone(),
             fill_reveal: self.fill_reveal,
+            canvas_transition: self.canvas_transition,
             selection_overlays: self.selection_overlays.clone(),
             pending_rasters,
             memory_refusals: self.memory_refusals,
@@ -1771,6 +1786,7 @@ impl CanvasRenderer for RenderWorker {
             self.in_flight.fetch_sub(1, Ordering::Release);
             return Err(e);
         }
+        self.canvas_transition_dirty = false;
         Ok(())
     }
 }
@@ -2444,7 +2460,9 @@ impl Worker {
                 }
                 Command::CanvasTransition(alpha) => {
                     self.renderer.set_canvas_transition(alpha);
-                    self.pending_present = self.last_view.is_some();
+                    self.pending_present |= self.last_view.is_some_and(|view| {
+                        self.presenter.needs_present(&self.renderer, view, self.surround)
+                    });
                 }
                 Command::Hidden(hidden) => self.hidden = hidden,
                 Command::Stop => break,
@@ -2644,7 +2662,11 @@ impl Worker {
         report: &FrameReport,
         #[cfg(test)] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
-        if frame.withdraw_refused(report) { self.carried.0.append(&mut frame.pending_rasters.0); return Ok(true); }
+        if frame.withdraw_refused(report) {
+            self.renderer.set_canvas_transition(frame.canvas_transition);
+            self.carried.0.append(&mut frame.pending_rasters.0);
+            return Ok(true);
+        }
         if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view()); }
         if self.initial_completion.is_some() || !startup.canvas_ready
             || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
@@ -2761,6 +2783,7 @@ impl Worker {
         self.renderer.set_fill_preview(frame.fill_preview.clone());
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
+        self.renderer.set_canvas_transition(frame.canvas_transition);
         match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
             std::task::Poll::Pending => return Ok(false),
             std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {

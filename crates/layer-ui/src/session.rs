@@ -756,6 +756,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.refresh_shortcuts(true);
         session.update_toolbar_context();
         session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING);
+        session.engine.flush_canvas_transition();
         Ok(session)
     }
 
@@ -5315,6 +5316,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.settle_wet().map_err(error)?;
         changed |= self.poll_wet_refusals() | self.poll_file_boundary() | self.poll_parking();
         self.refresh_flowing_wet()?;
+        let mut transition_changed = self.advance_canvas_transition(now_ns);
         if let Err(cause)=self.engine.render_frame_for(now_ns,presentation_ns) {
             let cause=error(cause);
             if self.recover_failed_edits(false,Some(&cause))? {
@@ -5327,7 +5329,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.drawing_switch_pending = false;
         }
         changed |= self.save_admitted_pen()?;
-        let transition_changed = self.advance_canvas_transition(now_ns);
+        if self.canvas_transition_edges_changed() {
+            transition_changed |= self.advance_canvas_transition(now_ns);
+        }
+        self.engine.flush_canvas_transition();
         if self.engine.metrics().input_budget_completions!=budget_completions {
             self.raise_message_notice(MessageId::COMMON_STROKE_INPUT_LIMIT);
         }

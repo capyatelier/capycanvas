@@ -53,6 +53,7 @@ pub(crate) struct Recorder {
     pub(crate) fill_reveal: Option<layer_render::FillReveal>,
     pub(crate) showing_drawing: bool,
     pub(crate) canvas_transition: layer_render::CanvasFade,
+    pub(crate) submitted_canvas_transition: Option<layer_render::CanvasFade>,
     pub(crate) showing_navigator: bool,
     pub(crate) canvas_transition_updates: usize,
     pub(crate) region_fails: bool,
@@ -313,6 +314,7 @@ impl CanvasRenderer for Recorder {
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.evaluation.elapsed = packet.time_seconds;
         self.rebuilds += usize::from(packet.reset_layers);
+        self.submitted_canvas_transition = Some(self.canvas_transition);
         self.frame_scene = Some(packet.scene.snapshot());
         self.liquify_amount_batches = packet.dab_batches.iter()
             .filter_map(|batch| batch.style.liquify.as_ref()?.amount).collect();

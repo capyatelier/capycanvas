@@ -1558,3 +1558,144 @@ fn gpu_worker_first_preview_stroke_blank_fit() {first_preview_at_the_gpu_worker_
 fn gpu_worker_first_preview_stroke_pattern_native() {first_preview_at_the_gpu_worker_boundary(true,false);}
 #[test]
 fn gpu_worker_first_preview_stroke_pattern_fit() {first_preview_at_the_gpu_worker_boundary(true,true);}
+
+#[test]
+fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
+    let (mut worker, commands, _chrome, _reply) = RenderWorker::channels(Default::default());
+    worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
+    let report = worker.report.clone();
+    let in_flight = worker.in_flight.clone();
+    let mut session = layer_ui::UiSession::blank_localized(
+        worker,
+        [640, 480],
+        layer_ui::Platform::Gtk,
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )
+    .unwrap();
+    let drain = || {
+        let mut out = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if matches!(command, Command::Frame(..)) {
+                in_flight.fetch_sub(1, Ordering::Release);
+            }
+            out.push(command);
+        }
+        out
+    };
+    let _ = drain();
+    report.showing_drawing.store(true, Ordering::Release);
+    session.frame(1_000_000_000, 1_000_000_000).unwrap();
+    let _ = drain();
+
+    in_flight.store(FRAMES_IN_FLIGHT, Ordering::Release);
+    session.frame(1_050_000_000, 1_050_000_000).unwrap();
+    let backpressured = drain();
+    assert!(!backpressured.iter().any(|command| matches!(command, Command::Frame(..))));
+    assert!(backpressured.iter().any(|command| matches!(
+        command,
+        Command::CanvasTransition(fade) if fade.drawing.is_some_and(|a| (a - 8. / 27.).abs() < 1e-6)
+    )));
+    in_flight.store(0, Ordering::Release);
+
+    session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: 1_075_000_000,
+        view_revision: session.state().camera.revision,
+        surface_position: layer_core::Point { x: 320., y: 240. },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase: layer_engine::PenPhase::Down,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    session.frame(1_075_000_000, 1_075_000_000).unwrap();
+    let queued = drain();
+    let mut frames = Vec::new();
+    let mut transitions = Vec::new();
+    for command in queued {
+        match command {
+            Command::Frame(frame, _) => frames.push(frame),
+            Command::CanvasTransition(fade) => transitions.push(fade),
+            _ => {}
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    assert!(transitions.is_empty());
+    assert_eq!(
+        frames[0].canvas_transition,
+        layer_render::CanvasFade {
+            drawing: Some(0.125),
+            navigator: Some(1.),
+        }
+    );
+
+    let (mut nav_worker, nav_commands, _nav_chrome, _nav_reply) = RenderWorker::channels(Default::default());
+    nav_worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
+    let nav_report = nav_worker.report.clone();
+    let nav_in_flight = nav_worker.in_flight.clone();
+    let mut nav_session = layer_ui::UiSession::blank_localized(
+        nav_worker,
+        [640, 480],
+        layer_ui::Platform::Gtk,
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )
+    .unwrap();
+    let drain_nav = || {
+        let mut out = Vec::new();
+        while let Ok(command) = nav_commands.try_recv() {
+            if matches!(command, Command::Frame(..)) {
+                nav_in_flight.fetch_sub(1, Ordering::Release);
+            }
+            out.push(command);
+        }
+        out
+    };
+    let _ = drain_nav();
+    nav_report.showing_drawing.store(true, Ordering::Release);
+    nav_session.frame(1_000_000_000, 1_000_000_000).unwrap();
+    let _ = drain_nav();
+    nav_session.frame(1_150_000_000, 1_150_000_000).unwrap();
+    let done = drain_nav();
+    assert!(done.iter().any(|command| matches!(
+        command,
+        Command::Frame(frame, _) if frame.canvas_transition.drawing.is_none()
+    )));
+    assert!(!done.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
+    nav_report.showing_navigator.store(true, Ordering::Release);
+    nav_session.frame(1_200_000_000, 1_200_000_000).unwrap();
+    let _ = drain_nav();
+    nav_session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: 1_275_000_000,
+        view_revision: nav_session.state().camera.revision,
+        surface_position: layer_core::Point { x: 360., y: 260. },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase: layer_engine::PenPhase::Down,
+        tool: layer_engine::ToolKind::Pen,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    nav_session.frame(1_275_000_000, 1_275_000_000).unwrap();
+    let nav_queued = drain_nav();
+    let nav_frames: Vec<_> = nav_queued
+        .iter()
+        .filter_map(|command| match command {
+            Command::Frame(frame, _) => Some(frame.canvas_transition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        nav_frames,
+        vec![layer_render::CanvasFade {
+            drawing: None,
+            navigator: Some(0.125),
+        }]
+    );
+    assert!(!nav_queued.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
+}
