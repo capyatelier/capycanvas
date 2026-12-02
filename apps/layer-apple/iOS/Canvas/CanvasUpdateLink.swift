@@ -5,7 +5,6 @@ import UIKit
     private static let immediatePresentationExpected: UInt64 = 4, lowLatencyPhasesPerformed: UInt64 = 8
     private let link: UIUpdateLink
     private let frames: CanvasFrameDriver
-    private let refresh: TimeInterval
     private let prepare: () -> Void
     private var lowLatencyPerformed = false
     private var tick: FrameTick?
@@ -13,7 +12,6 @@ import UIKit
     init(view: UIView, range: CAFrameRateRange, frames: CanvasFrameDriver, prepare: @escaping () -> Void) {
         link = UIUpdateLink(view: view)
         self.frames = frames; self.prepare = prepare
-        refresh = 1 / TimeInterval(range.maximum)
         link.preferredFrameRateRange = range
         link.wantsLowLatencyEventDispatch = true
         link.wantsImmediatePresentation = true
@@ -34,7 +32,7 @@ import UIKit
     private func afterEventDispatch(_ info: UIUpdateInfo) {
         guard !paused else { return }
         prepare()
-        guard var admitted = frames.admit(target: info.completionDeadlineTime, refresh: refresh) else { return }
+        guard var admitted = frames.admit(target: info.completionDeadlineTime) else { return }
         admitted.estimatedPresentation = FrameTrace.timestamp(info.estimatedPresentationTime * 1_000_000_000)
         admitted.completionDeadline = FrameTrace.timestamp(info.completionDeadlineTime * 1_000_000_000)
         tick = admitted

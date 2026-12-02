@@ -2,7 +2,7 @@ import Foundation
 import QuartzCore
 
 struct FrameTick {
-    var now: UInt64, target: UInt64, refresh: UInt64?, denial: UInt64
+    var now: UInt64, target: UInt64, denial: UInt64
     var estimatedPresentation: UInt64 = 0, completionDeadline: UInt64 = 0, flags: UInt64 = 0
     var admitted: Bool { denial == 0 }
 }
@@ -54,22 +54,21 @@ struct FrameTick {
         timer = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: work)
     }
-    func tick(target: TimeInterval, refresh: TimeInterval? = nil) {
-        if let tick = admit(target: target, refresh: refresh) { observe(tick) }
+    func tick(target: TimeInterval) {
+        if let tick = admit(target: target) { observe(tick) }
     }
     func observe(_ tick: FrameTick) { store?.native?.observeTick(tick) }
-    func admit(target: TimeInterval, refresh: TimeInterval? = nil) -> FrameTick? {
+    func admit(target: TimeInterval) -> FrameTick? {
         guard canPresent() else { pause(true); return nil }
         guard let native = store?.native else { return nil }
         let now = UInt64(CACurrentMediaTime() * 1_000_000_000)
-        let tick = FrameTick(now: now, target: UInt64(max(0, target) * 1_000_000_000),
-            refresh: refresh.map { UInt64(max(0, $0) * 1_000_000_000) }, denial: !active ? 1 : pending ? 2 : 0)
+        let tick = FrameTick(now: now, target: UInt64(max(0, target) * 1_000_000_000), denial: !active ? 1 : pending ? 2 : 0)
         guard tick.admitted else { return tick }
         pending = true
         store?.bubbles.tick(CACurrentMediaTime())
         let submittedGeneration = generation
         let submittedSurface = surfaceGeneration
-        native.frame(now: now, target: tick.target, refresh: tick.refresh) { [weak self] delay, revision, costs in
+        native.frame(now: now, target: tick.target) { [weak self] delay, revision, costs in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending = false

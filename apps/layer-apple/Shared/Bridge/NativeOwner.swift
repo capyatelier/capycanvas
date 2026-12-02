@@ -1147,7 +1147,7 @@ final class NativeOwner: @unchecked Sendable {
     func observeTick(_ tick: FrameTick) {
         if let trace, trace.isRecording {
             trace.record(FrameTraceEvent(kind: .tick, a: tick.now, b: tick.target, c: tick.admitted ? 1 : 0, d: tick.denial,
-                e: tick.estimatedPresentation, f: tick.completionDeadline, g: tick.refresh ?? 0, h: tick.flags))
+                e: tick.estimatedPresentation, f: tick.completionDeadline, h: tick.flags))
         }
     }
     func observeWorkload(_ event: FrameTraceEvent) {
@@ -1216,7 +1216,7 @@ final class NativeOwner: @unchecked Sendable {
         lastGpuClockSample = before
     }
     /// One frame may be outstanding. Completion never means drawable presentation.
-    func frame(now: UInt64, target: UInt64, refresh: UInt64? = nil, completion: @escaping @Sendable (Int?, UInt64, [UInt64]) -> Void) {
+    func frame(now: UInt64, target: UInt64, completion: @escaping @Sendable (Int?, UInt64, [UInt64]) -> Void) {
         let observation = trace.flatMap { $0.isRecording ? $0 : nil }
         queue.async { [self] in
             var costs = [UInt64](repeating: 0, count: 5)
@@ -1238,12 +1238,13 @@ final class NativeOwner: @unchecked Sendable {
                     }
                 }
             }
-            let link: DisplayLinkTarget? = refresh.map { (target, $0) }
             (layer as? ObservedMetalLayer)?.observation = observation.map { ($0, now) }
-            (layer as? ObservedMetalLayer)?.link = link
+            #if os(iOS)
+            (layer as? ObservedMetalLayer)?.target = target
+            #endif
             defer {
                 (layer as? ObservedMetalLayer)?.observation = nil
-                (layer as? ObservedMetalLayer)?.link = nil
+                (layer as? ObservedMetalLayer)?.target = 0
                 (layer as? ObservedMetalLayer)?.launchPresented = nil
                 observation?.record(FrameTraceEvent(kind: .frame, a: now, b: target, c: start, d: FrameTrace.now(),
                     e: costs[0], f: costs[1], g: costs[2], h: costs[3], i: costs[4], j: latestTracedInput))
@@ -1262,7 +1263,7 @@ final class NativeOwner: @unchecked Sendable {
                 }
                 if wantsGpuTiming, let observation { sampleGpuClock(observation) }
                 var launchTicket: UInt64 = 0
-                presentation = max(now, link.flatMap { (layer as? ObservedMetalLayer)?.frameRate?.presentation(after: $0) } ?? target)
+                presentation = max(now, (layer as? ObservedMetalLayer)?.frameRate?.presentation(after: target) ?? target)
                 let result = capy_apple_frame(nativeValue(handle), now, presentation, &costs, &launchTicket)
                 let delay = result == Int32(CAPY_APPLE_FRAME_IDLE) ? nil : Int(result)
                 if launchTicket == 0 { launchFrame = nil }

@@ -332,7 +332,7 @@ final class CanvasView: UIView {
     }
     @objc private func tick(_ link: CADisplayLink) {
         updateHeadroom()
-        frames.tick(target: link.targetTimestamp, refresh: link.targetTimestamp - link.timestamp)
+        frames.tick(target: link.targetTimestamp)
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         becomeFirstResponder()

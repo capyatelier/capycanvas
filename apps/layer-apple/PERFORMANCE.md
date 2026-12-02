@@ -296,7 +296,7 @@ the `CACurrentMediaTime` clock, and frame IDs are admission timestamps.
 
 | Kind | Fields in order |
 | --- | --- |
-| 0 tick | admission time, target time (`UIUpdateLink` completion deadline on iPadOS 18 and later), admitted flag, denial reason (0 unspecified, 1 inactive, 2 owner pending), `UIUpdateLink` estimated presentation time, completion deadline, refresh given to the owner (0 without one), flags (4 immediate presentation expected at update end, 8 low-latency phases ran) |
+| 0 tick | admission time, target time (`UIUpdateLink` completion deadline on iPadOS 18 and later), admitted flag, denial reason (0 unspecified, 1 inactive, 2 owner pending), `UIUpdateLink` estimated presentation time, completion deadline, unused (0), flags (4 immediate presentation expected at update end, 8 low-latency phases ran) |
 | 1 frame | ID, target, owner start, owner end, five CPU stage durations, latest real receipt ID |
 | 2 input | enqueue ID/time, owner start/end, oldest/newest sample time, count, kind (0 real, 1 predicted, 2 correction), last phase, tool, accepted flag |
 | 3 drawable | frame ID, acquire start/end, drawable ID, acquired flag |

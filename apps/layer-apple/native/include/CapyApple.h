@@ -246,15 +246,13 @@ int32_t capy_apple_detach(CapyApple app);
 typedef struct CapyFrameRateObserver CapyFrameRateObserver;
 /* Owner-only acquisition. The returned observer remains valid through session retirement.
    Presentation calls may run on any thread while retained; release exactly once.
-   Frames without a display-link target pass refresh_ns 0. */
+   Frames without a display-link target pass target_ns 0. */
 const CapyFrameRateObserver *capy_apple_frame_rate_observer(CapyApple app);
 void capy_apple_frame_rate_presented(const CapyFrameRateObserver *observer,
-                                    uint64_t presented_ns, uint64_t observed_ns,
-                                    uint64_t target_ns, uint64_t refresh_ns);
-/* Target plus one refresh until measured, then plus the median measured glass delay
-   within one to three refreshes. */
-uint64_t capy_apple_frame_rate_presentation(const CapyFrameRateObserver *observer,
-                                            uint64_t target_ns, uint64_t refresh_ns);
+                                    uint64_t presented_ns, uint64_t observed_ns, uint64_t target_ns);
+/* The target until 15 frames are measured, then the target plus the median of the
+   last 15 measured glass delays, each 0-64 ms. */
+uint64_t capy_apple_frame_rate_presentation(const CapyFrameRateObserver *observer, uint64_t target_ns);
 void capy_apple_frame_rate_observer_release(const CapyFrameRateObserver *observer);
 int32_t capy_apple_suspend_renderer(CapyApple app);
 int32_t capy_apple_poll_renderer(CapyApple app); /* 0 available, 1 suspended, -1 error */

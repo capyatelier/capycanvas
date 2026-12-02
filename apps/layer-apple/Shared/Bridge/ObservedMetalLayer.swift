@@ -2,8 +2,6 @@ import QuartzCore
 import Metal
 import Foundation
 
-typealias DisplayLinkTarget = (target: UInt64, refresh: UInt64)
-
 final class CanvasFrameRateObserver: @unchecked Sendable {
     private let handle: OpaquePointer
     init?(_ app: UInt64) {
@@ -11,19 +9,16 @@ final class CanvasFrameRateObserver: @unchecked Sendable {
         self.handle = handle
     }
     deinit { capy_apple_frame_rate_observer_release(handle) }
-    func presented(at time: CFTimeInterval, link: DisplayLinkTarget?) {
-        capy_apple_frame_rate_presented(handle, FrameTrace.timestamp(time * 1_000_000_000), FrameTrace.now(),
-            link?.target ?? 0, link?.refresh ?? 0)
+    func presented(at time: CFTimeInterval, target: UInt64) {
+        capy_apple_frame_rate_presented(handle, FrameTrace.timestamp(time * 1_000_000_000), FrameTrace.now(), target)
     }
-    func presentation(after link: DisplayLinkTarget) -> UInt64 {
-        capy_apple_frame_rate_presentation(handle, link.target, link.refresh)
-    }
+    func presentation(after target: UInt64) -> UInt64 { capy_apple_frame_rate_presentation(handle, target) }
 }
 
 final class ObservedMetalLayer: CAMetalLayer {
     // Read/written only by the serial render owner, including nextDrawable.
     var observation: (trace: FrameTrace, frame: UInt64)?
-    var link: DisplayLinkTarget?
+    var target: UInt64 = 0
     var frameRate: CanvasFrameRateObserver?
     var launchPresented: (@Sendable () -> Void)?
     override func nextDrawable() -> (any CAMetalDrawable)? {
@@ -33,7 +28,7 @@ final class ObservedMetalLayer: CAMetalLayer {
         return super.nextDrawable()
         #else
         let observation = self.observation
-        let link = self.link
+        let target = self.target
         let frameRate = self.frameRate
         let launchPresented = self.launchPresented
         let start = observation == nil ? 0 : FrameTrace.now()
@@ -44,7 +39,7 @@ final class ObservedMetalLayer: CAMetalLayer {
         }
         drawable?.addPresentedHandler { drawable in
             let received = observation == nil ? 0 : FrameTrace.now()
-            frameRate?.presented(at: drawable.presentedTime, link: link)
+            frameRate?.presented(at: drawable.presentedTime, target: target)
             launchPresented?()
             if let observation {
                 observation.trace.record(FrameTraceEvent(kind: .presented, a: observation.frame,
