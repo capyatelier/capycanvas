@@ -1571,3 +1571,116 @@ fn phone_tile_press_moves_an_open_tool_drawer_instead_of_closing_it() {
         }
     }
 }
+
+#[test]
+fn phone_presentation_rejects_column_drawer_tear_off() {
+    let drag = |s: &mut UiSession<Recorder>, item, phase, position, viewport| {
+        s.dispatch(UiAction::DragWorkspace {
+            item,
+            phase,
+            position,
+            viewport,
+            tabs: Vec::new(),
+        })
+    };
+    let desktop = [1200., 900.];
+    let narrow = [412., 891.];
+    let mut s = session(Platform::Gtk);
+    s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    s.set_viewport(desktop, [1200, 900]).unwrap();
+    let group = s.state.workspace.layout.panel_group(Panel::Layers).unwrap();
+    let column = s.state.workspace.layout.collapsed_column_for_group(group).unwrap();
+    customize(&mut s, CustomizationAction::SetColumnDrawers { column, drawers: true });
+    customize(&mut s, CustomizationAction::ToggleColumnDrawer { group, panel: Panel::Layers });
+    let bounds = s.state.customization.column_drawers[0]
+        .placement(&s.state.workspace.layout, desktop, &[450.])
+        .unwrap()
+        .bounds;
+    s.dispatch(UiAction::MeasureColumnDrawers {
+        measurements: vec![ColumnDrawerMeasurement { group, bounds }],
+    })
+    .unwrap();
+    let item = DockItem::Group { group };
+    let start = [bounds.x + 20., bounds.y + 10.];
+    let pull = [narrow[0] * 0.5, narrow[1] * 0.5];
+
+    let down = drag(&mut s, item, ContactPhase::Down, start, narrow);
+    if down.is_ok() {
+        drag(&mut s, item, ContactPhase::Move, pull, narrow).unwrap();
+    }
+    assert!(down.is_err());
+    assert!(s.state.customization.drawer_placement(
+        &s.state.customization.column_drawers[0],
+        &s.layout_resolve_input(),
+        narrow,
+        &[450.],
+    ).is_none());
+    assert!(s.drop_hint(narrow, start, &[], item, None).is_none());
+
+    let before = s.state.workspace.clone();
+    drag(&mut s, item, ContactPhase::Down, start, desktop).unwrap();
+    drag(&mut s, item, ContactPhase::Move, pull, narrow).unwrap();
+    assert!(s.workspace_drag.is_none());
+    assert_eq!(s.state.workspace, before);
+
+    let tile = s
+        .state
+        .workspace
+        .layout
+        .panel(Panel::Toolbar)
+        .unwrap()
+        .tiles()
+        .iter()
+        .find(|t| t.control.drawer_columns().is_some())
+        .unwrap()
+        .id;
+    let tool_anchor = TileAnchor { panel: Panel::Toolbar, tile };
+    customize(&mut s, CustomizationAction::ToggleToolDrawer { anchor: tool_anchor });
+    assert_eq!(s.state.customization.column_drawers.len(), 1);
+    assert!(s.state.customization.drawer.is_some());
+    s.set_viewport(narrow, [412, 891]).unwrap();
+    assert!(s.layout(narrow).phone.is_some());
+    assert!(s.state.customization.column_drawers.is_empty());
+    assert!(s.state.customization.drawer.is_none());
+    assert!(drag(&mut s, item, ContactPhase::Down, start, narrow).is_err());
+    assert!(
+        s.dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer { group, panel: Panel::Layers },
+        })
+        .is_err()
+    );
+    assert!(
+        s.dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleToolDrawer { anchor: tool_anchor },
+        })
+        .is_err()
+    );
+    assert!(s.state.customization.column_drawers.is_empty());
+    assert!(s.state.customization.drawer.is_none());
+    assert!(s.state.workspace.layout.floating.is_empty());
+
+    let mut windows = session(Platform::Windows);
+    windows.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Windows);
+    windows.set_viewport(narrow, [412, 891]).unwrap();
+    assert!(windows.layout(narrow).phone.is_none());
+    let win_group = windows.state.workspace.layout.panel_group(Panel::Layers).unwrap();
+    let win_column = windows.state.workspace.layout.collapsed_column_for_group(win_group).unwrap();
+    customize(&mut windows, CustomizationAction::SetColumnDrawers { column: win_column, drawers: true });
+    customize(&mut windows, CustomizationAction::ToggleColumnDrawer { group: win_group, panel: Panel::Layers });
+    let win_bounds = windows.state.customization.column_drawers[0]
+        .placement(&windows.state.workspace.layout, narrow, &[450.])
+        .unwrap()
+        .bounds;
+    windows
+        .dispatch(UiAction::MeasureColumnDrawers {
+            measurements: vec![ColumnDrawerMeasurement { group: win_group, bounds: win_bounds }],
+        })
+        .unwrap();
+    let win_item = DockItem::Group { group: win_group };
+    let win_start = [win_bounds.x + 20., win_bounds.y + 10.];
+    drag(&mut windows, win_item, ContactPhase::Down, win_start, narrow).unwrap();
+    drag(&mut windows, win_item, ContactPhase::Move, pull, narrow).unwrap();
+    assert_eq!(windows.state.workspace.layout.floating.len(), 1);
+    assert!(windows.layout(narrow).groups.iter().any(|g| g.id == win_group && g.floating));
+    drag(&mut windows, win_item, ContactPhase::Up, pull, narrow).unwrap();
+}

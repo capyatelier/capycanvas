@@ -687,6 +687,9 @@ impl ContentDrawer {
             return Some(DrawerMeasure { placement, available: phone.work_area, viewport_height: viewport[1],
                 options: false, fits_content: true, layer_properties: self.layer_properties.is_some(), color, phone: Some((phone, viewport, widths)) });
         }
+        if phone.is_some() {
+            return None;
+        }
         let resolved = layout.resolved(viewport);
         let (mut anchor, edge, axis) = if let DrawerAnchor::Header { id } = self.anchor {
             layout.header.entry(id).ok()?;
@@ -938,7 +941,10 @@ impl CustomizationState {
         Ok(())
     }
 
-    pub(crate) fn column_drawer_groups(&self, layout: &DockLayout) -> Vec<GroupPlacement> {
+    pub(crate) fn column_drawer_groups(&self, layout: &DockLayout, phone: &crate::PhoneState, viewport: [f32; 2]) -> Vec<GroupPlacement> {
+        if phone.resolve(layout, viewport).is_some() {
+            return Vec::new();
+        }
         self.column_drawers
             .iter()
             .filter_map(|d| {

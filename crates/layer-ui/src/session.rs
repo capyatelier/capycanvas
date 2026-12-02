@@ -2121,7 +2121,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             layout.groups.extend(
                 self.state
                     .customization
-                    .column_drawer_groups(&self.state.workspace.layout),
+                    .column_drawer_groups(&self.state.workspace.layout, &self.state.phone, viewport),
             );
             if let DockItem::Column { column } = item {
                 let source = layout
@@ -2267,6 +2267,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             .workspace_drag
             .filter(|d| d.original == item)
             .ok_or("Workspace drag is not active")?;
+        if self.state.phone_presentation(viewport).is_some() {
+            self.workspace_drag = None;
+            self.workspace_tab_drag = None;
+            self.workspace_history.cancel(&mut self.state.workspace);
+            self.interaction.keep_chrome_until_contact = false;
+            return Ok(());
+        }
         drag.position = position;
         drag.viewport = viewport;
         drag.moved |= position != drag.press;
@@ -2414,7 +2421,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         resolved.groups.extend(
             self.state
                 .customization
-                .column_drawer_groups(&self.state.workspace.layout),
+                .column_drawer_groups(&self.state.workspace.layout, &self.state.phone, viewport),
         );
         let docks_hidden = self.state.workspace.zen_mode
             && self
@@ -3956,6 +3963,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .logical_viewport
                     .or(self.interaction.viewport)
                     .unwrap_or(self.state.camera.viewport.map(|v| v as f32));
+                if self.state.phone_presentation(viewport).is_some()
+                    && matches!(action, CustomizationAction::ToggleColumnDrawer { .. } | CustomizationAction::ToggleToolDrawer { .. } | CustomizationAction::ToggleHeaderDrawer { .. })
+                {
+                    return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_ORIGINATING_TILE_IS_NOT_VISIBLE).to_string());
+                }
                 let mut changed = self.state.customization.edit_localized(
                     &mut self.state.workspace.layout,
                     action,
