@@ -193,7 +193,7 @@ export function createToolbarComponent({ app, tile, control = tile?.control, pre
           stamp?.image.close(); stamp = {...next, image};
           canvas.dataset.previewRequest = String(next.request_id);
           paintPreview();
-        }
+        } else if (stamp && next && next.view_scale !== stamp.view_scale) { stamp.view_scale = next.view_scale; paintPreview(); }
         if (popup!==opened || !opened.isConnected) return;
         previewFrame = requestAnimationFrame(refreshPreview);
       } catch (error) { console.error(error); if(popup===opened)closePopup(); }
@@ -206,7 +206,7 @@ export function createToolbarComponent({ app, tile, control = tile?.control, pre
     }
     function paintPreview() {
       if (!popup || popup !== preview) return;
-      const geometry = app.toolbar_ui({ type: 'slider_preview', control, style: tileStyle, value: current, length: Math.max(...extent), extent: stamp?.extent || 1 });
+      const geometry = app.toolbar_ui({ type: 'slider_preview', control, style: tileStyle, value: current, length: Math.max(...extent), extent: stamp?.extent || 1, view_scale: stamp?.view_scale || 1 });
       popup.style.width = popup.style.height = `${geometry.side}px`; popup.style.setProperty('--tile-radius', `${geometry.radius}px`);
       for (const [node, b] of [[caption, geometry.caption], [bookmark, geometry.bookmark]]) Object.assign(node.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.width}px`, height: `${b.height}px` });
       bookmark.style.setProperty('--preview-icon', `${geometry.icon}px`);

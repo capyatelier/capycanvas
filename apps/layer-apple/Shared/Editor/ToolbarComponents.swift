@@ -142,6 +142,7 @@ private struct BrushSliderComponent: View {
         }
         .onChange(of: JSON([value, marks.map(\.raw)]).stableKey) { _, _ in refreshPreview() }
         .onChange(of: session.knownRequest) { _, _ in refreshPreview() }
+        .onChange(of: session.viewScale) { _, _ in refreshPreview() }
         .onDisappear { session.close(store.workspace.sliderPreview) }
     }
     private func pick(_ fill: Double, _ snap: Bool, _ travel: Double) {
@@ -174,6 +175,7 @@ private struct BrushSliderComponent: View {
                     store.toolbarStamp(context, knownRequest: session.knownRequest) { continuation.resume(returning: $0) }
                 }
                 guard !Task.isCancelled && session.request == request else { return }
+                if let scale = reply?.metadata["view_scale"].number, scale != session.viewScale { session.viewScale = scale }
                 if let reply, reply.count > 0 {
                     let image = await Task.detached(priority: .utility) { SliderStampImage(image: reply.image()) }.value.image
                     guard !Task.isCancelled && session.request == request else { return }
@@ -189,7 +191,7 @@ private struct BrushSliderComponent: View {
     private func refreshPreview() {
         guard session.open, let stamp = session.stamp else { return }
         let geometry = ToolbarUI.resolve(["type": "slider_preview", "control": tile["control"].raw, "style": panel["tile_style"].raw,
-            "value": value, "length": max(size.width, size.height), "extent": stamp.extent], language: store.interfaceLanguage)
+            "value": value, "length": max(size.width, size.height), "extent": stamp.extent, "view_scale": session.viewScale], language: store.interfaceLanguage)
         guard geometry["error"].isNull else { return }
         let presentation = presentation
         let track = presentation.layout["track"].rect
@@ -266,6 +268,7 @@ struct SliderStampImage: @unchecked Sendable { let image: CGImage? }
     var open = false
     var request: UUID?
     @Published var knownRequest: UInt64?
+    @Published var viewScale = 1.0
     var task: Task<Void, Never>?
     var stamp: (image: CGImage, extent: Double)?
     func close(_ preview: ToolbarSliderPreview) {

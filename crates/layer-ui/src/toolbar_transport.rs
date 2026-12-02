@@ -24,6 +24,7 @@ pub enum ToolbarUiRequest {
         value: f32,
         length: f32,
         extent: f32,
+        view_scale: f32,
     },
     SliderBookmarkValue {
         control: ToolbarControl,
@@ -127,8 +128,9 @@ pub fn toolbar_ui(request: ToolbarUiRequest, localizer: &Localizer) -> Result<se
             value,
             length,
             extent,
+            view_scale,
         } => json!(slider_preview_layout(
-            control, style, value, length, extent, localizer
+            control, style, value, length, extent, view_scale, localizer
         )?),
         ToolbarUiRequest::SliderBookmarkValue {
             control,

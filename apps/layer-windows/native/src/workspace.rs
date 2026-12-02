@@ -164,7 +164,7 @@ pub fn query(host: &mut NativeHost, json: &str) -> Result<CapyPreview, String> {
 fn stamp(host: &mut NativeHost, context: layer_ui::ToolbarContext, known_request: Option<u64>) -> Result<CapyPreview, String> {
     match host.session.toolbar_stamp(context, known_request) {
             Ok(Some(stamp)) => CapyPreview::packet(
-                json!({"result":{"width":stamp.width,"height":stamp.height,"extent":stamp.extent,"request_id":stamp.request_id,"pending":stamp.pending},"error":null}),
+                json!({"result":{"width":stamp.width,"height":stamp.height,"extent":stamp.extent,"view_scale":stamp.view_scale,"request_id":stamp.request_id,"pending":stamp.pending},"error":null}),
                 stamp.alpha,
             ),
             Ok(None) => CapyPreview::packet(json!({"result":{"pending":true},"error":null}), Vec::new()),
@@ -496,7 +496,7 @@ mod tests {
             assert!(reply["error"].is_null(), "{reply}");
             assert!(reply["result"].is_object(), "{reply}");
             let pixels = reply["result"]["width"].as_u64().unwrap() * reply["result"]["height"].as_u64().unwrap();
-            assert!(reply["result"]["extent"].as_f64().unwrap() > 0.);
+            assert!(["extent", "view_scale"].iter().all(|field| reply["result"][*field].as_f64().unwrap() > 0.), "{reply}");
             let bytes=crate::previews::copied_bytes(owned);let count=bytes.len();
             assert_eq!(count as u64, pixels);
             assert!(bytes.iter().any(|&a| a > 0));
@@ -523,6 +523,7 @@ mod tests {
             assert!(cached["error"].is_null());
             assert!(cached["result"].is_object());
             assert_eq!(cached["result"]["request_id"], bubble_metadata["result"]["request_id"]);
+            assert_eq!(cached["result"]["view_scale"], reply["result"]["view_scale"]);
             crate::previews::capy_preview_free(owned);
         }
         let mut stale = context;

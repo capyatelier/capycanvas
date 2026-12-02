@@ -66,9 +66,9 @@ its bookmark button accepts input. The preview has the toolbar's tile radius and
 no border. Its header is one row of that toolbar's tiles: the bookmark button
 is a full tile with the tile's icon size in the top-end corner, and the value
 and units are vertically centered beside it. The header fade scales with the
-tile (65px on medium tiles) from 50% panel color to transparent. Size uses
-the current tip at its document-pixel diameter, filling the popup to its rounded
-edges for oversized tips. A background fade keeps the header legible;
+tile (65px on medium tiles) from 50% panel color to transparent. Size shows
+the current tip at its on-screen size for the current zoom, filling the popup to
+its rounded edges for oversized tips. A background fade keeps the header legible;
 Strength uses a fitted contact patch rendered by the canonical GPU
 coverage evaluator at full physical pen pressure and the writing tilt pose. The
 configured brush supplies shape, relief, paper texture, Strength and Opacity.

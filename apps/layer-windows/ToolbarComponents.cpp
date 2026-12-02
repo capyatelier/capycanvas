@@ -468,6 +468,7 @@ struct ToolbarComponent::Impl:std::enable_shared_from_this<Impl>{
         if(!RequestStamp(data->query,query,color(str(object(data->state,L"palette"),L"text")),
             [weak,request](J result,Imaging::WriteableBitmap bitmap){if(auto self=weak.lock();self&&request==self->stampRequest){
                 self->stampBusy=false;if(bitmap)self->openPreview(result,bitmap);
+                else if(auto scale=num(result,L"view_scale",num(self->stamp,L"view_scale"));self->stamp.Size()&&scale!=num(self->stamp,L"view_scale")){self->stamp.SetNamedValue(L"view_scale",N(scale));self->paintPreview();}
             }}))stampBusy=false;
     }
     void openPreview(J const& result,Imaging::WriteableBitmap const& bitmap){
@@ -505,7 +506,7 @@ struct ToolbarComponent::Impl:std::enable_shared_from_this<Impl>{
         if(!preview||!stamp.Size())return;
         AutomationProperties::SetName(previewFrame,tileLabel);
         auto geometry=toolbarUi(data->localization.get(),O({{L"type",S(L"slider_preview")},{L"control",control},{L"style",S(tileStyle)},{L"value",N(current)},
-            {L"length",N(std::max(width,height))},{L"extent",N(num(stamp,L"extent"))}})).GetObject();
+            {L"length",N(std::max(width,height))},{L"extent",N(num(stamp,L"extent"))},{L"view_scale",N(num(stamp,L"view_scale"))}})).GetObject();
         double side=num(geometry,L"side");
         previewFrame.Width(side);previewFrame.Height(side);
         auto box=object(geometry,L"stamp"),view=object(geometry,L"viewport");

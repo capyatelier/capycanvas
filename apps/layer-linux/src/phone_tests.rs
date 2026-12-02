@@ -1598,7 +1598,7 @@ fn native_toolbar_slider_stretch() {
             let expected = ToolbarControl::BrushSizeSlider.slider().unwrap().numeric().resolve(value.value, NumericOperation::Format).unwrap().fill;
             until(|| (scale.value() - expected).abs() < 0.00001, "native value and handle follow the shared stretched mapping");
             let label = d.named("slider-preview-label").downcast::<gtk::Label>().unwrap();
-            let text = slider_preview_layout(ToolbarControl::BrushSizeSlider, TileStyle::Medium, state(&d.w).brush.diameter, 200., 1., &d.w.localization()).unwrap().text;
+            let text = slider_preview_layout(ToolbarControl::BrushSizeSlider, TileStyle::Medium, state(&d.w).brush.diameter, 200., 1., 1., &d.w.localization()).unwrap().text;
             assert_eq!(label.text(), text);
             if i == 2 { d.input.perform(serde_json::json!([{ "capture": "slider-stretch-far-preview" }])); }
         }

@@ -36,8 +36,8 @@ function harness(t,standalone=false,fixed=false,initiallyDisabled=false){
   const frames=new Map();let frameId=0;
   doc.createElement=tag=>new Element(tag,doc);Object.assign(globalThis,{document:doc,window:{addEventListener(){},removeEventListener(){}},innerWidth:1000,innerHeight:800,devicePixelRatio:1,requestAnimationFrame:callback=>{frames.set(++frameId,callback);return frameId;},cancelAnimationFrame:id=>frames.delete(id),getComputedStyle:()=>({color:'#fff',backgroundColor:'#333',fontWeight:'400',fontSize:'12px',fontFamily:'sans'})});
   let root;t.after(()=>{root?.disposeComponent();for(const[key,value]of Object.entries(original))if(value===undefined)delete globalThis[key];else globalThis[key]=value;});
-  let language='en',stamps=0,layouts=0,expressions=0,actionHandler;const actions=[],stampQueries=[],workerRequests=[],numeric={kind:'slider',min:0,max:100,soft_min:0,soft_max:100,scale:1,step:1,digits:0};
-  let stampReply=(_,known)=>({request_id:1n,pending:false,width:1,height:1,alpha:new Uint8Array(known===1n?[]:[255]),extent:1});
+  let language='en',stamps=0,layouts=0,expressions=0,actionHandler;const actions=[],stampQueries=[],previewRequests=[],workerRequests=[],numeric={kind:'slider',min:0,max:100,soft_min:0,soft_max:100,scale:1,step:1,digits:0};
+  let stampReply=(_,known)=>({request_id:1n,pending:false,width:1,height:1,alpha:new Uint8Array(known===1n?[]:[255]),extent:1,view_scale:1});
   let workerReply=async request=>({alpha:request.buffers[0],closed:0,close(){this.closed++;}});
   const rasterWorker=request=>{assert.equal(request.operation,'alpha-image');assert.deepEqual(request.metadata,{width:1,height:1});assert.equal(request.buffers.length,1);assert.ok(request.buffers[0] instanceof Uint8Array);workerRequests.push(request);return workerReply(request);};
   const formatted=value=>({value,text:String(value),edit:String(value),fill:value/100});
@@ -51,13 +51,13 @@ function harness(t,standalone=false,fixed=false,initiallyDisabled=false){
     if(request.type==='slider_dragging')return true;
     if(request.type==='slider_paint')return {inset:2,cross:18,wide:8,narrow:2.5,tip:[3,1],mark:[14,2],thumb:[12,28],radius:4};
     if(request.type==='slider_placement')return ['bottom',{x:10,y:118,width:request.side,height:request.side}];
-    if(request.type==='choice_style'){assert.equal(request.labeled,true);return{size:[36,36],icon:16};}if(request.type==='options_layout'){layouts++;return{more:{},fields:language==='en'?request.sizes.map(()=>({width:100,height:30})):request.sizes.map(()=>null)};}if(request.type==='style')return{size:[100,30],labeled:true,gap:4};if(request.type==='numeric_info')return{samples:['0','100'],icon:'size'};if(request.type==='number'){if(request.request.operation.type==='expression'){expressions++;throw{numeric_error:{reason:'invalid_expression'},message:`${language}:invalid`};};return formatted(request.request.value);}if(request.type==='slider_preview')return{side:100,radius:4,caption:{},bookmark:{},icon:16,text:'5 px',viewport:{x:0,y:0,width:100,height:100},opacity:1,stamp:{x:0,y:0,width:100,height:100}};
+    if(request.type==='choice_style'){assert.equal(request.labeled,true);return{size:[36,36],icon:16};}if(request.type==='options_layout'){layouts++;return{more:{},fields:language==='en'?request.sizes.map(()=>({width:100,height:30})):request.sizes.map(()=>null)};}if(request.type==='style')return{size:[100,30],labeled:true,gap:4};if(request.type==='numeric_info')return{samples:['0','100'],icon:'size'};if(request.type==='number'){if(request.request.operation.type==='expression'){expressions++;throw{numeric_error:{reason:'invalid_expression'},message:`${language}:invalid`};};return formatted(request.request.value);}if(request.type==='slider_preview'){previewRequests.push(request);return{side:100,radius:4,caption:{},bookmark:{},icon:16,text:'5 px',viewport:{x:0,y:0,width:100,height:100},opacity:1,stamp:{x:0,y:0,width:100,height:100}};}
     throw Error(request.type);
   }};
   const element=(tag,cls,text)=>{const node=doc.createElement(tag);node.className=cls??'';if(text!=null)node.textContent=text;return node;},button=(text,action,cls)=>{const node=element('button',cls,text);node.addEventListener('click',action);return node;},icon=name=>element('svg',name);
   const tile=()=>({id:'test',slider_style:{show_value:false,expand:false},label:`${language}:slider`,control:{kind:standalone?'brush_size_slider':'tool_options'},component:{context:{type:'brush'},numeric:standalone&&!initiallyDisabled?{id:'size',label:`${language}:size`,group:`${language}:group`,numeric,value:5}:null,bookmarks:initiallyDisabled?[]:[{value:5,fill:.05,selected:true}],options:standalone?[]:[{Numeric:{id:'size',label:`${language}:size`,group:`${language}:group`,numeric,value:5}},{Choice:{id:'mode',label:`${language}:mode`,items:[{label:`${language}:first`,icon:'a',selected:true,action:{type:'set_name',name:'literal label',label:'literal English user content'}},{label:`${language}:second`,icon:'b',selected:false,action:{type:'set_name',name:'literal second'}}]}},{Action:{checkable:false,state:{id:'run',icon:'run',label:`${language}:run`,tooltip:`${language}:help`,enabled:true,selected:false}}}]}});
   root=createToolbarComponent({app,...(fixed?{control:tile().control,presentation:tile()}:{tile:tile()}),view:{tile_style:'small'},element,button,icon,dispatch:action=>{actions.push(action);actionHandler?.(action);},draggable(){assert.equal(fixed,false);},target(){assert.equal(fixed,false);},place(){},panel:'tools',rasterWorker});
-  return {app,root,tile,doc,actions,stampQueries,workerRequests,onAction:fn=>{actionHandler=fn;},expressions:()=>expressions,layouts:()=>layouts,stamps:()=>stamps,stampReply(fn){stampReply=fn;},workerReply(fn){workerReply=fn;},async flush(){for(let i=0;i<4;i++)await Promise.resolve();},pendingFrames:()=>frames.size,frame(){const callbacks=[...frames.values()];frames.clear();callbacks.forEach(callback=>callback());},switch(tag){language=tag;refreshCopy(app);root.updateComponent(tile());}};
+  return {app,root,tile,doc,actions,stampQueries,previewRequests,workerRequests,onAction:fn=>{actionHandler=fn;},expressions:()=>expressions,layouts:()=>layouts,stamps:()=>stamps,stampReply(fn){stampReply=fn;},workerReply(fn){workerReply=fn;},async flush(){for(let i=0;i<4;i++)await Promise.resolve();},pendingFrames:()=>frames.size,frame(){const callbacks=[...frames.values()];frames.clear();callbacks.forEach(callback=>callback());},switch(tag){language=tag;refreshCopy(app);root.updateComponent(tile());}};
 }
 
 test('toolbar caption publication retains dirty numeric editors, option popup rows and literal action payloads',t=>{
@@ -85,14 +85,14 @@ test('toolbar preview polls ready and pending stamps, retains bitmaps and forwar
   h.root.querySelector('.toolbar-slider-cap').click();
   const popup=h.root.querySelector('.toolbar-brush-preview'),canvas=popup.querySelector('canvas');
   assert.equal(canvas.drawnImage,undefined);assert.equal(h.pendingFrames(),1);assert.equal(h.stamps(),0);
-  reply={request_id:1n,pending:false,width:1,height:1,alpha:new Uint8Array([191]),extent:1};h.frame();await h.flush();
+  reply={request_id:1n,pending:false,width:1,height:1,alpha:new Uint8Array([191]),extent:1,view_scale:1};h.frame();await h.flush();
   const first=canvas.drawnImage;
   assert.equal(first.alpha,reply.alpha);assert.equal(canvas.dataset.previewRequest,'1');assert.equal(h.pendingFrames(),1,'ready previews keep polling');
   reply={...reply,pending:true,alpha:new Uint8Array()};h.root.updateComponent(h.tile());
   assert.equal(canvas.drawnImage,first,'old image remains visible during the next GPU request');assert.equal(h.pendingFrames(),1);
   h.frame();assert.equal(canvas.drawnImage,first);assert.equal(h.pendingFrames(),1);assert.equal(h.stamps(),1);
   let prepared;h.workerReply(request=>new Promise(resolve=>{prepared=()=>resolve({alpha:request.buffers[0],closed:0,close(){this.closed++;}});}));
-  reply={request_id:2n,pending:false,width:1,height:1,alpha:new Uint8Array([63]),extent:2};h.frame();
+  reply={request_id:2n,pending:false,width:1,height:1,alpha:new Uint8Array([63]),extent:2,view_scale:1};h.frame();
   assert.equal(canvas.drawnImage,first,'old bitmap remains visible while the worker prepares its replacement');assert.equal(first.closed,0);
   prepared();await h.flush();
   const second=canvas.drawnImage;
@@ -104,9 +104,11 @@ test('toolbar preview polls ready and pending stamps, retains bitmaps and forwar
   const draws=canvas.drawCount;
   for(let i=0;i<2;i++){h.frame();assert.equal(h.pendingFrames(),1);assert.equal(canvas.drawCount,draws,'idle metadata does not repaint the settled popup');}
   assert.equal(canvas.drawnImage,second);assert.equal(h.workerRequests.length,2,'idle metadata does not request another bitmap');
-  reply={request_id:3n,pending:false,width:1,height:1,alpha:new Uint8Array([31]),extent:2};h.frame();prepared();await h.flush();
+  reply={...reply,view_scale:2};h.frame();
+  assert.equal(canvas.drawCount,draws+1,'a new view scale repaints the settled popup');assert.equal(h.previewRequests.at(-1).view_scale,2);assert.equal(canvas.drawnImage,second);
+  reply={request_id:3n,pending:false,width:1,height:1,alpha:new Uint8Array([31]),extent:2,view_scale:2};h.frame();prepared();await h.flush();
   const third=canvas.drawnImage;
-  assert.notEqual(third,second);assert.equal(canvas.dataset.previewRequest,'3','brush changes arrive without a tile-view update');assert.equal(canvas.drawCount,draws+1);
+  assert.notEqual(third,second);assert.equal(canvas.dataset.previewRequest,'3','brush changes arrive without a tile-view update');assert.equal(canvas.drawCount,draws+2);
   assert.equal(second.closed,1);assert.equal(h.workerRequests.length,3);assert.equal(h.stampQueries.at(-1).known,2n);
   const queried=h.stampQueries.length;h.root.disposeComponent();h.frame();
   assert.equal(h.stampQueries.length,queried,'closed popup does not poll');assert.equal(h.pendingFrames(),0);assert.equal(third.closed,1);assert.deepEqual(h.actions,[]);
@@ -115,7 +117,7 @@ test('toolbar preview polls ready and pending stamps, retains bitmaps and forwar
 test('toolbar preview coalesces bitmap work and closes stale results across reopen and disposal',async t=>{
   const h=harness(t,true),jobs=[],cap=h.root.querySelector('.toolbar-slider-cap');
   h.workerReply(()=>new Promise(resolve=>jobs.push(resolve)));
-  h.stampReply(()=>({request_id:BigInt(h.stampQueries.length),pending:false,width:1,height:1,alpha:new Uint8Array([127]),extent:1}));
+  h.stampReply(()=>({request_id:BigInt(h.stampQueries.length),pending:false,width:1,height:1,alpha:new Uint8Array([127]),extent:1,view_scale:1}));
   cap.click();const old=h.root.querySelector('.toolbar-brush-preview');
   h.root.updateComponent(h.tile());h.root.updateComponent(h.tile());
   assert.equal(jobs.length,1);assert.equal(h.stampQueries.length,1,'one bitmap preparation in flight');

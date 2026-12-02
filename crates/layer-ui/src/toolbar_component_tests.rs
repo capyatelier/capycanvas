@@ -1375,6 +1375,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         64.,
         180.,
         1.,
+        1.,
      &Localizer::shared(UiLanguage::English))
     .unwrap();
     assert_eq!(size.stamp.width, 64.);
@@ -1390,6 +1391,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         0.42,
         180.,
         1.,
+        1.,
      &Localizer::shared(UiLanguage::English))
     .unwrap();
     assert_eq!(opacity.text, "Strength: 42 %");
@@ -1401,6 +1403,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
             TileStyle::Small,
             1.,
             180.,
+            1.,
             1.
         , &Localizer::shared(UiLanguage::English))
         .unwrap()
@@ -1414,7 +1417,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
     ] {
         let tile = style.size()[1];
         let layout =
-            slider_preview_layout(ToolbarControl::BrushStrengthSlider, style, 1., 0., 1., &Localizer::shared(UiLanguage::English)).unwrap();
+            slider_preview_layout(ToolbarControl::BrushStrengthSlider, style, 1., 0., 1., 1., &Localizer::shared(UiLanguage::English)).unwrap();
         assert_eq!(layout.radius, style.corner_radius());
         assert_eq!(
             layout.bookmark,
@@ -1433,7 +1436,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
         );
         assert_eq!(layout.viewport.y, tile);
         let size =
-            slider_preview_layout(ToolbarControl::BrushSizeSlider, style, 64., 0., 1., &Localizer::shared(UiLanguage::English)).unwrap();
+            slider_preview_layout(ToolbarControl::BrushSizeSlider, style, 64., 0., 1., 1., &Localizer::shared(UiLanguage::English)).unwrap();
         assert_eq!(size.header_fade, 65. * tile / 54., "{style:?} header fade");
         assert!(layout.stamp.y >= tile);
     }
@@ -1444,6 +1447,7 @@ fn slider_preview_geometry_and_embedded_opacity_are_shared() {
             TileStyle::Small,
             f32::INFINITY,
             180.,
+            1.,
             1.
         , &Localizer::shared(UiLanguage::English))
         .is_err()
@@ -1603,6 +1607,27 @@ fn a_shown_dab_keeps_its_own_extent_until_its_new_shape_arrives() {
     let second=s.renderer_mut().requests.last().unwrap().0;
     s.renderer_mut().complete(second,9);
     assert_eq!(s.toolbar_stamp(context,Some(first)).unwrap().unwrap().extent,varied);
+}
+
+#[test]
+fn size_preview_shows_the_tip_at_its_on_screen_size_for_the_current_zoom() {
+    let mut s=UiSession::blank(StampRecorder::default(),[1000,1000],Platform::Gtk).unwrap();
+    s.set_viewport([500.,500.],[1000,1000]).unwrap();
+    s.state.camera.zoom=3.;
+    let context=s.state().toolbar_context();
+    assert!(s.toolbar_stamp(context,None).unwrap().is_none());
+    let first=s.renderer_mut().requests[0].0;
+    s.renderer_mut().complete(first,7);
+    let stamp=s.toolbar_stamp(context,None).unwrap().unwrap();
+    assert_eq!(stamp.view_scale,1.5);
+    let size=|stamp:&BrushStamp|slider_preview_layout(ToolbarControl::BrushSizeSlider,TileStyle::Small,40.,180.,
+        stamp.extent,stamp.view_scale,&Localizer::shared(UiLanguage::English)).unwrap().stamp.width;
+    assert_eq!(size(&stamp),40.*stamp.extent*1.5);
+    s.state.camera.zoom=0.5;
+    let zoomed_out=s.toolbar_stamp(context,Some(first)).unwrap().unwrap();
+    assert!(zoomed_out.alpha.is_empty() && !zoomed_out.pending && zoomed_out.view_scale==0.25);
+    assert_eq!(s.renderer_mut().requests.len(),1,"zoom reuses the rendered tip");
+    assert_eq!(size(&zoomed_out),40.*stamp.extent*0.25);
 }
 
 #[test]

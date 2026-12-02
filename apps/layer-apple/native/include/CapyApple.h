@@ -196,6 +196,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     float extent;
+    float view_scale;
     size_t count;
 } CapyBrushStampInfo;
 CapyBrushStamp capy_apple_toolbar_stamp(CapyApple app, const char *context, uint64_t known_request);

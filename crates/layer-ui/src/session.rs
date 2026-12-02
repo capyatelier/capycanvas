@@ -1152,9 +1152,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return false;
         }
-        let scale = self
-            .logical_viewport
-            .map_or(1.0, |v| self.state.camera.viewport[0] as f32 / v[0]);
+        let scale = self.surface_scale();
         if blocked {
             view.center = [event.surface_position.x / scale, event.surface_position.y / scale];
             view.mode = CursorShape::Cross;
@@ -1944,6 +1942,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn panel_measurement_cache(&self)->crate::panel_measurements::PanelMeasurementCache {
         let mut cache=self.panel_measurements.clone();
         cache.identities=crate::measurement_shape::identities(&self.state);cache
+    }
+    fn surface_scale(&self) -> f32 {
+        self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON))
+    }
+    pub(crate) fn document_scale(&self) -> f32 {
+        self.state.camera.zoom / self.surface_scale()
     }
     fn workspace_viewport(&self)->[f32;2] {
         self.logical_viewport.or(self.interaction.viewport).unwrap_or(self.state.camera.viewport.map(|value|value as f32))
@@ -5075,9 +5079,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let before = self.phone_layout().map(|p| p.edge);
         let after = self.state.phone_presentation(logical).map(|p| p.edge);
         let transition = if before != after { self.cancel_phone_presentation()? } else { 0 };
-        let old_scale = self
-            .logical_viewport
-            .map_or(1.0, |v| self.state.camera.viewport[0] as f32 / v[0]);
+        let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
         let resized = self.state.camera.viewport != physical;
         if resized {

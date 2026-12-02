@@ -9,7 +9,7 @@ final class NativeBrushStamp: @unchecked Sendable {
         var info = CapyBrushStampInfo()
         guard capy_brush_stamp_read(handle, &info) else { capy_brush_stamp_free(handle); return nil }
         self.handle = handle
-        metadata = JSON(["request_id": info.request, "pending": info.pending, "width": info.width, "height": info.height, "extent": Double(info.extent)])
+        metadata = JSON(["request_id": info.request, "pending": info.pending, "width": info.width, "height": info.height, "extent": Double(info.extent), "view_scale": Double(info.view_scale)])
         count = info.count
     }
     deinit { capy_brush_stamp_free(handle) }

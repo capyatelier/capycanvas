@@ -468,6 +468,7 @@ struct BrushPreview {
     selected: Cell<Option<bool>>,
     request: Cell<Option<u64>>,
     extent: Cell<f32>,
+    view_scale: Cell<f32>,
     image: RefCell<Option<gtk::cairo::ImageSurface>>,
 }
 
@@ -971,7 +972,7 @@ impl Component {
                     let Some(preview)=component.preview.borrow().clone() else { return; };
                     let image=preview.image.borrow();
                     let Some(image)=image.as_ref() else { return; };
-                    let Ok(layout) = component.preview_layout(preview.extent.get(), &w.localization()) else {
+                    let Ok(layout) = component.preview_layout(&preview, &w.localization()) else {
                         return;
                     };
                     let b = layout.stamp;
@@ -1044,6 +1045,7 @@ impl Component {
                 selected: Cell::new(None),
                 request: Cell::new(None),
                 extent: Cell::new(1.),
+                view_scale: Cell::new(1.),
                 image: RefCell::new(None),
             })));
         }
@@ -1061,6 +1063,7 @@ impl Component {
         let result = self.context.get().and_then(|context| w.gpu.borrow_mut().as_mut().and_then(|gpu|
             gpu.session.toolbar_stamp(context, preview.request.get()).ok()).flatten());
         let Some(stamp) = result else { return; };
+        preview.view_scale.set(stamp.view_scale);
         if stamp.alpha.is_empty() { return; }
         let Ok(image) = gtk::cairo::ImageSurface::create_for_data(stamp.alpha,
             gtk::cairo::Format::A8, stamp.width as i32, stamp.height as i32, stamp.width as i32) else {
@@ -1070,20 +1073,21 @@ impl Component {
         preview.extent.set(stamp.extent);
         preview.image.replace(Some(image));
     }
-    fn preview_layout(&self, extent: f32, localization: &layer_ui::Localizer) -> Result<SliderPreviewLayout, String> {
+    fn preview_layout(&self, preview: &BrushPreview, localization: &layer_ui::Localizer) -> Result<SliderPreviewLayout, String> {
         slider_preview_layout(
             self.control,
             self.root.imp().style.get(),
             self.value.get(),
             self.root.width().max(self.root.height()) as f32,
-            extent,
+            preview.extent.get(),
+            preview.view_scale.get(),
          localization)
     }
     fn update_preview(&self, localization: &layer_ui::Localizer) {
         let Some(preview) = self.preview.borrow().clone() else {
             return;
         };
-        let Ok(layout) = self.preview_layout(preview.extent.get(), localization) else {
+        let Ok(layout) = self.preview_layout(&preview, localization) else {
             return;
         };
         preview.area.set_content_width(layout.side as i32);

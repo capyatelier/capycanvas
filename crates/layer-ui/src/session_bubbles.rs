@@ -415,8 +415,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (tool_settings::shapes_dab(r.setting) || tool_settings::shapes_taper(r.setting))).and_then(|r| {
             let size = if tool_settings::shapes_taper(r.setting) { TAPER_STAMP } else {
                 let size = ToolbarNumericBinding::BrushSize.field(state)?.value;
-                let scale = self.logical_viewport.map_or(1., |v| (state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
-                [size * state.camera.zoom / scale; 2]
+                [size * self.document_scale(); 2]
             };
             Some(BubbleStamp { center: r.at, size, color: state.colors.definition() })
         });

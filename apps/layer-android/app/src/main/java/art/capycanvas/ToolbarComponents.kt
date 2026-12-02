@@ -77,6 +77,9 @@ private fun formatted(language: String, control: JSONObject, value: Float, units
                         copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(alpha))
                     }.asImageBitmap()
                 }
+            } else if (reply != null) result?.let { (stamp, image) ->
+                val scale = JSONObject(reply[0] as String).getDouble("view_scale")
+                if (scale != stamp.getDouble("view_scale")) result = JSONObject(stamp.toString()).put("view_scale", scale) to image
             }
             withFrameNanos {}
         }
@@ -722,7 +725,7 @@ internal fun menuButtonWidth(caption: String, textWidth: (String) -> Float, dens
     val host = LocalCanvasHost.current
     val density = LocalDensity.current.density
     val colors = LocalPalette.current
-    val layout = toolbarUi(host.languageTag, obj("type" to "slider_preview", "control" to control, "style" to style, "value" to value, "length" to length, "extent" to stamp.number("extent")))
+    val layout = toolbarUi(host.languageTag, obj("type" to "slider_preview", "control" to control, "style" to style, "value" to value, "length" to length, "extent" to stamp.number("extent"), "view_scale" to stamp.number("view_scale")))
     val provider = remember(vertical, density) { object : PopupPositionProvider {
         override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
             val gap = (8*density).toInt(); val p = popupContentSize; val a = anchorBounds

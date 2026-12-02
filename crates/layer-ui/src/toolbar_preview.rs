@@ -146,10 +146,11 @@ pub fn slider_preview_layout(
     value: f32,
     length: f32,
     extent: f32,
+    view_scale: f32,
     localizer: &Localizer,
 ) -> Result<SliderPreviewLayout, String> {
     let binding = control.slider().ok_or("Not a slider")?;
-    if !extent.is_finite() || extent <= 0. {
+    if !extent.is_finite() || extent <= 0. || !view_scale.is_finite() || view_scale <= 0. {
         return Err("Invalid stamp extent".into());
     }
     binding.numeric().validate(value, binding.label()).map_err(|reason| reason.message(localizer))?;
@@ -164,12 +165,10 @@ pub fn slider_preview_layout(
     };
     let available = side - tile - 16.;
     let fitted = binding != ToolbarNumericBinding::BrushSize;
-    // Size remains in document pixels. Oversized tips are clipped by the preview
-    // viewport instead of making the largest sizes all look identical.
     let diameter = if fitted {
         available * 0.8
     } else {
-        value * extent.clamp(0.02, 50.)
+        value * extent.clamp(0.02, 50.) * view_scale
     };
     Ok(SliderPreviewLayout {
         side,
@@ -230,6 +229,7 @@ pub struct BrushStamp {
     pub width: u32,
     pub height: u32,
     pub extent: f32,
+    pub view_scale: f32,
     #[serde(serialize_with = "stamp_alpha")]
     pub alpha: Vec<u8>,
 }
@@ -356,7 +356,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some((id, owner, key, extent)) = self.brush_stamps.flight.take_if(|(id, ..)| *id == image.request_id)
                 && owner == context {
                 let slot = key.0 as usize;
-                self.brush_stamps.ready[slot] = Some((owner, key, BrushStamp { request_id: id, pending: false, width: image.width, height: image.height, extent, alpha: image.bytes }));
+                self.brush_stamps.ready[slot] = Some((owner, key, BrushStamp { request_id: id, pending: false, width: image.width, height: image.height, extent, view_scale: 1., alpha: image.bytes }));
             }
         }
     }
@@ -381,6 +381,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         Ok(delivered.or_else(|| self.brush_stamps.ready[slot].as_ref().map(|(_, _, stamp)| stamp.clone()))
-            .map(|mut stamp| { stamp.pending = !current; stamp }))
+            .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.document_scale(); stamp }))
     }
 }

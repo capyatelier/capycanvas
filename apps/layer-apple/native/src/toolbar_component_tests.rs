@@ -33,7 +33,7 @@ fn apple_stamp_bytes_match_the_canonical_mask_and_known_receipts_omit_pixels() {
         let actual = copied_bytes(info.count, |offset, output, length| unsafe { capy_brush_stamp_copy(stamp, offset, output, length) });
         assert_eq!(actual, expected);
         assert_eq!([info.width, info.height], ["width", "height"].map(|side| canonical[side].as_u64().unwrap() as u32));
-        assert_eq!(info.extent, canonical["extent"].as_f64().unwrap() as f32);
+        assert_eq!([info.extent, info.view_scale], ["extent", "view_scale"].map(|key| canonical[key].as_f64().unwrap() as f32));
         let request = info.request;
         unsafe { capy_brush_stamp_free(stamp) };
         assert!(!unsafe { capy_brush_stamp_read(stamp, &mut info) });
@@ -43,6 +43,7 @@ fn apple_stamp_bytes_match_the_canonical_mask_and_known_receipts_omit_pixels() {
         assert_eq!(receipt.request, request);
         assert!(!receipt.pending);
         assert_eq!(receipt.count, 0);
+        assert_eq!(receipt.view_scale, canonical["view_scale"].as_f64().unwrap() as f32);
         assert!(unsafe { capy_brush_stamp_copy(known, 0, std::ptr::null_mut(), 0) });
         unsafe { capy_brush_stamp_free(known) };
     }
@@ -329,7 +330,7 @@ fn apple_toolbar_queries_match_the_shared_transport_without_a_session() {
         json!({"type":"choice_style","labeled":true}),
         json!({"type":"choice_style","labeled":true,"style":"large"}),
         json!({"type":"choice_style","labeled":false,"style":"large"}),
-        json!({"type":"slider_preview","control":{"kind":"brush_strength_slider"},"style":"medium","value":0.5,"length":176,"extent":64}),
+        json!({"type":"slider_preview","control":{"kind":"brush_strength_slider"},"style":"medium","value":0.5,"length":176,"extent":64,"view_scale":1}),
     ] {
         let expected = layer_ui::toolbar_ui(serde_json::from_value(request.clone()).unwrap(), &prepared.with(|native|native.host.session.localization().clone())).unwrap();
         assert_eq!(localized_stateless(capy_apple_toolbar_ui, request.to_string()), expected, "{request}");
