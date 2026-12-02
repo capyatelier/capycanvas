@@ -98,9 +98,9 @@ the pen every frame. On pen-up, the curve completes through its held endpoint, p
 The up event's own pressure is not used: the lift continues the last measured
 fall for at most one input interval. An enabled preview lands over 32 ms before
 publication. The landing shows only the final stroke, built once at pen-up and
-drawn out to the lift point, and publication saves those same contacts. With preview off there
-is no settlement wait. At strength zero, a pen-up waits only while its uncommitted samples still
-expect sensor updates, at most 32 ms after the latest one. Live drawing and
+drawn out to the lift point, and publication saves those same contacts. With preview off or
+at strength zero, a pen-up waits only while its uncommitted samples still expect sensor
+updates, at most 32 ms after the latest one. Live drawing and
 replay use the same completion path, including Smudge.
 
 The [input policy](input.md#prediction-and-corrections) keeps smoothing preview

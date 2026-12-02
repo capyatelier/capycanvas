@@ -81,22 +81,18 @@ impl PreviewTip {
         start: usize,
         output: &mut Vec<Dab>,
     ) -> Option<TipSource> {
-        if !input.feedback.enabled {
-            tip.flush_contact(input.brush, output);
-            return None;
-        }
         let latest = *input.real.last()?;
-        let estimate = if input.ending.is_none() && !input.boundary {
+        let estimate = if input.feedback.enabled && input.ending.is_none() && !input.boundary {
             self.prediction.estimate_for(input.real, input.platform, input.requested, input.now, input.transform, input.feedback)
         } else { None };
         let predicted: Vec<_> = if input.ending.is_none() {
-            let points = estimate.filter(|_| input.feedback.enabled).map_or_else(Vec::new, |estimate| {
+            let points = estimate.map_or_else(Vec::new, |estimate| {
                 self.prediction.preview_points(latest, input.platform, estimate).collect()
             });
             self.preview_taper = estimate.is_some_and(|estimate| estimate.source != TipSource::Real);
             points
         } else { Vec::new() };
-        let has_field = if let Some(model) = generator.preview_model(input.brush, input.real, input.ending.is_some()) {
+        let has_field = if let Some(model) = generator.preview_model(input.brush, input.real, input.ending.is_some()).filter(|_| input.feedback.enabled) {
             if let Some(ready) = input.ending {
                 self.curve_preview.land(input.now, ready, model);
             } else {
@@ -128,7 +124,7 @@ impl PreviewTip {
             }
             return estimate.filter(|_| input.ending.is_none()).map(|estimate| estimate.source);
         }
-        let Some(estimate) = estimate.filter(|_| input.feedback.enabled) else {
+        let Some(estimate) = estimate else {
             tip.flush_contact(input.brush, output);
             return None;
         };

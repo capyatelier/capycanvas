@@ -2115,11 +2115,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(active) = self.active_stroke.as_ref() else {
             return;
         };
-        if !active.feedback.enabled {
-            return;
-        }
         let real = self.builder.real_points();
-        let geometry = finalized_count_at(real, self.finalized_real_points, silence_micros);
+        let geometry = if active.feedback.enabled { finalized_count_at(real, self.finalized_real_points, silence_micros) } else { real.len() };
         let count = if self.estimates.live.is_empty() {
             geometry
         } else {
@@ -2596,11 +2593,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .last()
                     .expect("begin adds a point");
                 self.begin_clone_stroke(point.position, offset);
-                if feedback.enabled {
-                    self.track_estimate(event, transform);
-                } else {
-                    self.append_real_point(0, false);
-                }
+                self.track_estimate(event, transform);
             }
             PenPhase::Move => {
                 if self.active_stroke.is_none() {
@@ -2617,10 +2610,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if active.feedback.enabled {
                     self.recording.observe(event);
                     active.tip.prediction.observe(event);
-                    self.track_estimate(event, transform);
-                } else if !event.flags.contains(SampleFlags::PREDICTED) {
-                    self.append_real_point(self.builder.real_points().len() - 1, false);
                 }
+                self.track_estimate(event, transform);
             }
             PenPhase::Up => {
                 if self.active_stroke.is_none() {
@@ -2768,13 +2759,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn finish_contact_dabs(&mut self) {
-        if self.active_stroke.as_ref().expect("stroke is active").feedback.enabled {
-            self.finalize_active_tail();
-        } else if self.builder.ending() {
-            self.append_real_point(self.builder.real_points().len() - 1, true);
-        } else {
-            self.append_real_dab(None, true);
-        }
+        self.finalize_active_tail();
         self.release_taper(Release::All);
     }
 
@@ -3008,11 +2993,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         let input = TipInput {
             real: self.builder.real_points(),
-            pending: if active.feedback.enabled {
-                &self.builder.real_points()[self.finalized_real_points..]
-            } else {
-                &[]
-            },
+            pending: &self.builder.real_points()[self.finalized_real_points..],
             platform: if feedback.use_platform_prediction { self.builder.predicted_points() } else { &[] }, brush: &active.brush, feedback,
             transform: self.view.document_to_surface, now: now_elapsed, requested: requested_elapsed,
             ending: self.pending_up.and_then(|(_, parked)| self.builder.elapsed_micros_at(parked)),
@@ -7059,10 +7040,10 @@ mod tests {
             assert_eq!(submitted, persistent.len(), "{label}: every committed dab is submitted once");
             let high = PressureCurve::default().map(0.6);
             let accepted = stroke.points[..samples.len()].iter().filter(|point| point.pressure == high).count();
-            match (feedback, latency) {
-                (false, _) => assert_eq!(accepted, 0, "{label}: eager ink seals every sample"),
-                (true, 5) => assert_eq!(accepted, samples.len(), "{label}: timely updates reach the uncommitted suffix"),
-                _ => assert!(accepted > 0 && accepted < samples.len(), "{label}: {accepted} updates beat the sensor wait"),
+            if latency == 5 {
+                assert_eq!(accepted, samples.len(), "{label}: timely updates reach the uncommitted suffix");
+            } else {
+                assert!(accepted > 0 && accepted < samples.len(), "{label}: {accepted} updates beat the sensor wait");
             }
             let direct: Vec<PenEvent> = samples.iter().zip(stroke.points.iter()).map(|(sample, point)| PenEvent {
                 pressure: if point.pressure == high { 0.6 } else { 0.3 }, flags: SampleFlags::PRIMARY, ..*sample }).collect();
@@ -7496,16 +7477,13 @@ mod tests {
             input.push(correction).unwrap();
             engine.render_frame().unwrap();
             let corrected = engine.builder.real_points()[0];
-            if feedback {
-                assert_eq!(corrected.position, Point { x: 12., y: 16. });
-                assert_eq!(corrected.pressure, 0.9);
-                let axis = 2f32.sqrt().atan() / 2f32.sqrt();
-                assert!((corrected.tilt[0] - axis).abs() < 1e-6);
-                assert!((corrected.tilt[1] + axis).abs() < 1e-6);
-                assert_eq!(corrected.twist, 1.7);
-            } else {
-                assert_eq!(corrected, original, "eager ink commits its sample at once");
-            }
+            assert_ne!(corrected, original);
+            assert_eq!(corrected.position, Point { x: 12., y: 16. });
+            assert_eq!(corrected.pressure, 0.9);
+            let axis = 2f32.sqrt().atan() / 2f32.sqrt();
+            assert!((corrected.tilt[0] - axis).abs() < 1e-6);
+            assert!((corrected.tilt[1] + axis).abs() < 1e-6);
+            assert_eq!(corrected.twist, 1.7);
             let mut up = event(3, PenPhase::Up, -480.);
             up.surface_position.y = -284.;
             up.view_revision = 31;

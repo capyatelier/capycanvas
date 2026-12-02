@@ -16,8 +16,9 @@ brush shaders as committed drawing.
 The committed generator is never rewound. A configurable timestamp-bounded
 suffix remains provisional, its generator is cloned from the finalized
 frontier, and pen-up flushes the real suffix before removing the preview in the
-same GPU submission. Disabling the feature returns at pen-down to the original
-incremental path and emits no preview batch.
+same GPU submission. Disabling the feature commits each sample as it arrives,
+except samples that still expect sensor updates, which wait in a preview batch
+for at most the 50 ms sensor window.
 
 ## Goal
 
@@ -248,8 +249,8 @@ document semantics; see the [input correction contract](../internals/input.md).
 
 ## Latency gate and lower bound
 
-The disabled branch performs no tail scan, prediction, contact replay, preview
-allocation, or extra GPU command. Enabled prediction necessarily evaluates and
+The disabled branch performs no prediction or contact replay; it draws a preview
+only for samples that still expect sensor updates. Enabled prediction necessarily evaluates and
 rasterizes the contacts that make the future mark visible. Topmost source-over
 dry paint draws predicted contacts directly after composition and allocates no
 preview pages. One destination-aware batch reads committed pages and writes only

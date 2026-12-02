@@ -134,7 +134,8 @@ to occurrences the persistent brush has not consumed yet: the raster stroke's
 uncommitted suffix, or a vector line before its path is committed. Each occurrence
 keeps the original observation's camera, layer offset, ruler, pressure and tilt
 calibration and its own elapsed time. An unresolved estimate holds back
-persistent ink for at most 50 ms of sample time; there is no wall-clock deadline.
+persistent ink for at most 50 ms of sample time, with or without stroke
+prediction; there is no wall-clock deadline.
 A pen-up whose uncommitted samples still expect updates waits for them at every
 smoothing strength, at most 32 ms after the latest one, so the stored stroke keeps
 the measured lift (`pencil_lifts_take_the_force_corrections_that_follow_them`).

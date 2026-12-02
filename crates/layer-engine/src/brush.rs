@@ -577,20 +577,19 @@ impl DabGenerator {
         field: Option<&dyn PositionField>,
         output: &mut Vec<Dab>,
     ) -> Rect {
-        if !has_completions(brush) {
+        let Some(field) = field.filter(|_| has_completions(brush)) else {
             return self.append_with_field(point, brush, field, output);
-        }
+        };
         if brush.flow <= 0. || brush.opacity <= 0. {
             return Rect::EMPTY;
         }
         let previous = self.stabilized_input;
         let time = f64::from(point.elapsed_micros) * 1e-6;
-        let (position, pressure) = field.map_or((point.position, point.pressure), |field| field.sample(time));
+        let (position, pressure) = field.sample(time);
         let current = self.stabilize_pose(StrokePoint { pressure, ..point }, brush, position);
         let mut damage = Rect::EMPTY;
         if let Some(previous) =
             previous.filter(|previous| previous.elapsed_micros < point.elapsed_micros)
-            && let Some(field) = field
         {
             let tolerance = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
             damage = self.append_curve_interval(
