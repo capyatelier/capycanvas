@@ -1721,7 +1721,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.build_full_scene();
             self.rebuild_all = false;
         }
-        self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_boundary);
+        let awaiting_up = self.input.peek().is_some_and(|e| e.phase == PenPhase::Up);
+        self.build_predicted_preview(timestamp_ns, presentation_timestamp_ns, awaiting_up);
         self.composite_all |= rebuilt;
 
         let time = timestamp_ns.filter(|now| *now != 0).map_or(self.animation_time, |now| {
@@ -9416,6 +9417,34 @@ mod tests {
                 assert_replays_completed_stroke(&engine, preset);
             }
         }
+    }
+
+    #[test]
+    fn a_correction_left_at_the_queue_head_keeps_the_tip() {
+        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::OpaqueGouache);
+        let count = 1200;
+        for index in 0..count {
+            let t = index as f32 / (count - 1) as f32;
+            let mut sample = event(index as u64 + 1, if index == 0 { PenPhase::Down } else { PenPhase::Move }, 256. + 3584. * (t * 3.).fract());
+            sample.surface_position.y = 256. + 3584. * t;
+            sample.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+            producer.push(sample).unwrap();
+            producer.push(PenEvent { pressure: 0.7, flags: SampleFlags::CORRECTION, ..sample }).unwrap();
+        }
+        let tips = |engine: &CanvasEngine<RecordingRenderer>| engine.metrics().platform_prediction_frames + engine.metrics().engine_prediction_frames;
+        let mut waiting = 0;
+        for frame in 0..1000u64 {
+            let before = tips(&engine);
+            engine.render_frame_at((count as u64 + frame) * 1_000_000).unwrap();
+            if engine.input.peek().is_some_and(|event| event.flags.contains(SampleFlags::CORRECTION)) {
+                waiting += 1;
+                assert!(tips(&engine) > before, "frame {frame}");
+            }
+            if !engine.has_pending_input() {
+                break;
+            }
+        }
+        assert!(waiting > 0);
     }
 
     #[test]
