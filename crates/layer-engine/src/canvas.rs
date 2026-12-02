@@ -2046,60 +2046,60 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn process_input(&mut self) -> Result<(), EngineError<B::Error>> {
         self.reach_wet_boundaries();
-        if let Some((up, _)) = self.pending_up {
+        if self.pending_up.is_none() {
             for _ in 0..INPUT_BATCH {
-                if !self.input.peek().is_some_and(|event| event.phase == PenPhase::Hover || event.flags.contains(SampleFlags::CORRECTION)) { break; }
-                let event = self.input.pop().unwrap();
+                if self.finish_over_budget_contact()? {break;}
+                if self.active_stroke.is_some() && self.builder.real_points().len()>=MAX_CONTACT_POINTS {break;}
+                if self.input.peek().is_some_and(|event| original_up(&event)) && !self.backend.can_capture_raster() {
+                    break;
+                }
+                if self.active_stroke.is_none() && self.input.peek().is_some_and(|event| event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)) {
+                    self.replay_retouch_misses().map_err(EngineError::Document)?;
+                    if self.completed_replay_pending() {
+                        break;
+                    }
+                }
+                let next = self.input.peek().map(|event| *event);
+                if let Some(event) = next && self.contact_waits_for_refresh(&event)? {
+                    break;
+                }
+                let Some(event) = self.input.pop() else {
+                    break;
+                };
                 self.process_captured_event(event)?;
                 self.wet_input_consumed();
-            }
-            let parked = self.pending_up.unwrap().1;
-            let settled = self.frame_clock_ns.map_or(u32::MAX, |now| (now.saturating_sub(parked) / 1_000).min(u64::from(u32::MAX)) as u32);
-            let active = self.active_stroke.as_ref().unwrap();
-            let duration = active.momentum.as_ref().map_or_else(
-                || pen_up_settlement_micros(&active.brush.stabilization, !self.estimates.live.is_empty()),
-                |(tail, _)| (tail.len() as u32 * 1_000_000).div_ceil(60));
-            let interrupted = self.input.peek().is_some_and(|event| event.phase != PenPhase::Hover && !event.flags.contains(SampleFlags::CORRECTION));
-            let finish = self.frame_clock_ns.is_none() || settled >= duration || interrupted
-                || active.momentum.as_ref().is_some_and(|(tail, emitted)| *emitted == tail.len());
-            self.advance_momentum(if finish { u32::MAX } else { settled });
-            if finish && self.backend.can_capture_raster() {
-                self.process_captured_event(up)?;
-            }
-            return Ok(());
-        }
-        for _ in 0..INPUT_BATCH {
-            if self.finish_over_budget_contact()? {break;}
-            if self.active_stroke.is_some() && self.builder.real_points().len()>=MAX_CONTACT_POINTS {break;}
-            if self.input.peek().is_some_and(|event| original_up(&event)) && !self.backend.can_capture_raster() {
-                break;
-            }
-            if self.active_stroke.is_none() && self.input.peek().is_some_and(|event| event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)) {
-                self.replay_retouch_misses().map_err(EngineError::Document)?;
-                if self.completed_replay_pending() {
+                // Publish one contact boundary before consuming the next contact.
+                // This keeps each undo revision tied to its exact GPU queue point.
+                if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
                     break;
                 }
+                if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
+                    self.advance_finalized_prefix(0);
+                    if frame_steps::material_page_jobs(&self.batches) >= frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME {
+                        break;
+                    }
+                }
             }
-            let next = self.input.peek().map(|event| *event);
-            if let Some(event) = next && self.contact_waits_for_refresh(&event)? {
-                break;
-            }
-            let Some(event) = self.input.pop() else {
-                break;
-            };
+        }
+        let Some((up, _)) = self.pending_up else { return Ok(()); };
+        for _ in 0..INPUT_BATCH {
+            if !self.input.peek().is_some_and(|event| event.phase == PenPhase::Hover || event.flags.contains(SampleFlags::CORRECTION)) { break; }
+            let event = self.input.pop().unwrap();
             self.process_captured_event(event)?;
             self.wet_input_consumed();
-            // Publish one contact boundary before consuming the next contact.
-            // This keeps each undo revision tied to its exact GPU queue point.
-            if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
-                break;
-            }
-            if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
-                self.advance_finalized_prefix(0);
-                if frame_steps::material_page_jobs(&self.batches) >= frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME {
-                    break;
-                }
-            }
+        }
+        let parked = self.pending_up.unwrap().1;
+        let settled = self.frame_clock_ns.map_or(u32::MAX, |now| (now.saturating_sub(parked) / 1_000).min(u64::from(u32::MAX)) as u32);
+        let active = self.active_stroke.as_ref().unwrap();
+        let duration = active.momentum.as_ref().map_or_else(
+            || pen_up_settlement_micros(&active.brush.stabilization, !self.estimates.live.is_empty()),
+            |(tail, _)| (tail.len() as u32 * 1_000_000).div_ceil(60));
+        let interrupted = self.input.peek().is_some_and(|event| event.phase != PenPhase::Hover && !event.flags.contains(SampleFlags::CORRECTION));
+        let finish = self.frame_clock_ns.is_none() || settled >= duration || interrupted
+            || active.momentum.as_ref().is_some_and(|(tail, emitted)| *emitted == tail.len());
+        self.advance_momentum(if finish { u32::MAX } else { settled });
+        if finish && self.backend.can_capture_raster() {
+            self.process_captured_event(up)?;
         }
         Ok(())
     }

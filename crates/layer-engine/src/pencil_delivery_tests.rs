@@ -209,7 +209,7 @@ fn pencil_sensor_noise_keeps_the_platform_tip() {
 }
 
 #[test]
-fn pencil_lifts_store_the_force_corrections_that_follow_them() {
+fn pencil_lifts_take_the_force_corrections_that_follow_them() {
     let force = |k: usize| if k < 8 { 0.6 } else { 0.6 * (14 - k) as f32 / 7. };
     let curve: PressureCurve = layer_core::PressureResponse::default().into();
     for strength in [0., 0.1] {
@@ -255,6 +255,8 @@ fn pencil_lifts_store_the_force_corrections_that_follow_them() {
             engine.render_frame_for(start, start + 14_500_000).unwrap();
             let mut delivered = 0;
             let mut stroke = None;
+            let mut released = None;
+            let pressures = |points: &[layer_core::StrokePoint]| points[..14].iter().map(|point| point.pressure).collect::<Vec<_>>();
             for frame in 1..40u64 {
                 let now = start + frame * 8_333_333;
                 while delivered < deliveries.len() && deliveries[delivered].0 <= now {
@@ -263,11 +265,16 @@ fn pencil_lifts_store_the_force_corrections_that_follow_them() {
                 }
                 engine.render_frame_for(now, now + 14_500_000).unwrap();
                 stroke = stroke.or_else(|| engine.completed_stroke.clone());
+                if released.is_none() && (engine.pending_up.is_some() || stroke.is_some()) {
+                    released = Some(pressures(stroke.as_ref().map_or(engine.builder.real_points(), |stroke| &stroke.points)));
+                }
             }
             let stroke = stroke.unwrap_or_else(|| panic!("{label}: the stroke closes"));
-            let stored: Vec<f32> = stroke.points[..14].iter().map(|point| point.pressure).collect();
             let measured: Vec<f32> = (0..14).map(|k| curve.map(force(k))).collect();
-            assert_eq!(stored, measured, "{label}: the stored stroke keeps the Pencil's measured force");
+            assert_eq!(pressures(&stroke.points), measured, "{label}: the stored stroke keeps the Pencil's measured force");
+            if late_ns < 8_333_333 {
+                assert_eq!(released, Some(measured), "{label}: the release frame draws the measured lift");
+            }
             let mut replay = Vec::new();
             DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
             assert_eq!(engine.backend().persistent, replay, "{label}: the canvas shows the stored stroke");
