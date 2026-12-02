@@ -418,12 +418,13 @@ repository history.
 ## Saved-data fixtures
 
 Before tagging, run the ignored `write_compat_fixtures` tests with the release
-version already set, `CAPY_RELEASE_VERSION` set to that version, and
+version already set, `CAPY_RELEASE_VERSION` exported as that version, and
 `CAPY_COMPAT_OUT` naming each crate's new
 `tests/compat/<release>/` directory. Use the release commit's own writers,
 including the real SQLite and Web store encoders:
 
 ```bash
+export CAPY_RELEASE_VERSION
 CAPY_COMPAT_OUT="$PWD/crates/layer-workspace/tests/compat/$CAPY_RELEASE_VERSION" \
   cargo test --locked -p layer-workspace --features native write_compat_fixtures -- --ignored
 for crate in layer-core layer-ui layer-host; do

@@ -1,6 +1,7 @@
 use crate::*;
 use layer_ui::{EditingState, Localizer, Platform, UiLanguage};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn fixture_root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat") }
@@ -12,10 +13,24 @@ fn write_json(directory: &Path, name: &str, value: &impl serde::Serialize) {
 #[ignore]
 fn write_compat_fixtures() {
     let directory = PathBuf::from(std::env::var_os("CAPY_COMPAT_OUT").expect("CAPY_COMPAT_OUT"));
-    generate(&directory);
+    generate(&directory, std::env::var_os("CAPY_RELEASE_VERSION").is_some());
 }
 
-fn generate(output: &Path) {
+fn brush_ids_in(value: &Value) -> BTreeSet<u64> {
+    match value {
+        Value::Array(items) => items.iter().flat_map(brush_ids_in).collect(),
+        Value::Object(fields) => {
+            let id = if fields.get("kind").is_some_and(|kind| kind == "brush") { fields.get("id") } else { fields.get("brush") };
+            fields.values().flat_map(brush_ids_in).chain(id.and_then(Value::as_u64)).collect()
+        }
+        _ => BTreeSet::new(),
+    }
+}
+fn released_brush_ids() -> BTreeSet<u64> {
+    brush_ids_in(&serde_json::from_slice(&std::fs::read(fixture_root().join("1.0.15/entities.json")).unwrap()).unwrap())
+}
+
+fn generate(output: &Path, release: bool) {
     let directory = crate::test_support::temp_dir("compat-generator");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::create_dir_all(output).unwrap();
@@ -57,7 +72,8 @@ fn generate(output: &Path) {
     let mut controls: Vec<_> = layer_ui::CommandId::ALL.into_iter().map(|command| layer_ui::ToolbarControl::Command {command}).collect();
     controls.extend(layer_ui::ToolSlotId::ALL.into_iter().map(|slot| layer_ui::ToolbarControl::ToolSlot {slot}));
     controls.extend(layer_ui::Panel::ALL.into_iter().map(|panel| layer_ui::ToolbarControl::Panel {panel}).filter(|control| control.validate_admission().is_ok()));
-    controls.extend(layer_ui::brush_ids().map(|id| layer_ui::ToolbarControl::Brush {id}));
+    let released = released_brush_ids();
+    controls.extend(layer_ui::brush_ids().filter(|id| release || released.contains(&u64::from(*id))).map(|id| layer_ui::ToolbarControl::Brush {id}));
     let definition = ToolbarDefinition {name: "Release toolbar".into(), tiles: controls.into_iter().enumerate().map(|(index,control)| layer_ui::ToolbarTile {id:index as u32+1,control,slider_style:Default::default()}).collect(), tile_style: layer_ui::TileStyle::Large, hide_tab: true};
     definition.validate().unwrap();
     let toolbar = Entity::toolbar(definition, 1000);
@@ -232,10 +248,11 @@ fn check_release(release: &str) {
 #[test]
 fn generated_compat_fixtures_load_without_expectations() {
     let directory = crate::test_support::temp_dir("generated-compat");
-    generate(&directory);
+    generate(&directory, false);
     std::fs::create_dir(directory.join("newer")).unwrap();
     std::fs::write(directory.join("newer/later-kind.json"), b"{}").unwrap();
-    check_inputs(&directory, |_,_| {});
+    let released = released_brush_ids();
+    check_inputs(&directory, |name,value| if !name.starts_with("editing") { assert_eq!(brush_ids_in(&value).difference(&released).next(), None, "{name}"); });
     std::fs::remove_dir_all(directory).unwrap();
 }
 

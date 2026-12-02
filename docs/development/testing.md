@@ -206,7 +206,9 @@ fixture generators in private temporary storage and reads every generated input
 through the release loaders without expectation files; output excludes markers
 and locks. A generator writes inputs in a form an earlier release may not know
 under `newer/`: a `.capy` there may open view-only when it copies byte for byte,
-and the workspace loader skips the folder.
+and the workspace loader skips the folder. Without `CAPY_RELEASE_VERSION`, as in
+`downgrade`, the workspace generator's toolbar keeps only brushes the 1.0.15
+inputs use, and the workspace test checks that.
 
 `generated_saved_documents_set_every_field` (UI) checks non-default saved fields,
 including serde omissions; `generated_fixtures_cover_every_saved_value` (core)
