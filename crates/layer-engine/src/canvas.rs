@@ -244,6 +244,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     evaluation_context: layer_core::authored::EvaluationContext,
     metrics: EngineMetrics,
     admitted_pen: bool,
+    predicting_tools: Vec<ToolKind>,
     wet: wet::WetTargets,
 }
 
@@ -334,6 +335,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             evaluation_context,
             metrics: EngineMetrics::default(),
             admitted_pen: false,
+            predicting_tools: Vec::new(),
             wet: Default::default(),
         })
     }
@@ -367,7 +369,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
-            animation_seed:_,evaluation_context:_,metrics:_,admitted_pen:_,wet:_}=self;
+            animation_seed:_,evaluation_context:_,metrics:_,admitted_pen:_,predicting_tools:_,wet:_}=self;
         editor.capture_session(self.capture_artwork(session_generation)?)
     }
 
@@ -2322,6 +2324,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let active = self.active_stroke.as_mut().unwrap();
                 if !event.flags.contains(SampleFlags::PREDICTED) {
                     active.last_real_frame_ns = self.frame_clock_ns;
+                } else if !self.predicting_tools.contains(&event.tool) {
+                    self.predicting_tools.push(event.tool);
                 }
                 if active.feedback.enabled {
                     self.recording.observe(event);
@@ -2693,17 +2697,22 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 return;
             }
         };
+        let policy = InstantFeedbackConfig {
+            use_platform_prediction: active.feedback.use_platform_prediction
+                && self.builder.last_event().is_some_and(|event| self.predicting_tools.contains(&event.tool)),
+            ..active.feedback
+        };
         let feedback = if active.style.execution == BrushExecution::Liquify {
-            InstantFeedbackConfig { use_platform_prediction: false, prediction_horizon_micros: 0, ..active.feedback }
+            InstantFeedbackConfig { use_platform_prediction: false, prediction_horizon_micros: 0, ..policy }
         } else {
-            active.feedback
+            policy
         };
         let (now_elapsed, requested_elapsed) = tip_times(feedback, latest,
             |timestamp| self.builder.elapsed_micros_at(timestamp).unwrap_or(latest.elapsed_micros), timestamp_ns, presentation_timestamp_ns);
         if active.feedback.enabled {
             self.recording.query(
                 crate::recording::Policy {
-                    config: active.feedback,
+                    config: policy,
                     transform: self.view.document_to_surface,
                 },
                 now_elapsed,
@@ -6672,6 +6681,49 @@ mod tests {
             assert!(stroke.points == reference.points, "{label}: the stroke keeps the values its commit boundary accepted");
             assert!(persistent == expected, "{label}: committed ink matches the same values drawn directly");
         }
+    }
+
+    #[test]
+    fn native_prediction_starts_only_for_a_pointer_kind_that_has_predicted() {
+        fn stroke(input: &mut InputProducer<PenEvent>, engine: &mut CanvasEngine<RecordingRenderer>, contact: u64, predicted: bool) -> (u64, u64) {
+            let before = (engine.metrics().engine_prediction_frames, engine.metrics().platform_prediction_frames);
+            let start = contact * 1_000_000_000;
+            let mut last = event(contact * 100, PenPhase::Down, 4.);
+            for index in 0..12u64 {
+                last = PenEvent {
+                    sequence: contact * 100 + index,
+                    timestamp_ns: start + index * 4_166_667,
+                    phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 4. + index as f32 * 8., y: 64. },
+                    ..last
+                };
+                input.push(last).unwrap();
+                if predicted && index > 0 {
+                    input.push(PenEvent { timestamp_ns: last.timestamp_ns + 16_666_667, surface_position: Point { x: last.surface_position.x + 32., y: 64. },
+                        flags: SampleFlags::PREDICTED, ..last }).unwrap();
+                }
+                engine.render_frame_for(last.timestamp_ns, last.timestamp_ns + 8_333_333).unwrap();
+            }
+            input.push(PenEvent { sequence: last.sequence + 1, phase: PenPhase::Up, timestamp_ns: last.timestamp_ns + 4_166_667, ..last }).unwrap();
+            let mut clock = last.timestamp_ns;
+            while engine.has_active_stroke() || engine.has_pending_input() {
+                clock += 8_333_333;
+                assert!(clock < start + 900_000_000, "contact {contact} did not finish");
+                engine.render_frame_at(clock).unwrap();
+            }
+            (engine.metrics().engine_prediction_frames - before.0, engine.metrics().platform_prediction_frames - before.1)
+        }
+        let (mut input, mut engine) = engine("native per pointer kind", 256, 128);
+        engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
+        engine.render_frame().unwrap();
+        for contact in 1..=2 {
+            let (smooth, native) = stroke(&mut input, &mut engine, contact, false);
+            assert!(smooth > 0 && native == 0, "contact {contact}: {smooth} Smooth Motion, {native} native frames");
+        }
+        let (_, native) = stroke(&mut input, &mut engine, 3, true);
+        assert!(native > 0);
+        let (smooth, native) = stroke(&mut input, &mut engine, 4, false);
+        assert!(smooth == 0 && native > 0, "{smooth} Smooth Motion, {native} native frames");
     }
 
     #[test]

@@ -47,7 +47,10 @@ fn recorded_production_queries_replay_exactly() {
                 now + 8000,
                 now,
                 engine.view.document_to_surface,
-                active.feedback,
+                InstantFeedbackConfig {
+                    use_platform_prediction: false,
+                    ..active.feedback
+                },
             )
             .unwrap();
         expected.push(forecast.point.position);
