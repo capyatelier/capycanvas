@@ -66,7 +66,17 @@ fn continuity_memory_resets_on_policy_view_native_handoff_and_stale_input() {
         .estimate_for(&real, &[], now + 116000, now + 100000, IDENTITY, cfg)
         .unwrap();
     assert_eq!(tip.source, TipSource::Real);
-    assert!(warm.last_motion.is_none() && warm.output.is_none());
+    assert!(warm.output.is_none() && warm.last_motion.is_some());
+    let mut fresh = PredictionState::default();
+    for i in 0..40 {
+        let time = now + 100_000 + i * 4000;
+        real.push(point(256. + i as f32 * 3.2, 0., time));
+        assert_eq!(
+            warm.estimate_for(&real, &[], time + 16000, time, IDENTITY, cfg),
+            fresh.estimate_for(&real, &[], time + 16000, time, IDENTITY, cfg),
+            "memory older than its own age limits must not survive a silence"
+        );
+    }
 }
 
 #[test]

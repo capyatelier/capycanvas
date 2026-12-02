@@ -21,6 +21,7 @@ const MAX_PREDICTION_HORIZON_MICROS: u32 = 64_000;
 const MAX_PREDICTION_DISTANCE_PX: f32 = 512.0;
 /// Real input newer than this remains in the replaceable tail.
 const FINALIZATION_LAG_MICROS: u32 = 8_000;
+const DELIVERY_WINDOW: usize = 8;
 /// Physical-pixel distance limit, independent of document zoom. Smooth Motion
 /// prediction applies this to future travel beyond frame time, separately
 /// compensating for input age; total extrapolation is still capped at 512 px.
@@ -108,15 +109,8 @@ pub(crate) struct PredictionState {
     last_motion: Option<motion_fit::MotionFit>,
     continuing: bool,
     transform: Option<[f32; 6]>,
-    arrival: Option<Arrival>,
+    arrivals: VecDeque<(u32, u32)>,
     native_contact: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Arrival {
-    sample: u32,
-    seen: u32,
-    span: u32,
 }
 
 /// Motion and timing components of Smooth Motion. Neither is an independently
@@ -394,26 +388,32 @@ impl PredictionState {
             .saturating_mul(2)
             .max(config.prediction_horizon_micros)
             .min(MAX_PREDICTION_HORIZON_MICROS);
-        let arrival = match self.arrival {
-            Some(arrival) if arrival.sample == latest.elapsed_micros => arrival,
-            previous => Arrival {
-                sample: latest.elapsed_micros,
-                seen: now,
-                span: previous.map_or(0, |previous| {
-                    latest.elapsed_micros.saturating_sub(previous.sample)
-                }),
-            },
-        };
-        self.arrival = Some(arrival);
-        let silence = lifetime
-            .max(arrival.span.saturating_mul(2))
+        if self
+            .arrivals
+            .back()
+            .is_none_or(|&(sample, _)| sample != latest.elapsed_micros)
+        {
+            if self.arrivals.len() > DELIVERY_WINDOW {
+                self.arrivals.pop_front();
+            }
+            self.arrivals.push_back((latest.elapsed_micros, now));
+        }
+        let seen = self.arrivals.back().map_or(now, |&(_, seen)| seen);
+        let mut spans = [0; DELIVERY_WINDOW];
+        let deliveries = self.arrivals.len().saturating_sub(1);
+        for (span, (&(_, earlier), &(_, later))) in spans
+            .iter_mut()
+            .zip(self.arrivals.iter().zip(self.arrivals.iter().skip(1)))
+        {
+            *span = later.saturating_sub(earlier);
+        }
+        spans[..deliveries].sort_unstable();
+        let span = spans[deliveries / 2];
+        let silence = period
+            .max(span)
+            .saturating_mul(2)
             .min(MAX_PREDICTION_HORIZON_MICROS);
-        if now.saturating_sub(arrival.seen) > silence {
-            self.output = None;
-            self.immediate = MotionState::default();
-            self.sustained = MotionState::default();
-            self.last_motion = None;
-            self.continuing = false;
+        if now.saturating_sub(seen) > silence {
             return Some(TipEstimate::new(latest, TipSource::Real));
         }
         let requested = requested.max(latest.elapsed_micros);
@@ -964,6 +964,69 @@ mod tests {
                 .unwrap();
             assert_eq!(tip.source, source, "{silence} us without a delivery");
         }
+    }
+
+    #[test]
+    fn silence_is_two_missed_deliveries_whatever_the_prediction_amount() {
+        for horizon in [8_000, 64_000] {
+            let config = InstantFeedbackConfig {
+                use_platform_prediction: false,
+                prediction_horizon_micros: horizon,
+                ..InstantFeedbackConfig::default()
+            };
+            let mut state = PredictionState::default();
+            let mut real = Vec::new();
+            let mut now = 0;
+            for frame in 1..30u32 {
+                now = frame * 16_667;
+                while real.len() as u32 * 4_000 <= now {
+                    let time = real.len() as u32 * 4_000;
+                    real.push(point(time as f32 * 0.001, 0., time));
+                }
+                state.estimate_for(&real, &[], now + horizon, now, IDENTITY, config);
+            }
+            let tip = |state: &mut PredictionState, silence: u32| {
+                let at = now + silence;
+                state
+                    .estimate_for(&real, &[], at + horizon, at, IDENTITY, config)
+                    .unwrap()
+                    .source
+            };
+            assert_ne!(
+                tip(&mut state, 25_000),
+                TipSource::Real,
+                "horizon {horizon}"
+            );
+            assert_eq!(
+                tip(&mut state, 40_000),
+                TipSource::Real,
+                "horizon {horizon}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_last_delivery_does_not_extend_the_silence() {
+        let config = InstantFeedbackConfig {
+            use_platform_prediction: false,
+            ..InstantFeedbackConfig::default()
+        };
+        let mut state = PredictionState::default();
+        let mut real = Vec::new();
+        let mut now = 0;
+        for frame in 1..30u32 {
+            now = frame * 8_333 + if frame == 29 { 8_000 } else { 0 };
+            while real.len() as u32 * 4_000 <= now {
+                let time = real.len() as u32 * 4_000;
+                real.push(point(time as f32 * 0.001, 0., time));
+            }
+            state.estimate_for(&real, &[], now + 8_000, now, IDENTITY, config);
+        }
+        let at = now + 17_500;
+        let tip = state
+            .estimate_for(&real, &[], at + 8_000, at, IDENTITY, config)
+            .unwrap();
+        assert_eq!(tip.source, TipSource::Real);
     }
 
     #[test]
