@@ -1477,6 +1477,106 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fill_operation_and_clear_layer_preserve_retained_region_cache() {
+        let extent=[512,256];
+        let mut document=layer_core::Document::new(layer_core::authored::PortableId::random(),extent[0],extent[1],
+            layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
+        placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,_| {
+            if x<256 {[200,40,40,255]}else{[40,40,200,255]}
+        }));
+        let photo=placement::target(&document);
+        let paint=layer_core::RecordChange::insert(&document.artwork.paint,layer_core::authored::PaintSource {
+            color_mode:Default::default(),domain:extent,raster:Default::default(),base:None,operations:Arc::default(),
+        });
+        let top_handle=paint.handle;
+        let top=SourceTarget::Paint(top_handle);
+        let occurrence=layer_core::RecordChange::insert(&document.artwork.occurrences,
+            layer_core::authored::Occurrence::new(layer_core::authored::OccurrenceContent::Paint(top_handle),"Fill"));
+        let root=document.composition().result;
+        let mut stack=document.artwork.stacks.get(root).unwrap().clone();
+        stack.entries.insert(0,occurrence.handle);
+        document.apply(layer_core::Edit::Batch(vec![
+            layer_core::Edit::Paint(paint),
+            layer_core::Edit::Occurrence(occurrence),
+            layer_core::Edit::Stack(layer_core::RecordChange::replace(&document.artwork.stacks,root,Some(stack)).unwrap()),
+        ])).unwrap();
+        let r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let mut engine=layer_engine::CanvasEngine::new(r,document,layer_engine::input_queue(8).1,
+            test_support::view(extent),layer_engine::ViewTransform::IDENTITY).unwrap();
+        test_support::flush_engine(&mut engine);
+        let prepare=|engine:&mut layer_engine::CanvasEngine<WgpuRasterizer>| {
+            let source=RegionSource::Scene {snapshot:engine.document().snapshot(),scope:SceneScope::All};
+            engine.backend_mut().prepare_regions(Some(&RegionPreparation {
+                source:source.clone(),reference_count:None,paper:None,tolerance:0.1,refinement:Default::default(),enclosed:false,
+            }));
+            source
+        };
+        let source=prepare(&mut engine);
+        test_support::receive_request(engine.backend_mut(),RegionRequest {
+            request_id:1,position:[128,128],tolerance:0.1,source,..reference_query(RegionSource::Composite)
+        });
+        let mask_before={
+            let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().unwrap();
+            assert!(cache.ready);
+            assert!(cache.sampling==region_sources::Sampling::Retained);
+            cache.mask.clone()
+        };
+        let mut coverage=layer_core::CoverageSnapshot::reveal_all(engine.document().artwork.coverage.next_handle(),extent,[0;2]);
+        coverage.source.default_coverage=0.;
+        coverage.selection=Some(layer_core::Selection::polygon(vec![
+            layer_core::Point {x:64.,y:64.},layer_core::Point {x:192.,y:64.},
+            layer_core::Point {x:192.,y:192.},layer_core::Point {x:64.,y:192.},
+        ]).unwrap());
+        let operation=layer_core::RasterOperation {
+            placement:layer_core::Affine::IDENTITY,coverage,
+            kind:layer_core::RasterOperationKind::Fill {color:[1.,1.,1.,1.],texture:Default::default(),alpha_locked:false,edges:None,underfill:None},
+        };
+        engine.append_raster_operation(top,operation).unwrap();
+        assert!(!engine.document().target_operations(top).unwrap().is_empty());
+        prepare(&mut engine);
+        test_support::flush_engine(&mut engine);
+        test_support::complete(engine.backend());
+        engine.render_frame().unwrap();
+        {
+            let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().expect("fill commit must keep retained cache");
+            assert!(cache.sampling==region_sources::Sampling::Retained,"fill commit reset retained cache to non-retained sampling");
+            assert_eq!(cache.mask,mask_before,"fill commit discarded cached classification mask");
+        }
+        let mut cleared=engine.document().artwork.paint.get(top_handle).unwrap().clone();
+        cleared.raster=Default::default();cleared.operations=Arc::default();cleared.base=None;
+        engine.apply_edit(layer_core::Edit::Paint(layer_core::RecordChange::replace(&engine.document().artwork.paint,top_handle,Some(cleared)).unwrap())).unwrap();
+        prepare(&mut engine);
+        test_support::flush_engine(&mut engine);
+        test_support::complete(engine.backend());
+        engine.render_frame().unwrap();
+        {
+            let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().expect("clear layer must keep retained cache");
+            assert!(cache.sampling==region_sources::Sampling::Retained,"clear layer reset retained cache to non-retained sampling");
+            assert_eq!(cache.mask,mask_before,"clear layer discarded cached classification mask");
+        }
+        test_support::wait_until("retained region cache must settle",|| {
+            engine.render_frame().unwrap();
+            test_support::complete(engine.backend());
+            if engine.backend().regions.as_ref().unwrap().cache.as_ref().is_some_and(|c|c.ready) {Ok(())} else {Err(())}
+        });
+        {
+            let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().unwrap();
+            assert!(cache.sampling==region_sources::Sampling::Retained);
+            assert_eq!(cache.mask,mask_before);
+        }
+        let SourceTarget::Paint(photo_handle)=photo else {unreachable!()};
+        let mut cleared_photo=engine.document().artwork.paint.get(photo_handle).unwrap().clone();
+        cleared_photo.raster=Default::default();cleared_photo.operations=Arc::default();cleared_photo.base=None;
+        engine.apply_edit(layer_core::Edit::Paint(layer_core::RecordChange::replace(&engine.document().artwork.paint,photo_handle,Some(cleared_photo)).unwrap())).unwrap();
+        prepare(&mut engine);
+        test_support::flush_engine(&mut engine);
+        test_support::complete(engine.backend());
+        engine.render_frame().unwrap();
+        let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().unwrap();
+        assert!(cache.sampling==region_sources::Sampling::Transparent,"clearing a paint base must invalidate the retained cache");
+    }
+
+    #[test]
     fn background_cache_prepares_query_recipes_before_becoming_idle() {
         let (mut r,source)=prepared_reference();
         let RegionSource::Scene {snapshot,..}=&source else {unreachable!()};

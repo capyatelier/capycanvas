@@ -90,8 +90,12 @@ fn renewed(old:&RegionSource,new:&RegionSource,targets:impl Iterator<Item=Source
             let Some(revision)=next.view().raster(target) else {continue;};
             let snapshot=std::sync::Arc::make_mut(snapshot);
             match target {
-                SourceTarget::Paint(id)=>{if let Some(source)=snapshot.artwork.paint.get_mut(id) {source.raster=revision.clone();}},
-                SourceTarget::Coverage(id)=>{if let Some(source)=snapshot.artwork.coverage.get_mut(id) {source.raster=revision.clone();}},
+                SourceTarget::Paint(id)=>{if let (Some(source),Some(updated))=(snapshot.artwork.paint.get_mut(id),next.artwork.paint.get(id)) {
+                    source.raster=revision.clone();source.operations=updated.operations.clone();
+                }},
+                SourceTarget::Coverage(id)=>{if let (Some(source),Some(updated))=(snapshot.artwork.coverage.get_mut(id),next.artwork.coverage.get(id)) {
+                    source.raster=revision.clone();source.operations=updated.operations.clone();
+                }},
                 SourceTarget::Selection(_)=>{},
             }
         }
