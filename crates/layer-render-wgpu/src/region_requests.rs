@@ -506,7 +506,7 @@ impl RegionRequests {
             let rect=DocRect::from(rect).translated(scene.target_offset(target)).in_frame(extent);
             cache.dirty.entry(target).or_default().extend(page_coordinates(rect));
         }
-        if !cache.ready && cache.classified {cache.reclassify=true;return;}
+        if !cache.ready && cache.classified && self.flood.lines_building() {cache.reclassify=true;return;}
         cache.ready=false;cache.classified=false;
         self.raw.cancel();self.flood.cancel_lines();self.stop_mask=None;
     }
@@ -1574,6 +1574,36 @@ pub(crate) mod tests {
         engine.render_frame().unwrap();
         let cache=engine.backend().regions.as_ref().unwrap().cache.as_ref().unwrap();
         assert!(cache.sampling==region_sources::Sampling::Transparent,"clearing a paint base must invalidate the retained cache");
+    }
+
+    #[test]
+    fn damage_only_defers_reclassify_while_lines_are_building() {
+        let (mut r,source)=prepared_reference();
+        let RegionSource::Scene {snapshot,scope:SceneScope::Raw(target)}=source else {unreachable!()};
+        let mut next=snapshot.clone();
+        let next_mut=std::sync::Arc::make_mut(&mut next);
+        let SourceTarget::Paint(paint)=target else {unreachable!()};
+        next_mut.artwork.paint.get_mut(paint).unwrap().raster=layer_core::raster::RasterRevision::pending();
+        next_mut.revision+=1;
+        r.prepare_regions(Some(&RegionPreparation {
+            source:RegionSource::Scene {snapshot:next.clone(),scope:SceneScope::Raw(target)},
+            reference_count:None,paper:None,tolerance:0.,refinement:Default::default(),enclosed:false,
+        }));
+        {
+            let regions=r.regions.as_mut().unwrap();
+            regions.changed(test_support::packet(next.view(),[64;2]),&[(target,PixelRect::new(16,16,32,32))]);
+            let cache=regions.cache.as_ref().unwrap();
+            assert!(!cache.reclassify,"damage without an active line build must not defer reclassification");
+            assert!(!cache.classified,"damage without an active line build must clear classified immediately");
+        }
+        let (mut r,source)=prepared_reference();
+        let RegionSource::Scene {snapshot,scope:SceneScope::Raw(target)}=source else {unreachable!()};
+        let _held=hold_reference(&mut r);
+        let regions=r.regions.as_mut().unwrap();
+        regions.changed(test_support::packet(snapshot.view(),[64;2]),&[(target,PixelRect::new(16,16,32,32))]);
+        let cache=regions.cache.as_ref().unwrap();
+        assert!(cache.reclassify,"damage during an active line build must defer reclassification");
+        assert!(cache.classified,"damage during an active line build must keep classified until the build yields");
     }
 
     #[test]

@@ -212,6 +212,7 @@ impl Flood {
         self.lines.build_scope(input,encoder,paper,budget,blocks)
     }
     pub fn lines_full(&self)->bool {self.lines.full()}
+    pub fn lines_building(&self)->bool {self.lines.building()}
     #[cfg(test)]
     pub fn built_blocks(&self)->Option<usize> {self.lines.built_blocks()}
     pub fn lines_open(&self)->bool {self.lines.open()}
