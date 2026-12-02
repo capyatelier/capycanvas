@@ -54,6 +54,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "accesskit_windows"
+version = "0.35.2"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "hashbrown 0.17.1",
+ "static_assertions",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -835,6 +847,19 @@ dependencies = [
  "wayland-protocols",
  "wgpu",
  "xkbcommon",
+]
+
+[[package]]
+name = "ctk-win32"
+version = "1.1.0"
+dependencies = [
+ "accesskit",
+ "accesskit_windows",
+ "ctk",
+ "ctk-runtime",
+ "ctk-scene",
+ "wgpu",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2350,9 +2375,30 @@ dependencies = [
 name = "layer-windows-common"
 version = "1.1.0"
 dependencies = [
+ "layer-canvas-host",
  "layer-color",
  "layer-core",
  "layer-host",
+ "wgpu",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "layer-windows-gpu"
+version = "1.1.0"
+dependencies = [
+ "ctk-win32",
+ "layer-canvas-host",
+ "layer-color",
+ "layer-core",
+ "layer-host",
+ "layer-render-wgpu",
+ "layer-ui",
+ "layer-ui-owner",
+ "layer-windows-common",
+ "serde",
+ "serde_json",
+ "wgpu",
  "windows 0.62.2",
 ]
 
@@ -5243,7 +5289,3 @@ dependencies = [
  "syn 3.0.5",
  "winnow",
 ]
-
-[[patch.unused]]
-name = "accesskit_windows"
-version = "0.35.2"

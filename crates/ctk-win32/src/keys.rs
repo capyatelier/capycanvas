@@ -1,0 +1,204 @@
+use ctk::text_edit::{
+    KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER,
+    KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_RIGHT,
+};
+use ctk::{KeyModifiers, KeyPress};
+
+pub const KEYSYM_TAB: u32 = 0xff09;
+pub const KEYSYM_UP: u32 = 0xff52;
+pub const KEYSYM_DOWN: u32 = 0xff54;
+pub const KEYSYM_PAGE_UP: u32 = 0xff55;
+pub const KEYSYM_PAGE_DOWN: u32 = 0xff56;
+pub const KEYSYM_F1: u32 = 0xffbe;
+
+pub const VK_BACK: u16 = 0x08;
+pub const VK_TAB: u16 = 0x09;
+pub const VK_RETURN: u16 = 0x0D;
+pub const VK_ESCAPE: u16 = 0x1B;
+pub const VK_SPACE: u16 = 0x20;
+pub const VK_PRIOR: u16 = 0x21;
+pub const VK_NEXT: u16 = 0x22;
+pub const VK_END: u16 = 0x23;
+pub const VK_HOME: u16 = 0x24;
+pub const VK_LEFT: u16 = 0x25;
+pub const VK_UP: u16 = 0x26;
+pub const VK_RIGHT: u16 = 0x27;
+pub const VK_DOWN: u16 = 0x28;
+pub const VK_DELETE: u16 = 0x2E;
+pub const VK_NUMPAD0: u16 = 0x60;
+pub const VK_NUMPAD9: u16 = 0x69;
+pub const VK_F1: u16 = 0x70;
+pub const VK_F12: u16 = 0x7B;
+pub const VK_OEM_1: u16 = 0xBA;
+pub const VK_OEM_PLUS: u16 = 0xBB;
+pub const VK_OEM_COMMA: u16 = 0xBC;
+pub const VK_OEM_MINUS: u16 = 0xBD;
+pub const VK_OEM_PERIOD: u16 = 0xBE;
+pub const VK_OEM_2: u16 = 0xBF;
+pub const VK_OEM_3: u16 = 0xC0;
+pub const VK_OEM_4: u16 = 0xDB;
+pub const VK_OEM_5: u16 = 0xDC;
+pub const VK_OEM_6: u16 = 0xDD;
+pub const VK_OEM_7: u16 = 0xDE;
+
+pub fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
+    match vk {
+        VK_BACK => KEYSYM_BACKSPACE,
+        VK_TAB => KEYSYM_TAB,
+        VK_RETURN => {
+            if extended {
+                KEYSYM_KP_ENTER
+            } else {
+                KEYSYM_RETURN
+            }
+        }
+        VK_ESCAPE => KEYSYM_ESCAPE,
+        VK_SPACE => 0x0020,
+        VK_PRIOR => KEYSYM_PAGE_UP,
+        VK_NEXT => KEYSYM_PAGE_DOWN,
+        VK_END => KEYSYM_END,
+        VK_HOME => KEYSYM_HOME,
+        VK_LEFT => KEYSYM_LEFT,
+        VK_UP => KEYSYM_UP,
+        VK_RIGHT => KEYSYM_RIGHT,
+        VK_DOWN => KEYSYM_DOWN,
+        VK_DELETE => KEYSYM_DELETE,
+        VK_F1..=VK_F12 => KEYSYM_F1 + u32::from(vk - VK_F1),
+        0x30..=0x39 => u32::from(vk),
+        VK_NUMPAD0..=VK_NUMPAD9 => 0x0030 + u32::from(vk - VK_NUMPAD0),
+        0x41..=0x5A => {
+            if modifiers.shift {
+                u32::from(vk)
+            } else {
+                u32::from(vk) + 0x20
+            }
+        }
+        VK_OEM_1 => {
+            if modifiers.shift {
+                b':' as u32
+            } else {
+                b';' as u32
+            }
+        }
+        VK_OEM_PLUS => {
+            if modifiers.shift {
+                b'+' as u32
+            } else {
+                b'=' as u32
+            }
+        }
+        VK_OEM_COMMA => {
+            if modifiers.shift {
+                b'<' as u32
+            } else {
+                b',' as u32
+            }
+        }
+        VK_OEM_MINUS => {
+            if modifiers.shift {
+                b'_' as u32
+            } else {
+                b'-' as u32
+            }
+        }
+        VK_OEM_PERIOD => {
+            if modifiers.shift {
+                b'>' as u32
+            } else {
+                b'.' as u32
+            }
+        }
+        VK_OEM_2 => {
+            if modifiers.shift {
+                b'?' as u32
+            } else {
+                b'/' as u32
+            }
+        }
+        VK_OEM_3 => {
+            if modifiers.shift {
+                b'~' as u32
+            } else {
+                b'`' as u32
+            }
+        }
+        VK_OEM_4 => {
+            if modifiers.shift {
+                b'{' as u32
+            } else {
+                b'[' as u32
+            }
+        }
+        VK_OEM_5 => {
+            if modifiers.shift {
+                b'|' as u32
+            } else {
+                b'\\' as u32
+            }
+        }
+        VK_OEM_6 => {
+            if modifiers.shift {
+                b'}' as u32
+            } else {
+                b']' as u32
+            }
+        }
+        VK_OEM_7 => {
+            if modifiers.shift {
+                b'"' as u32
+            } else {
+                b'\'' as u32
+            }
+        }
+        _ => utf8.chars().next().map_or(0, |c| c as u32),
+    }
+}
+
+pub fn make_key_press(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: String) -> KeyPress {
+    let keysym = vk_to_keysym(vk, extended, modifiers, &utf8);
+    let filtered_utf8 = if modifiers.ctrl || modifiers.alt || modifiers.logo {
+        String::new()
+    } else if utf8.chars().all(|c| !c.is_control()) {
+        utf8
+    } else {
+        String::new()
+    };
+    KeyPress {
+        keysym,
+        utf8: filtered_utf8,
+        modifiers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_control_navigation_and_shortcut_vks() {
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(vk_to_keysym(VK_ESCAPE, false, none, ""), KEYSYM_ESCAPE);
+        assert_eq!(vk_to_keysym(VK_RETURN, false, none, ""), KEYSYM_RETURN);
+        assert_eq!(vk_to_keysym(VK_RETURN, true, none, ""), KEYSYM_KP_ENTER);
+        assert_eq!(vk_to_keysym(b'K' as u16, false, ctrl, ""), b'k' as u32);
+        assert_eq!(vk_to_keysym(b'N' as u16, false, ctrl_shift, ""), b'N' as u32);
+        assert_eq!(vk_to_keysym(b'0' as u16, false, ctrl, ""), b'0' as u32);
+        assert_eq!(vk_to_keysym(b'1' as u16, false, ctrl, ""), b'1' as u32);
+        assert_eq!(vk_to_keysym(VK_OEM_4, false, none, "["), b'[' as u32);
+        assert_eq!(vk_to_keysym(VK_OEM_6, false, none, "]"), b']' as u32);
+        let kp = make_key_press(b'A' as u16, false, ctrl, "\u{0001}".into());
+        assert_eq!(kp.keysym, b'a' as u32);
+        assert!(kp.utf8.is_empty());
+        let plain = make_key_press(b'A' as u16, false, none, "a".into());
+        assert_eq!(plain.utf8, "a");
+    }
+}

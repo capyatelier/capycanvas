@@ -122,6 +122,7 @@ fn ctk_crates_do_not_depend_on_layer_crates() {
         "ctk",
         "ctk-runtime",
         "ctk-wayland",
+        "ctk-win32",
         "ctk-headless",
     ];
     for crate_name in ctk_crates {
@@ -213,9 +214,8 @@ fn scene_and_render_dependency_boundaries() {
         );
     }
 
-    let wayland_deps = transitive_deps(&packages, "ctk-wayland", false);
-    assert!(
-        !wayland_deps.contains("layer-linux-common"),
-        "ctk-wayland must not depend on layer-linux-common"
-    );
+    for (host, common) in [("ctk-wayland", "layer-linux-common"), ("ctk-win32", "layer-windows-common")] {
+        let deps = transitive_deps(&packages, host, false);
+        assert!(!deps.contains(common), "{host} must not depend on {common}");
+    }
 }

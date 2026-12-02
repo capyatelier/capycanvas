@@ -1,0 +1,33 @@
+[package]
+name = "layer-windows-gpu"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+layer-core = { path = "../../crates/layer-core" }
+layer-color = { path = "../../crates/layer-color" }
+layer-windows-common = { path = "../../crates/layer-windows-common" }
+layer-host = { path = "../../crates/layer-host" }
+layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
+layer-ui = { path = "../../crates/layer-ui" }
+layer-canvas-host = { path = "../../crates/layer-canvas-host" }
+layer-ui-owner = { path = "../../crates/layer-ui-owner" }
+wgpu.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ctk-win32 = { path = "../../crates/ctk-win32" }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

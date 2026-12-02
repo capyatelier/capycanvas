@@ -12,6 +12,7 @@ members = [
     "crates/ctk",
     "crates/ctk-runtime",
     "crates/ctk-wayland",
+    "crates/ctk-win32",
     "crates/ctk-headless",
     "crates/layer-ui-app",
     "crates/layer-ui-owner",
@@ -31,6 +32,7 @@ members = [
     "apps/layer-apple/native/link",
     "apps/layer-windows/native",
     "apps/layer-windows/native/link",
+    "apps/layer-windows-gpu",
 ]
 resolver = "2"
 exclude = ["vendor/wgpu-core", "vendor/wgpu", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/image-webp", "vendor/rav1d", "vendor/rust_h265", "vendor/moxcms", "vendor/accesskit_windows", "fuzz"]

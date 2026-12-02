@@ -25,6 +25,7 @@ function Motion-Canvas {
   $node=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($node)
  }
  if(!$bridge -or !$node -or $bridge.Current.ProcessId -ne $review.Id){throw 'The canvas has no owned visible native ancestor'}
+ $bounds=$canvas.Current.BoundingRectangle
  $parent=[System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($canvas)
  $parentId=$parent.GetRuntimeId() -join ':'
  $workspace=Control 'canvas-view-info' -Arranged
@@ -33,9 +34,11 @@ function Motion-Canvas {
   if($container -and ($container.GetRuntimeId() -join ':') -eq $parentId){break}
   $workspace=$container
  }
- if(!$workspace -or ($workspace.GetRuntimeId() -join ':') -eq ($canvas.GetRuntimeId() -join ':') -or $workspace.Current.FrameworkId -ne 'XAML' -or $workspace.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group -or $workspace.Current.AutomationId -or $workspace.Current.NativeWindowHandle -or $workspace.Current.Name -ne $parent.Current.Name){throw 'The transparent workspace container could not be identified'}
+ $cameraCondition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'canvas-camera')
+ $wsRect=if($workspace){$workspace.Current.BoundingRectangle}else{[Windows.Rect]::Empty}
+ $wsBoundsOk=$workspace -and ($wsRect.IsEmpty -or $wsRect.IntersectsWith($bounds))
+ if(!$workspace -or ($workspace.GetRuntimeId() -join ':') -eq ($canvas.GetRuntimeId() -join ':') -or $workspace.Current.ProcessId -ne $review.Id -or $workspace.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group -or $workspace.Current.AutomationId -or $workspace.Current.NativeWindowHandle -or $workspace.Current.Name -ne $parent.Current.Name -or !$wsBoundsOk -or !$workspace.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$cameraCondition)){throw 'The transparent workspace container could not be identified'}
  $null=$excluded.Add(($workspace.GetRuntimeId() -join ':'))
- $bounds=$canvas.Current.BoundingRectangle
  $obstacles=@(foreach($item in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)){
   if($excluded.Contains(($item.GetRuntimeId() -join ':')) -or $item.Current.IsOffscreen){continue}
   $rect=$item.Current.BoundingRectangle
