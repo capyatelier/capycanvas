@@ -5,7 +5,7 @@ use crate::timing::{
     StageFrameTiming, encode_stage_frames, encode_window_frames, percentile,
     summarize_window_range,
 };
-use layer_canvas_host::clock::monotonic_ns;
+use layer_linux_common::clock::monotonic_ns;
 use layer_canvas_host::timing::Stats;
 use layer_ui::{CommandId, UiAction};
 use ctk_runtime::state::WindowFrameSample;

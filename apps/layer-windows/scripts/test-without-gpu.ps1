@@ -5,7 +5,7 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 . (Join-Path $PSScriptRoot 'WindowsTestRuntime.ps1')
 $build = Resolve-WindowsArchitecture $Architecture
 $testBuildDirectory=if($OutputDirectory){[IO.Path]::GetFullPath($OutputDirectory)}else{Get-WindowsBuildDirectory $repo $build $Configuration}
-$packages = 'layer-core','layer-engine','layer-color','layer-render','layer-ui','layer-workspace','layer-host','layer-windows' | ForEach-Object { '-p', $_ }
+$packages = 'layer-core','layer-engine','layer-color','layer-render','layer-ui','layer-workspace','layer-host','layer-windows','layer-windows-common' | ForEach-Object { '-p', $_ }
 $cargoProfileArgs = @(if ($Configuration -eq 'Release') { '--release' })
 & (Join-Path $PSScriptRoot '../tests/script-encoding.ps1')
 & (Join-Path $repo 'tools/windows-vm/test-fixture-routing.ps1')

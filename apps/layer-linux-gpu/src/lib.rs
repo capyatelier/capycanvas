@@ -1,4 +1,4 @@
-use ctk_wayland::{WaylandEmbeddedSurface, WaylandRuntimePlatform, thread_cpu_ms};
+use ctk_wayland::{WaylandEmbeddedSurface, WaylandRuntimePlatform};
 use layer_linux_common::wayland::Parent;
 use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, ScreenInfo};
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, wayland_pen_device_info};
@@ -17,8 +17,8 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::storage::clear_temporary_files();
     }
 
-    fn thread_cpu_ms(&self) -> f64 {
-        thread_cpu_ms()
+    fn canvas_platform(&self) -> layer_linux_common::canvas::CanvasPlatform {
+        layer_linux_common::canvas::platform()
     }
 
     fn workspaces_dir(&self) -> Option<PathBuf> {

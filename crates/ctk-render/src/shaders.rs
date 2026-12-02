@@ -1,8 +1,18 @@
 use std::sync::{Arc, OnceLock};
 
-use layer_core::color::{RgbSpace, hdr};
-
 use crate::custom::PrewarmQueue;
+
+pub const SRGB_TO_DISPLAY_P3: [[f64; 3]; 3] = [
+    [0.822461968714362, 0.17753803128563772, 0.0],
+    [0.033194198850961525, 0.9668058011490379, 0.0],
+    [0.01708263072112003, 0.07239744066396339, 0.9105199286149165],
+];
+
+pub const SRGB_TO_BT2020: [[f64; 3]; 3] = [
+    [0.6274038959346989, 0.3292830383778837, 0.04331306568741724],
+    [0.06909728935823196, 0.919540395075459, 0.011362315566309178],
+    [0.016391438875150217, 0.08801330787722574, 0.895595253247624],
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SurfaceColorSpace {
@@ -132,9 +142,6 @@ fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) ->
     } else {
         1.0_f32
     };
-    let srgb_to_p3 = RgbSpace::Srgb.linear_transform(RgbSpace::DisplayP3);
-    let srgb_to_2020 = hdr::srgb_to_bt2020();
-
     format!(
         "const OUTPUT_LINEAR: bool = {output_linear};\n\
 const OUTPUT_PQ: bool = {output_pq};\n\
@@ -143,8 +150,8 @@ const OUTPUT_WHITE_SCALE: f32 = {white_scale:.6};\n\
 {}\
 {}\
 {COLOR_TRANSFORM_WGSL}",
-        format_matrix("srgb_to_p3", srgb_to_p3),
-        format_matrix("srgb_to_bt2020", srgb_to_2020),
+        format_matrix("srgb_to_p3", SRGB_TO_DISPLAY_P3),
+        format_matrix("srgb_to_bt2020", SRGB_TO_BT2020),
     )
 }
 

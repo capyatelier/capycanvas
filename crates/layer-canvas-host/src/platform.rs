@@ -1,0 +1,51 @@
+pub const EIGHT_BIT_SURFACE: &str = "The canvas requires an 8-bit swapchain format";
+
+#[derive(Clone, Copy)]
+pub struct CanvasPlatform {
+    pub instance_descriptor: fn() -> wgpu::InstanceDescriptor,
+    pub hdr_color_space: (wgpu::SurfaceColorSpaces, wgpu::SurfaceColorSpace),
+    pub presentation_refusal: fn(&wgpu::SurfaceCapabilities) -> Option<String>,
+    pub configure_surface: fn(&mut wgpu::SurfaceConfiguration, &wgpu::SurfaceCapabilities),
+    pub monotonic_ns: fn() -> u64,
+    pub thread_cpu_ms: fn() -> f64,
+    pub frames_in_flight: usize,
+}
+
+impl CanvasPlatform {
+    pub fn create_instance(self) -> wgpu::Instance {
+        let mut descriptor = (self.instance_descriptor)();
+        descriptor.flags = descriptor.flags.with_env();
+        layer_host::gpu::native_instance(descriptor)
+    }
+
+    pub fn surface_refusal(self, caps: &wgpu::SurfaceCapabilities) -> Option<String> {
+        if crate::display_color::ViewColor::sdr_surface(caps, false).is_none() {
+            Some(EIGHT_BIT_SURFACE.into())
+        } else {
+            (self.presentation_refusal)(caps)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test() -> Self {
+        Self {
+            instance_descriptor: || {
+                let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+                descriptor.backends = wgpu::Backends::PRIMARY;
+                descriptor
+            },
+            hdr_color_space: (wgpu::SurfaceColorSpaces::PASS_THROUGH, wgpu::SurfaceColorSpace::PassThrough),
+            presentation_refusal: |_| None,
+            configure_surface: |_, _| {},
+            monotonic_ns: test_now_ns,
+            thread_cpu_ms: || 0.,
+            frames_in_flight: 2,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_now_ns() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}

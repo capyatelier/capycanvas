@@ -6,6 +6,7 @@ use serde_json::Value;
 struct PackageDeps {
     normal: Vec<String>,
     all: Vec<String>,
+    targeted: Vec<(String, String, String)>,
 }
 
 fn load_workspace_deps() -> BTreeMap<String, PackageDeps> {
@@ -25,14 +26,18 @@ fn load_workspace_deps() -> BTreeMap<String, PackageDeps> {
         let name = pkg["name"].as_str().expect("package name").to_owned();
         let mut normal = Vec::new();
         let mut all = Vec::new();
+        let mut targeted = Vec::new();
         for dep in pkg["dependencies"].as_array().expect("dependencies array") {
             let dep_name = dep["name"].as_str().expect("dep name").to_owned();
             if dep["kind"].is_null() {
                 normal.push(dep_name.clone());
             }
+            if let Some(target) = dep["target"].as_str() {
+                targeted.push((dep_name.clone(), target.to_owned(), dep["kind"].as_str().unwrap_or("normal").to_owned()));
+            }
             all.push(dep_name);
         }
-        map.insert(name, PackageDeps { normal, all });
+        map.insert(name, PackageDeps { normal, all, targeted });
     }
     map
 }
@@ -68,6 +73,7 @@ fn is_forbidden_display_crate(name: &str) -> bool {
         || name == "atspi"
         || name == "zbus"
         || name == "layer-linux-common"
+        || name == "layer-windows-common"
         || name.starts_with("wayland-")
         || name.starts_with("calloop-")
 }
@@ -108,7 +114,7 @@ fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
 }
 
 #[test]
-fn ctk_crates_do_not_depend_on_layer_crates_except_allowlist() {
+fn ctk_crates_do_not_depend_on_layer_crates() {
     let packages = load_workspace_deps();
     let ctk_crates = [
         "ctk-scene",
@@ -122,30 +128,25 @@ fn ctk_crates_do_not_depend_on_layer_crates_except_allowlist() {
         let pkg = packages
             .get(crate_name)
             .unwrap_or_else(|| panic!("expected workspace package {crate_name}"));
-        let direct_layer: Vec<&String> = pkg
+        let direct_layer: Vec<&str> = pkg
             .all
             .iter()
             .filter(|dep| dep.starts_with("layer-"))
+            .map(String::as_str)
             .collect();
-        let expected_direct: Vec<&str> = if crate_name == "ctk-render" {
-            vec!["layer-core"]
-        } else {
-            vec![]
-        };
-        let actual_direct: Vec<&str> = direct_layer.iter().map(|s| s.as_str()).collect();
-        assert_eq!(
-            actual_direct, expected_direct,
-            "{crate_name} direct layer-* deps violated boundary"
+        assert!(
+            direct_layer.is_empty(),
+            "{crate_name} must not depend directly on layer-* crates, found {direct_layer:?}"
         );
 
         let transitive = transitive_deps(&packages, crate_name, false);
         let disallowed: Vec<&String> = transitive
             .iter()
-            .filter(|dep| dep.starts_with("layer-") && dep.as_str() != "layer-core")
+            .filter(|dep| dep.starts_with("layer-"))
             .collect();
         assert!(
             disallowed.is_empty(),
-            "{crate_name} must not depend transitively on layer-* outside ctk-render -> layer-core allowlist, found {disallowed:?}"
+            "{crate_name} must not depend transitively on layer-* crates, found {disallowed:?}"
         );
     }
 }
@@ -160,6 +161,8 @@ fn portable_ui_crates_do_not_depend_on_os_crates() {
         "ctk-runtime",
         "ctk-headless",
         "layer-ui-app",
+        "layer-ui-owner",
+        "layer-canvas-host",
     ];
     for crate_name in portable {
         let pkg = packages
@@ -174,6 +177,12 @@ fn portable_ui_crates_do_not_depend_on_os_crates() {
             normal_offending.is_empty(),
             "{crate_name} must not have normal OS/display dependencies, found {normal_offending:?}"
         );
+        let target_offending: Vec<_> = pkg.targeted.iter().filter(|(name, _, kind)| {
+            is_forbidden_os_crate(name)
+                && !(crate_name == "layer-ui-app" && name == "libc" && kind == "dev")
+        }).collect();
+        assert!(target_offending.is_empty(),
+            "{crate_name} must not have target-specific OS/display dependencies, found {target_offending:?}");
         let deps = transitive_deps(&packages, crate_name, false);
         let display_offending: Vec<&String> = deps
             .iter()
@@ -197,7 +206,7 @@ fn scene_and_render_dependency_boundaries() {
     );
 
     let render_deps = transitive_deps(&packages, "ctk-render", false);
-    for forbidden in ["layer-color", "layer-ui", "layer-render-wgpu"] {
+    for forbidden in ["layer-core", "layer-color", "layer-ui", "layer-render-wgpu"] {
         assert!(
             !render_deps.contains(forbidden),
             "ctk-render must not depend on {forbidden}"

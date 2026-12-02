@@ -49,6 +49,7 @@ fn native_hdr_display_hint_before_first_frame() {
     let (reply, replies) = reply_channel();
     let worker = std::thread::spawn(move || {
         let mut worker = TestWorker::new(
+            layer_linux_common::canvas::platform(),
             parent,
             wake,
             Arc::new(ChromeStatus::new(0)),
@@ -100,6 +101,7 @@ fn native_late_shader_failure_after_startup() {
     let (prepared, ready) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut worker = TestWorker::new(
+            layer_linux_common::canvas::platform(),
             parent,
             wake,
             Arc::new(ChromeStatus::new(0)),
@@ -174,6 +176,7 @@ fn native_effect_validation_reply_wakes_its_canvas() {
     let worker_status = status.clone();
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut worker = TestWorker::new(
+            layer_linux_common::canvas::platform(),
             parent,
             wake,
             worker_status,

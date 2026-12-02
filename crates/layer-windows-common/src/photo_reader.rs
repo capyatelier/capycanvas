@@ -1,7 +1,7 @@
 #[cfg(not(target_os = "windows"))]
-pub(crate) use layer_host::photo_reader::local as read;
+pub use layer_host::photo_reader::local as read;
 #[cfg(target_os = "windows")]
-pub(crate) use confined::read;
+pub use confined::read;
 
 #[cfg(target_os = "windows")]
 mod confined {
@@ -21,7 +21,7 @@ mod confined {
         },
     };
 
-    pub(crate) fn read(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedPhoto, String> {
+    pub fn read(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedPhoto, String> {
         let helper = helper()?;
         layer_host::photo_reader::decode(input, limits, cancelled, |job| run(&helper, &arguments(job.limits).join(" "), [&job.input, &job.output, &job.errors], cancelled))
     }
@@ -116,7 +116,7 @@ mod tests {
 
     #[test]
     fn photos_decode_in_an_app_container_that_cannot_read_user_files() {
-        crate::test_support::temporary_files();
+        crate::storage::Storage::resolve("CapyCanvas-Dev").unwrap();
         let source = layer_core::color::source::rgba8_source([7, 5], |x, y| [x as u8 * 30, y as u8 * 40, 90, 255]);
         let png = layer_color::source_png(&source, Default::default(), usize::MAX, || false).unwrap();
         let limits = layer_color::photo::DecodeLimits { source_bytes: 1 << 20, codec_bytes: 1 << 20, dimension: 64 };

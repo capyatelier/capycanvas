@@ -111,7 +111,6 @@ pub struct Child {
     dmabuf: Option<device::dmabuf::ZwpLinuxDmabufV1>,
 }
 
-#[derive(Default)]
 struct Events {
     color: color::State,
     hdr: hdr::HdrState,
@@ -128,6 +127,28 @@ struct Events {
     next_camera_feedback: u64,
     #[cfg(any(test, feature = "test-support"))]
     presented: Vec<[u64; 4]>,
+}
+
+impl Events {
+    fn new(clock: Arc<FrameClock>) -> Self {
+        Self {
+            color: Default::default(),
+            hdr: Default::default(),
+            display: Default::default(),
+            compositor_device: None,
+            clock,
+            monotonic: false,
+            feedback_pending: 0,
+            stroke_pacer: Default::default(),
+            initial_applied: false,
+            #[cfg(any(test, feature = "test-support"))]
+            camera_feedback: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            next_camera_feedback: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            presented: Vec::new(),
+        }
+    }
 }
 
 impl Child {
@@ -175,10 +196,7 @@ impl Child {
             compositor,
             connection,
             events,
-            state: Events {
-                clock,
-                ..Default::default()
-            },
+            state: Events::new(clock),
             geometry: None,
             logical_extent: None,
             opaque_state: None,
@@ -496,7 +514,7 @@ mod launch_tests {
         let child_id = surface.id().protocol_id();
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
         let child = Child {surface, parent, subsurface, compositor: None, connection, events,
-            state: Events::default(), geometry: None, logical_extent: None, opaque_state: None,
+            state: Events::new(Arc::new(FrameClock::new(crate::clock::monotonic_ns))), geometry: None, logical_extent: None, opaque_state: None,
             presentation: None, color: None, dmabuf: None,
             viewporter: None, viewport: None, viewport_crop: None};
         child.initial_commit();
@@ -581,7 +599,7 @@ mod launch_tests {
             compositor: None,
             connection,
             events,
-            state: Events::default(),
+            state: Events::new(Arc::new(FrameClock::new(crate::clock::monotonic_ns))),
             geometry: None,
             logical_extent: None,
             opaque_state: None,

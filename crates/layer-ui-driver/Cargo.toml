@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 accesskit = "0.25"
+layer-linux-common = { path = "../layer-linux-common" }
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
 layer-render = { path = "../layer-render" }

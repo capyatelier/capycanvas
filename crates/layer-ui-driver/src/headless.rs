@@ -307,6 +307,10 @@ struct HeadlessHostServices {
 }
 
 impl HostServices for HeadlessHostServices {
+    fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
+        layer_linux_common::canvas::platform()
+    }
+
     fn workspaces_dir(&self) -> Option<PathBuf> {
         self.workspaces_dir.clone()
     }

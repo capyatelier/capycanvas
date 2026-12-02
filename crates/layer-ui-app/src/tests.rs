@@ -2885,3 +2885,26 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         assert_eq!(a11y_out.workspace_close_recovery, Some(expected));
     }
 }
+
+#[test]
+fn ctk_render_gamut_matrices_match_layer_core() {
+    let expected_p3 = layer_core::color::RgbSpace::Srgb
+        .linear_transform(layer_core::color::RgbSpace::DisplayP3);
+    let expected_bt2020 = layer_core::color::hdr::srgb_to_bt2020();
+    for (name, actual, expected) in [
+        ("srgb_to_display_p3", ctk_render::SRGB_TO_DISPLAY_P3, expected_p3),
+        ("srgb_to_bt2020", ctk_render::SRGB_TO_BT2020, expected_bt2020),
+    ] {
+        for r in 0..3 {
+            for c in 0..3 {
+                let diff = (actual[r][c] - expected[r][c]).abs();
+                assert!(
+                    diff < 1e-12,
+                    "{name}[{r}][{c}] mismatch: actual={}, expected={}, diff={diff}",
+                    actual[r][c],
+                    expected[r][c]
+                );
+            }
+        }
+    }
+}

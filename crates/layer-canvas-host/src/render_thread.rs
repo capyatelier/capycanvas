@@ -3,6 +3,7 @@
 use crate::{
     frame_clock::FrameClock,
     pacing::StrokeTarget,
+    platform::CanvasPlatform,
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
@@ -140,22 +141,6 @@ impl Readback {
             if let Some(result) = guard.0.take() { std::task::Poll::Ready(result) }
             else { guard.1 = Some(context.waker().clone()); std::task::Poll::Pending }
         }).await
-    }
-}
-
-const EIGHT_BIT_SURFACE: &str = "The Wayland canvas requires an 8-bit swapchain format";
-
-fn canvas_refusal(caps: &wgpu::SurfaceCapabilities) -> Option<String> {
-    if crate::display_color::ViewColor::sdr_surface(caps, false).is_none() {
-        Some(EIGHT_BIT_SURFACE.into())
-    } else if !caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
-        Some("Wayland swapchain requires premultiplied alpha for rounded corners".into())
-    } else if !caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-        // FIFO barriers stalled the tested NVIDIA/Mutter child when GTK was
-        // idle. Never silently select that known-broken presentation mode.
-        Some("The Wayland canvas requires Vulkan mailbox presentation".into())
-    } else {
-        None
     }
 }
 
@@ -803,7 +788,6 @@ enum Reply {
     Error(String),
 }
 
-const FRAMES_IN_FLIGHT: usize = 2;
 const MEMORY_REFUSED: BackendError = BackendError("Not enough memory to finish this edit");
 pub const SCREEN_CHECK_DELAY: Duration = Duration::from_millis(250);
 
@@ -833,6 +817,7 @@ impl<T> WorkerJob<T> {
 /// Two in-flight paint frames, including the frame being presented. GTK never
 /// waits on a worker lock, Vulkan acquire, or a GPU completion fence.
 pub struct RenderWorker {
+    platform: CanvasPlatform,
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
@@ -1041,6 +1026,7 @@ impl RenderWorker {
         Ok(Readback(rx))
     }
     pub fn new_with_host(
+        platform: CanvasPlatform,
         parent: impl CanvasParent + 'static,
         lease: Option<Box<dyn std::any::Any>>,
         wake: Arc<dyn WakeHost>,
@@ -1049,7 +1035,7 @@ impl RenderWorker {
         transition: Option<CanvasTransition>,
     ) -> Result<Self, String> {
         let parent: Box<dyn CanvasParent> = Box::new(parent);
-        let (mut renderer, receiver, chrome_requests, reply) = Self::channels(color, wake.clone());
+        let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone());
         renderer.parent = lease;
         renderer.transition = transition.clone();
         #[cfg(any(test, feature = "test-support"))]
@@ -1080,7 +1066,7 @@ impl RenderWorker {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                     }
-                    let mut worker = Worker::new(parent, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
+                    let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
                     worker.transition = transition;
                     let signal = preparation.clone();
                     let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
@@ -1120,7 +1106,7 @@ impl RenderWorker {
             .map_err(error)?);
         Ok(renderer)
     }
-    fn channels(color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
+    fn channels(platform: CanvasPlatform, color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let proof_owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         let (commands, receiver) = mpsc::channel();
@@ -1128,6 +1114,7 @@ impl RenderWorker {
         let (reply, replies) = mpsc::channel();
         let presented_chrome = Arc::new(ChromeStatus::new(proof_owner));
         let renderer = Self {
+            platform,
             parent: None,
             wake,
             backdrop: Arc::default(),
@@ -1179,7 +1166,7 @@ impl RenderWorker {
             selection_ack: None,
             selection_paint: None,
             quick_thumbnail: None,
-            clock: Arc::default(),
+            clock: Arc::new(FrameClock::new(platform.monotonic_ns)),
             stroke_target: None,
             telemetry: Arc::default(),
             telemetry_enabled: false,
@@ -1375,7 +1362,7 @@ impl RenderWorker {
         }
         Ok(self.initialized
             && (!self.first_frame_sent || self.startup.canvas_ready)
-            && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT)
+            && self.in_flight.load(Ordering::Acquire) < self.platform.frames_in_flight)
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn worker_is_retired(&self) -> bool {
@@ -1541,7 +1528,7 @@ impl CanvasRenderer for RenderWorker {
         }
     }
     fn can_submit(&self) -> bool {
-        !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT
+        !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < self.platform.frames_in_flight
     }
     fn next_frame(&self) -> FrameDemand {
         if self.has_pending_submission()
@@ -1735,7 +1722,7 @@ impl CanvasRenderer for RenderWorker {
             .unwrap_or_default();
         telemetry.memory = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_snapshot());
         telemetry.memory_budget = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.budget_snapshot());
-        telemetry.frame_rate = self.clock.presented_fps(crate::clock::monotonic_ns())
+        telemetry.frame_rate = self.clock.presented_fps((self.platform.monotonic_ns)())
             .map(|fps| layer_render::FrameRate { fps, source: layer_render::FrameRateSource::Presented });
         telemetry
     }
@@ -1873,7 +1860,7 @@ impl CanvasRenderer for RenderWorker {
         let Some(geometry) = self.geometry else {
             return Err(BackendError("Canvas not allocated"));
         };
-        if self.in_flight.load(Ordering::Acquire) >= FRAMES_IN_FLIGHT {
+        if self.in_flight.load(Ordering::Acquire) >= self.platform.frames_in_flight {
             return Err(BackendError("Canvas frame queue full"));
         }
         match packet.selection_overlays {
@@ -1933,7 +1920,7 @@ impl CanvasRenderer for RenderWorker {
             chrome: self.chrome_presentation(),
             stroke_target: self.stroke_target,
             #[cfg(any(test, feature = "test-support"))]
-            queued_ns: crate::clock::monotonic_ns(),
+            queued_ns: (self.platform.monotonic_ns)(),
         };
         self.in_flight.fetch_add(1, Ordering::Release);
         self.first_frame_sent = true;
@@ -1998,7 +1985,13 @@ impl LaunchFrame {
     }
 }
 
+struct WorkerHost {
+    platform: CanvasPlatform,
+    parent: Box<dyn CanvasParent>,
+}
+
 struct Worker {
+    platform: CanvasPlatform,
     clock: Arc<FrameClock>,
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
@@ -2109,7 +2102,7 @@ impl Worker {
         }
         self.report_display(reply)?;
         #[cfg(any(test, feature = "test-support"))]
-        let mut timing = crate::timing::Timing::new(self.renderer.device(), worker_stats);
+        let mut timing = crate::timing::Timing::new(self.renderer.device(), worker_stats, self.platform);
         let mut telemetry_enabled = false;
         let mut startup_input = None;
         let mut startup_progress = layer_render_wgpu::StartupProgress::default();
@@ -2750,7 +2743,7 @@ impl Worker {
         Ok(())
     }
     fn new(
-        parent: Box<dyn CanvasParent>,
+        WorkerHost { platform, parent }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
@@ -2761,10 +2754,7 @@ impl Worker {
         let mut child = parent.create_surface(clock.clone())?;
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        descriptor.flags = descriptor.flags.with_env();
-        let instance = layer_host::gpu::native_instance(descriptor);
+        let instance = platform.create_instance();
         let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described) =
             if let Some(offscreen_format) = child.offscreen_format() {
                 let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
@@ -2802,37 +2792,39 @@ impl Worker {
                 let preferred = |adapter: &wgpu::Adapter| layer_host::gpu::prefers_compositor_adapter(
                     &adapter.get_info(), compositor_gpu.as_deref(), launcher_chose_gpu);
                 let gpu = pollster::block_on(layer_host::gpu::process_gpu(&instance, &surface, localization,
-                    layer_host::gpu::AdapterChoice::Prefer(&preferred), &canvas_refusal))?;
+                    layer_host::gpu::AdapterChoice::Prefer(&preferred), &|caps| platform.surface_refusal(caps)))?;
                 let adapter = gpu.factory.adapter();
                 let caps = surface.get_capabilities(adapter);
                 let mut config = surface
                     .get_default_config(adapter, 1, 1)
-                    .ok_or("Vulkan Wayland swapchain unavailable")?;
-                let hdr_float_supported = caps.color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::PASS_THROUGH);
+                    .ok_or("Canvas swapchain unavailable")?;
+                let (hdr_color_spaces, hdr_color_space) = platform.hdr_color_space;
+                let hdr_float_supported = caps
+                    .color_spaces(wgpu::TextureFormat::Rgba16Float)
+                    .contains(hdr_color_spaces);
                 let hdr_encoding = if color.depth.is_float() && hdr_float_supported {
                     child.describe_hdr()?
                 } else { None };
                 let (format, color_space, sdr_described, view_color) = if hdr_encoding.is_some() {
-                    (wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::PassThrough, false, crate::display_color::ViewColor::Srgb)
+                    (wgpu::TextureFormat::Rgba16Float, hdr_color_space, false, crate::display_color::ViewColor::Srgb)
                 } else {
                     let sdr = crate::display_color::ViewColor::sdr_surface(&caps, child.compositor_describes_wide_color()?)
-                        .ok_or(EIGHT_BIT_SURFACE)?;
+                        .ok_or(crate::platform::EIGHT_BIT_SURFACE)?;
                     let view_color = if sdr.described { child.describe_sdr()? } else { crate::display_color::ViewColor::Srgb };
                     (sdr.format, sdr.color_space, sdr.described, view_color)
                 };
                 config.color_space = color_space;
                 config.format = format;
-                config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-                config.present_mode = wgpu::PresentMode::Mailbox;
-                config.desired_maximum_frame_latency = 2;
+                (platform.configure_surface)(&mut config, &caps);
+                config.desired_maximum_frame_latency = platform.frames_in_flight as u32;
                 config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
                 eprintln!(
-                    "Wayland canvas GPU: {:?}, {:?}, {:?}; compositor GPU {compositor_gpu:?}, launcher choice {launcher_chose_gpu}",
+                    "Canvas GPU: {:?}, {:?}, {:?}; compositor GPU {compositor_gpu:?}, launcher choice {launcher_chose_gpu}",
                     adapter.get_info(),
                     config.present_mode,
                     config.format
                 );
-                eprintln!("Wayland canvas color: {:?}; available: {:?}", config.color_space, caps.format_capabilities);
+                eprintln!("Canvas color: {:?}; available: {:?}", config.color_space, caps.format_capabilities);
                 (
                     gpu,
                     WorkerSurface::Surface(surface),
@@ -2854,6 +2846,7 @@ impl Worker {
             preparation:None,preparation_wake:None,
             view_color,
             overlays: None,
+            platform,
             surface,
             instance,
             child,
@@ -2958,7 +2951,7 @@ impl Worker {
         demand
     }
     fn release_frames(&self, count: &AtomicUsize, admitted: usize) {
-        if count.fetch_sub(admitted, Ordering::AcqRel) >= FRAMES_IN_FLIGHT { wake_canvas(&self.wake, &self.presented_chrome); }
+        if count.fetch_sub(admitted, Ordering::AcqRel) >= self.platform.frames_in_flight { wake_canvas(&self.wake, &self.presented_chrome); }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
         reply.send(Reply::DisplayHeadroom(self.display_headroom, self.hdr_encoding)).map_err(error)?;
@@ -2974,7 +2967,7 @@ impl Worker {
         self.presenter = presenter;
         self.hdr_encoding = Some(encoding);
         self.config.format = wgpu::TextureFormat::Rgba16Float;
-        self.config.color_space = wgpu::SurfaceColorSpace::PassThrough;
+        self.config.color_space = self.platform.hdr_color_space.1;
         self.surface_configured = false;
         self.last_view = None;
         self.pending_presentation = None;
@@ -3448,13 +3441,14 @@ pub mod test_worker {
 
     impl TestWorker {
         pub fn new(
+            platform: CanvasPlatform,
             parent: impl CanvasParent + 'static,
             wake: Arc<dyn WakeHost>,
             status: Arc<ChromeStatus>,
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(Box::new(parent), wake, Arc::default(), status, Arc::default(), color, localization)?))
+            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::new(FrameClock::new(platform.monotonic_ns)), status, Arc::default(), color, localization)?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

@@ -12,7 +12,7 @@ pub use custom::{
 };
 pub use icons::{ICON_ATLAS_SIZE, IconAtlas, IconEntry};
 pub use layer_cache::{LAYER_BUCKET_PX, LayerCache, LayerHandle, bucket_size};
-pub use shaders::{PipelineKind, SurfaceColorSpace};
+pub use shaders::{PipelineKind, SRGB_TO_BT2020, SRGB_TO_DISPLAY_P3, SurfaceColorSpace};
 pub use text::{CachedGlyph, GLYPH_ATLAS_SIZE, GlyphAtlas, ShapedGlyph, ShapedText};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

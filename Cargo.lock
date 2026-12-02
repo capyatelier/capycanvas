@@ -791,7 +791,6 @@ version = "1.1.0"
 dependencies = [
  "ctk-scene",
  "etagere",
- "layer-core",
  "parley",
  "png 0.17.16",
  "pollster",
@@ -2013,7 +2012,6 @@ dependencies = [
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
- "libc",
  "pollster",
  "wgpu",
 ]
@@ -2260,6 +2258,7 @@ dependencies = [
  "layer-color",
  "layer-core",
  "layer-engine",
+ "layer-linux-common",
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
@@ -2338,11 +2337,22 @@ dependencies = [
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-windows-common",
  "layer-workspace",
  "pollster",
  "serde",
  "serde_json",
  "wgpu",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "layer-windows-common"
+version = "1.1.0"
+dependencies = [
+ "layer-color",
+ "layer-core",
+ "layer-host",
  "windows 0.62.2",
 ]
 

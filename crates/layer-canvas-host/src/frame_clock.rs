@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The compositor's display phase, not the frequency of GTK scene updates.
 /// Presentation feedback corrects startup/monitor phase shifts without input-thread locks.
-#[derive(Default)]
 pub struct FrameClock {
+    now_ns: fn() -> u64,
     presentations: layer_render::PresentationRate,
     phase_ns: AtomicU64,
     period_ns: AtomicU64,
@@ -12,7 +12,25 @@ pub struct FrameClock {
     draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
 }
+#[cfg(test)]
+impl Default for FrameClock {
+    fn default() -> Self {
+        Self::new(crate::platform::test_now_ns)
+    }
+}
 impl FrameClock {
+    pub fn new(now_ns: fn() -> u64) -> Self {
+        Self {
+            now_ns,
+            presentations: Default::default(),
+            phase_ns: Default::default(),
+            period_ns: Default::default(),
+            stroke_lead_ns: Default::default(),
+            stroke_feedback_ns: Default::default(),
+            draw_work_ns: Default::default(),
+            dedicated_owner: Default::default(),
+        }
+    }
     pub fn set_dedicated_owner(&self, dedicated: bool) {
         self.dedicated_owner.store(dedicated, Ordering::Relaxed);
     }
@@ -85,7 +103,7 @@ impl FrameClock {
         self.deadline_for(now, false)
     }
     pub fn stroke_lead(&self, period: u64) -> u64 {
-        self.stroke_lead_at(period, crate::clock::monotonic_ns())
+        self.stroke_lead_at(period, (self.now_ns)())
     }
     fn stroke_lead_at(&self, period: u64, now: u64) -> u64 {
         let initial = self.initial_stroke_lead(period);

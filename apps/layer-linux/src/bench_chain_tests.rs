@@ -1,5 +1,6 @@
 use super::*;
 use gtk::gio;
+use layer_linux_common::clock::wayland_event_bucket_ns;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -9,22 +10,6 @@ const PHOTO_WORKSPACE: &str = "builtin:workspace:photographer";
 
 fn now() -> u64 {
     glib::monotonic_time() as u64 * 1000
-}
-
-fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
-    if wl_time_ms == 0 || now_ns < 1_000_000 {
-        return now_ns;
-    }
-    let now_ms = (now_ns / 1_000_000) as u32;
-    let age_ms = now_ms.wrapping_sub(wl_time_ms);
-    if age_ms >= 10_000 {
-        return now_ns;
-    }
-    let event_ms = (now_ns / 1_000_000).saturating_sub(u64::from(age_ms));
-    event_ms
-        .saturating_mul(1_000_000)
-        .saturating_add(999_999)
-        .min(now_ns)
 }
 
 enum Stop {

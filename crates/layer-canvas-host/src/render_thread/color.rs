@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn color_adoption_rejects_paper_receipts_from_the_previous_renderer() {
-        let (mut renderer, _commands, _chrome, _reply) = RenderWorker::channels(Default::default(), Arc::new(crate::render_thread::tests::NoopWake));
+        let (mut renderer, _commands, _chrome, _reply) = RenderWorker::channels(crate::platform::CanvasPlatform::test(), Default::default(), Arc::new(crate::render_thread::tests::NoopWake));
         let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
         let paper = document.nearest_paper_binding(None).unwrap();
         renderer.set_paper_overlay(Some(layer_render::PaperOverlay { paper: paper.clone(), opacity: 0.5, moving: true }));

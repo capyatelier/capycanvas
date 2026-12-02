@@ -83,9 +83,9 @@ impl GpuApp {
             services.init_process();
         });
         let owner_waker = platform.create_loop_waker()?;
-        let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::default())));
-        let services_for_cpu = services.clone();
-        let thread_cpu_ms = Arc::new(move || services_for_cpu.thread_cpu_ms());
+        let canvas_platform = services.canvas_platform();
+        let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::new(canvas_platform.monotonic_ns))));
+        let thread_cpu_ms = Arc::new(canvas_platform.thread_cpu_ms);
         let config = ShellLaunchConfig {
             app_id: app_id.to_owned(),
             title: "Capy Canvas".into(),
@@ -95,7 +95,7 @@ impl GpuApp {
         let (mut host, embedded) = CtkAppHost::launch(
             config,
             CapyCtkApp::new(),
-            Arc::new(CapyGpuFactory),
+            Arc::new(CapyGpuFactory(canvas_platform)),
             ui_clock,
             thread_cpu_ms,
             platform,

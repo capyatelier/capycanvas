@@ -64,28 +64,7 @@ impl WakeHost for ChannelWake {
 }
 
 fn channels(color: layer_core::color::DocumentColor) -> (RenderWorker, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
-    RenderWorker::channels(color, Arc::new(NoopWake))
-}
-
-#[test]
-fn canvas_admits_wayland_surfaces_with_mailbox_premultiplied_alpha_and_an_eight_bit_format() {
-    use wgpu::{SurfaceColorSpaces as Spaces, TextureFormat as Format};
-    let caps = |color_spaces: Spaces, formats: &[Format], present_modes: &[wgpu::PresentMode], alpha_modes: &[wgpu::CompositeAlphaMode]| wgpu::SurfaceCapabilities {
-        format_capabilities: formats.iter().map(|&format| wgpu::SurfaceFormatCapabilities { format, color_spaces }).collect(),
-        present_modes: present_modes.to_vec(),
-        alpha_modes: alpha_modes.to_vec(),
-        ..Default::default()
-    };
-    let formats = [Format::Bgra8UnormSrgb, Format::Rgba8UnormSrgb, Format::Rgba16Float, Format::Rgb10a2Unorm, Format::Bgra8Unorm, Format::Rgba8Unorm];
-    let modes = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo];
-    let alphas = [wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::PreMultiplied];
-    let refusal = |spaces, formats: &[Format], modes: &[wgpu::PresentMode], alphas: &[wgpu::CompositeAlphaMode]| canvas_refusal(&caps(spaces, formats, modes, alphas));
-    let mesa = Spaces::SRGB | Spaces::DISPLAY_P3 | Spaces::BT2100_PQ | Spaces::PASS_THROUGH;
-    assert_eq!(refusal(mesa, &formats, &modes, &alphas), None);
-    assert_eq!(refusal(Spaces::SRGB, &formats, &modes, &alphas), None);
-    assert_eq!(refusal(mesa, &[Format::Rgba16Float, Format::Rgb10a2Unorm], &modes, &alphas).as_deref(), Some(EIGHT_BIT_SURFACE));
-    assert!(refusal(Spaces::SRGB, &formats, &[wgpu::PresentMode::Fifo], &alphas).is_some_and(|cause| cause.contains("mailbox")));
-    assert!(refusal(Spaces::SRGB, &formats, &modes, &[wgpu::CompositeAlphaMode::Opaque]).is_some_and(|cause| cause.contains("premultiplied")));
+    RenderWorker::channels(CanvasPlatform::test(), color, Arc::new(NoopWake))
 }
 
 struct ReadyPreparation {
@@ -188,7 +167,7 @@ fn preparation_notifications_coalesce_until_the_next_completion() {
 #[test]
 fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_replies() {
     let (local_tx, local_rx) = mpsc::channel();
-    let (mut renderer, commands, _chrome, reply) = RenderWorker::channels(Default::default(), Arc::new(ChannelWake(local_tx.clone())));
+    let (mut renderer, commands, _chrome, reply) = RenderWorker::channels(CanvasPlatform::test(), Default::default(), Arc::new(ChannelWake(local_tx.clone())));
     let status = renderer.chrome_status().clone();
     let (exit, wait) = mpsc::channel();
     let (observed, stopped) = mpsc::channel();
@@ -1431,7 +1410,7 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     session.frame(1_000_000_000, 1_000_000_000).unwrap();
     let _ = drain();
 
-    in_flight.store(FRAMES_IN_FLIGHT, Ordering::Release);
+    in_flight.store(CanvasPlatform::test().frames_in_flight, Ordering::Release);
     session.frame(1_050_000_000, 1_050_000_000).unwrap();
     let backpressured = drain();
     assert!(!backpressured.iter().any(|command| matches!(command, Command::Frame(..))));
@@ -1880,6 +1859,7 @@ impl QuietWorker {
         let (woke_tx, woke_rx) = mpsc::channel();
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let mut worker = RenderWorker::new_with_host(
+            CanvasPlatform::test(),
             QuietParent(presented_tx, pause_before_sleep.clone()),
             None,
             Arc::new(SignalWake(woke_tx)),

@@ -8,3 +8,4 @@ pub mod retirement;
 pub mod surface;
 #[cfg(any(test, feature = "test-support"))]
 pub mod timing;
+pub mod platform;

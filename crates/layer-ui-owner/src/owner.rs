@@ -1469,6 +1469,7 @@ impl OwnerRuntime {
         }
 
         let renderer = RenderWorker::new_with_host(
+            self.services.canvas_platform(),
             self.parent.clone(),
             Some(Box::new(self.surface_lease.clone())),
             self.wake.clone(),
@@ -1723,6 +1724,7 @@ fn run_owner(
     let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
     let color = startup_doc.composition().color;
     let renderer = RenderWorker::new_with_host(
+        init.services.canvas_platform(),
         init.parent.clone(),
         Some(Box::new(init.surface_lease.clone())),
         wake.clone(),

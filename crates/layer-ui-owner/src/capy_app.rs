@@ -113,9 +113,7 @@ struct ThumbnailRequestBatch(Vec<(u64, u64, bool)>);
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
-    fn thread_cpu_ms(&self) -> f64 {
-        0.0
-    }
+    fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspaces_dir(&self) -> Option<PathBuf>;
     fn import_photo(
         &self,
@@ -172,13 +170,11 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
         .collect()
 }
 
-pub struct CapyGpuFactory;
+pub struct CapyGpuFactory(pub layer_canvas_host::platform::CanvasPlatform);
 
 impl GpuBackendFactory for CapyGpuFactory {
     fn create_instance(&self) -> wgpu::Instance {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        layer_host::gpu::native_instance(descriptor)
+        self.0.create_instance()
     }
 
     fn create_headless(&self, instance: &wgpu::Instance) -> Result<GpuContext, String> {

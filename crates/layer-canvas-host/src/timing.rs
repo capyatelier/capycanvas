@@ -58,6 +58,7 @@ struct Slot {
     free: Arc<AtomicBool>,
 }
 pub struct Timing {
+    platform: crate::platform::CanvasPlatform,
     slots: Vec<Slot>,
     active: Option<usize>,
     stats: Arc<Mutex<Stats>>,
@@ -72,18 +73,6 @@ pub struct Timing {
     stages: std::cell::Cell<[[f64; 2]; 4]>,
 }
 
-pub fn thread_cpu_ms() -> f64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // Test-only Linux thread instrumentation; no process-wide CPU counters.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) },
-        0
-    );
-    time.tv_sec as f64 * 1000. + time.tv_nsec as f64 / 1_000_000.
-}
 impl Timing {
     pub fn hdr_view(&self, rendition: Option<layer_core::color::hdr::SdrRendition>) {
         self.stats.lock().unwrap().hdr_views.push((self.id, rendition));
@@ -106,7 +95,7 @@ impl Timing {
             metrics.source_upload_peak_bytes]);
     }
     pub fn paper_overlay(&self) {
-        self.stats.lock().unwrap().paper_overlays.push(crate::clock::monotonic_ns());
+        self.stats.lock().unwrap().paper_overlays.push((self.platform.monotonic_ns)());
     }
     pub fn raster_commit(&self) {
         self.stats.lock().unwrap().raster_commits.push([self.id, self.queued_ns]);
@@ -121,7 +110,7 @@ impl Timing {
             }
         }
     }
-    pub fn new(device: &wgpu::Device, stats: Arc<Mutex<Stats>>) -> Self {
+    pub fn new(device: &wgpu::Device, stats: Arc<Mutex<Stats>>, platform: crate::platform::CanvasPlatform) -> Self {
         let enabled = std::env::var("LAYER_PACING_GPU_TIMESTAMPS").as_deref() != Ok("0")
             && device
                 .features()
@@ -149,6 +138,7 @@ impl Timing {
             })
             .collect();
         Self {
+            platform,
             slots,
             active: None,
             stats,
@@ -172,7 +162,7 @@ impl Timing {
         }
         self.id += 1;
         self.start = Instant::now();
-        self.start_cpu = thread_cpu_ms();
+        self.start_cpu = (self.platform.thread_cpu_ms)();
         self.queued_ns = queued_ns;
         self.stages.set([[0.; 2]; 4]);
         self.surface_acquire = [0.; 2];
@@ -181,14 +171,14 @@ impl Timing {
         let mut stages = self.stages.get();
         stages[stage] = [
             self.render_start.elapsed().as_secs_f64() * 1000.,
-            thread_cpu_ms() - self.render_cpu,
+            (self.platform.thread_cpu_ms)() - self.render_cpu,
         ];
         self.stages.set(stages);
     }
     pub fn rendering(&mut self, renderer: &WgpuRasterizer) {
         self.source_misses_before = renderer.metrics().source_tile_misses;
         self.render_start = Instant::now();
-        self.render_cpu = thread_cpu_ms();
+        self.render_cpu = (self.platform.thread_cpu_ms)();
         self.active = self
             .slots
             .iter()
@@ -203,9 +193,9 @@ impl Timing {
     }
     pub fn acquire<T>(&mut self, acquire: impl FnOnce() -> T) -> T {
         let start = Instant::now();
-        let start_cpu = thread_cpu_ms();
+        let start_cpu = (self.platform.thread_cpu_ms)();
         let result = acquire();
-        self.surface_acquire = [start.elapsed().as_secs_f64() * 1000., thread_cpu_ms() - start_cpu];
+        self.surface_acquire = [start.elapsed().as_secs_f64() * 1000., (self.platform.thread_cpu_ms)() - start_cpu];
         result
     }
     pub fn backdrop(&self, frames: [u64; 2]) {
@@ -221,7 +211,7 @@ impl Timing {
     }
     pub fn end(&mut self, renderer: &WgpuRasterizer) {
         let end = self.render_start.elapsed().as_secs_f64() * 1000.;
-        let end_cpu = thread_cpu_ms() - self.render_cpu;
+        let end_cpu = (self.platform.thread_cpu_ms)() - self.render_cpu;
         let stages = self.stages.get();
         let [compose, encode, submit, feedback] = stages.map(|s| s[0]);
         let mut stats = self.stats.lock().unwrap();

@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-layer-core = { path = "../layer-core" }
 ctk-scene = { path = "../ctk-scene" }
 wgpu.workspace = true
 etagere = { version = "0.3", default-features = false }

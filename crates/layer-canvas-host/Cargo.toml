@@ -16,7 +16,6 @@ layer-host = { path = "../layer-host" }
 layer-ui = { path = "../layer-ui" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
 wgpu.workspace = true
-libc = "0.2"
 pollster = "0.4"
 
 [dev-dependencies]
