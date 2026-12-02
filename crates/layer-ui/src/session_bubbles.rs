@@ -888,6 +888,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.workspace.layout = layout;
         self.workspace_history.record_named(before, &self.state.workspace, description);
         self.sync_bubbles();
+        self.refresh_commands();
         Ok(self.changed(regions::BUBBLES | regions::COMMANDS | regions::LAYOUT, false))
     }
 
@@ -1324,6 +1325,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.sync_bubbles();
+        self.refresh_commands();
         Ok(merge_change(change, self.changed(regions::BUBBLES | regions::COMMANDS, false)))
     }
 

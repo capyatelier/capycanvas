@@ -2996,3 +2996,16 @@ fn a_second_finger_ends_the_bubble_color_contact_it_rolls_back() {
         assert_eq!(s.state.colors, before, "{case}");
     }
 }
+
+#[test]
+fn put_back_all_follows_bubbles_torn_from_the_selected_tool() {
+    let put_back = |s: &UiSession<Recorder>| s.application_menu(ApplicationMenu::View).sections.into_iter().flatten()
+        .find(|item| item.action == Some(UiAction::Invoke { command: CommandId::PutBackBubbles })).unwrap().enabled;
+    let mut s = desk();
+    assert!(!put_back(&s));
+    let id = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, FAR);
+    assert!(view(&s, id).selected);
+    assert!(put_back(&s), "tearing a bubble from the selected tool enables Put back all bubbles");
+    act(&mut s, BubbleAction::PutBack { id }).unwrap();
+    assert!(!put_back(&s));
+}
