@@ -195,8 +195,10 @@ losing support, restores the saved prediction time.
 
 ## Native lead and impending lift
 
-Native samples are drawn like real input. When they end before the requested
-time, Smooth Motion's trajectory fit continues from the last native sample, within
+Native samples are drawn like real input, except that a predicted tip from either
+source narrows to 75% of its width at its far end
+(`native_and_engine_predicted_tips_share_one_taper`). When they end before the
+requested time, Smooth Motion's trajectory fit continues from the last native sample, within
 its confidence, braking and stop limits. The native samples and the continuation
 share one length budget: 96 px or the measured stopping distance. The
 continuation follows its own curve and gets what is left after the native

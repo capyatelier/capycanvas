@@ -93,7 +93,7 @@ impl PreviewTip {
             let points = estimate.filter(|_| input.feedback.enabled).map_or_else(Vec::new, |estimate| {
                 self.prediction.preview_points(latest, input.platform, estimate).collect()
             });
-            self.preview_taper = estimate.is_some_and(|estimate| estimate.source == TipSource::Engine);
+            self.preview_taper = estimate.is_some_and(|estimate| estimate.source != TipSource::Real);
             points
         } else { Vec::new() };
         let has_field = if let Some(model) = generator.preview_model(input.brush, input.real, input.ending.is_some()) {
@@ -134,7 +134,7 @@ impl PreviewTip {
         };
         let predicted_dab_start = output.len();
         let taper_start = tip.modeled_position().unwrap_or(latest.position);
-        let taper = estimate.source == TipSource::Engine;
+        let taper = estimate.source != TipSource::Real;
         for point in predicted {
             tip.append_preview(point, input.brush, field, output);
         }

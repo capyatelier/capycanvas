@@ -281,3 +281,54 @@ fn pencil_lifts_take_the_force_corrections_that_follow_them() {
         }
     }
 }
+
+#[test]
+fn native_and_engine_predicted_tips_share_one_taper() {
+    for platform in [false, true] {
+        for strength in [0., 0.1] {
+            let label = format!("platform prediction {platform}, smoothing {strength}");
+            let (mut input, mut engine) = engine("shared taper", 512, 128);
+            engine
+                .set_instant_feedback(InstantFeedbackConfig {
+                    use_platform_prediction: platform,
+                    prediction_horizon_micros: 16_000,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut brush = default_brush(DefaultBrushPreset::GPen);
+            brush.diameter = 10.;
+            brush.stabilization.strength = strength;
+            engine.set_brush(brush).unwrap();
+            let mut last = event(1, PenPhase::Down, 20.);
+            for i in 0..41u64 {
+                last = PenEvent {
+                    sequence: i + 1,
+                    timestamp_ns: 1_000_000_000 + i * 4_000_000,
+                    phase: if i == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 20. + 4. * i as f32, y: 40. },
+                    ..last
+                };
+                input.push(last).unwrap();
+                if platform && i > 0 {
+                    for step in 1..=3u64 {
+                        input
+                            .push(PenEvent {
+                                timestamp_ns: last.timestamp_ns + step * 4_000_000,
+                                surface_position: Point { x: last.surface_position.x + 4. * step as f32, y: 40. },
+                                flags: SampleFlags::PREDICTED,
+                                ..last
+                            })
+                            .unwrap();
+                    }
+                }
+                engine.render_frame_for(last.timestamp_ns, last.timestamp_ns + 8_000_000).unwrap();
+            }
+            assert_eq!(engine.metrics().platform_prediction_frames > 0, platform, "{label}");
+            let preview = &engine.backend().preview;
+            let tip = preview.iter().max_by(|a, b| a.center.x.total_cmp(&b.center.x)).unwrap();
+            let body = preview.iter().map(|dab| dab.radii[0]).fold(0f32, f32::max);
+            assert!(tip.center.x > last.surface_position.x + 4., "{label}: the tip runs ahead of the pen");
+            assert!((tip.radii[0] / body - 0.75).abs() < 0.01, "{label}: tip radius {} of {body}", tip.radii[0]);
+        }
+    }
+}
