@@ -1,0 +1,24 @@
+--- a/src/node.rs
++++ b/src/node.rs
+@@ -565,6 +565,13 @@
+             .map(|s| StrWrapper::new(s, self.string_buffer))
+     }
+ 
++    fn item_status(&mut self) -> Option<StrWrapper<'_>> {
++        self.node
++            .data()
++            .state_description()
++            .map(|s| StrWrapper::new(s, self.string_buffer))
++    }
++
+     fn orientation(&self) -> OrientationType {
+         match self.node.orientation() {
+             Some(Orientation::Horizontal) => OrientationType_Horizontal,
+@@ -1319,6 +1326,7 @@
+     (UIA_LiveSettingPropertyId, live_setting),
+     (UIA_AutomationIdPropertyId, automation_id),
+     (UIA_ClassNamePropertyId, class_name),
++    (UIA_ItemStatusPropertyId, item_status),
+     (UIA_OrientationPropertyId, orientation),
+     (UIA_IsRequiredForFormPropertyId, is_required),
+     (UIA_IsPasswordPropertyId, is_password),

@@ -32,7 +32,7 @@ members = [
     "apps/layer-windows/native/link",
 ]
 resolver = "2"
-exclude = ["vendor/wgpu-core", "vendor/wgpu", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/image-webp", "vendor/rav1d", "vendor/rust_h265", "vendor/moxcms", "fuzz"]
+exclude = ["vendor/wgpu-core", "vendor/wgpu", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/image-webp", "vendor/rav1d", "vendor/rust_h265", "vendor/moxcms", "vendor/accesskit_windows", "fuzz"]
 
 # Explicit Wayland SDR image descriptions need Vulkan pass-through support.
 # See vendor/README.md for the narrowly scoped patch and upstream provenance.
@@ -45,6 +45,7 @@ image-webp = { path = "vendor/image-webp" }
 rav1d = { path = "vendor/rav1d" }
 rust_h265 = { path = "vendor/rust_h265" }
 moxcms = { path = "vendor/moxcms" }
+accesskit_windows = { path = "vendor/accesskit_windows" }
 
 [workspace.package]
 version = "1.1.0"

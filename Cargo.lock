@@ -5233,3 +5233,7 @@ dependencies = [
  "syn 3.0.5",
  "winnow",
 ]
+
+[[patch.unused]]
+name = "accesskit_windows"
+version = "0.35.2"

@@ -560,3 +560,18 @@ a qualified upstream release includes the correction.
 ```sh
 cargo test --locked --manifest-path vendor/moxcms/Cargo.toml --no-default-features --features extended_range,options,any_to_any --lib conversions::lut_transforms::tests
 ```
+
+## Windows UI Automation `ItemStatus`
+
+`accesskit_windows` 0.35.2 is the published MIT OR Apache-2.0 crate from
+<https://github.com/AccessKit/accesskit>, revision
+`f3026222559c7f5f46d8f25cb7404de68eb149f0`, registry archive SHA-256
+`498668b90da9995302a0055aaecad4756932333da2ddef6baee1c00844c430fc`. Its sources,
+manifest and registry provenance are retained; Cargo's generated cache marker,
+package lockfile and unnormalized manifest copy are omitted.
+
+`accesskit-windows-item-status.patch` maps `accesskit::Node::state_description`
+to UI Automation's `UIA_ItemStatusPropertyId` (including property-change
+events through the existing `properties!` macro) without affecting
+`InvokePattern` eligibility. Remove this vendor once upstream `accesskit_windows`
+exposes `UIA_ItemStatusPropertyId`.
