@@ -669,7 +669,7 @@ impl MotionFit {
         }
     }
 
-    fn travel(&self, horizon_ms: f64) -> f64 {
+    pub(super) fn travel(&self, horizon_ms: f64) -> f64 {
         let t = self.duration(horizon_ms);
         (self.speed() * t + 0.5 * self.parameters[4] * (t / self.span_ms).powi(2)).max(0.)
     }

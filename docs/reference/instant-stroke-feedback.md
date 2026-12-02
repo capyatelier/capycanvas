@@ -193,12 +193,14 @@ losing support, restores the saved prediction time.
 
 ## Native lead and impending lift
 
-Native samples are drawn at full length, like real input. When they end before
-the requested time, Smooth Motion's trajectory fit continues from the last native
-sample, within its confidence, braking and stop limits and the 96 px cap. A stop,
-reversal or turn of 90° or more between the newest real reports removes the
-native lead at once, and measured braking bounds its length. Intermediate native
-points obey the same limits. Smooth Motion uses the separate motion-history and
+Native samples are drawn like real input. When they end before the requested
+time, Smooth Motion's trajectory fit continues from the last native sample, within
+its confidence, braking and stop limits. The native samples and the continuation
+share one length budget: 96 px or the measured stopping distance. The
+continuation follows its own curve and gets what is left after the native
+samples, or after the fit's own travel to the last native sample when that is
+longer. A stop, reversal or turn of 90° or more between the newest real reports
+removes the native lead at once. Smooth Motion uses the separate motion-history and
 whole-preview correction handling described above.
 
 Up to 16 raw pen-pressure observations over 24 ms are used to fit a falling trend,

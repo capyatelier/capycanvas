@@ -88,16 +88,11 @@ pub(crate) enum TipSource {
 pub(crate) struct TipEstimate {
     pub point: StrokePoint,
     pub source: TipSource,
-    raw: StrokePoint,
 }
 
 impl TipEstimate {
     fn new(point: StrokePoint, source: TipSource) -> Self {
-        Self {
-            point,
-            source,
-            raw: point,
-        }
+        Self { point, source }
     }
 }
 
@@ -532,49 +527,16 @@ impl PredictionState {
         latest: StrokePoint,
         platform: &'a [StrokePoint],
         estimate: TipEstimate,
-        transform: [f32; 6],
     ) -> impl Iterator<Item = StrokePoint> + 'a {
-        let native = platform
-            .iter()
-            .filter(move |point| {
-                estimate.source == TipSource::Platform
-                    && point.elapsed_micros > latest.elapsed_micros
-                    && point.elapsed_micros < estimate.point.elapsed_micros
-            })
-            .map(move |&point| {
-                Self::platform_point(latest, point, estimate.raw, estimate.point, transform)
-            });
+        let native = platform.iter().copied().filter(move |point| {
+            estimate.source == TipSource::Platform
+                && point.elapsed_micros > latest.elapsed_micros
+                && point.elapsed_micros < estimate.point.elapsed_micros
+        });
         let terminal = (estimate.point.elapsed_micros > latest.elapsed_micros
             || estimate.point.position != latest.position)
             .then_some(estimate.point);
         native.chain(self.engine_intermediates()).chain(terminal)
-    }
-
-    /// Apply the same endpoint correction and safety radius to every native
-    /// sample. Otherwise an intermediate point could leave a long loop even
-    /// after the terminal estimate was shortened.
-    fn platform_point(
-        anchor: StrokePoint,
-        point: StrokePoint,
-        raw_tip: StrokePoint,
-        tip: StrokePoint,
-        transform: [f32; 6],
-    ) -> StrokePoint {
-        let raw_distance = surface_distance(anchor.position, raw_tip.position, transform);
-        let lead = surface_distance(anchor.position, tip.position, transform);
-        let scale = if raw_distance > f32::EPSILON {
-            lead / raw_distance
-        } else {
-            0.0
-        };
-        let point = StrokePoint {
-            position: Point {
-                x: anchor.position.x + (point.position.x - anchor.position.x) * scale,
-                y: anchor.position.y + (point.position.y - anchor.position.y) * scale,
-            },
-            ..point
-        };
-        clamp_prediction(anchor, point, transform, PREDICTION_DISTANCE_PX.min(lead))
     }
 }
 
@@ -614,17 +576,35 @@ fn platform_tip(
         config.timestamp_resolution_micros,
     );
     let reached = sample_at_time(latest, &platform[first..], target_time);
-    let point = clamp_prediction(
-        latest,
-        motion.as_ref().map_or(reached, |motion| {
-            continue_motion(motion, latest, reached, target_time)
-        }),
-        document_to_surface,
-        motion.as_ref().map_or(PREDICTION_DISTANCE_PX, |motion| {
-            motion.display_distance_budget(0)
-        }),
-    );
-    Some(TipEstimate::new(point, TipSource::Platform))
+    let path = platform[first..]
+        .iter()
+        .copied()
+        .take_while(|point| point.elapsed_micros < reached.elapsed_micros)
+        .chain([reached]);
+    let budget = motion.as_ref().map_or(PREDICTION_DISTANCE_PX, |motion| {
+        motion.display_distance_budget(0)
+    });
+    let mut previous = latest;
+    let mut walked = 0.;
+    for point in path {
+        let length = surface_distance(previous.position, point.position, document_to_surface);
+        if walked + length > budget {
+            let fraction = (budget - walked) / length;
+            let elapsed = previous.elapsed_micros
+                + (point.elapsed_micros.saturating_sub(previous.elapsed_micros) as f32 * fraction)
+                    as u32;
+            return Some(TipEstimate::new(
+                interpolate(previous, point, fraction, elapsed),
+                TipSource::Platform,
+            ));
+        }
+        walked += length;
+        previous = point;
+    }
+    let tip = motion.as_ref().map_or(reached, |motion| {
+        continue_motion(motion, latest, reached, target_time, budget, walked)
+    });
+    Some(TipEstimate::new(tip, TipSource::Platform))
 }
 
 fn sample_at_time(anchor: StrokePoint, predicted: &[StrokePoint], target: u32) -> StrokePoint {
@@ -651,14 +631,17 @@ fn continue_motion(
     latest: StrokePoint,
     from: StrokePoint,
     target: u32,
+    budget: f32,
+    walked: f32,
 ) -> StrokePoint {
     if target <= from.elapsed_micros {
         return from;
     }
     let start = from.elapsed_micros.saturating_sub(latest.elapsed_micros);
+    let travelled = motion.travel(f64::from(start) / 1000.) as f32;
     let end = motion.motion_horizon(
         motion.confidence_horizon(target.saturating_sub(latest.elapsed_micros)),
-        PREDICTION_DISTANCE_PX,
+        budget + travelled - walked.max(travelled),
     );
     if end <= start {
         return from;
@@ -1085,19 +1068,90 @@ mod tests {
     }
 
     #[test]
+    fn native_continuation_is_cut_on_its_own_curve() {
+        let radius = 200.;
+        let real: Vec<_> = (0..12)
+            .map(|i| {
+                let angle = i as f32 * 0.02;
+                point(radius * angle.sin(), radius * (1. - angle.cos()), i * 1_000)
+            })
+            .collect();
+        let latest = *real.last().unwrap();
+        let tip = PredictionState::default()
+            .estimate(
+                &real,
+                &[],
+                latest.elapsed_micros + 64_000,
+                IDENTITY,
+                InstantFeedbackConfig::default(),
+            )
+            .unwrap();
+        let from_centre = tip.point.position.x.hypot(tip.point.position.y - radius);
+        assert!((from_centre - radius).abs() < 2., "{:?}", tip.point);
+    }
+
+    #[test]
+    fn native_budget_counts_the_fit_travel_when_it_outruns_the_platform() {
+        let real: Vec<_> = (0..12)
+            .map(|i| point(i as f32 * 4., 0., i * 1_000))
+            .collect();
+        let latest = *real.last().unwrap();
+        let (reported, fitted) = (16., 32.);
+        let platform = [point(
+            latest.position.x + reported,
+            0.,
+            latest.elapsed_micros + 8_000,
+        )];
+        let tip = PredictionState::default()
+            .estimate(
+                &real,
+                &platform,
+                latest.elapsed_micros + 40_000,
+                IDENTITY,
+                InstantFeedbackConfig::default(),
+            )
+            .unwrap();
+        let lead = tip.point.position.x - latest.position.x;
+        let expected = reported + PREDICTION_DISTANCE_PX - fitted;
+        assert!((lead - expected).abs() < 0.5, "{lead}");
+    }
+
+    #[test]
     fn native_horizon_is_independent_of_manual_time_and_entire_tail_is_bounded() {
         let real = [point(0., 0., 0), point(4., 0., 4_000)];
-        let platform = [point(400., 200., 6_000), point(20., 0., 20_000)];
         let config = InstantFeedbackConfig {
             prediction_horizon_micros: 0,
             ..InstantFeedbackConfig::default()
         };
-        let raw = estimate_tip(&real, &platform, 20_000, IDENTITY, config).unwrap();
-        assert_eq!(raw.point, platform[1]);
-        let tip = point(8., 0., 20_000);
-        let intermediate =
-            PredictionState::platform_point(real[1], platform[0], raw.point, tip, IDENTITY);
-        assert!(surface_distance(real[1].position, intermediate.position, IDENTITY) <= 4.001);
+        let platform = [point(10., 0., 8_000), point(20., 0., 20_000)];
+        let tip = estimate_tip(&real, &platform, 20_000, IDENTITY, config).unwrap();
+        assert_eq!(tip.point, platform[1]);
+        let looping = [point(400., 200., 6_000), point(20., 0., 20_000)];
+        let mut state = PredictionState::default();
+        let tip = state
+            .estimate(&real, &looping, 20_000, IDENTITY, config)
+            .unwrap();
+        let drawn: Vec<_> = std::iter::once(real[1])
+            .chain(state.preview_points(real[1], &looping, tip))
+            .collect();
+        let length: f32 = drawn
+            .windows(2)
+            .map(|pair| surface_distance(pair[0].position, pair[1].position, IDENTITY))
+            .sum();
+        assert!((length - PREDICTION_DISTANCE_PX).abs() < 0.01, "{length}");
+        let toward = surface_distance(real[1].position, looping[0].position, IDENTITY);
+        assert!(
+            surface_distance(
+                tip.point.position,
+                Point {
+                    x: 4. + 396. * PREDICTION_DISTANCE_PX / toward,
+                    y: 200. * PREDICTION_DISTANCE_PX / toward,
+                },
+                IDENTITY,
+            ) < 0.01,
+            "{:?}",
+            tip.point
+        );
     }
 
     fn point(x: f32, y: f32, elapsed_micros: u32) -> StrokePoint {

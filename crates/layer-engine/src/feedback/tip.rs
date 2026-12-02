@@ -91,7 +91,7 @@ impl PreviewTip {
         } else { None };
         let predicted: Vec<_> = if input.ending.is_none() {
             let points = estimate.filter(|_| input.feedback.enabled).map_or_else(Vec::new, |estimate| {
-                self.prediction.preview_points(latest, input.platform, estimate, input.transform).collect()
+                self.prediction.preview_points(latest, input.platform, estimate).collect()
             });
             self.preview_taper = estimate.is_some_and(|estimate| estimate.source == TipSource::Engine);
             points

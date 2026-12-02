@@ -235,12 +235,7 @@ fn replay_contacts(
                         .ok_or_else(|| invalid("missing forecast for nonempty input"))?;
                     if let Some(writer) = frames.as_mut() {
                         let preview: Vec<_> = std::iter::once(anchor)
-                            .chain(state.preview_points(
-                                anchor,
-                                &platform,
-                                forecast,
-                                policy.transform,
-                            ))
+                            .chain(state.preview_points(anchor, &platform, forecast))
                             .map(Sample::from)
                             .collect();
                         let actual: Vec<_> = real[traced_real..]
