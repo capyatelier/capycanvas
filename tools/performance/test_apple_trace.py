@@ -1,3 +1,4 @@
+import json
 import unittest
 from apple_trace import analyze, calibrate_gpu, motion_windows, canvas_update_progress, workload_contact_intervals, camera_contacts
 from copy import deepcopy
@@ -750,6 +751,73 @@ class ConsumedPaintChecks(unittest.TestCase):
         late += [record(4, 30_000_000, end + 1, 0, 3), record(11, begin, 2, 1), record(11, end, 3, 1)]
         scoped = analyze(header(workload={"name": "ink"}), late)["workload"]["engine_consumed_paint_progress"]
         self.assertEqual(scoped["counts"]["presentations_outside_interval"], 1)
+
+
+class FrameClockChecks(unittest.TestCase):
+    period = 8_333_333
+
+    def report(self, rows, flags):
+        lines = []
+        for index, (admission, consumed, presented, estimate, deadline) in enumerate(rows, 1):
+            presentation = estimate or admission + 2 * self.period
+            lines += [record(0, admission, deadline or admission + self.period, 1, 0, estimate, deadline, self.period,
+                             flags[index - 1] if isinstance(flags, list) else flags),
+                      frame(admission), record(15, admission, consumed, index, 0, 0, presentation),
+                      record(3, admission, admission, admission, index, 1),
+                      record(4, admission, presented, presented + 1, index)]
+        jsonl = "\n".join(json.dumps(line) for line in lines)
+        return analyze(header(), [json.loads(line) for line in jsonl.splitlines()])["frame_clock"]
+
+    def update_link_rows(self, offsets, consumed=(95, 105, 115, 125)):
+        rows = []
+        for index, (offset, stamp) in enumerate(zip(offsets, consumed)):
+            admission = (100 + 10 * index) * 1_000_000
+            estimate = admission + 12_000_000
+            rows.append((admission, stamp * 1_000_000, offset and estimate + offset - 1, estimate, admission + 4_000_000))
+        return rows
+
+    def test_immediate_hits_and_one_refresh_late_frames_are_separated(self):
+        result = self.report(self.update_link_rows((1, 500_001, self.period + 1, 1), (95, 105, 115, 115)), 4 | 8)
+        self.assertEqual((result["ticks_immediate_expected"], result["ticks_with_low_latency_phases"]), (4, 4))
+        everything, paint = result["all_frames"], result["paint_frames"]
+        self.assertEqual((everything["presented_frames"], everything["immediate_hits"]), (4, 3))
+        self.assertEqual(everything["immediate_hit_rate"], .75)
+        self.assertEqual((paint["presented_frames"], paint["immediate_hits"], paint["immediate_hits_when_expected"]), (3, 2, 2))
+        self.assertAlmostEqual(paint["presented_minus_estimate_ms"]["max"], self.period / 1e6)
+        self.assertAlmostEqual(paint["presented_minus_estimate_ms"]["p90"], .5 + .8 * (self.period / 1e6 - .5))
+        self.assertEqual(paint["aim_error_ms"], paint["presented_minus_estimate_ms"])
+        self.assertEqual(paint["present_call_after_completion_deadline"], 0)
+        self.assertAlmostEqual(paint["present_call_end_minus_completion_deadline_ms"]["max"], -2.299)
+
+    def test_display_link_frames_report_aim_without_immediate_claims(self):
+        rows = [(admission, admission - 5_000_000, admission + 2 * self.period - 2_000_000, 0, 0)
+                for admission in (100_000_000, 110_000_000)]
+        result = self.report(rows, 0)
+        self.assertEqual(result["availability"], "observed")
+        frames = result["paint_frames"]
+        self.assertEqual(frames["aim_error_ms"]["p50"], -2)
+        self.assertIsNone(frames["immediate_hit_rate"])
+        self.assertEqual(frames["presented_minus_estimate_ms"]["count"], 0)
+        self.assertEqual(frames["present_call_end_minus_completion_deadline_ms"]["count"], 0)
+
+    def test_skipped_drawables_and_deadline_misses_are_not_latency(self):
+        rows = self.update_link_rows((1, 0, 1, 1))
+        rows[2] = rows[2][:4] + (rows[2][0] + 1_000_000,)
+        result = self.report(rows, [4, 4 | 8, 8, 0])
+        self.assertEqual((result["ticks_immediate_expected"], result["ticks_with_low_latency_phases"]), (2, 2))
+        frames = result["paint_frames"]
+        self.assertEqual((frames["presented_frames"], frames["skipped_drawables"]), (3, 1))
+        self.assertEqual(frames["aim_error_ms"]["count"], 3)
+        self.assertEqual((frames["immediate_expected_frames"], frames["immediate_hits_when_expected"]), (1, 1))
+        self.assertEqual(frames["present_call_after_completion_deadline"], 1)
+        self.assertAlmostEqual(frames["present_call_end_minus_completion_deadline_ms"]["max"], .701)
+
+    def test_denied_ticks_and_traces_without_frame_clock_data(self):
+        denied = analyze(header(), [record(0, 5, 6, 0, 2, 7, 6, 9, 4)])["frame_clock"]
+        self.assertEqual(denied["ticks_immediate_expected"], 1)
+        self.assertEqual(denied["all_frames"]["presented_frames"], 0)
+        old = analyze(header(), [record(0, 1, 2, 1, 0), frame(1), record(4, 1, 20_000_000)])["frame_clock"]
+        self.assertEqual(old["availability"], "unavailable")
 
 
 if __name__ == "__main__":

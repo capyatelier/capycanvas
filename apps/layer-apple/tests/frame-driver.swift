@@ -13,13 +13,12 @@ import Foundation
     func tick(_ now: TimeInterval) { ticks.append(now) }
 }
 @MainActor final class NativeOwner {
-    var admissions: [Bool] = []
-    var denials: [UInt64] = []
+    var ticks: [FrameTick] = []
+    var admissions: [Bool] { ticks.map(\.admitted) }
+    var denials: [UInt64] { ticks.map(\.denial) }
     var framePublicationActive = false
     func framePublication(active: Bool) { framePublicationActive = active }
-    func observeTick(now: UInt64, target: UInt64, admitted: Bool, denial: UInt64) {
-        admissions.append(admitted); denials.append(denial)
-    }
+    func observeTick(_ tick: FrameTick) { ticks.append(tick) }
     func observeActivity(active: Bool) {}
     var completions: [@Sendable (Int?, UInt64, [UInt64]) -> Void] = []
     var timings: [[UInt64?]] = []
@@ -213,7 +212,25 @@ import Foundation
             frames.tick(target: 31)
             assert(native.timings == [[30_000_000_000, 10_000_000], [31_000_000_000, nil]],
                 "A frame must pass the link target and its refresh, or no refresh without one, so the owner aims at the glass")
+            assert(native.ticks.map(\.target) == [30_000_000_000, 31_000_000_000] && native.ticks.map(\.refresh) == [10_000_000, nil],
+                "Traced ticks must keep the link target and the refresh the owner aims with")
         }
-        print("Shared frame-driver checks passed: admission, wake, detach, replacement, visibility, bubble motion, timed deadlines and presentation times")
+        do {
+            let store = EditorStore(), native = store.native!
+            let frames = CanvasFrameDriver(store: store)
+            frames.activate()
+            let admitted = frames.admit(target: 40, refresh: 0.008)!
+            let denied = frames.admit(target: 41, refresh: 0.008)!
+            assert(native.ticks.isEmpty, "Admission alone must leave the tick for its frame clock to complete and record")
+            assert(admitted.admitted && admitted.target == 40_000_000_000 && admitted.refresh == 8_000_000
+                && native.timings == [[40_000_000_000, 8_000_000]])
+            assert(denied.denial == 2 && native.completions.count == 1, "A clock-held tick still admits only one frame")
+            var completed = admitted
+            completed.estimatedPresentation = 7; completed.completionDeadline = 6; completed.flags = 12
+            frames.observe(completed)
+            assert(native.ticks.count == 1 && native.ticks[0].flags == 12 && native.ticks[0].estimatedPresentation == 7
+                && native.ticks[0].completionDeadline == 6 && native.ticks[0].refresh == 8_000_000)
+        }
+        print("Shared frame-driver checks passed: admission, wake, detach, replacement, visibility, bubble motion, timed deadlines, presentation times and clock-completed ticks")
     }
 }

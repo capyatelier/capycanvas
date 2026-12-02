@@ -19,6 +19,7 @@ final class CanvasView: UIView {
     private let metal = ObservedMetalLayer()
     let store: EditorStore
     private var displayLink: CADisplayLink?
+    private var updateLink: AnyObject?
     private var screenReport: ScreenReport?
     private var phoneMetricsKey = ""
     private weak var phoneMetricsOwner: NativeOwner?
@@ -81,7 +82,10 @@ final class CanvasView: UIView {
         installIndirectGestures()
         updateAccessibility()
         frames.canPresent = { [weak self] in self?.sceneActive == true && self?.window != nil }
-        frames.setPaused = { [weak self] paused in self?.displayLink?.isPaused = paused }
+        frames.setPaused = { [weak self] paused in
+            self?.displayLink?.isPaused = paused
+            if #available(iOS 18.0, *) { (self?.updateLink as? CanvasUpdateLink)?.paused = paused }
+        }
         frames.submittedViewport = { [weak self] in self?.updateAccessibility() }
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)),
             name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
@@ -156,12 +160,17 @@ final class CanvasView: UIView {
                 window?.isKeyWindow == true && window?.windowScene?.activationState == .foregroundActive
             }
             GamepadInput.shared.start()
-            if displayLink == nil {
-                let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            if displayLink == nil && updateLink == nil {
                 let maximum = Float(window.screen.maximumFramesPerSecond)
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
-                link.add(to: .main, forMode: .common)
-                displayLink = link
+                let range = CAFrameRateRange(minimum: min(60, maximum), maximum: maximum, preferred: maximum)
+                if #available(iOS 18.0, *) {
+                    updateLink = CanvasUpdateLink(view: self, range: range, frames: frames, prepare: { [weak self] in self?.updateHeadroom() })
+                } else {
+                    let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+                    link.preferredFrameRateRange = range
+                    link.add(to: .main, forMode: .common)
+                    displayLink = link
+                }
             }
             becomeFirstResponder()
             setNeedsLayout()
@@ -291,6 +300,8 @@ final class CanvasView: UIView {
         endKeyRepeat()
         if attached { store.input(["type": "blur"]) }
         displayLink?.invalidate(); displayLink = nil
+        if #available(iOS 18.0, *) { (updateLink as? CanvasUpdateLink)?.stop() }
+        updateLink = nil
         if attached { store.native?.detach(); attached = false }
         shaderActivity.view?.removeGestureRecognizer(shaderActivity)
         calibrationHover.view?.removeGestureRecognizer(calibrationHover)

@@ -1,6 +1,12 @@
 import Foundation
 import QuartzCore
 
+struct FrameTick {
+    var now: UInt64, target: UInt64, refresh: UInt64?, denial: UInt64
+    var estimatedPresentation: UInt64 = 0, completionDeadline: UInt64 = 0, flags: UInt64 = 0
+    var admitted: Bool { denial == 0 }
+}
+
 /// Shared frame admission for UIKit and AppKit. Platform views own display links;
 /// the serial native owner executes work. A completion is submission, not display.
 @MainActor final class CanvasFrameDriver {
@@ -49,19 +55,21 @@ import QuartzCore
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: work)
     }
     func tick(target: TimeInterval, refresh: TimeInterval? = nil) {
-        guard canPresent() else { pause(true); return }
-        guard let native = store?.native else { return }
+        if let tick = admit(target: target, refresh: refresh) { observe(tick) }
+    }
+    func observe(_ tick: FrameTick) { store?.native?.observeTick(tick) }
+    func admit(target: TimeInterval, refresh: TimeInterval? = nil) -> FrameTick? {
+        guard canPresent() else { pause(true); return nil }
+        guard let native = store?.native else { return nil }
         let now = UInt64(CACurrentMediaTime() * 1_000_000_000)
-        let targetTime = UInt64(max(0, target) * 1_000_000_000)
-        let refreshTime = refresh.map { UInt64(max(0, $0) * 1_000_000_000) }
-        let denial: UInt64 = !active ? 1 : pending ? 2 : 0
-        native.observeTick(now: now, target: targetTime, admitted: denial == 0, denial: denial)
-        guard denial == 0 else { return }
+        let tick = FrameTick(now: now, target: UInt64(max(0, target) * 1_000_000_000),
+            refresh: refresh.map { UInt64(max(0, $0) * 1_000_000_000) }, denial: !active ? 1 : pending ? 2 : 0)
+        guard tick.admitted else { return tick }
         pending = true
         store?.bubbles.tick(CACurrentMediaTime())
         let submittedGeneration = generation
         let submittedSurface = surfaceGeneration
-        native.frame(now: now, target: targetTime, refresh: refreshTime) { [weak self] delay, revision, costs in
+        native.frame(now: now, target: tick.target, refresh: tick.refresh) { [weak self] delay, revision, costs in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending = false
@@ -80,5 +88,6 @@ import QuartzCore
                 if settled, let delay, delay > 0 { self.arm(after: delay) }
             }
         }
+        return tick
     }
 }

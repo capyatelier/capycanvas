@@ -1235,6 +1235,12 @@
 			"path" = "iOS/App/CapyCanvasApp.swift";
 			"sourceTree" = "<group>";
 		};
+		"A3F82EFC054915B1AD3A67A7" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "iOS/Canvas/CanvasUpdateLink.swift";
+			"sourceTree" = "<group>";
+		};
 		"111E32BF3BBAC2C3EEA5ECEB" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -2262,6 +2268,10 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "3C91C035833DF3A77367A99A";
 		};
+		"E1B77609C2303E73828DE334" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "A3F82EFC054915B1AD3A67A7";
+		};
 		"48F9365B0F0716A906CC42A7" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "111E32BF3BBAC2C3EEA5ECEB";
@@ -2540,6 +2550,7 @@
 				"E09BE1327B3D23B442432117",
 				"B68FB072791C9BF24A385213",
 				"44CD02BFE807810B559DFD2B",
+				"E1B77609C2303E73828DE334",
 				"48F9365B0F0716A906CC42A7",
 				"366842A289338167EED9A499",
 				"D01D3261CADA7C159A67C14F",
@@ -4806,6 +4817,7 @@
 				"403047C3F02FA58F9C076D94",
 				"C7C8388EE067B10C0C415874",
 				"3C91C035833DF3A77367A99A",
+				"A3F82EFC054915B1AD3A67A7",
 				"111E32BF3BBAC2C3EEA5ECEB",
 				"B9F11ADE897A32410402A510",
 				"393B93D85E7121EEC93B9C2E",

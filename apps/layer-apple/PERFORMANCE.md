@@ -259,7 +259,12 @@ the Mac fixture's Apple policy selection does not establish UIKit delivery.
   traces without that counter report it as unavailable. Engine consumption is
   separate from receipt; it still does not prove physical input latency or that
   every consumed sample changed the displayed pixels.
-- **Other.** Reports give p50/p95/p99/max, overflow and invalid counts, display
+- **Frame clock.** `frame_clock` joins each frame's engine presentation time
+  and its admitted tick's `UIUpdateLink` estimate and deadline to its drawable's
+  `presentedTime`: aim error, immediate hits (within 1 ms of the estimate),
+  present calls after the completion deadline and skipped drawables, for all
+  frames and for frames that consumed new Down/Move samples.
+- **Other.** Reports give p50/p90/p95/p99/max, overflow and invalid counts, display
   capability, memory footprint and thermal state. Empty measurements are null.
   Footprint includes startup growth and the recorder's own storage.
 
@@ -291,7 +296,7 @@ the `CACurrentMediaTime` clock, and frame IDs are admission timestamps.
 
 | Kind | Fields in order |
 | --- | --- |
-| 0 tick | admission time, target time, admitted flag, denial reason (0 unspecified, 1 inactive, 2 owner pending) |
+| 0 tick | admission time, target time (`UIUpdateLink` completion deadline on iPadOS 18 and later), admitted flag, denial reason (0 unspecified, 1 inactive, 2 owner pending), `UIUpdateLink` estimated presentation time, completion deadline, refresh given to the owner (0 without one), flags (4 immediate presentation expected at update end, 8 low-latency phases ran) |
 | 1 frame | ID, target, owner start, owner end, five CPU stage durations, latest real receipt ID |
 | 2 input | enqueue ID/time, owner start/end, oldest/newest sample time, count, kind (0 real, 1 predicted, 2 correction), last phase, tool, accepted flag |
 | 3 drawable | frame ID, acquire start/end, drawable ID, acquired flag |
@@ -304,7 +309,7 @@ the `CACurrentMediaTime` clock, and frame IDs are admission timestamps.
 | 10 activity | time, display-link awake flag |
 | 11 workload | time, phase, profile ID, phase-dependent counters |
 | 14 GPU clock | recorder time before, Metal CPU nanoseconds, Metal GPU ticks, recorder time after |
-| 15 consumed paint | frame ID, latest real Down/Move timestamp consumed by the shared engine, submitted nonempty canvas-update counter; optional camera revision and native frame result when `encoded_camera_revision` is true |
+| 15 consumed paint | frame ID, latest real Down/Move timestamp consumed by the shared engine, submitted nonempty canvas-update counter; optional camera revision and native frame result when `encoded_camera_revision` is true; presentation time given to the engine |
 
 The analyzer converts GPU ticks with the paired clock samples, following Apple's
 [GPU timestamp conversion](https://developer.apple.com/documentation/metal/converting-gpu-timestamps-into-cpu-time).
@@ -345,6 +350,11 @@ These were measured on both devices and made presentation worse or no better.
 Do not repeat them without a new explanation:
 
 - Driving frames from `CAMetalDisplayLink` instead of `CADisplayLink`.
+- Starting `UIUpdateLink` frames at `afterLowLatencyEventDispatch` (M4: newest
+  sample to glass p50 23.2 ms against 20.3 ms at `afterEventDispatch`, a quarter
+  of paint frames a refresh late) or `CAMetalDisplayLink` with
+  `preferredFrameLatency` 1 (A10X: 41 ms against 25 ms, half the paint frames a
+  refresh late).
 - Requesting a fixed `preferredFrameRateRange` at the display's maximum rate.
 - Reserving a drawable for onscreen content, lowering the admission limit or
   shrinking the drawable pool.

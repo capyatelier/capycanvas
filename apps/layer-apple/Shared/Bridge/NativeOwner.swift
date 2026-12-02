@@ -1144,9 +1144,10 @@ final class NativeOwner: @unchecked Sendable {
         canvasBarHold = hold
         canvasBarHoldChanged?(hold)
     }
-    func observeTick(now: UInt64, target: UInt64, admitted: Bool, denial: UInt64 = 0) {
+    func observeTick(_ tick: FrameTick) {
         if let trace, trace.isRecording {
-            trace.record(FrameTraceEvent(kind: .tick, a: now, b: target, c: admitted ? 1 : 0, d: denial))
+            trace.record(FrameTraceEvent(kind: .tick, a: tick.now, b: tick.target, c: tick.admitted ? 1 : 0, d: tick.denial,
+                e: tick.estimatedPresentation, f: tick.completionDeadline, g: tick.refresh ?? 0, h: tick.flags))
         }
     }
     func observeWorkload(_ event: FrameTraceEvent) {
@@ -1221,7 +1222,7 @@ final class NativeOwner: @unchecked Sendable {
             var costs = [UInt64](repeating: 0, count: 5)
             guard handle != nil else { completion(nil, 0, costs); return }
             let start = observation == nil ? 0 : FrameTrace.now()
-            var encodedCameraRevision: UInt64 = 0, frameOutcome: UInt64 = 0
+            var encodedCameraRevision: UInt64 = 0, frameOutcome: UInt64 = 0, presentation: UInt64 = 0
             let submitted = launchVisible ? LaunchFrame() : nil
             let glass = glassPresented
             if submitted != nil || !glass.isEmpty {
@@ -1249,7 +1250,7 @@ final class NativeOwner: @unchecked Sendable {
                 if let observation {
                     observation.record(FrameTraceEvent(kind: .consumedPaint, a: now,
                         b: capy_apple_consumed_paint_ns(nativeValue(handle)), c: capy_apple_submitted_canvas_updates(nativeValue(handle)),
-                        d: encodedCameraRevision, e: frameOutcome))
+                        d: encodedCameraRevision, e: frameOutcome, f: presentation))
                 }
                 if let trace { collectGpuTiming(trace) }
             }
@@ -1261,8 +1262,8 @@ final class NativeOwner: @unchecked Sendable {
                 }
                 if wantsGpuTiming, let observation { sampleGpuClock(observation) }
                 var launchTicket: UInt64 = 0
-                let presentation = link.flatMap { (layer as? ObservedMetalLayer)?.frameRate?.presentation(after: $0) } ?? target
-                let result = capy_apple_frame(nativeValue(handle), now, max(now, presentation), &costs, &launchTicket)
+                presentation = max(now, link.flatMap { (layer as? ObservedMetalLayer)?.frameRate?.presentation(after: $0) } ?? target)
+                let result = capy_apple_frame(nativeValue(handle), now, presentation, &costs, &launchTicket)
                 let delay = result == Int32(CAPY_APPLE_FRAME_IDLE) ? nil : Int(result)
                 if launchTicket == 0 { launchFrame = nil }
                 else if launchFrame?.ticket != launchTicket {

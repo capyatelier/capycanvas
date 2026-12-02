@@ -14,17 +14,18 @@ from android_brush_metrics import completion_window, input_completions
 
 NS_PER_MS = 1_000_000
 BUDGET_NS = 1_000_000_000 / 120
+IMMEDIATE_EXPECTED, LOW_LATENCY_PHASES = 4, 8
 
 
 def distribution(values, divisor=NS_PER_MS):
     values = sorted(values)
     if not values:
-        return {"count": 0, "p50": None, "p95": None, "p99": None, "max": None}
+        return {"count": 0, "p50": None, "p90": None, "p95": None, "p99": None, "max": None}
     def percentile(fraction):
         index = (len(values) - 1) * fraction
         lower = math.floor(index)
         return (values[lower] + (values[math.ceil(index)] - values[lower]) * (index - lower)) / divisor
-    return {"count": len(values), "p50": percentile(.5), "p95": percentile(.95),
+    return {"count": len(values), "p50": percentile(.5), "p90": percentile(.9), "p95": percentile(.95),
             "p99": percentile(.99), "max": values[-1] / divisor}
 
 
@@ -162,6 +163,44 @@ def consumed_paint_progress(grouped, begin=None, end=None):
             "consumed_timestamp_to_present_ms": distribution(presented - value for presented, value in progress),
             "presented_progress_intervals_ms": distribution(b[0] - a[0] for a, b in zip(progress, progress[1:])),
             "scope": "Engine-consumed Down/Move timestamp progress associated with actual presented callbacks; not physical input-to-pixel latency or guaranteed fresh pixels"}
+
+
+def frame_clock(grouped):
+    """Join admitted ticks' UIUpdateLink columns and engine aims to their frames' actual drawable presentations."""
+    ticks = grouped[0]
+    aims = {r[0]: r[5] for r in grouped[15] if r[5]}
+    if not aims and not any(r[4] for r in ticks):
+        return {"availability": "unavailable", "reason": "No engine presentation times or update-link estimates"}
+    admitted = {r[0]: r for r in ticks if r[2]}
+    frames = {r[0]: r for r in grouped[1]}
+    painted, high_water = set(), 0
+    for row in sorted(grouped[15]):
+        if row[1] > high_water:
+            painted.add(row[0])
+            high_water = row[1]
+    shown = [(r[1], admitted[r[0]], frames.get(r[0]), aims.get(r[0])) for r in grouped[4] if r[0] in admitted]
+    def metrics(rows):
+        visible = [row for row in rows if row[0]]
+        estimated = [(t, tick) for t, tick, _, _ in visible if tick[4]]
+        expected = [(t, tick) for t, tick in estimated if tick[7] & IMMEDIATE_EXPECTED]
+        def hits(group):
+            return sum(abs(t - tick[4]) <= NS_PER_MS for t, tick in group)
+        deadlines = [frame[2] + sum(frame[4:8]) - tick[5] for _, tick, frame, _ in rows if tick[5] and frame]
+        return {"presented_frames": len(visible), "skipped_drawables": len(rows) - len(visible),
+                "aim_error_ms": distribution(t - aim for t, _, _, aim in visible if aim),
+                "presented_minus_estimate_ms": distribution(t - tick[4] for t, tick in estimated),
+                "immediate_hits": hits(estimated),
+                "immediate_hit_rate": hits(estimated) / len(estimated) if estimated else None,
+                "immediate_expected_frames": len(expected),
+                "immediate_hits_when_expected": hits(expected),
+                "present_call_after_completion_deadline": sum(d > 0 for d in deadlines),
+                "present_call_end_minus_completion_deadline_ms": distribution(deadlines)}
+    return {"availability": "observed",
+            "ticks_immediate_expected": sum(bool(r[7] & IMMEDIATE_EXPECTED) for r in ticks),
+            "ticks_with_low_latency_phases": sum(bool(r[7] & LOW_LATENCY_PHASES) for r in ticks),
+            "paint_frames": metrics([row for row in shown if row[1][0] in painted]),
+            "all_frames": metrics(shown),
+            "scope": "Aim error is presentedTime minus the presentation time the engine received; an immediate hit lands within 1 ms of estimatedPresentationTime; zero presentedTime is a skipped drawable. Paint frames advance the engine-consumed Down/Move timestamp. The present call ends at owner start plus the prepare, acquire, viewport and present-call stages. Not physical input-to-pixel latency."}
 
 
 def drawable_presentation(frame, acquired, callbacks):
@@ -595,6 +634,7 @@ def analyze(header, events, target_hz=120):
             "first_associated_present_per_correction_receipt_proxy_ms": distribution(correction_associations.values()),
         },
         "engine_consumed_paint_progress": consumed_paint_progress(grouped),
+        "frame_clock": frame_clock(grouped),
         "encoded_camera": encoded_camera_presentations(header, grouped),
         "input_owner_queue_ms": distribution(r[1] - r[0] for r in inputs.values() if r[1] >= r[0]),
         "correction_owner_queue_ms": distribution(r[1] - r[0] for r in inputs.values() if r[6] == 2 and r[1] >= r[0]),
