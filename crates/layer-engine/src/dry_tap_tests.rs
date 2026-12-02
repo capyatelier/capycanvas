@@ -98,17 +98,6 @@ fn queued_correction_updates_the_shown_pen_up_lift() {
         engine.builder.real_points()[199].position,
         correction.surface_position
     );
-    let real = engine.builder.real_points();
-    let stroke_brush = engine.brush();
-    let mut lift = engine.dab_generator.clone();
-    let mut expected = Vec::new();
-    lift.append_points(
-        &real[engine.finalized_real_points..],
-        stroke_brush,
-        true,
-        &mut expected,
-    );
-    lift.finish_lift(stroke_brush, &mut expected);
     let end = |dabs: &[Dab]| {
         *dabs
             .iter()
@@ -116,7 +105,7 @@ fn queued_correction_updates_the_shown_pen_up_lift() {
             .find(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
             .unwrap()
     };
-    assert_eq!(end(&engine.backend.preview), end(&expected));
+    let shown = end(&engine.backend.preview);
     let mut closed = None;
     for milliseconds in [52, 84, 116] {
         dry_tap_frame(&mut engine, up.timestamp_ns + milliseconds * 1_000_000);
@@ -129,6 +118,7 @@ fn queued_correction_updates_the_shown_pen_up_lift() {
         &mut replay,
     );
     assert_eq!(engine.backend.persistent, replay);
+    assert_eq!(shown, end(&replay), "the corrected lift shows its stored end");
     assert!(engine.backend.preview.is_empty());
 }
 
@@ -624,5 +614,48 @@ fn dry_contact_budget_keeps_the_last_real_move_after_a_sample_gap() {
         engine.rebuild_all = true;
         dry_tap_frame(&mut engine, pen.timestamp_ns + 500_000_000);
         assert_eq!(engine.backend().persistent, replay);
+    }
+}
+
+#[test]
+fn a_moving_dry_lift_shows_its_stored_end_while_it_settles() {
+    for preset in DRY_TAP_PRESETS {
+        let (mut input, mut engine) = engine("moving dry lift", 2048, 512);
+        let mut brush = default_brush(preset);
+        brush.stabilization.strength = 0.1;
+        engine.set_brush(brush).unwrap();
+        engine.set_pressure_curve(layer_core::PressureResponse::default().into());
+        engine.set_instant_feedback(InstantFeedbackConfig { use_platform_prediction: false, ..Default::default() }).unwrap();
+        let mut pen = event(1, PenPhase::Down, 100.);
+        for index in 0..24u64 {
+            pen = PenEvent {
+                sequence: index + 1,
+                timestamp_ns: 1_000_000_000 + index * 4_166_667,
+                phase: if index == 0 { PenPhase::Down } else { PenPhase::Move },
+                surface_position: Point { x: 100. + 30. * index as f32, y: 256. },
+                pressure: if index < 16 { 0.6 } else { 0.6 * (24 - index) as f32 / 8. },
+                ..pen
+            };
+            input.push(pen).unwrap();
+            dry_tap_frame(&mut engine, pen.timestamp_ns);
+        }
+        pen.sequence += 1;
+        pen.phase = PenPhase::Up;
+        pen.pressure = 0.;
+        pen.timestamp_ns += 4_166_667;
+        input.push(pen).unwrap();
+        let end = |dabs: &[Dab]| dabs.iter().rev().find(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2]).copied();
+        let (mut shown, mut closed) = (Vec::new(), None);
+        for frame in 0..8 {
+            dry_tap_frame(&mut engine, pen.timestamp_ns + frame * 8_333_333);
+            if engine.pending_up.is_some() {
+                shown.push(end(&engine.backend.preview));
+            }
+            closed = engine.completed_stroke.clone().or(closed);
+        }
+        let mut replay = Vec::new();
+        DabGenerator::generate(closed.as_ref().unwrap(), engine.document().composition().color.space, &mut replay);
+        assert!(!shown.is_empty(), "{preset:?}: the moving lift settles");
+        assert!(shown.iter().all(|dab| *dab == end(&replay)), "{preset:?}: shown ends {shown:?}, stored end {:?}", end(&replay));
     }
 }

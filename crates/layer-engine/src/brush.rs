@@ -406,7 +406,11 @@ impl DabGenerator {
             }
             return main(&mut main_tip, false, output);
         }
-        tip.finish_lift(brush, &mut lift);
+        if ending {
+            tip.finish_contact(brush, &mut lift);
+        } else {
+            tip.finish_lift(brush, &mut lift);
+        }
         if frozen {
             output.truncate(start);
             output.extend(lift);

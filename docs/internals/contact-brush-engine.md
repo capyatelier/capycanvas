@@ -141,6 +141,9 @@ commits that lift, including its settling curve, to the held endpoint.
 A later body vertex already emitted for a pose change remains painted.
 
 Dry Flow preview shares matching real bodies with a frozen lift at anchor S.
+After a moving pen-up, the settling lift finishes as the stored stroke does, so
+it shows the end contact that publication saves
+(`a_moving_dry_lift_shows_its_stored_end_while_it_settles`).
 Unmatched landing bodies are LiftOnly on the end’s owned contact; the ordinary
 MainOnly continuation draws on unowned pixels. Bodies and completions keep the
 lift's original order, with the end last, followed by unmatched MainOnly dabs.
