@@ -23,6 +23,7 @@ pub(super) struct Estimates {
     pub(super) live: BTreeMap<Token, EstimatedPoint>,
     pub(super) by_index: BTreeSet<(usize, Token)>,
     pub(super) sealed: BTreeMap<Token, Capture>,
+    measured: Option<(u32, f32)>,
 }
 
 impl Estimates {
@@ -30,6 +31,13 @@ impl Estimates {
         self.live.clear();
         self.by_index.clear();
         self.sealed.clear();
+        self.measured = None;
+    }
+
+    fn measure(&mut self, elapsed_micros: u32, pressure: f32) {
+        if self.measured.is_none_or(|(newest, _)| newest <= elapsed_micros) {
+            self.measured = Some((elapsed_micros, pressure));
+        }
     }
 
     pub(super) fn capture(&self, token: &Token) -> Option<&Capture> {
@@ -91,14 +99,14 @@ impl Estimates {
 
 impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn track_estimate(&mut self, event: PenEvent, transform: ViewTransform) {
-        if !event.flags.contains(SampleFlags::ESTIMATED)
-            || event.flags.contains(SampleFlags::PREDICTED)
-            || self.active_stroke.is_none()
-        {
+        if event.flags.contains(SampleFlags::PREDICTED) || self.active_stroke.is_none() {
             return;
         }
         let index = self.builder.real_points().len() - 1;
         let elapsed_micros = self.builder.real_points()[index].elapsed_micros;
+        if !event.flags.contains(SampleFlags::ESTIMATED) {
+            return self.estimates.measure(elapsed_micros, event.pressure);
+        }
         let (curve, tilt) = (&self.settings.pressure, &self.settings.tilt);
         self.estimates.track((event.device_id, event.sequence), index, || Capture {
             elapsed_micros,
@@ -108,17 +116,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         });
     }
 
-    pub(super) fn correct_input(&mut self, event: PenEvent) -> bool {
-        let key = (event.device_id, event.sequence);
+    fn amend_estimate(
+        &mut self,
+        key: Token,
+        amend: impl Fn(&Capture, layer_core::StrokePoint) -> layer_core::StrokePoint,
+    ) -> (bool, bool, bool) {
         let consumed = self.finalized_real_points;
         let (mut changed, mut moved, mut anchored) = (false, false, false);
         if let Some(estimate) = self.estimates.live.get(&key) {
-            // All spatial/pressure policy belongs to the original observation.
-            let capture = &estimate.capture;
-            let point = calibrated_stroke_point(event, capture.transform, capture.curve.clone(), &capture.tilt, 0);
             for &index in estimate.indices.iter().filter(|index| **index >= consumed) {
                 let old = self.builder.real_points()[index];
-                let new = layer_core::StrokePoint { elapsed_micros: old.elapsed_micros, ..point };
+                let new = amend(&estimate.capture, old);
                 if new == old {
                     continue;
                 }
@@ -129,7 +137,40 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 anchored |= shifted && index == 0;
             }
         }
+        (changed, moved, anchored)
+    }
+
+    pub(super) fn ramp_estimates_to_lift(&mut self, lift: PenEvent) {
+        let (Some((from, pressure)), [.., newest, _]) = (self.estimates.measured, self.builder.real_points()) else {
+            return;
+        };
+        if lift.flags.contains(SampleFlags::PREDICTED) || newest.elapsed_micros <= from {
+            return;
+        }
+        let span = (newest.elapsed_micros - from) as f32;
+        let keys: Vec<Token> = self.estimates.live.keys().copied().collect();
+        for key in keys {
+            self.amend_estimate(key, |capture, old| {
+                if old.elapsed_micros <= from {
+                    return old;
+                }
+                let along = ((old.elapsed_micros - from) as f32 / span).min(1.);
+                layer_core::StrokePoint { pressure: capture.curve.map(pressure + (lift.pressure - pressure) * along), ..old }
+            });
+        }
+    }
+
+    pub(super) fn correct_input(&mut self, event: PenEvent) -> bool {
+        let key = (event.device_id, event.sequence);
+        // All spatial/pressure policy belongs to the original observation.
+        let (changed, moved, anchored) = self.amend_estimate(key, |capture, old| layer_core::StrokePoint {
+            elapsed_micros: old.elapsed_micros,
+            ..calibrated_stroke_point(event, capture.transform, capture.curve.clone(), &capture.tilt, 0)
+        });
         if !event.flags.contains(SampleFlags::ESTIMATED) {
+            if let Some(capture) = self.estimates.capture(&key) {
+                self.estimates.measure(capture.elapsed_micros, event.pressure);
+            }
             self.estimates.release(&key);
         }
         if anchored {

@@ -210,7 +210,8 @@ fn pencil_sensor_noise_keeps_the_platform_tip() {
 
 #[test]
 fn pencil_lifts_take_the_force_corrections_that_follow_them() {
-    let force = |k: usize| if k < 8 { 0.6 } else { 0.6 * (14 - k) as f32 / 7. };
+    let force = |k: usize| if k < 8 { 0.6 } else { 0.6 * ((14 - k) as f32 / 7.).powi(2) };
+    let never = 12;
     let curve: PressureCurve = layer_core::PressureResponse::default().into();
     for enabled in [true, false] {
         for strength in [0., 0.1] {
@@ -236,19 +237,19 @@ fn pencil_lifts_take_the_force_corrections_that_follow_them() {
                     .collect();
                 let lift = PenEvent {
                     sequence: 15,
-                    timestamp_ns: start + 14 * 4_166_667,
+                    timestamp_ns: samples[13].timestamp_ns + 8_333_333,
                     phase: PenPhase::Up,
                     pressure: 0.,
                     flags: SampleFlags::PRIMARY,
                     ..samples[13]
                 };
                 let lifted = lift.timestamp_ns + 1_000_000;
+                let awaiting = |k: usize| samples[k].timestamp_ns + 21_000_000 > lifted;
                 let mut deliveries: Vec<(u64, PenEvent)> = samples
                     .iter()
                     .map(|sample| (sample.timestamp_ns + 1_000_000, *sample))
-                    .chain(samples.iter().enumerate().map(|(k, sample)| {
-                        let due = sample.timestamp_ns + 21_000_000;
-                        let due = if due > lifted { lifted + late_ns } else { due };
+                    .chain(samples.iter().enumerate().filter(|(k, _)| *k != never).map(|(k, sample)| {
+                        let due = if awaiting(k) { lifted + late_ns } else { sample.timestamp_ns + 21_000_000 };
                         (due, PenEvent { pressure: force(k), flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*sample })
                     }))
                     .chain([(lifted, lift)])
@@ -272,11 +273,21 @@ fn pencil_lifts_take_the_force_corrections_that_follow_them() {
                     }
                 }
                 let stroke = stroke.unwrap_or_else(|| panic!("{label}: the stroke closes"));
-                let measured: Vec<f32> = (0..14).map(|k| curve.map(force(k))).collect();
-                assert_eq!(pressures(&stroke.points), measured, "{label}: the stored stroke keeps the Pencil's measured force");
-                if late_ns < 8_333_333 {
-                    assert_eq!(released, Some(measured), "{label}: the release frame draws the measured lift");
-                }
+                let micros = |event: PenEvent| ((event.timestamp_ns - start) / 1_000) as f32;
+                let anchor = (0..14).rev().find(|&k| !awaiting(k)).unwrap();
+                let ramped: Vec<f32> = (0..14)
+                    .map(|k| if !awaiting(k) { curve.map(force(k)) } else {
+                        let along = (micros(samples[k]) - micros(samples[anchor])) / (micros(samples[13]) - micros(samples[anchor]));
+                        curve.map(force(anchor) + (lift.pressure - force(anchor)) * along)
+                    })
+                    .collect();
+                let stored: Vec<f32> = (0..14).map(|k| if k == never { ramped[k] } else { curve.map(force(k)) }).collect();
+                let near = |drawn: &[f32], expected: &[f32]| drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
+                assert!(near(&pressures(&stroke.points), &stored),
+                    "{label}: the stored stroke keeps the Pencil's measured force, and the ramp where no update came: {:?} != {stored:?}", pressures(&stroke.points));
+                let released = released.unwrap_or_else(|| panic!("{label}: the lift is drawn"));
+                let shown = if late_ns < 8_333_333 { &stored } else { &ramped };
+                assert!(near(&released, shown), "{label}: the release frame ramps the force still awaiting updates to the lift: {released:?} != {shown:?}");
                 let mut replay = Vec::new();
                 DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
                 assert_eq!(engine.backend().persistent, replay, "{label}: the canvas shows the stored stroke");

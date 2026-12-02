@@ -2621,6 +2621,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if self.pending_up.take().is_none() && !momentum && self.builder.real_points().len()<MAX_CONTACT_POINTS {
                     self.builder.push(event, transform, self.settings.pressure.clone());
                     self.record_builder_sample(event);
+                    self.ramp_estimates_to_lift(event);
                     let active = self.active_stroke.as_ref().unwrap();
                     let settles = pen_up_settlement_micros(&active.brush.stabilization, false) > 0 && active.tip.curve_preview.is_present();
                     if self.frame_clock_ns.is_some() && (settles || !self.estimates.live.is_empty()) {

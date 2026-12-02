@@ -139,6 +139,10 @@ prediction; there is no wall-clock deadline.
 A pen-up whose uncommitted samples still expect updates waits for them at every
 smoothing strength, at most 32 ms after the latest one, so the stored stroke keeps
 the measured lift (`pencil_lifts_take_the_force_corrections_that_follow_them`).
+Until then, the pen-up sets each of those samples' force by interpolating in time
+from the newest sample whose force is final to the pen-up's own force, reached at
+the last sample before the pen-up; a sample whose update never arrives keeps that
+force.
 Once an occurrence's ink is committed, a later update for it is ignored: committed
 ink, its raster root and its Undo step never change, and no correction restores or
 replays a stroke. Corrections are routed by their flag before any phase handling,
