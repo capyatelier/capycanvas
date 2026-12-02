@@ -404,6 +404,62 @@ fn native_remote_keys() {
     d.finish();
 }
 
+#[test]
+#[ignore = "isolated native-input.js --native-test=native_canvas_cursor_on_pointer_enter"]
+fn native_canvas_cursor_on_pointer_enter() {
+    let mut d = Driver::new("art.capycanvas.CanvasCursorEnter");
+    let area = d.w.resolved().work_area;
+    assert!(ui_session_mut(&d.w).canvas_cursor().is_none());
+    d.input.perform(serde_json::json!([{"point": [area.x + area.width * 0.4, area.y + area.height * 0.5]}]));
+    assert!(
+        ui_session_mut(&d.w).canvas_cursor().is_some_and(|cursor| !cursor.segments.is_empty()),
+        "the pointer entering the canvas shows the canvas cursor"
+    );
+    d.finish();
+}
+
+#[test]
+#[ignore = "isolated native-input.js --native-test=native_canvas_pen_enter_keeps_pen_hover --tablet"]
+fn native_canvas_pen_enter_keeps_pen_hover() {
+    use layer_engine::{ToolKind, recording::{self, Record, StopReason}};
+    let mut d = Driver::new("art.capycanvas.CanvasPenEnter");
+    until(|| d.w.window.is_active(), "the tablet proxy targets the activated window");
+    d.w.dispatch(UiAction::Invoke { command: CommandId::Pen });
+    until(|| d.w.gpu.borrow().as_ref().is_some_and(|g| {
+        let engine = g.session.engine();
+        engine.backend().paint_ready(engine.document(), engine.brush(), false)
+    }), "Pen brush ready");
+    let area = d.w.resolved().work_area;
+    let canvas = [area.x + area.width * 0.4, area.y + area.height * 0.5];
+    let chrome = d.point(d.w.header.root.upcast_ref());
+    d.w.gpu.borrow_mut().as_mut().unwrap().session.stroke_recording().start("gtk").unwrap();
+    d.input.perform(serde_json::json!([{"pen":"move","point":canvas}, {"wait_ms":120}]));
+    let cursor = ui_session_mut(&d.w).canvas_cursor();
+    assert!(
+        cursor.as_ref().is_some_and(|cursor| cursor.segments.iter().any(|s| s.marker <= 1.)),
+        "the pen hover shows the brush outline: {:?}",
+        cursor.map(|cursor| (cursor.mode, cursor.segments.len()))
+    );
+    d.input.perform(serde_json::json!([
+        {"pen":"move","point":chrome}, {"wait_ms":120},
+        {"pen":"move","point":[canvas[0] + 40., canvas[1]]}, {"wait_ms":120},
+        {"pen":"leave"}
+    ]));
+    let bytes = {
+        let mut gpu = d.w.gpu.borrow_mut();
+        let mut recorder = gpu.as_mut().unwrap().session.stroke_recording();
+        recorder.stop(StopReason::Manual);
+        recorder.bytes().unwrap()
+    };
+    let hovers: Vec<_> = recording::read(&bytes[..]).unwrap().into_iter().filter_map(|record| match record {
+        Record::Raw { event, .. } if event.phase == PenPhase::Hover => Some(event.tool),
+        _ => None,
+    }).collect();
+    assert!(hovers.contains(&ToolKind::Pen), "{hovers:?}");
+    assert!(!hovers.contains(&ToolKind::Mouse), "a pen entering the canvas is not a mouse hover: {hovers:?}");
+    d.finish();
+}
+
 fn descendants<T: IsA<gtk::Widget>>(root: &gtk::Widget) -> Vec<T> {
     let mut found = Vec::new();
     let mut stack = vec![root.clone()];

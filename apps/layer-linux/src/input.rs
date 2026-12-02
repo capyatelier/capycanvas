@@ -188,6 +188,17 @@ pub(crate) fn pointer_kind(event: &gdk::Event) -> PointerKind {
     }
 }
 
+fn mouse_at(widget: &impl IsA<gtk::Widget>, x: f64, y: f64) -> bool {
+    let Some(native) = widget.native() else { return false };
+    let mouse = widget.display().default_seat().and_then(|seat| seat.pointer());
+    let Some((surface_x, surface_y, _)) = mouse.zip(native.surface()).and_then(|(mouse, surface)| surface.device_position(&mouse))
+    else { return false };
+    let (dx, dy) = native.surface_transform();
+    native
+        .compute_point(widget, &gtk::graphene::Point::new((surface_x - dx) as f32, (surface_y - dy) as f32))
+        .is_some_and(|p| (p.x() as f64, p.y() as f64) == (x, y))
+}
+
 fn scrollbar_input(scroll: &gtk::ScrolledWindow, mouse: bool) {
     for bar in [scroll.hscrollbar(), scroll.vscrollbar()] {
         bar.set_opacity(if mouse { 1. } else { 0. });
@@ -430,16 +441,16 @@ pub fn install(workspace: &Rc<Workspace>) {
     ));
     workspace.area.add_controller(stylus);
     let hover = gtk::EventControllerMotion::new();
-    hover.connect_motion(glib::clone!(
+    let pointer = glib::clone!(
         #[weak]
         workspace,
         #[strong]
         input,
-        move |controller, x, y| {
-            if controller
+        move |controller: &gtk::EventControllerMotion, x: f64, y: f64| {
+            let mouse = controller
                 .current_event()
-                .is_some_and(|e| e.device_tool().is_some())
-            {
+                .map_or_else(|| mouse_at(&workspace.area, x, y), |e| e.device_tool().is_none());
+            if !mouse {
                 return;
             }
             let dpi = workspace.area.scale_factor() as f32;
@@ -462,7 +473,9 @@ pub fn install(workspace: &Rc<Workspace>) {
             };
             workspace.cursor_input(Some(event));
         }
-    ));
+    );
+    hover.connect_enter(pointer.clone());
+    hover.connect_motion(pointer);
     hover.connect_leave(glib::clone!(
         #[weak]
         workspace,
