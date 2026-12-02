@@ -199,9 +199,10 @@ its confidence, braking and stop limits. The native samples and the continuation
 share one length budget: 96 px or the measured stopping distance. The
 continuation follows its own curve and gets what is left after the native
 samples, or after the fit's own travel to the last native sample when that is
-longer. A stop, reversal or turn of 90° or more between the newest real reports
-removes the native lead at once. Smooth Motion uses the separate motion-history and
-whole-preview correction handling described above.
+longer. The continuation needs a fit that agrees with the newest reports and ends
+below 12 px/s, so it does not carry on past a stop, reversal or corner. Smooth
+Motion uses the separate motion-history and whole-preview correction handling
+described above.
 
 Up to 16 raw pen-pressure observations over 24 ms are used to fit a falling trend,
 before the user's pressure curve. At least three observations spanning 6 ms and

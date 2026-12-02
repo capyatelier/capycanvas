@@ -503,9 +503,6 @@ impl PredictionState {
         self.correction_field = None;
         self.last_motion = None;
         self.continuing = false;
-        if stopped_or_turned(real, transform) {
-            return Some(TipEstimate::new(latest, TipSource::Real));
-        }
         let estimate = platform_tip(real, platform, limited, transform, config)?;
         if surface_distance(latest.position, estimate.point.position, transform) == 0.0 {
             return Some(TipEstimate::new(latest, TipSource::Real));
@@ -655,39 +652,6 @@ fn continue_motion(
         elapsed_micros: latest.elapsed_micros + end,
         ..from
     }
-}
-
-fn stopped_or_turned(real: &[StrokePoint], document_to_surface: [f32; 6]) -> bool {
-    let Some(&current) = real.last() else {
-        return false;
-    };
-    let before = |time: u32| {
-        real.iter()
-            .rev()
-            .find(|point| point.elapsed_micros < time)
-            .copied()
-    };
-    let Some(previous) = before(current.elapsed_micros) else {
-        return false;
-    };
-    let Some(older) = before(previous.elapsed_micros) else {
-        return false;
-    };
-    let velocity = |from: StrokePoint, to: StrokePoint| {
-        let elapsed = (to.elapsed_micros - from.elapsed_micros) as f32 / 1_000_000.0;
-        transform_vector(
-            document_to_surface,
-            Point {
-                x: (to.position.x - from.position.x) / elapsed,
-                y: (to.position.y - from.position.y) / elapsed,
-            },
-        )
-    };
-    let recent = velocity(previous, current);
-    let prior = velocity(older, previous);
-    recent.x.hypot(recent.y) < MINIMUM_PREDICTION_SPEED
-        || (prior.x.hypot(prior.y) >= MINIMUM_PREDICTION_SPEED
-            && recent.x * prior.x + recent.y * prior.y <= 0.0)
 }
 
 fn clamp_prediction(
@@ -1036,31 +1000,31 @@ mod tests {
             point(6., 0., 12_000),
             point(8., 4., 12_000),
         ] {
-            let mut state = PredictionState::default();
-            let mut real = vec![point(0., 0., 0), point(4., 0., 4_000), point(8., 0., 8_000)];
-            state
-                .estimate(
-                    &real,
-                    &[point(40., 0., 16_000)],
-                    16_000,
-                    IDENTITY,
-                    InstantFeedbackConfig::default(),
-                )
-                .unwrap();
-            // A stop, reversal or right-angle corner must also veto stale OS
-            // predictions, including a stationary latest sample.
-            real.push(last);
-            let tip = state
-                .estimate(
-                    &real,
-                    &[point(60., 0., 20_000)],
-                    20_000,
-                    IDENTITY,
-                    InstantFeedbackConfig::default(),
-                )
-                .unwrap();
-            assert_eq!(tip.point, last);
-            assert_eq!(tip.source, TipSource::Real);
+            let ahead = point(last.position.x + 1., last.position.y, 14_000);
+            for platform in [&[][..], &[ahead]] {
+                let mut state = PredictionState::default();
+                let mut real = vec![point(0., 0., 0), point(4., 0., 4_000), point(8., 0., 8_000)];
+                state
+                    .estimate(
+                        &real,
+                        &[point(40., 0., 16_000)],
+                        16_000,
+                        IDENTITY,
+                        InstantFeedbackConfig::default(),
+                    )
+                    .unwrap();
+                real.push(last);
+                let tip = state
+                    .estimate(
+                        &real,
+                        platform,
+                        20_000,
+                        IDENTITY,
+                        InstantFeedbackConfig::default(),
+                    )
+                    .unwrap();
+                assert_eq!(tip.point, platform.last().copied().unwrap_or(last));
+            }
         }
         let mut state = PredictionState::default();
         let real = [
