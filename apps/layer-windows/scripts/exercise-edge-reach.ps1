@@ -377,9 +377,8 @@ function Check-ColumnEdge([string]$Theme){
     $line=$edge.bounds.x+$edge.bounds.width*.5
     $group=$layout.groups|Where-Object {!$_.floating -and [Math]::Abs($_.bounds.x+$_.bounds.width-$edge.bounds.x) -lt 1}|Sort-Object {$_.bounds.height}|Select-Object -Last 1
     if(!$group){throw 'No docked group meets the left column edge'}
-    $column=@($layout.groups|Where-Object {!$_.floating -and [Math]::Abs($_.bounds.x+$_.bounds.width-$edge.bounds.x) -lt 1})
     Check-ToolSetPickup $Theme $edge
-    $inside={param($id)$x=(Divider $id).bounds.x-20;Reach-Point @(foreach($g in $column){for($y=$g.bounds.y+$g.bounds.height-24;$y -gt $g.bounds.y+48;$y-=24){@{x=$x;y=$y}}}) {param($edge)$edge.contact -eq 'free'}}
+    $inside={param($id)$divider=Divider $id;$x=$divider.bounds.x-20;Reach-Point @(foreach($g in @((Layout).groups|Where-Object {!$_.floating -and [Math]::Abs($_.bounds.x+$_.bounds.width-$divider.bounds.x) -lt 1})){for($y=$g.bounds.y+$g.bounds.height-24;$y -gt $g.bounds.y+48;$y-=24){@{x=$x;y=$y}}}) {param($edge)$edge.contact -eq 'free'}}
     $from=& $inside $edge.id
     Check-EdgeEscape $from
     if($EdgeEscapeOnly){return}
@@ -496,12 +495,11 @@ function Check-ControlRoles([string]$Theme){
     Check-ToolSetPickup $Theme $edge
 }
 function Check-ColumnHandleReset([string]$Theme){
-    Use-PaintWorkspace;Settled
+    Use-Workspace 'builtin:workspace:photographer' 'Photo';Settled
     $target=@((Layout).groups|Where-Object {$_.panels -contains 'toolbar'})[0]
-    $sourceBand=@((Model).state.workspace.layout.bands|Where-Object {$_.edge -eq 'left' -and $_.root.id -ne $target.id})[0]
-    $tab=(Control 'panel-tab-brushes' -Arranged).Current.BoundingRectangle
-    [CapyRowPointer]::RightClick([int]($tab.X+$tab.Width*.5),[int]($tab.Y+$tab.Height*.5));Invoke 'Collapse column' -Name
-    Wait-Until {$null -ne (Column $sourceBand.root.id)} 'The setup column did not collapse'
+    $holdsBrushes={param($node)if($node.kind -eq 'tabs'){$node.panels -contains 'brushes'}else{(& $holdsBrushes $node.first) -or (& $holdsBrushes $node.second)}}
+    $sourceBand=@((Model).state.workspace.layout.bands|Where-Object {& $holdsBrushes $_.root})[0]
+    if(!(Column $sourceBand.root.id)){throw 'Photo did not start with its Brushes column collapsed'}
     $grip=(Control ('column-grip-'+$sourceBand.root.id) -Arranged).Current.BoundingRectangle
     [CapyRowPointer]::Down('mouse',[int]($grip.X+$grip.Width*.5),[int]($grip.Y+$grip.Height*.5))
     try{

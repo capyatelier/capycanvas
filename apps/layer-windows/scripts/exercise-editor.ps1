@@ -105,7 +105,7 @@ function Check-Editor {
         if($group.tiles){
             for($i=0;$i -lt $panel.tiles.Count;$i++){
                 if($panel.tiles[$i].control.kind -eq 'divider'){continue}
-                $tile=Control "tile-$($panel.id)-$($panel.tiles[$i].id)"
+                $tile=Control $(if($panel.tiles[$i].component){"toolbar-component-$($panel.tiles[$i].id)"}else{"tile-$($panel.id)-$($panel.tiles[$i].id)"})
                 $tabHeight=if($group.tabs_visible){36}else{0}
                 Check-Rect $tile $group.tiles.tiles[$i] $group.bounds.x ($group.bounds.y+$tabHeight)
             }
