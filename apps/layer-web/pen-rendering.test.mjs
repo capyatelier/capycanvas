@@ -37,7 +37,7 @@ export async function checkPenRendering({ call, evaluate, settle }) {
     await inPage(id => document.querySelector(`.preference-choice:has(#setting-${id}) summary`).click(), id);
     await settle();
     assert.equal(await evaluate(`document.querySelectorAll('.preference-choice:has(#setting-${id}) [role=option] svg').length`), count);
-    const index = await evaluate(`layerApp.app.preferences().pages.flatMap(p=>p.groups).flatMap(g=>g.rows).find(r=>r.id===${JSON.stringify(key)}).kind.options.indexOf(${JSON.stringify(label)})`);
+    const index = await evaluate(`layerApp.app.preferences().pages.flatMap(p=>p.groups).flatMap(g=>g.rows).find(r=>r.id===${JSON.stringify(id.replaceAll("-", "_"))}).kind.options.indexOf(${JSON.stringify(label)})`);
     assert.ok(index >= 0);
     await inPage((id, index) => document.querySelector(`.preference-choice:has(#setting-${id}) [data-choice="${index}"]`).click(), id, index);
     await settle();
