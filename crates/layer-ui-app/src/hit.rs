@@ -1,6 +1,6 @@
 use layer_ui::{
-    ApplicationMenu, Axis, Bounds, CloseDecision, ColorShape, HeaderItem, LayerAction,
-    NumericControl, Panel, ResizeEdge, ToolbarControl, UiAction,
+    ApplicationMenu, Axis, Bounds, CanvasBarContext, CloseDecision, ColorShape, HeaderItem,
+    LayerAction, NumericControl, Panel, ResizeEdge, ToolbarControl, UiAction,
 };
 use ctk_scene::{HitTestRegions, NodeId, Rect, ScrollId, TransformId};
 use ctk::{
@@ -41,6 +41,29 @@ pub enum HitTarget {
     HeaderItem {
         id: u32,
         item: HeaderItem,
+    },
+    DrawingTab {
+        id: String,
+    },
+    WorkspaceSwitch {
+        id: String,
+    },
+    CommandSearchBackdrop,
+    CommandSearchInput,
+    CommandSearchClose,
+    CommandSearchResult {
+        index: usize,
+        id: String,
+        enabled: bool,
+    },
+    CanvasBarAction {
+        context: CanvasBarContext,
+        action: UiAction,
+        author_id: String,
+        label: String,
+        enabled: bool,
+        checkable: bool,
+        selected: bool,
     },
     GroupBody {
         group: u32,
@@ -141,6 +164,13 @@ pub enum HitTarget {
         rect: Rect,
         size: f32,
     },
+    CurvePlot {
+        layer_id: u64,
+        key: String,
+        label: String,
+        epoch: u64,
+        rect: Rect,
+    },
     ColorWheelStage {
         stage_rect: Rect,
         stage_size: f32,
@@ -162,11 +192,18 @@ impl HitTarget {
             | Self::WindowControl { .. }
             | Self::ZenButton
             | Self::HeaderMenuButton { .. }
-            | Self::HeaderItem { .. } => ComponentKey::Header,
+            | Self::HeaderItem { .. }
+            | Self::WorkspaceSwitch { .. }
+            | Self::DrawingTab { .. }
+            | Self::CommandSearchBackdrop
+            | Self::CommandSearchInput
+            | Self::CommandSearchClose
+            | Self::CommandSearchResult { .. } => ComponentKey::Header,
             Self::CloseConfirmBackdrop
             | Self::CloseConfirmAction { .. }
             | Self::WorkspaceCloseRecoveryBackdrop
             | Self::WorkspaceCloseRecoveryAction { .. }
+            | Self::CanvasBarAction { .. }
             | Self::GroupBody { .. }
             | Self::GroupGrip { .. }
             | Self::PanelTab { .. }
@@ -186,6 +223,7 @@ impl HitTarget {
                 ComponentKey::Panel(Panel::Layers)
             }
             Self::ProofDial { .. } => ComponentKey::Panel(Panel::Proof),
+            Self::CurvePlot { .. } => ComponentKey::Panel(Panel::Properties),
             Self::ColorWheelStage { .. } => ComponentKey::Panel(Panel::Color),
             Self::NavigatorOverview { .. } => ComponentKey::Panel(Panel::Navigator),
             Self::ScrollArea { key, .. } => {
@@ -231,7 +269,9 @@ impl HitTarget {
             Self::LayerRow { row_rect, .. } => {
                 *row_rect = row_rect.translate(dx, dy);
             }
-            Self::ProofDial { rect, .. } | Self::NavigatorOverview { rect } => {
+            Self::ProofDial { rect, .. }
+            | Self::CurvePlot { rect, .. }
+            | Self::NavigatorOverview { rect } => {
                 *rect = rect.translate(dx, dy);
             }
             Self::ColorWheelStage {
@@ -259,7 +299,9 @@ impl HitTarget {
             Self::LayerRow { row_rect, .. } => {
                 *row_rect = row_rect.translate(0.0, dy);
             }
-            Self::ProofDial { rect, .. } | Self::NavigatorOverview { rect } => {
+            Self::ProofDial { rect, .. }
+            | Self::CurvePlot { rect, .. }
+            | Self::NavigatorOverview { rect } => {
                 *rect = rect.translate(0.0, dy);
             }
             Self::ColorWheelStage {

@@ -16,9 +16,11 @@ pub fn platform() -> CanvasPlatform {
             config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
             config.present_mode = wgpu::PresentMode::Mailbox;
         },
+        swap_chain_addresses: |_| Vec::new(),
         monotonic_ns: crate::clock::monotonic_ns,
         thread_cpu_ms: crate::clock::thread_cpu_ms,
         frames_in_flight: 2,
+        release_after_gpu: false,
     }
 }
 

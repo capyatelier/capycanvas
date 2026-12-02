@@ -1066,6 +1066,10 @@ impl ShellState {
                 });
                 let _ = conn.flush();
             }
+            ShellCmd::SetTitle(title) => {
+                self.xdg_toplevel.set_title(title);
+                let _ = conn.flush();
+            }
             ShellCmd::OpenPopup(spec) => {
                 self.open_popup(spec, conn);
             }

@@ -1,17 +1,20 @@
 use crate::capy_app::{
     CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
-    PublishedBackdropSource, brush_stamp_key, brush_stamp_pool, layer_thumb_key,
-    layer_thumb_pool, to_backdrop_regions,
+    LaunchProbeInfo, PublishedBackdropSource, brush_stamp_key, brush_stamp_pool,
+    key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key, layer_thumb_pool,
+    to_backdrop_regions,
 };
 use crate::owner_state::{GesturePhase, OwnerMsg, OwnerQuery, dark_theme_from_env};
 use ctk_runtime::platform::{LoopWaker, ShellHandle};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, ShellCmd};
 use layer_canvas_host::clock::FRAME_NS;
+use layer_canvas_host::frame_clock::FrameClock;
+use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
     StrokeTarget, canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down,
     stroke_rearm_not_before,
 };
-use layer_canvas_host::render_thread::{RenderWorker, WakeHost};
+use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
 use layer_canvas_host::surface::{CanvasParent, Geometry};
 use layer_core::Point;
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
@@ -19,7 +22,7 @@ use layer_render::{CanvasRenderer, FrameDemand};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     BubbleAction, CanvasCursor, ColorAction, ColorWheelPart, ContactPhase, DocumentLocation,
-    EffectAction, Localizer, NumericOperation, Platform, PointerButton, PointerKind, ResizeEdge,
+    EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
     TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset,
 };
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
@@ -37,18 +40,44 @@ fn wall_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-const STROKE_SAFE_UI_REGIONS: u32 = layer_ui::regions::SETTINGS
-    | layer_ui::regions::LAYOUT
-    | layer_ui::regions::HOST
-    | layer_ui::regions::CUSTOMIZATION
-    | layer_ui::regions::BUBBLES;
+const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::CAMERA
+    | layer_ui::regions::COLOR_PREVIEW
+    | layer_ui::regions::PRESSURE_CALIBRATION
+    | layer_ui::regions::TILT_CALIBRATION
+    | layer_ui::regions::CANVAS_BAR_GEOMETRY;
 
-const CHROME_VISIBLE_REGIONS: u32 = STROKE_SAFE_UI_REGIONS
+const STROKE_DEFERRED_REGIONS: u32 = CHROME_IGNORED_REGIONS
     | layer_ui::regions::BRUSH
     | layer_ui::regions::DOCUMENT
     | layer_ui::regions::COMMANDS
-    | layer_ui::regions::COLOR_PREVIEW
+    | layer_ui::regions::CANVAS_BAR
     | layer_ui::regions::HISTOGRAM;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotDelivery {
+    SendNow,
+    Defer,
+    Skip,
+}
+
+fn classify_snapshot_delivery(
+    regions: u32,
+    force_notify_ui: bool,
+    headroom_changed: bool,
+    active_stroke: bool,
+    same_slot_continuous: bool,
+) -> SnapshotDelivery {
+    let chrome_visible = (regions & !CHROME_IGNORED_REGIONS) != 0;
+    let structural = (regions & !STROKE_DEFERRED_REGIONS) != 0 || headroom_changed;
+    let throttle = !structural && same_slot_continuous;
+    if !throttle && (force_notify_ui || structural || (!active_stroke && chrome_visible)) {
+        SnapshotDelivery::SendNow
+    } else if force_notify_ui || chrome_visible {
+        SnapshotDelivery::Defer
+    } else {
+        SnapshotDelivery::Skip
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ContinuousKey {
@@ -323,6 +352,7 @@ pub struct OwnerInit {
     pub initial_logical: [u32; 2],
     pub initial_scale: f64,
     pub screen: Option<layer_ui::ScreenInfo>,
+    pub non_canvas_focus: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -344,7 +374,7 @@ pub fn spawn_owner_thread(
     let (tx, rx) = mpsc::channel();
     let sender = OwnerSender(ChannelSender::new(tx.clone(), waker.clone()));
     let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
-        waker: waker.clone(),
+        waker,
         local_tx: tx,
         comp_tx: comp_tx.clone(),
     });
@@ -352,16 +382,7 @@ pub fn spawn_owner_thread(
     let thread = std::thread::Builder::new()
         .name("capy-owner".into())
         .spawn(move || {
-            if let Err(err) = run_owner(
-                init,
-                shared,
-                waker,
-                rx,
-                thread_sender,
-                wake,
-                ui_tx,
-                comp_tx,
-            ) {
+            if let Err(err) = run_owner(init, shared, rx, thread_sender, wake, ui_tx, comp_tx) {
                 eprintln!("capy-owner error: {err}");
             }
         })
@@ -404,7 +425,6 @@ struct OwnerRuntime {
     pending_regions: u32,
     waiting_for_worker: bool,
     navigation_input_ns: u64,
-    next_deadline_ns: u64,
     touch_points: HashMap<u64, [f32; 2]>,
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
@@ -425,8 +445,26 @@ struct OwnerRuntime {
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
+    last_window_title: String,
+    launch_probe_emitted: bool,
+    awaiting_document_frame: Option<u64>,
+    non_canvas_focus: Arc<AtomicBool>,
+    tabs: Vec<OwnerTab>,
+    active_tab: usize,
+    next_tab_id: u64,
+    startup_tab_replaceable: bool,
+    latency_trace: Option<Arc<LatencyTrace>>,
+    pending_pen_sequences: Vec<u64>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
+}
+
+struct OwnerTab {
+    id: String,
+    title: String,
+    width: u32,
+    height: u32,
+    parked: Option<Box<UiSession<RenderWorker>>>,
 }
 
 impl OwnerRuntime {
@@ -475,6 +513,16 @@ impl OwnerRuntime {
             && engine.transform_preview().is_none()
     }
 
+    fn pace_context(&self, now_ns: u64, period_ns: u64, navigating: bool) -> PaceContext {
+        PaceContext {
+            now_ns,
+            period_ns,
+            navigating,
+            navigation_input_ns: self.navigation_input_ns,
+            stroke_pacing: self.stroke_pacing(),
+        }
+    }
+
     fn frame_demand(&self) -> FrameDemand {
         if self.waiting_for_worker {
             return FrameDemand::Wait;
@@ -482,6 +530,9 @@ impl OwnerRuntime {
         let demand = self.session.frame_demand();
         if self.needs_present
             || self.session.holding_input()
+            || self
+                .awaiting_document_frame
+                .is_some_and(|baseline| self.session.engine().metrics().frames <= baseline)
             || (self.close_state == WindowCloseState::AwaitingSessionCapture
                 && self.session.capture_waiting())
         {
@@ -528,7 +579,122 @@ impl OwnerRuntime {
         }
     }
 
+    fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
+        if let Some(active) = self.tabs.get_mut(self.active_tab) {
+            let state = self.session.state();
+            if let Some(current) = state.tabs.first() {
+                active.title = current.title.clone();
+                active.width = current.width;
+                active.height = current.height;
+            }
+        }
+        if !self.tabs.is_empty() {
+            let tabs = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(idx, tab)| layer_ui::DocumentTab {
+                    id: tab.id.clone(),
+                    title: tab.title.clone(),
+                    width: tab.width,
+                    height: tab.height,
+                    active: idx == self.active_tab,
+                })
+                .collect();
+            Arc::make_mut(&mut snap.document).tabs = tabs;
+        }
+    }
+
+    fn sync_window_title(&mut self) {
+        let state = self.session.state();
+        let title = format_window_title(
+            &state.tabs,
+            state.document_file.modified,
+            self.localization.language().app_name(),
+        );
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            self.shell.send(ShellCmd::SetTitle(title));
+        }
+    }
+
+    fn maybe_emit_launch_probe(&mut self) {
+        if self.launch_probe_emitted
+            || !self.configured_geometry
+            || !self.services.wants_launch_probe()
+        {
+            return;
+        }
+        let engine = self.session.engine();
+        let backend = engine.backend();
+        let brush_ready = backend.paint_ready(
+            engine.document(),
+            engine.configured_brush(),
+            engine.transform_preview().is_some(),
+        );
+        if !backend.startup.canvas_ready
+            || !brush_ready
+            || engine.metrics().frames == 0
+            || !backend.frames_idle()
+        {
+            return;
+        }
+        let Some(surface) = backend.surface_probe_info() else {
+            return;
+        };
+        let probe = LaunchProbeInfo {
+            process_id: std::process::id(),
+            ready_qpc_ns: self.now_ns(),
+            viewport: [
+                self.logical_size[0].max(1) as f32,
+                self.logical_size[1].max(1) as f32,
+            ],
+            density: self.scale.max(0.5) as f32,
+            backend: surface.backend,
+            adapter: surface.adapter,
+            format: surface.format,
+            present_mode: surface.present_mode,
+            buffer_extent: surface.buffer_extent,
+            maximum_frame_latency: surface.maximum_frame_latency,
+            swap_chain_addresses: surface.swap_chain_addresses,
+        };
+        self.launch_probe_emitted = true;
+        self.services.on_launch_probe(probe);
+    }
+
+    fn maybe_complete_document_frame(&mut self) {
+        let Some(baseline) = self.awaiting_document_frame else {
+            return;
+        };
+        let engine = self.session.engine();
+        let backend = engine.backend();
+        if engine.metrics().frames <= baseline
+            || !backend.startup.canvas_ready
+            || !backend.frames_idle()
+        {
+            return;
+        }
+        self.awaiting_document_frame = None;
+        let full_change = UiChange {
+            revision: self.session.state().revision,
+            regions: layer_ui::regions::ALL | std::mem::take(&mut self.pending_regions),
+            ..Default::default()
+        };
+        self.action_seq += 1;
+        self.publish_snapshot(full_change, true);
+    }
+
+    fn focus_canvas_if_needed(&self) {
+        if self.non_canvas_focus.swap(false, Ordering::AcqRel) {
+            let _ = self.ui_tx.send(UiMsg::Custom(CapyUiEvent::FocusCanvas));
+        }
+    }
+
     fn publish_snapshot(&mut self, change: UiChange, force_notify_ui: bool) {
+        if self.awaiting_document_frame.is_some() {
+            self.pending_regions |= change.regions;
+            return;
+        }
         let headroom = self.session.renderer_mut().display_headroom;
         let headroom_changed = (self.snapshot.display_headroom - headroom).abs() > 1e-4;
         if change.regions == 0 && !force_notify_ui && !headroom_changed {
@@ -539,27 +705,34 @@ impl OwnerRuntime {
             .snapshot
             .publish_session(&mut self.session, change, self.action_seq);
         next.display_headroom = headroom;
+        self.sync_tabs_snapshot(&mut next);
         let arc = Arc::new(next.clone());
         self.snapshot = next;
+        self.sync_window_title();
         self.shared.snapshot.store(Arc::new(Some(arc.clone())));
         let now_ns = self.now_ns();
         let active_stroke = self.session.engine().has_active_stroke();
-        let structural = (change.regions & STROKE_SAFE_UI_REGIONS) != 0 || headroom_changed;
-        let same_slot_continuous = !structural
-            && self.in_continuous_document_edit(now_ns)
+        let same_slot_continuous = self.in_continuous_document_edit(now_ns)
             && self.last_ui_notify_slot != 0
             && self.session.engine().backend().clock.presentation(now_ns)
                 == self.last_ui_notify_slot;
-        let notify_now = !same_slot_continuous
-            && (force_notify_ui
-                || structural
-                || (!active_stroke && (change.regions & CHROME_VISIBLE_REGIONS) != 0));
-        if notify_now {
-            self.deferred_ui_snapshot = false;
-            self.last_ui_notify_slot = self.session.engine().backend().clock.presentation(now_ns);
-            let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
-        } else if force_notify_ui || (change.regions & CHROME_VISIBLE_REGIONS) != 0 {
-            self.deferred_ui_snapshot = true;
+        match classify_snapshot_delivery(
+            change.regions,
+            force_notify_ui,
+            headroom_changed,
+            active_stroke,
+            same_slot_continuous,
+        ) {
+            SnapshotDelivery::SendNow => {
+                self.deferred_ui_snapshot = false;
+                self.last_ui_notify_slot =
+                    self.session.engine().backend().clock.presentation(now_ns);
+                let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+            }
+            SnapshotDelivery::Defer => {
+                self.deferred_ui_snapshot = true;
+            }
+            SnapshotDelivery::Skip => {}
         }
     }
 
@@ -853,6 +1026,9 @@ impl OwnerRuntime {
                     }
                 }
                 self.observe_workspace_regions(change.regions);
+                if (change.regions & layer_ui::regions::HOST) != 0 {
+                    self.tick_workspaces();
+                }
                 self.batch_regions |= change.regions;
                 self.batch_force_notify = true;
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
@@ -974,6 +1150,17 @@ impl OwnerRuntime {
         {
             return;
         }
+        if self.tabs.len() > 1 {
+            if let Err(error) = self.close_active_tab(rx, carried_msgs) {
+                self.session.reset_document_close();
+                self.surface_host_error(error);
+            }
+            return;
+        }
+        if self.services.platform() == layer_ui::Platform::Windows {
+            self.request_window_close();
+            return;
+        }
         match layer_ui::startup_drawing(self.screen, &self.localization) {
             Ok(doc) => {
                 if let Err(error) = self.adopt_project(doc, None, true, rx, carried_msgs) {
@@ -1014,7 +1201,7 @@ impl OwnerRuntime {
             &cancelled,
         )?;
         let mut fingerprint = None;
-        layer_core::atomic_write_checked(
+        atomic_write_checked(
             path,
             |file| {
                 let mut writer = layer_ui::FingerprintWriter::new(file);
@@ -1055,13 +1242,14 @@ impl OwnerRuntime {
             }
             return;
         };
-        let Some(raw_path) = loc.uri.strip_prefix("file://") else {
+        let raw_path = loc.uri.strip_prefix("file://").unwrap_or(&loc.uri);
+        if raw_path.is_empty() {
             if let Ok(change) = self.session.complete_document_request(save_id, Ok(false)) {
                 self.action_seq += 1;
                 self.publish_snapshot(change, true);
             }
             return;
-        };
+        }
         let path = PathBuf::from(raw_path);
         match self.write_existing_project_save(save_id, &loc, &path) {
             Ok(fingerprint) => {
@@ -1237,7 +1425,7 @@ impl OwnerRuntime {
             "builtin:workspace:painter" | "painter" => WorkspacePreset::Painter,
             other => return Err(format!("Unknown workspace {other}")),
         };
-        let layout = preset.layout(Platform::Gtk);
+        let layout = preset.layout(self.services.platform());
         let capture = layer_ui::WorkspaceCapture::from_template(&layout)?;
         let prepared = layer_ui::PreparedWorkspace::new(capture).map_err(|e| format!("{e:?}"))?;
         let mut change = self.session.adopt_workspace(prepared)?;
@@ -1263,7 +1451,6 @@ impl OwnerRuntime {
             return Ok(());
         }
         let extent = self.physical_extent();
-        self.session.engine().backend().resize_transition(extent);
         self.prepare_startup()?;
         let geom = self.geometry();
         let dark = dark_theme_from_env(Some(&self.snapshot));
@@ -1379,17 +1566,22 @@ impl OwnerRuntime {
         )?;
         let clock = &self.session.engine().backend().clock;
         let presentation_ns = clock.presentation(now_ns);
-        let period = clock.period();
-        let lead = clock.stroke_lead(period);
-        let target = (paced
-            && self.stroke_pacing()
-            && presentation_ns.saturating_sub(now_ns).abs_diff(lead) <= period / 8)
-            .then_some(StrokeTarget {
-                presentation_ns,
-                period_ns: period,
-                lead_ns: lead,
-            });
+        let target = StrokeTarget::for_frame(
+            clock,
+            now_ns,
+            presentation_ns,
+            paced,
+            self.stroke_pacing(),
+        );
         self.session.renderer_mut().stroke_target = target;
+        if let Some(trace) = self.latency_trace.as_ref()
+            && !self.pending_pen_sequences.is_empty()
+        {
+            trace.record_consumed(&self.pending_pen_sequences);
+            self.pending_pen_sequences.clear();
+        }
+        let refresh = self.session.engine().backend().clock.refresh();
+        self.session.set_display_period(refresh);
         let mut changed = self.session.frame(now_ns, presentation_ns)?;
         self.session
             .renderer_mut()
@@ -1403,14 +1595,14 @@ impl OwnerRuntime {
                 || self.session.state().host_error.is_some(),
         };
         let launch = self.session.launch_state(readiness);
-        self.needs_present |= self
+        let mut launch_wake = self
             .session
             .renderer_mut()
             .invalidate_launch_frame(launch.frame)?;
         for frame in self.session.renderer_mut().take_launch_presented() {
             if self.session.launch_presented(frame, readiness) {
                 self.pending_regions |= layer_ui::regions::HOST;
-                self.needs_present = true;
+                launch_wake = true;
             }
         }
         let owner = self.session.engine().document().scene().owner();
@@ -1418,7 +1610,8 @@ impl OwnerRuntime {
             .renderer_mut()
             .request_launch_frame(launch.frame, owner)?;
         changed.regions |= resized.regions | std::mem::take(&mut self.pending_regions);
-        self.needs_present = false;
+        self.needs_present =
+            post_frame_needs_present(&changed, self.session.frame_demand(), launch_wake);
         self.observe_workspace_regions(changed.regions);
         self.sync_chrome_status();
         self.poll_brush_stamps();
@@ -1430,30 +1623,100 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn open_photo_path(
+    fn open_path(
         &mut self,
         path: &Path,
         rx: &mpsc::Receiver<OwnerMsg>,
         carried_msgs: &mut VecDeque<OwnerMsg>,
     ) -> Result<[u32; 2], String> {
         let policy = self.session.state().settings.photo_open;
-        let (project, location) =
-            self.services.import_photo(path, policy, &self.localization)?;
-        self.adopt_project(project, location, false, rx, carried_msgs)
+        let (project, location, fingerprint) = if is_capy_package(path) {
+            open_capy_package(path, policy, &self.localization)?
+        } else {
+            let (project, location) =
+                self.services.import_photo(path, policy, &self.localization)?;
+            (project, location, None)
+        };
+        let size = self.adopt_project(project, location.clone(), false, rx, carried_msgs)?;
+        if let (Some(loc), Some(fp)) = (&location, fingerprint) {
+            let _ = self.session.record_destination_fingerprint(loc, fp);
+        }
+        Ok(size)
     }
 
-    fn adopt_project(
+    fn handle_key(
         &mut self,
-        project: layer_core::Document,
-        location: Option<DocumentLocation>,
-        startup_drawing: bool,
+        key: &ctk::KeyPress,
         rx: &mpsc::Receiver<OwnerMsg>,
         carried_msgs: &mut VecDeque<OwnerMsg>,
-    ) -> Result<[u32; 2], String> {
-        let canvas_size = project.composition().size;
-        let color = project.composition().color;
+    ) -> bool {
+        let modifiers = key_modifiers_for_platform(key.modifiers, self.services.platform());
+        let Some(press) = key_press_to_ui_input(key, true, modifiers) else {
+            return false;
+        };
+        let release = key_press_to_ui_input(key, false, layer_ui::Modifiers::default());
+        let Ok(press_reply) = self.session.input(press) else {
+            return false;
+        };
+        let mut change = press_reply.change;
+        let mut handled = press_reply.handled;
+        if let Some(release_input) = release
+            && let Ok(release_reply) = self.session.input(release_input)
+        {
+            change.regions |= release_reply.change.regions;
+            change.canvas_wake |= release_reply.change.canvas_wake;
+            change.presentation_wake |= release_reply.change.presentation_wake;
+            change.revision = change.revision.max(release_reply.change.revision);
+            handled |= release_reply.handled;
+        }
+        if change.regions == 0 && !change.needs_present() && !handled {
+            return false;
+        }
+        self.action_seq += 1;
+        self.pending_regions |= change.regions;
+        if change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0 {
+            self.needs_present = true;
+        }
+        if (change.regions & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION)) != 0 {
+            self.snapshot = self
+                .snapshot
+                .publish_session(&mut self.session, change, self.action_seq);
+            let measured = self.sync_host_measurements();
+            change.regions |= measured;
+            self.pending_regions |= measured;
+            if (measured & layer_ui::regions::CAMERA) != 0 {
+                self.needs_present = true;
+            }
+        }
+        self.observe_workspace_regions(change.regions);
+        self.publish_snapshot(change, true);
+        if self.session.state().document_file.close_ready || self.window_close_queued {
+            self.service_document_close(rx, carried_msgs);
+            self.drain_queued_window_close();
+        }
+        change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0
+    }
 
-        let retirement = self.session.renderer_mut().stop();
+    fn retire_for_switch(
+        &mut self,
+        rx: &mpsc::Receiver<OwnerMsg>,
+        carried_msgs: &mut VecDeque<OwnerMsg>,
+    ) -> Option<CanvasTransition> {
+        let transition = self
+            .session
+            .engine()
+            .backend()
+            .surface_probe_info()
+            .map(|info| info.buffer_extent)
+            .filter(|[w, h]| *w > 0 && *h > 0)
+            .map(CanvasTransition::new);
+        let retirement = if let Some(transition) = &transition {
+            self.session
+                .renderer_mut()
+                .stop_for_switch(transition.clone())
+        } else {
+            self.session.renderer_mut().stop()
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !retirement.is_complete() {
             while let Ok(msg) = rx.try_recv() {
@@ -1467,7 +1730,14 @@ impl OwnerRuntime {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        transition
+    }
 
+    fn spawn_worker_for_color(
+        &mut self,
+        color: layer_core::color::DocumentColor,
+        transition: Option<CanvasTransition>,
+    ) -> Result<RenderWorker, String> {
         let renderer = RenderWorker::new_with_host(
             self.services.canvas_platform(),
             self.parent.clone(),
@@ -1475,9 +1745,10 @@ impl OwnerRuntime {
             self.wake.clone(),
             color,
             self.localization.clone(),
-            None,
+            transition,
         )?;
         renderer.clock.set_dedicated_owner(true);
+        renderer.set_latency_trace(self.latency_trace.clone());
         let _ = self
             .comp_tx
             .send(CompMsg::SetBackdropSource(Arc::new(
@@ -1485,23 +1756,11 @@ impl OwnerRuntime {
             )));
         #[cfg(any(test, feature = "test-support"))]
         self.all_stats.lock().unwrap().push(renderer.stats.clone());
+        Ok(renderer)
+    }
 
-        let mut session = UiSession::from_project_localized(
-            renderer,
-            project,
-            location,
-            self.physical_extent(),
-            Platform::Gtk,
-            self.localization.clone(),
-        )?;
-        if startup_drawing {
-            session.mark_startup_drawing();
-        }
-        session.renderer_mut().finish_startup_catalog()?;
-        let _ = session.inherit_window_state(&self.session)?;
-        session.renderer_mut().geometry = Some(self.geometry());
-        session.renderer_mut().present_frames = true;
-        self.session = session;
+    fn finish_active_session_swap(&mut self) -> Result<(), String> {
+        self.last_chrome_presented = 0;
         let _ = self.session.set_viewport(
             [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32],
             self.physical_extent(),
@@ -1532,12 +1791,189 @@ impl OwnerRuntime {
             self.action_seq,
         );
         snap.display_headroom = self.session.renderer_mut().display_headroom;
+        self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
-        let arc = Arc::new(self.snapshot.clone());
-        self.shared.snapshot.store(Arc::new(Some(arc.clone())));
-        let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+        if self.configured_geometry {
+            self.awaiting_document_frame = Some(self.session.engine().metrics().frames);
+        } else {
+            self.awaiting_document_frame = None;
+            self.sync_window_title();
+            let arc = Arc::new(self.snapshot.clone());
+            self.shared.snapshot.store(Arc::new(Some(arc.clone())));
+            let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+        }
+        Ok(())
+    }
+
+    fn adopt_project(
+        &mut self,
+        project: layer_core::Document,
+        location: Option<DocumentLocation>,
+        startup_drawing: bool,
+        rx: &mpsc::Receiver<OwnerMsg>,
+        carried_msgs: &mut VecDeque<OwnerMsg>,
+    ) -> Result<[u32; 2], String> {
+        let canvas_size = project.composition().size;
+        let color = project.composition().color;
+        let transition = self.retire_for_switch(rx, carried_msgs);
+        let renderer = self.spawn_worker_for_color(color, transition)?;
+
+        let mut session = UiSession::from_project_localized(
+            renderer,
+            project,
+            location,
+            self.physical_extent(),
+            self.services.platform(),
+            self.localization.clone(),
+        )?;
+        if startup_drawing {
+            session.mark_startup_drawing();
+        }
+        session.renderer_mut().finish_startup_catalog()?;
+        let _ = session.inherit_window_state(&self.session)?;
+        session.renderer_mut().geometry = Some(self.geometry());
+        session.renderer_mut().present_frames = true;
+
+        let title = session
+            .state()
+            .tabs
+            .first()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let replace_current = startup_drawing
+            || (self.startup_tab_replaceable
+                && self.tabs.len() == 1
+                && !self.session.state().document_file.modified);
+
+        if replace_current {
+            self.session = session;
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                tab.title = title;
+                tab.width = canvas_size[0];
+                tab.height = canvas_size[1];
+                tab.parked = None;
+            }
+            self.startup_tab_replaceable = startup_drawing;
+        } else {
+            let mut outgoing = std::mem::replace(&mut self.session, session);
+            let _ = outgoing.park_document();
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                if let Some(current) = outgoing.state().tabs.first() {
+                    tab.title = current.title.clone();
+                    tab.width = current.width;
+                    tab.height = current.height;
+                }
+                tab.parked = Some(Box::new(outgoing));
+            }
+            let id = self.next_tab_id.to_string();
+            self.next_tab_id += 1;
+            self.tabs.push(OwnerTab {
+                id,
+                title,
+                width: canvas_size[0],
+                height: canvas_size[1],
+                parked: None,
+            });
+            self.active_tab = self.tabs.len() - 1;
+            self.startup_tab_replaceable = false;
+        }
+
+        self.finish_active_session_swap()?;
         Ok(canvas_size)
+    }
+
+    fn select_drawing_tab(
+        &mut self,
+        target_id: &str,
+        rx: &mpsc::Receiver<OwnerMsg>,
+        carried_msgs: &mut VecDeque<OwnerMsg>,
+    ) -> Result<(), String> {
+        let Some(target_idx) = self.tabs.iter().position(|tab| tab.id == target_id) else {
+            return Ok(());
+        };
+        if target_idx == self.active_tab {
+            return Ok(());
+        }
+        let Some(mut incoming) = self.tabs[target_idx].parked.take() else {
+            return Ok(());
+        };
+        let color = incoming.engine().document().composition().color;
+        let transition = self.retire_for_switch(rx, carried_msgs);
+        let renderer = match self.spawn_worker_for_color(color, transition) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                self.tabs[target_idx].parked = Some(incoming);
+                return Err(err);
+            }
+        };
+        if let Err(err) = incoming.replace_renderer(renderer) {
+            self.tabs[target_idx].parked = Some(incoming);
+            return Err(err);
+        }
+        incoming.renderer_mut().finish_startup_catalog()?;
+        let _ = incoming.inherit_window_state(&self.session)?;
+        incoming.renderer_mut().geometry = Some(self.geometry());
+        incoming.renderer_mut().present_frames = true;
+
+        let mut outgoing = std::mem::replace(&mut self.session, *incoming);
+        let _ = outgoing.park_document();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Some(current) = outgoing.state().tabs.first() {
+                tab.title = current.title.clone();
+                tab.width = current.width;
+                tab.height = current.height;
+            }
+            tab.parked = Some(Box::new(outgoing));
+        }
+        self.active_tab = target_idx;
+        self.startup_tab_replaceable = false;
+        self.finish_active_session_swap()
+    }
+
+    fn close_active_tab(
+        &mut self,
+        rx: &mpsc::Receiver<OwnerMsg>,
+        carried_msgs: &mut VecDeque<OwnerMsg>,
+    ) -> Result<(), String> {
+        if self.tabs.len() <= 1 {
+            return Ok(());
+        }
+        let old_idx = self.active_tab;
+        let next_idx = if old_idx + 1 < self.tabs.len() {
+            old_idx + 1
+        } else {
+            old_idx - 1
+        };
+        let Some(mut incoming) = self.tabs[next_idx].parked.take() else {
+            return Err("Next drawing tab is unavailable".into());
+        };
+        let color = incoming.engine().document().composition().color;
+        let transition = self.retire_for_switch(rx, carried_msgs);
+        let renderer = match self.spawn_worker_for_color(color, transition) {
+            Ok(renderer) => renderer,
+            Err(err) => {
+                self.tabs[next_idx].parked = Some(incoming);
+                return Err(err);
+            }
+        };
+        if let Err(err) = incoming.replace_renderer(renderer) {
+            self.tabs[next_idx].parked = Some(incoming);
+            return Err(err);
+        }
+        incoming.renderer_mut().finish_startup_catalog()?;
+        let _ = incoming.inherit_window_state(&self.session)?;
+        incoming.renderer_mut().geometry = Some(self.geometry());
+        incoming.renderer_mut().present_frames = true;
+        self.session = *incoming;
+        self.tabs.remove(old_idx);
+        self.active_tab = if next_idx > old_idx {
+            next_idx - 1
+        } else {
+            next_idx
+        };
+        self.startup_tab_replaceable = false;
+        self.finish_active_session_swap()
     }
 
     fn query(&self) -> OwnerQuery {
@@ -1620,6 +2056,69 @@ impl OwnerRuntime {
         }
     }
 
+    fn apply_pointer_reply(&mut self, reply: &layer_ui::InputReply, time_ns: u64) -> bool {
+        self.pending_regions |= reply.change.regions;
+        if reply.change.regions != 0 {
+            self.batch_regions |= reply.change.regions;
+            if !reply.paint {
+                self.batch_force_notify = true;
+            }
+        }
+        if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
+            self.navigation_input_ns = time_ns;
+            self.needs_present = true;
+        }
+        if reply.change.needs_present() {
+            self.needs_present = true;
+        }
+        reply.paint
+    }
+
+    fn emit_pointer_pen(
+        &mut self,
+        phase: ContactPhase,
+        position: [f32; 2],
+        time_ns: u64,
+        tool: ToolKind,
+    ) {
+        let pen_phase = match phase {
+            ContactPhase::Down => PenPhase::Down,
+            ContactPhase::Move => PenPhase::Move,
+            ContactPhase::Up => PenPhase::Up,
+            ContactPhase::Cancel => PenPhase::Cancel,
+        };
+        self.touch_seq += 1;
+        self.session.pen(PenEvent {
+            device_id: 1,
+            sequence: self.touch_seq,
+            timestamp_ns: time_ns,
+            view_revision: 0,
+            surface_position: Point {
+                x: position[0],
+                y: position[1],
+            },
+            pressure: if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
+                0.0
+            } else {
+                1.0
+            },
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase: pen_phase,
+            tool,
+            flags: SampleFlags::PRIMARY,
+        });
+        self.needs_present = true;
+    }
+
+    fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
+        self.flush_batch_snapshot();
+        let _ = self.session.renderer_mut().ready();
+        self.sync_chrome_status();
+        let _ = reply.send(self.query());
+    }
+
     fn handle_touch(
         &mut self,
         id: u64,
@@ -1633,79 +2132,771 @@ impl OwnerRuntime {
                 slop: 8.0 * self.scale as f32,
             });
         }
-        let reply = match self.session.input(UiInput::Pointer {
+        let Ok(reply) = self.session.input(UiInput::Pointer {
             id,
             phase,
             kind: PointerKind::Touch,
             button: PointerButton::Primary,
             position: position_physical,
             time_ns,
-        }) {
-            Ok(reply) => reply,
-            Err(_) => return,
+        }) else {
+            return;
         };
         self.pending_regions |= reply.change.regions;
         if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
             self.navigation_input_ns = time_ns;
             self.needs_present = true;
         }
-        if reply.cancel_paint {
-            if let Some(pos) = self.touch_points.remove(&id) {
-                self.touch_seq += 1;
-                self.session.pen(PenEvent {
-                    device_id: 1,
-                    sequence: self.touch_seq,
-                    timestamp_ns: time_ns,
-                    view_revision: 0,
-                    surface_position: Point { x: pos[0], y: pos[1] },
-                    pressure: 0.0,
-                    tilt_radians: [0.0; 2],
-                    twist_radians: 0.0,
-                    distance: 0.0,
-                    phase: PenPhase::Cancel,
-                    tool: ToolKind::Finger,
-                    flags: SampleFlags::PRIMARY,
-                });
-                self.needs_present = true;
-            }
+        if reply.cancel_paint
+            && let Some(pos) = self.touch_points.remove(&id)
+        {
+            self.emit_pointer_pen(ContactPhase::Cancel, pos, time_ns, ToolKind::Finger);
         }
         if reply.paint {
-            let pen_phase = match phase {
-                ContactPhase::Down => PenPhase::Down,
-                ContactPhase::Move => PenPhase::Move,
-                ContactPhase::Up => PenPhase::Up,
-                ContactPhase::Cancel => PenPhase::Cancel,
-            };
             if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
                 self.touch_points.remove(&id);
             } else {
                 self.touch_points.insert(id, position_physical);
             }
-            self.touch_seq += 1;
-            self.session.pen(PenEvent {
-                device_id: 1,
-                sequence: self.touch_seq,
-                timestamp_ns: time_ns,
-                view_revision: 0,
-                surface_position: Point {
-                    x: position_physical[0],
-                    y: position_physical[1],
-                },
-                pressure: if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
-                    0.0
-                } else {
-                    1.0
-                },
-                tilt_radians: [0.0; 2],
-                twist_radians: 0.0,
-                distance: 0.0,
-                phase: pen_phase,
-                tool: ToolKind::Finger,
-                flags: SampleFlags::PRIMARY,
-            });
-            self.needs_present = true;
+            self.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Finger);
         } else {
             self.touch_points.remove(&id);
+        }
+    }
+
+    fn start(
+        init: OwnerInit,
+        shared: Arc<SharedState>,
+        owner_tx: OwnerSender,
+        wake: Arc<dyn WakeHost>,
+        ui_tx: mpsc::Sender<UiMsg>,
+        comp_tx: CompSender,
+    ) -> Result<Self, String> {
+        let platform = init.services.platform();
+        let saved_settings = init.services.load_saved_settings();
+        let localization = match saved_settings.as_deref() {
+            Some(saved) => layer_ui::launch_localization(saved, &[]),
+            None => Localizer::shared(UiLanguage::English),
+        };
+        let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
+        let color = startup_doc.composition().color;
+        let latency_trace = init
+            .services
+            .wants_launch_probe()
+            .then(|| Arc::new(LatencyTrace::new()));
+        let renderer = RenderWorker::new_with_host(
+            init.services.canvas_platform(),
+            init.parent.clone(),
+            Some(Box::new(init.surface_lease.clone())),
+            wake.clone(),
+            color,
+            localization.clone(),
+            None,
+        )?;
+        renderer.clock.set_dedicated_owner(true);
+        renderer.set_latency_trace(latency_trace.clone());
+        let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
+            PublishedBackdropSource(renderer.backdrop_handle()),
+        )));
+        #[cfg(any(test, feature = "test-support"))]
+        let all_stats = Arc::new(std::sync::Mutex::new(vec![renderer.stats.clone()]));
+
+        let physical = [
+            ((init.initial_logical[0] as f64) * init.initial_scale).round().max(1.0) as u32,
+            ((init.initial_logical[1] as f64) * init.initial_scale).round().max(1.0) as u32,
+        ];
+        let mut session = UiSession::from_project_localized(
+            renderer, startup_doc, None, physical, platform, localization.clone(),
+        )?;
+        session.mark_startup_drawing();
+        if let Some(saved) = saved_settings {
+            let restored = layer_ui::Settings::restore_localized(&saved, &localization);
+            let _ = session.dispatch(UiAction::RestoreSettings {
+                settings: Box::new(restored),
+            });
+        }
+        session.renderer_mut().finish_startup_catalog()?;
+        let workspace_wake_pending = Arc::new(AtomicBool::new(false));
+        let workspaces = init
+            .services
+            .workspaces_dir()
+            .and_then(|directory| StoreWorker::shared(&directory).ok())
+            .map(|store| {
+                let pending = workspace_wake_pending.clone();
+                let wake_tx = owner_tx.clone();
+                let ws_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    if !pending.swap(true, Ordering::AcqRel) {
+                        wake_tx.send(OwnerMsg::WorkspaceTick);
+                    }
+                });
+                WorkspaceController::new_owned_localized(
+                    store, platform, WorkspaceOwner::fresh(), wall_now_ms(),
+                    localization.clone(), ws_wake,
+                )
+            });
+        if workspaces.is_none() {
+            let _ = session.finish_workspace_startup();
+        }
+        let initial_corner_radius = shared.layout.load().outer_corner_radius();
+        let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
+        session.renderer_mut().geometry = Some(Geometry {
+            position: [0, 0],
+            scale: initial_scale_i,
+            corner_radius: initial_corner_radius * (init.initial_scale as f32 / initial_scale_i as f32),
+        });
+        session.renderer_mut().present_frames = true;
+
+        let initial_change = UiChange {
+            revision: session.state().revision,
+            regions: layer_ui::regions::ALL,
+            ..Default::default()
+        };
+        let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
+            .publish_session(&mut session, initial_change, 0);
+        let initial_tab = session
+            .state()
+            .tabs
+            .first()
+            .cloned()
+            .map(|tab| OwnerTab {
+                id: "1".to_owned(),
+                title: tab.title,
+                width: tab.width,
+                height: tab.height,
+                parked: None,
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut rt = Self {
+            parent: init.parent,
+            surface_lease: init.surface_lease,
+            services: init.services,
+            shell: init.shell,
+            screen: init.screen,
+            wake,
+            localization,
+            comp_tx,
+            ui_tx,
+            shared,
+            session,
+            workspaces,
+            workspace_wake_pending,
+            close_state: WindowCloseState::Open,
+            window_close_queued: false,
+            snapshot: initial_snapshot,
+            cursor: CanvasCursor::default(),
+            configured_geometry: false,
+            logical_size: init.initial_logical,
+            scale: init.initial_scale,
+            corner_radius: initial_corner_radius,
+            needs_present: true,
+            pending_regions: 0,
+            waiting_for_worker: false,
+            navigation_input_ns: 0,
+            touch_points: HashMap::new(),
+            touch_seq: 0,
+            pinch_anchor: None,
+            action_seq: 0,
+            last_chrome_presented: 0,
+            last_camera_moving: false,
+            deferred_ui_snapshot: false,
+            last_ui_notify_slot: 0,
+            last_continuous_edit_ns: 0,
+            active_effect_gesture: false,
+            batch_regions: 0,
+            batch_force_notify: false,
+            batch_accepted_ns: 0,
+            next_thumbnail_req: 1,
+            pending_thumbnails: HashMap::new(),
+            deferred_thumbnails: BTreeMap::new(),
+            last_thumbnail_submit_ns: 0,
+            measurement_generation: 0,
+            last_measure_style: None,
+            last_panel_batch: None,
+            last_window_title: String::new(),
+            launch_probe_emitted: false,
+            awaiting_document_frame: None,
+            non_canvas_focus: init.non_canvas_focus,
+            tabs: initial_tab,
+            active_tab: 0,
+            next_tab_id: 2,
+            startup_tab_replaceable: true,
+            latency_trace,
+            pending_pen_sequences: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            all_stats,
+        };
+        let _ = rt.tick_workspaces();
+        let mut snap = rt.snapshot.clone();
+        rt.sync_tabs_snapshot(&mut snap);
+        rt.snapshot = snap;
+        rt.sync_window_title();
+        let snap_arc = Arc::new(rt.snapshot.clone());
+        rt.shared.snapshot.store(Arc::new(Some(snap_arc.clone())));
+        let _ = rt.ui_tx.send(UiMsg::Snapshot(snap_arc));
+        rt.prepare_startup()?;
+        Ok(rt)
+    }
+}
+
+struct MessageBatch {
+    pen: Vec<OwnerMsg>,
+    touch: Vec<OwnerMsg>,
+    other: Vec<OwnerMsg>,
+}
+
+struct TickFlags {
+    immediate_expedite: bool,
+    idle_pen_down: bool,
+}
+
+struct RenderDecision {
+    now_ns: u64,
+    period_ns: u64,
+    demand: FrameDemand,
+    pace_ctx: PaceContext,
+    should_render: bool,
+}
+
+struct OwnerLoopState {
+    rt: OwnerRuntime,
+    rx: mpsc::Receiver<OwnerMsg>,
+    waker: Arc<dyn LoopWaker>,
+    pace: FramePaceState,
+    last_workspace_tick: Instant,
+    carried_msgs: VecDeque<OwnerMsg>,
+}
+
+impl OwnerLoopState {
+    fn drain_and_coalesce_messages(&mut self) -> Option<MessageBatch> {
+        let mut pen = Vec::new();
+        let mut touch = Vec::new();
+        let mut other = Vec::new();
+        let mut shutdown = false;
+        let mut enqueue = |msg: OwnerMsg| match msg {
+            OwnerMsg::Pen { .. } => pen.push(msg),
+            OwnerMsg::Touch { .. } => touch.push(msg),
+            OwnerMsg::Shutdown => shutdown = true,
+            msg => other.push(msg),
+        };
+        while let Some(msg) = self.carried_msgs.pop_front() {
+            enqueue(msg);
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            enqueue(msg);
+        }
+        if shutdown {
+            return None;
+        }
+        Some(MessageBatch {
+            pen,
+            touch,
+            other: coalesce_owner_batch(other),
+        })
+    }
+
+    fn handle_messages(&mut self, batch: MessageBatch) -> TickFlags {
+        let mut immediate_expedite = false;
+        let was_active_stroke = self.rt.session.engine().has_active_stroke();
+        let mut pen_down_arrived = false;
+        for msg in batch.pen {
+            self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite);
+        }
+        for msg in batch.touch {
+            if let OwnerMsg::Touch { id, phase, position_physical, time_ns } = msg {
+                if phase == ContactPhase::Down {
+                    self.rt.focus_canvas_if_needed();
+                }
+                self.rt.handle_touch(id, phase, position_physical, time_ns);
+            }
+        }
+        for msg in batch.other {
+            self.handle_other_msg(msg, &mut immediate_expedite);
+        }
+        TickFlags {
+            immediate_expedite,
+            idle_pen_down: pen_down_arrived && !was_active_stroke,
+        }
+    }
+
+    fn handle_pen_msg(
+        &mut self,
+        msg: OwnerMsg,
+        pen_down_arrived: &mut bool,
+        immediate_expedite: &mut bool,
+    ) {
+        let OwnerMsg::Pen { mut event, info, buttons: _ } = msg else {
+            return;
+        };
+        self.rt.session.register_pen_device(&info);
+        event.view_revision = self.rt.session.state().camera.revision;
+        let Some(event) = self.rt.session.filter_pen(event) else {
+            return;
+        };
+        self.rt.session.cursor_input(Some(event));
+        let contact = match event.phase {
+            PenPhase::Hover => None,
+            PenPhase::Down => Some(ContactPhase::Down),
+            PenPhase::Move => Some(ContactPhase::Move),
+            PenPhase::Up => Some(ContactPhase::Up),
+            PenPhase::Cancel => Some(ContactPhase::Cancel),
+        };
+        if let Some(contact_phase) = contact {
+            if event.phase == PenPhase::Down {
+                *pen_down_arrived = true;
+                self.rt.focus_canvas_if_needed();
+            }
+            if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
+                *immediate_expedite = true;
+            }
+            let pointer_kind = match event.tool {
+                ToolKind::Finger => PointerKind::Touch,
+                ToolKind::Mouse => PointerKind::Mouse,
+                _ => PointerKind::Pen,
+            };
+            let paint = self
+                .rt
+                .session
+                .input(UiInput::Pointer {
+                    id: event.device_id,
+                    phase: contact_phase,
+                    kind: pointer_kind,
+                    button: PointerButton::Primary,
+                    position: [event.surface_position.x, event.surface_position.y],
+                    time_ns: event.timestamp_ns,
+                })
+                .map(|reply| self.rt.apply_pointer_reply(&reply, event.timestamp_ns))
+                .unwrap_or(false);
+            if paint {
+                if let Some(trace) = self.rt.latency_trace.as_ref()
+                    && event.tool == ToolKind::Pen
+                {
+                    let phase_code = match event.phase {
+                        PenPhase::Down => Some(1),
+                        PenPhase::Move => Some(2),
+                        PenPhase::Up => Some(3),
+                        _ => None,
+                    };
+                    if let Some(code) = phase_code {
+                        trace.record_input(event.sequence, event.timestamp_ns, self.rt.now_ns(), code);
+                        self.rt.pending_pen_sequences.push(event.sequence);
+                    }
+                }
+                self.rt.session.pen(event);
+                self.rt.needs_present = true;
+            }
+        }
+        self.rt.update_cursor();
+    }
+
+    fn handle_other_msg(&mut self, msg: OwnerMsg, immediate_expedite: &mut bool) {
+        match msg {
+            OwnerMsg::PointerHover(event) => {
+                self.rt.session.cursor_input(event);
+                self.rt.update_cursor();
+            }
+            OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
+                if phase == ContactPhase::Down {
+                    self.rt.focus_canvas_if_needed();
+                }
+                if let Ok(reply) = self.rt.session.input(UiInput::Pointer {
+                    id,
+                    phase,
+                    kind: PointerKind::Mouse,
+                    button,
+                    position: position_physical,
+                    time_ns,
+                }) && self.rt.apply_pointer_reply(&reply, time_ns)
+                {
+                    self.rt.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Mouse);
+                }
+            }
+            OwnerMsg::Pinch { phase, origin_physical, delta_physical, scale, rotation } => match phase {
+                GesturePhase::Begin => {
+                    self.rt.pinch_anchor = Some((origin_physical, 1.0));
+                    self.rt.session.begin_view_gesture();
+                }
+                GesturePhase::Update => {
+                    if let Some((from, prev_scale)) = self.rt.pinch_anchor {
+                        let to = [from[0] + delta_physical[0], from[1] + delta_physical[1]];
+                        if scale.is_finite() && scale > 0.0 && prev_scale > 0.0 {
+                            if let Ok(change) = self.rt.session.multi_touch_gesture(
+                                from, to, scale / prev_scale, rotation,
+                            ) {
+                                self.rt.pending_regions |= change.regions;
+                                self.rt.navigation_input_ns = self.rt.now_ns();
+                                self.rt.needs_present = true;
+                            }
+                            self.rt.pinch_anchor = Some((to, scale));
+                        }
+                    }
+                }
+                GesturePhase::End => self.rt.pinch_anchor = None,
+            },
+            OwnerMsg::CanvasGeometry { logical_size, scale } => {
+                let corner_radius = self.rt.shared.layout.load().outer_corner_radius();
+                let size_or_scale_changed = !self.rt.configured_geometry
+                    || self.rt.logical_size != logical_size
+                    || (self.rt.scale - scale).abs() > 1e-4;
+                let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
+                if size_or_scale_changed || radius_changed {
+                    let first_configure = !self.rt.configured_geometry;
+                    self.rt.configured_geometry = true;
+                    self.rt.logical_size = logical_size;
+                    self.rt.scale = scale;
+                    self.rt.corner_radius = corner_radius;
+                    if size_or_scale_changed {
+                        let extent = self.rt.physical_extent();
+                        if let Ok(resized) = self.rt.session.set_viewport(
+                            [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
+                            extent,
+                        ) {
+                            self.rt.pending_regions |= resized.regions;
+                        }
+                        let measured = self.rt.sync_host_measurements();
+                        if measured != 0 {
+                            self.rt.pending_regions |= measured;
+                        }
+                        if first_configure || measured != 0 {
+                            let change = UiChange {
+                                revision: self.rt.session.state().revision,
+                                regions: measured
+                                    | if first_configure {
+                                        layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA
+                                    } else {
+                                        0
+                                    },
+                                ..Default::default()
+                            };
+                            self.rt.publish_snapshot(change, true);
+                        }
+                    }
+                    self.rt.needs_present = true;
+                    *immediate_expedite = true;
+                }
+            }
+            OwnerMsg::ChromeChanged => {
+                self.rt.needs_present = true;
+                *immediate_expedite = true;
+            }
+            OwnerMsg::Dispatch(action, reply) => {
+                self.rt.flush_batch_snapshot();
+                let now_ns = self.rt.now_ns();
+                self.rt.note_action_continuity(&action, now_ns);
+                let res = match self.rt.session.dispatch(action) {
+                    Ok(mut change) => {
+                        self.rt.action_seq += 1;
+                        self.rt.pending_regions |= change.regions;
+                        if change.needs_present() {
+                            self.rt.needs_present = true;
+                        }
+                        if (change.regions
+                            & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION))
+                            != 0
+                        {
+                            self.rt.snapshot = self.rt.snapshot.publish_session(
+                                &mut self.rt.session, change, self.rt.action_seq,
+                            );
+                            let measured = self.rt.sync_host_measurements();
+                            change.regions |= measured;
+                            self.rt.pending_regions |= measured;
+                            if (measured & layer_ui::regions::CAMERA) != 0 {
+                                self.rt.needs_present = true;
+                            }
+                        }
+                        self.rt.observe_workspace_regions(change.regions);
+                        if (change.regions & layer_ui::regions::HOST) != 0 {
+                            self.rt.tick_workspaces();
+                        }
+                        self.rt.publish_snapshot(change, true);
+                        self.rt.service_document_close(&self.rx, &mut self.carried_msgs);
+                        self.rt.drain_queued_window_close();
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.rt.surface_host_error(err.clone());
+                        Err(err)
+                    }
+                };
+                let _ = reply.send(res);
+            }
+            OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
+                self.rt.handle_dispatch_async(action, seq, accepted_ns, &self.rx, &mut self.carried_msgs);
+            }
+            OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
+                self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
+            }
+            OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
+            OwnerMsg::WorkspaceTick => {
+                if self.rt.tick_workspaces() {
+                    *immediate_expedite = true;
+                }
+                self.last_workspace_tick = Instant::now();
+            }
+            OwnerMsg::SwitchWorkspace(id, reply) => {
+                match self.rt.switch_workspace(id) {
+                    Ok(expedite) => {
+                        *immediate_expedite |= expedite;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+                self.last_workspace_tick = Instant::now();
+            }
+            OwnerMsg::OpenPath(path, reply) => {
+                let res = self.rt.open_path(&path, &self.rx, &mut self.carried_msgs);
+                let _ = reply.send(res);
+                *immediate_expedite = true;
+            }
+            OwnerMsg::Query(reply) => self.rt.reply_query(reply),
+            OwnerMsg::LocalWork(work) => work(),
+            OwnerMsg::RequestClose => {
+                self.rt.request_window_close();
+                *immediate_expedite = true;
+            }
+            OwnerMsg::RespondDocumentClose { id, decision, reply } => {
+                let res = self.rt.respond_document_close(id, decision, &self.rx, &mut self.carried_msgs);
+                if let Some(reply) = reply {
+                    let _ = reply.send(res);
+                }
+                *immediate_expedite = true;
+            }
+            OwnerMsg::RespondWorkspaceCloseRecovery { discard } => {
+                self.rt.respond_workspace_close_recovery(discard);
+                *immediate_expedite = true;
+            }
+            OwnerMsg::Key { key, input_ns: _ } => {
+                if self.rt.handle_key(&key, &self.rx, &mut self.carried_msgs) {
+                    *immediate_expedite = true;
+                }
+            }
+            OwnerMsg::SelectDrawingTab(tab_id) => {
+                if let Err(err) = self.rt.select_drawing_tab(&tab_id, &self.rx, &mut self.carried_msgs) {
+                    eprintln!("capy-owner select tab error: {err}");
+                } else {
+                    *immediate_expedite = true;
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            OwnerMsg::InjectStallMs(ms) => {
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            OwnerMsg::OpenProject(project, reply) => {
+                let res = self.rt.adopt_project(*project, None, false, &self.rx, &mut self.carried_msgs);
+                let _ = reply.send(res);
+                *immediate_expedite = true;
+            }
+            OwnerMsg::Pen { .. } | OwnerMsg::Touch { .. } | OwnerMsg::Shutdown => {}
+        }
+    }
+
+    fn sync_post_message_state(&mut self, immediate_expedite: &mut bool) {
+        self.rt.flush_batch_snapshot();
+        let _ = self.rt.session.renderer_mut().ready();
+        self.rt.maybe_emit_launch_probe();
+        self.rt.maybe_complete_document_frame();
+        self.rt.sync_chrome_status();
+        self.rt.poll_brush_stamps();
+        self.rt.poll_layer_thumbnails();
+        let pump_now = self.rt.now_ns();
+        self.rt.pump_deferred_thumbnails(pump_now);
+        self.rt.flush_deferred_ui_snapshot();
+        if !self.rt.session.state().workspace.layout.bubbles.bubbles.is_empty() {
+            let bubble_now = self.rt.now_ns();
+            if self.rt.session.step_bubbles(bubble_now) {
+                let change = UiChange {
+                    revision: self.rt.session.state().revision,
+                    regions: layer_ui::regions::BUBBLES,
+                    ..Default::default()
+                };
+                self.rt.publish_snapshot(change, true);
+            }
+        }
+        if matches!(
+            self.rt.session.renderer_mut().chrome_status().state(),
+            layer_canvas_host::glass::ChromeState::Ready(_)
+        ) {
+            let hold = self.rt.shared.chrome_hold.load(Ordering::Acquire);
+            let renderer = self.rt.session.renderer_mut();
+            renderer.chrome = renderer.chrome.max(1);
+            renderer.chrome_hold = hold;
+            let _ = renderer.start_chrome(renderer.chrome);
+            self.rt.needs_present = true;
+            *immediate_expedite = true;
+        }
+        if self.rt.waiting_for_worker && self.rt.session.renderer_mut().ready().unwrap_or(false) {
+            self.rt.waiting_for_worker = false;
+            self.rt.needs_present = true;
+        }
+    }
+
+    fn decide_render(&mut self, tick: &mut TickFlags) -> RenderDecision {
+        let now_ns = self.rt.now_ns();
+        let period_ns = self.rt.session.engine().backend().clock.period().max(1_000_000);
+        let navigating = self.rt.navigation_input_ns != 0
+            && now_ns.saturating_sub(self.rt.navigation_input_ns) < period_ns * 2;
+        if navigating != self.rt.last_camera_moving {
+            self.rt.last_camera_moving = navigating;
+            let _ = self.rt.ui_tx.send(UiMsg::ContentMoving(navigating));
+        }
+        let has_fresh_input = self.rt.needs_present
+            || self.rt.session.engine().has_pending_input()
+            || self.rt.session.input_ui_pending();
+        let demand = owner_frame_demand(
+            self.rt.waiting_for_worker, navigating, has_fresh_input, self.rt.frame_demand(),
+        );
+        let pace_ctx = self.rt.pace_context(now_ns, period_ns, navigating);
+        let should_render = self.pace.should_render(
+            &self.rt.session.engine().backend().clock,
+            demand,
+            pace_ctx,
+            tick.idle_pen_down,
+            &mut tick.immediate_expedite,
+        );
+        RenderDecision { now_ns, period_ns, demand, pace_ctx, should_render }
+    }
+
+    fn drain_post_render_batch(&mut self) {
+        let mut post_batch = Vec::new();
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                OwnerMsg::DispatchAsync { .. }
+                | OwnerMsg::DispatchProofAsync { .. }
+                | OwnerMsg::Query(_)
+                | OwnerMsg::LocalWork(_) => post_batch.push(msg),
+                other => self.carried_msgs.push_back(other),
+            }
+        }
+        for msg in coalesce_owner_batch(post_batch) {
+            match msg {
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns, &self.rx, &mut self.carried_msgs);
+                }
+                OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
+                    self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
+                }
+                OwnerMsg::Query(reply) => self.rt.reply_query(reply),
+                OwnerMsg::LocalWork(work) => work(),
+                _ => {}
+            }
+        }
+        self.rt.flush_batch_snapshot();
+        if !self.carried_msgs.is_empty() {
+            self.waker.wake();
+        }
+    }
+
+    fn render_and_arm_pace(&mut self, decision: &RenderDecision, immediate_expedite: bool) {
+        let valid_viewport = self.rt.logical_size[0] > 1 && self.rt.logical_size[1] > 1;
+        if decision.should_render && valid_viewport {
+            let paced = !immediate_expedite
+                && self.pace.timer_is_frame_pace
+                && self.pace.next_deadline_ns != 0;
+            if let Err(err) = self.rt.render_frame(decision.now_ns, paced) {
+                eprintln!("capy-owner render_frame error: {err}");
+            }
+            self.rt.maybe_emit_launch_probe();
+            self.rt.maybe_complete_document_frame();
+            self.drain_post_render_batch();
+            let after = self.rt.now_ns();
+            let post_period = self.rt.session.engine().backend().clock.period().max(1_000_000);
+            let post_navigating = self.rt.navigation_input_ns != 0
+                && after.saturating_sub(self.rt.navigation_input_ns) < post_period * 2;
+            if !post_navigating {
+                self.rt.navigation_input_ns = 0;
+            }
+            let post_fresh_input = self.rt.needs_present
+                || self.rt.session.engine().has_pending_input()
+                || self.rt.session.input_ui_pending();
+            let post_demand = owner_frame_demand(
+                self.rt.waiting_for_worker, post_navigating, post_fresh_input, self.rt.frame_demand(),
+            );
+            let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
+            if self.pace.arm_after_render(
+                &self.rt.session.engine().backend().clock,
+                post_demand,
+                post_ctx,
+                decision.now_ns,
+                immediate_expedite,
+            ) {
+                if !self.rt.session.renderer_mut().ready().unwrap_or(false) {
+                    self.rt.waiting_for_worker = true;
+                } else {
+                    self.waker.wake();
+                }
+            }
+        } else if !valid_viewport {
+            self.pace.clear();
+        } else {
+            self.pace.arm_without_render(
+                &self.rt.session.engine().backend().clock,
+                decision.demand,
+                decision.pace_ctx,
+            );
+        }
+    }
+
+    fn wait_for_next(&mut self, period_ns: u64) {
+        if self.rt.workspaces.is_some()
+            && self.last_workspace_tick.elapsed() >= Duration::from_millis(250)
+        {
+            let _ = self.rt.tick_workspaces();
+            self.last_workspace_tick = Instant::now();
+        }
+        if self.rt.close_state == WindowCloseState::AwaitingSessionCapture {
+            self.rt.advance_window_close();
+        }
+        self.rt.poll_layer_thumbnails();
+        let now_wait = self.rt.now_ns();
+        self.rt.pump_deferred_thumbnails(now_wait);
+        self.rt.flush_deferred_ui_snapshot();
+        let wait_deadline = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: now_wait,
+            period_ns,
+            timer_armed: self.pace.timer_armed,
+            next_deadline_ns: self.pace.next_deadline_ns,
+            has_workspaces: self.rt.workspaces.is_some(),
+            deferred_ui_snapshot: self.rt.deferred_ui_snapshot,
+            active_stroke: self.rt.session.engine().has_active_stroke(),
+            active_effect_gesture: self.rt.active_effect_gesture,
+            last_continuous_edit_ns: self.rt.last_continuous_edit_ns,
+            last_ui_notify_slot: self.rt.last_ui_notify_slot,
+            current_slot: self.rt.session.engine().backend().clock.presentation(now_wait),
+            has_deferred_thumbnails: !self.rt.deferred_thumbnails.is_empty(),
+            has_pending_thumbnails: !self.rt.pending_thumbnails.is_empty(),
+            has_pending_document_edits: self.rt.session.engine().has_pending_document_edits(),
+            last_thumbnail_submit_ns: self.rt.last_thumbnail_submit_ns,
+            awaiting_launch_probe: self.rt.configured_geometry
+                && !self.rt.launch_probe_emitted
+                && self.rt.services.wants_launch_probe(),
+        });
+        self.waker.wait_until(wait_deadline);
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(ws) = self.rt.workspaces.as_mut() {
+            ws.stop();
+        }
+        let retirement = self.rt.session.renderer_mut().stop();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !retirement.is_complete() {
+            while let Ok(msg) = self.rx.try_recv() {
+                if let OwnerMsg::LocalWork(work) = msg {
+                    work();
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(trace) = self.rt.latency_trace.as_ref() {
+            self.rt.services.on_latency_trace(trace);
         }
     }
 }
@@ -1713,834 +2904,30 @@ impl OwnerRuntime {
 fn run_owner(
     init: OwnerInit,
     shared: Arc<SharedState>,
-    waker: Arc<dyn LoopWaker>,
     rx: mpsc::Receiver<OwnerMsg>,
     owner_tx: OwnerSender,
     wake: Arc<dyn WakeHost>,
     ui_tx: mpsc::Sender<UiMsg>,
     comp_tx: CompSender,
 ) -> Result<(), String> {
-    let localization = Localizer::shared(UiLanguage::English);
-    let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
-    let color = startup_doc.composition().color;
-    let renderer = RenderWorker::new_with_host(
-        init.services.canvas_platform(),
-        init.parent.clone(),
-        Some(Box::new(init.surface_lease.clone())),
-        wake.clone(),
-        color,
-        localization.clone(),
-        None,
-    )?;
-    renderer.clock.set_dedicated_owner(true);
-    let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
-        PublishedBackdropSource(renderer.backdrop_handle()),
-    )));
-    #[cfg(any(test, feature = "test-support"))]
-    let all_stats = Arc::new(std::sync::Mutex::new(vec![renderer.stats.clone()]));
-
-    let physical = [
-        ((init.initial_logical[0] as f64) * init.initial_scale)
-            .round()
-            .max(1.0) as u32,
-        ((init.initial_logical[1] as f64) * init.initial_scale)
-            .round()
-            .max(1.0) as u32,
-    ];
-    let mut session = UiSession::from_project_localized(
-        renderer,
-        startup_doc,
-        None,
-        physical,
-        Platform::Gtk,
-        localization.clone(),
-    )?;
-    session.mark_startup_drawing();
-    session.renderer_mut().finish_startup_catalog()?;
-    let workspace_wake_pending = Arc::new(AtomicBool::new(false));
-    let workspaces = init
-        .services
-        .workspaces_dir()
-        .and_then(|directory| StoreWorker::shared(&directory).ok())
-        .map(|store| {
-            let pending = workspace_wake_pending.clone();
-            let wake_tx = owner_tx.clone();
-            let ws_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                if !pending.swap(true, Ordering::AcqRel) {
-                    wake_tx.send(OwnerMsg::WorkspaceTick);
-                }
-            });
-            WorkspaceController::new_owned_localized(
-                store,
-                Platform::Gtk,
-                WorkspaceOwner::fresh(),
-                wall_now_ms(),
-                localization.clone(),
-                ws_wake,
-            )
-        });
-    if workspaces.is_none() {
-        let _ = session.finish_workspace_startup();
-    }
-    let initial_corner_radius = shared.layout.load().outer_corner_radius();
-    let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
-    session.renderer_mut().geometry = Some(Geometry {
-        position: [0, 0],
-        scale: initial_scale_i,
-        corner_radius: initial_corner_radius * (init.initial_scale as f32 / initial_scale_i as f32),
-    });
-    session.renderer_mut().present_frames = true;
-
-    let initial_change = UiChange {
-        revision: session.state().revision,
-        regions: layer_ui::regions::ALL,
-        ..Default::default()
+    let waker = init.waker.clone();
+    let rt = OwnerRuntime::start(init, shared, owner_tx, wake, ui_tx, comp_tx)?;
+    let mut state = OwnerLoopState {
+        rt,
+        rx,
+        waker,
+        pace: FramePaceState::default(),
+        last_workspace_tick: Instant::now(),
+        carried_msgs: VecDeque::new(),
     };
-    let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
-        .publish_session(&mut session, initial_change, 0);
-
-    let mut rt = OwnerRuntime {
-        parent: init.parent,
-        surface_lease: init.surface_lease,
-        services: init.services,
-        shell: init.shell,
-        screen: init.screen,
-        wake,
-        localization,
-        comp_tx,
-        ui_tx,
-        shared,
-        session,
-        workspaces,
-        workspace_wake_pending,
-        close_state: WindowCloseState::Open,
-        window_close_queued: false,
-        snapshot: initial_snapshot,
-        cursor: CanvasCursor::default(),
-        configured_geometry: false,
-        logical_size: init.initial_logical,
-        scale: init.initial_scale,
-        corner_radius: initial_corner_radius,
-        needs_present: true,
-        pending_regions: 0,
-        waiting_for_worker: false,
-        navigation_input_ns: 0,
-        next_deadline_ns: 0,
-        touch_points: HashMap::new(),
-        touch_seq: 0,
-        pinch_anchor: None,
-        action_seq: 0,
-        last_chrome_presented: 0,
-        last_camera_moving: false,
-        deferred_ui_snapshot: false,
-        last_ui_notify_slot: 0,
-        last_continuous_edit_ns: 0,
-        active_effect_gesture: false,
-        batch_regions: 0,
-        batch_force_notify: false,
-        batch_accepted_ns: 0,
-        next_thumbnail_req: 1,
-        pending_thumbnails: HashMap::new(),
-        deferred_thumbnails: BTreeMap::new(),
-        last_thumbnail_submit_ns: 0,
-        measurement_generation: 0,
-        last_measure_style: None,
-        last_panel_batch: None,
-        #[cfg(any(test, feature = "test-support"))]
-        all_stats,
-    };
-    let _ = rt.tick_workspaces();
-    let snap_arc = Arc::new(rt.snapshot.clone());
-    rt.shared.snapshot.store(Arc::new(Some(snap_arc.clone())));
-    let _ = rt.ui_tx.send(UiMsg::Snapshot(snap_arc));
-    rt.prepare_startup()?;
-
-    let mut timer_armed = false;
-    let mut timer_is_frame_pace = false;
-    let mut last_stroke_lead: Option<u64> = None;
-    let mut last_workspace_tick = Instant::now();
-    let mut carried_msgs: std::collections::VecDeque<OwnerMsg> = std::collections::VecDeque::new();
-
-    loop {
-        let mut pen_batch = Vec::new();
-        let mut touch_batch = Vec::new();
-        let mut other_batch = Vec::new();
-        let mut shutdown = false;
-
-        let mut enqueue = |msg: OwnerMsg| match msg {
-            OwnerMsg::Pen { .. } => pen_batch.push(msg),
-            OwnerMsg::Touch { .. } => touch_batch.push(msg),
-            OwnerMsg::Shutdown => {
-                shutdown = true;
-            }
-            other => other_batch.push(other),
-        };
-        while let Some(msg) = carried_msgs.pop_front() {
-            enqueue(msg);
-        }
-        while let Ok(msg) = rx.try_recv() {
-            enqueue(msg);
-        }
-        if shutdown {
-            break;
-        }
-
-        let mut immediate_expedite = false;
-        let was_active_stroke = rt.session.engine().has_active_stroke();
-        let mut pen_down_arrived = false;
-
-        for msg in pen_batch {
-            if let OwnerMsg::Pen {
-                mut event,
-                info,
-                buttons: _,
-            } = msg
-            {
-                rt.session.register_pen_device(&info);
-                event.view_revision = rt.session.state().camera.revision;
-                let Some(event) = rt.session.filter_pen(event) else {
-                    continue;
-                };
-                rt.session.cursor_input(Some(event));
-                if event.phase != PenPhase::Hover {
-                    if event.phase == PenPhase::Down {
-                        pen_down_arrived = true;
-                    }
-                    if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
-                        immediate_expedite = true;
-                    }
-                    rt.session.pen(event);
-                    rt.needs_present = true;
-                }
-                rt.update_cursor();
-            }
-        }
-
-        for msg in touch_batch {
-            if let OwnerMsg::Touch {
-                id,
-                phase,
-                position_physical,
-                time_ns,
-            } = msg
-            {
-                rt.handle_touch(id, phase, position_physical, time_ns);
-            }
-        }
-
-        let other_batch = coalesce_owner_batch(other_batch);
-
-        for msg in other_batch {
-            match msg {
-                OwnerMsg::PointerHover(event) => {
-                    rt.session.cursor_input(event);
-                    rt.update_cursor();
-                }
-                OwnerMsg::Pointer {
-                    id,
-                    phase,
-                    button,
-                    position_physical,
-                    time_ns,
-                } => {
-                    if let Ok(reply) = rt.session.input(UiInput::Pointer {
-                        id,
-                        phase,
-                        kind: PointerKind::Mouse,
-                        button,
-                        position: position_physical,
-                        time_ns,
-                    }) {
-                        rt.pending_regions |= reply.change.regions;
-                        if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
-                            rt.navigation_input_ns = time_ns;
-                            rt.needs_present = true;
-                        }
-                        if reply.paint {
-                            let pen_phase = match phase {
-                                ContactPhase::Down => PenPhase::Down,
-                                ContactPhase::Move => PenPhase::Move,
-                                ContactPhase::Up => PenPhase::Up,
-                                ContactPhase::Cancel => PenPhase::Cancel,
-                            };
-                            rt.touch_seq += 1;
-                            rt.session.pen(PenEvent {
-                                device_id: 1,
-                                sequence: rt.touch_seq,
-                                timestamp_ns: time_ns,
-                                view_revision: 0,
-                                surface_position: Point {
-                                    x: position_physical[0],
-                                    y: position_physical[1],
-                                },
-                                pressure: if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
-                                    0.0
-                                } else {
-                                    1.0
-                                },
-                                tilt_radians: [0.0; 2],
-                                twist_radians: 0.0,
-                                distance: 0.0,
-                                phase: pen_phase,
-                                tool: ToolKind::Mouse,
-                                flags: SampleFlags::PRIMARY,
-                            });
-                            rt.needs_present = true;
-                        }
-                    }
-                }
-                OwnerMsg::Pinch {
-                    phase,
-                    origin_physical,
-                    delta_physical,
-                    scale,
-                    rotation,
-                } => match phase {
-                    GesturePhase::Begin => {
-                        rt.pinch_anchor = Some((origin_physical, 1.0));
-                        rt.session.begin_view_gesture();
-                    }
-                    GesturePhase::Update => {
-                        if let Some((from, prev_scale)) = rt.pinch_anchor {
-                            let to = [
-                                from[0] + delta_physical[0],
-                                from[1] + delta_physical[1],
-                            ];
-                            if scale.is_finite() && scale > 0.0 && prev_scale > 0.0 {
-                                if let Ok(change) = rt.session.multi_touch_gesture(
-                                    from,
-                                    to,
-                                    scale / prev_scale,
-                                    rotation,
-                                ) {
-                                    rt.pending_regions |= change.regions;
-                                    rt.navigation_input_ns = rt.now_ns();
-                                    rt.needs_present = true;
-                                }
-                                rt.pinch_anchor = Some((to, scale));
-                            }
-                        }
-                    }
-                    GesturePhase::End => {
-                        rt.pinch_anchor = None;
-                    }
-                },
-                OwnerMsg::CanvasGeometry {
-                    logical_size,
-                    scale,
-                } => {
-                    let corner_radius = rt.shared.layout.load().outer_corner_radius();
-                    let size_or_scale_changed = !rt.configured_geometry
-                        || rt.logical_size != logical_size
-                        || (rt.scale - scale).abs() > 1e-4;
-                    let radius_changed = (rt.corner_radius - corner_radius).abs() > 1e-3;
-                    if size_or_scale_changed || radius_changed {
-                        let first_configure = !rt.configured_geometry;
-                        rt.configured_geometry = true;
-                        rt.logical_size = logical_size;
-                        rt.scale = scale;
-                        rt.corner_radius = corner_radius;
-                        if size_or_scale_changed {
-                            let extent = rt.physical_extent();
-                            if let Ok(resized) = rt.session.set_viewport(
-                                [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
-                                extent,
-                            ) {
-                                rt.pending_regions |= resized.regions;
-                            }
-                            let measured = rt.sync_host_measurements();
-                            if measured != 0 {
-                                rt.pending_regions |= measured;
-                            }
-                            if first_configure || measured != 0 {
-                                let change = UiChange {
-                                    revision: rt.session.state().revision,
-                                    regions: measured
-                                        | if first_configure {
-                                            layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA
-                                        } else {
-                                            0
-                                        },
-                                    ..Default::default()
-                                };
-                                rt.publish_snapshot(change, true);
-                            }
-                        }
-                        rt.needs_present = true;
-                        immediate_expedite = true;
-                    }
-                }
-                OwnerMsg::ChromeChanged => {
-                    rt.needs_present = true;
-                    immediate_expedite = true;
-                }
-                OwnerMsg::Dispatch(action, reply) => {
-                    rt.flush_batch_snapshot();
-                    let now_ns = rt.now_ns();
-                    rt.note_action_continuity(&action, now_ns);
-                    let res = match rt.session.dispatch(action) {
-                        Ok(mut change) => {
-                            rt.action_seq += 1;
-                            rt.pending_regions |= change.regions;
-                            if change.needs_present() {
-                                rt.needs_present = true;
-                            }
-                            if (change.regions
-                                & (layer_ui::regions::LAYOUT | layer_ui::regions::CUSTOMIZATION))
-                                != 0
-                            {
-                                rt.snapshot = rt
-                                    .snapshot
-                                    .publish_session(&mut rt.session, change, rt.action_seq);
-                                let measured = rt.sync_host_measurements();
-                                change.regions |= measured;
-                                rt.pending_regions |= measured;
-                                if (measured & layer_ui::regions::CAMERA) != 0 {
-                                    rt.needs_present = true;
-                                }
-                            }
-                            rt.observe_workspace_regions(change.regions);
-                            rt.publish_snapshot(change, true);
-                            rt.service_document_close(&rx, &mut carried_msgs);
-                            rt.drain_queued_window_close();
-                            Ok(())
-                        }
-                        Err(err) => {
-                            rt.surface_host_error(err.clone());
-                            Err(err)
-                        }
-                    };
-                    let _ = reply.send(res);
-                }
-                OwnerMsg::DispatchAsync {
-                    action,
-                    seq,
-                    accepted_ns,
-                } => {
-                    rt.handle_dispatch_async(action, seq, accepted_ns, &rx, &mut carried_msgs);
-                }
-                OwnerMsg::DispatchProofAsync {
-                    action,
-                    seq,
-                    accepted_ns,
-                } => {
-                    rt.handle_dispatch_proof_async(action, seq, accepted_ns);
-                }
-                OwnerMsg::RequestThumbnails(reqs) => {
-                    rt.request_thumbnails(reqs);
-                }
-                OwnerMsg::WorkspaceTick => {
-                    if rt.tick_workspaces() {
-                        immediate_expedite = true;
-                    }
-                    last_workspace_tick = Instant::now();
-                }
-                OwnerMsg::SwitchWorkspace(id, reply) => {
-                    match rt.switch_workspace(id) {
-                        Ok(expedite) => {
-                            immediate_expedite |= expedite;
-                            let _ = reply.send(Ok(()));
-                        }
-                        Err(err) => {
-                            let _ = reply.send(Err(err));
-                        }
-                    }
-                    last_workspace_tick = Instant::now();
-                }
-                OwnerMsg::OpenPath(path, reply) => {
-                    let res = rt.open_photo_path(&path, &rx, &mut carried_msgs);
-                    let _ = reply.send(res);
-                    immediate_expedite = true;
-                }
-                OwnerMsg::Query(reply) => {
-                    rt.flush_batch_snapshot();
-                    let _ = rt.session.renderer_mut().ready();
-                    rt.sync_chrome_status();
-                    let _ = reply.send(rt.query());
-                }
-                OwnerMsg::LocalWork(work) => {
-                    work();
-                }
-                OwnerMsg::RequestClose => {
-                    rt.request_window_close();
-                    immediate_expedite = true;
-                }
-                OwnerMsg::RespondDocumentClose {
-                    id,
-                    decision,
-                    reply,
-                } => {
-                    let res = rt.respond_document_close(id, decision, &rx, &mut carried_msgs);
-                    if let Some(reply) = reply {
-                        let _ = reply.send(res);
-                    }
-                    immediate_expedite = true;
-                }
-                OwnerMsg::RespondWorkspaceCloseRecovery { discard } => {
-                    rt.respond_workspace_close_recovery(discard);
-                    immediate_expedite = true;
-                }
-                #[cfg(any(test, feature = "test-support"))]
-                OwnerMsg::InjectStallMs(ms) => {
-                    if ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(ms));
-                    }
-                }
-                #[cfg(any(test, feature = "test-support"))]
-                OwnerMsg::OpenProject(project, reply) => {
-                    let res = rt.adopt_project(*project, None, false, &rx, &mut carried_msgs);
-                    let _ = reply.send(res);
-                    immediate_expedite = true;
-                }
-                OwnerMsg::Pen { .. } | OwnerMsg::Touch { .. } | OwnerMsg::Shutdown => {}
-            }
-        }
-
-        rt.flush_batch_snapshot();
-        let _ = rt.session.renderer_mut().ready();
-        rt.sync_chrome_status();
-        rt.poll_brush_stamps();
-        rt.poll_layer_thumbnails();
-        let pump_now = rt.now_ns();
-        rt.pump_deferred_thumbnails(pump_now);
-        rt.flush_deferred_ui_snapshot();
-        if !rt
-            .session
-            .state()
-            .workspace
-            .layout
-            .bubbles
-            .bubbles
-            .is_empty()
-        {
-            let bubble_now = rt.now_ns();
-            if rt.session.step_bubbles(bubble_now) {
-                let change = UiChange {
-                    revision: rt.session.state().revision,
-                    regions: layer_ui::regions::BUBBLES,
-                    ..Default::default()
-                };
-                rt.publish_snapshot(change, true);
-            }
-        }
-        if matches!(
-            rt.session.renderer_mut().chrome_status().state(),
-            layer_canvas_host::glass::ChromeState::Ready(_)
-        ) {
-            let hold = rt.shared.chrome_hold.load(Ordering::Acquire);
-            let renderer = rt.session.renderer_mut();
-            renderer.chrome = renderer.chrome.max(1);
-            renderer.chrome_hold = hold;
-            let _ = renderer.start_chrome(renderer.chrome);
-            rt.needs_present = true;
-            immediate_expedite = true;
-        }
-        if rt.waiting_for_worker && rt.session.renderer_mut().ready().unwrap_or(false) {
-            rt.waiting_for_worker = false;
-            rt.needs_present = true;
-        }
-
-        let now = rt.now_ns();
-        let period = rt.session.engine().backend().clock.period().max(1_000_000);
-        let navigating = rt.navigation_input_ns != 0
-            && now.saturating_sub(rt.navigation_input_ns) < period * 2;
-        if navigating != rt.last_camera_moving {
-            rt.last_camera_moving = navigating;
-            let _ = rt.ui_tx.send(UiMsg::ContentMoving(navigating));
-        }
-        let demand = if navigating {
-            FrameDemand::Animate
-        } else {
-            rt.frame_demand()
-        };
-
-        if matches!(demand, FrameDemand::Animate | FrameDemand::Work) && !timer_is_frame_pace {
-            rt.next_deadline_ns = 0;
-            timer_armed = false;
-        }
-
-        let should_render_now = match demand {
-            FrameDemand::Animate | FrameDemand::Work => {
-                if immediate_expedite {
-                    true
-                } else if rt.next_deadline_ns == 0 {
-                    let clock = &rt.session.engine().backend().clock;
-                    let plan = plan_canvas_deadline(
-                        clock,
-                        now,
-                        navigating,
-                        rt.navigation_input_ns,
-                        rt.stroke_pacing(),
-                        now,
-                        0,
-                    );
-                    if should_expedite_pen_down(
-                        pen_down_arrived,
-                        was_active_stroke,
-                        plan.deadline,
-                        now,
-                        period,
-                    ) {
-                        immediate_expedite = true;
-                        true
-                    } else if plan.deadline <= now + 300_000 {
-                        rt.next_deadline_ns = plan.deadline;
-                        timer_is_frame_pace = true;
-                        last_stroke_lead = plan.stroke_lead;
-                        true
-                    } else {
-                        rt.next_deadline_ns = plan.deadline;
-                        timer_armed = true;
-                        timer_is_frame_pace = true;
-                        last_stroke_lead = plan.stroke_lead;
-                        false
-                    }
-                } else if should_expedite_pen_down(
-                    pen_down_arrived,
-                    was_active_stroke,
-                    rt.next_deadline_ns,
-                    now,
-                    period,
-                ) {
-                    immediate_expedite = true;
-                    true
-                } else {
-                    now >= rt.next_deadline_ns
-                }
-            }
-            FrameDemand::WaitUntil(deadline) => Instant::now() >= deadline,
-            FrameDemand::Wait => false,
-        };
-
-        let valid_viewport = rt.logical_size[0] > 1 && rt.logical_size[1] > 1;
-        if should_render_now && valid_viewport {
-            let paced = !immediate_expedite && timer_is_frame_pace && rt.next_deadline_ns != 0;
-            let previous_deadline = rt.next_deadline_ns;
-            if let Err(err) = rt.render_frame(now, paced) {
-                eprintln!("capy-owner render_frame error: {err}");
-            }
-            let mut post_batch = Vec::new();
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    OwnerMsg::DispatchAsync { .. }
-                    | OwnerMsg::DispatchProofAsync { .. }
-                    | OwnerMsg::Query(_)
-                    | OwnerMsg::LocalWork(_) => {
-                        post_batch.push(msg);
-                    }
-                    other => {
-                        carried_msgs.push_back(other);
-                    }
-                }
-            }
-            for msg in coalesce_owner_batch(post_batch) {
-                match msg {
-                    OwnerMsg::DispatchAsync {
-                        action,
-                        seq,
-                        accepted_ns,
-                    } => {
-                        rt.handle_dispatch_async(action, seq, accepted_ns, &rx, &mut carried_msgs);
-                    }
-                    OwnerMsg::DispatchProofAsync {
-                        action,
-                        seq,
-                        accepted_ns,
-                    } => {
-                        rt.handle_dispatch_proof_async(action, seq, accepted_ns);
-                    }
-                    OwnerMsg::Query(reply) => {
-                        rt.flush_batch_snapshot();
-                        let _ = rt.session.renderer_mut().ready();
-                        rt.sync_chrome_status();
-                        let _ = reply.send(rt.query());
-                    }
-                    OwnerMsg::LocalWork(work) => work(),
-                    _ => {}
-                }
-            }
-            rt.flush_batch_snapshot();
-            if !carried_msgs.is_empty() {
-                waker.wake();
-            }
-            let after = rt.now_ns();
-            let clock = &rt.session.engine().backend().clock;
-            let post_period = clock.period().max(1_000_000);
-            let post_navigating = rt.navigation_input_ns != 0
-                && after.saturating_sub(rt.navigation_input_ns) < post_period * 2;
-            if !post_navigating {
-                rt.navigation_input_ns = 0;
-            }
-            let post_demand = if post_navigating {
-                FrameDemand::Animate
-            } else {
-                rt.frame_demand()
-            };
-            match post_demand {
-                FrameDemand::Animate | FrameDemand::Work => {
-                    let stroke = !post_navigating && rt.stroke_pacing();
-                    let next_grid = if previous_deadline == 0 || !timer_is_frame_pace || immediate_expedite {
-                        0
-                    } else {
-                        previous_deadline
-                            + ((now.saturating_sub(previous_deadline) / post_period) + 1)
-                                * post_period
-                    };
-                    let aligned = next_grid != 0
-                        && canvas_deadline_aligned(
-                            clock,
-                            next_grid,
-                            post_period,
-                            post_navigating,
-                            stroke,
-                            last_stroke_lead,
-                        );
-                    let (deadline, next_stroke_lead) = if aligned {
-                        (next_grid, stroke.then(|| clock.stroke_lead(post_period)))
-                    } else {
-                        let stroke_guard =
-                            !post_navigating && (last_stroke_lead.is_some() || stroke);
-                        let not_before = stroke_rearm_not_before(
-                            now,
-                            post_period,
-                            immediate_expedite,
-                            stroke_guard,
-                            after,
-                        );
-                        let plan = plan_canvas_deadline(
-                            clock,
-                            after,
-                            post_navigating,
-                            rt.navigation_input_ns,
-                            stroke,
-                            after + post_period,
-                            not_before,
-                        );
-                        (plan.deadline, plan.stroke_lead)
-                    };
-                    last_stroke_lead = next_stroke_lead;
-                    rt.next_deadline_ns = deadline;
-                    timer_armed = true;
-                    timer_is_frame_pace = true;
-                }
-                FrameDemand::WaitUntil(deadline) => {
-                    let rem_ns = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    let abs_ns = rt.now_ns().saturating_add(rem_ns);
-                    rt.next_deadline_ns = abs_ns;
-                    timer_armed = true;
-                    timer_is_frame_pace = false;
-                    last_stroke_lead = None;
-                }
-                FrameDemand::Wait => {
-                    clear_frame_pace(
-                        &mut rt.next_deadline_ns,
-                        &mut last_stroke_lead,
-                        &mut timer_is_frame_pace,
-                    );
-                    timer_armed = false;
-                }
-            }
-        } else if !valid_viewport {
-            clear_frame_pace(
-                &mut rt.next_deadline_ns,
-                &mut last_stroke_lead,
-                &mut timer_is_frame_pace,
-            );
-            timer_armed = false;
-        } else {
-            match demand {
-                FrameDemand::Animate | FrameDemand::Work => {
-                    if !timer_armed || !timer_is_frame_pace || rt.next_deadline_ns <= now {
-                        let clock = &rt.session.engine().backend().clock;
-                        let plan = plan_canvas_deadline(
-                            clock,
-                            now,
-                            navigating,
-                            rt.navigation_input_ns,
-                            rt.stroke_pacing(),
-                            now + FRAME_NS,
-                            0,
-                        );
-                        last_stroke_lead = plan.stroke_lead;
-                        rt.next_deadline_ns = plan.deadline;
-                        timer_armed = true;
-                        timer_is_frame_pace = true;
-                    }
-                }
-                FrameDemand::WaitUntil(deadline) => {
-                    let rem_ns = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_nanos()
-                        .min(u64::MAX as u128) as u64;
-                    let abs_ns = rt.now_ns().saturating_add(rem_ns);
-                    rt.next_deadline_ns = abs_ns;
-                    timer_armed = true;
-                    timer_is_frame_pace = false;
-                    last_stroke_lead = None;
-                }
-                FrameDemand::Wait => {
-                    clear_frame_pace(
-                        &mut rt.next_deadline_ns,
-                        &mut last_stroke_lead,
-                        &mut timer_is_frame_pace,
-                    );
-                    timer_armed = false;
-                }
-            }
-        }
-
-        if rt.workspaces.is_some() && last_workspace_tick.elapsed() >= Duration::from_millis(250) {
-            let _ = rt.tick_workspaces();
-            last_workspace_tick = Instant::now();
-        }
-        if rt.close_state == WindowCloseState::AwaitingSessionCapture {
-            rt.advance_window_close();
-        }
-
-        rt.poll_layer_thumbnails();
-        let now_wait = rt.now_ns();
-        rt.pump_deferred_thumbnails(now_wait);
-        rt.flush_deferred_ui_snapshot();
-
-        let wait_deadline = compute_owner_wait_deadline(&OwnerWaitInput {
-            now_ns: now_wait,
-            period_ns: period,
-            timer_armed,
-            next_deadline_ns: rt.next_deadline_ns,
-            has_workspaces: rt.workspaces.is_some(),
-            deferred_ui_snapshot: rt.deferred_ui_snapshot,
-            active_stroke: rt.session.engine().has_active_stroke(),
-            active_effect_gesture: rt.active_effect_gesture,
-            last_continuous_edit_ns: rt.last_continuous_edit_ns,
-            last_ui_notify_slot: rt.last_ui_notify_slot,
-            current_slot: rt.session.engine().backend().clock.presentation(now_wait),
-            has_deferred_thumbnails: !rt.deferred_thumbnails.is_empty(),
-            has_pending_thumbnails: !rt.pending_thumbnails.is_empty(),
-            has_pending_document_edits: rt.session.engine().has_pending_document_edits(),
-            last_thumbnail_submit_ns: rt.last_thumbnail_submit_ns,
-        });
-        waker.wait_until(wait_deadline);
+    while let Some(batch) = state.drain_and_coalesce_messages() {
+        let mut tick = state.handle_messages(batch);
+        state.sync_post_message_state(&mut tick.immediate_expedite);
+        let decision = state.decide_render(&mut tick);
+        state.render_and_arm_pace(&decision, tick.immediate_expedite);
+        state.wait_for_next(decision.period_ns);
     }
-
-    if let Some(ws) = rt.workspaces.as_mut() {
-        ws.stop();
-    }
-    let retirement = rt.session.renderer_mut().stop();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !retirement.is_complete() {
-        while let Ok(msg) = rx.try_recv() {
-            if let OwnerMsg::LocalWork(work) = msg {
-                work();
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    state.shutdown();
     Ok(())
 }
 
@@ -2583,6 +2970,7 @@ struct OwnerWaitInput {
     has_pending_thumbnails: bool,
     has_pending_document_edits: bool,
     last_thumbnail_submit_ns: u64,
+    awaiting_launch_probe: bool,
 }
 
 fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> Option<u64> {
@@ -2602,6 +2990,9 @@ fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> Option<u64> {
             });
         }
     };
+    if input.awaiting_launch_probe {
+        take_min(input.now_ns.saturating_add(period));
+    }
     if input.deferred_ui_snapshot && !input.active_stroke {
         if input.last_ui_notify_slot > input.now_ns && input.current_slot == input.last_ui_notify_slot
         {
@@ -2643,6 +3034,191 @@ pub fn logical_work_area(camera_work_area: [f32; 4], scale: f64) -> [f64; 4] {
     ]
 }
 
+fn post_frame_needs_present(
+    changed: &UiChange,
+    session_demand: FrameDemand,
+    launch_wake: bool,
+) -> bool {
+    launch_wake
+        || (changed.needs_present()
+            && !matches!(session_demand, FrameDemand::Animate | FrameDemand::Work))
+}
+
+fn owner_frame_demand(
+    waiting_for_worker: bool,
+    navigating: bool,
+    has_fresh_input: bool,
+    base: FrameDemand,
+) -> FrameDemand {
+    if waiting_for_worker {
+        FrameDemand::Wait
+    } else if navigating {
+        if has_fresh_input {
+            FrameDemand::Work
+        } else {
+            FrameDemand::Animate
+        }
+    } else if base == FrameDemand::Work && !has_fresh_input {
+        FrameDemand::Animate
+    } else {
+        base
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PaceContext {
+    now_ns: u64,
+    period_ns: u64,
+    navigating: bool,
+    navigation_input_ns: u64,
+    stroke_pacing: bool,
+}
+
+#[derive(Default)]
+struct FramePaceState {
+    next_deadline_ns: u64,
+    timer_armed: bool,
+    timer_is_frame_pace: bool,
+    last_stroke_lead: Option<u64>,
+}
+
+impl FramePaceState {
+    fn clear(&mut self) {
+        clear_frame_pace(&mut self.next_deadline_ns, &mut self.last_stroke_lead, &mut self.timer_is_frame_pace);
+        self.timer_armed = false;
+    }
+
+    fn arm_wait_until(&mut self, deadline: Instant, now_ns: u64) {
+        let rem_ns = deadline.saturating_duration_since(Instant::now()).as_nanos().min(u64::MAX as u128) as u64;
+        self.next_deadline_ns = now_ns.saturating_add(rem_ns);
+        self.timer_armed = true;
+        self.timer_is_frame_pace = false;
+        self.last_stroke_lead = None;
+    }
+
+    fn should_render(
+        &mut self,
+        clock: &FrameClock,
+        demand: FrameDemand,
+        ctx: PaceContext,
+        idle_pen_down: bool,
+        immediate_expedite: &mut bool,
+    ) -> bool {
+        if matches!(demand, FrameDemand::Animate | FrameDemand::Work) && !self.timer_is_frame_pace {
+            self.next_deadline_ns = 0;
+            self.timer_armed = false;
+        }
+        match demand {
+            FrameDemand::Animate | FrameDemand::Work => {
+                if *immediate_expedite || (clock.immediate() && demand == FrameDemand::Work) {
+                    return true;
+                }
+                if self.next_deadline_ns == 0 {
+                    let plan = plan_canvas_deadline(
+                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        ctx.stroke_pacing, ctx.now_ns, 0,
+                    );
+                    if should_expedite_pen_down(idle_pen_down, false, plan.deadline, ctx.now_ns, ctx.period_ns) {
+                        *immediate_expedite = true;
+                        return true;
+                    }
+                    self.next_deadline_ns = plan.deadline;
+                    self.timer_is_frame_pace = true;
+                    self.last_stroke_lead = plan.stroke_lead;
+                    if plan.deadline <= ctx.now_ns + 300_000 {
+                        true
+                    } else {
+                        self.timer_armed = true;
+                        false
+                    }
+                } else if should_expedite_pen_down(idle_pen_down, false, self.next_deadline_ns, ctx.now_ns, ctx.period_ns) {
+                    *immediate_expedite = true;
+                    true
+                } else {
+                    ctx.now_ns >= self.next_deadline_ns
+                }
+            }
+            FrameDemand::WaitUntil(deadline) => Instant::now() >= deadline,
+            FrameDemand::Wait => false,
+        }
+    }
+
+    fn arm_after_render(
+        &mut self,
+        clock: &FrameClock,
+        demand: FrameDemand,
+        ctx: PaceContext,
+        render_now_ns: u64,
+        immediate_expedite: bool,
+    ) -> bool {
+        match demand {
+            FrameDemand::Work if clock.immediate() => {
+                self.clear();
+                true
+            }
+            FrameDemand::Animate | FrameDemand::Work => {
+                let stroke = !ctx.navigating && ctx.stroke_pacing;
+                let next_grid = if self.next_deadline_ns == 0 || !self.timer_is_frame_pace || immediate_expedite {
+                    0
+                } else {
+                    self.next_deadline_ns
+                        + ((render_now_ns.saturating_sub(self.next_deadline_ns) / ctx.period_ns) + 1) * ctx.period_ns
+                };
+                let (deadline, stroke_lead) = if next_grid != 0
+                    && canvas_deadline_aligned(clock, next_grid, ctx.period_ns, ctx.navigating, stroke, self.last_stroke_lead)
+                {
+                    (next_grid, stroke.then(|| clock.stroke_lead(ctx.period_ns)))
+                } else {
+                    let not_before = if clock.immediate() {
+                        ctx.now_ns.saturating_add(ctx.period_ns)
+                    } else {
+                        let stroke_guard = !ctx.navigating && (self.last_stroke_lead.is_some() || stroke);
+                        stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, ctx.now_ns)
+                    };
+                    let plan = plan_canvas_deadline(
+                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        stroke, ctx.now_ns + ctx.period_ns, not_before,
+                    );
+                    (plan.deadline, plan.stroke_lead)
+                };
+                self.last_stroke_lead = stroke_lead;
+                self.next_deadline_ns = deadline;
+                self.timer_armed = true;
+                self.timer_is_frame_pace = true;
+                false
+            }
+            FrameDemand::WaitUntil(deadline) => {
+                self.arm_wait_until(deadline, ctx.now_ns);
+                false
+            }
+            FrameDemand::Wait => {
+                self.clear();
+                false
+            }
+        }
+    }
+
+    fn arm_without_render(&mut self, clock: &FrameClock, demand: FrameDemand, ctx: PaceContext) {
+        match demand {
+            FrameDemand::Animate | FrameDemand::Work => {
+                if !self.timer_armed || !self.timer_is_frame_pace || self.next_deadline_ns <= ctx.now_ns {
+                    let not_before = if clock.immediate() { ctx.now_ns.saturating_add(ctx.period_ns) } else { 0 };
+                    let plan = plan_canvas_deadline(
+                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        ctx.stroke_pacing, ctx.now_ns + FRAME_NS, not_before,
+                    );
+                    self.last_stroke_lead = plan.stroke_lead;
+                    self.next_deadline_ns = plan.deadline;
+                    self.timer_armed = true;
+                    self.timer_is_frame_pace = true;
+                }
+            }
+            FrameDemand::WaitUntil(deadline) => self.arm_wait_until(deadline, ctx.now_ns),
+            FrameDemand::Wait => self.clear(),
+        }
+    }
+}
+
 pub fn clear_frame_pace(
     next_deadline_ns: &mut u64,
     last_stroke_lead: &mut Option<u64>,
@@ -2653,9 +3229,135 @@ pub fn clear_frame_pace(
     *timer_is_frame_pace = false;
 }
 
+#[cfg(unix)]
+fn atomic_write_checked(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    layer_core::atomic_write_checked(path, write, ready)
+}
+
+#[cfg(not(unix))]
+fn atomic_write_checked(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::{BufWriter, Write};
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or("Choose a destination folder")?;
+    let (temp_path, file) = loop {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".capy-save-{}-{serial}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot save drawing: {e}")),
+        }
+    };
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let cleanup = Cleanup(temp_path);
+    let mut writer = BufWriter::new(file);
+    write(&mut writer)?;
+    writer
+        .flush()
+        .and_then(|()| writer.get_ref().sync_all())
+        .map_err(|e| format!("Cannot finish saving: {e}"))?;
+    drop(writer);
+    ready()?;
+    std::fs::rename(&cleanup.0, path).map_err(|e| format!("Cannot replace drawing: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn format_window_title(
+    tabs: &[layer_ui::DocumentTab],
+    modified: bool,
+    app_name: &str,
+) -> String {
+    let tab_title = tabs
+        .iter()
+        .find(|t| t.active)
+        .or_else(|| tabs.first())
+        .map(|t| t.title.as_str())
+        .filter(|title| !title.is_empty());
+    match tab_title {
+        Some(title) if modified => format!("• {title} · {app_name}"),
+        Some(title) => format!("{title} · {app_name}"),
+        None => app_name.to_owned(),
+    }
+}
+
+pub(crate) fn is_capy_package(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 4];
+    use std::io::Read;
+    file.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04"
+}
+
+pub(crate) fn open_capy_package(
+    path: &Path,
+    policy: layer_ui::PhotoOpenPolicy,
+    localization: &Localizer,
+) -> Result<
+    (
+        layer_core::Document,
+        Option<DocumentLocation>,
+        Option<layer_ui::DestinationFingerprint>,
+    ),
+    String,
+> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Drawing.capy".into());
+    let cancelled = AtomicBool::new(false);
+    let outcome = layer_ui::read_import_with_decoder(
+        file,
+        layer_ui::ImportIntent::Open,
+        policy,
+        layer_ui::photo_name(&file_name, localization),
+        Default::default(),
+        layer_ui::photo_decode_limits(),
+        &cancelled,
+        |_, _, _| Err("Unexpected photo decode for package".into()),
+    )?;
+    let imported = match outcome {
+        layer_ui::ImportOutcome::Editable(imported) => imported,
+        layer_ui::ImportOutcome::Package(_) => {
+            return Err("Unsupported preserved package".into());
+        }
+    };
+    let fingerprint = imported.destination_fingerprint(&cancelled)?;
+    let uri = if cfg!(target_os = "windows") {
+        path.to_string_lossy().into_owned()
+    } else {
+        format!("file://{}", path.display())
+    };
+    let location = imported
+        .source
+        .adoption_location(Some(DocumentLocation { uri, name: file_name }));
+    Ok((imported.project, location, fingerprint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_ui::Platform;
 
     #[test]
     fn coalesce_owner_batch_keeps_latest_continuous_controls_and_preserves_barriers() {
@@ -2974,6 +3676,7 @@ mod tests {
             has_pending_thumbnails: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: 0,
+            awaiting_launch_probe: false,
         });
         assert_eq!(held_past, None);
 
@@ -2993,6 +3696,7 @@ mod tests {
             has_pending_thumbnails: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: 0,
+            awaiting_launch_probe: false,
         });
         assert_eq!(blocked_viewport, None);
 
@@ -3033,6 +3737,7 @@ mod tests {
                 has_pending_thumbnails: pending,
                 has_pending_document_edits: false,
                 last_thumbnail_submit_ns: last_submit,
+                awaiting_launch_probe: false,
             });
             if let Some(d) = deadline {
                 assert!(d > now, "deadline {d} must be strictly after {now}");
@@ -3063,6 +3768,7 @@ mod tests {
             has_pending_thumbnails: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: last_submit,
+            awaiting_launch_probe: false,
         });
         assert_eq!(idle, None);
     }
@@ -3141,5 +3847,532 @@ mod tests {
         };
         let out = coalesce_owner_batch(vec![step1, step2, curve1, curve2, abs1, abs2]);
         assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn window_title_formats_clean_modified_and_empty_tabs() {
+        let tab = layer_ui::DocumentTab {
+            id: "1".into(),
+            title: "heavy-4k".into(),
+            width: 3840,
+            height: 2160,
+            active: true,
+        };
+        assert_eq!(
+            format_window_title(std::slice::from_ref(&tab), false, "Capy Canvas"),
+            "heavy-4k · Capy Canvas"
+        );
+        assert_eq!(
+            format_window_title(&[tab], true, "Capy Canvas"),
+            "• heavy-4k · Capy Canvas"
+        );
+        assert_eq!(format_window_title(&[], false, "Capy Canvas"), "Capy Canvas");
+    }
+
+    #[test]
+    fn owner_wait_bounds_sleep_while_awaiting_launch_probe() {
+        let period = 8_333_333u64;
+        let now = 10_000_000_000u64;
+        let waiting = compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns: now,
+            period_ns: period,
+            timer_armed: false,
+            next_deadline_ns: 0,
+            has_workspaces: false,
+            deferred_ui_snapshot: false,
+            active_stroke: false,
+            active_effect_gesture: false,
+            last_continuous_edit_ns: 0,
+            last_ui_notify_slot: 0,
+            current_slot: now + period,
+            has_deferred_thumbnails: false,
+            has_pending_thumbnails: false,
+            has_pending_document_edits: false,
+            last_thumbnail_submit_ns: 0,
+            awaiting_launch_probe: true,
+        });
+        assert_eq!(waiting, Some(now + period));
+    }
+
+    #[test]
+    fn windows_shortcuts_execute_through_shared_session_without_sticky_modifiers() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1200, 800],
+            Platform::Windows,
+            localization,
+        )
+        .unwrap();
+
+        let send_key = |session: &mut UiSession<DummyRenderer>, keysym: u32, mods: ctk::KeyModifiers| {
+            let press = ctk::KeyPress {
+                keysym,
+                utf8: String::new(),
+                modifiers: mods,
+            };
+            let ui_mods = key_modifiers_for_platform(mods, Platform::Windows);
+            let down = key_press_to_ui_input(&press, true, ui_mods).unwrap();
+            let up = key_press_to_ui_input(&press, false, layer_ui::Modifiers::default()).unwrap();
+            let _ = session.input(down).unwrap();
+            let _ = session.input(up).unwrap();
+        };
+
+        let ctrl = ctk::KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = ctk::KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let none = ctk::KeyModifiers::default();
+
+        let initial_layers = session.state().layers.len();
+        send_key(&mut session, b'N' as u32, ctrl_shift);
+        assert_eq!(session.state().layers.len(), initial_layers + 1);
+
+        send_key(&mut session, b'z' as u32, ctrl);
+        assert_eq!(session.state().layers.len(), initial_layers);
+
+        send_key(&mut session, b'y' as u32, ctrl);
+        assert_eq!(session.state().layers.len(), initial_layers + 1);
+
+        let command_enabled = |session: &UiSession<DummyRenderer>, id: layer_ui::CommandId| {
+            session
+                .state()
+                .commands
+                .iter()
+                .find(|c| c.id == id)
+                .is_some_and(|c| c.enabled)
+        };
+
+        send_key(&mut session, b'a' as u32, ctrl);
+        assert!(command_enabled(&session, layer_ui::CommandId::Deselect));
+
+        send_key(&mut session, b'd' as u32, ctrl);
+        assert!(!command_enabled(&session, layer_ui::CommandId::Deselect));
+
+        send_key(&mut session, b'c' as u32, none);
+        assert!(command_enabled(&session, layer_ui::CommandId::ApplyTransform));
+
+        send_key(&mut session, 0xff1b, none);
+        assert!(!command_enabled(&session, layer_ui::CommandId::ApplyTransform));
+
+        send_key(&mut session, b'c' as u32, none);
+        assert!(command_enabled(&session, layer_ui::CommandId::ApplyTransform));
+
+        send_key(&mut session, 0xff0d, none);
+        assert!(!command_enabled(&session, layer_ui::CommandId::ApplyTransform));
+
+        send_key(&mut session, b'1' as u32, ctrl);
+        assert!((session.state().camera.zoom - 1.0).abs() < 1e-4);
+
+        send_key(&mut session, b'0' as u32, ctrl);
+        assert!(session.state().camera.zoom < 1.0);
+
+        send_key(&mut session, b'w' as u32, ctrl);
+        assert!(
+            session.state().document_file.close_ready
+                || layer_ui::pending_close_confirm(&session.state().requests).is_some()
+        );
+    }
+
+    #[test]
+    fn capy_package_detection_and_open_loads_saved_drawing_and_fingerprint() {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("capy-open-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+
+        let localization = Localizer::shared(UiLanguage::English);
+        let doc = layer_ui::new_drawing(320, 240, &localization).unwrap();
+        let capture = layer_core::Editor::new(doc)
+            .capture(1, Default::default())
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let prepared =
+            layer_core::package::codec::PreparedPackage::prepare(&capture, None, &cancelled)
+                .unwrap();
+
+        let capy_path = dir.join("sample.capy");
+        let mut out = std::fs::File::create(&capy_path).unwrap();
+        prepared.write(&mut out, &cancelled).unwrap();
+        drop(out);
+
+        let png_path = dir.join("not-a-package.png");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        assert!(is_capy_package(&capy_path));
+        assert!(!is_capy_package(&png_path));
+
+        let (opened, location, fingerprint) =
+            open_capy_package(&capy_path, Default::default(), &localization).unwrap();
+        assert_eq!(opened.composition().size, [320, 240]);
+        assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
+        assert!(fingerprint.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pen_pointer_input_routes_navigation_and_region_tools() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1200, 800],
+            Platform::Windows,
+            localization,
+        )
+        .unwrap();
+
+        let _ = session
+            .dispatch(UiAction::Invoke {
+                command: layer_ui::CommandId::Hand,
+            })
+            .unwrap();
+        let down = session
+            .input(UiInput::Pointer {
+                id: 7,
+                phase: ContactPhase::Down,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [600.0, 400.0],
+                time_ns: 1_000_000,
+            })
+            .unwrap();
+        assert!(!down.paint);
+        let mv = session
+            .input(UiInput::Pointer {
+                id: 7,
+                phase: ContactPhase::Move,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [640.0, 420.0],
+                time_ns: 2_000_000,
+            })
+            .unwrap();
+        assert!(!mv.paint);
+        assert_ne!(mv.change.regions & layer_ui::regions::CAMERA, 0);
+        let _ = session
+            .input(UiInput::Pointer {
+                id: 7,
+                phase: ContactPhase::Up,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [640.0, 420.0],
+                time_ns: 3_000_000,
+            })
+            .unwrap();
+
+        for command in [layer_ui::CommandId::Fill, layer_ui::CommandId::AutoSelect] {
+            let _ = session.dispatch(UiAction::Invoke { command }).unwrap();
+            let down = session
+                .input(UiInput::Pointer {
+                    id: 7,
+                    phase: ContactPhase::Down,
+                    kind: PointerKind::Pen,
+                    button: PointerButton::Primary,
+                    position: [600.0, 400.0],
+                    time_ns: 4_000_000,
+                })
+                .unwrap();
+            assert!(down.paint);
+            let up = session
+                .input(UiInput::Pointer {
+                    id: 7,
+                    phase: ContactPhase::Up,
+                    kind: PointerKind::Pen,
+                    button: PointerButton::Primary,
+                    position: [600.0, 400.0],
+                    time_ns: 5_000_000,
+                })
+                .unwrap();
+            assert!(up.paint);
+        }
+    }
+
+    #[test]
+    fn immediate_presentation_renders_work_immediately_and_paces_idle_animation() {
+        assert_eq!(owner_frame_demand(true, true, true, FrameDemand::Work), FrameDemand::Wait);
+        assert_eq!(owner_frame_demand(false, true, true, FrameDemand::Wait), FrameDemand::Work);
+        assert_eq!(owner_frame_demand(false, true, false, FrameDemand::Wait), FrameDemand::Animate);
+        assert_eq!(owner_frame_demand(false, false, false, FrameDemand::Work), FrameDemand::Animate);
+        assert_eq!(owner_frame_demand(false, false, true, FrameDemand::Work), FrameDemand::Work);
+
+        let (period, phase) = (8_000_000, 10_000_000_000);
+        let ctx = |now_ns, stroke_pacing| PaceContext {
+            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing,
+        };
+        let clock = FrameClock::new(|| 0);
+        clock.observe(phase, period);
+        clock.set_immediate(true);
+
+        let now = phase + 2_000_000;
+        let after = now + 500_000;
+        let mut pace = FramePaceState::default();
+        let mut expedite = false;
+        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(now, true), false, &mut expedite));
+        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead), (now, None));
+        assert!(!pace.arm_after_render(&clock, FrameDemand::Animate, ctx(after, true), now, false));
+        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (after + period, None, true));
+        assert!(!pace.should_render(&clock, FrameDemand::Animate, ctx(after + period / 2, true), false, &mut expedite));
+        assert!(pace.should_render(&clock, FrameDemand::Work, ctx(after + period / 2, false), false, &mut expedite));
+        assert!(pace.arm_after_render(&clock, FrameDemand::Work, ctx(after + period / 2 + 200_000, false), after + period / 2, false));
+        assert_eq!((pace.next_deadline_ns, pace.timer_armed), (0, false));
+
+        pace.next_deadline_ns = after + period;
+        pace.timer_armed = true;
+        pace.timer_is_frame_pace = true;
+        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(after + period, false), false, &mut expedite));
+        let mut forced = true;
+        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(after + 100_000, false), false, &mut forced));
+        assert!(!pace.should_render(&clock, FrameDemand::Wait, ctx(after + 100_000, false), false, &mut forced));
+    }
+
+    #[test]
+    fn vsync_pacing_arms_aligned_deadlines_on_the_same_path() {
+        let (period, phase) = (8_000_000, 10_000_000_000);
+        let ctx = |now_ns| PaceContext {
+            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true,
+        };
+        let clock = FrameClock::new(|| 0);
+        clock.observe(phase, period);
+
+        let mut pace = FramePaceState::default();
+        let mut expedite = false;
+        let expected = phase + period - period * 3 / 4;
+        assert!(!pace.should_render(&clock, FrameDemand::Work, ctx(phase + 500_000), false, &mut expedite));
+        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected, Some(period * 3 / 4), true));
+        assert!(pace.should_render(&clock, FrameDemand::Work, ctx(expected), false, &mut expedite));
+        assert!(!pace.arm_after_render(&clock, FrameDemand::Work, ctx(expected + 300_000), expected, false));
+        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected + period, Some(period * 3 / 4), true));
+        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
+        assert!(expedite);
+    }
+
+    #[test]
+    fn snapshot_delivery_publishes_command_search_and_unlisted_regions_without_force() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1200, 800],
+            Platform::Windows,
+            localization,
+        )
+        .unwrap();
+        let search_change = session
+            .dispatch(UiAction::Invoke {
+                command: layer_ui::CommandId::SearchCommands,
+            })
+            .unwrap();
+        assert_eq!(search_change.regions, layer_ui::regions::COMMAND_SEARCH);
+        assert_eq!(
+            classify_snapshot_delivery(search_change.regions, false, false, false, false),
+            SnapshotDelivery::SendNow
+        );
+        assert_eq!(
+            classify_snapshot_delivery(search_change.regions, false, false, true, true),
+            SnapshotDelivery::SendNow
+        );
+
+        let future_region = 1u32 << 20;
+        let table = [
+            (layer_ui::regions::LAYOUT, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::BRUSH, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
+            (layer_ui::regions::DOCUMENT, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
+            (layer_ui::regions::COMMANDS, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
+            (layer_ui::regions::SETTINGS, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::CAMERA, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::HOST, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::CUSTOMIZATION, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::COLOR_PREVIEW, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::COMMAND_SEARCH, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::CANVAS_BAR, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
+            (layer_ui::regions::HISTOGRAM, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
+            (layer_ui::regions::PRESSURE_CALIBRATION, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::BUBBLES, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
+            (layer_ui::regions::TILT_CALIBRATION, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::CANVAS_BAR_GEOMETRY, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+        ];
+        let covered = table.iter().fold(0u32, |acc, (region, ..)| acc | *region);
+        assert_eq!(covered, layer_ui::regions::ALL);
+
+        for (region, idle, stroke, same_slot) in table {
+            assert_eq!(
+                classify_snapshot_delivery(region, false, false, false, false),
+                idle,
+                "idle delivery for region {region:#x}"
+            );
+            assert_eq!(
+                classify_snapshot_delivery(region, false, false, true, false),
+                stroke,
+                "stroke delivery for region {region:#x}"
+            );
+            assert_eq!(
+                classify_snapshot_delivery(region, false, false, false, true),
+                same_slot,
+                "same-slot delivery for region {region:#x}"
+            );
+            assert_eq!(
+                classify_snapshot_delivery(region, false, true, true, true),
+                SnapshotDelivery::SendNow,
+                "headroom change must publish region {region:#x}"
+            );
+        }
+
+        assert_eq!(
+            classify_snapshot_delivery(future_region, false, false, false, false),
+            SnapshotDelivery::SendNow
+        );
+        assert_eq!(
+            classify_snapshot_delivery(future_region, false, false, true, true),
+            SnapshotDelivery::SendNow
+        );
+    }
+
+    #[test]
+    fn post_frame_needs_present_preserves_wakes_and_launch_invalidation_without_spinning_animations() {
+        let idle = UiChange::default();
+        let canvas_wake = UiChange {
+            canvas_wake: true,
+            ..Default::default()
+        };
+        let presentation_wake = UiChange {
+            presentation_wake: true,
+            ..Default::default()
+        };
+
+        assert!(!post_frame_needs_present(&idle, FrameDemand::Wait, false));
+        assert!(post_frame_needs_present(&canvas_wake, FrameDemand::Wait, false));
+        assert!(post_frame_needs_present(&presentation_wake, FrameDemand::Wait, false));
+        assert!(post_frame_needs_present(
+            &canvas_wake,
+            FrameDemand::WaitUntil(Instant::now() + Duration::from_millis(50)),
+            false
+        ));
+        assert!(post_frame_needs_present(&idle, FrameDemand::Wait, true));
+
+        assert!(!post_frame_needs_present(&canvas_wake, FrameDemand::Animate, false));
+        assert!(!post_frame_needs_present(&canvas_wake, FrameDemand::Work, false));
+
+        let (period, phase) = (8_000_000, 10_000_000_000);
+        let clock = FrameClock::new(|| 0);
+        clock.observe(phase, period);
+        clock.set_immediate(true);
+        let now = phase + 2_000_000;
+        let ctx = PaceContext {
+            now_ns: now + 500_000,
+            period_ns: period,
+            navigating: false,
+            navigation_input_ns: 0,
+            stroke_pacing: false,
+        };
+
+        let follow_up = post_frame_needs_present(&canvas_wake, FrameDemand::Wait, false);
+        let follow_up_base = if follow_up { FrameDemand::Work } else { FrameDemand::Wait };
+        let follow_up_demand = owner_frame_demand(false, false, follow_up, follow_up_base);
+        let mut pace = FramePaceState::default();
+        assert_eq!(follow_up_demand, FrameDemand::Work);
+        assert!(pace.arm_after_render(&clock, follow_up_demand, ctx, now, false));
+
+        let anim_wake = post_frame_needs_present(&canvas_wake, FrameDemand::Animate, false);
+        let anim_demand = owner_frame_demand(false, false, anim_wake, FrameDemand::Animate);
+        assert_eq!(anim_demand, FrameDemand::Animate);
+        assert!(!pace.arm_after_render(&clock, anim_demand, ctx, now, false));
+        assert!(pace.timer_armed);
+        assert_eq!(pace.next_deadline_ns, ctx.now_ns + period);
+    }
+
+    #[test]
+    fn clone_pen_contact_canvas_bar_geometry_does_not_wake_ui() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1200, 800],
+            Platform::Windows,
+            localization,
+        )
+        .unwrap();
+        session.set_viewport([1200.0, 800.0], [1200, 800]).unwrap();
+        let _ = session
+            .dispatch(UiAction::Invoke {
+                command: layer_ui::CommandId::Clone,
+            })
+            .unwrap();
+        let [wx, wy, ww, wh] = session.state().camera.work_area;
+        let disc = [wx + ww * 0.5, wy + wh * 0.5];
+        let _ = session
+            .input(UiInput::Pointer {
+                id: 1,
+                phase: ContactPhase::Down,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: disc,
+                time_ns: 1_000_000,
+            })
+            .unwrap();
+        let show_bar = session
+            .input(UiInput::Pointer {
+                id: 1,
+                phase: ContactPhase::Up,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: disc,
+                time_ns: 2_000_000,
+            })
+            .unwrap();
+        assert_ne!(show_bar.change.regions & layer_ui::regions::CANVAS_BAR, 0);
+        assert!(session.state().canvas_bar.is_some());
+        assert_eq!(
+            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, false, false, false, false),
+            SnapshotDelivery::SendNow
+        );
+        assert_eq!(
+            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, false, false, true, false),
+            SnapshotDelivery::Defer
+        );
+
+        let down = session
+            .input(UiInput::Pointer {
+                id: 1,
+                phase: ContactPhase::Down,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [wx + 40.0, wy + 40.0],
+                time_ns: 3_000_000,
+            })
+            .unwrap();
+        assert!(down.paint);
+        assert_eq!(down.change.regions, layer_ui::regions::CANVAS_BAR_GEOMETRY);
+        assert_eq!(
+            classify_snapshot_delivery(down.change.regions, false, false, false, false),
+            SnapshotDelivery::Skip
+        );
+        assert_eq!(
+            classify_snapshot_delivery(down.change.regions, false, false, true, false),
+            SnapshotDelivery::Skip
+        );
+
+        let up = session
+            .input(UiInput::Pointer {
+                id: 1,
+                phase: ContactPhase::Up,
+                kind: PointerKind::Pen,
+                button: PointerButton::Primary,
+                position: [wx + 120.0, wy + 40.0],
+                time_ns: 4_000_000,
+            })
+            .unwrap();
+        assert!(up.paint);
+        assert_eq!(up.change.regions, layer_ui::regions::CANVAS_BAR_GEOMETRY);
+        assert_eq!(
+            classify_snapshot_delivery(up.change.regions, false, false, false, false),
+            SnapshotDelivery::Skip
+        );
     }
 }

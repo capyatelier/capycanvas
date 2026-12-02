@@ -1260,3 +1260,44 @@ fn column_drawer_pull_and_workspace_switch_journey() {
     headless.close();
     let _ = std::fs::remove_dir_all(&workspaces_dir);
 }
+
+#[test]
+fn auto_select_drives_background_region_cache_frames_while_idle() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]))
+        .expect("launch headless app");
+    headless
+        .wait_ready(Duration::from_secs(30))
+        .expect("initial headless readiness");
+
+    let doc = layer_ui::new_drawing(
+        2048,
+        1024,
+        &layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+    )
+    .expect("new 2048x1024 drawing");
+    headless.app().open_project(doc).expect("open 2048x1024 project");
+    let _ = headless.wait_idle(Duration::from_secs(15)).expect("idle after open");
+    std::thread::sleep(Duration::from_millis(250));
+    let before = headless.wait_idle(Duration::from_secs(10)).expect("settled before AutoSelect");
+
+    headless
+        .app()
+        .dispatch(UiAction::Invoke {
+            command: CommandId::AutoSelect,
+        })
+        .expect("dispatch AutoSelect");
+
+    let saw_prewarm = wait_until(Duration::from_secs(8), || {
+        headless
+            .app()
+            .query_owner()
+            .is_ok_and(|q| q.frames_rendered >= before.frames_rendered + 3)
+    });
+    let after = headless.wait_idle(Duration::from_secs(10)).expect("idle after AutoSelect");
+    headless.close();
+    assert!(
+        saw_prewarm,
+        "owner did not drive idle background region-cache prewarm frames: before={} after={}",
+        before.frames_rendered, after.frames_rendered
+    );
+}

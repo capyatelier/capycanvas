@@ -47,6 +47,17 @@ pub struct PublishedBackdrop {
     pub revision: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceProbeInfo {
+    pub backend: String,
+    pub adapter: String,
+    pub format: String,
+    pub present_mode: String,
+    pub buffer_extent: [u32; 2],
+    pub maximum_frame_latency: u32,
+    pub swap_chain_addresses: Vec<String>,
+}
+
 fn wake_canvas(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
     status.woken();
     if status.accepting.load(Ordering::Acquire) { wake.wake_canvas(); }
@@ -821,6 +832,8 @@ pub struct RenderWorker {
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
+    latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
     transition: Option<CanvasTransition>,
     retirement: Option<crate::retirement::Retirement>,
     overlays: Arc<Overlays>,
@@ -921,6 +934,10 @@ pub struct RenderWorker {
 impl RenderWorker {
     pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
     pub fn backdrop_handle(&self) -> Arc<std::sync::Mutex<Option<PublishedBackdrop>>> { self.backdrop.clone() }
+    pub fn surface_probe_info(&self) -> Option<SurfaceProbeInfo> { self.probe_info.lock().ok()?.clone() }
+    pub fn set_latency_trace(&self, trace: Option<Arc<crate::latency_trace::LatencyTrace>>) {
+        self.latency_trace.set(trace);
+    }
     fn chrome_presentation(&self) -> ChromePresentation {
         ChromePresentation {revision:self.chrome,hold:self.chrome_hold,surround:self.surround,
             backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
@@ -1051,6 +1068,8 @@ impl RenderWorker {
         let worker_chrome = renderer.presented_chrome.clone();
         let finished_chrome = renderer.presented_chrome.clone();
         let worker_backdrop = renderer.backdrop.clone();
+        let worker_probe_info = renderer.probe_info.clone();
+        let worker_latency_trace = renderer.latency_trace.clone();
         if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
         let preparation = Arc::new(PreparationSignal { commands:renderer.commands.clone(),queued:AtomicBool::new(false) });
         #[cfg(any(test, feature = "test-support"))]
@@ -1067,6 +1086,8 @@ impl RenderWorker {
                         }
                     }
                     let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
+                    worker.probe_info = worker_probe_info;
+                    worker.latency_trace = worker_latency_trace;
                     worker.transition = transition;
                     let signal = preparation.clone();
                     let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
@@ -1118,6 +1139,8 @@ impl RenderWorker {
             parent: None,
             wake,
             backdrop: Arc::default(),
+            probe_info: Arc::default(),
+            latency_trace: Arc::default(),
             transition: None,
             retirement: None,
             overlays: Arc::default(),
@@ -2016,6 +2039,8 @@ struct Worker {
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
+    latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
     backdrop_revision: u64,
     picker: Option<layer_render::ColorPickerOverlay>,
     cursor: Vec<CursorSegment>,
@@ -2092,7 +2117,7 @@ impl Worker {
         chrome_requests: &mpsc::Receiver<ChromeUpdate>,
         reply: &mpsc::Sender<Reply>,
         worker_telemetry: &std::sync::Mutex<layer_render::RendererTelemetry>,
-        count: &AtomicUsize,
+        count: &Arc<AtomicUsize>,
         report: &FrameReport,
         #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
     ) -> Result<(), String> {
@@ -2838,6 +2863,7 @@ impl Worker {
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
+        clock.set_immediate(config.present_mode == wgpu::PresentMode::Immediate);
         Ok(Self {
             clock,
             transition: None,
@@ -2862,6 +2888,8 @@ impl Worker {
             geometry_changed: false,
             wake,
             backdrop,
+            probe_info: Arc::default(),
+            latency_trace: Arc::default(),
             backdrop_revision: 0,
             picker: None,
             cursor: Vec::new(),
@@ -2950,8 +2978,34 @@ impl Worker {
         update_pending_work(report, pending, &self.wake, &self.presented_chrome);
         demand
     }
-    fn release_frames(&self, count: &AtomicUsize, admitted: usize) {
-        if count.fetch_sub(admitted, Ordering::AcqRel) >= self.platform.frames_in_flight { wake_canvas(&self.wake, &self.presented_chrome); }
+    fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {
+        let frames_in_flight = self.platform.frames_in_flight;
+        if self.platform.release_after_gpu {
+            if admitted > 1 {
+                count.fetch_sub(admitted - 1, Ordering::AcqRel);
+            }
+            if admitted > 0 {
+                let count = Arc::clone(count);
+                let wake = Arc::clone(&self.wake);
+                let presented_chrome = Arc::clone(&self.presented_chrome);
+                let preparation = self.preparation.clone();
+                self.renderer.on_gpu_done(move || {
+                    let previous = count.fetch_sub(1, Ordering::AcqRel);
+                    if previous >= frames_in_flight {
+                        wake_canvas(&wake, &presented_chrome);
+                    }
+                    if previous == 1
+                        && let Some(prep) = &preparation
+                    {
+                        prep.notify();
+                    }
+                });
+            }
+        } else {
+            if count.fetch_sub(admitted, Ordering::AcqRel) >= frames_in_flight {
+                wake_canvas(&self.wake, &self.presented_chrome);
+            }
+        }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
         reply.send(Reply::DisplayHeadroom(self.display_headroom, self.hdr_encoding)).map_err(error)?;
@@ -3167,9 +3221,11 @@ impl Worker {
         Ok(true)
     }
     fn configure_surface(&mut self) {
-        match &mut self.surface {
+        let swap_chain_addresses = match &mut self.surface {
             WorkerSurface::Surface(surface) => {
                 surface.configure(self.renderer.device(), &self.config);
+                self.child.on_surface_configured();
+                (self.platform.swap_chain_addresses)(surface)
             }
             WorkerSurface::Offscreen { format, texture } => {
                 *texture = Some(self.renderer.device().create_texture(
@@ -3188,8 +3244,23 @@ impl Worker {
                         view_formats: &[],
                     },
                 ));
+                Vec::new()
             }
+        };
+        let adapter_info = self.renderer.adapter().get_info();
+        if let Ok(mut slot) = self.probe_info.lock() {
+            *slot = Some(SurfaceProbeInfo {
+                backend: format!("{:?}", adapter_info.backend),
+                adapter: adapter_info.name,
+                format: format!("{:?}", self.config.format),
+                present_mode: format!("{:?}", self.config.present_mode),
+                buffer_extent: [self.config.width, self.config.height],
+                maximum_frame_latency: self.config.desired_maximum_frame_latency,
+                swap_chain_addresses,
+            });
         }
+        self.clock
+            .set_immediate(self.config.present_mode == wgpu::PresentMode::Immediate);
         self.surface_configured = true;
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }
@@ -3353,9 +3424,11 @@ impl Worker {
         match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 self.renderer.queue().present(surface_texture);
+                self.latency_trace.record_present((self.platform.monotonic_ns)());
             }
             AcquiredCanvasTarget::Offscreen(_) => {
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
+                self.latency_trace.record_present((self.platform.monotonic_ns)());
             }
         }
         if (launch_commit || self.chrome.needs_parent_commit(moved))
@@ -3455,7 +3528,7 @@ pub mod test_worker {
         pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
         pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
         pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
-            self.0.run(&commands.0, &mpsc::channel().1, &reply.0, &Default::default(), &AtomicUsize::new(0), &Default::default(), Arc::default())
+            self.0.run(&commands.0, &mpsc::channel().1, &reply.0, &Default::default(), &Arc::new(AtomicUsize::new(0)), &Default::default(), Arc::default())
         }
     }
 }

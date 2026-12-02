@@ -41,6 +41,13 @@ pub fn plan_canvas_deadline(
     not_before: u64,
 ) -> CanvasDeadlinePlan {
     let period = clock.period();
+    if clock.immediate() {
+        return CanvasDeadlinePlan {
+            period,
+            deadline: now.max(not_before),
+            stroke_lead: None,
+        };
+    }
     let stroke_lead = (!navigation && stroke_pacing).then(|| clock.stroke_lead(period));
     let deadline = if navigation {
         clock.navigation_start(navigation_input, now)
@@ -64,6 +71,9 @@ pub fn canvas_deadline_aligned(
     stroke_pacing: bool,
     last_stroke_lead: Option<u64>,
 ) -> bool {
+    if clock.immediate() {
+        return false;
+    }
     if navigating {
         clock.navigation_aligned(next_deadline, period)
     } else if stroke_pacing {
@@ -84,11 +94,34 @@ pub fn should_expedite_pen_down(
     pen_down_arrived && !was_active_stroke && deadline_ns > now_ns.saturating_add(period_ns / 4)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StrokeTarget {
     pub presentation_ns: u64,
     pub period_ns: u64,
     pub lead_ns: u64,
+}
+
+impl StrokeTarget {
+    pub fn for_frame(
+        clock: &FrameClock,
+        now_ns: u64,
+        presentation_ns: u64,
+        paced: bool,
+        stroke_pacing: bool,
+    ) -> Option<Self> {
+        if clock.immediate() || !paced || !stroke_pacing {
+            return None;
+        }
+        let period_ns = clock.period();
+        let lead_ns = clock.stroke_lead(period_ns);
+        (presentation_ns.saturating_sub(now_ns).abs_diff(lead_ns) <= period_ns / 8).then_some(
+            Self {
+                presentation_ns,
+                period_ns,
+                lead_ns,
+            },
+        )
+    }
 }
 
 #[derive(Default)]
@@ -393,5 +426,60 @@ mod tests {
         let nav = plan_canvas_deadline(&clock, phase, true, phase, false, 0, 0);
         assert_eq!(nav.stroke_lead, None);
         assert!(canvas_deadline_aligned(&clock, nav.deadline, period, true, false, None));
+    }
+
+    #[test]
+    fn immediate_clock_plans_now_respects_not_before_and_omits_stroke_target() {
+        let clock = FrameClock::default();
+        let period = 8_000_000;
+        let phase = 10_000_000_000;
+        clock.observe(phase, period);
+
+        let vsync_now = phase - period * 3 / 4;
+        assert_eq!(
+            StrokeTarget::for_frame(&clock, vsync_now, phase, true, true),
+            Some(StrokeTarget {
+                presentation_ns: phase,
+                period_ns: period,
+                lead_ns: period * 3 / 4,
+            })
+        );
+        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, false, true), None);
+        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, true, false), None);
+
+        clock.set_immediate(true);
+        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, true, true), None);
+        assert_eq!(
+            StrokeTarget::for_frame(&clock, phase, clock.presentation(phase), true, true),
+            None
+        );
+
+        let now = phase + 1_000_000;
+        assert_eq!(
+            plan_canvas_deadline(&clock, now, false, 0, true, now + period, 0),
+            CanvasDeadlinePlan {
+                period,
+                deadline: now,
+                stroke_lead: None,
+            }
+        );
+        assert_eq!(
+            plan_canvas_deadline(&clock, now, true, phase, false, now + period, 0),
+            CanvasDeadlinePlan {
+                period,
+                deadline: now,
+                stroke_lead: None,
+            }
+        );
+        assert_eq!(
+            plan_canvas_deadline(&clock, now, false, 0, true, now + period, now + period),
+            CanvasDeadlinePlan {
+                period,
+                deadline: now + period,
+                stroke_lead: None,
+            }
+        );
+        assert!(!canvas_deadline_aligned(&clock, phase, period, false, true, None));
+        assert!(!canvas_deadline_aligned(&clock, phase, period, true, false, None));
     }
 }

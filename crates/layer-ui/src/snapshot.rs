@@ -6,7 +6,7 @@ use crate::{
     LayerState, LayersView, Localizer, NewDrawingDialogView, Notice, PhoneState, Platform,
     PreferencesState, PressureCalibrationView, ScreenState, Settings, Theme, ThemePalette,
     TiltCalibrationView, ToolOption, ToolPanels, ToolSetView, ToolSetting, ToolSettingAction,
-    UiChange, UiSession, UiState, WorkspaceState, WorkspaceUpdate, regions,
+    UiChange, UiSession, UiState, WorkspaceChoice, WorkspaceState, WorkspaceUpdate, regions,
 };
 use std::sync::Arc;
 
@@ -16,6 +16,8 @@ pub struct LayoutSnapshot {
     pub phone: PhoneState,
     pub workspace_ready: bool,
     pub fullscreen: bool,
+    pub workspace_id: Option<String>,
+    pub workspace_switcher: Vec<WorkspaceChoice>,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +146,8 @@ impl UiSnapshot {
                 phone: state.phone.clone(),
                 workspace_ready: state.workspace_ready,
                 fullscreen: state.fullscreen,
+                workspace_id: None,
+                workspace_switcher: Vec::new(),
             }),
             brush: Arc::new(BrushSnapshot {
                 brush: state.brush.clone(),
@@ -261,6 +265,8 @@ impl UiSnapshot {
                     phone: state.phone.clone(),
                     workspace_ready: state.workspace_ready,
                     fullscreen: state.fullscreen,
+                    workspace_id: self.layout.workspace_id.clone(),
+                    workspace_switcher: self.layout.workspace_switcher.clone(),
                 })
             } else {
                 Arc::clone(&self.layout)
@@ -399,6 +405,19 @@ impl UiSnapshot {
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         let mask = change.regions;
+        let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());
+        let next_ws_switcher = session
+            .managed_workspace
+            .as_ref()
+            .map(|w| w.switcher.as_slice())
+            .unwrap_or(&[]);
+        if next.layout.workspace_id.as_deref() != next_ws_id
+            || next.layout.workspace_switcher.as_slice() != next_ws_switcher
+        {
+            let layout = Arc::make_mut(&mut next.layout);
+            layout.workspace_id = next_ws_id.map(str::to_owned);
+            layout.workspace_switcher = next_ws_switcher.to_vec();
+        }
         let drag_active = self.workspace_update.drag.is_some();
         if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::CANVAS_BAR | regions::CANVAS_BAR_GEOMETRY)) != 0
             || drag_active
@@ -820,6 +839,83 @@ mod tests {
         assert!(
             total_us < 2000.0,
             "1000-layer SetLayerOpacity + publish_delta took {total_us:.1} us (>= 2000 us budget)"
+        );
+    }
+
+    #[test]
+    fn publish_session_reuses_layout_arc_when_managed_workspace_is_unchanged() {
+        use crate::{ManagedWorkspace, WorkspaceChoice};
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Windows,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let switcher = vec![
+            WorkspaceChoice {
+                id: "builtin:workspace:default".into(),
+                name: "Default".into(),
+            },
+            WorkspaceChoice {
+                id: "builtin:workspace:photographer".into(),
+                name: "Photo".into(),
+            },
+        ];
+        session.managed_workspace = Some(ManagedWorkspace {
+            id: "builtin:workspace:default".into(),
+            name: "Default".into(),
+            baseline: session.state().workspace.layout.clone(),
+            choices: switcher.clone(),
+            switcher: switcher.clone(),
+        });
+        let initial = UiSnapshot::from_state(
+            session.state(),
+            UiChange {
+                revision: session.state().revision,
+                regions: regions::ALL,
+                ..Default::default()
+            },
+            0,
+        );
+        let revision = session.state().revision;
+        let published = initial.publish_session(
+            &mut session,
+            UiChange {
+                revision,
+                regions: 0,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_eq!(published.layout.workspace_id.as_deref(), Some("builtin:workspace:default"));
+        assert_eq!(published.layout.workspace_switcher, switcher);
+
+        let unchanged = published.publish_session(
+            &mut session,
+            UiChange {
+                revision,
+                regions: 0,
+                ..Default::default()
+            },
+            2,
+        );
+        assert!(Arc::ptr_eq(&published.layout, &unchanged.layout));
+
+        session.managed_workspace.as_mut().unwrap().id = "builtin:workspace:photographer".into();
+        let switched = unchanged.publish_session(
+            &mut session,
+            UiChange {
+                revision,
+                regions: 0,
+                ..Default::default()
+            },
+            3,
+        );
+        assert!(!Arc::ptr_eq(&unchanged.layout, &switched.layout));
+        assert_eq!(
+            switched.layout.workspace_id.as_deref(),
+            Some("builtin:workspace:photographer")
         );
     }
 }

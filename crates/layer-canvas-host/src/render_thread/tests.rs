@@ -1770,10 +1770,14 @@ struct QuietWorker {
 
 impl QuietWorker {
     fn start(extent: [u32; 2], prepare_regions: bool) -> Self {
-        Self::start_with_viewport(extent, extent, prepare_regions)
+        Self::start_with_viewport(extent, extent, prepare_regions, CanvasPlatform::test())
     }
 
-    fn start_with_viewport(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool) -> Self {
+    fn start_with_platform(extent: [u32; 2], prepare_regions: bool, platform: CanvasPlatform) -> Self {
+        Self::start_with_viewport(extent, extent, prepare_regions, platform)
+    }
+
+    fn start_with_viewport(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform) -> Self {
         struct QuietSurface {
             presented: mpsc::Sender<()>,
             pause_before_sleep: Arc<AtomicUsize>,
@@ -1859,7 +1863,7 @@ impl QuietWorker {
         let (woke_tx, woke_rx) = mpsc::channel();
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let mut worker = RenderWorker::new_with_host(
-            CanvasPlatform::test(),
+            platform,
             QuietParent(presented_tx, pause_before_sleep.clone()),
             None,
             Arc::new(SignalWake(woke_tx)),
@@ -2128,6 +2132,80 @@ fn update_pending_work_wakes_host_when_work_settles_to_idle() {
 }
 
 #[test]
+fn worker_drives_background_region_cache_when_idle_without_polling() {
+    for (frames_in_flight, release_after_gpu) in [(2, false), (1, true)] {
+        let mut platform = CanvasPlatform::test();
+        platform.frames_in_flight = frames_in_flight;
+        platform.release_after_gpu = release_after_gpu;
+        let mut harness = QuietWorker::start_with_platform([2048, 1024], false, platform);
+        harness.worker.shader_idle(true, true);
+        let source = layer_render::RegionSource::Scene {
+            snapshot: harness.document.snapshot(),
+            scope: layer_core::SceneScope::Raw(harness.target),
+        };
+        let refinement = layer_render::RegionRefinement {
+            close_gaps: true,
+            edges: layer_render::RegionEdges::LineMiddle,
+            smooth_edges: false,
+        };
+        harness.worker.prepare_regions(Some(&layer_render::RegionPreparation {
+            source: source.clone(),
+            reference_count: None,
+            paper: None,
+            tolerance: 0.,
+            refinement,
+            enclosed: false,
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut submitted = 0usize;
+        let mut saw_compile_wait = false;
+        let mut resumed_after_compile = false;
+        let mut settled_at = None;
+        while std::time::Instant::now() < deadline {
+            let _ = harness.worker.ready().unwrap();
+            let demand = harness.worker.next_frame();
+            if demand == FrameDemand::Work && harness.worker.can_submit() {
+                if saw_compile_wait {
+                    resumed_after_compile = true;
+                }
+                harness.submit_doc(&[], false);
+                submitted += 1;
+                settled_at = None;
+                continue;
+            }
+            if demand == FrameDemand::Wait && harness.worker.in_flight.load(Ordering::Acquire) == 0 {
+                if submitted > 0 && !saw_compile_wait {
+                    saw_compile_wait = true;
+                }
+                if resumed_after_compile {
+                    let quiet_since = *settled_at.get_or_insert_with(std::time::Instant::now);
+                    if quiet_since.elapsed() >= Duration::from_millis(400) {
+                        break;
+                    }
+                }
+            }
+            let wait = if settled_at.is_some() {
+                Duration::from_millis(400)
+            } else {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            };
+            if harness.woke_rx.recv_timeout(wait).is_ok() {
+                while harness.woke_rx.try_recv().is_ok() {}
+            } else if settled_at.is_some() {
+                break;
+            }
+        }
+        let final_demand = harness.worker.next_frame();
+        harness.stop();
+        assert!(
+            submitted >= 3,
+            "frames_in_flight={frames_in_flight} release_after_gpu={release_after_gpu}: expected >=3 idle prewarm frames, got submitted={submitted} saw_compile_wait={saw_compile_wait} resumed={resumed_after_compile} final_demand={final_demand:?}"
+        );
+        assert_eq!(final_demand, FrameDemand::Wait);
+    }
+}
+
+#[test]
 fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() {
     let mut harness = QuietWorker::start([64, 64], false);
     let make_request = |request_id: u64, position: [u32; 2]| {
@@ -2179,7 +2257,7 @@ fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() 
 
 #[test]
 fn cold_photo_thumbnail_does_not_demand_host_frames() {
-    let mut harness = QuietWorker::start_with_viewport([4096, 2048], [256, 256], false);
+    let mut harness = QuietWorker::start_with_viewport([4096, 2048], [256, 256], false, CanvasPlatform::test());
     let settle_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut quiet_since = None;
     while std::time::Instant::now() < settle_deadline {
@@ -2238,7 +2316,7 @@ fn cold_photo_thumbnail_does_not_demand_host_frames() {
 
 #[test]
 fn worker_drains_cold_display_decode_and_wakes_host_frame() {
-    let mut harness = QuietWorker::start_with_viewport([2048, 1024], [256, 256], false);
+    let mut harness = QuietWorker::start_with_viewport([2048, 1024], [256, 256], false, CanvasPlatform::test());
     harness.view.document_to_surface = [1., 0., 0., 1., -1536., -512.];
     harness.submit_doc(&[], false);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

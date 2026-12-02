@@ -1,20 +1,33 @@
 use layer_core::{EffectValue, GradientDefinition};
-use layer_ui::{EffectAction, LayerAction, Panel, PanelScrollMeasurement, PropertyKind, UiAction};
+use layer_ui::{
+    ContactPhase, CurveEditorAction, CurveEditorTarget, EffectAction, LayerAction, Panel,
+    PanelScrollMeasurement, PropertyKind, UiAction,
+};
 use ctk_scene::{Radii, Rect, TextAlign};
-use ctk::{ScrollView, SliderGroup, SliderId, paint_toggle_switch};
+use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, SliderId, paint_toggle_switch};
 
+use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{
     PanelContentContext, paint_gradient_bar_def, paint_menu_button_row, paint_numeric_slider,
     scroll_keys,
 };
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelMeasureContext, PanelView, srgb_from_rgb_color,
+    AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView,
+    handle_scroll_view_pointer, handle_slider_group_pointer, srgb_from_rgb_color,
 };
+
+struct CurveDrag {
+    layer_id: u64,
+    key: String,
+    epoch: u64,
+    rect: Rect,
+}
 
 pub struct PropertiesPanel {
     sliders: AppSliderGroup,
     scroll: ScrollView<AppMsg>,
+    curve_drag: Option<CurveDrag>,
 }
 
 impl PropertiesPanel {
@@ -24,6 +37,7 @@ impl PropertiesPanel {
                 matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. })
             }),
             scroll: ScrollView::new(scroll_keys::PROPERTIES),
+            curve_drag: None,
         }
     }
 }
@@ -77,8 +91,100 @@ impl PanelView for PropertiesPanel {
         )
     }
 
+    fn has_extra_interaction(&self) -> bool {
+        self.curve_drag.is_some()
+    }
+
     fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_properties_panel(ctx, body);
+    }
+
+    fn handle_pointer(
+        &mut self,
+        event: &PointerEvent,
+        hit: Option<&HitTarget>,
+        ctx: &mut PanelEventCtx<'_>,
+    ) -> EventResponse<AppMsg> {
+        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, ctx) {
+            return resp;
+        }
+        match event.phase {
+            PointerPhase::Down => {
+                if let Some(HitTarget::CurvePlot {
+                    layer_id,
+                    key,
+                    epoch,
+                    rect,
+                    ..
+                }) = hit
+                {
+                    let point = [event.pos[0] - rect.x, event.pos[1] - rect.y];
+                    let extent = [rect.width.max(1.0), rect.height.max(1.0)];
+                    self.curve_drag = Some(CurveDrag {
+                        layer_id: *layer_id,
+                        key: key.clone(),
+                        epoch: *epoch,
+                        rect: *rect,
+                    });
+                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
+                        target: CurveEditorTarget::Effect {
+                            layer: *layer_id,
+                            key: key.clone(),
+                        },
+                        action: CurveEditorAction::Contact {
+                            epoch: *epoch,
+                            phase: ContactPhase::Down,
+                            point,
+                            extent,
+                        },
+                    }))
+                    .with_capture();
+                }
+            }
+            PointerPhase::Move => {
+                if let Some(drag) = self.curve_drag.as_ref() {
+                    let point = [event.pos[0] - drag.rect.x, event.pos[1] - drag.rect.y];
+                    let extent = [drag.rect.width.max(1.0), drag.rect.height.max(1.0)];
+                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
+                        target: CurveEditorTarget::Effect {
+                            layer: drag.layer_id,
+                            key: drag.key.clone(),
+                        },
+                        action: CurveEditorAction::Contact {
+                            epoch: drag.epoch,
+                            phase: ContactPhase::Move,
+                            point,
+                            extent,
+                        },
+                    }));
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel => {
+                if let Some(drag) = self.curve_drag.take() {
+                    let point = [event.pos[0] - drag.rect.x, event.pos[1] - drag.rect.y];
+                    let extent = [drag.rect.width.max(1.0), drag.rect.height.max(1.0)];
+                    let phase = if event.phase == PointerPhase::Cancel {
+                        ContactPhase::Cancel
+                    } else {
+                        ContactPhase::Up
+                    };
+                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
+                        target: CurveEditorTarget::Effect {
+                            layer: drag.layer_id,
+                            key: drag.key,
+                        },
+                        action: CurveEditorAction::Contact {
+                            epoch: drag.epoch,
+                            phase,
+                            point,
+                            extent,
+                        },
+                    }));
+                }
+            }
+            PointerPhase::Leave => {}
+        }
+        handle_scroll_view_pointer(&mut self.scroll, event, hit, ctx)
     }
 }
 
@@ -277,6 +383,30 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                     ctx.circle(Rect::new(px - 2.0, py - 2.0, 4.0, 4.0), ctx.colors.accent, [0.0; 4], 0.0, scroll_tx, scroll_clip);
                 }
                 ctx.record(ElementKind::CustomDrawing, plot_r, None);
+                if ctx.interactive && !control.disabled && layer_id != 0 {
+                    let sy = plot_r.y - scroll_y;
+                    if sy + plot_r.height > viewport.y && sy < viewport.max_y() {
+                        let world_r = Rect::new(
+                            plot_r.x + ctx.translation[0],
+                            sy + ctx.translation[1],
+                            plot_r.width,
+                            plot_r.height,
+                        );
+                        let epoch = control.curve.as_ref().map_or(0, |c| c.epoch);
+                        ctx.hits.push(
+                            world_r,
+                            true,
+                            Some(scroll_id),
+                            HitTarget::CurvePlot {
+                                layer_id,
+                                key: control.key.clone(),
+                                label: control.label.clone(),
+                                epoch,
+                                rect: world_r,
+                            },
+                        );
+                    }
+                }
                 let lr = Rect::new(viewport.x, plot_r.max_y() + theme.gap_sm, inner_w, theme.line_height_lg);
                 ctx.label(control.label.as_str(), lr, theme.font_caption, ctx.colors.secondary_text, scroll_tx, scroll_clip);
                 ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));

@@ -51,6 +51,7 @@ pub trait CanvasSurface: Send + 'static {
         None
     }
     fn on_offscreen_present(&mut self, _extent: [u32; 2]) {}
+    fn on_surface_configured(&mut self) {}
     fn compositor_gpu(&mut self) -> Result<Option<String>, String>;
     fn target(&self) -> wgpu::SurfaceTargetUnsafe;
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String>;

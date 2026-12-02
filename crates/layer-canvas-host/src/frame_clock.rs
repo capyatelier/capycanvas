@@ -11,6 +11,7 @@ pub struct FrameClock {
     stroke_feedback_ns: AtomicU64,
     draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
+    immediate: AtomicBool,
 }
 #[cfg(test)]
 impl Default for FrameClock {
@@ -29,10 +30,17 @@ impl FrameClock {
             stroke_feedback_ns: Default::default(),
             draw_work_ns: Default::default(),
             dedicated_owner: Default::default(),
+            immediate: Default::default(),
         }
     }
     pub fn set_dedicated_owner(&self, dedicated: bool) {
         self.dedicated_owner.store(dedicated, Ordering::Relaxed);
+    }
+    pub fn set_immediate(&self, immediate: bool) {
+        self.immediate.store(immediate, Ordering::Release);
+    }
+    pub fn immediate(&self) -> bool {
+        self.immediate.load(Ordering::Acquire)
     }
     pub fn presented_fps(&self, now_ns: u64) -> Option<f32> {
         self.presentations.fps(now_ns)
@@ -175,7 +183,11 @@ impl FrameClock {
         })
     }
     pub fn presentation(&self, now: u64) -> u64 {
-        self.next_presentation(now).unwrap_or_else(|| now + self.period())
+        if self.immediate() {
+            now
+        } else {
+            self.next_presentation(now).unwrap_or_else(|| now + self.period())
+        }
     }
 }
 
@@ -302,5 +314,22 @@ mod clock_tests {
         let light = clock.deadline_for(phase, true).unwrap();
         assert_eq!((light + period * 11 / 16 - phase) % period, 0);
         assert!(clock.aligned_for(light, period, true));
+    }
+    #[test]
+    fn immediate_clock_presents_now_and_restores_vsync_when_cleared() {
+        let clock = FrameClock::default();
+        assert!(!clock.immediate());
+        clock.set_immediate(true);
+        assert!(clock.immediate());
+        assert_eq!(clock.presentation(50_000_000), 50_000_000);
+
+        let period = 8_000_000;
+        let phase = 100_000_000;
+        clock.observe(phase, period);
+        assert_eq!(clock.presentation(phase + 2_000_000), phase + 2_000_000);
+
+        clock.set_immediate(false);
+        assert!(!clock.immediate());
+        assert_eq!(clock.presentation(phase + 2_000_000), phase + period);
     }
 }

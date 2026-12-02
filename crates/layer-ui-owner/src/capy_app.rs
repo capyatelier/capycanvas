@@ -27,12 +27,13 @@ use layer_ui::{
     CloseDecision, ContactPhase, DocumentLocation, Localizer, PenDeviceInfo, PointerButton,
     UiAction, UiLanguage, UiSnapshot,
 };
-use layer_ui_app::a11y::ROOT_NODE_ID;
+use layer_ui_app::a11y::{DRAWING_CANVAS_NODE_ID, ROOT_NODE_ID};
 use layer_ui_app::{
     BRUSH_STAMP_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE,
     PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, UiEventOutcome, WorkspaceHost,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 pub const BRUSH_STAMP_NAMESPACE: u32 = 1;
@@ -96,10 +97,31 @@ pub enum CapyAction {
     RespondWorkspaceCloseRecovery {
         discard: bool,
     },
+    Key {
+        key: KeyPress,
+        input_ns: u64,
+    },
+    SelectDrawingTab(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaunchProbeInfo {
+    pub process_id: u32,
+    pub ready_qpc_ns: u64,
+    pub viewport: [f32; 2],
+    pub density: f32,
+    pub backend: String,
+    pub adapter: String,
+    pub format: String,
+    pub present_mode: String,
+    pub buffer_extent: [u32; 2],
+    pub maximum_frame_latency: u32,
+    pub swap_chain_addresses: Vec<String>,
 }
 
 pub enum CapyUiEvent {
     WorkspaceCloseRecovery(bool),
+    FocusCanvas,
     #[cfg(any(test, feature = "test-support"))]
     QueryInventory(mpsc::Sender<layer_ui_app::WorkspaceInventory>),
     #[cfg(any(test, feature = "test-support"))]
@@ -113,8 +135,19 @@ struct ThumbnailRequestBatch(Vec<(u64, u64, bool)>);
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
+    fn platform(&self) -> layer_ui::Platform {
+        layer_ui::Platform::Gtk
+    }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspaces_dir(&self) -> Option<PathBuf>;
+    fn load_saved_settings(&self) -> Option<String> {
+        None
+    }
+    fn wants_launch_probe(&self) -> bool {
+        false
+    }
+    fn on_launch_probe(&self, _probe: LaunchProbeInfo) {}
+    fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
     fn import_photo(
         &self,
         path: &Path,
@@ -258,6 +291,12 @@ impl ActionSink<CapyAction> for CapyActionSink {
                 self.owner
                     .send(OwnerMsg::RespondWorkspaceCloseRecovery { discard });
             }
+            CapyAction::Key { key, input_ns } => {
+                self.owner.send(OwnerMsg::Key { key, input_ns });
+            }
+            CapyAction::SelectDrawingTab(id) => {
+                self.owner.send(OwnerMsg::SelectDrawingTab(id));
+            }
         }
     }
 
@@ -343,6 +382,106 @@ pub fn headless_pen_device_info(desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo
             desc.name.clone()
         },
         native_to_surface: TiltAxes::default(),
+    })
+}
+
+pub fn win32_pen_device_info(desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
+    let name = if desc.name.is_empty() {
+        "Windows Pen"
+    } else {
+        desc.name.as_str()
+    };
+    let identity = serde_json::json!([
+        desc.vendor_hex.as_deref(),
+        desc.product_hex.as_deref(),
+        name,
+        desc.hardware_serial,
+        desc.hardware_id_wacom
+    ]);
+    Arc::new(PenDeviceInfo {
+        id: desc.device_id,
+        key: format!("win32:{identity}"),
+        label: name.to_owned(),
+        native_to_surface: TiltAxes::default(),
+    })
+}
+
+pub(crate) fn key_modifiers_for_platform(
+    modifiers: ctk::KeyModifiers,
+    platform: layer_ui::Platform,
+) -> layer_ui::Modifiers {
+    layer_ui::Modifiers {
+        command: if platform.apple() {
+            modifiers.logo
+        } else {
+            modifiers.ctrl
+        },
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+    }
+}
+
+pub(crate) fn key_press_to_ui_input(
+    key: &KeyPress,
+    pressed: bool,
+    modifiers: layer_ui::Modifiers,
+) -> Option<layer_ui::UiInput> {
+    if (0xffe1..=0xffee).contains(&key.keysym) {
+        return None;
+    }
+    let (name, latin) = match key.keysym {
+        0xff08 => ("backspace".to_owned(), None),
+        0xff09 | 0xfe20 => ("tab".to_owned(), None),
+        0xff0d | 0xff8d => ("enter".to_owned(), None),
+        0xff1b => ("escape".to_owned(), None),
+        0xff50 => ("home".to_owned(), None),
+        0xff51 => ("arrowleft".to_owned(), None),
+        0xff52 => ("arrowup".to_owned(), None),
+        0xff53 => ("arrowright".to_owned(), None),
+        0xff54 => ("arrowdown".to_owned(), None),
+        0xff55 => ("pageup".to_owned(), None),
+        0xff56 => ("pagedown".to_owned(), None),
+        0xff57 => ("end".to_owned(), None),
+        0xff63 => ("insert".to_owned(), None),
+        0xffff => ("delete".to_owned(), None),
+        0xffbe..=0xffc9 => (format!("f{}", key.keysym - 0xffbe + 1), None),
+        0xffab => ("+".to_owned(), None),
+        0xffad => ("-".to_owned(), None),
+        0xffb0..=0xffb9 => (((b'0' + (key.keysym - 0xffb0) as u8) as char).to_string(), None),
+        0x0020..=0x007e => {
+            let ascii = (key.keysym as u8 as char).to_string();
+            if !key.utf8.is_empty()
+                && !key.modifiers.ctrl
+                && !key.modifiers.alt
+                && !key.modifiers.logo
+            {
+                (key.utf8.clone(), Some(ascii))
+            } else {
+                (ascii, None)
+            }
+        }
+        0x0100_0000..=0x0110_ffff => {
+            let ch = char::from_u32(key.keysym - 0x0100_0000).filter(|c| !c.is_control())?;
+            (ch.to_string(), None)
+        }
+        _ => {
+            let ch = key
+                .utf8
+                .chars()
+                .next()
+                .filter(|c| !c.is_control())
+                .or_else(|| char::from_u32(key.keysym).filter(|c| !c.is_control()))?;
+            (ch.to_string(), None)
+        }
+    };
+    Some(layer_ui::UiInput::Key {
+        key: name,
+        latin,
+        pressed,
+        repeat: false,
+        modifiers,
+        editing: false,
+        divider: None,
     })
 }
 
@@ -508,6 +647,7 @@ impl ContentEventSink for CapyContentSink {
 
 pub struct CapyCtkApp {
     host: WorkspaceHost,
+    non_canvas_focus: Arc<AtomicBool>,
 }
 
 impl Default for CapyCtkApp {
@@ -518,8 +658,13 @@ impl Default for CapyCtkApp {
 
 impl CapyCtkApp {
     pub fn new() -> Self {
+        Self::with_non_canvas_focus(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_non_canvas_focus(non_canvas_focus: Arc<AtomicBool>) -> Self {
         Self {
             host: WorkspaceHost::new(),
+            non_canvas_focus,
         }
     }
 
@@ -534,6 +679,9 @@ impl CapyCtkApp {
         }
         if let Some(discard) = out.workspace_close_recovery {
             actions.push(CapyAction::RespondWorkspaceCloseRecovery { discard });
+        }
+        if let Some(tab_id) = out.select_drawing_tab {
+            actions.push(CapyAction::SelectDrawingTab(tab_id));
         }
         for action in out.actions {
             let seq = self.host.next_action_seq();
@@ -718,7 +866,15 @@ impl CtkApp for CapyCtkApp {
         now_ns: u64,
     ) -> AppEventOutcome<CapyAction> {
         let out = self.host.key_event(key, input_ns);
-        self.convert_outcome(out, now_ns)
+        let consumed = out.consumed;
+        let mut outcome = self.convert_outcome(out, now_ns);
+        if !consumed {
+            outcome.actions.push(CapyAction::Key {
+                key: key.clone(),
+                input_ns,
+            });
+        }
+        outcome
     }
 
     fn handle_ime(
@@ -770,7 +926,10 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate {
-        self.host.build_accessibility_tree()
+        let tree = self.host.build_accessibility_tree();
+        self.non_canvas_focus
+            .store(tree.focus != DRAWING_CANVAS_NODE_ID, Ordering::Release);
+        tree
     }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene {
@@ -874,6 +1033,7 @@ impl CtkApp for CapyCtkApp {
         self.host.query_target(name)
     }
 
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
     fn handle_custom(
         &mut self,
         query: CapyUiEvent,
@@ -886,6 +1046,15 @@ impl CtkApp for CapyCtkApp {
                 let changed = self.host.set_workspace_close_recovery(open);
                 AppDirty {
                     rebuild: changed,
+                    popup: false,
+                    ime: false,
+                    a11y: changed,
+                }
+            }
+            CapyUiEvent::FocusCanvas => {
+                let changed = self.host.focus_canvas();
+                AppDirty {
+                    rebuild: false,
                     popup: false,
                     ime: false,
                     a11y: changed,
@@ -928,5 +1097,84 @@ mod tests {
         };
         let info = wayland_pen_device_info(&desc);
         assert_eq!(info.key, r#"gtk:["056a","1234","CapyCanvas test tablet",42,7]"#);
+    }
+
+    #[test]
+    fn win32_pen_device_info_uses_win32_key_format() {
+        let desc = PenDeviceDescriptor {
+            device_id: 3,
+            vendor_hex: Some("045e".into()),
+            product_hex: Some("0999".into()),
+            name: "Surface Slim Pen".into(),
+            hardware_serial: 99,
+            hardware_id_wacom: 0,
+            indirect_pointer: false,
+        };
+        let info = win32_pen_device_info(&desc);
+        assert_eq!(info.key, r#"win32:["045e","0999","Surface Slim Pen",99,0]"#);
+    }
+
+    #[test]
+    fn key_press_maps_windows_shortcuts_and_skips_lone_modifiers() {
+        let ctrl = ctk::KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = ctk::KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let none = ctk::KeyModifiers::default();
+
+        let cases = [
+            (b'0' as u32, ctrl, "0", true, false),
+            (b'1' as u32, ctrl, "1", true, false),
+            (b'a' as u32, ctrl, "a", true, false),
+            (b't' as u32, ctrl, "t", true, false),
+            (b'w' as u32, ctrl, "w", true, false),
+            (b'N' as u32, ctrl_shift, "N", true, true),
+            (b'z' as u32, ctrl, "z", true, false),
+            (b'y' as u32, ctrl, "y", true, false),
+            (0xff1b, none, "escape", false, false),
+            (0xff0d, none, "enter", false, false),
+            (0xff8d, none, "enter", false, false),
+            (0xff51, none, "arrowleft", false, false),
+            (0xffbe, none, "f1", false, false),
+        ];
+
+        for (keysym, mods, expected_key, expected_cmd, expected_shift) in cases {
+            let press = KeyPress {
+                keysym,
+                utf8: String::new(),
+                modifiers: mods,
+            };
+            let mapped_mods = key_modifiers_for_platform(mods, layer_ui::Platform::Windows);
+            let input = key_press_to_ui_input(&press, true, mapped_mods).unwrap();
+            match input {
+                layer_ui::UiInput::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    assert_eq!(key, expected_key);
+                    assert!(pressed);
+                    assert_eq!(modifiers.command, expected_cmd);
+                    assert_eq!(modifiers.shift, expected_shift);
+                }
+                _ => panic!("expected UiInput::Key"),
+            }
+        }
+
+        let shift_only = KeyPress {
+            keysym: 0xffe1,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        assert!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()).is_none());
     }
 }

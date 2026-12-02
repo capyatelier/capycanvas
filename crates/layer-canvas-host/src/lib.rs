@@ -2,6 +2,7 @@ pub mod clock;
 pub mod display_color;
 pub mod frame_clock;
 pub mod glass;
+pub mod latency_trace;
 pub mod pacing;
 pub mod render_thread;
 pub mod retirement;

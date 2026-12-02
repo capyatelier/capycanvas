@@ -766,6 +766,7 @@ pub enum ShellCmd {
     StartMove,
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),
+    SetTitle(String),
     OpenPopup(PopupOpenSpec),
     ClosePopup(PopupSlot),
     SetImeState(ImeCursorState),

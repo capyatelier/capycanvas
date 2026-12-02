@@ -63,6 +63,11 @@ pub enum OwnerMsg {
     RespondWorkspaceCloseRecovery {
         discard: bool,
     },
+    Key {
+        key: ctk::KeyPress,
+        input_ns: u64,
+    },
+    SelectDrawingTab(String),
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]

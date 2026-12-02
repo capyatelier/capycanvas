@@ -92,9 +92,10 @@ impl GpuApp {
             initial_size,
             min_size: [280, 280],
         };
+        let non_canvas_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mut host, embedded) = CtkAppHost::launch(
             config,
-            CapyCtkApp::new(),
+            CapyCtkApp::with_non_canvas_focus(Arc::clone(&non_canvas_focus)),
             Arc::new(CapyGpuFactory(canvas_platform)),
             ui_clock,
             thread_cpu_ms,
@@ -112,6 +113,7 @@ impl GpuApp {
                 initial_logical: initial_size,
                 initial_scale: host.initial_scale,
                 screen: canvas_init.screen,
+                non_canvas_focus,
             },
             host.shared.clone(),
             host.ui_tx.clone(),

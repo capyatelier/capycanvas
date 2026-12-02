@@ -52,20 +52,24 @@ impl layer_render::CanvasRenderer for DummyRenderer {
     }
 }
 
-fn test_session() -> UiSession<DummyRenderer> {
+fn test_session_for(platform: Platform) -> UiSession<DummyRenderer> {
     let mut session = UiSession::blank_localized(
         DummyRenderer,
         [1600, 1000],
-        Platform::Gtk,
+        platform,
         Localizer::shared(UiLanguage::English),
     )
     .unwrap();
-    let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+    let layout = WorkspacePreset::initial(platform, false).layout(platform);
     let capture = WorkspaceCapture::from_template(&layout).unwrap();
     let prepared = PreparedWorkspace::new(capture).unwrap();
     let _ = session.adopt_workspace(prepared).unwrap();
     let _ = session.finish_workspace_startup();
     session
+}
+
+fn test_session() -> UiSession<DummyRenderer> {
+    test_session_for(Platform::Gtk)
 }
 
 fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
@@ -377,28 +381,37 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
     assert!(!res.dirty_rects.is_empty());
 }
 
-#[test]
-fn collapsed_column_drawer_opens_with_animation_and_settles() {
-    let mut session = test_session();
+fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -> u32 {
     let layers_group = session
         .state()
         .workspace
         .layout
         .panel_group(Panel::Layers)
         .unwrap();
-    let _ = session.dispatch(UiAction::Customize {
-        action: CustomizationAction::SetColumnCollapsed {
-            group: layers_group,
-            collapsed: true,
-        },
-    });
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnCollapsed {
+                group: layers_group,
+                collapsed: true,
+            },
+        })
+        .unwrap();
     let col_id = session.state().workspace.layout.collapsed[0].root;
-    let _ = session.dispatch(UiAction::Customize {
-        action: CustomizationAction::SetColumnDrawers {
-            column: col_id,
-            drawers: true,
-        },
-    });
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::SetColumnDrawers {
+                column: col_id,
+                drawers: true,
+            },
+        })
+        .unwrap();
+    layers_group
+}
+
+#[test]
+fn collapsed_column_drawer_opens_with_animation_and_settles() {
+    let mut session = test_session();
+    let _ = collapse_layers_column_with_drawers(&mut session);
     let mut host = WorkspaceHost::new();
     let snap0 = snap_from(&mut session, None, 1);
     host.update_snapshot(snap0.clone(), 0);
@@ -441,29 +454,7 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
 #[test]
 fn measure_column_drawers_action_enables_column_drawer_drag() {
     let mut session = test_session();
-    let layers_group = session
-        .state()
-        .workspace
-        .layout
-        .panel_group(Panel::Layers)
-        .unwrap();
-    session
-        .dispatch(UiAction::Customize {
-            action: CustomizationAction::SetColumnCollapsed {
-                group: layers_group,
-                collapsed: true,
-            },
-        })
-        .unwrap();
-    let col_id = session.state().workspace.layout.collapsed[0].root;
-    session
-        .dispatch(UiAction::Customize {
-            action: CustomizationAction::SetColumnDrawers {
-                column: col_id,
-                drawers: true,
-            },
-        })
-        .unwrap();
+    let layers_group = collapse_layers_column_with_drawers(&mut session);
     session
         .dispatch(UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer {
@@ -2674,15 +2665,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
     let on_button_secondary = host.secondary_click(close_c, 310_000_000);
     assert_eq!(on_button_secondary.window_command, None);
 
-    let a11y_close = host.apply_accessibility_action(
-        accesskit::ActionRequest {
-            action: accesskit::Action::Click,
-            target_tree: accesskit::TreeId::ROOT,
-            target_node: crate::a11y::WINDOW_CLOSE_NODE_ID,
-            data: None,
-        },
-        320_000_000,
-    );
+    let a11y_close = a11y_click(&mut host, crate::a11y::WINDOW_CLOSE_NODE_ID, 320_000_000);
     assert_eq!(
         a11y_close.window_command,
         Some(ctk::WindowCommand::Close)
@@ -2801,34 +2784,31 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     let tree = host.build_accessibility_tree();
     assert_eq!(tree.focus, crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID);
     let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+    assert!(nodes[&crate::a11y::DRAWING_CANVAS_NODE_ID].is_disabled());
     assert_eq!(
         nodes[&crate::a11y::CLOSE_CONFIRM_DIALOG_NODE_ID].role(),
         accesskit::Role::AlertDialog
     );
-    for (node_id, expected) in [
+    for (node_id, label, expected) in [
         (
             crate::a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
+            "Cancel",
             layer_ui::CloseDecision::Cancel,
         ),
         (
             crate::a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
+            "Discard Changes",
             layer_ui::CloseDecision::Discard,
         ),
         (
             crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
+            "Save",
             layer_ui::CloseDecision::Save,
         ),
     ] {
-        assert_eq!(nodes[&node_id].role(), accesskit::Role::Button);
-        let a11y_out = host.apply_accessibility_action(
-            accesskit::ActionRequest {
-                action: accesskit::Action::Click,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: node_id,
-                data: None,
-            },
-            5_000_000,
-        );
+        assert_eq!(nodes[&node_id].label(), Some(label));
+        assert_invocable_button(&nodes[&node_id], label);
+        let a11y_out = a11y_click(&mut host, node_id, 5_000_000);
         assert_eq!(a11y_out.close_confirm_response, Some((req_id, expected)));
     }
 
@@ -2873,17 +2853,623 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         (crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID, true),
     ] {
         assert_eq!(recovery_nodes[&node_id].role(), accesskit::Role::Button);
-        let a11y_out = host.apply_accessibility_action(
-            accesskit::ActionRequest {
-                action: accesskit::Action::Click,
-                target_tree: accesskit::TreeId::ROOT,
-                target_node: node_id,
-                data: None,
-            },
-            6_300_000,
-        );
+        let a11y_out = a11y_click(&mut host, node_id, 6_300_000);
         assert_eq!(a11y_out.workspace_close_recovery, Some(expected));
     }
+}
+
+fn a11y_action(
+    host: &mut WorkspaceHost,
+    action: accesskit::Action,
+    target_node: accesskit::NodeId,
+    data: Option<accesskit::ActionData>,
+    t: u64,
+) -> crate::UiEventOutcome {
+    host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node,
+            data,
+        },
+        t,
+    )
+}
+
+fn a11y_click(host: &mut WorkspaceHost, target_node: accesskit::NodeId, t: u64) -> crate::UiEventOutcome {
+    a11y_action(host, accesskit::Action::Click, target_node, None, t)
+}
+
+fn assert_invocable_role(node: &accesskit::Node, role: accesskit::Role, name: &str) {
+    assert_eq!(node.role(), role, "{name} role");
+    assert!(node.supports_action(accesskit::Action::Click), "{name} must support Action::Click");
+    assert!(node.is_selected().is_none(), "{name} must not set is_selected (disables UIA InvokePattern)");
+    assert!(node.toggled().is_none(), "{name} must not set toggled (disables UIA InvokePattern)");
+}
+
+fn assert_invocable_button(node: &accesskit::Node, name: &str) {
+    assert_invocable_role(node, accesskit::Role::Button, name);
+}
+
+fn non_empty_bounds(node: &accesskit::Node) -> accesskit::Rect {
+    let b = node.bounds().expect("node bounds");
+    assert!(b.width() > 0.0 && b.height() > 0.0, "expected non-empty bounds, got {b:?}");
+    b
+}
+
+fn rect_center(rect: accesskit::Rect) -> [f32; 2] {
+    [((rect.x0 + rect.x1) * 0.5) as f32, ((rect.y0 + rect.y1) * 0.5) as f32]
+}
+
+struct A11yTree(accesskit::TreeUpdate);
+
+impl A11yTree {
+    fn focus(&self) -> accesskit::NodeId {
+        self.0.focus
+    }
+
+    fn node(&self, id: accesskit::NodeId) -> &accesskit::Node {
+        &self.0.nodes.iter().find(|(nid, _)| *nid == id).expect("node id").1
+    }
+
+    fn by_id(&self, author_id: &str) -> Option<(accesskit::NodeId, &accesskit::Node)> {
+        self.0.nodes.iter().find(|(_, n)| n.author_id() == Some(author_id)).map(|(id, n)| (*id, n))
+    }
+
+    fn req(&self, author_id: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        self.by_id(author_id).unwrap_or_else(|| panic!("missing {author_id}"))
+    }
+
+    fn invocable(&self, author_id: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        let (id, node) = self.req(author_id);
+        assert_invocable_button(node, author_id);
+        non_empty_bounds(node);
+        (id, node)
+    }
+
+    fn invocable_tab(&self, author_id: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        let (id, node) = self.req(author_id);
+        assert_invocable_role(node, accesskit::Role::Tab, author_id);
+        non_empty_bounds(node);
+        (id, node)
+    }
+
+    fn assert_text(&self, author_id: &str, expected: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        let (id, node) = self.req(author_id);
+        assert_eq!(node.value(), Some(expected), "{author_id} value");
+        assert_eq!(node.label(), Some(expected), "{author_id} label");
+        (id, node)
+    }
+
+    fn by_prefix_and_label(&self, prefix: &str, label: &str) -> (accesskit::NodeId, &accesskit::Node) {
+        self.0
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id().is_some_and(|a| a.starts_with(prefix)) && n.label() == Some(label))
+            .map(|(id, n)| (*id, n))
+            .unwrap_or_else(|| panic!("missing {prefix}* labeled '{label}'"))
+    }
+
+    fn parent_of(&self, child: accesskit::NodeId) -> Option<accesskit::NodeId> {
+        self.0.nodes.iter().find(|(_, n)| n.children().contains(&child)).map(|(id, _)| *id)
+    }
+
+    fn has_ancestor_prefix(&self, mut id: accesskit::NodeId, prefix: &str) -> bool {
+        while let Some(p) = self.parent_of(id) {
+            if self.node(p).author_id().is_some_and(|a| a.starts_with(prefix)) {
+                return true;
+            }
+            id = p;
+        }
+        false
+    }
+
+    fn has_descendant(&self, root: accesskit::NodeId, author_id: &str) -> bool {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some((_, node)) = self.0.nodes.iter().find(|(nid, _)| *nid == id) else {
+                continue;
+            };
+            if node.author_id() == Some(author_id) {
+                return true;
+            }
+            stack.extend_from_slice(node.children());
+        }
+        false
+    }
+
+    fn has_author_prefix(&self, prefix: &str) -> bool {
+        self.0.nodes.iter().any(|(_, n)| n.author_id().is_some_and(|a| a.starts_with(prefix)))
+    }
+}
+
+struct A11yHarness {
+    session: UiSession<DummyRenderer>,
+    host: WorkspaceHost,
+    snap: Arc<UiSnapshot>,
+    viewport: [f32; 2],
+    seq: u64,
+    time_ns: u64,
+}
+
+impl A11yHarness {
+    fn windows() -> Self {
+        let viewport = [1600.0_f32, 1000.0_f32];
+        let mut session = test_session_for(Platform::Windows);
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Windows);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        Self { session, host, snap, viewport, seq: 2, time_ns: 0 }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.time_ns += 1_000_000;
+        self.time_ns
+    }
+
+    fn with_snapshot(&mut self, snap: Arc<UiSnapshot>) {
+        let t = self.tick();
+        self.snap = snap;
+        self.host.update_snapshot(self.snap.clone(), t);
+        let _ = self.host.build_scene(self.viewport, 1.0, Some(true), t);
+    }
+
+    fn sync(&mut self, actions: Vec<UiAction>) {
+        for a in actions {
+            self.session.dispatch(a).unwrap();
+            self.seq += 1;
+        }
+        let next = snap_from(&mut self.session, Some(&self.snap), self.seq);
+        self.with_snapshot(next);
+    }
+
+    fn tree(&self) -> A11yTree {
+        A11yTree(self.host.build_accessibility_tree())
+    }
+
+    fn a11y(
+        &mut self,
+        action: accesskit::Action,
+        node: accesskit::NodeId,
+        data: Option<accesskit::ActionData>,
+    ) -> crate::UiEventOutcome {
+        let t = self.tick();
+        a11y_action(&mut self.host, action, node, data, t)
+    }
+
+    fn click(&mut self, node: accesskit::NodeId) -> crate::UiEventOutcome {
+        self.a11y(accesskit::Action::Click, node, None)
+    }
+
+    fn click_sync(&mut self, node: accesskit::NodeId) {
+        let out = self.click(node);
+        self.sync(out.actions);
+    }
+
+    fn focus(&mut self, node: accesskit::NodeId) -> crate::UiEventOutcome {
+        self.a11y(accesskit::Action::Focus, node, None)
+    }
+
+    fn set_val(&mut self, node: accesskit::NodeId, data: accesskit::ActionData) -> crate::UiEventOutcome {
+        self.a11y(accesskit::Action::SetValue, node, Some(data))
+    }
+
+    fn set_val_sync(&mut self, node: accesskit::NodeId, data: accesskit::ActionData) {
+        let out = self.set_val(node, data);
+        self.sync(out.actions);
+    }
+
+    fn pointer(&mut self, phase: ContactPhase, pos: [f32; 2]) -> crate::UiEventOutcome {
+        let t = self.tick();
+        self.host.pointer_event(phase, PointerButton::Primary, pos, self.viewport, t)
+    }
+
+    fn touch(&mut self, id: u64, phase: ContactPhase, pos: [f32; 2]) -> crate::UiEventOutcome {
+        let t = self.tick();
+        self.host.touch_event(id, phase, pos, self.viewport, t)
+    }
+
+    fn key(&mut self, keysym: u32, utf8: &str, modifiers: KeyModifiers) -> crate::UiEventOutcome {
+        let t = self.tick();
+        self.host.key_event(&KeyPress { keysym, utf8: utf8.to_owned(), modifiers }, t)
+    }
+}
+
+#[test]
+fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    assert_eq!(tree.focus(), crate::a11y::DRAWING_CANVAS_NODE_ID);
+
+    let root = tree.node(crate::a11y::ROOT_NODE_ID);
+    assert_eq!(root.role(), accesskit::Role::Window);
+    assert!(
+        root.label().is_some_and(|t| t.contains("Untitled") && t.ends_with(" · Capy Canvas")),
+        "unexpected root title: {:?}",
+        root.label()
+    );
+
+    let (canvas_id, canvas) = tree.req("drawing-canvas");
+    assert_eq!(canvas_id, crate::a11y::DRAWING_CANVAS_NODE_ID);
+    assert_eq!(canvas.role(), accesskit::Role::Pane);
+    assert!(!canvas.is_disabled());
+    assert!(canvas.supports_action(accesskit::Action::Focus));
+    let canvas_bounds = accesskit::Rect::new(0.0, 0.0, f64::from(h.viewport[0]), f64::from(h.viewport[1]));
+    assert_eq!(canvas.bounds(), Some(canvas_bounds));
+
+    let (view_info_id, _) = tree.invocable("canvas-view-info");
+    let expected_camera = format!(
+        "{}% · {}°",
+        (h.snap.camera.zoom * 100.0).round() as i32,
+        h.snap.camera.rotation.to_degrees().round() as i32
+    );
+    let (camera_id, camera) = tree.assert_text("canvas-camera", &expected_camera);
+    assert_eq!(camera.role(), accesskit::Role::Label);
+    assert_eq!(tree.parent_of(camera_id), Some(view_info_id));
+
+    let canvas_parent = tree.parent_of(canvas_id).expect("canvas parent");
+    let mut workspace_id = view_info_id;
+    while let Some(p) = tree.parent_of(workspace_id) {
+        if p == canvas_parent {
+            break;
+        }
+        workspace_id = p;
+    }
+    assert_ne!(workspace_id, canvas_id);
+    assert_eq!(tree.parent_of(workspace_id), Some(canvas_parent));
+    let workspace = tree.node(workspace_id);
+    assert_eq!(workspace.role(), accesskit::Role::Group);
+    assert!(workspace.author_id().is_none());
+    assert_eq!(workspace.label(), tree.node(canvas_parent).label());
+    assert_eq!(workspace.bounds(), Some(canvas_bounds));
+    assert!(tree.has_descendant(workspace_id, "canvas-camera"));
+
+    for menu_id in [
+        "application-menu-file", "application-menu-edit", "application-menu-image",
+        "application-menu-layer", "application-menu-select", "application-menu-filter",
+        "application-menu-view", "application-menu-window",
+    ] {
+        tree.invocable(menu_id);
+    }
+
+    let (tabs_id, tabs_node) = tree.req("drawing-tabs");
+    non_empty_bounds(tabs_node);
+    let first_tab = &h.snap.document.tabs[0];
+    let (tab_node_id, tab_node) = tree.invocable_tab(&format!("drawing-tab-{}", first_tab.id));
+    assert_eq!(tree.parent_of(tab_node_id), Some(tabs_id));
+    assert_eq!(tab_node.label(), Some(first_tab.title.as_str()));
+
+    for tab_id in [
+        "panel-tab-brushes", "panel-tab-layers", "panel-tab-navigator", "panel-tab-tool_settings",
+    ] {
+        let (tid, _) = tree.invocable_tab(tab_id);
+        assert!(tree.has_ancestor_prefix(tid, "workspace-group-"), "{tab_id}");
+    }
+    assert!(tree.has_author_prefix("group-grip-"));
+    assert!(tree.has_author_prefix("divider-"));
+    non_empty_bounds(tree.req("navigator-overview").1);
+
+    let (list_id, list) = tree.req("layer-list");
+    assert_eq!(list.role(), accesskit::Role::List);
+    non_empty_bounds(list);
+    let first_layer = &h.snap.document.layers[0];
+    let (row_id, row) = tree.req(&format!("layer-row-{}", first_layer.id));
+    assert_eq!(tree.parent_of(row_id), Some(list_id));
+    assert_eq!(row.label(), Some(format!("{} layer row", first_layer.label).as_str()));
+    assert!(row.supports_action(accesskit::Action::ScrollIntoView));
+    non_empty_bounds(row);
+    let (name_id, _) = tree.invocable(&format!("layer-{}-name", first_layer.id));
+    assert_eq!(tree.parent_of(name_id), Some(row_id));
+    let (sel_id, sel_btn) = tree.invocable(&format!("layer-{}-selection", first_layer.id));
+    assert_eq!(tree.parent_of(sel_id), Some(row_id));
+    assert_eq!(sel_btn.state_description(), Some("Selected"));
+
+    let (_, op_slider) = tree.req("layer-opacity-slider");
+    assert_eq!(op_slider.role(), accesskit::Role::Slider);
+    assert_eq!(op_slider.min_numeric_value(), Some(0.0));
+    assert_eq!(op_slider.max_numeric_value(), Some(1.0));
+    non_empty_bounds(op_slider);
+
+    let (_, size_input) = tree.req("tool-setting-size");
+    assert_eq!(size_input.role(), accesskit::Role::TextInput);
+    assert!(size_input.value().is_some_and(|v| v.contains("px")));
+    assert!(size_input.supports_action(accesskit::Action::SetValue));
+    non_empty_bounds(size_input);
+
+    let (_, size_slider) = tree.req("tool-setting-size-slider");
+    assert_eq!(size_slider.role(), accesskit::Role::Slider);
+    assert!(size_slider.min_numeric_value().is_some() && size_slider.max_numeric_value().is_some());
+    non_empty_bounds(size_slider);
+
+    assert_eq!(tree.invocable("tool-subtool-0").1.state_description(), Some("Selected"));
+
+    let toolbar_labels: Vec<&str> = tree
+        .0
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| {
+            n.author_id().filter(|a| a.starts_with("tile-toolbar-")).and_then(|_| {
+                assert_invocable_button(n, "tile-toolbar");
+                non_empty_bounds(n);
+                n.label()
+            })
+        })
+        .collect();
+    for tool in [
+        "Pen", "Pencil", "Paint Brush", "Blend", "Liquify",
+        "Clone Stamp", "Lasso selection", "Auto select", "Fill", "Transform",
+    ] {
+        assert!(toolbar_labels.contains(&tool), "missing toolbar tile '{tool}' in {toolbar_labels:?}");
+    }
+
+    assert!(tree.by_id("canvas-status").is_none());
+    assert!(tree.by_id("canvas-notice-text").is_none());
+    let file_menu_id = tree.req("application-menu-file").0;
+
+    h.sync(vec![
+        UiAction::SetZoom { zoom: 2.0 },
+        UiAction::SetRotation { rotation: std::f32::consts::FRAC_PI_4 },
+    ]);
+    h.tree().assert_text("canvas-camera", "200% · 45°");
+
+    let mut snap_err = (*h.snap).clone();
+    let host_snap = Arc::make_mut(&mut snap_err.host);
+    host_snap.host_error = Some("Disk full".to_owned());
+    host_snap.notice = Some(layer_ui::Notice {
+        id: 1,
+        text: "Saved copy".to_owned(),
+        name: "Saved copy".to_owned(),
+        actions: Vec::new(),
+    });
+    h.with_snapshot(Arc::new(snap_err));
+    let err_tree = h.tree();
+    err_tree.assert_text("canvas-status", "Disk full");
+    err_tree.assert_text("canvas-notice-text", "Saved copy");
+
+    let open_out = h.click(file_menu_id);
+    assert!(open_out.popup_changed);
+    assert_eq!(h.tree().req("open_document").1.role(), accesskit::Role::MenuItem);
+    h.host.close_menu_popup();
+
+    let layers_group = collapse_layers_column_with_drawers(&mut h.session);
+    h.sync(Vec::new());
+    let col_icon_id = h.tree().invocable("column-icon-layers").0;
+    h.click_sync(col_icon_id);
+    h.time_ns += 410_000_000;
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    let drawer_tree = h.tree();
+    let col_drawer_id = drawer_tree.req(&format!("column-drawer-{layers_group}")).0;
+    assert!(drawer_tree.has_descendant(col_drawer_id, "layer-list"));
+}
+
+#[test]
+fn windows_uia_focus_sliders_and_invoke_roundtrips() {
+    let mut h = A11yHarness::windows();
+    let tree0 = h.tree();
+    let size_input_id = tree0.req("tool-setting-size").0;
+    let size_slider_id = tree0.req("tool-setting-size-slider").0;
+    let opacity_slider_id = tree0.req("layer-opacity-slider").0;
+
+    let focus_input = h.focus(size_input_id);
+    assert!(focus_input.consumed && focus_input.a11y_changed);
+    assert_eq!(h.tree().focus(), size_input_id);
+
+    let set_text = h.set_val(size_input_id, accesskit::ActionData::Value("42".into()));
+    assert!(set_text.consumed);
+    h.sync(set_text.actions);
+    assert!((h.session.state().brush.diameter - 42.0).abs() < 0.01);
+    assert_eq!(h.tree().req("tool-setting-size").1.value(), Some("42 px"));
+
+    h.set_val_sync(size_slider_id, accesskit::ActionData::NumericValue(18.0));
+    assert!((h.session.state().brush.diameter - 18.0).abs() < 0.01);
+
+    h.set_val_sync(opacity_slider_id, accesskit::ActionData::NumericValue(0.35));
+    assert!((h.session.state().layers[0].opacity - 0.35).abs() < 0.02);
+
+    let count_before = h.snap.document.layers.len();
+    let new_id = h.tree().req("layer-new").0;
+    h.click_sync(new_id);
+    assert_eq!(h.snap.document.layers.len(), count_before + 1);
+
+    let tree_after_add = h.tree();
+    assert!(tree_after_add.node(crate::a11y::ROOT_NODE_ID).label().is_some_and(|t| t.starts_with("• ")));
+    let del_id = tree_after_add.invocable("layer-delete").0;
+    h.click_sync(del_id);
+    assert_eq!(h.snap.document.layers.len(), count_before);
+
+    let blend_id = h.tree().by_prefix_and_label("tile-toolbar-", "Blend").0;
+    h.click_sync(blend_id);
+    let tree_blend = h.tree();
+    let subtool_id = tree_blend.by_prefix_and_label("tool-subtool-", "Soft Blender").0;
+    h.click_sync(subtool_id);
+    assert!(h.snap.brush.tool_set.subtools.iter().any(|s| s.label.as_ref() == "Soft Blender" && s.selected));
+
+    let tab_out = h.click(tree_blend.req("panel-tab-sizes").0);
+    assert!(tab_out.actions.iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
+}
+
+#[test]
+fn windows_uia_command_search_and_canvas_bar_end_to_end() {
+    let mut h = A11yHarness::windows();
+    let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
+
+    let open_search = h.key(b'k' as u32, "", ctrl);
+    assert!(open_search.consumed);
+    h.sync(open_search.actions);
+    assert!(h.snap.command_search.is_some());
+
+    let search_tree = h.tree();
+    assert_eq!(search_tree.focus(), crate::a11y::COMMAND_SEARCH_NODE_ID);
+    let (search_id, search_node) = search_tree.req("command-search");
+    assert_eq!(search_node.role(), accesskit::Role::SearchInput);
+    assert!(search_node.supports_action(accesskit::Action::SetValue));
+    non_empty_bounds(search_node);
+
+    let zoom_before = h.snap.camera.zoom;
+    h.set_val_sync(search_id, accesskit::ActionData::Value("Zoom in".into()));
+    let filtered_tree = h.tree();
+    let (res0_id, res0) = filtered_tree.invocable("command-result-0");
+    assert_eq!(res0.label(), Some("Zoom in"));
+    assert!(!res0.is_disabled());
+
+    h.click_sync(res0_id);
+    assert!(h.snap.command_search.is_none());
+    assert!(h.snap.camera.zoom > zoom_before);
+    let closed_tree = h.tree();
+    assert!(closed_tree.by_id("command-search").is_none());
+    assert_eq!(closed_tree.focus(), crate::a11y::DRAWING_CANVAS_NODE_ID);
+
+    h.sync(vec![UiAction::Invoke { command: CommandId::SelectAll }]);
+
+    let open_again = h.key(b'k' as u32, "", ctrl);
+    assert!(open_again.consumed);
+    h.sync(open_again.actions);
+    assert!(h.snap.command_search.is_some());
+    h.set_val_sync(
+        crate::a11y::COMMAND_SEARCH_NODE_ID,
+        accesskit::ActionData::Value("Transform Selection Outline".into()),
+    );
+    let tr_tree = h.tree();
+    let (_, tr_res0) = tr_tree.req("command-result-0");
+    assert_eq!(tr_res0.label(), Some("Transform Selection Outline"));
+    assert!(!tr_res0.is_disabled());
+
+    let enter_out = h.key(crate::text_edit::KEYSYM_RETURN, "\r", KeyModifiers::default());
+    h.sync(enter_out.actions);
+    assert!(h.snap.command_search.is_none());
+    assert!(h.snap.canvas_bar.is_some());
+
+    let bar_tree = h.tree();
+    non_empty_bounds(bar_tree.req("canvas-action-bar").1);
+    let apply_id = bar_tree.invocable("canvas-bar-apply_transform").0;
+
+    h.click_sync(apply_id);
+    assert!(h.tree().by_id("canvas-bar-apply_transform").is_none());
+}
+
+#[test]
+fn curves_plot_exposes_a11y_node_and_dispatches_touch_drag() {
+    let mut h = A11yHarness::windows();
+    let owner = h.snap.document.layers.iter().find(|l| l.selected).expect("selected layer").id;
+    let epoch = h.snap.document.document_file.epoch;
+    h.sync(vec![UiAction::Effect {
+        action: layer_ui::EffectAction::InsertAttached { effect: "curves".into(), owner, epoch },
+    }]);
+
+    let tree = h.tree();
+    let curve_node = tree
+        .0
+        .nodes
+        .iter()
+        .find_map(|(_, n)| n.author_id().is_some_and(|id| id.ends_with("-curve")).then_some(n))
+        .expect("curve editor a11y node");
+    let bounds = curve_node.bounds().expect("curve bounds");
+    assert!(bounds.width() > 10.0 && bounds.height() > 10.0);
+    let [cx, cy] = rect_center(bounds);
+
+    for (phase, pos) in [
+        (ContactPhase::Down, [cx, cy]),
+        (ContactPhase::Move, [cx, cy - 20.0]),
+        (ContactPhase::Up, [cx, cy - 20.0]),
+    ] {
+        let out = h.touch(1, phase, pos);
+        assert!(out.actions.iter().any(|a| matches!(a, UiAction::CurveEditor { .. })));
+    }
+}
+
+#[test]
+fn canvas_acquires_a11y_focus_from_action_and_canvas_press() {
+    let mut h = A11yHarness::windows();
+    let initial = h.tree();
+    let (canvas_id, canvas) = initial.req("drawing-canvas");
+    assert_eq!(canvas_id, crate::a11y::DRAWING_CANVAS_NODE_ID);
+    assert!(canvas.supports_action(accesskit::Action::Focus));
+    assert_eq!(initial.focus(), canvas_id);
+
+    let size_id = initial.req("tool-setting-size").0;
+    assert!(h.focus(size_id).a11y_changed);
+    assert_eq!(h.tree().focus(), size_id);
+
+    let to_canvas = h.focus(canvas_id);
+    assert!(to_canvas.consumed && to_canvas.a11y_changed);
+    assert_eq!(h.tree().focus(), canvas_id);
+
+    let _ = h.focus(size_id);
+    assert_eq!(h.tree().focus(), size_id);
+    assert!(h.pointer(ContactPhase::Down, [h.viewport[0] * 0.5, h.viewport[1] * 0.5]).a11y_changed);
+    assert_eq!(h.tree().focus(), canvas_id);
+}
+
+#[test]
+fn multi_tab_header_click_selects_inactive_drawing_tab() {
+    let mut h = A11yHarness::windows();
+    let mut snap = (*h.snap).clone();
+    Arc::make_mut(&mut snap.document).tabs = vec![
+        layer_ui::DocumentTab { id: "tab-1".into(), title: "Photo".into(), active: true, width: 1000, height: 1000 },
+        layer_ui::DocumentTab { id: "tab-2".into(), title: "Vector".into(), active: false, width: 1000, height: 1000 },
+    ];
+    h.with_snapshot(Arc::new(snap));
+
+    let tree = h.tree();
+    let pt = rect_center(non_empty_bounds(tree.req("drawing-tab-tab-2").1));
+
+    let down = h.pointer(ContactPhase::Down, pt);
+    assert!(down.consumed && down.select_drawing_tab.is_none());
+    let up = h.pointer(ContactPhase::Up, pt);
+    assert!(up.consumed && up.select_drawing_tab.as_deref() == Some("tab-2"));
+
+    let _ = h.pointer(ContactPhase::Down, pt);
+    let outside = h.pointer(ContactPhase::Up, [h.viewport[0] * 0.5, h.viewport[1] * 0.5]);
+    assert_eq!(outside.select_drawing_tab, None);
+
+    let touch_down = h.touch(1, ContactPhase::Down, pt);
+    assert!(touch_down.consumed && touch_down.select_drawing_tab.is_none());
+    let touch_up = h.touch(1, ContactPhase::Up, pt);
+    assert!(touch_up.consumed && touch_up.select_drawing_tab.as_deref() == Some("tab-2"));
+}
+
+#[test]
+fn workspace_switcher_header_buttons_expose_toggled_state_and_switch() {
+    let mut h = A11yHarness::windows();
+    let mut snap = (*h.snap).clone();
+    let layout = Arc::make_mut(&mut snap.layout);
+    layout.workspace_id = Some("draw".into());
+    layout.workspace_switcher = vec![
+        layer_ui::WorkspaceChoice { id: "draw".into(), name: "Drawing".into() },
+        layer_ui::WorkspaceChoice { id: "paint".into(), name: "Painting".into() },
+    ];
+    h.with_snapshot(Arc::new(snap));
+
+    let tree = h.tree();
+    let (_, draw_node) = tree.req("workspace-switch-draw");
+    let (paint_id, paint_node) = tree.req("workspace-switch-paint");
+    assert_eq!(draw_node.toggled(), Some(accesskit::Toggled::True));
+    assert_eq!(paint_node.toggled(), Some(accesskit::Toggled::False));
+    let pt = rect_center(non_empty_bounds(paint_node));
+
+    let is_paint_switch = |actions: &[UiAction]| {
+        actions.iter().any(|a| {
+            matches!(
+                a,
+                UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::Switch { id } }
+                    if id == "paint"
+            )
+        })
+    };
+
+    let down = h.pointer(ContactPhase::Down, pt);
+    assert!(down.consumed && down.actions.is_empty());
+    assert!(is_paint_switch(&h.pointer(ContactPhase::Up, pt).actions));
+
+    let _ = h.pointer(ContactPhase::Down, pt);
+    assert!(h.pointer(ContactPhase::Cancel, pt).actions.is_empty());
+
+    let touch_down = h.touch(1, ContactPhase::Down, pt);
+    assert!(touch_down.consumed && touch_down.actions.is_empty());
+    assert!(is_paint_switch(&h.touch(1, ContactPhase::Up, pt).actions));
+
+    assert!(is_paint_switch(&h.click(paint_id).actions));
 }
 
 #[test]

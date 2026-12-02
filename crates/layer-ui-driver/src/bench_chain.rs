@@ -511,7 +511,16 @@ impl Bench {
         ]);
         let a = self.area()?;
         let at = |fx: f64, fy: f64| [a[0] + a[2] * fx, a[1] + a[3] * fy];
-        let primed = query.document_revision;
+        if matches!(tool.as_str(), "clone" | "heal") {
+            self.command("clone_source_arm")?;
+            self.tap(at(0.25, 0.5), true);
+            self.wait("clone source", 30_000, |bench, _| {
+                Ok(!bench.app()?.shared.snapshot.load().as_deref().is_some_and(|s| {
+                    s.commands.iter().any(|c| c.id == CommandId::CloneSourceArm && c.selected)
+                }))
+            })?;
+        }
+        let primed = self.app()?.query_owner().map_err(Stop::Fail)?.document_revision;
         let travel = if tool == "liquify" { 0.025 } else { 0.0 };
         self.contacts(true, 100.0, 1, |_| 1.0, |p| at(0.5 + travel * p, 0.5));
         self.wait("priming dab", 30_000, |_, q| {

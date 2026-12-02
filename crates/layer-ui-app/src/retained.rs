@@ -150,6 +150,14 @@ impl StateGenerations {
             any_changed = true;
         }
 
+        if !Arc::ptr_eq(&prev.command_search, &next.command_search) {
+            any_changed = true;
+        }
+
+        if !Arc::ptr_eq(&prev.canvas_bar, &next.canvas_bar) {
+            any_changed = true;
+        }
+
         if !Arc::ptr_eq(&prev.bubbles, &next.bubbles) {
             any_changed = true;
             self.bubbles_gen = self.bubbles_gen.wrapping_add(1);

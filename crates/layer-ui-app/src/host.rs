@@ -3,16 +3,20 @@ use std::sync::Arc;
 
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    ApplicationMenu, Bounds, CloseDecision, ColorAction, ColorSlot, ContactPhase, DockLayout,
-    HeaderGeometry, HeaderItem, LayoutResolveInput, Localizer, MessageId, Panel, PanelVectorCache,
-    Platform, PointerButton, ResolvedLayout, TabHit, Theme, UiAction, UiLanguage, UiSnapshot,
-    pending_close_confirm,
+    ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarView, CloseDecision, ColorAction,
+    ColorSlot, CommandId, CommandSearchAction, CommandSearchView, ContactPhase,
+    CustomizationAction, DockLayout, HeaderGeometry, HeaderItem, LayoutResolveInput, Localizer,
+    MessageId, Panel, PanelVectorCache, Platform, PointerButton, ResolvedLayout, TabHit, Theme,
+    ToolOption, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
 use ctk_scene::{
     ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, Radii, Rect, SceneTransaction,
     ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId,
 };
-use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_RETURN};
+use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
+
+const KEYSYM_UP: u32 = 0xff52;
+const KEYSYM_DOWN: u32 = 0xff54;
 use ctk::{
     CompositorMotionState, EventResponse, GlassOwnership, GlassSurfaceId,
     ImeCursorState, ImeEvent, InlineTextEditor, InputDispatcher, KeyPress, MIN_SCROLLABLE_EXTENT,
@@ -56,6 +60,7 @@ pub struct UiEventOutcome {
     pub start_scroll_fling: Option<ScrollFlingAnim>,
     pub cancel_scroll_fling: Option<ScrollKey>,
     pub window_command: Option<WindowCommand>,
+    pub select_drawing_tab: Option<String>,
     pub close_confirm_response: Option<(u32, CloseDecision)>,
     pub workspace_close_recovery: Option<bool>,
     pub needs_rebuild: bool,
@@ -79,6 +84,12 @@ pub struct BuiltScene {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PressedHeaderControl {
+    DrawingTab(String),
+    WorkspaceSwitch(String),
 }
 
 pub struct WorkspaceHost {
@@ -113,9 +124,14 @@ pub struct WorkspaceHost {
     active_tooltip_popup: Option<AppPopupModel>,
     next_popup_id: u64,
     window_chrome: WindowChromeInteraction,
+    pressed_header: Option<PressedHeaderControl>,
     workspace_close_recovery_open: bool,
     pending_full_redraw: bool,
     last_overlay_key: u64,
+    focused_a11y_node: Option<accesskit::NodeId>,
+    command_search_query: String,
+    command_search_param_id: Option<String>,
+    command_search_was_open: bool,
 }
 
 impl Default for WorkspaceHost {
@@ -162,10 +178,80 @@ impl WorkspaceHost {
             active_tooltip_popup: None,
             next_popup_id: 1,
             window_chrome: WindowChromeInteraction::new(),
+            pressed_header: None,
             workspace_close_recovery_open: false,
             pending_full_redraw: true,
             last_overlay_key: 0,
+            focused_a11y_node: None,
+            command_search_query: String::new(),
+            command_search_param_id: None,
+            command_search_was_open: false,
         }
+    }
+
+    pub fn focused_a11y_node(&self) -> Option<accesskit::NodeId> {
+        self.focused_a11y_node
+    }
+
+    pub fn set_focused_a11y_node(&mut self, node: Option<accesskit::NodeId>) {
+        self.focused_a11y_node = node;
+    }
+
+    pub fn focus_canvas(&mut self) -> bool {
+        if self.focused_a11y_node == Some(a11y::DRAWING_CANVAS_NODE_ID) {
+            return false;
+        }
+        self.focused_a11y_node = Some(a11y::DRAWING_CANVAS_NODE_ID);
+        true
+    }
+
+    pub fn command_search_query(&self) -> &str {
+        &self.command_search_query
+    }
+
+    pub fn set_command_search_query(&mut self, query: String) {
+        self.command_search_query = query;
+    }
+
+    pub fn scroll_layer_into_view(&mut self, layer_id: u64) -> bool {
+        let Some(idx) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.document.layers.iter().position(|l| l.id == layer_id))
+        else {
+            return false;
+        };
+        let target_y = idx as f32 * self.theme.layer_row_stride();
+        self.sync_scroll_offset(scroll_keys::LAYERS, target_y)
+    }
+
+    pub fn canvas_view_info_rect(&self) -> Rect {
+        let vp = self.last_viewport;
+        let w = 96.0_f32;
+        let h = 24.0_f32;
+        if let Some(resolved) = &self.resolved {
+            let s = resolved.status;
+            if s.width >= 48.0 && s.height >= 16.0 {
+                let bw = w.min(s.width);
+                let bh = h.min(s.height);
+                return Rect::new(
+                    (s.x + s.width - bw - 4.0).max(s.x),
+                    (s.y + s.height - bh - 2.0).max(s.y),
+                    bw,
+                    bh,
+                );
+            }
+        }
+        Rect::new(
+            (vp[0] - w - 8.0).max(0.0),
+            (vp[1] - h - 8.0).max(0.0),
+            w.min(vp[0]),
+            h.min(vp[1]),
+        )
+    }
+
+    pub fn host_banner_rect(&self) -> Rect {
+        host_banner_rect(self.last_viewport)
     }
 
     pub fn set_workspace_close_recovery(&mut self, open: bool) -> bool {
@@ -663,6 +749,107 @@ impl WorkspaceHost {
             out.consumed = true;
             return out;
         }
+        if let Some(search) = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.command_search.as_ref().as_ref())
+        {
+            let entering_param = search.parameter.is_some();
+            if key.keysym == KEYSYM_ESCAPE {
+                out.actions.push(UiAction::CommandSearch {
+                    action: CommandSearchAction::Back,
+                });
+                out.consumed = true;
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+                return out;
+            }
+            if key.keysym == KEYSYM_RETURN || key.keysym == KEYSYM_KP_ENTER {
+                out.actions.push(UiAction::CommandSearch {
+                    action: CommandSearchAction::Commit {
+                        text: self.command_search_query.clone(),
+                    },
+                });
+                out.consumed = true;
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+                return out;
+            }
+            if !entering_param && (key.keysym == KEYSYM_UP || key.keysym == KEYSYM_DOWN) {
+                out.actions.push(UiAction::CommandSearch {
+                    action: CommandSearchAction::Move {
+                        delta: if key.keysym == KEYSYM_UP { -1 } else { 1 },
+                    },
+                });
+                out.consumed = true;
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+                return out;
+            }
+            if key.keysym == KEYSYM_BACKSPACE {
+                self.command_search_query.pop();
+                if !entering_param {
+                    out.actions.push(UiAction::CommandSearch {
+                        action: CommandSearchAction::Query {
+                            text: self.command_search_query.clone(),
+                        },
+                    });
+                }
+                out.consumed = true;
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+                return out;
+            }
+            if !key.modifiers.ctrl
+                && !key.modifiers.alt
+                && !key.modifiers.logo
+                && !key.utf8.is_empty()
+                && key.utf8.chars().all(|c| !c.is_control())
+            {
+                self.command_search_query.push_str(&key.utf8);
+                if !entering_param {
+                    out.actions.push(UiAction::CommandSearch {
+                        action: CommandSearchAction::Query {
+                            text: self.command_search_query.clone(),
+                        },
+                    });
+                }
+                out.consumed = true;
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+                return out;
+            }
+        }
+        if key.keysym == KEYSYM_ESCAPE
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.customization.drawer.is_some())
+        {
+            out.actions.push(UiAction::Customize {
+                action: CustomizationAction::CloseExpanded,
+            });
+            out.consumed = true;
+            out.needs_rebuild = true;
+            out.a11y_changed = true;
+            return out;
+        }
+        if !self.is_renaming_layer()
+            && key.modifiers.ctrl
+            && !key.modifiers.alt
+            && !key.modifiers.logo
+            && ((!key.modifiers.shift && matches!(key.keysym, 0x6b | 0x4b))
+                || (key.modifiers.shift && matches!(key.keysym, 0x70 | 0x50)))
+        {
+            out.actions.push(UiAction::Invoke {
+                command: CommandId::SearchCommands,
+            });
+            self.focused_a11y_node = Some(a11y::COMMAND_SEARCH_NODE_ID);
+            out.consumed = true;
+            out.needs_rebuild = true;
+            out.a11y_changed = true;
+            return out;
+        }
         let mut ctx = PanelEventCtx {
             snapshot: self.snapshot.as_deref(),
             hits: &self.hits,
@@ -934,6 +1121,32 @@ impl WorkspaceHost {
             }
         }
 
+        match next.command_search.as_ref() {
+            Some(search) => {
+                let next_param_id = search.parameter.as_ref().map(|p| p.id.clone());
+                if !self.command_search_was_open || next_param_id != self.command_search_param_id {
+                    self.command_search_query = search
+                        .parameter
+                        .as_ref()
+                        .and_then(|p| p.parameter.as_ref().map(|pm| pm.text.clone()))
+                        .unwrap_or_else(|| search.query.clone());
+                    self.command_search_param_id = next_param_id;
+                    self.focused_a11y_node = Some(a11y::COMMAND_SEARCH_NODE_ID);
+                }
+                self.command_search_was_open = true;
+            }
+            None => {
+                if self.command_search_was_open {
+                    self.command_search_was_open = false;
+                    self.command_search_query.clear();
+                    self.command_search_param_id = None;
+                    if self.focused_a11y_node == Some(a11y::COMMAND_SEARCH_NODE_ID) {
+                        self.focused_a11y_node = Some(a11y::DRAWING_CANVAS_NODE_ID);
+                    }
+                }
+            }
+        }
+
         self.snapshot = Some(next);
         snap_changed || reconciled || panels_reconciled
     }
@@ -1030,6 +1243,16 @@ impl WorkspaceHost {
                 self.window_chrome.clear_drag_click();
             }
             match hit.as_ref().map(|(_, t, _)| t) {
+                Some(HitTarget::DrawingTab { id }) => {
+                    self.pressed_header = Some(PressedHeaderControl::DrawingTab(id.clone()));
+                    out.consumed = true;
+                    return out;
+                }
+                Some(HitTarget::WorkspaceSwitch { id }) => {
+                    self.pressed_header = Some(PressedHeaderControl::WorkspaceSwitch(id.clone()));
+                    out.consumed = true;
+                    return out;
+                }
                 Some(HitTarget::HeaderDragRegion) => {
                     out.window_command = self.window_chrome.drag_region_down(event.pos, event.now_ns);
                     out.consumed = true;
@@ -1071,6 +1294,58 @@ impl WorkspaceHost {
                     out.a11y_changed = true;
                     return out;
                 }
+                Some(HitTarget::CommandSearchBackdrop | HitTarget::CommandSearchClose) => {
+                    out.actions.push(UiAction::CommandSearch {
+                        action: CommandSearchAction::Close,
+                    });
+                    out.consumed = true;
+                    out.needs_rebuild = true;
+                    out.a11y_changed = true;
+                    return out;
+                }
+                Some(HitTarget::CommandSearchInput) => {
+                    self.focused_a11y_node = Some(a11y::COMMAND_SEARCH_NODE_ID);
+                    out.consumed = true;
+                    out.a11y_changed = true;
+                    return out;
+                }
+                Some(HitTarget::CommandSearchResult { id, enabled, .. }) => {
+                    if *enabled {
+                        let value = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.command_search.as_ref().as_ref())
+                            .and_then(|cs| cs.parameter.as_ref())
+                            .map(|_| self.command_search_query.clone());
+                        out.actions.push(UiAction::CommandSearch {
+                            action: CommandSearchAction::Execute {
+                                id: id.clone(),
+                                value,
+                            },
+                        });
+                        out.needs_rebuild = true;
+                        out.a11y_changed = true;
+                    }
+                    out.consumed = true;
+                    return out;
+                }
+                Some(HitTarget::CanvasBarAction {
+                    context,
+                    action,
+                    enabled,
+                    ..
+                }) => {
+                    if *enabled {
+                        out.actions.push(UiAction::CanvasBarEdit {
+                            context: *context,
+                            action: Box::new(action.clone()),
+                        });
+                        out.needs_rebuild = true;
+                        out.a11y_changed = true;
+                    }
+                    out.consumed = true;
+                    return out;
+                }
                 _ => {}
             }
             let clicked_rename_input = hit
@@ -1082,8 +1357,15 @@ impl WorkspaceHost {
                     .send_host_event(Panel::Layers, PanelHostEvent::CommitInlineRename);
                 self.apply_event_response(commit_resp, &mut out);
             }
+            if hit.is_none() && self.focus_canvas() {
+                out.a11y_changed = true;
+            }
             hit_for_down = hit;
         } else if event.phase == PointerPhase::Move {
+            if self.pressed_header.is_some() {
+                out.consumed = true;
+                return out;
+            }
             if let Some(cmd) = self.window_chrome.drag_region_move(event.pos) {
                 out.consumed = true;
                 out.window_command = cmd;
@@ -1099,6 +1381,27 @@ impl WorkspaceHost {
                 return out;
             }
         } else if event.phase == PointerPhase::Up {
+            if let Some(pressed) = self.pressed_header.take() {
+                match (pressed, self.hits.hit_test(event.pos).map(|(_, t, _)| t)) {
+                    (
+                        PressedHeaderControl::DrawingTab(id),
+                        Some(HitTarget::DrawingTab { id: up_id }),
+                    ) if *up_id == id => {
+                        out.select_drawing_tab = Some(id);
+                    }
+                    (
+                        PressedHeaderControl::WorkspaceSwitch(id),
+                        Some(HitTarget::WorkspaceSwitch { id: up_id }),
+                    ) if *up_id == id => {
+                        out.actions.push(UiAction::WorkspaceManager {
+                            command: layer_ui::WorkspaceCommand::Switch { id },
+                        });
+                    }
+                    _ => {}
+                }
+                out.consumed = true;
+                return out;
+            }
             if self.window_chrome.drag_region_up() {
                 out.consumed = true;
                 return out;
@@ -1114,6 +1417,10 @@ impl WorkspaceHost {
                 return out;
             }
         } else if matches!(event.phase, PointerPhase::Cancel | PointerPhase::Leave) {
+            if self.pressed_header.take().is_some() {
+                out.consumed = true;
+                return out;
+            }
             let (consumed, needs_rebuild) = self.window_chrome.cancel();
             if consumed {
                 out.consumed = true;
@@ -1525,6 +1832,7 @@ impl WorkspaceHost {
                 );
             }
 
+            let work_area = resolved.work_area;
             self.header_geometry = Some(header_geom);
             self.resolved = Some(resolved);
             self.group_tabs = group_tabs;
@@ -1533,6 +1841,8 @@ impl WorkspaceHost {
             paint_host_overlays(
                 &snapshot,
                 self.workspace_close_recovery_open,
+                &self.command_search_query,
+                work_area,
                 viewport,
                 &colors,
                 &mut list,
@@ -1636,6 +1946,7 @@ impl WorkspaceHost {
         let overlay_key = overlay_fingerprint(
             self.snapshot.as_deref(),
             self.workspace_close_recovery_open,
+            &self.command_search_query,
         );
         let overlay_changed = overlay_key != self.last_overlay_key;
         self.last_overlay_key = overlay_key;
@@ -1757,6 +2068,10 @@ impl WorkspaceHost {
                     HitTarget::WorkspaceCloseRecoveryAction { discard: true }
                 )
             }),
+            "command-search" => self
+                .hits
+                .find_rect(|t| matches!(t, HitTarget::CommandSearchInput)),
+            "canvas-view-info" => Some(self.canvas_view_info_rect()),
             "zen" => self.hits.find_rect(|t| matches!(t, HitTarget::ZenButton)),
             "menu:main" => self
                 .hits
@@ -2053,16 +2368,435 @@ impl WorkspaceHost {
     }
 }
 
-fn overlay_fingerprint(snapshot: Option<&UiSnapshot>, workspace_recovery: bool) -> u64 {
+fn overlay_fingerprint(
+    snapshot: Option<&UiSnapshot>,
+    workspace_recovery: bool,
+    command_search_query: &str,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     workspace_recovery.hash(&mut h);
+    command_search_query.hash(&mut h);
     if let Some(snap) = snapshot {
         snap.host.host_error.hash(&mut h);
         snap.host.notice.as_ref().map(|n| n.text.as_str()).hash(&mut h);
         pending_close_confirm(&snap.host.requests).hash(&mut h);
+        if let Some(search) = snap.command_search.as_ref() {
+            true.hash(&mut h);
+            search.query.hash(&mut h);
+            search.selected.hash(&mut h);
+            search.parameter.as_ref().map(|p| p.id.as_str()).hash(&mut h);
+            search.results.len().hash(&mut h);
+            for item in search.results.iter().take(12) {
+                item.id.hash(&mut h);
+                item.label.hash(&mut h);
+                item.enabled.hash(&mut h);
+                item.selected.hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+        }
+        if let Some(bar) = snap.canvas_bar.as_ref() {
+            true.hash(&mut h);
+            bar.context.generation.hash(&mut h);
+            bar.items.len().hash(&mut h);
+            bar.completion.len().hash(&mut h);
+            for item in bar.items.iter().chain(&bar.completion) {
+                item.label.hash(&mut h);
+                item.accent.hash(&mut h);
+                if let ToolOption::Action { state, .. } = &item.option {
+                    state.enabled.hash(&mut h);
+                    state.selected.hash(&mut h);
+                }
+            }
+        } else {
+            false.hash(&mut h);
+        }
     }
     h.finish()
+}
+
+fn host_banner_rect(viewport: [f32; 2]) -> Rect {
+    let banner_w = (viewport[0] - 48.0).clamp(220.0, 520.0);
+    let banner_h = 36.0;
+    Rect::new(
+        ((viewport[0] - banner_w) * 0.5).round(),
+        (viewport[1] - banner_h - 18.0).max(8.0).round(),
+        banner_w,
+        banner_h,
+    )
+}
+
+fn paint_canvas_bar_overlay(
+    bar: &CanvasBarView,
+    viewport: [f32; 2],
+    colors: &ResolvedColors,
+    list: &mut DisplayList,
+    hits: &mut SceneHits,
+) {
+    struct BarButton {
+        author_id: String,
+        label: String,
+        display: String,
+        action: UiAction,
+        enabled: bool,
+        accent: bool,
+        checkable: bool,
+        selected: bool,
+    }
+
+    let mut buttons: Vec<BarButton> = Vec::new();
+    for item in bar.items.iter().chain(&bar.completion) {
+        if let Some(menu) = item.menu {
+            let (action, enabled) = match &item.option {
+                ToolOption::Action { state, .. } => {
+                    (UiAction::Invoke { command: state.id }, state.enabled)
+                }
+                _ => continue,
+            };
+            buttons.push(BarButton {
+                author_id: format!("canvas-bar-menu-{}", menu.id()),
+                label: item.label.to_string(),
+                display: item.label.to_string(),
+                action,
+                enabled,
+                accent: item.accent,
+                checkable: false,
+                selected: false,
+            });
+            continue;
+        }
+        match &item.option {
+            ToolOption::Action {
+                state, checkable, ..
+            } => {
+                let slug = a11y::command_id_slug(state.id);
+                let display = if item.label.is_empty() {
+                    state.label.to_string()
+                } else {
+                    item.label.to_string()
+                };
+                buttons.push(BarButton {
+                    author_id: format!("canvas-bar-{slug}"),
+                    label: state.label.to_string(),
+                    display,
+                    action: UiAction::Invoke { command: state.id },
+                    enabled: state.enabled,
+                    accent: item.accent,
+                    checkable: *checkable,
+                    selected: state.selected,
+                });
+            }
+            ToolOption::Choice {
+                id,
+                label,
+                segmented,
+                items,
+                ..
+            } => {
+                if *segmented {
+                    for (idx, entry) in items.iter().enumerate() {
+                        buttons.push(BarButton {
+                            author_id: format!("canvas-bar-choice-{id}-{idx}"),
+                            label: entry.label.to_string(),
+                            display: entry.label.to_string(),
+                            action: entry.action.clone(),
+                            enabled: entry.enabled,
+                            accent: false,
+                            checkable: true,
+                            selected: entry.selected,
+                        });
+                    }
+                } else if let Some(entry) = items.iter().find(|e| e.selected).or_else(|| items.first()) {
+                    buttons.push(BarButton {
+                        author_id: format!("canvas-bar-choice-{id}"),
+                        label: label.to_string(),
+                        display: entry.label.to_string(),
+                        action: entry.action.clone(),
+                        enabled: entry.enabled,
+                        accent: false,
+                        checkable: false,
+                        selected: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if buttons.is_empty() {
+        return;
+    }
+
+    let gap = 6.0_f32;
+    let pad = 6.0_f32;
+    let btn_h = 32.0_f32;
+    let widths: Vec<f32> = buttons
+        .iter()
+        .map(|b| (b.display.chars().count() as f32 * 7.2 + 20.0).clamp(36.0, 148.0))
+        .collect();
+    let total_w = (widths.iter().sum::<f32>()
+        + gap * widths.len().saturating_sub(1) as f32
+        + pad * 2.0)
+        .min((viewport[0] - 24.0).max(120.0));
+    let bar_h = btn_h + pad * 2.0;
+    let bar_rect = Rect::new(
+        ((viewport[0] - total_w) * 0.5).round(),
+        (viewport[1] - bar_h - 60.0).max(52.0).round(),
+        total_w,
+        bar_h,
+    );
+
+    list.push(DrawCmd::QuadSdf {
+        rect: bar_rect,
+        radii: Radii::uniform(14.0),
+        shape: ShapeKind::Squircle,
+        fill: colors.panel_glass,
+        border_color: colors.border,
+        border_width: 1.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+
+    let mut x = bar_rect.x + pad;
+    let avail = (bar_rect.width - pad * 2.0 - gap * widths.len().saturating_sub(1) as f32).max(32.0);
+    let raw_sum = widths.iter().sum::<f32>().max(1.0);
+    let scale = (avail / raw_sum).min(1.0);
+    for (btn, raw_w) in buttons.into_iter().zip(widths) {
+        let w = (raw_w * scale).max(24.0);
+        let r = Rect::new(x, bar_rect.y + pad, w, btn_h);
+        let fill = if btn.accent || btn.selected {
+            colors.accent
+        } else {
+            colors.control_fill
+        };
+        let fg = if btn.accent || btn.selected {
+            colors.accent_fg
+        } else if btn.enabled {
+            colors.text
+        } else {
+            colors.secondary_text
+        };
+        list.push(DrawCmd::QuadSdf {
+            rect: r,
+            radii: Radii::uniform(8.0),
+            shape: ShapeKind::Squircle,
+            fill,
+            border_color: colors.border,
+            border_width: 1.0,
+            transform: TransformId(0),
+            clip: None,
+            effect: EffectId(0),
+        });
+        list.push(DrawCmd::TextRun(
+            TextRun::new(
+                btn.display.as_str(),
+                Rect::new(r.x + 6.0, r.y + (r.height - 16.0) * 0.5, (r.width - 12.0).max(8.0), 16.0),
+                12.5,
+                fg,
+                TransformId(0),
+                None,
+                EffectId(0),
+            )
+            .with_align(TextAlign::Center)
+            .with_max_lines(Some(1)),
+        ));
+        hits.push(
+            r,
+            true,
+            None,
+            ComponentKey::Workspace,
+            HitTarget::CanvasBarAction {
+                context: bar.context,
+                action: btn.action,
+                author_id: btn.author_id,
+                label: btn.label,
+                enabled: btn.enabled,
+                checkable: btn.checkable,
+                selected: btn.selected,
+            },
+        );
+        x += w + gap;
+    }
+}
+
+fn paint_command_search_overlay(
+    search: &CommandSearchView,
+    query_text: &str,
+    work_area: Bounds,
+    viewport: [f32; 2],
+    colors: &ResolvedColors,
+    list: &mut DisplayList,
+    hits: &mut SceneHits,
+) {
+    let vp_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
+    hits.push(
+        vp_rect,
+        true,
+        None,
+        ComponentKey::Header,
+        HitTarget::CommandSearchBackdrop,
+    );
+
+    let placed = COMMAND_SEARCH_STYLE.placement(viewport, work_area, false);
+    let inset = COMMAND_SEARCH_STYLE.inset as f32;
+    let gap = COMMAND_SEARCH_STYLE.gap as f32;
+    let row_h = COMMAND_SEARCH_STYLE.row_height as f32;
+    let row_gap = 2.0_f32;
+    let card_w = placed.width.max(240.0).min((viewport[0] - 16.0).max(240.0));
+    let card_x = ((viewport[0] - card_w) * 0.5).max(8.0).round();
+    let card_y = placed.y.max(16.0).round();
+    let entering_param = search.parameter.is_some();
+    let max_rows = (((viewport[1] - card_y - 104.0) / (row_h + row_gap)).floor() as usize).clamp(1, 10);
+    let visible_rows = if entering_param {
+        0
+    } else {
+        search.results.len().min(max_rows)
+    };
+    let rows_h = if visible_rows > 0 {
+        gap + visible_rows as f32 * row_h + visible_rows.saturating_sub(1) as f32 * row_gap
+    } else {
+        0.0
+    };
+    let card_h = (inset * 2.0 + 32.0 + rows_h + 24.0).min((viewport[1] - card_y - 8.0).max(96.0));
+    let card = Rect::new(card_x, card_y, card_w, card_h);
+
+    list.push(DrawCmd::QuadSdf {
+        rect: card,
+        radii: Radii::uniform(COMMAND_SEARCH_STYLE.radius as f32),
+        shape: ShapeKind::Squircle,
+        fill: colors.panel_glass,
+        border_color: colors.border,
+        border_width: 1.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+
+    let close_sz = 32.0_f32;
+    let input_rect = Rect::new(
+        card.x + inset,
+        card.y + inset,
+        (card.width - inset * 2.0 - close_sz - gap).max(80.0),
+        32.0,
+    );
+    let close_rect = Rect::new(
+        card.max_x() - inset - close_sz,
+        card.y + inset,
+        close_sz,
+        close_sz,
+    );
+
+    list.push(DrawCmd::QuadSdf {
+        rect: input_rect,
+        radii: Radii::uniform(8.0),
+        shape: ShapeKind::Squircle,
+        fill: colors.control_fill,
+        border_color: colors.accent,
+        border_width: 1.5,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::TextRun(
+        TextRun::new(
+            query_text,
+            Rect::new(input_rect.x + 10.0, input_rect.y + 7.0, (input_rect.width - 20.0).max(8.0), 18.0),
+            13.0,
+            colors.text,
+            TransformId(0),
+            None,
+            EffectId(0),
+        )
+        .with_max_lines(Some(1)),
+    ));
+    hits.push(
+        input_rect,
+        true,
+        None,
+        ComponentKey::Header,
+        HitTarget::CommandSearchInput,
+    );
+
+    list.push(DrawCmd::QuadSdf {
+        rect: close_rect,
+        radii: Radii::uniform(8.0),
+        shape: ShapeKind::Squircle,
+        fill: colors.control_fill,
+        border_color: colors.border,
+        border_width: 1.0,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    list.push(DrawCmd::Icon {
+        rect: Rect::new(close_rect.x + 8.0, close_rect.y + 8.0, 16.0, 16.0),
+        name: "window-close",
+        tint: colors.text,
+        transform: TransformId(0),
+        clip: None,
+        effect: EffectId(0),
+    });
+    hits.push(
+        close_rect,
+        true,
+        None,
+        ComponentKey::Header,
+        HitTarget::CommandSearchClose,
+    );
+
+    if !entering_param {
+        let mut ry = input_rect.max_y() + gap;
+        for (idx, cmd) in search.results.iter().take(visible_rows).enumerate() {
+            let row_rect = Rect::new(card.x + inset, ry, card.width - inset * 2.0, row_h);
+            let is_selected = idx == search.selected;
+            let fill = if is_selected {
+                colors.selection_glass
+            } else {
+                [0.0; 4]
+            };
+            list.push(DrawCmd::QuadSdf {
+                rect: row_rect,
+                radii: Radii::uniform(8.0),
+                shape: ShapeKind::Squircle,
+                fill,
+                border_color: if is_selected { colors.accent } else { [0.0; 4] },
+                border_width: if is_selected { 1.0 } else { 0.0 },
+                transform: TransformId(0),
+                clip: None,
+                effect: EffectId(0),
+            });
+            let fg = if cmd.enabled {
+                colors.text
+            } else {
+                colors.secondary_text
+            };
+            list.push(DrawCmd::TextRun(
+                TextRun::new(
+                    cmd.label.as_str(),
+                    Rect::new(row_rect.x + 12.0, row_rect.y + (row_rect.height - 18.0) * 0.5, (row_rect.width - 24.0).max(8.0), 18.0),
+                    13.0,
+                    fg,
+                    TransformId(0),
+                    None,
+                    EffectId(0),
+                )
+                .with_max_lines(Some(1)),
+            ));
+            hits.push(
+                row_rect,
+                true,
+                None,
+                ComponentKey::Header,
+                HitTarget::CommandSearchResult {
+                    index: idx,
+                    id: cmd.id.clone(),
+                    enabled: cmd.enabled,
+                },
+            );
+            ry += row_h + row_gap;
+        }
+    }
 }
 
 fn paint_modal_dialog(
@@ -2180,14 +2914,21 @@ fn paint_modal_dialog(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_host_overlays(
     snapshot: &UiSnapshot,
     workspace_recovery: bool,
+    command_search_query: &str,
+    work_area: Bounds,
     viewport: [f32; 2],
     colors: &ResolvedColors,
     list: &mut DisplayList,
     hits: &mut SceneHits,
 ) {
+    if let Some(bar) = snapshot.canvas_bar.as_ref() {
+        paint_canvas_bar_overlay(bar, viewport, colors, list, hits);
+    }
+
     if let Some(message) = snapshot
         .host
         .host_error
@@ -2195,14 +2936,7 @@ fn paint_host_overlays(
         .or_else(|| snapshot.host.notice.as_ref().map(|n| n.text.as_str()))
     {
         let is_error = snapshot.host.host_error.is_some();
-        let banner_w = (viewport[0] - 48.0).clamp(220.0, 520.0);
-        let banner_h = 36.0;
-        let banner = Rect::new(
-            ((viewport[0] - banner_w) * 0.5).round(),
-            (viewport[1] - banner_h - 18.0).max(8.0).round(),
-            banner_w,
-            banner_h,
-        );
+        let banner = host_banner_rect(viewport);
         list.push(DrawCmd::QuadSdf {
             rect: banner,
             radii: Radii::uniform(12.0),
@@ -2227,6 +2961,18 @@ fn paint_host_overlays(
             .with_align(TextAlign::Center)
             .with_max_lines(Some(1)),
         ));
+    }
+
+    if let Some(search) = snapshot.command_search.as_ref() {
+        paint_command_search_overlay(
+            search,
+            command_search_query,
+            work_area,
+            viewport,
+            colors,
+            list,
+            hits,
+        );
     }
 
     if let Some((req_id, heading)) = pending_close_confirm(&snapshot.host.requests) {

@@ -174,6 +174,22 @@ fn active_document_title(snapshot: &UiSnapshot) -> String {
     }
 }
 
+fn workspaces_switcher_width(snapshot: &UiSnapshot, theme: &UiTheme) -> f32 {
+    let switcher = &snapshot.layout.workspace_switcher;
+    if switcher.is_empty() {
+        return theme.header_workspaces_width;
+    }
+    let mut width = theme.header_menu_bar_pad * 2.0;
+    for (idx, choice) in switcher.iter().enumerate() {
+        if idx > 0 {
+            width += theme.gap_sm;
+        }
+        width += (choice.name.chars().count() as f32 * theme.header_menu_char_width + 18.0)
+            .clamp(48.0, 130.0);
+    }
+    width.max(theme.header_workspaces_width)
+}
+
 fn menu_labels_width(snapshot: &UiSnapshot, theme: &UiTheme) -> f32 {
     let loc = &snapshot.settings.localization;
     let mut width = theme.header_menu_bar_pad * 2.0;
@@ -217,13 +233,14 @@ pub fn resolve_header_geometry_with_chrome(
     let size = projected.size;
     let active_title = active_document_title(snapshot);
     let menus_w = menu_labels_width(snapshot, theme);
+    let workspaces_w = workspaces_switcher_width(snapshot, theme);
 
     let metrics: Vec<HeaderMetric> = projected
         .entries()
         .map(|entry| {
             let width = match entry.item {
                 HeaderItem::MenuLabels => menus_w,
-                HeaderItem::Workspaces => theme.header_workspaces_width,
+                HeaderItem::Workspaces => workspaces_w,
                 HeaderItem::DocumentTitle => (active_title.chars().count() as f32 * theme.header_title_char_width
                     + theme.header_title_pad)
                     .clamp(theme.header_title_min_width, theme.header_title_max_width),
@@ -362,17 +379,37 @@ fn paint_header_into(
             )
         };
         match entry.item {
-            HeaderItem::DocumentTitle => builder.push_text(
-                active_title.as_str(),
-                center_text_rect(12.0),
-                theme.font_header,
-                colors.text,
-                theme.weight_medium,
-                TextAlign::Center,
-                TransformId(0),
-                None,
-                effect,
-            ),
+            HeaderItem::DocumentTitle => {
+                builder.push_text(
+                    active_title.as_str(),
+                    center_text_rect(12.0),
+                    theme.font_header,
+                    colors.text,
+                    theme.weight_medium,
+                    TextAlign::Center,
+                    TransformId(0),
+                    None,
+                    effect,
+                );
+                if !zen_mode && !snapshot.document.tabs.is_empty() {
+                    let count = snapshot.document.tabs.len() as f32;
+                    let tab_w = (rect.width / count).max(1.0);
+                    for (idx, tab) in snapshot.document.tabs.iter().enumerate() {
+                        let tx = rect.x + idx as f32 * tab_w;
+                        let w = if idx + 1 == snapshot.document.tabs.len() {
+                            (rect.max_x() - tx).max(1.0)
+                        } else {
+                            tab_w
+                        };
+                        builder.hits.push(
+                            Rect::new(tx, rect.y, w, rect.height),
+                            true,
+                            None,
+                            HitTarget::DrawingTab { id: tab.id.clone() },
+                        );
+                    }
+                }
+            }
             HeaderItem::MenuLabels => {
                 if geometry.compact.contains(&entry.id) || rect.width < theme.header_compact_menu_threshold {
                     let icon_sz = (size.icon() as f32).min(rect.width - theme.gap_lg).max(theme.icon_chevron);
@@ -419,14 +456,68 @@ fn paint_header_into(
                 }
             }
             HeaderItem::Workspaces => {
-                let ws_label = if layout.panel_group(layer_ui::Panel::Histogram).is_some() {
-                    "Photo"
-                } else if layout.panel_group(layer_ui::Panel::Navigator).is_some() {
-                    "Paint"
+                let switcher = &snapshot.layout.workspace_switcher;
+                if switcher.is_empty() {
+                    let ws_label = if layout.panel_group(layer_ui::Panel::Histogram).is_some() {
+                        "Photo"
+                    } else if layout.panel_group(layer_ui::Panel::Navigator).is_some() {
+                        "Paint"
+                    } else {
+                        "Sketch"
+                    };
+                    builder.push_text(ws_label, center_text_rect(12.0), theme.font_label, colors.text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect);
                 } else {
-                    "Sketch"
-                };
-                builder.push_text(ws_label, center_text_rect(12.0), theme.font_label, colors.text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect);
+                    let active_id = snapshot.layout.workspace_id.as_deref();
+                    let pad = theme.gap_sm;
+                    let gap = theme.gap_sm;
+                    let raw_widths: Vec<f32> = switcher
+                        .iter()
+                        .map(|c| (c.name.chars().count() as f32 * theme.header_menu_char_width + 18.0).clamp(48.0, 130.0))
+                        .collect();
+                    let avail = (rect.width - pad * 2.0 - gap * switcher.len().saturating_sub(1) as f32).max(24.0);
+                    let scale = (avail / raw_widths.iter().sum::<f32>().max(1.0)).min(1.0);
+                    let pill_h = (rect.height - 6.0).max(16.0);
+                    let pill_y = rect.y + (rect.height - pill_h) * 0.5;
+                    let mut sx = rect.x + pad;
+                    for (choice, raw_w) in switcher.iter().zip(raw_widths.iter()) {
+                        let w = (raw_w * scale).max(16.0);
+                        let item_rect = Rect::new(sx, pill_y, w, pill_h);
+                        let active = active_id == Some(choice.id.as_str());
+                        if active {
+                            builder.push_quad(
+                                item_rect,
+                                Radii::uniform(pill_h * 0.5),
+                                ShapeKind::Squircle,
+                                Color(colors.accent).with_alpha(0.22).to_array(),
+                                colors.border,
+                                0.0,
+                                TransformId(0),
+                                None,
+                                effect,
+                            );
+                        }
+                        builder.push_text(
+                            choice.name.as_str(),
+                            Rect::new(sx + 4.0, rect.y + (rect.height - theme.line_height_lg) * 0.5, (w - 8.0).max(8.0), theme.line_height_lg),
+                            theme.font_label,
+                            colors.text,
+                            theme.weight_medium,
+                            TextAlign::Center,
+                            TransformId(0),
+                            None,
+                            effect,
+                        );
+                        if !zen_mode {
+                            builder.hits.push(
+                                item_rect,
+                                true,
+                                None,
+                                HitTarget::WorkspaceSwitch { id: choice.id.clone() },
+                            );
+                        }
+                        sx += w + gap;
+                    }
+                }
             }
             HeaderItem::Clock => builder.push_text("12:00", center_text_rect(theme.gap_md), theme.font_body, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect),
             HeaderItem::Battery => builder.push_text("100%", center_text_rect(theme.gap_sm), theme.font_caption, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect),
@@ -452,7 +543,8 @@ fn paint_header_into(
         }
 
         if !zen_mode
-            && !matches!(entry.item, HeaderItem::Space | HeaderItem::MenuLabels)
+            && !matches!(entry.item, HeaderItem::Space | HeaderItem::MenuLabels | HeaderItem::DocumentTitle)
+            && !(entry.item == HeaderItem::Workspaces && !snapshot.layout.workspace_switcher.is_empty())
             && entry.item.title_bar_role(documents) != TitleBarRole::TitleBar
         {
             let target = if matches!(entry.item, HeaderItem::Menu) {

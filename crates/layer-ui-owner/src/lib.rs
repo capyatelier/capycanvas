@@ -6,8 +6,9 @@ pub mod owner_state;
 pub use app::{CanvasHostInit, GpuApp};
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
-    CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, PublishedBackdropSource,
-    headless_pen_device_info, to_backdrop_regions, wayland_pen_device_info,
+    CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,
+    PublishedBackdropSource, headless_pen_device_info, to_backdrop_regions,
+    wayland_pen_device_info, win32_pen_device_info,
 };
 pub use owner::{OwnerInit, OwnerSender, spawn_owner_thread};
 pub use owner_state::{

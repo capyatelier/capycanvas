@@ -6,9 +6,11 @@ pub struct CanvasPlatform {
     pub hdr_color_space: (wgpu::SurfaceColorSpaces, wgpu::SurfaceColorSpace),
     pub presentation_refusal: fn(&wgpu::SurfaceCapabilities) -> Option<String>,
     pub configure_surface: fn(&mut wgpu::SurfaceConfiguration, &wgpu::SurfaceCapabilities),
+    pub swap_chain_addresses: fn(&wgpu::Surface<'_>) -> Vec<String>,
     pub monotonic_ns: fn() -> u64,
     pub thread_cpu_ms: fn() -> f64,
     pub frames_in_flight: usize,
+    pub release_after_gpu: bool,
 }
 
 impl CanvasPlatform {
@@ -37,9 +39,11 @@ impl CanvasPlatform {
             hdr_color_space: (wgpu::SurfaceColorSpaces::PASS_THROUGH, wgpu::SurfaceColorSpace::PassThrough),
             presentation_refusal: |_| None,
             configure_surface: |_, _| {},
+            swap_chain_addresses: |_| Vec::new(),
             monotonic_ns: test_now_ns,
             thread_cpu_ms: || 0.,
             frames_in_flight: 2,
+            release_after_gpu: false,
         }
     }
 }
