@@ -448,9 +448,9 @@ fn main() {
         if let Some(state) = l1e_state.as_mut() {
             state.build(logical_vp, args.scale, frame)
         } else if args.scene == "l1" {
-            l1_benchmark_scene(logical_vp, args.scale, true, offset)
+            l1_benchmark_scene(logical_vp, args.scale, true, offset).scene
         } else {
-            g0_benchmark_scene(logical_vp, args.scale, true, offset)
+            g0_benchmark_scene(logical_vp, args.scale, true, offset).scene
         }
     };
 

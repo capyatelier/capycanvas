@@ -59,12 +59,12 @@ fn failed_acquire_backoff(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurfaceRole {
+enum SurfaceRole {
     MainWindow,
     Popup,
 }
 
-pub fn pick_present_mode(
+fn pick_present_mode(
     role: SurfaceRole,
     caps: &wgpu::SurfaceCapabilities,
 ) -> wgpu::PresentMode {
@@ -515,7 +515,7 @@ pub fn upload_rgba_texture(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_compositor_thread<App: CtkApp>(
+pub(crate) fn spawn_compositor_thread<App: CtkApp>(
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -1218,7 +1218,8 @@ mod tests {
     #[test]
     fn local_transform_order_rejects_stale_ui_override_after_newer_shell_update() {
         let mut order = LocalTransformOrder::default();
-        let tx = TransformId(7);
+        let mut t = ctk_scene::TransformTree::new();
+        let tx = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         assert!(order.accept(tx, 10));
         assert!(!order.accept(tx, 8));
         assert!(order.accept(tx, 10));

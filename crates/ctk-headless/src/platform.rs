@@ -371,8 +371,6 @@ impl ShellHandle for HeadlessShellHandle {
 
 pub struct HeadlessEmbeddedHost {
     pub driver: HeadlessPresentationDriver,
-    pub clock: Arc<SyntheticClock>,
-    pub initial_scale: f64,
 }
 
 pub struct HeadlessShellController {
@@ -540,8 +538,6 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
         let initial_scale = self.window.clamped_scale();
         let embedded = HeadlessEmbeddedHost {
             driver: self.driver.clone(),
-            clock: self.clock.clone(),
-            initial_scale,
         };
         let window_config = self.window;
         let clock = self.clock;

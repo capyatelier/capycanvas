@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use layer_core::color::{RgbSpace, oklab};
 use ctk_render::{
@@ -10,8 +10,11 @@ use ctk_scene::{
     f32_key,
 };
 
-pub const COLOR_CONTROL_NODE_ID: CustomNodeId = CustomNodeId(1);
-pub const GRADIENT_BAR_NODE_ID: CustomNodeId = CustomNodeId(2);
+static COLOR_CONTROL_NODE: LazyLock<CustomNodeId> = LazyLock::new(CustomNodeId::allocate);
+static GRADIENT_BAR_NODE: LazyLock<CustomNodeId> = LazyLock::new(CustomNodeId::allocate);
+
+pub fn color_control_node_id() -> CustomNodeId { *COLOR_CONTROL_NODE }
+pub fn gradient_bar_node_id() -> CustomNodeId { *GRADIENT_BAR_NODE }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorControlKind {
@@ -108,7 +111,7 @@ pub fn color_control_cmd(
         ColorControlKind::HdrSwatch => None,
     };
     DrawCmd::Custom(CustomDraw {
-        node: COLOR_CONTROL_NODE_ID,
+        node: color_control_node_id(),
         rect,
         cache_key,
         cache_group: kind_id,
@@ -165,7 +168,7 @@ pub fn gradient_bar_cmd(
         None
     };
     DrawCmd::Custom(CustomDraw {
-        node: GRADIENT_BAR_NODE_ID,
+        node: gradient_bar_node_id(),
         rect,
         cache_key,
         cache_group: 0,
@@ -180,13 +183,13 @@ pub fn gradient_bar_cmd(
 pub fn is_color_control_cmd(cmd: &DrawCmd, kind: ColorControlKind) -> bool {
     matches!(
         cmd,
-        DrawCmd::Custom(draw) if draw.node == COLOR_CONTROL_NODE_ID && draw.cache_group == kind.id()
+        DrawCmd::Custom(draw) if draw.node == color_control_node_id() && draw.cache_group == kind.id()
     )
 }
 
 pub fn register_capy_render_nodes(renderer: &mut UiRenderer) {
-    renderer.register_custom_node(COLOR_CONTROL_NODE_ID, Box::new(ColorControlNode::default()));
-    renderer.register_custom_node(GRADIENT_BAR_NODE_ID, Box::new(GradientBarNode::default()));
+    renderer.register_custom_node(color_control_node_id(), Box::new(ColorControlNode::default()));
+    renderer.register_custom_node(gradient_bar_node_id(), Box::new(GradientBarNode::default()));
 }
 
 fn push_f32s(buf: &mut Vec<u8>, values: &[f32]) {
@@ -1371,9 +1374,9 @@ mod gpu_tests {
                 [
                     30.0, shape_id, 1.0, 0.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
                 ],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             ));
             let tx = SceneTransaction {
                 display_list: list,
@@ -1414,9 +1417,9 @@ mod gpu_tests {
             [
                 30.0, 0.0, 4.0, 4.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
             ],
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         ));
         hdr_list.push(color_control_cmd(
             Rect::new(16.0, 16.0, 224.0, 256.0),
@@ -1435,9 +1438,9 @@ mod gpu_tests {
                 4.0,
                 2.3,
             ],
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         ));
         let hdr_tx = SceneTransaction {
             display_list: hdr_list,
@@ -1476,9 +1479,9 @@ mod gpu_tests {
             Rect::new(32.0, 32.0, 64.0, 64.0),
             ColorControlKind::HdrSwatch,
             [8.0, 8.0, 8.0, 0.5, 32.0, 1.0, 4.0, 8.0, 0.0, 2.3, 0.0, 0.0],
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         ));
         let sw_tx = SceneTransaction {
             display_list: sw_list,
@@ -1517,9 +1520,9 @@ mod gpu_tests {
             Rect::new(8.0, 16.0, 240.0, 32.0),
             ColorControlKind::EvRamp,
             [1.0, 1.0, 1.0, -2.0, 4.0, 8.0, 8.0, 0.0, 0.0, 2.3, 0.0, 0.0],
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         ));
         let pq_tx = SceneTransaction {
             display_list: pq_list,
@@ -1579,9 +1582,9 @@ mod gpu_tests {
             &stops,
             GradientInterpolation::Oklab,
             layer_color::TRANSPARENCY_CHECKER_CELL,
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         ));
         let tx = SceneTransaction {
             display_list: list,
@@ -1644,9 +1647,9 @@ mod gpu_tests {
                 [
                     hue, 0.0, 1.0, 0.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
                 ],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             ));
             SceneTransaction {
                 display_list: list,
@@ -1739,9 +1742,9 @@ mod gpu_tests {
                 fill: [0.25, 0.25, 0.25, 1.0],
                 border_color: [0.0; 4],
                 border_width: 0.0,
-                transform: TransformId(0),
+                transform: TransformId::ROOT,
                 clip: None,
-                effect: EffectId(0),
+                effect: EffectId::ROOT,
             });
             let mut wheel = color_control_cmd(
                 Rect::new(16.0, 16.0, 224.0, 224.0),
@@ -1749,9 +1752,9 @@ mod gpu_tests {
                 [
                     30.0, 0.0, 4.0, 4.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, 1.0, 0.0,
                 ],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             );
             let mut hdr_arc = color_control_cmd(
                 Rect::new(16.0, 16.0, 224.0, 256.0),
@@ -1770,9 +1773,9 @@ mod gpu_tests {
                     4.0,
                     2.3,
                 ],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             );
             if !cached {
                 if let DrawCmd::Custom(ref mut draw) = wheel {

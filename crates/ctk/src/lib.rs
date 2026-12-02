@@ -15,42 +15,37 @@ pub mod text_edit;
 pub mod theme;
 pub mod window_chrome;
 
-pub use a11y::{BuiltTree, FocusPriority, NodeOwners, Region, TreeBuilder};
+pub use a11y::{FocusPriority, TreeBuilder};
 pub use component::{
-    Component, ScrollController, ScrollView, SliderController, SliderGroup, SliderHit,
-    slider_fraction,
+    Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
+    SliderGroup, SliderHit,
 };
 pub use dispatch::{
-    ActiveCapture, CaptureAction, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
-    DEFAULT_DRAG_SLOP, EventResponse, GestureArbiter, GestureDecision, InputDispatcher,
-    MouseButton, PointerEvent, PointerPhase, PointerSource, ScrollInput,
+    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP, EventResponse,
+    GestureArbiter, GestureDecision, MouseButton, PointerEvent, PointerPhase, PointerSource,
+    ScrollInput,
 };
-pub use glass::{GlassOwnership, GlassSurfaceId, GlassSurfaceState, StillBackdropRect};
+pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect};
 pub use hit::{
-    HitEntry, HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit,
-    SCROLL_HIT_OVERSCAN_PX, ScrollHitOffset, circle_contains, in_scroll_hit_range,
+    HitRegistry, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset, in_scroll_hit_range,
     select_scrollable_index,
 };
 pub use motion::{
-    AnimationStepOutcome, BUBBLE_SPRING_STEP_S, CompositorMotionState, DirectGestureBinding,
-    DirectScrollTarget, OpacityAnim, ScrollFlingAnim, SpringBubbleAnim, TransformAnim,
-    ZEN_FADE_DURATION_NS,
+    AnimationStepOutcome, CompositorMotionState, DirectGestureBinding, DirectScrollTarget,
+    OpacityAnim, ScrollFlingAnim, SpringBubbleAnim, TransformAnim,
 };
 pub use palette::{PopupStyle, ResolvedColors, SliderStyle, WidgetStyle};
-pub use placement::{
-    Placement, PlacementAlign, PlacementRequest, PlacementSide, clamp_to_viewport,
-    normalize_anchor, place_anchored,
-};
-pub use popup::{PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, paint_popup_scene};
+pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
+pub use popup::{PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupSceneProps};
 pub use retained::{
-    RetainedSubtree, SpliceOffsets, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget,
-    SubtreeTransform, rect_bits, write_transform_node,
+    RetainedSubtree, SpliceOffsets, SubtreeBuilder, SubtreeSpliceTarget, SubtreeTransform,
+    rect_bits,
 };
 pub use sliders::{
-    LabeledSliderLayout, MAX_POOLED_VISIBLE_ROWS, MenuButtonLayout, NavigatorOverviewSpec,
-    ScrollBinding, ScrollKey, SliderId, VIRTUAL_OVERSCAN_ROWS, paint_axis_slider,
-    paint_compact_slider, paint_labeled_slider, paint_menu_button, paint_separator,
-    paint_toggle_switch, slider_thumb_offset, visible_row_range,
+    AxisSliderProps, CompactSliderProps, LabeledSliderLayout, LabeledSliderProps,
+    MAX_POOLED_VISIBLE_ROWS, MenuButtonLayout, MenuButtonProps, ScrollAreaKey, ScrollBinding,
+    SeparatorProps, SliderId, ToggleSwitchProps, VIRTUAL_OVERSCAN_ROWS, slider_thumb_offset,
+    visible_row_range,
 };
 pub use text_edit::{
     ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
@@ -58,11 +53,10 @@ pub use text_edit::{
 };
 pub use theme::ThemeMetrics;
 pub use window_chrome::{
-    DOUBLE_CLICK_DIST, DOUBLE_CLICK_MS, DOUBLE_CLICK_NS, FLOATING_WINDOW_CORNER_RADIUS,
-    TiledEdges, WINDOW_CONTROL_SPACING, WINDOW_DRAG_SLOP, WindowCapabilities,
+    FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlButton,
-    WindowControlColors, WindowControlLabels, WindowControlMetrics, concentric_window_radii,
-    paint_window_controls,
+    WindowControlColors, WindowControlLabels, WindowControlMetrics, WindowControlsProps,
+    concentric_window_radii,
 };
 
 #[cfg(test)]

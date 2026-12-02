@@ -11,7 +11,8 @@ use ctk::{
 use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
 use crate::panel_ctx::{
-    PanelContentContext, paint_menu_button_row, paint_toolbar_slider, resolve_slider_fill_and_text,
+    MenuButtonRowProps, PaintTarget, PanelContentContext, paint_menu_button_row,
+    paint_toolbar_slider, resolve_slider_fill_and_text,
 };
 use crate::panels::{
     AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView,
@@ -19,7 +20,7 @@ use crate::panels::{
 };
 use crate::property_nodes::{PropertyTarget, SliderTransformBinding};
 use crate::theme::bounds_to_rect;
-use crate::workspace::paint_grip_dots;
+use crate::workspace::{GripDotsStyle, paint_grip_dots};
 
 pub const TOOLBAR_DEPS: PanelDeps = PanelDeps::COMMANDS
     .union(PanelDeps::BRUSH_STATE)
@@ -68,10 +69,10 @@ impl PanelView for ToolbarPanel {
         (200.0, None)
     }
 
-    fn paint(&mut self, _ctx: &mut PanelContentContext<'_>, _body: Rect) {}
+    fn paint(&self, _ctx: &mut PanelContentContext<'_>, _body: Rect) {}
 
     fn paint_group_body(
-        &mut self,
+        &self,
         layout: &DockLayout,
         group: &GroupPlacement,
         body: Rect,
@@ -174,7 +175,18 @@ pub fn paint_toolbar_tiles(
     if let Some(grip) = tile_layout.grip {
         let gr = Rect::new(body.x + grip.x, body.y + grip.y, grip.width, grip.height);
         if !gr.is_empty() {
-            paint_grip_dots(gr, group.axis, ctx.colors.secondary_text, &theme, ctx.tx, Some(ctx.clip), ctx.effect, ctx.list);
+            paint_grip_dots(
+                gr,
+                GripDotsStyle {
+                    axis: group.axis,
+                    color: ctx.colors.secondary_text,
+                    tx: ctx.tx,
+                    clip: Some(ctx.clip),
+                    effect: ctx.effect,
+                },
+                &theme,
+                ctx.list,
+            );
             if ctx.interactive {
                 ctx.hits.push(
                     gr.translate(ctx.translation[0], ctx.translation[1]),
@@ -283,7 +295,8 @@ pub fn paint_toolbar_tool_options(
                 } else {
                     let sel = items.iter().find(|i| i.selected).or_else(|| items.first());
                     let label = sel.map_or("", |i| i.label.as_ref());
-                    paint_menu_button_row(ctx, Rect::new(r.x, r.y + theme.gap_sm, r.width, (r.height - theme.gap_lg).max(22.0)), sel.map(|i| i.icon), label, ctx.tx, ctx.clip, 0.0, None, rect, None);
+                    let target = PaintTarget::static_in(ctx);
+                    paint_menu_button_row(ctx, MenuButtonRowProps { rect: Rect::new(r.x, r.y + theme.gap_sm, r.width, (r.height - theme.gap_lg).max(22.0)), icon: sel.map(|i| i.icon), label, target, viewport: rect, action: None });
                 }
             }
             ToolOption::Action { state, .. } => {

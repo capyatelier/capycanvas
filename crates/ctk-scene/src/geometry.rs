@@ -1,118 +1,30 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Point {
-    pub x: f32,
-    pub y: f32,
-}
-
-impl Point {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
-
-    pub const fn new(x: f32, y: f32) -> Self {
-        Self { x, y }
-    }
-
-    pub fn offset(self, dx: f32, dy: f32) -> Self {
-        Self {
-            x: self.x + dx,
-            y: self.y + dy,
-        }
-    }
-
-    pub fn scale(self, factor: f32) -> Self {
-        Self {
-            x: self.x * factor,
-            y: self.y * factor,
-        }
-    }
-
-    pub const fn to_array(self) -> [f32; 2] {
-        [self.x, self.y]
-    }
-
-    pub const fn from_array(v: [f32; 2]) -> Self {
-        Self { x: v[0], y: v[1] }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
     pub width: f32,
     pub height: f32,
 }
 
 impl Size {
-    pub const ZERO: Self = Self {
-        width: 0.0,
-        height: 0.0,
-    };
-    pub const INFINITY: Self = Self {
-        width: f32::INFINITY,
-        height: f32::INFINITY,
-    };
-
     pub const fn new(width: f32, height: f32) -> Self {
         Self { width, height }
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.width <= 0.0
-            || self.height <= 0.0
-            || !self.width.is_finite()
-            || !self.height.is_finite()
-    }
-
-    pub fn scale(self, factor: f32) -> Self {
-        Self {
-            width: self.width * factor,
-            height: self.height * factor,
-        }
-    }
-
-    pub const fn to_array(self) -> [f32; 2] {
-        [self.width, self.height]
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges {
-    pub top: f32,
-    pub right: f32,
-    pub bottom: f32,
-    pub left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
 }
 
 impl Edges {
-    pub const ZERO: Self = Self {
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
-    };
-
     pub const fn all(v: f32) -> Self {
         Self {
             top: v,
             right: v,
             bottom: v,
             left: v,
-        }
-    }
-
-    pub const fn symmetric(vertical: f32, horizontal: f32) -> Self {
-        Self {
-            top: vertical,
-            right: horizontal,
-            bottom: vertical,
-            left: horizontal,
-        }
-    }
-
-    pub const fn new(top: f32, right: f32, bottom: f32, left: f32) -> Self {
-        Self {
-            top,
-            right,
-            bottom,
-            left,
         }
     }
 
@@ -141,12 +53,6 @@ impl Radii {
 
     pub fn scale(self, factor: f32) -> Self {
         Self(self.0.map(|r| r * factor))
-    }
-
-    pub fn max_radius(self) -> f32 {
-        self.0
-            .into_iter()
-            .fold(0.0_f32, |acc, r| acc.max(r.max(0.0)))
     }
 
     pub fn clamped(self, width: f32, height: f32) -> Self {
@@ -198,20 +104,11 @@ impl Rect {
         }
     }
 
-    pub const fn from_origin_size(origin: Point, size: Size) -> Self {
-        Self {
-            x: origin.x,
-            y: origin.y,
-            width: size.width,
-            height: size.height,
-        }
-    }
-
-    pub const fn min_x(self) -> f32 {
+    const fn min_x(self) -> f32 {
         self.x
     }
 
-    pub const fn min_y(self) -> f32 {
+    const fn min_y(self) -> f32 {
         self.y
     }
 
@@ -221,27 +118,6 @@ impl Rect {
 
     pub fn max_y(self) -> f32 {
         self.y + self.height
-    }
-
-    pub const fn origin(self) -> Point {
-        Point {
-            x: self.x,
-            y: self.y,
-        }
-    }
-
-    pub const fn size(self) -> Size {
-        Size {
-            width: self.width,
-            height: self.height,
-        }
-    }
-
-    pub fn center(self) -> Point {
-        Point {
-            x: self.x + self.width * 0.5,
-            y: self.y + self.height * 0.5,
-        }
     }
 
     pub fn is_empty(self) -> bool {
@@ -346,80 +222,6 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Constraints {
-    pub min: Size,
-    pub max: Size,
-}
-
-impl Default for Constraints {
-    fn default() -> Self {
-        Self::unbounded()
-    }
-}
-
-impl Constraints {
-    pub const fn new(min: Size, max: Size) -> Self {
-        Self { min, max }
-    }
-
-    pub const fn tight(size: Size) -> Self {
-        Self {
-            min: size,
-            max: size,
-        }
-    }
-
-    pub const fn loose(max: Size) -> Self {
-        Self {
-            min: Size::ZERO,
-            max,
-        }
-    }
-
-    pub const fn unbounded() -> Self {
-        Self {
-            min: Size::ZERO,
-            max: Size::INFINITY,
-        }
-    }
-
-    pub fn is_tight(self) -> bool {
-        self.min.width.is_finite()
-            && self.min.height.is_finite()
-            && self.min.width == self.max.width
-            && self.min.height == self.max.height
-    }
-
-    pub fn constrain(self, size: Size) -> Size {
-        Size {
-            width: size.width.clamp(self.min.width, self.max.width),
-            height: size.height.clamp(self.min.height, self.max.height),
-        }
-    }
-
-    pub fn deflate(self, edges: Edges) -> Self {
-        let horizontal = edges.horizontal();
-        let vertical = edges.vertical();
-        let min_w = (self.min.width - horizontal).max(0.0);
-        let min_h = (self.min.height - vertical).max(0.0);
-        let max_w = if self.max.width.is_finite() {
-            (self.max.width - horizontal).max(min_w)
-        } else {
-            f32::INFINITY
-        };
-        let max_h = if self.max.height.is_finite() {
-            (self.max.height - vertical).max(min_h)
-        } else {
-            f32::INFINITY
-        };
-        Self {
-            min: Size::new(min_w, min_h),
-            max: Size::new(max_w, max_h),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PixelRect {
     pub x: u32,
@@ -445,7 +247,7 @@ impl PixelRect {
         }
     }
 
-    pub const fn from_bounds(min_x: u32, min_y: u32, max_x: u32, max_y: u32) -> Self {
+    const fn from_bounds(min_x: u32, min_y: u32, max_x: u32, max_y: u32) -> Self {
         if max_x <= min_x || max_y <= min_y {
             Self::EMPTY
         } else {
@@ -467,11 +269,11 @@ impl PixelRect {
         }
     }
 
-    pub const fn min_x(self) -> u32 {
+    pub(crate) const fn min_x(self) -> u32 {
         self.x
     }
 
-    pub const fn min_y(self) -> u32 {
+    pub(crate) const fn min_y(self) -> u32 {
         self.y
     }
 

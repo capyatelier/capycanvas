@@ -2,15 +2,18 @@ use std::sync::OnceLock;
 
 use layer_ui::{Settings, Theme, ThemePalette};
 use ctk_scene::{
-    ClipNode, ClipTree, Color, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode, HitRegion,
-    HitTestRegions, NodeId, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextAlign,
+    ClipNode, ClipTree, Color, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
+    HitRegionBuilder, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextAlign,
     TextRun, TransformId, TransformTree,
 };
 
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::theme::{UI_THEME, color_from_glass, color_from_hex, default_platform};
 
-pub const MOVING_PANEL_TRANSFORM_ID: TransformId = TransformId(1);
+pub struct BenchmarkScene {
+    pub scene: SceneTransaction,
+    pub moving_panel_transform: TransformId,
+}
 
 fn cached_palette(dark: bool) -> &'static ThemePalette {
     static PALETTES: OnceLock<[ThemePalette; 2]> = OnceLock::new();
@@ -30,21 +33,21 @@ pub fn g0_benchmark_scene(
     scale: f32,
     dark: bool,
     moving_panel_offset: [f32; 2],
-) -> SceneTransaction {
+) -> BenchmarkScene {
     let palette = cached_palette(dark);
     let metrics = UI_THEME;
     let surface_radius = metrics.surface_radius;
 
     let vp = Size::new(viewport[0], viewport[1]);
     let mut transforms = TransformTree::new();
-    let moving_tx = transforms.push(Some(TransformId(0)), moving_panel_offset, [1.0, 1.0]);
+    let moving_tx = transforms.push(Some(TransformId::ROOT), moving_panel_offset, [1.0, 1.0]);
     transforms.resolve();
 
     let mut clips = ClipTree::new();
     let effects = EffectTree::new();
     let scrolls = ScrollTree::new();
     let mut list = DisplayList::new(vp, scale);
-    let mut hit_regions = Vec::new();
+    let mut hit_regions = HitRegionBuilder::new();
 
     let margin = 8.0_f32;
     let header_h = 44.0_f32;
@@ -75,9 +78,9 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.panel_shadow_offset],
         blur_radius: metrics.panel_shadow_blur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: header_rect,
@@ -86,16 +89,11 @@ pub fn g0_benchmark_scene(
         border_color,
         border_width: 1.0,
         mode: GlassMode::StillCanvasBlur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
-    hit_regions.push(HitRegion {
-        id: NodeId(1),
-        rect: header_rect,
-        blocks_canvas: true,
-        scroll_id: None,
-    });
+    hit_regions.push(header_rect, true, None);
 
     let header_icons = ["menu", "undo", "redo"];
     for (i, icon) in header_icons.iter().enumerate() {
@@ -108,17 +106,17 @@ pub fn g0_benchmark_scene(
             fill: control_fill,
             border_color: Color::TRANSPARENT.to_array(),
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
             name: icon,
             tint: text_color,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
 
@@ -136,9 +134,9 @@ pub fn g0_benchmark_scene(
         fill: color_from_glass(palette.glass.document_tab).to_array(),
         border_color,
         border_width: 1.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::TextRun(
         TextRun::new(
@@ -146,9 +144,9 @@ pub fn g0_benchmark_scene(
             Rect::new(doc_pill.x + 12.0, doc_pill.y + 7.0, doc_pill.width - 24.0, 20.0),
             13.0,
             text_color,
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         )
         .with_weight(500.0)
         .with_align(TextAlign::Center)
@@ -166,17 +164,17 @@ pub fn g0_benchmark_scene(
             fill: control_fill,
             border_color: Color::TRANSPARENT.to_array(),
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
             name: icon,
             tint: text_color,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
 
@@ -205,9 +203,9 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.panel_shadow_offset],
         blur_radius: metrics.panel_shadow_blur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: strip_rect,
@@ -216,16 +214,11 @@ pub fn g0_benchmark_scene(
         border_color,
         border_width: 1.0,
         mode: GlassMode::StillCanvasBlur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
-    hit_regions.push(HitRegion {
-        id: NodeId(2),
-        rect: strip_rect,
-        blocks_canvas: true,
-        scroll_id: None,
-    });
+    hit_regions.push(strip_rect, true, None);
 
     for (i, icon) in tool_icons.iter().enumerate() {
         let ty = strip_rect.y + 6.0 + i as f32 * 40.0;
@@ -241,17 +234,17 @@ pub fn g0_benchmark_scene(
             fill: if selected { accent_color } else { control_fill },
             border_color: Color::TRANSPARENT.to_array(),
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(tile.x + 10.0, tile.y + 10.0, 16.0, 16.0),
             name: icon,
             tint: if selected { accent_fg } else { text_color },
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
 
@@ -275,7 +268,7 @@ pub fn g0_benchmark_scene(
         blur_radius: metrics.panel_shadow_blur,
         transform: moving_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: layers_rect,
@@ -286,14 +279,9 @@ pub fn g0_benchmark_scene(
         mode: GlassMode::MovingOwnsBlur,
         transform: moving_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
-    hit_regions.push(HitRegion {
-        id: NodeId(3),
-        rect: transforms.transform_rect(moving_tx, layers_rect),
-        blocks_canvas: true,
-        scroll_id: None,
-    });
+    hit_regions.push(transforms.transform_rect(moving_tx, layers_rect), true, None);
 
     let tab_bar = Rect::new(layers_rect.x, layers_rect.y, layers_rect.width, 32.0);
     list.push(DrawCmd::QuadSdf {
@@ -305,7 +293,7 @@ pub fn g0_benchmark_scene(
         border_width: 0.0,
         transform: moving_tx,
         clip: Some(layers_clip),
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::TextRun(
         TextRun::new(
@@ -315,7 +303,7 @@ pub fn g0_benchmark_scene(
             text_color,
             moving_tx,
             Some(layers_clip),
-            EffectId(0),
+            EffectId::ROOT,
         )
         .with_weight(600.0)
         .with_max_lines(Some(1)),
@@ -326,7 +314,7 @@ pub fn g0_benchmark_scene(
         tint: text_color,
         transform: moving_tx,
         clip: Some(layers_clip),
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
 
     let layer_rows = [
@@ -355,7 +343,7 @@ pub fn g0_benchmark_scene(
             border_width: if *active { 1.5 } else { 0.0 },
             transform: moving_tx,
             clip: Some(layers_clip),
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::QuadSdf {
             rect: Rect::new(row_rect.x + 6.0, row_rect.y + 4.0, 30.0, 30.0),
@@ -366,7 +354,7 @@ pub fn g0_benchmark_scene(
             border_width: if *active { 2.0 } else { 1.0 },
             transform: moving_tx,
             clip: Some(layers_clip),
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::TextRun(
             TextRun::new(
@@ -376,7 +364,7 @@ pub fn g0_benchmark_scene(
                 text_color,
                 moving_tx,
                 Some(layers_clip),
-                EffectId(0),
+                EffectId::ROOT,
             )
             .with_max_lines(Some(1)),
         ));
@@ -388,7 +376,7 @@ pub fn g0_benchmark_scene(
                 secondary_text,
                 moving_tx,
                 Some(layers_clip),
-                EffectId(0),
+                EffectId::ROOT,
             )
             .with_max_lines(Some(1)),
         ));
@@ -398,7 +386,7 @@ pub fn g0_benchmark_scene(
             tint: text_color,
             transform: moving_tx,
             clip: Some(layers_clip),
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
 
@@ -409,7 +397,7 @@ pub fn g0_benchmark_scene(
         parent: None,
         rect: props_rect,
         radii: Radii::uniform(surface_radius),
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
     });
 
     list.push(DrawCmd::ShadowSdf {
@@ -419,9 +407,9 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.panel_shadow_offset],
         blur_radius: metrics.panel_shadow_blur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: props_rect,
@@ -430,16 +418,11 @@ pub fn g0_benchmark_scene(
         border_color,
         border_width: 1.0,
         mode: GlassMode::StillCanvasBlur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
-    hit_regions.push(HitRegion {
-        id: NodeId(4),
-        rect: props_rect,
-        blocks_canvas: true,
-        scroll_id: None,
-    });
+    hit_regions.push(props_rect, true, None);
 
     list.push(DrawCmd::TextRun(
         TextRun::new(
@@ -447,9 +430,9 @@ pub fn g0_benchmark_scene(
             Rect::new(props_rect.x + 14.0, props_rect.y + 10.0, props_rect.width - 28.0, 20.0),
             13.0,
             text_color,
-            TransformId(0),
+            TransformId::ROOT,
             Some(props_clip),
-            EffectId(0),
+            EffectId::ROOT,
         )
         .with_weight(600.0)
         .with_max_lines(Some(1)),
@@ -467,9 +450,9 @@ pub fn g0_benchmark_scene(
         wheel_rect,
         ColorControlKind::Wheel,
         [210.0, 0.0, 1.0, 0.0, ok[0], ok[1], ok[2], ok[3], 0.0, 2.3, scale, 0.0],
-        TransformId(0),
+        TransformId::ROOT,
         Some(props_clip),
-        EffectId(0),
+        EffectId::ROOT,
     ));
 
     let ev_y = wheel_rect.max_y() + 12.0;
@@ -478,9 +461,9 @@ pub fn g0_benchmark_scene(
             Rect::new(props_rect.x + 12.0, ev_y, props_rect.width - 24.0, 16.0),
             ColorControlKind::EvRamp,
             [0.35, 0.58, 0.92, -2.0, 6.0, 1.0, 8.0, 0.0, 0.0, 2.3, 0.0, 0.0],
-            TransformId(0),
+            TransformId::ROOT,
             Some(props_clip),
-            EffectId(0),
+            EffectId::ROOT,
         ));
     }
 
@@ -494,9 +477,9 @@ pub fn g0_benchmark_scene(
             fill: control_fill,
             border_color,
             border_width: 1.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: Some(props_clip),
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::QuadSdf {
             rect: Rect::new(track.x, track.y, track.width * 0.62, track.height),
@@ -505,9 +488,9 @@ pub fn g0_benchmark_scene(
             fill: Color(accent_color).with_alpha(0.35).to_array(),
             border_color: Color::TRANSPARENT.to_array(),
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: Some(props_clip),
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         list.push(DrawCmd::TextRun(
             TextRun::new(
@@ -515,9 +498,9 @@ pub fn g0_benchmark_scene(
                 Rect::new(track.x + 10.0, track.y + 4.0, track.width - 20.0, 16.0),
                 11.5,
                 text_color,
-                TransformId(0),
+                TransformId::ROOT,
                 Some(props_clip),
-                EffectId(0),
+                EffectId::ROOT,
             )
             .with_max_lines(Some(1)),
         ));
@@ -528,15 +511,19 @@ pub fn g0_benchmark_scene(
         .transform_rect(moving_tx, layers_rect)
         .expand(shadow_pad);
 
-    SceneTransaction {
+    let scene = SceneTransaction {
         display_list: list,
         transforms,
         clips,
         effects,
         scrolls,
-        hit_regions: HitTestRegions::from_vec(hit_regions),
+        hit_regions: hit_regions.build(),
         dirty_rects: vec![moving_dirty],
         full_redraw: true,
+    };
+    BenchmarkScene {
+        scene,
+        moving_panel_transform: moving_tx,
     }
 }
 
@@ -545,8 +532,9 @@ pub fn l1_benchmark_scene(
     scale: f32,
     dark: bool,
     moving_panel_offset: [f32; 2],
-) -> SceneTransaction {
-    let mut scene = g0_benchmark_scene(viewport, scale, dark, moving_panel_offset);
+) -> BenchmarkScene {
+    let mut built = g0_benchmark_scene(viewport, scale, dark, moving_panel_offset);
+    let scene = &mut built.scene;
     let palette = cached_palette(dark);
     let metrics = UI_THEME;
     let text_color = color_from_hex(palette.text, 1.0).to_array();
@@ -572,9 +560,9 @@ pub fn l1_benchmark_scene(
             color: [0.0, 0.0, 0.0, metrics.expanded_shadow_opacity],
             offset: [0.0, metrics.expanded_shadow_offset],
             blur_radius: metrics.expanded_shadow_blur,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         scene.display_list.push(DrawCmd::GlassPanel {
             rect,
@@ -587,17 +575,17 @@ pub fn l1_benchmark_scene(
             } else {
                 GlassMode::StillCanvasBlur
             },
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         scene.display_list.push(DrawCmd::Icon {
             rect: Rect::new(center[0] - 11.0, center[1] - 11.0, 22.0, 22.0),
             name: if idx == 0 { "brush" } else { "colors" },
             tint: text_color,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
 
@@ -614,10 +602,10 @@ pub fn l1_benchmark_scene(
         fill: [accent_color[0], accent_color[1], accent_color[2], metrics.drop_hint_body_alpha],
         border_color: [accent_color[0], accent_color[1], accent_color[2], metrics.drop_hint_alpha],
         border_width: metrics.drop_hint_border,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
 
-    scene
+    built
 }

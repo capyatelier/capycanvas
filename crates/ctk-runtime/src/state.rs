@@ -1,13 +1,11 @@
-pub use crate::pacing::{
-    INITIAL_LATCH_LEAD_NS, MIN_LATCH_LEAD_NS, NullPresentationClock, PresentationClock,
-    UiLatchPacer,
-};
+pub use crate::pacing::{PresentationClock, UiLatchPacer};
+use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, ShellHandle, StdMonotonicClock};
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyPress, MouseButton, NavigatorOverviewSpec, PointerPhase, ScrollFlingAnim, ScrollKey,
-    StillBackdropRect, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
+    KeyPress, MouseButton, PointerPhase, ScrollAreaKey, ScrollFlingAnim, StillBackdropRect,
+    TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
 use ctk_scene::{HitTestRegions, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
@@ -99,19 +97,19 @@ impl Default for ShellLayout {
 
 #[derive(Clone, Debug)]
 pub struct PendingFrameMeta {
-    pub frame_start_ns: u64,
+    pub(crate) frame_start_ns: u64,
     pub frame_end_ns: u64,
     pub newest_input_ns: u64,
-    pub ui_build_ns: u64,
+    pub(crate) ui_build_ns: u64,
     pub target_present_ns: u64,
-    pub logical_size: [u32; 2],
-    pub cpu_prepare_ns: u64,
-    pub cpu_encode_ns: u64,
-    pub cpu_submit_ns: u64,
-    pub gpu_pass_ns: Option<u64>,
-    pub alloc_count: u64,
-    pub swapchain_reconfigured: bool,
-    pub thread_cpu_ms: f64,
+    pub(crate) logical_size: [u32; 2],
+    pub(crate) cpu_prepare_ns: u64,
+    pub(crate) cpu_encode_ns: u64,
+    pub(crate) cpu_submit_ns: u64,
+    pub(crate) gpu_pass_ns: Option<u64>,
+    pub(crate) alloc_count: u64,
+    pub(crate) swapchain_reconfigured: bool,
+    pub(crate) thread_cpu_ms: f64,
 }
 
 impl PendingFrameMeta {
@@ -158,10 +156,10 @@ pub struct SharedTelemetry {
     pub popup_frames: Mutex<Vec<PopupFrameSample>>,
     pub action_to_snapshot_ns: Mutex<Vec<u64>>,
     pub newest_ui_input_ns: AtomicU64,
-    pub observed_pointer: Mutex<Option<[f32; 2]>>,
-    pub next_feedback_seq: AtomicU64,
-    pub swapchain_reconfigures: AtomicU64,
-    pub ui_presents: AtomicU64,
+    pub(crate) observed_pointer: Mutex<Option<[f32; 2]>>,
+    pub(crate) next_feedback_seq: AtomicU64,
+    pub(crate) swapchain_reconfigures: AtomicU64,
+    pub(crate) ui_presents: AtomicU64,
     pub menu_popup_mapped: AtomicBool,
     pub tooltip_popup_mapped: AtomicBool,
     pub closed: AtomicBool,
@@ -188,20 +186,20 @@ impl Default for SharedTelemetry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectContact {
+pub(crate) enum DirectContact {
     Pointer,
     Touch(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct DirectGestureState {
-    pub scene_seq: u64,
-    pub contact: DirectContact,
-    pub binding: DirectGestureBinding,
+pub(crate) struct DirectGestureState {
+    pub(crate) scene_seq: u64,
+    pub(crate) contact: DirectContact,
+    pub(crate) binding: DirectGestureBinding,
 }
 
 impl DirectGestureState {
-    pub fn evaluate(
+    pub(crate) fn evaluate(
         &self,
         contact: DirectContact,
         pos: [f32; 2],
@@ -215,20 +213,26 @@ impl DirectGestureState {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DirectScrollState {
-    pub scene_seq: u64,
-    pub targets: Vec<DirectScrollTarget>,
-    last_input_seq: HashMap<ScrollKey, u64>,
+pub(crate) struct DirectScrollState {
+    scene_seq: u64,
+    pub(crate) targets: Vec<DirectScrollTarget>,
+    last_input_seq: HashMap<ScrollAreaKey, u64>,
 }
 
 impl DirectScrollState {
-    pub fn update(&mut self, scene_seq: u64, targets: Vec<DirectScrollTarget>) {
+    pub(crate) fn update(&mut self, scene_seq: u64, targets: Vec<DirectScrollTarget>) {
         self.scene_seq = scene_seq;
         self.targets = targets;
         self.last_input_seq.clear();
     }
 
-    pub fn sync_offset(&mut self, scene_seq: u64, key: ScrollKey, offset_y: f32, input_seq: u64) {
+    pub(crate) fn sync_offset(
+        &mut self,
+        scene_seq: u64,
+        key: ScrollAreaKey,
+        offset_y: f32,
+        input_seq: u64,
+    ) {
         if self.scene_seq == 0 || (scene_seq != 0 && self.scene_seq != scene_seq) {
             return;
         }
@@ -246,12 +250,12 @@ impl DirectScrollState {
         }
     }
 
-    pub fn apply_axis(
+    pub(crate) fn apply_axis(
         &mut self,
         pos: [f32; 2],
         delta_y: f32,
         input_seq: u64,
-    ) -> Option<(u64, ScrollKey, TransformId, [f32; 2])> {
+    ) -> Option<(u64, ScrollAreaKey, TransformId, [f32; 2])> {
         if self.scene_seq == 0 {
             return None;
         }
@@ -282,24 +286,23 @@ pub struct ScaledStillBackdrops {
 }
 
 pub struct RuntimeCore {
-    pub clock: Arc<dyn RuntimeClock>,
-    pub next_input_seq: AtomicU64,
-    pub hit_regions: ArcSwap<HitTestRegions>,
+    clock: Arc<dyn RuntimeClock>,
+    next_input_seq: AtomicU64,
+    pub(crate) hit_regions: ArcSwap<HitTestRegions>,
     pub still_backdrops: ArcSwap<ScaledStillBackdrops>,
-    pub overviews: ArcSwap<Vec<NavigatorOverviewSpec>>,
     pub backdrop_full_cache: AtomicBool,
     pub chrome_hold: AtomicBool,
     pub chrome_presented: AtomicU64,
     pub layout: ArcSwap<ShellLayout>,
-    pub direct_gesture: ArcSwap<Option<DirectGestureState>>,
-    pub direct_scrolls: Mutex<DirectScrollState>,
+    pub(crate) direct_gesture: ArcSwap<Option<DirectGestureState>>,
+    pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     pub ui_clock: Arc<dyn PresentationClock>,
     pub ui_latch: Mutex<UiLatchPacer>,
     pub telemetry: Arc<SharedTelemetry>,
 }
 
 impl RuntimeCore {
-    pub fn with_clocks(
+    fn with_clocks(
         clock: Arc<dyn RuntimeClock>,
         ui_clock: Arc<dyn PresentationClock>,
     ) -> Self {
@@ -308,7 +311,6 @@ impl RuntimeCore {
             next_input_seq: AtomicU64::new(1),
             hit_regions: ArcSwap::from_pointee(HitTestRegions::default()),
             still_backdrops: ArcSwap::from_pointee(ScaledStillBackdrops::default()),
-            overviews: ArcSwap::from_pointee(Vec::new()),
             backdrop_full_cache: AtomicBool::new(false),
             chrome_hold: AtomicBool::new(false),
             chrome_presented: AtomicU64::new(0),
@@ -321,7 +323,7 @@ impl RuntimeCore {
         }
     }
 
-    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+    fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
         Self::with_clocks(clock, Arc::new(NullPresentationClock))
     }
 
@@ -329,7 +331,7 @@ impl RuntimeCore {
         self.clock.now_ns()
     }
 
-    pub fn alloc_input_seq(&self) -> u64 {
+    pub(crate) fn alloc_input_seq(&self) -> u64 {
         self.next_input_seq.fetch_add(1, Ordering::Relaxed)
     }
 
@@ -357,7 +359,7 @@ impl Default for RuntimeCore {
 }
 
 pub struct SharedState<S: Send + Sync + 'static> {
-    pub core: Arc<RuntimeCore>,
+    pub(crate) core: Arc<RuntimeCore>,
     pub snapshot: ArcSwap<Option<Arc<S>>>,
 }
 
@@ -370,7 +372,7 @@ impl<S: Send + Sync + 'static> std::ops::Deref for SharedState<S> {
 }
 
 impl<S: Send + Sync + 'static> SharedState<S> {
-    pub fn with_clocks(
+    pub(crate) fn with_clocks(
         clock: Arc<dyn RuntimeClock>,
         ui_clock: Arc<dyn PresentationClock>,
     ) -> Self {
@@ -380,7 +382,7 @@ impl<S: Send + Sync + 'static> SharedState<S> {
         }
     }
 
-    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+    fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
         Self::with_clocks(clock, Arc::new(NullPresentationClock))
     }
 }
@@ -414,10 +416,6 @@ impl<T> ChannelSender<T> {
         self.tx.send(msg)?;
         self.waker.wake();
         Ok(())
-    }
-
-    pub fn wake(&self) {
-        self.waker.wake();
     }
 }
 
@@ -478,7 +476,7 @@ pub enum CompMsg {
         rgba: Vec<u8>,
     },
     StartScrollFling(ScrollFlingAnim),
-    CancelScrollFling(ScrollKey),
+    CancelScrollFling(ScrollAreaKey),
     FrameCallbackDone,
     ParentCommitOnly,
     SetBackdropSource(Arc<dyn BackdropSource>),
@@ -574,7 +572,7 @@ pub struct ShellUiSender {
 }
 
 impl ShellUiSender {
-    pub fn from_ui_tx<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static>(
+    pub(crate) fn from_ui_tx<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static>(
         tx: mpsc::Sender<UiMsg<S, A, Q>>,
     ) -> Self {
         Self {
@@ -742,7 +740,7 @@ pub enum UiMsg<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> {
         input_seq: u64,
     },
     ScrollSync {
-        key: ScrollKey,
+        key: ScrollAreaKey,
         offset_y: f32,
     },
     ChromePresented(u64),
@@ -753,7 +751,7 @@ pub enum UiMsg<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> {
         key: TextureKey,
         texture_id: u64,
     },
-    QueryTarget(String, mpsc::Sender<Option<[f32; 4]>>),
+    Query(Q),
     Custom(Q),
     Shutdown,
 }
@@ -780,11 +778,18 @@ mod tests {
 
     #[test]
     fn direct_gesture_evaluates_panel_drag_resize_scroll_and_slider_thumbs() {
+        let mut t = ctk_scene::TransformTree::new();
+        let tx2 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx3 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx9 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx11 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx12 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+
         let drag = DirectGestureState {
             scene_seq: 4,
             contact: DirectContact::Pointer,
             binding: DirectGestureBinding::Translate {
-                transforms: vec![TransformId(2), TransformId(3)],
+                transforms: vec![tx2, tx3],
                 origin: [100.0, 200.0],
                 base_offset: [0.0, 0.0],
                 axis_mask: [1.0, 0.0],
@@ -795,17 +800,14 @@ mod tests {
         assert!(drag.evaluate(DirectContact::Touch(1), [130.0, 240.0]).is_none());
         let (seq, updates) = drag.evaluate(DirectContact::Pointer, [130.0, 240.0]).unwrap();
         assert_eq!(seq, 4);
-        assert_eq!(
-            updates,
-            vec![(TransformId(2), [30.0, 0.0]), (TransformId(3), [30.0, 0.0])]
-        );
+        assert_eq!(updates, vec![(tx2, [30.0, 0.0]), (tx3, [30.0, 0.0])]);
 
         let scroll = DirectGestureState {
             scene_seq: 5,
             contact: DirectContact::Touch(7),
             binding: DirectGestureBinding::Scroll {
-                key: ScrollKey(2),
-                transform_id: TransformId(9),
+                key: ScrollAreaKey(2),
+                transform_id: tx9,
                 origin_y: 300.0,
                 start_offset_y: 20.0,
                 max_scroll_y: 120.0,
@@ -815,49 +817,52 @@ mod tests {
         assert!(scroll.evaluate(DirectContact::Touch(7), [50.0, 297.0]).is_none());
         let (seq, updates) = scroll.evaluate(DirectContact::Touch(7), [50.0, 260.0]).unwrap();
         assert_eq!(seq, 5);
-        assert_eq!(updates, vec![(TransformId(9), [0.0, -60.0])]);
+        assert_eq!(updates, vec![(tx9, [0.0, -60.0])]);
 
         let h_slider = DirectGestureState {
             scene_seq: 6,
             contact: DirectContact::Touch(8),
             binding: DirectGestureBinding::SliderThumb {
-                transform_id: TransformId(11),
+                transform_id: tx11,
                 track: Rect::new(100.0, 40.0, 200.0, 6.0),
                 vertical: false,
             },
         };
         let (_, updates) = h_slider.evaluate(DirectContact::Touch(8), [250.0, 43.0]).unwrap();
-        assert_eq!(updates, vec![(TransformId(11), [150.0, 0.0])]);
+        assert_eq!(updates, vec![(tx11, [150.0, 0.0])]);
 
         let v_slider = DirectGestureState {
             scene_seq: 7,
             contact: DirectContact::Touch(9),
             binding: DirectGestureBinding::SliderThumb {
-                transform_id: TransformId(12),
+                transform_id: tx12,
                 track: Rect::new(20.0, 100.0, 6.0, 100.0),
                 vertical: true,
             },
         };
         let (_, updates) = v_slider.evaluate(DirectContact::Touch(9), [23.0, 125.0]).unwrap();
-        assert_eq!(updates, vec![(TransformId(12), [0.0, -75.0])]);
+        assert_eq!(updates, vec![(tx12, [0.0, -75.0])]);
     }
 
     #[test]
     fn direct_scroll_state_accumulates_clamps_and_respects_input_seq() {
+        let mut t = ctk_scene::TransformTree::new();
+        let tx14 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx15 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         let mut scrolls = DirectScrollState::default();
         scrolls.update(
             9,
             vec![
                 DirectScrollTarget {
-                    key: ScrollKey(1),
-                    transform_id: TransformId(14),
+                    key: ScrollAreaKey(1),
+                    transform_id: tx14,
                     viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
                     offset_y: 10.0,
                     max_scroll_y: 50.0,
                 },
                 DirectScrollTarget {
-                    key: ScrollKey(2),
-                    transform_id: TransformId(15),
+                    key: ScrollAreaKey(2),
+                    transform_id: tx15,
                     viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
                     offset_y: 0.0,
                     max_scroll_y: 0.0,
@@ -866,13 +871,13 @@ mod tests {
         );
         assert!(scrolls.apply_axis([100.0, 100.0], 20.0, 1).is_none());
         let first = scrolls.apply_axis([900.0, 200.0], 25.0, 10).unwrap();
-        assert_eq!(first, (9, ScrollKey(1), TransformId(14), [0.0, -35.0]));
-        scrolls.sync_offset(9, ScrollKey(1), 15.0, 8);
+        assert_eq!(first, (9, ScrollAreaKey(1), tx14, [0.0, -35.0]));
+        scrolls.sync_offset(9, ScrollAreaKey(1), 15.0, 8);
         let second = scrolls.apply_axis([900.0, 200.0], 5.0, 11).unwrap();
-        assert_eq!(second, (9, ScrollKey(1), TransformId(14), [0.0, -40.0]));
-        scrolls.sync_offset(9, ScrollKey(1), 20.0, 12);
+        assert_eq!(second, (9, ScrollAreaKey(1), tx14, [0.0, -40.0]));
+        scrolls.sync_offset(9, ScrollAreaKey(1), 20.0, 12);
         let third = scrolls.apply_axis([900.0, 200.0], 40.0, 13).unwrap();
-        assert_eq!(third, (9, ScrollKey(1), TransformId(14), [0.0, -50.0]));
+        assert_eq!(third, (9, ScrollAreaKey(1), tx14, [0.0, -50.0]));
         assert!(scrolls.apply_axis([900.0, 200.0], 10.0, 14).is_none());
     }
 

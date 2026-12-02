@@ -2,6 +2,7 @@ pub use ctk_runtime::state::GesturePhase;
 use layer_engine::PenEvent;
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot};
+use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -37,6 +38,7 @@ pub enum OwnerMsg {
         scale: f64,
     },
     ChromeChanged,
+    NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
     DispatchAsync {
         action: UiAction,

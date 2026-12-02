@@ -18,11 +18,11 @@ pub mod theme;
 pub mod workspace;
 
 pub use a11y::{apply_accessibility_action, build_tree_update};
-pub use bench_scenes::{MOVING_PANEL_TRANSFORM_ID, g0_benchmark_scene, l1_benchmark_scene};
+pub use bench_scenes::{BenchmarkScene, g0_benchmark_scene, l1_benchmark_scene};
 pub use bubbles::BRUSH_STAMP_TEXTURE_BASE;
 pub use color_shaders::{
-    COLOR_CONTROL_NODE_ID, ColorControlKind, GRADIENT_BAR_NODE_ID, GradientBarStop,
-    GradientInterpolation, color_control_cmd, gradient_bar_cmd, is_color_control_cmd,
+    ColorControlKind, GradientBarStop, GradientInterpolation, color_control_cmd,
+    color_control_node_id, gradient_bar_cmd, gradient_bar_node_id, is_color_control_cmd,
     register_capy_render_nodes,
 };
 pub use drawers::measure_column_drawers_action;
@@ -31,7 +31,10 @@ pub use header::{
     WindowChromeState, WindowControlLabels, window_control_buttons, window_control_labels,
     window_control_metrics,
 };
-pub use hit::{ComponentKey, HitRegistry, HitTarget, SceneHits, WindowCommand, WindowControlButton};
+pub use hit::{
+    ComponentKey, HitRegistry, HitTarget, SceneHits, TargetQuery, WindowCommand,
+    WindowControlButton,
+};
 pub use host::{
     BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome, WorkspaceHost,
 };

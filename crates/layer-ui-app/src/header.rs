@@ -1,21 +1,21 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use layer_ui::{
     ApplicationMenu, CommandId, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer,
-    MessageId, TitleBarRole, UiAction, UiSnapshot, ZenIcon,
+    MessageId, TitleBarRole, UiAction, UiSnapshot, WorkspaceCommand, ZenIcon,
 };
-use ctk_scene::{Color, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
-use ctk::{
-    EventResponse, GlassOwnership, GlassSurfaceId, PointerEvent, PointerPhase, ResolvedColors,
-};
+use ctk_scene::{Color, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
+use ctk::{EventResponse, PointerEvent, PointerPhase, ResolvedColors, StillBackdropRect};
 pub use ctk::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeState, WindowControlColors, WindowControlLabels, WindowControlMetrics,
 };
 
 use crate::hit::{HitTarget, WindowControlButton};
+use crate::host::CapyCtx;
 use crate::panels::AppMsg;
-use crate::retained::{RetainedSubtree, SubtreeBuilder, SubtreeCache};
+use crate::retained::{GlassOwnership, GlassSurfaceId, SubtreeBuilder, hash_chrome};
 use crate::theme::{UI_THEME, UiTheme, bounds_to_rect};
 
 pub fn window_control_labels(localizer: &Localizer) -> WindowControlLabels<Arc<str>> {
@@ -52,114 +52,222 @@ fn window_control_inset(size: HeaderSize, chrome: WindowChromeState) -> f32 {
     window_control_metrics(size).right_inset(chrome)
 }
 
-pub struct HeaderActionOutcome {
-    pub response: EventResponse<AppMsg>,
-    pub open_menu: Option<(ApplicationMenu, Rect)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HeaderCacheKey {
-    pub header_gen: u64,
-    pub theme_gen: u64,
-    pub glass_gen: u64,
-    pub viewport_w_bits: u32,
-    pub scale_bits: u32,
-    pub dark: bool,
-    pub zen_mode: bool,
-    pub zen_effect: EffectId,
-    pub chrome: WindowChromeState,
-    pub hovered_control: Option<WindowControlButton>,
-    pub pressed_control: Option<WindowControlButton>,
-    pub colors: ResolvedColors,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PressedHeaderControl {
+    DrawingTab(String),
+    WorkspaceSwitch(String),
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct HeaderController {
-    cache: SubtreeCache<HeaderCacheKey>,
+pub(crate) struct HeaderComponent {
+    pressed: Option<PressedHeaderControl>,
 }
 
-impl HeaderController {
-    pub fn new() -> Self {
-        Self::default()
+impl HeaderComponent {
+    pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
+        let f = ctx.frame();
+        let s = ctx.state();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        f.snapshot.is_some().hash(&mut h);
+        s.generations.header_gen.hash(&mut h);
+        s.generations.theme_gen.hash(&mut h);
+        s.generations.glass_gen.hash(&mut h);
+        f.viewport[0].to_bits().hash(&mut h);
+        f.scale.to_bits().hash(&mut h);
+        f.dark.hash(&mut h);
+        f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode).hash(&mut h);
+        f.zen_effect.hash(&mut h);
+        hash_chrome(f.chrome, &mut h);
+        f.hovered_control.hash(&mut h);
+        f.pressed_control.hash(&mut h);
+        f.colors_fp.hash(&mut h);
+        h.finish()
     }
 
-    pub fn mark_dirty(&mut self) {
-        self.cache.subtree.mark_dirty();
+    pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
+        let f = ctx.frame();
+        if let (Some(snapshot), Some(geometry)) = (f.snapshot, f.header_geometry) {
+            out.base_rect = paint_header_into(ctx, snapshot, geometry, out);
+            return;
+        }
+        let theme = &ctx.state().theme;
+        let colors = &f.colors;
+        let header_size = HeaderSize::Small;
+        let header_strip = Rect::new(0.0, 0.0, f.viewport[0], header_size.height());
+        if !header_strip.is_empty() {
+            out.hits.push(header_strip, true, None, HitTarget::HeaderDragRegion);
+        }
+        let inset = theme.header_fallback_inset;
+        let fallback_rect = Rect::new(
+            inset,
+            inset,
+            (f.viewport[0] - inset * 2.0).max(64.0),
+            theme.header_fallback_height,
+        );
+        let radii = Radii::uniform(theme.surface_radius);
+        out.list.push(DrawCmd::GlassPanel {
+            rect: fallback_rect,
+            radii,
+            tint: colors.chip_glass,
+            border_color: colors.border,
+            border_width: theme.border_standard,
+            mode: GlassMode::StillCanvasBlur,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        out.still_backdrops.push(StillBackdropRect { rect: fallback_rect, radii });
+        let mut union_bounds = fallback_rect;
+        out.content_damage_base.push(fallback_rect);
+        let buttons = ctk::WindowControlsProps {
+            metrics: window_control_metrics(header_size),
+            viewport_width: f.viewport[0],
+            chrome: f.chrome,
+            hovered: f.hovered_control,
+            pressed: f.pressed_control,
+            colors: WindowControlColors {
+                fill: colors.chip_glass,
+                border: colors.border,
+                icon: colors.text,
+            },
+            effect: EffectId::ROOT,
+        }
+        .paint(&mut out.list);
+        for (button, rect) in buttons {
+            union_bounds = union_bounds.union(rect);
+            out.content_damage_base.push(rect);
+            out.hits.push(rect, true, None, HitTarget::WindowControl { button });
+        }
+        out.base_rect = union_bounds;
     }
 
-    pub fn revision(&self) -> u64 {
-        self.cache.subtree.revision
-    }
-
-    pub fn handle_pointer(
+    pub(crate) fn handle_pointer(
         &mut self,
-        event: &PointerEvent,
+        ctx: &mut CapyCtx<'_>,
         hit: Option<&HitTarget>,
         hit_rect: Rect,
-    ) -> HeaderActionOutcome {
-        if event.phase != PointerPhase::Down {
-            return HeaderActionOutcome { response: EventResponse::default(), open_menu: None };
-        }
-        let mut open_menu = None;
-        let response = match hit {
-            Some(HitTarget::HeaderDragRegion) => {
-                let mut r = EventResponse::consumed();
-                r.start_window_move = true;
-                r
-            }
-            Some(HitTarget::ZenButton) => {
-                EventResponse::action(AppMsg::Ui(UiAction::Invoke { command: CommandId::ZenMode }))
-            }
-            Some(HitTarget::HeaderMenuButton { menu }) => {
-                open_menu = Some((*menu, hit_rect));
-                EventResponse::consumed()
-            }
-            Some(HitTarget::HeaderItem { id, item }) => {
-                let action = match item {
-                    HeaderItem::Capy => UiAction::Invoke { command: CommandId::ZenMode },
-                    HeaderItem::Settings => UiAction::Invoke { command: CommandId::Settings },
-                    _ => UiAction::ActivateHeaderItem { id: *id },
+        event: &PointerEvent,
+    ) -> EventResponse<AppMsg> {
+        match event.phase {
+            PointerPhase::Down => match hit {
+                Some(HitTarget::DrawingTab { id }) => {
+                    self.pressed = Some(PressedHeaderControl::DrawingTab(id.clone()));
+                    EventResponse::consumed().with_capture()
+                }
+                Some(HitTarget::WorkspaceSwitch { id }) => {
+                    self.pressed = Some(PressedHeaderControl::WorkspaceSwitch(id.clone()));
+                    EventResponse::consumed().with_capture()
+                }
+                Some(HitTarget::HeaderDragRegion) => {
+                    let cmd = ctx.state_mut().window_chrome.drag_region_down(event.pos, event.now_ns);
+                    if let Some(cmd) = cmd {
+                        let mut r = EventResponse::consumed();
+                        r.messages.push(AppMsg::Window(cmd));
+                        r
+                    } else {
+                        EventResponse::consumed().with_capture()
+                    }
+                }
+                Some(HitTarget::WindowControl { button }) => {
+                    ctx.state_mut().window_chrome.button_down(*button);
+                    EventResponse::consumed().with_capture().with_rebuild()
+                }
+                Some(HitTarget::ZenButton) => {
+                    EventResponse::action(AppMsg::Ui(UiAction::Invoke { command: CommandId::ZenMode }))
+                }
+                Some(HitTarget::HeaderMenuButton { menu }) => {
+                    let mut r = EventResponse::consumed();
+                    r.messages.push(AppMsg::OpenMenu(*menu, hit_rect));
+                    r
+                }
+                Some(HitTarget::HeaderItem { id, item }) => {
+                    let action = match item {
+                        HeaderItem::Capy => UiAction::Invoke { command: CommandId::ZenMode },
+                        HeaderItem::Settings => UiAction::Invoke { command: CommandId::Settings },
+                        _ => UiAction::ActivateHeaderItem { id: *id },
+                    };
+                    EventResponse::action(AppMsg::Ui(action))
+                }
+                _ => EventResponse::ignored(),
+            },
+            PointerPhase::Move => {
+                if self.pressed.is_some() {
+                    return EventResponse::consumed();
+                }
+                if let Some(cmd) = ctx.state_mut().window_chrome.drag_region_move(event.pos) {
+                    return if let Some(cmd) = cmd {
+                        let mut r = EventResponse::consumed().with_release();
+                        r.messages.push(AppMsg::Window(cmd));
+                        r
+                    } else {
+                        EventResponse::consumed()
+                    };
+                }
+                let over = match ctx.state().hits.hit_test(event.pos) {
+                    Some((_, HitTarget::WindowControl { button }, _)) => Some(*button),
+                    _ => None,
                 };
-                EventResponse::action(AppMsg::Ui(action))
+                if let Some(changed) = ctx.state_mut().window_chrome.button_move(over) {
+                    let mut r = EventResponse::consumed();
+                    r.needs_rebuild = changed;
+                    r
+                } else {
+                    EventResponse::ignored().with_release()
+                }
             }
-            _ => EventResponse::default(),
-        };
-        HeaderActionOutcome { response, open_menu }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn ensure_built(
-        &mut self,
-        key: HeaderCacheKey,
-        snapshot: &UiSnapshot,
-        geometry: &HeaderGeometry,
-        chrome: WindowChromeState,
-        hovered_control: Option<WindowControlButton>,
-        pressed_control: Option<WindowControlButton>,
-        colors: &ResolvedColors,
-        theme: &UiTheme,
-        glass: &GlassOwnership,
-        zen_effect: EffectId,
-        viewport: [f32; 2],
-        scale: f32,
-    ) -> &RetainedSubtree {
-        self.cache.ensure_built(key, false, |next_rev| {
-            let mut builder = SubtreeBuilder::new(viewport, scale);
-            let base_rect = paint_header_into(
-                snapshot,
-                geometry,
-                viewport[0],
-                chrome,
-                hovered_control,
-                pressed_control,
-                colors,
-                theme,
-                glass,
-                zen_effect,
-                &mut builder,
-            );
-            builder.finish(next_rev, None, base_rect, false, |t| t.default_owner(None))
-        })
+            PointerPhase::Up => {
+                if let Some(pressed) = self.pressed.take() {
+                    let mut r = EventResponse::consumed().with_release();
+                    match (pressed, ctx.state().hits.hit_test(event.pos).map(|(_, t, _)| t)) {
+                        (
+                            PressedHeaderControl::DrawingTab(id),
+                            Some(HitTarget::DrawingTab { id: up_id }),
+                        ) if *up_id == id => {
+                            r.messages.push(AppMsg::SelectDrawingTab(id));
+                        }
+                        (
+                            PressedHeaderControl::WorkspaceSwitch(id),
+                            Some(HitTarget::WorkspaceSwitch { id: up_id }),
+                        ) if *up_id == id => {
+                            r.messages.push(AppMsg::Ui(UiAction::WorkspaceManager {
+                                command: WorkspaceCommand::Switch { id },
+                            }));
+                        }
+                        _ => {}
+                    }
+                    return r;
+                }
+                if ctx.state_mut().window_chrome.drag_region_up() {
+                    return EventResponse::consumed().with_release();
+                }
+                let over = match ctx.state().hits.hit_test(event.pos) {
+                    Some((_, HitTarget::WindowControl { button }, _)) => Some(*button),
+                    _ => None,
+                };
+                if let Some(cmd) = ctx.state_mut().window_chrome.button_up(over) {
+                    let mut r = EventResponse::consumed().with_release().with_rebuild();
+                    if let Some(cmd) = cmd {
+                        r.messages.push(AppMsg::Window(cmd));
+                    }
+                    r
+                } else {
+                    EventResponse::ignored().with_release()
+                }
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                if self.pressed.take().is_some() {
+                    return EventResponse::consumed().with_release();
+                }
+                let (consumed, needs_rebuild) = ctx.state_mut().window_chrome.cancel();
+                if consumed {
+                    let mut r = EventResponse::consumed().with_release();
+                    r.needs_rebuild = needs_rebuild;
+                    r
+                } else {
+                    EventResponse::ignored().with_release()
+                }
+            }
+        }
     }
 }
 
@@ -262,20 +370,21 @@ pub fn resolve_header_geometry_with_chrome(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_header_into(
+    ctx: &CapyCtx<'_>,
     snapshot: &UiSnapshot,
     geometry: &HeaderGeometry,
-    viewport_width: f32,
-    chrome: WindowChromeState,
-    hovered_control: Option<WindowControlButton>,
-    pressed_control: Option<WindowControlButton>,
-    colors: &ResolvedColors,
-    theme: &UiTheme,
-    glass: &GlassOwnership,
-    zen_effect: EffectId,
     builder: &mut SubtreeBuilder,
 ) -> Rect {
+    let f = ctx.frame();
+    let viewport_width = f.viewport[0];
+    let chrome = f.chrome;
+    let hovered_control = f.hovered_control;
+    let pressed_control = f.pressed_control;
+    let colors = &f.colors;
+    let theme = &ctx.state().theme;
+    let glass = &ctx.state().glass;
+    let zen_effect = f.zen_effect;
     let layout = &snapshot.layout.workspace.layout;
     let projected = layout.header.projected_for(snapshot.settings.platform);
     let size = geometry.size;
@@ -319,7 +428,7 @@ fn paint_header_into(
             bd,
             colors,
             theme,
-            TransformId(0),
+            TransformId::ROOT,
             zen_effect,
         );
     }
@@ -332,7 +441,7 @@ fn paint_header_into(
             continue;
         }
         let is_capy = entry.item == HeaderItem::Capy;
-        let effect = if is_capy { EffectId(0) } else { zen_effect };
+        let effect = if is_capy { EffectId::ROOT } else { zen_effect };
         let in_bar = geometry.bars.iter().any(|b| b.items.contains(&entry.id));
 
         if is_capy {
@@ -365,7 +474,7 @@ fn paint_header_into(
                 bd,
                 colors,
                 theme,
-                TransformId(0),
+                TransformId::ROOT,
                 effect,
             );
         }
@@ -387,7 +496,7 @@ fn paint_header_into(
                     colors.text,
                     theme.weight_medium,
                     TextAlign::Center,
-                    TransformId(0),
+                    TransformId::ROOT,
                     None,
                     effect,
                 );
@@ -417,7 +526,7 @@ fn paint_header_into(
                         Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
                         "menu",
                         colors.text,
-                        TransformId(0),
+                        TransformId::ROOT,
                         None,
                         effect,
                     );
@@ -444,7 +553,7 @@ fn paint_header_into(
                             colors.text,
                             theme.weight_medium,
                             TextAlign::Center,
-                            TransformId(0),
+                            TransformId::ROOT,
                             None,
                             effect,
                         );
@@ -465,7 +574,7 @@ fn paint_header_into(
                     } else {
                         "Sketch"
                     };
-                    builder.push_text(ws_label, center_text_rect(12.0), theme.font_label, colors.text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect);
+                    builder.push_text(ws_label, center_text_rect(12.0), theme.font_label, colors.text, theme.weight_regular, TextAlign::Center, TransformId::ROOT, None, effect);
                 } else {
                     let active_id = snapshot.layout.workspace_id.as_deref();
                     let pad = theme.gap_sm;
@@ -491,7 +600,7 @@ fn paint_header_into(
                                 Color(colors.accent).with_alpha(0.22).to_array(),
                                 colors.border,
                                 0.0,
-                                TransformId(0),
+                                TransformId::ROOT,
                                 None,
                                 effect,
                             );
@@ -503,7 +612,7 @@ fn paint_header_into(
                             colors.text,
                             theme.weight_medium,
                             TextAlign::Center,
-                            TransformId(0),
+                            TransformId::ROOT,
                             None,
                             effect,
                         );
@@ -519,8 +628,8 @@ fn paint_header_into(
                     }
                 }
             }
-            HeaderItem::Clock => builder.push_text("12:00", center_text_rect(theme.gap_md), theme.font_body, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect),
-            HeaderItem::Battery => builder.push_text("100%", center_text_rect(theme.gap_sm), theme.font_caption, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId(0), None, effect),
+            HeaderItem::Clock => builder.push_text("12:00", center_text_rect(theme.gap_md), theme.font_body, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId::ROOT, None, effect),
+            HeaderItem::Battery => builder.push_text("100%", center_text_rect(theme.gap_sm), theme.font_caption, colors.secondary_text, theme.weight_regular, TextAlign::Center, TransformId::ROOT, None, effect),
             HeaderItem::Menu | HeaderItem::Settings | HeaderItem::Fullscreen | HeaderItem::Tool { .. } => {
                 let icon_name = match entry.item {
                     HeaderItem::Menu => "menu",
@@ -534,7 +643,7 @@ fn paint_header_into(
                     Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
                     icon_name,
                     colors.text,
-                    TransformId(0),
+                    TransformId::ROOT,
                     None,
                     effect,
                 );
@@ -565,20 +674,20 @@ fn paint_header_into(
         }
     }
 
-    let buttons = ctk::paint_window_controls(
-        window_control_metrics(size),
+    let buttons = ctk::WindowControlsProps {
+        metrics: window_control_metrics(size),
         viewport_width,
         chrome,
-        hovered_control,
-        pressed_control,
-        WindowControlColors {
+        hovered: hovered_control,
+        pressed: pressed_control,
+        colors: WindowControlColors {
             fill: colors.chip_glass,
             border: colors.border,
             icon: colors.text,
         },
-        zen_effect,
-        &mut builder.list,
-    );
+        effect: zen_effect,
+    }
+    .paint(&mut builder.list);
     for (button, rect) in buttons {
         union_bounds = union_bounds.union(rect);
         builder.content_damage_base.push(rect);
@@ -616,17 +725,17 @@ fn paint_zen_button(
         glass.include_in_canvas_backdrops(surface_id),
         colors,
         theme,
-        TransformId(0),
-        EffectId(0),
+        TransformId::ROOT,
+        EffectId::ROOT,
     );
     let icon_sz = (size.icon() as f32).min(rect.width - theme.gap_md).max(theme.icon_sm);
     builder.push_icon(
         Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
         ZenIcon::LookingUp.icon(),
         if zen_mode { colors.accent_fg } else { colors.text },
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     );
     builder.hits.push(rect, true, None, HitTarget::ZenButton);
 }

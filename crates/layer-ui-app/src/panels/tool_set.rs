@@ -84,7 +84,7 @@ impl PanelView for ToolSetPanel {
         }
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_tool_set_panel(self.panel, ctx, body);
     }
 }

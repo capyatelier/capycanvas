@@ -17,34 +17,32 @@ use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, OutlineGlyphCollection};
 use zeno::{Command, Format, Mask, Origin, Point as ZenoPoint, Scratch, Vector};
 
-pub const GLYPH_ATLAS_SIZE: u32 = 1024;
+const GLYPH_ATLAS_SIZE: u32 = 1024;
 const GLYPH_PADDING: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CachedGlyph {
-    pub uv: [f32; 4],
-    pub bearing_x: f32,
-    pub bearing_y: f32,
-    pub width: u32,
-    pub height: u32,
-    pub is_color: bool,
-    pub empty: bool,
+pub(crate) struct CachedGlyph {
+    pub(crate) uv: [f32; 4],
+    pub(crate) bearing_x: f32,
+    pub(crate) bearing_y: f32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) is_color: bool,
+    pub(crate) empty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ShapedGlyph {
-    pub font_id: u32,
-    pub glyph_id: u16,
-    pub size_px: f32,
-    pub x_px: f32,
-    pub y_px: f32,
+pub(crate) struct ShapedGlyph {
+    pub(crate) font_id: u32,
+    pub(crate) glyph_id: u16,
+    pub(crate) size_px: f32,
+    pub(crate) x_px: f32,
+    pub(crate) y_px: f32,
 }
 
 #[derive(Clone, Debug)]
-pub struct ShapedText {
-    pub glyphs: Vec<ShapedGlyph>,
-    pub width: f32,
-    pub height: f32,
+pub(crate) struct ShapedText {
+    pub(crate) glyphs: Vec<ShapedGlyph>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -132,7 +130,7 @@ pub struct GlyphAtlas {
 }
 
 impl GlyphAtlas {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let alpha_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui glyph alpha atlas"),
             size: wgpu::Extent3d {
@@ -192,15 +190,11 @@ impl GlyphAtlas {
         }
     }
 
-    pub fn register_font_bytes(&mut self, data: Vec<u8>) {
-        self.font_cx.collection.register_fonts(data.into(), None);
-    }
-
-    pub fn alpha_view(&self) -> &wgpu::TextureView {
+    pub(crate) fn alpha_view(&self) -> &wgpu::TextureView {
         &self.alpha_view
     }
 
-    pub fn color_view(&self) -> &wgpu::TextureView {
+    pub(crate) fn color_view(&self) -> &wgpu::TextureView {
         &self.color_view
     }
 
@@ -212,16 +206,12 @@ impl GlyphAtlas {
         self.raster_count
     }
 
-    pub fn cached_glyph_count(&self) -> usize {
-        self.glyphs.len()
-    }
-
-    pub fn estimated_bytes(&self) -> u64 {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
         let pixels = u64::from(GLYPH_ATLAS_SIZE) * u64::from(GLYPH_ATLAS_SIZE);
         pixels + pixels * 4
     }
 
-    pub fn shape_text_run(&mut self, run: &TextRun, scale: f32) -> &ShapedText {
+    pub(crate) fn shape_text_run(&mut self, run: &TextRun, scale: f32) -> &ShapedText {
         let max_width = if run.rect.width > 0.0 && run.rect.width.is_finite() {
             Some(run.rect.width * scale)
         } else {
@@ -333,11 +323,7 @@ impl GlyphAtlas {
             }
         }
 
-        ShapedText {
-            glyphs,
-            width: layout.width(),
-            height: layout.height(),
-        }
+        ShapedText { glyphs }
     }
 
     fn intern_font(&mut self, font: &FontData) -> u32 {
@@ -365,7 +351,7 @@ impl GlyphAtlas {
         id
     }
 
-    pub fn rasterize_glyph(
+    pub(crate) fn rasterize_glyph(
         &mut self,
         queue: &wgpu::Queue,
         font_id: u32,

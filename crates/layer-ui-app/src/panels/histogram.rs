@@ -2,7 +2,9 @@ use layer_ui::{HistogramAction, Panel, PanelScrollMeasurement, UiAction};
 use ctk_scene::{Color, Rect, TextAlign};
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, paint_menu_button_row};
+use crate::panel_ctx::{
+    MenuButtonRowProps, PaintTarget, PanelContentContext, paint_menu_button_row,
+};
 use crate::panels::{PanelDeps, PanelMeasureContext, PanelView};
 
 pub struct HistogramPanel {
@@ -35,7 +37,7 @@ impl PanelView for HistogramPanel {
         (h, None)
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_histogram_panel(ctx, body, self.waveform);
     }
 }
@@ -60,17 +62,17 @@ pub fn paint_histogram_panel(ctx: &mut PanelContentContext<'_>, body: Rect, wave
     let ch_label = view.channels.get(view.channel as usize).map(|s| s.as_ref()).unwrap_or("RGB");
     let next_src = if view.sources.is_empty() { 0 } else { ((view.source as usize + 1) % view.sources.len()) as u8 };
     let next_ch = if view.channels.is_empty() { 0 } else { ((view.channel as usize + 1) % view.channels.len()) as u8 };
+    let target = PaintTarget::static_in(ctx);
     paint_menu_button_row(
         ctx,
-        Rect::new(body.x + pad, y, dd_w, theme.control_height),
-        None,
-        src_label,
-        ctx.tx,
-        ctx.clip,
-        0.0,
-        None,
-        body,
-        Some(UiAction::Histogram { action: HistogramAction::Source { index: next_src } }),
+        MenuButtonRowProps {
+            rect: Rect::new(body.x + pad, y, dd_w, theme.control_height),
+            icon: None,
+            label: src_label,
+            target,
+            viewport: body,
+            action: Some(UiAction::Histogram { action: HistogramAction::Source { index: next_src } }),
+        },
     );
     let ch_action = if waveform {
         HistogramAction::WaveformChannel { index: next_ch }
@@ -79,15 +81,14 @@ pub fn paint_histogram_panel(ctx: &mut PanelContentContext<'_>, body: Rect, wave
     };
     paint_menu_button_row(
         ctx,
-        Rect::new(body.x + pad + dd_w + theme.gap_sm, y, dd_w, theme.control_height),
-        None,
-        ch_label,
-        ctx.tx,
-        ctx.clip,
-        0.0,
-        None,
-        body,
-        Some(UiAction::Histogram { action: ch_action }),
+        MenuButtonRowProps {
+            rect: Rect::new(body.x + pad + dd_w + theme.gap_sm, y, dd_w, theme.control_height),
+            icon: None,
+            label: ch_label,
+            target,
+            viewport: body,
+            action: Some(UiAction::Histogram { action: ch_action }),
+        },
     );
     y += theme.control_height + theme.gap_sm;
 

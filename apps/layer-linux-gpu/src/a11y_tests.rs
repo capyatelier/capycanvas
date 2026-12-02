@@ -112,8 +112,7 @@ fn build_l1_host() -> (WorkspaceHost, u64) {
         2_000_000,
     );
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 2_000_000);
-    if let Some(menu_arr) = host.query_target("menu:main") {
-        let anchor = ctk_scene::Rect::new(menu_arr[0], menu_arr[1], menu_arr[2], menu_arr[3]);
+    if let Some(anchor) = host.target_rect(layer_ui_app::TargetQuery::MainMenu) {
         host.open_menu_popup(ApplicationMenu::File, anchor, 3_000_000);
     }
     (host, layer_id)

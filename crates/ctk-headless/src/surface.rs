@@ -18,7 +18,7 @@ pub enum PresentationMode {
 }
 
 impl PresentationMode {
-    pub fn from_u8(raw: u8) -> Self {
+    fn from_u8(raw: u8) -> Self {
         if raw == Self::Manual as u8 {
             Self::Manual
         } else {
@@ -37,7 +37,7 @@ pub struct OffscreenFrameSnapshot {
 }
 
 impl OffscreenFrameSnapshot {
-    pub fn new(
+    pub(crate) fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         texture: wgpu::Texture,
@@ -51,10 +51,6 @@ impl OffscreenFrameSnapshot {
             extent,
             damage,
         }
-    }
-
-    pub fn texture(&self) -> &wgpu::Texture {
-        &self.texture
     }
 
     pub fn readback_bgra8(&self) -> Vec<u8> {
@@ -135,14 +131,6 @@ impl OffscreenSurface {
         }
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
-        self.format
-    }
-
-    pub fn extent(&self) -> [u32; 2] {
-        self.extent
-    }
-
     pub fn configure(&mut self, device: &wgpu::Device, extent: [u32; 2]) -> &wgpu::Texture {
         let clamped = [extent[0].max(1), extent[1].max(1)];
         if self.texture.is_none() || self.extent != clamped {
@@ -165,10 +153,6 @@ impl OffscreenSurface {
         self.texture.as_ref().unwrap()
     }
 
-    pub fn texture(&self) -> Option<&wgpu::Texture> {
-        self.texture.as_ref()
-    }
-
     pub fn snapshot(
         &self,
         device: &wgpu::Device,
@@ -187,11 +171,11 @@ impl OffscreenSurface {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PresentationCompletion {
-    pub presented_ns: u64,
-    pub main_feedback_seqs: Vec<u64>,
-    pub popup_feedback_seqs: Vec<(PopupSlot, u64)>,
-    pub fire_frame_callback: bool,
+pub(crate) struct PresentationCompletion {
+    pub(crate) presented_ns: u64,
+    pub(crate) main_feedback_seqs: Vec<u64>,
+    pub(crate) popup_feedback_seqs: Vec<(PopupSlot, u64)>,
+    pub(crate) fire_frame_callback: bool,
 }
 
 struct PresentationDriverInner {
@@ -218,7 +202,7 @@ pub struct HeadlessPresentationDriver {
 }
 
 impl HeadlessPresentationDriver {
-    pub fn new(
+    pub(crate) fn new(
         clock: Arc<SyntheticClock>,
         mode: PresentationMode,
         format: wgpu::TextureFormat,
@@ -276,23 +260,19 @@ impl HeadlessPresentationDriver {
         self.inner.pending_main_feedback.lock().unwrap().len()
     }
 
-    pub fn pending_popup_feedback_count(&self) -> usize {
-        self.inner.pending_popup_feedback.lock().unwrap().len()
-    }
-
     pub fn main_frame_callback_pending(&self) -> bool {
         self.inner
             .main_frame_callback_pending
             .load(Ordering::Acquire)
     }
 
-    pub fn request_main_frame_callback(&self) {
+    pub(crate) fn request_main_frame_callback(&self) {
         self.inner
             .main_frame_callback_pending
             .store(true, Ordering::Release);
     }
 
-    pub fn request_main_feedback(&self, seq: u64) {
+    pub(crate) fn request_main_feedback(&self, seq: u64) {
         self.inner
             .pending_main_feedback
             .lock()
@@ -300,7 +280,7 @@ impl HeadlessPresentationDriver {
             .push_back(seq);
     }
 
-    pub fn request_popup_feedback(&self, slot: PopupSlot, seq: u64) {
+    pub(crate) fn request_popup_feedback(&self, slot: PopupSlot, seq: u64) {
         self.inner
             .pending_popup_feedback
             .lock()
@@ -308,15 +288,11 @@ impl HeadlessPresentationDriver {
             .push_back((slot, seq));
     }
 
-    pub fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
+    pub(crate) fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
         *self.inner.main_viewport.lock().unwrap() = Some((source, dest));
     }
 
-    pub fn main_viewport(&self) -> Option<((f64, f64, f64, f64), (i32, i32))> {
-        *self.inner.main_viewport.lock().unwrap()
-    }
-
-    pub fn set_popup_viewport(
+    pub(crate) fn set_popup_viewport(
         &self,
         slot: PopupSlot,
         source: (f64, f64, f64, f64),
@@ -329,15 +305,11 @@ impl HeadlessPresentationDriver {
             .insert(slot, (source, dest));
     }
 
-    pub fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
+    pub(crate) fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
         *self.inner.acked_main_configure.lock().unwrap() = Some((serial, logical));
     }
 
-    pub fn acked_main_configure(&self) -> Option<(u32, [u32; 2])> {
-        *self.inner.acked_main_configure.lock().unwrap()
-    }
-
-    pub fn ack_popup_configure(&self, slot: PopupSlot, serial: u32, logical: [u32; 2]) {
+    pub(crate) fn ack_popup_configure(&self, slot: PopupSlot, serial: u32, logical: [u32; 2]) {
         self.inner
             .acked_popup_configures
             .lock()
@@ -353,16 +325,7 @@ impl HeadlessPresentationDriver {
         self.inner.last_main_frame.lock().unwrap().clone()
     }
 
-    pub fn last_popup_frame(&self, slot: PopupSlot) -> Option<OffscreenFrameSnapshot> {
-        self.inner
-            .last_popup_frames
-            .lock()
-            .unwrap()
-            .get(&slot)
-            .cloned()
-    }
-
-    pub fn record_present(
+    pub(crate) fn record_present(
         &self,
         slot: Option<PopupSlot>,
         snapshot: OffscreenFrameSnapshot,
@@ -388,7 +351,7 @@ impl HeadlessPresentationDriver {
         }
     }
 
-    pub fn tick_vblank(&self) -> PresentationCompletion {
+    pub(crate) fn tick_vblank(&self) -> PresentationCompletion {
         let presented_ns = self.inner.clock.advance_frame();
         self.inner.vblank_epoch.fetch_add(1, Ordering::AcqRel);
         let main_feedback_seqs = self

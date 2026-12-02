@@ -7,7 +7,7 @@ pub fn qpc_ticks_to_ns(ticks: u64, freq: u64) -> u64 {
     ((u128::from(ticks) * 1_000_000_000u128) / u128::from(freq)).min(u128::from(u64::MAX)) as u64
 }
 
-pub fn filetime_100ns_to_ms(kernel_100ns: u64, user_100ns: u64) -> f64 {
+fn filetime_100ns_to_ms(kernel_100ns: u64, user_100ns: u64) -> f64 {
     (kernel_100ns.saturating_add(user_100ns)) as f64 / 10_000.0
 }
 
@@ -24,7 +24,7 @@ mod imp {
         WaitForMultipleObjects,
     };
 
-    pub fn qpc_frequency() -> u64 {
+    fn qpc_frequency() -> u64 {
         static FREQ: OnceLock<u64> = OnceLock::new();
         *FREQ.get_or_init(|| {
             let mut freq = 0i64;
@@ -39,7 +39,7 @@ mod imp {
         qpc_ticks_to_ns(ticks.max(0) as u64, qpc_frequency())
     }
 
-    pub fn qpc_count_to_ns(ticks: i64) -> u64 {
+    pub(crate) fn qpc_count_to_ns(ticks: i64) -> u64 {
         qpc_ticks_to_ns(ticks.max(0) as u64, qpc_frequency())
     }
 
@@ -80,13 +80,13 @@ mod imp {
         }
     }
 
-    pub struct WaitableTimerLoopWaker {
+    pub(crate) struct WaitableTimerLoopWaker {
         event: OwnedWinHandle,
         timer: OwnedWinHandle,
     }
 
     impl WaitableTimerLoopWaker {
-        pub fn new() -> Result<Self, String> {
+        pub(crate) fn new() -> Result<Self, String> {
             let event = unsafe { CreateEventW(None, false, false, None) }
                 .map_err(|e| format!("CreateEventW failed: {e}"))?;
             let timer = unsafe {
@@ -138,7 +138,9 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{WaitableTimerLoopWaker, qpc_count_to_ns, qpc_frequency, qpc_now_ns, thread_cpu_ms};
+pub use imp::{qpc_now_ns, thread_cpu_ms};
+#[cfg(target_os = "windows")]
+pub(crate) use imp::{WaitableTimerLoopWaker, qpc_count_to_ns};
 
 #[cfg(not(target_os = "windows"))]
 pub fn qpc_now_ns() -> u64 {
@@ -150,7 +152,7 @@ pub fn thread_cpu_ms() -> f64 {
     0.0
 }
 
-pub struct Win32Clock;
+pub(crate) struct Win32Clock;
 
 impl RuntimeClock for Win32Clock {
     fn now_ns(&self) -> u64 {

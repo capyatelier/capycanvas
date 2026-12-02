@@ -1,31 +1,19 @@
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
-use ctk::a11y::{
-    Region, TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled, toggled,
-};
+use ctk::EventResponse;
+use ctk::a11y::{TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled, toggled};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 
-use crate::hit::{HitTarget, WindowCommand, WindowControlButton};
-use crate::host::{UiEventOutcome, WorkspaceHost};
+use crate::hit::{ComponentKey, HitTarget, TargetQuery, WindowCommand, WindowControlButton};
+use crate::host::CapyCtx;
+use crate::panels::AppMsg;
 
 use super::{
-    ActionCtx, DRAWING_TAB_BASE, DRAWING_TABS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, EmitCtx,
-    HEADER_MENU_BASE, HEADER_NODE_ID, WINDOW_CLOSE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID,
-    WINDOW_MINIMIZE_NODE_ID, WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_outcome, labeled_tab,
-    maybe_action_outcome, rect_from_arr, union_non_empty,
+    DRAWING_TAB_BASE, DRAWING_TABS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, HEADER_MENU_BASE,
+    HEADER_NODE_ID, WINDOW_CLOSE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID, WINDOW_MINIMIZE_NODE_ID,
+    WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_response, labeled_tab, maybe_action_response,
+    union_non_empty,
 };
-
-pub(super) struct HeaderRegion;
-
-impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for HeaderRegion {
-    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
-        emit_header(ctx, tree);
-    }
-
-    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
-        apply_action(ctx.host, req, ctx.now_ns)
-    }
-}
 
 fn menu_info(menu: ApplicationMenu) -> (u64, &'static str) {
     match menu {
@@ -80,12 +68,13 @@ pub(super) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
     }
 }
 
-fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
-    let host = ctx.host;
-    let snap = ctx.snap;
+pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let snap = state.snapshot.as_deref();
+    let loc = ctx.loc();
     let mut header_children: Vec<NodeId> = Vec::new();
 
-    if let Some(zen_rect) = host.query_target("zen").map(rect_from_arr) {
+    if let Some(zen_rect) = state.target_rect(TargetQuery::Zen) {
         let zen_on = snap.is_some_and(|s| s.layout.workspace.zen_mode);
         let mut zen = labeled_button("zen-capy", "Zen Mode", zen_rect);
         zen.set_toggled(toggled(zen_on));
@@ -94,11 +83,11 @@ fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
         }
     }
 
-    for (rect, target) in host.hits().iter() {
+    for (rect, target) in state.hits.iter() {
         if let HitTarget::HeaderMenuButton { menu } = target {
             let (idx, author_id) = menu_info(*menu);
             let id = NodeId(HEADER_MENU_BASE + idx);
-            let mut btn = labeled_button(author_id, menu.localized_label(&ctx.loc).as_ref(), *rect);
+            let mut btn = labeled_button(author_id, menu.localized_label(loc).as_ref(), *rect);
             btn.set_has_popup(HasPopup::Menu);
             if tree.push_node(id, btn) {
                 header_children.push(id);
@@ -110,8 +99,8 @@ fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
         let mut tab_ids = Vec::new();
         let mut tabs_bounds = Rect::ZERO;
         for (idx, tab) in snap.document.tabs.iter().take(96).enumerate() {
-            let Some(rect) = host
-                .hits()
+            let Some(rect) = state
+                .hits
                 .find_rect(|t| matches!(t, HitTarget::DrawingTab { id } if *id == tab.id))
             else {
                 continue;
@@ -140,7 +129,7 @@ fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
         }
         let active_ws = snap.layout.workspace_id.as_deref();
         for (idx, choice) in snap.layout.workspace_switcher.iter().take(100).enumerate() {
-            let Some(rect) = host.hits().find_rect(
+            let Some(rect) = state.hits.find_rect(
                 |t| matches!(t, HitTarget::WorkspaceSwitch { id } if *id == choice.id),
             ) else {
                 continue;
@@ -158,14 +147,14 @@ fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
         }
     }
 
-    let maximized = host.window_chrome().maximized;
-    let control_labels = host.window_control_labels();
-    for (target_name, id, button) in [
-        ("window:minimize", WINDOW_MINIMIZE_NODE_ID, WindowControlButton::Minimize),
-        ("window:maximize", WINDOW_MAXIMIZE_NODE_ID, WindowControlButton::Maximize),
-        ("window:close", WINDOW_CLOSE_NODE_ID, WindowControlButton::Close),
+    let maximized = state.window_chrome.chrome().maximized;
+    let control_labels = state.window_control_labels();
+    for (id, button) in [
+        (WINDOW_MINIMIZE_NODE_ID, WindowControlButton::Minimize),
+        (WINDOW_MAXIMIZE_NODE_ID, WindowControlButton::Maximize),
+        (WINDOW_CLOSE_NODE_ID, WindowControlButton::Close),
     ] {
-        if let Some(rect) = host.query_target(target_name).map(rect_from_arr) {
+        if let Some(rect) = state.target_rect(TargetQuery::WindowControl(button)) {
             let btn = action_button(control_labels.label_for(button, maximized), rect);
             if tree.push_node(id, btn) {
                 header_children.push(id);
@@ -174,28 +163,33 @@ fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     }
 
     if !header_children.is_empty() {
-        let header_h = host.header_geometry().map_or(44.0, |g| g.size.height());
+        let header_h = state.header_geometry.as_ref().map_or(44.0, |g| g.size.height());
         let mut header = Node::new(Role::Toolbar);
         header.set_author_id("title-bar");
         header.set_label("Application header");
-        header.set_bounds(AkRect::new(0.0, 0.0, f64::from(ctx.vp[0]), f64::from(header_h)));
+        header.set_bounds(AkRect::new(
+            0.0,
+            0.0,
+            f64::from(state.last_viewport[0]),
+            f64::from(header_h),
+        ));
         header.set_children(header_children);
         tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, HEADER_NODE_ID, header);
     }
 }
 
-fn apply_action(
-    host: &mut WorkspaceHost,
+pub(crate) fn action(
+    ctx: &mut CapyCtx<'_>,
     req: &ActionRequest,
-    now_ns: u64,
-) -> Option<UiEventOutcome> {
+) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {
         return None;
     }
+    let state = ctx.state();
     let raw = req.target_node.0;
 
     if req.target_node == ZEN_NODE_ID {
-        return Some(action_outcome(UiAction::Invoke {
+        return Some(action_response(UiAction::Invoke {
             command: CommandId::ZenMode,
         }));
     }
@@ -209,60 +203,60 @@ fn apply_action(
         _ => None,
     };
     if let Some((window_cmd, button)) = window_control {
-        if host
-            .hits()
+        if state
+            .hits
             .find_rect(|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button))
             .is_some()
         {
-            return Some(UiEventOutcome {
-                window_command: Some(window_cmd),
-                consumed: true,
-                ..UiEventOutcome::default()
-            });
+            let mut r = EventResponse::consumed();
+            r.messages.push(AppMsg::Window(window_cmd));
+            return Some(r);
         }
-        return Some(UiEventOutcome::default());
+        return Some(EventResponse::default());
     }
 
     if (HEADER_MENU_BASE..HEADER_MENU_BASE + 16).contains(&raw) {
-        let mut out = UiEventOutcome::default();
+        let mut r = EventResponse::default();
         if let Some(menu) = menu_from_index(raw - HEADER_MENU_BASE)
-            && let Some(anchor) = host
-                .hits()
+            && let Some(anchor) = state
+                .hits
                 .find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: m } if *m == menu))
         {
-            host.open_menu_popup(menu, anchor, now_ns);
-            out.consumed = true;
-            out.needs_rebuild = true;
-            out.popup_changed = true;
-            out.a11y_changed = true;
+            r.messages.push(AppMsg::OpenMenu(menu, anchor));
+            r.consumed = true;
+            r.needs_rebuild = true;
+            r.popup_changed = true;
+            r.a11y_changed = true;
         }
-        return Some(out);
+        return Some(r);
     }
 
     if (DRAWING_TAB_BASE..DRAWING_TAB_BASE + 100).contains(&raw) {
         let idx = (raw - DRAWING_TAB_BASE) as usize;
-        let select_drawing_tab = host
-            .snapshot()
+        let mut r = EventResponse::consumed();
+        if let Some(id) = state
+            .snapshot
+            .as_deref()
             .and_then(|s| s.document.tabs.get(idx))
-            .map(|tab| tab.id.clone());
-        return Some(UiEventOutcome {
-            select_drawing_tab,
-            consumed: true,
-            ..UiEventOutcome::default()
-        });
+            .map(|tab| tab.id.clone())
+        {
+            r.messages.push(AppMsg::SelectDrawingTab(id));
+        }
+        return Some(r);
     }
 
     if (WORKSPACE_SWITCH_BASE..WORKSPACE_SWITCH_BASE + 100).contains(&raw) {
         let idx = (raw - WORKSPACE_SWITCH_BASE) as usize;
-        let action = host
-            .snapshot()
+        let action = state
+            .snapshot
+            .as_deref()
             .and_then(|s| s.layout.workspace_switcher.get(idx))
             .map(|choice| UiAction::WorkspaceManager {
                 command: WorkspaceCommand::Switch {
                     id: choice.id.clone(),
                 },
             });
-        return Some(maybe_action_outcome(action));
+        return Some(maybe_action_response(action));
     }
 
     None

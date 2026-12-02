@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipId, ClipNode, ClipTree, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect, ScrollId,
-    ScrollNode, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId, TransformTree,
+    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect,
+    ScrollNode, ScrollOffset, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId,
+    TransformTree,
 };
 
 use crate::glass::StillBackdropRect;
@@ -18,52 +19,34 @@ pub struct SubtreeTransform {
     pub scale: [f32; 2],
 }
 
-pub fn write_transform_node(
-    tree: &mut TransformTree,
-    id: TransformId,
-    parent: Option<TransformId>,
-    translation: [f32; 2],
-    scale: [f32; 2],
-) {
-    while tree.len() <= id.0 as usize {
-        tree.push(None, [0.0, 0.0], [1.0, 1.0]);
-    }
-    if let Some(node) = tree.get_mut(id) {
-        node.parent = parent;
-        node.translation = translation;
-        node.scale = scale;
-    }
-}
-
 pub fn rect_bits(r: Rect) -> [u32; 4] {
     [r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpliceOffsets {
-    pub clip_base: u32,
-    pub scroll_base: u32,
+    pub(crate) clip: ClipOffset,
+    pub scroll: ScrollOffset,
 }
 
 #[derive(Clone, Debug)]
-pub struct RetainedSubtree<T, O, E = ()> {
+pub struct RetainedSubtree<T, O> {
     pub revision: u64,
     pub root_transform: Option<TransformId>,
-    pub commands: Vec<DrawCmd>,
-    pub clips: Vec<ClipNode>,
-    pub scrolls: Vec<ScrollNode>,
-    pub transforms: Vec<SubtreeTransform>,
-    pub hits: Vec<HitEntry<T>>,
-    pub hit_owners: Vec<O>,
-    pub still_backdrops: Vec<StillBackdropRect>,
+    commands: Vec<DrawCmd>,
+    clips: Vec<ClipNode>,
+    scrolls: Vec<ScrollNode>,
+    transforms: Vec<SubtreeTransform>,
+    pub(crate) hits: Vec<HitEntry<T>>,
+    hit_owners: Vec<O>,
+    still_backdrops: Vec<StillBackdropRect>,
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
     pub elevated: bool,
-    pub dirty: bool,
-    pub extra: E,
+    dirty: bool,
 }
 
-impl<T, O, E: Default> Default for RetainedSubtree<T, O, E> {
+impl<T, O> Default for RetainedSubtree<T, O> {
     fn default() -> Self {
         Self {
             revision: 0,
@@ -79,18 +62,17 @@ impl<T, O, E: Default> Default for RetainedSubtree<T, O, E> {
             content_damage_base: Vec::new(),
             elevated: false,
             dirty: false,
-            extra: E::default(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct SubtreeCache<K, T, O, E = ()> {
+pub(crate) struct SubtreeCache<K, T, O> {
     key: Option<K>,
-    pub subtree: RetainedSubtree<T, O, E>,
+    pub(crate) subtree: RetainedSubtree<T, O>,
 }
 
-impl<K, T, O, E: Default> Default for SubtreeCache<K, T, O, E> {
+impl<K, T, O> Default for SubtreeCache<K, T, O> {
     fn default() -> Self {
         Self {
             key: None,
@@ -99,13 +81,13 @@ impl<K, T, O, E: Default> Default for SubtreeCache<K, T, O, E> {
     }
 }
 
-impl<K: PartialEq, T, O, E> SubtreeCache<K, T, O, E> {
-    pub fn ensure_built(
+impl<K: PartialEq, T, O> SubtreeCache<K, T, O> {
+    pub(crate) fn ensure_built(
         &mut self,
         key: K,
         force: bool,
-        build: impl FnOnce(u64) -> RetainedSubtree<T, O, E>,
-    ) -> &RetainedSubtree<T, O, E> {
+        build: impl FnOnce(u64) -> RetainedSubtree<T, O>,
+    ) -> &RetainedSubtree<T, O> {
         if self.subtree.dirty || force || self.key.as_ref() != Some(&key) {
             let next_rev = self.subtree.revision.wrapping_add(1);
             self.subtree = build(next_rev);
@@ -115,20 +97,22 @@ impl<K: PartialEq, T, O, E> SubtreeCache<K, T, O, E> {
     }
 }
 
-pub struct SubtreeBuilder<T, O, E = ()> {
+pub struct SubtreeBuilder<T, O> {
     pub list: DisplayList,
     pub clips: ClipTree,
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
-    pub hit_owners: Vec<O>,
+    hit_owners: Vec<O>,
     pub transforms: Vec<SubtreeTransform>,
     pub still_backdrops: Vec<StillBackdropRect>,
     pub content_damage_base: Vec<Rect>,
-    pub extra: E,
+    root_transform: Option<TransformId>,
+    pub base_rect: Rect,
+    pub elevated: bool,
 }
 
-impl<T, O, E: Default> SubtreeBuilder<T, O, E> {
-    pub fn new(viewport: [f32; 2], scale: f32) -> Self {
+impl<T, O> SubtreeBuilder<T, O> {
+    pub(crate) fn new(viewport: [f32; 2], scale: f32) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(),
@@ -138,19 +122,24 @@ impl<T, O, E: Default> SubtreeBuilder<T, O, E> {
             transforms: Vec::new(),
             still_backdrops: Vec::new(),
             content_damage_base: Vec::new(),
-            extra: E::default(),
+            root_transform: None,
+            base_rect: Rect::ZERO,
+            elevated: false,
         }
     }
-}
 
-impl<T, O, E> SubtreeBuilder<T, O, E> {
-    pub fn push_root_transform(&mut self, id: TransformId) {
+    pub(crate) fn push_root_transform(&mut self, id: TransformId) {
         self.transforms.push(SubtreeTransform {
             id,
-            parent: Some(TransformId(0)),
+            parent: Some(TransformId::ROOT),
             translation: [0.0, 0.0],
             scale: [1.0, 1.0],
         });
+    }
+
+    pub fn set_root_transform(&mut self, id: TransformId) {
+        self.root_transform = Some(id);
+        self.push_root_transform(id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -256,6 +245,15 @@ impl<T, O, E> SubtreeBuilder<T, O, E> {
         ));
     }
 
+    pub fn stamp_owner(&mut self, owner: O)
+    where
+        O: Clone,
+    {
+        if self.hits.len() > self.hit_owners.len() {
+            self.hit_owners.resize(self.hits.len(), owner);
+        }
+    }
+
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
         let current_len = self.hits.len();
         if current_len <= self.hit_owners.len() {
@@ -270,6 +268,17 @@ impl<T, O, E> SubtreeBuilder<T, O, E> {
         self.hit_owners.extend(entries);
     }
 
+    pub(crate) fn finish_owned(mut self, revision: u64, default_owner: O) -> RetainedSubtree<T, O>
+    where
+        O: Clone,
+    {
+        self.stamp_owner(default_owner);
+        let root_transform = self.root_transform;
+        let base_rect = self.base_rect;
+        let elevated = self.elevated;
+        self.into_retained(revision, root_transform, base_rect, elevated)
+    }
+
     pub fn finish(
         mut self,
         revision: u64,
@@ -277,26 +286,24 @@ impl<T, O, E> SubtreeBuilder<T, O, E> {
         base_rect: Rect,
         elevated: bool,
         default_owner: impl Fn(&T) -> O,
-    ) -> RetainedSubtree<T, O, E> {
+    ) -> RetainedSubtree<T, O> {
         self.stamp_hit_owners(default_owner);
-        let mut clips = Vec::with_capacity(self.clips.len());
-        for i in 0..self.clips.len() {
-            if let Some(&node) = self.clips.get(ClipId(i as u32)) {
-                clips.push(node);
-            }
-        }
-        let mut scrolls = Vec::with_capacity(self.scrolls.len());
-        for i in 0..self.scrolls.len() {
-            if let Some(&node) = self.scrolls.get(ScrollId(i as u32)) {
-                scrolls.push(node);
-            }
-        }
+        self.into_retained(revision, root_transform, base_rect, elevated)
+    }
+
+    fn into_retained(
+        mut self,
+        revision: u64,
+        root_transform: Option<TransformId>,
+        base_rect: Rect,
+        elevated: bool,
+    ) -> RetainedSubtree<T, O> {
         RetainedSubtree {
             revision,
             root_transform,
             commands: self.list.commands,
-            clips,
-            scrolls,
+            clips: self.clips.nodes().to_vec(),
+            scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms,
             hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners,
@@ -305,7 +312,6 @@ impl<T, O, E> SubtreeBuilder<T, O, E> {
             content_damage_base: self.content_damage_base,
             elevated,
             dirty: false,
-            extra: self.extra,
         }
     }
 }
@@ -319,16 +325,16 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub still_backdrops: &'a mut Vec<StillBackdropRect>,
 }
 
-impl<T, O, E> RetainedSubtree<T, O, E> {
+impl<T, O> RetainedSubtree<T, O> {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
-    pub fn splice_into(
+    pub(crate) fn splice_into(
         &self,
         live_translation: [f32; 2],
         target: &mut SubtreeSpliceTarget<'_, T, O>,
-        rebase_target: impl FnMut(&T, f32, f32, u32) -> T,
+        rebase_target: impl FnMut(&T, f32, f32, ScrollOffset) -> T,
         fallback_owner: impl FnMut(&T) -> O,
     ) -> SpliceOffsets
     where
@@ -340,33 +346,21 @@ impl<T, O, E> RetainedSubtree<T, O, E> {
             } else {
                 st.translation
             };
-            write_transform_node(target.transforms, st.id, st.parent, translation, st.scale);
+            target.transforms.set_node(st.id, st.parent, translation, st.scale);
         }
 
-        let clip_base = target.clips.len() as u32;
-        for clip in &self.clips {
-            target.clips.push(ClipNode {
-                parent: clip.parent.map(|p| ClipId(p.0 + clip_base)),
-                rect: clip.rect,
-                radii: clip.radii,
-                transform: clip.transform,
-            });
-        }
-
-        let scroll_base = target.scrolls.len() as u32;
-        for scroll in &self.scrolls {
-            target.scrolls.push(*scroll);
-        }
+        let clip = target.clips.splice(&self.clips);
+        let scroll = target.scrolls.splice(&self.scrolls);
 
         for cmd in &self.commands {
-            target.list.push(rebase_draw_cmd_clip(cmd, clip_base));
+            target.list.push(rebase_draw_cmd_clip(cmd, clip));
         }
 
         target.hits.splice_entries(
             &self.hits,
             &self.hit_owners,
             live_translation,
-            scroll_base,
+            scroll,
             rebase_target,
             fallback_owner,
         );
@@ -378,18 +372,15 @@ impl<T, O, E> RetainedSubtree<T, O, E> {
             });
         }
 
-        SpliceOffsets {
-            clip_base,
-            scroll_base,
-        }
+        SpliceOffsets { clip, scroll }
     }
 }
 
-fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_base: u32) -> DrawCmd {
-    if clip_base == 0 {
+fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
+    if clip_offset.is_zero() {
         return cmd.clone();
     }
-    let shift = |clip: Option<ClipId>| clip.map(|c| ClipId(c.0 + clip_base));
+    let shift = |clip: Option<ClipId>| clip.map(|c| clip_offset.rebase(c));
     let mut copy = cmd.clone();
     match &mut copy {
         DrawCmd::QuadSdf { clip, .. }

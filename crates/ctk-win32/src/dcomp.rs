@@ -10,14 +10,14 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::core::Interface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VisualRole {
+pub(crate) enum VisualRole {
     Canvas,
     Ui,
     MenuPopup,
     TooltipPopup,
 }
 
-pub struct DCompTree {
+pub(crate) struct DCompTree {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     _root: IDCompositionVisual2,
@@ -31,7 +31,7 @@ pub struct DCompTree {
 unsafe impl Send for DCompTree {}
 
 impl DCompTree {
-    pub fn new(hwnd: HWND) -> Result<Self, String> {
+    pub(crate) fn new(hwnd: HWND) -> Result<Self, String> {
         let device: IDCompositionDesktopDevice = unsafe { DCompositionCreateDevice3(None) }
             .map_err(|e| format!("DCompositionCreateDevice3 failed: {e}"))?;
         let target = unsafe { device.CreateTargetForHwnd(hwnd, true) }
@@ -106,11 +106,16 @@ impl DCompTree {
         }
     }
 
-    pub fn visual_raw(&self, role: VisualRole) -> *mut c_void {
+    pub(crate) fn visual_raw(&self, role: VisualRole) -> *mut c_void {
         self.visual(role).as_raw()
     }
 
-    pub fn set_clip(&mut self, role: VisualRole, width: f32, height: f32) -> Result<(), String> {
+    pub(crate) fn set_clip(
+        &mut self,
+        role: VisualRole,
+        width: f32,
+        height: f32,
+    ) -> Result<(), String> {
         let rect = D2D_RECT_F {
             left: 0.0,
             top: 0.0,
@@ -123,7 +128,7 @@ impl DCompTree {
         Ok(())
     }
 
-    pub fn set_popup_placement(
+    pub(crate) fn set_popup_placement(
         &mut self,
         slot: PopupSlot,
         offset_phys: [f32; 2],
@@ -165,17 +170,17 @@ impl DCompTree {
         Ok(())
     }
 
-    pub fn mark_dirty(&mut self) {
+    pub(crate) fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
-    pub fn commit(&mut self) -> Result<(), String> {
+    pub(crate) fn commit(&mut self) -> Result<(), String> {
         unsafe { self.device.Commit() }.map_err(|e| format!("DComp Commit failed: {e}"))?;
         self.dirty = false;
         Ok(())
     }
 
-    pub fn commit_if_dirty(&mut self) -> Result<(), String> {
+    pub(crate) fn commit_if_dirty(&mut self) -> Result<(), String> {
         if self.dirty {
             self.commit()?;
         }

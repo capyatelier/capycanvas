@@ -3,7 +3,7 @@ use layer_ui::{
     UiAction, UiSnapshot,
 };
 use ctk_scene::{DrawCmd, Rect};
-use ctk::{EventResponse, NavigatorOverviewSpec, PointerEvent, PointerPhase};
+use ctk::{EventResponse, PointerEvent, PointerPhase};
 
 use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
@@ -11,6 +11,14 @@ use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppMsg, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView, handle_action_button_pointer,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigatorOverviewSpec {
+    pub overview_rect: Rect,
+    pub clip_rect: Rect,
+    pub opacity: f32,
+    pub outline_linear: [f32; 3],
+}
 
 pub struct NavigatorPanel {
     overview_drag: Option<Rect>,
@@ -51,7 +59,7 @@ impl PanelView for NavigatorPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_navigator_panel(ctx, body);
     }
 

@@ -3,7 +3,9 @@ use ctk_scene::{Color, Rect, TextAlign};
 use ctk::{ScrollView, SliderGroup, SliderId};
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, paint_numeric_slider, scroll_keys};
+use crate::panel_ctx::{
+    NumericSliderProps, PaintTarget, PanelContentContext, paint_numeric_slider, scroll_keys,
+};
 use crate::panels::{AppMsg, AppSliderGroup, PanelDeps, PanelMeasureContext, PanelView};
 
 pub struct SizesPanel {
@@ -60,7 +62,7 @@ impl PanelView for SizesPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_sizes_panel(ctx, body);
     }
 }
@@ -89,15 +91,14 @@ pub fn paint_sizes_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let current = ctx.snapshot.brush.brush.diameter;
     paint_numeric_slider(
         ctx,
-        SliderId::ToolSetting("size"),
-        "Size",
-        &NumericControl::brush_size(),
-        current,
-        Rect::new(viewport.x, viewport.y, inner_w, slider_h),
-        scroll_tx,
-        scroll_clip,
-        Some(scroll_id),
-        scroll_y,
+        NumericSliderProps {
+            id: SliderId::ToolSetting("size"),
+            label: "Size",
+            numeric: &NumericControl::brush_size(),
+            base_value: current,
+            rect: Rect::new(viewport.x, viewport.y, inner_w, slider_h),
+            target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y),
+        },
     );
 
     let cell_w = ((inner_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(28.0);

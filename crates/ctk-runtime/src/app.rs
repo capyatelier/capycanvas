@@ -124,12 +124,6 @@ impl<App: CtkApp> CtkAppHost<App> {
         self.shell.send(ShellCmd::SetLogicalSize(size));
     }
 
-    pub fn query_target(&self, name: &str) -> Option<[f32; 4]> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.ui_tx.send(UiMsg::QueryTarget(name.to_owned(), tx));
-        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
-    }
-
     pub fn menu_popup_mapped(&self) -> bool {
         self.shared
             .telemetry
@@ -212,7 +206,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         Ok(())
     }
 
-    pub fn signal_shutdown(&self) {
+    fn signal_shutdown(&self) {
         let _ = self.ui_tx.send(UiMsg::Shutdown);
         let _ = self.comp_tx.send(CompMsg::Shutdown);
     }

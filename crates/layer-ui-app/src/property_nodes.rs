@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use layer_ui::Panel;
 use ctk_scene::{Rect, TransformId, TransformTree};
-use ctk::{ScrollBinding, ScrollKey, SliderId};
+use ctk::{ScrollAreaKey, ScrollBinding, SliderId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PropertyTarget {
@@ -10,7 +11,7 @@ pub enum PropertyTarget {
     CollapsedColumn(u32),
     Drawer(u32),
     Bubble(u32),
-    Scroll(ScrollKey),
+    Scroll(ScrollAreaKey),
     SliderThumb(Panel, SliderId),
     LayerRow(u64),
 }
@@ -28,7 +29,7 @@ pub struct ScenePropertyNodes {
     pub collapsed_columns: HashMap<u32, TransformId>,
     pub drawers: HashMap<u32, TransformId>,
     pub bubbles: HashMap<u32, TransformId>,
-    pub scrolls: HashMap<ScrollKey, ScrollBinding>,
+    pub scrolls: HashMap<ScrollAreaKey, ScrollBinding>,
     pub sliders: HashMap<SliderId, SliderTransformBinding>,
     pub panel_sliders: HashMap<(Panel, SliderId), SliderTransformBinding>,
     pub layer_rows: HashMap<u64, TransformId>,
@@ -51,11 +52,11 @@ impl ScenePropertyNodes {
         self.bubbles.get(&bubble_id).copied()
     }
 
-    pub fn scroll_binding(&self, key: ScrollKey) -> Option<ScrollBinding> {
+    pub fn scroll_binding(&self, key: ScrollAreaKey) -> Option<ScrollBinding> {
         self.scrolls.get(&key).copied()
     }
 
-    pub fn scroll_transform(&self, key: ScrollKey) -> Option<TransformId> {
+    pub fn scroll_transform(&self, key: ScrollAreaKey) -> Option<TransformId> {
         self.scrolls.get(&key).map(|b| b.transform_id)
     }
 
@@ -88,8 +89,7 @@ impl ScenePropertyNodes {
 
 #[derive(Clone, Debug)]
 pub struct PropertyNodeAllocator {
-    ids: HashMap<PropertyTarget, TransformId>,
-    next_id: u32,
+    inner: RefCell<(HashMap<PropertyTarget, TransformId>, TransformTree)>,
 }
 
 impl Default for PropertyNodeAllocator {
@@ -101,34 +101,29 @@ impl Default for PropertyNodeAllocator {
 impl PropertyNodeAllocator {
     pub fn new() -> Self {
         Self {
-            ids: HashMap::new(),
-            next_id: 1,
+            inner: RefCell::new((HashMap::new(), TransformTree::new())),
         }
     }
 
-    pub fn id_for(&mut self, target: PropertyTarget) -> TransformId {
-        if let Some(&id) = self.ids.get(&target) {
+    pub fn id_for(&self, target: PropertyTarget) -> TransformId {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(&id) = inner.0.get(&target) {
             return id;
         }
-        let id = TransformId(self.next_id);
-        self.next_id += 1;
-        self.ids.insert(target, id);
+        let id = inner.1.push(None, [0.0, 0.0], [1.0, 1.0]);
+        inner.0.insert(target, id);
         id
     }
 
     pub fn lookup(&self, target: &PropertyTarget) -> Option<TransformId> {
-        self.ids.get(target).copied()
+        self.inner.borrow().0.get(target).copied()
     }
 
     pub fn slot_count(&self) -> usize {
-        self.next_id as usize
+        self.inner.borrow().1.len()
     }
 
     pub fn build_tree(&self) -> TransformTree {
-        let mut tree = TransformTree::new();
-        while tree.len() < self.slot_count() {
-            tree.push(None, [0.0, 0.0], [1.0, 1.0]);
-        }
-        tree
+        self.inner.borrow().1.clone()
     }
 }

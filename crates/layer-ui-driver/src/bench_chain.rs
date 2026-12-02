@@ -7,7 +7,8 @@ use crate::timing::{
 };
 use layer_linux_common::clock::monotonic_ns;
 use layer_canvas_host::timing::Stats;
-use layer_ui::{CommandId, UiAction};
+use layer_ui::{CommandId, Panel, UiAction};
+use layer_ui_app::TargetQuery;
 use ctk_runtime::state::WindowFrameSample;
 use layer_ui_owner::app::GpuApp;
 use serde_json::{Value, json};
@@ -687,7 +688,7 @@ impl Bench {
     }
 
     fn slider_drag(&mut self, duration: f64) -> Outcome {
-        let Some(slider) = self.app()?.query_target("slider:size") else {
+        let Some(slider) = self.app()?.target_rect(TargetQuery::SizeSlider) else {
             return skip("no brush size slider is visible in this workspace");
         };
         let cx = slider[0] as f64 + slider[2] as f64 * 0.5;
@@ -723,7 +724,7 @@ impl Bench {
     }
 
     fn fling(&mut self, duration: f64) -> Outcome {
-        let was_visible = self.app()?.query_target("list:brushes").is_some();
+        let was_visible = self.app()?.target_rect(TargetQuery::BrushesList).is_some();
         if !was_visible {
             self.show_panel("brushes", true)?;
             if let Some(snap) = self.app()?.shared.snapshot.load_full().as_ref() {
@@ -742,7 +743,7 @@ impl Bench {
             self.settle("brushes panel")?;
         }
         let result = (|| {
-            let Some(list) = self.app()?.query_target("list:brushes") else {
+            let Some(list) = self.app()?.target_rect(TargetQuery::BrushesList) else {
                 return skip("the brushes panel does not scroll in this layout");
             };
             let x = list[0] as f64 + list[2] as f64 * 0.5;
@@ -818,7 +819,7 @@ impl Bench {
         }))?;
         self.settle("layers drawer open")?;
         let result = (|| {
-            let Some(grip) = self.app()?.query_target("drawer:layers") else {
+            let Some(grip) = self.app()?.target_rect(TargetQuery::DrawerToggle(Panel::Layers)) else {
                 return skip("no Layers drawer grip visible");
             };
             let start = [
@@ -962,7 +963,7 @@ impl Bench {
     }
 
     fn panel_drag(&mut self, duration: f64) -> Outcome {
-        let Some(grip) = self.app()?.query_target("grip:layers") else {
+        let Some(grip) = self.app()?.target_rect(TargetQuery::Grip(Panel::Layers)) else {
             return skip("the Layers panel has no drag handle in this workspace");
         };
         let start = [
@@ -999,7 +1000,7 @@ impl Bench {
     }
 
     fn edge_drag(&mut self, duration: f64) -> Outcome {
-        let Some(edge) = self.app()?.query_target("edge:right-column") else {
+        let Some(edge) = self.app()?.target_rect(TargetQuery::RightColumnEdge) else {
             return skip("no resizable column edge right of the canvas in this workspace");
         };
         let start = [
@@ -1075,7 +1076,7 @@ impl Bench {
 
     fn open_item(&mut self, spec: &str, surface: &str) -> Outcome {
         if spec == "menu:main" {
-            let Some(menu_r) = self.app()?.query_target("menu:main") else {
+            let Some(menu_r) = self.app()?.target_rect(TargetQuery::MainMenu) else {
                 return skip("no main menu control is visible");
             };
             let center = [
@@ -1122,12 +1123,12 @@ impl Bench {
         let name = spec.strip_prefix("panel:").unwrap_or(spec);
         let panel: layer_ui::Panel = serde_json::from_value(json!(name))
             .map_err(|_| Stop::Skip(format!("unknown panel {name}")))?;
-        let target_key = if name == "brushes" {
-            "list:brushes".to_owned()
+        let target = if panel == Panel::Brushes {
+            TargetQuery::BrushesList
         } else {
-            format!("tab:{name}")
+            TargetQuery::Tab(panel)
         };
-        let was_visible = self.app()?.query_target(&target_key).is_some();
+        let was_visible = self.app()?.target_rect(target).is_some();
         if was_visible {
             self.dispatch(json!({
                 "type": "customize",
@@ -1161,7 +1162,7 @@ impl Bench {
         let deadline = Instant::now() + Duration::from_secs(15);
         let ready = loop {
             let app = self.app()?;
-            if app.ui_presents() > presents_before && app.query_target(&target_key).is_some() {
+            if app.ui_presents() > presents_before && app.target_rect(target).is_some() {
                 break app
                     .window_frames()
                     .into_iter()
@@ -1740,7 +1741,7 @@ fn stroke_ellipse_stays_inside_fitted_photo_and_clear_of_chrome_at_1x_and_2x() {
             );
         }
         let area = logical_work_area(camera.work_area, scale);
-        let scene = g0_benchmark_scene(logical, scale as f32, true, [0.0, 0.0]);
+        let scene = g0_benchmark_scene(logical, scale as f32, true, [0.0, 0.0]).scene;
         let mut host = layer_ui_app::WorkspaceHost::new();
         let mut dummy_session = layer_ui::UiSession::blank_localized(
             DummyCanvas,
@@ -1945,7 +1946,7 @@ pub fn run_native_l1a_workspace_motion(app_id: &str, launch_app: AppLauncher) {
 
     app.clear_window_frames();
     app.clear_action_to_snapshot_ns();
-    let grip = app.query_target("grip:layers").expect("grip:layers");
+    let grip = app.target_rect(TargetQuery::Grip(Panel::Layers)).expect("grip:layers");
     let before_place = app.query_owner().unwrap().placement_json;
     let area = app.query_owner().unwrap().work_area_logical;
     let start = [grip[0] as f64 + grip[2] as f64 * 0.25, grip[1] as f64 + grip[3] as f64 * 0.5];
@@ -1980,7 +1981,7 @@ pub fn run_native_l1a_workspace_motion(app_id: &str, launch_app: AppLauncher) {
     );
 
     app.clear_window_frames();
-    let edge = app.query_target("edge:right-column").expect("edge:right-column");
+    let edge = app.target_rect(TargetQuery::RightColumnEdge).expect("edge:right-column");
     let edge_start = [edge[0] as f64 + edge[2] as f64 * 0.5, edge[1] as f64 + edge[3] as f64 * 0.5];
     let mut edge_events = Vec::new();
     let n_edge = 300usize;
@@ -2153,7 +2154,7 @@ pub fn run_native_l1b_widgets_motion(app_id: &str, launch_app: AppLauncher) {
 
     app.clear_window_frames();
     app.clear_action_to_snapshot_ns();
-    let slider = app.query_target("slider:size").expect("slider:size");
+    let slider = app.target_rect(TargetQuery::SizeSlider).expect("slider:size");
     let vertical = slider[3] > slider[2];
     let sx = slider[0] as f64 + slider[2] as f64 * 0.5;
     let sy = slider[1] as f64 + slider[3] as f64 * 0.5;
@@ -2197,7 +2198,7 @@ pub fn run_native_l1b_widgets_motion(app_id: &str, launch_app: AppLauncher) {
     }
     wait_quiet(&app);
     app.clear_window_frames();
-    let list = app.query_target("list:brushes").expect("list:brushes");
+    let list = app.target_rect(TargetQuery::BrushesList).expect("list:brushes");
     let lx = list[0] as f64 + list[2] as f64 * 0.5;
     let ltop = list[1] as f64;
     let lh = list[3] as f64;
@@ -2421,8 +2422,8 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
 
         let q0 = app.query_owner().unwrap();
         assert_eq!(q0.is_float_document, hdr);
-        assert!(app.query_target("color:wheel").is_some());
-        assert_eq!(app.query_target("color:hdr-arc").is_some(), hdr);
+        assert!(app.target_rect(TargetQuery::ColorWheel).is_some());
+        assert_eq!(app.target_rect(TargetQuery::ColorHdrArc).is_some(), hdr);
 
         for shape in [
             layer_ui::ColorShape::Circle,
@@ -2434,7 +2435,7 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
             })
             .unwrap();
             wait_quiet(&app);
-            let wheel = app.query_target("color:wheel").expect("color:wheel");
+            let wheel = app.target_rect(TargetQuery::ColorWheel).expect("color:wheel");
             let g = layer_ui::ColorWheelGeometry::new(wheel[2]).unwrap();
             let p0 = g.hue_marker(20.0);
             let p1 = g.hue_marker(180.0);
@@ -2459,7 +2460,7 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
         .unwrap();
         wait_quiet(&app);
         app.clear_window_frames();
-        let wheel = app.query_target("color:wheel").expect("color:wheel");
+        let wheel = app.target_rect(TargetQuery::ColorWheel).expect("color:wheel");
         let g = layer_ui::ColorWheelGeometry::new(wheel[2]).unwrap();
         let mut wheel_events = Vec::with_capacity(184);
         for i in 0..=180 {
@@ -2494,7 +2495,7 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
         }));
 
         if hdr {
-            let stage = app.query_target("color:hdr-arc").expect("color:hdr-arc");
+            let stage = app.target_rect(TargetQuery::ColorHdrArc).expect("color:hdr-arc");
             let arc = layer_ui::HdrIntensityArc::new(stage[2]).unwrap();
             let locate = |ev: f32| {
                 let p = arc.point((ev + 2.0) / 8.0);
@@ -2617,7 +2618,7 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
     wait_quiet(&app);
     let _ = input.perform(json!([{ "wait_ms": 150 }]));
     let nav_rect = app
-        .query_target("navigator:overview")
+        .target_rect(TargetQuery::NavigatorOverview)
         .expect("navigator:overview");
     let before_nav = app.query_owner().unwrap();
     assert!(
@@ -2878,7 +2879,7 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
     let _ = input.perform(json!([{ "wait_ms": 200 }]));
     wait_l1d_quiet(&app);
 
-    let menu_rect = app.query_target("menu:main").expect("menu:main target");
+    let menu_rect = app.target_rect(TargetQuery::MainMenu).expect("menu:main target");
     let mc = [
         menu_rect[0] as f64 + menu_rect[2] as f64 * 0.5,
         menu_rect[1] as f64 + menu_rect[3] as f64 * 0.5,
@@ -2934,7 +2935,7 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
         }
     }
 
-    let zen_rect = app.query_target("zen").expect("zen target");
+    let zen_rect = app.target_rect(TargetQuery::Zen).expect("zen target");
     let zc = [
         zen_rect[0] as f64 + zen_rect[2] as f64 * 0.5,
         zen_rect[1] as f64 + zen_rect[3] as f64 * 0.5,
@@ -2966,7 +2967,7 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
         run_genuine_ibus_cjk_composition().expect("genuine ibus-engine-anthy CJK composition");
     let first_layer_id = app.query_owner().unwrap().layer_labels[0].0;
     let row_rect = app
-        .query_target(&format!("layer-row:{first_layer_id}"))
+        .target_rect(TargetQuery::LayerRow(first_layer_id))
         .expect("first layer row target");
     let rc = [
         row_rect[0] as f64 + row_rect[2] as f64 * 0.55,
@@ -3090,7 +3091,7 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
     wait_l1d_quiet(&app);
 
     let measure_scroll_cpu = |app: &GpuApp, input: &mut RemoteInput| -> f64 {
-        let list = app.query_target("list:layers").expect("list:layers");
+        let list = app.target_rect(TargetQuery::LayersList).expect("list:layers");
         let cx = list[0] as f64 + list[2] as f64 * 0.5;
         let cy = list[1] as f64 + list[3] as f64 * 0.5;
         let run_pass = |input: &mut RemoteInput| {

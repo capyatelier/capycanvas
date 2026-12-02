@@ -12,7 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::protocol::apply_dpi_scale_to_tree_update;
 
-pub const WM_APP_A11Y: u32 = WM_APP + 2;
+pub(crate) const WM_APP_A11Y: u32 = WM_APP + 2;
 
 pub(crate) enum A11yMsg {
     UpdateTree(TreeUpdate),
@@ -21,7 +21,7 @@ pub(crate) enum A11yMsg {
 
 type ActionCallback = Arc<dyn Fn(ActionRequest) + Send + Sync>;
 
-pub struct Win32A11yHub {
+pub(crate) struct Win32A11yHub {
     hwnd: AtomicUsize,
     scale_bits: AtomicU64,
     active: AtomicBool,
@@ -56,15 +56,15 @@ impl Win32A11yHub {
         *self.tx.lock().unwrap() = Some(tx);
     }
 
-    pub fn set_scale(&self, scale: f64) {
+    fn set_scale(&self, scale: f64) {
         self.scale_bits.store(scale.to_bits(), Ordering::Release);
     }
 
-    pub fn scale(&self) -> f64 {
+    fn scale(&self) -> f64 {
         f64::from_bits(self.scale_bits.load(Ordering::Acquire))
     }
 
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
 
@@ -82,7 +82,7 @@ impl Win32A11yHub {
         }
     }
 
-    pub fn bind_ui_callbacks(
+    fn bind_ui_callbacks(
         &self,
         initial: TreeUpdate,
         on_action: Box<dyn Fn(ActionRequest) + Send + Sync>,
@@ -136,7 +136,7 @@ impl Win32A11yHub {
         self.post_wake();
     }
 
-    pub fn detach_window(&self) {
+    fn detach_window(&self) {
         self.hwnd.store(0, Ordering::Release);
         *self.tx.lock().unwrap() = None;
     }
@@ -173,12 +173,12 @@ impl ActivationHandler for HubActivationHandler {
     }
 }
 
-pub struct Win32AccessibilityBridge {
+pub(crate) struct Win32AccessibilityBridge {
     hub: Arc<Win32A11yHub>,
 }
 
 impl Win32AccessibilityBridge {
-    pub fn new(
+    pub(crate) fn new(
         hub: Arc<Win32A11yHub>,
         initial: TreeUpdate,
         on_action: Box<dyn Fn(ActionRequest) + Send + Sync>,
@@ -205,14 +205,14 @@ impl AccessibilityPlatform for Win32AccessibilityBridge {
     }
 }
 
-pub struct Win32ShellA11y {
+pub(crate) struct Win32ShellA11y {
     adapter: Adapter,
     hub: Arc<Win32A11yHub>,
     rx: mpsc::Receiver<A11yMsg>,
 }
 
 impl Win32ShellA11y {
-    pub fn new(hwnd: HWND, scale: f64, hub: Arc<Win32A11yHub>) -> Self {
+    pub(crate) fn new(hwnd: HWND, scale: f64, hub: Arc<Win32A11yHub>) -> Self {
         let (tx, rx) = mpsc::channel();
         hub.bind_window(hwnd, scale, tx);
         let initially_focused = unsafe { GetFocus() } == hwnd;
@@ -226,7 +226,7 @@ impl Win32ShellA11y {
         Self { adapter, hub, rx }
     }
 
-    pub fn handle_wm_getobject(
+    pub(crate) fn handle_wm_getobject(
         &mut self,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -238,7 +238,7 @@ impl Win32ShellA11y {
             .handle_wm_getobject(AkWparam(wparam.0), AkLparam(lparam.0), &mut activation)
     }
 
-    pub fn update_scale(&mut self, scale: f64) -> Vec<accesskit_windows::QueuedEvents> {
+    pub(crate) fn update_scale(&mut self, scale: f64) -> Vec<accesskit_windows::QueuedEvents> {
         self.hub.set_scale(scale);
         let root_id = *self.hub.root_id.lock().unwrap();
         let root_node = self.hub.root_node.lock().unwrap().clone();
@@ -265,11 +265,14 @@ impl Win32ShellA11y {
         out
     }
 
-    pub fn update_focus(&mut self, focused: bool) -> Option<accesskit_windows::QueuedEvents> {
+    pub(crate) fn update_focus(
+        &mut self,
+        focused: bool,
+    ) -> Option<accesskit_windows::QueuedEvents> {
         self.adapter.update_window_focus_state(focused)
     }
 
-    pub fn drain_pending(&mut self) -> Vec<accesskit_windows::QueuedEvents> {
+    pub(crate) fn drain_pending(&mut self) -> Vec<accesskit_windows::QueuedEvents> {
         let mut out = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -290,7 +293,7 @@ impl Win32ShellA11y {
         out
     }
 
-    pub fn ensure_placeholder_root(&mut self, title: &str) {
+    pub(crate) fn ensure_placeholder_root(&mut self, title: &str) {
         let mut latest = self.hub.latest.lock().unwrap();
         if latest.is_none() {
             let root = NodeId(1);

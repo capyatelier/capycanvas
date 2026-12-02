@@ -1,18 +1,17 @@
 use crate::capy_app::{
-    CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, FrameClockAdapter,
-    HostServices,
+    CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, CapyUiEvent,
+    FrameClockAdapter, HostServices,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::capy_app::CapyUiEvent;
 use crate::owner::{OwnerInit, OwnerSender, spawn_owner_thread};
 use crate::owner_state::{OwnerMsg, OwnerQuery};
 use ctk_runtime::app::CtkAppHost;
 use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
 use ctk_runtime::router::PenDeviceDescriptor;
-use ctk_runtime::state::{PopupFrameSample, ShellLayout, WindowFrameSample};
+use ctk_runtime::state::{PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
 use layer_ui::{PenDeviceInfo, ScreenInfo, UiAction};
+use layer_ui_app::TargetQuery;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -206,27 +205,29 @@ impl GpuApp {
             .map_err(|_| "capy-owner stopped during query".to_string())
     }
 
-    pub fn query_target(&self, name: &str) -> Option<[f32; 4]> {
-        self.host.query_target(name)
+    pub fn target_rect(&self, target: TargetQuery) -> Option<[f32; 4]> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryTarget(target, tx)));
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten().map(|r| r.to_array())
+    }
+
+    pub fn sync_ui(&self) {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::Sync(tx)));
+        let _ = rx.recv_timeout(Duration::from_secs(5));
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_inventory(&self) -> Option<layer_ui_app::WorkspaceInventory> {
         let (tx, rx) = mpsc::channel();
-        let _ = self
-            .host
-            .ui_tx
-            .send(ctk_runtime::state::UiMsg::Custom(CapyUiEvent::QueryInventory(tx)));
+        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryInventory(tx)));
         rx.recv_timeout(Duration::from_secs(5)).ok()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_rename_text(&self) -> Option<String> {
         let (tx, rx) = mpsc::channel();
-        let _ = self
-            .host
-            .ui_tx
-            .send(ctk_runtime::state::UiMsg::Custom(CapyUiEvent::QueryRenameText(tx)));
+        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryRenameText(tx)));
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
     }
 

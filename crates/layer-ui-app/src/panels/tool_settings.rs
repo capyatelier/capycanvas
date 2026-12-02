@@ -5,7 +5,8 @@ use ctk::{ScrollView, SliderGroup, SliderId};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{
-    PanelContentContext, paint_gradient_bar_def, paint_numeric_slider, scroll_keys,
+    NumericSliderProps, PaintTarget, PanelContentContext, paint_gradient_bar_def,
+    paint_numeric_slider, scroll_keys,
 };
 use crate::panels::{AppMsg, AppSliderGroup, PanelDeps, PanelMeasureContext, PanelView};
 use crate::theme::UiTheme;
@@ -61,7 +62,7 @@ impl PanelView for ToolSettingsPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_tool_settings_panel(ctx, body);
     }
 }
@@ -185,7 +186,7 @@ pub fn paint_tool_settings_panel(ctx: &mut PanelContentContext<'_>, body: Rect) 
                 ctx.text(*title, text_r, theme.font_caption, ctx.colors.secondary_text, theme.weight_semibold, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
             }
             ToolSettingsRow::Setting(setting) => {
-                paint_numeric_slider(ctx, SliderId::ToolSetting(setting.id), setting.label.as_ref(), &setting.numeric, setting.value, r, scroll_tx, scroll_clip, Some(scroll_id), scroll_y);
+                paint_numeric_slider(ctx, NumericSliderProps { id: SliderId::ToolSetting(setting.id), label: setting.label.as_ref(), numeric: &setting.numeric, base_value: setting.value, rect: r, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y) });
             }
             ToolSettingsRow::Choice { label, labeled, segmented, items } => {
                 let count = items.len().max(1);

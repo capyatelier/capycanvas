@@ -5,20 +5,21 @@ pub mod platform;
 pub mod surface;
 pub mod window;
 
-pub use a11y::{HeadlessAccessibility, HeadlessAccessibilityHandle};
-pub use clock::{DEFAULT_INITIAL_TIME_NS, DEFAULT_REFRESH_HZ, SyntheticClock};
+pub use a11y::HeadlessAccessibilityHandle;
+pub(crate) use a11y::HeadlessAccessibility;
+pub use clock::SyntheticClock;
 pub use input::{
-    HeadlessEvent, ImeEvent, ImeState, InputPhase, KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_RETURN,
-    KeyEvent, KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,
+    HeadlessEvent, ImeEvent, ImeState, InputPhase, KEYSYM_ESCAPE, KEYSYM_RETURN, KeyEvent,
+    KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,
 };
-pub use platform::{
-    HeadlessEmbeddedHost, HeadlessRuntimePlatform, HeadlessShellController,
-};
+pub use platform::{HeadlessEmbeddedHost, HeadlessRuntimePlatform, HeadlessShellController};
 pub use surface::{
     HeadlessPresentationDriver, OffscreenFrameSnapshot, OffscreenSurface, PopupSlot,
-    PresentationCompletion, PresentationMode,
+    PresentationMode,
 };
-pub use window::{ActivePopupState, HeadlessWindowConfig, HeadlessWindowState};
+pub(crate) use surface::PresentationCompletion;
+pub use window::HeadlessWindowConfig;
+pub(crate) use window::HeadlessWindowState;
 
 #[cfg(test)]
 mod tests {

@@ -1,24 +1,65 @@
 use std::ops::{Deref, DerefMut};
 
 use layer_ui::{
-    ApplicationMenu, Axis, Bounds, CanvasBarContext, CloseDecision, ColorShape, HeaderItem,
-    LayerAction, NumericControl, Panel, ResizeEdge, ToolbarControl, UiAction,
+    ApplicationMenu, Axis, Bounds, CanvasBarContext, CloseDecision, ColorShape, ColorSlot,
+    HeaderItem, LayerAction, NumericControl, Panel, ResizeEdge, ToolbarControl, UiAction,
 };
-use ctk_scene::{HitTestRegions, NodeId, Rect, ScrollId, TransformId};
+use ctk_scene::{HitTestRegions, NodeId, Rect, ScrollId, ScrollOffset, TransformId};
 use ctk::{
-    HitRegistry as GenericHitRegistry, OwnedHits, ScrollHitOffset, ScrollKey, SliderId,
+    HitRegistry as GenericHitRegistry, OwnedHits, ScrollAreaKey, ScrollHitOffset, SliderId,
     select_scrollable_index,
 };
 pub use ctk::{WindowCommand, WindowControlButton};
 
-use crate::panel_ctx::scroll_keys;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetQuery {
+    WindowControl(WindowControlButton),
+    HeaderDrag,
+    CloseConfirm(CloseDecision),
+    WorkspaceClose { discard: bool },
+    CommandSearch,
+    CanvasViewInfo,
+    Zen,
+    MainMenu,
+    Menu(ApplicationMenu),
+    PopupMenu,
+    PopupTooltip,
+    LayerRenameInput,
+    SizeSlider,
+    OpacitySlider,
+    LayerOpacitySlider,
+    BrushesList,
+    LayersList,
+    ProofDial,
+    ColorWheel,
+    ColorHdrArc,
+    ColorSlot(ColorSlot),
+    ColorSwap,
+    NavigatorOverview,
+    LayerRow(u64),
+    RightColumnEdge,
+    Drawer,
+    DrawerToggle(Panel),
+    GroupGrip(Panel),
+    Grip(Panel),
+    Tab(Panel),
+    Collapsed(Panel),
+    Bubble(u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComponentKey {
     Header,
+    Bridges,
+    CollapsedColumn(u32),
+    Group(u32),
     Workspace,
-    Panel(Panel),
+    DropHint,
+    Drawer(u32),
     Bubble(u32),
+    Canvas,
+    Popups,
+    Panel(Panel),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,7 +182,7 @@ pub enum HitTarget {
         value: f32,
     },
     ScrollArea {
-        key: ScrollKey,
+        key: ScrollAreaKey,
         scroll_id: ScrollId,
         transform_id: TransformId,
         max_scroll_y: f32,
@@ -188,74 +229,7 @@ pub enum HitTarget {
 }
 
 impl HitTarget {
-    pub fn default_owner(&self, panel_hint: Option<Panel>) -> ComponentKey {
-        match self {
-            Self::HeaderDragRegion
-            | Self::WindowControl { .. }
-            | Self::ZenButton
-            | Self::HeaderMenuButton { .. }
-            | Self::HeaderItem { .. }
-            | Self::WorkspaceSwitch { .. }
-            | Self::DrawingTab { .. }
-            | Self::CommandSearchBackdrop
-            | Self::CommandSearchInput
-            | Self::CommandSearchClose
-            | Self::CommandSearchResult { .. } => ComponentKey::Header,
-            Self::CloseConfirmBackdrop
-            | Self::CloseConfirmAction { .. }
-            | Self::WorkspaceCloseRecoveryBackdrop
-            | Self::WorkspaceCloseRecoveryAction { .. }
-            | Self::CanvasBarAction { .. }
-            | Self::GroupBody { .. }
-            | Self::GroupGrip { .. }
-            | Self::PanelTab { .. }
-            | Self::CollapsedColumnBody { .. }
-            | Self::CollapsedColumnGrip { .. }
-            | Self::CollapsedColumnIcon { .. }
-            | Self::Divider { .. }
-            | Self::FloatingResize { .. }
-            | Self::DrawerBackdrop
-            | Self::DrawerBody { .. } => ComponentKey::Workspace,
-            Self::BubbleFace { id, .. }
-            | Self::BubbleRing { id, .. }
-            | Self::BubbleBead { id, .. }
-            | Self::BubbleHistoryHalf { id, .. } => ComponentKey::Bubble(*id),
-            Self::ToolbarTile { panel, .. } => ComponentKey::Panel(*panel),
-            Self::LayerRow { .. } | Self::LayerRenameInput { .. } => {
-                ComponentKey::Panel(Panel::Layers)
-            }
-            Self::ProofDial { .. } => ComponentKey::Panel(Panel::Proof),
-            Self::CurvePlot { .. } => ComponentKey::Panel(Panel::Properties),
-            Self::ColorWheelStage { .. } => ComponentKey::Panel(Panel::Color),
-            Self::NavigatorOverview { .. } => ComponentKey::Panel(Panel::Navigator),
-            Self::ScrollArea { key, .. } => {
-                let panel = panel_hint
-                    .or_else(|| scroll_keys::panel_for_key(*key))
-                    .unwrap_or(Panel::Layers);
-                ComponentKey::Panel(panel)
-            }
-            Self::Slider { id, .. } => {
-                if let Some(panel) = panel_hint {
-                    ComponentKey::Panel(panel)
-                } else {
-                    match id {
-                        SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => {
-                            ComponentKey::Panel(Panel::Toolbar)
-                        }
-                        SliderId::ToolSetting(_) => ComponentKey::Panel(Panel::ToolSettings),
-                        SliderId::LayerOpacity(_) => ComponentKey::Panel(Panel::Layers),
-                        SliderId::LayerProperty { .. } => ComponentKey::Panel(Panel::Properties),
-                        SliderId::ProofNumber(_) => ComponentKey::Panel(Panel::Proof),
-                    }
-                }
-            }
-            Self::ActionButton { .. } | Self::CircleActionButton { .. } => {
-                panel_hint.map_or(ComponentKey::Workspace, ComponentKey::Panel)
-            }
-        }
-    }
-
-    pub fn translated_and_rebased(&self, dx: f32, dy: f32, scroll_base: u32) -> Self {
+    pub fn translated_and_rebased(&self, dx: f32, dy: f32, scroll_offset: ScrollOffset) -> Self {
         let mut copy = self.clone();
         match &mut copy {
             Self::PanelTab { tab_clip, .. } => {
@@ -266,7 +240,7 @@ impl HitTarget {
                 *track = track.translate(dx, dy);
             }
             Self::ScrollArea { scroll_id, .. } => {
-                *scroll_id = ScrollId(scroll_id.0 + scroll_base);
+                *scroll_id = scroll_offset.rebase(*scroll_id);
             }
             Self::LayerRow { row_rect, .. } => {
                 *row_rect = row_rect.translate(dx, dy);
@@ -369,8 +343,8 @@ impl SceneHits {
     pub fn hit_test_scroll(
         &self,
         point: [f32; 2],
-    ) -> Option<(ComponentKey, ScrollKey, ScrollId, TransformId, f32, Rect)> {
-        let areas: Vec<(ComponentKey, ScrollKey, ScrollId, TransformId, f32, Rect)> = self
+    ) -> Option<(ComponentKey, ScrollAreaKey, ScrollId, TransformId, f32, Rect)> {
+        let areas: Vec<(ComponentKey, ScrollAreaKey, ScrollId, TransformId, f32, Rect)> = self
             .0
             .iter_owned()
             .filter_map(|(rect, &owner, target)| match target {

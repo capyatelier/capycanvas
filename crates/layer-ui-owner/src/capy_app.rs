@@ -16,7 +16,7 @@ use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
     InputOutcome, NotifyOutcome,
 };
-use ctk_scene::SceneTransaction;
+use ctk_scene::{Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::render_thread::PublishedBackdrop;
 use layer_core::{Point, TiltAxes};
@@ -28,9 +28,10 @@ use layer_ui::{
     UiAction, UiLanguage, UiSnapshot,
 };
 use layer_ui_app::a11y::{DRAWING_CANVAS_NODE_ID, ROOT_NODE_ID};
+use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_ui_app::{
     BRUSH_STAMP_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE,
-    PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, UiEventOutcome, WorkspaceHost,
+    PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, TargetQuery, UiEventOutcome, WorkspaceHost,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,6 +123,8 @@ pub struct LaunchProbeInfo {
 pub enum CapyUiEvent {
     WorkspaceCloseRecovery(bool),
     FocusCanvas,
+    QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
+    Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
     QueryInventory(mpsc::Sender<layer_ui_app::WorkspaceInventory>),
     #[cfg(any(test, feature = "test-support"))]
@@ -132,6 +135,8 @@ pub type CapySharedState = SharedState<UiSnapshot>;
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyAction, CapyUiEvent>;
 
 struct ThumbnailRequestBatch(Vec<(u64, u64, bool)>);
+
+struct NavigatorOverviews(Vec<NavigatorOverviewSpec>);
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
@@ -305,6 +310,13 @@ impl ActionSink<CapyAction> for CapyActionSink {
     }
 
     fn on_extra_request(&self, payload: Box<dyn std::any::Any + Send>) {
+        let payload = match payload.downcast::<NavigatorOverviews>() {
+            Ok(overviews) => {
+                self.owner.send(OwnerMsg::NavigatorOverviews(overviews.0));
+                return;
+            }
+            Err(payload) => payload,
+        };
         if let Ok(batch) = payload.downcast::<ThumbnailRequestBatch>() {
             if !batch.0.is_empty() {
                 self.owner.send(OwnerMsg::RequestThumbnails(batch.0));
@@ -648,6 +660,7 @@ impl ContentEventSink for CapyContentSink {
 pub struct CapyCtkApp {
     host: WorkspaceHost,
     non_canvas_focus: Arc<AtomicBool>,
+    navigator_overviews: Vec<NavigatorOverviewSpec>,
 }
 
 impl Default for CapyCtkApp {
@@ -665,6 +678,7 @@ impl CapyCtkApp {
         Self {
             host: WorkspaceHost::new(),
             non_canvas_focus,
+            navigator_overviews: Vec::new(),
         }
     }
 
@@ -915,6 +929,14 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::FocusCanvas => {
                         AppDirty { a11y: self.host.focus_canvas(), ..Default::default() }
                     }
+                    CapyUiEvent::QueryTarget(target, reply) => {
+                        let _ = reply.send(self.host.target_rect(target));
+                        AppDirty::default()
+                    }
+                    CapyUiEvent::Sync(reply) => {
+                        let _ = reply.send(());
+                        AppDirty::default()
+                    }
                     #[cfg(any(test, feature = "test-support"))]
                     CapyUiEvent::QueryInventory(reply) => {
                         let (_built, inv) = self.host.build_scene_with_inventory(
@@ -950,6 +972,10 @@ impl CtkApp for CapyCtkApp {
             .host
             .build_scene(vp, scale, dark_theme_override_from_env(), now_ns);
         let mut extra_requests: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        if built.navigator_overviews != self.navigator_overviews {
+            self.navigator_overviews.clone_from(&built.navigator_overviews);
+            extra_requests.push(Box::new(NavigatorOverviews(built.navigator_overviews)));
+        }
         if !built.requested_thumbnails.is_empty() {
             extra_requests.push(Box::new(ThumbnailRequestBatch(built.requested_thumbnails)));
         }
@@ -959,7 +985,6 @@ impl CtkApp for CapyCtkApp {
             need_full_cache: built.need_full_cache,
             need_subsurface_sync: built.need_subsurface_sync,
             motion: built.motion,
-            navigator_overviews: built.navigator_overviews,
             extra_requests,
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating_drawers: self.host.has_animating_drawers(),
@@ -1005,10 +1030,6 @@ impl CtkApp for CapyCtkApp {
             Some(binding) => DragState::Bound(binding),
             None => DragState::Pending,
         }
-    }
-
-    fn query_target(&self, name: &str) -> Option<[f32; 4]> {
-        self.host.query_target(name)
     }
 }
 

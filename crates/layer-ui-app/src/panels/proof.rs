@@ -10,7 +10,7 @@ use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, SliderId};
 
 use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
-use crate::panel_ctx::{PanelContentContext, paint_numeric_slider};
+use crate::panel_ctx::{NumericSliderProps, PaintTarget, PanelContentContext, paint_numeric_slider};
 use crate::panels::{
     AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelHostEvent, PanelMeasureContext,
     PanelView, cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer,
@@ -102,7 +102,7 @@ impl PanelView for ProofPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_proof_panel(ctx, body, self.texture_ready);
     }
 
@@ -294,7 +294,8 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
                 break;
             }
             let base = if idx == 0 { recipe.exposure } else { recipe.highlight_color };
-            paint_numeric_slider(ctx, SliderId::ProofNumber(control.key), control.label, &control.numeric, base, Rect::new(body.x + pad, sy, avail_w, slider_h), ctx.tx, ctx.clip, None, 0.0);
+            let target = PaintTarget::static_in(ctx);
+            paint_numeric_slider(ctx, NumericSliderProps { id: SliderId::ProofNumber(control.key), label: control.label, numeric: &control.numeric, base_value: base, rect: Rect::new(body.x + pad, sy, avail_w, slider_h), target });
             sy += slider_h + theme.gap_sm;
         }
     }

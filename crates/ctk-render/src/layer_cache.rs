@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-pub const LAYER_BUCKET_PX: u32 = 128;
+const LAYER_BUCKET_PX: u32 = 128;
 const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-pub const fn bucket_size(dim: u32) -> u32 {
+pub(crate) const fn bucket_size(dim: u32) -> u32 {
     let d = if dim == 0 { 1 } else { dim };
     d.div_ceil(LAYER_BUCKET_PX) * LAYER_BUCKET_PX
 }
@@ -19,13 +19,13 @@ fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LayerHandle {
-    pub id: u64,
-    pub width: u32,
-    pub height: u32,
-    pub bucket_width: u32,
-    pub bucket_height: u32,
-    pub format: wgpu::TextureFormat,
+pub(crate) struct LayerHandle {
+    pub(crate) id: u64,
+    width: u32,
+    height: u32,
+    pub(crate) bucket_width: u32,
+    pub(crate) bucket_height: u32,
+    pub(crate) format: wgpu::TextureFormat,
 }
 
 struct CachedLayer {
@@ -33,7 +33,7 @@ struct CachedLayer {
     bucket_width: u32,
     bucket_height: u32,
     format: wgpu::TextureFormat,
-    texture: wgpu::Texture,
+    _texture: wgpu::Texture,
     view: wgpu::TextureView,
     in_use: bool,
     last_used_frame: u64,
@@ -56,7 +56,7 @@ impl Default for LayerCache {
 }
 
 impl LayerCache {
-    pub fn new(budget_bytes: u64) -> Self {
+    fn new(budget_bytes: u64) -> Self {
         Self {
             entries: HashMap::new(),
             next_id: 1,
@@ -67,25 +67,25 @@ impl LayerCache {
         }
     }
 
-    pub fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.frame = self.frame.saturating_add(1);
     }
 
-    pub fn frame(&self) -> u64 {
+    pub(crate) fn frame(&self) -> u64 {
         self.frame
     }
 
-    pub fn touch(&mut self, id: u64) {
+    pub(crate) fn touch(&mut self, id: u64) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.last_used_frame = self.frame;
         }
     }
 
-    pub fn contains(&self, id: u64) -> bool {
+    pub(crate) fn contains(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }
 
-    pub fn acquire(
+    pub(crate) fn acquire(
         &mut self,
         device: &wgpu::Device,
         width: u32,
@@ -150,7 +150,7 @@ impl LayerCache {
                 bucket_width: bw,
                 bucket_height: bh,
                 format,
-                texture,
+                _texture: texture,
                 view,
                 in_use: true,
                 last_used_frame: self.frame,
@@ -173,7 +173,7 @@ impl LayerCache {
         self.budget_bytes
     }
 
-    pub fn in_use_bytes(&self) -> u64 {
+    pub(crate) fn in_use_bytes(&self) -> u64 {
         self.entries
             .values()
             .filter(|e| e.in_use)
@@ -181,7 +181,7 @@ impl LayerCache {
             .sum()
     }
 
-    pub fn can_acquire_within_budget(
+    pub(crate) fn can_acquire_within_budget(
         &self,
         width: u32,
         height: u32,
@@ -193,47 +193,29 @@ impl LayerCache {
         self.in_use_bytes().saturating_add(bytes) <= self.budget_bytes
     }
 
-    pub fn release(&mut self, id: u64) {
+    pub(crate) fn release(&mut self, id: u64) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.in_use = false;
         }
     }
 
-    pub fn release_all(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.in_use = false;
-        }
-    }
-
-    pub fn texture(&self, id: u64) -> Option<&wgpu::Texture> {
-        self.entries.get(&id).map(|e| &e.texture)
-    }
-
-    pub fn view(&self, id: u64) -> Option<&wgpu::TextureView> {
+    pub(crate) fn view(&self, id: u64) -> Option<&wgpu::TextureView> {
         self.entries.get(&id).map(|e| &e.view)
     }
 
-    pub fn alloc_count(&self) -> u64 {
+    pub(crate) fn alloc_count(&self) -> u64 {
         self.alloc_count
     }
 
-    pub fn total_bytes(&self) -> u64 {
+    pub(crate) fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn evict_over_budget(&mut self) {
+    pub(crate) fn evict_over_budget(&mut self) {
         self.evict_to(self.budget_bytes);
     }
 
-    pub fn evict_idle(&mut self, max_idle_frames: u64) {
+    pub(crate) fn evict_idle(&mut self, max_idle_frames: u64) {
         let cutoff = self.frame.saturating_sub(max_idle_frames);
         let total_bytes = &mut self.total_bytes;
         self.entries.retain(|_, e| {

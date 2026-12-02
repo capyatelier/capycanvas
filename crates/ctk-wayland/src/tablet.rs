@@ -6,43 +6,43 @@ use wayland_client::backend::ObjectId;
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2;
 
 #[derive(Clone, Debug, Default)]
-pub struct TabletMetadata {
-    pub name: String,
-    pub vid: Option<u32>,
-    pub pid: Option<u32>,
-    pub indirect_pointer: bool,
+pub(crate) struct TabletMetadata {
+    pub(crate) name: String,
+    pub(crate) vid: Option<u32>,
+    pub(crate) pid: Option<u32>,
+    indirect_pointer: bool,
 }
 
 #[derive(Clone, Debug)]
-pub struct ToolState {
-    pub device_id: u64,
-    pub tool_type: PenToolKind,
-    pub hardware_serial: u64,
-    pub hardware_id_wacom: u64,
-    pub has_pressure: bool,
-    pub has_tilt: bool,
-    pub has_rotation: bool,
-    pub has_distance: bool,
-    pub active_tablet: Option<ObjectId>,
-    pub on_toplevel: bool,
-    pub is_down: bool,
-    pub pending_down: bool,
-    pub pending_down_serial: Option<u32>,
-    pub pending_up: bool,
-    pub pending_leave: bool,
-    pub pending_motion: bool,
-    pub logical_position: [f32; 2],
-    pub pressure: f32,
-    pub tilt_deg: [f32; 2],
-    pub rotation_deg: f32,
-    pub distance: f32,
-    pub buttons: Vec<(u32, bool)>,
-    pub button_serials: Vec<(u32, bool, u32)>,
-    pub descriptor: Option<Arc<PenDeviceDescriptor>>,
+pub(crate) struct ToolState {
+    pub(crate) device_id: u64,
+    tool_type: PenToolKind,
+    pub(crate) hardware_serial: u64,
+    pub(crate) hardware_id_wacom: u64,
+    pub(crate) has_pressure: bool,
+    pub(crate) has_tilt: bool,
+    pub(crate) has_rotation: bool,
+    pub(crate) has_distance: bool,
+    pub(crate) active_tablet: Option<ObjectId>,
+    pub(crate) on_toplevel: bool,
+    is_down: bool,
+    pub(crate) pending_down: bool,
+    pub(crate) pending_down_serial: Option<u32>,
+    pub(crate) pending_up: bool,
+    pub(crate) pending_leave: bool,
+    pub(crate) pending_motion: bool,
+    pub(crate) logical_position: [f32; 2],
+    pub(crate) pressure: f32,
+    pub(crate) tilt_deg: [f32; 2],
+    pub(crate) rotation_deg: f32,
+    pub(crate) distance: f32,
+    pub(crate) buttons: Vec<(u32, bool)>,
+    pub(crate) button_serials: Vec<(u32, bool, u32)>,
+    descriptor: Option<Arc<PenDeviceDescriptor>>,
 }
 
 impl ToolState {
-    pub fn new(device_id: u64) -> Self {
+    fn new(device_id: u64) -> Self {
         Self {
             device_id,
             tool_type: PenToolKind::Pen,
@@ -71,14 +71,14 @@ impl ToolState {
         }
     }
 
-    pub fn set_type(&mut self, kind: zwp_tablet_tool_v2::Type) {
+    pub(crate) fn set_type(&mut self, kind: zwp_tablet_tool_v2::Type) {
         self.tool_type = match kind {
             zwp_tablet_tool_v2::Type::Eraser => PenToolKind::Eraser,
             _ => PenToolKind::Pen,
         };
     }
 
-    pub fn ensure_descriptor(&mut self, tablet: Option<&TabletMetadata>) -> Arc<PenDeviceDescriptor> {
+    fn ensure_descriptor(&mut self, tablet: Option<&TabletMetadata>) -> Arc<PenDeviceDescriptor> {
         if let Some(desc) = &self.descriptor {
             return desc.clone();
         }
@@ -104,34 +104,34 @@ impl ToolState {
 }
 
 #[derive(Default)]
-pub struct TabletRegistry {
-    pub tablets: HashMap<ObjectId, TabletMetadata>,
-    pub tools: HashMap<ObjectId, ToolState>,
+pub(crate) struct TabletRegistry {
+    pub(crate) tablets: HashMap<ObjectId, TabletMetadata>,
+    pub(crate) tools: HashMap<ObjectId, ToolState>,
     next_device_id: u64,
     next_sequence: u64,
 }
 
-pub struct CommittedPenFrame {
-    pub device_id: u64,
-    pub logical_position: [f32; 2],
-    pub sample: Option<PenSample>,
-    pub button_serials: Vec<(u32, bool, u32)>,
-    pub down_serial: Option<u32>,
-    pub left: bool,
+pub(crate) struct CommittedPenFrame {
+    pub(crate) device_id: u64,
+    pub(crate) logical_position: [f32; 2],
+    pub(crate) sample: Option<PenSample>,
+    pub(crate) button_serials: Vec<(u32, bool, u32)>,
+    pub(crate) down_serial: Option<u32>,
+    pub(crate) left: bool,
 }
 
 impl TabletRegistry {
-    pub fn register_tablet(&mut self, id: ObjectId) {
+    pub(crate) fn register_tablet(&mut self, id: ObjectId) {
         self.tablets.entry(id).or_default();
     }
 
-    pub fn register_tool(&mut self, id: ObjectId) {
+    pub(crate) fn register_tool(&mut self, id: ObjectId) {
         let device_id = self.next_device_id.max(2);
         self.next_device_id = device_id + 1;
         self.tools.entry(id).or_insert_with(|| ToolState::new(device_id));
     }
 
-    pub fn finalize_tablet(&mut self, id: &ObjectId) {
+    pub(crate) fn finalize_tablet(&mut self, id: &ObjectId) {
         if let Some(meta) = self.tablets.get_mut(id) {
             let vendor = meta.vid.map(|v| format!("{v:04x}"));
             let product = meta.pid.map(|p| format!("{p:04x}"));
@@ -144,7 +144,7 @@ impl TabletRegistry {
         }
     }
 
-    pub fn commit_frame(
+    pub(crate) fn commit_frame(
         &mut self,
         tool_id: &ObjectId,
         canvas_origin_logical: [f32; 2],
@@ -242,7 +242,7 @@ fn bit(bitmap: &str, index: usize) -> bool {
         .is_some_and(|word| word & (1 << (index % width)) != 0)
 }
 
-pub fn tablet_is_indirect_pointer(
+fn tablet_is_indirect_pointer(
     root: &Path,
     vendor: Option<&str>,
     product: Option<&str>,

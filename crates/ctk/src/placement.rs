@@ -10,21 +10,13 @@ pub enum PlacementSide {
 }
 
 impl PlacementSide {
-    pub const fn opposite(self) -> Self {
+    const fn opposite(self) -> Self {
         match self {
             Self::Top => Self::Bottom,
             Self::Bottom => Self::Top,
             Self::Left => Self::Right,
             Self::Right => Self::Left,
         }
-    }
-
-    pub const fn is_vertical(self) -> bool {
-        matches!(self, Self::Top | Self::Bottom)
-    }
-
-    pub const fn is_horizontal(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
     }
 }
 
@@ -38,14 +30,14 @@ pub enum PlacementAlign {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacementRequest {
-    pub anchor: Rect,
-    pub size: Size,
-    pub viewport: Rect,
-    pub preferred_side: PlacementSide,
-    pub align: PlacementAlign,
-    pub gap: f32,
-    pub flip: bool,
-    pub clamp: bool,
+    anchor: Rect,
+    size: Size,
+    viewport: Rect,
+    preferred_side: PlacementSide,
+    align: PlacementAlign,
+    gap: f32,
+    flip: bool,
+    clamp: bool,
 }
 
 impl PlacementRequest {
@@ -91,11 +83,11 @@ impl PlacementRequest {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub rect: Rect,
-    pub side: PlacementSide,
-    pub flipped: bool,
+    pub(crate) side: PlacementSide,
+    pub(crate) flipped: bool,
 }
 
-pub fn normalize_anchor(anchor: Rect) -> Rect {
+pub(crate) fn normalize_anchor(anchor: Rect) -> Rect {
     Rect::new(
         anchor.x,
         anchor.y,
@@ -104,7 +96,7 @@ pub fn normalize_anchor(anchor: Rect) -> Rect {
     )
 }
 
-pub fn clamp_to_viewport(rect: Rect, viewport: Rect) -> Rect {
+fn clamp_to_viewport(rect: Rect, viewport: Rect) -> Rect {
     if ![
         rect.x,
         rect.y,

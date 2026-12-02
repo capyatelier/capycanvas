@@ -1,15 +1,27 @@
 use crate::geometry::{Radii, Rect, Size};
-use crate::tree::NodeId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    pub const ROOT: Self = Self(0);
+    pub(crate) const fn from_raw(raw: u32) -> Self { Self(raw) }
+    pub(crate) const fn raw(self) -> u32 { self.0 }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TransformId(pub u32);
+pub struct TransformId(u32);
+
+impl TransformId {
+    pub const ROOT: Self = Self(0);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransformNode {
     pub parent: Option<TransformId>,
     pub translation: [f32; 2],
     pub scale: [f32; 2],
-    pub world_offset: [f32; 2],
+    world_offset: [f32; 2],
 }
 
 impl Default for TransformNode {
@@ -19,7 +31,7 @@ impl Default for TransformNode {
 }
 
 impl TransformNode {
-    pub const fn identity() -> Self {
+    const fn identity() -> Self {
         Self {
             parent: None,
             translation: [0.0, 0.0],
@@ -84,6 +96,16 @@ impl TransformTree {
         if let Some(node) = self.nodes.get_mut(id.0 as usize) {
             node.scale = scale;
         }
+    }
+
+    pub fn set_node(&mut self, id: TransformId, parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2]) {
+        while self.nodes.len() <= id.0 as usize {
+            self.push(None, [0.0, 0.0], [1.0, 1.0]);
+        }
+        let node = &mut self.nodes[id.0 as usize];
+        node.parent = parent;
+        node.translation = translation;
+        node.scale = scale;
     }
 
     pub fn resolve(&mut self) {
@@ -152,14 +174,22 @@ impl TransformTree {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
-
-    pub fn nodes(&self) -> &[TransformNode] {
-        &self.nodes
-    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ClipId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipId(u32);
+
+impl ClipId {
+    pub const fn index(self) -> usize { self.0 as usize }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipOffset(u32);
+
+impl ClipOffset {
+    pub const fn is_zero(self) -> bool { self.0 == 0 }
+    pub const fn rebase(self, id: ClipId) -> ClipId { ClipId(id.0 + self.0) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipNode {
@@ -187,10 +217,6 @@ impl ClipTree {
 
     pub fn get(&self, id: ClipId) -> Option<&ClipNode> {
         self.nodes.get(id.0 as usize)
-    }
-
-    pub fn get_mut(&mut self, id: ClipId) -> Option<&mut ClipNode> {
-        self.nodes.get_mut(id.0 as usize)
     }
 
     pub fn resolved(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii)> {
@@ -222,16 +248,34 @@ impl ClipTree {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    pub fn nodes(&self) -> &[ClipNode] { &self.nodes }
+
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = ClipId> {
+        (0..self.nodes.len()).map(|i| ClipId(i as u32))
+    }
+
+    pub fn splice(&mut self, clips: &[ClipNode]) -> ClipOffset {
+        let offset = ClipOffset(self.nodes.len() as u32);
+        for clip in clips {
+            self.push(ClipNode { parent: clip.parent.map(|p| offset.rebase(p)), ..*clip });
+        }
+        offset
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct EffectId(pub u32);
+pub struct EffectId(u32);
+
+impl EffectId {
+    pub const ROOT: Self = Self(0);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EffectNode {
-    pub parent: Option<EffectId>,
-    pub opacity: f32,
-    pub effective_opacity: f32,
+    parent: Option<EffectId>,
+    opacity: f32,
+    effective_opacity: f32,
 }
 
 impl Default for EffectNode {
@@ -277,10 +321,6 @@ impl EffectTree {
         self.nodes.get(id.0 as usize)
     }
 
-    pub fn get_mut(&mut self, id: EffectId) -> Option<&mut EffectNode> {
-        self.nodes.get_mut(id.0 as usize)
-    }
-
     pub fn set_opacity(&mut self, id: EffectId, opacity: f32) {
         if let Some(node) = self.nodes.get_mut(id.0 as usize) {
             node.opacity = opacity.clamp(0.0, 1.0);
@@ -318,18 +358,18 @@ impl EffectTree {
             .get(id.0 as usize)
             .map_or(1.0, |n| n.effective_opacity)
     }
-
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct ScrollId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScrollId(u32);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollOffset(u32);
+
+impl ScrollOffset {
+    pub const fn is_zero(self) -> bool { self.0 == 0 }
+    pub const fn rebase(self, id: ScrollId) -> ScrollId { ScrollId(id.0 + self.0) }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SyncedScrollOffset {
@@ -375,18 +415,6 @@ impl SyncedScrollOffset {
     pub fn reconcile_main_ack(&mut self, acked_base: [f32; 2]) {
         self.base = acked_base;
         self.pending_delta = [0.0, 0.0];
-    }
-
-    pub fn reconcile_partial_ack(&mut self, acked_base: [f32; 2], applied_delta: [f32; 2]) {
-        self.base = acked_base;
-        self.pending_delta[0] -= applied_delta[0];
-        self.pending_delta[1] -= applied_delta[1];
-        if self.pending_delta[0].abs() < 1e-5 {
-            self.pending_delta[0] = 0.0;
-        }
-        if self.pending_delta[1].abs() < 1e-5 {
-            self.pending_delta[1] = 0.0;
-        }
     }
 }
 
@@ -447,14 +475,6 @@ impl ScrollTree {
         current
     }
 
-    pub fn sync_transforms(&self, transforms: &mut TransformTree) {
-        for node in &self.nodes {
-            let current = node.offset.current();
-            transforms.set_translation(node.transform, [-current[0], -current[1]]);
-        }
-        transforms.resolve();
-    }
-
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -462,15 +482,23 @@ impl ScrollTree {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    pub fn nodes(&self) -> &[ScrollNode] { &self.nodes }
+
+    pub fn splice(&mut self, scrolls: &[ScrollNode]) -> ScrollOffset {
+        let offset = ScrollOffset(self.nodes.len() as u32);
+        self.nodes.extend_from_slice(scrolls);
+        offset
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OptimisticContact {
-    pub widget_id: NodeId,
-    pub contact_gen: u64,
-    pub origin: [f32; 2],
-    pub optimistic_value: f32,
-    pub release_pending_seq: Option<u64>,
+    widget_id: NodeId,
+    contact_gen: u64,
+    origin: [f32; 2],
+    pub(crate) optimistic_value: f32,
+    release_pending_seq: Option<u64>,
 }
 
 impl OptimisticContact {

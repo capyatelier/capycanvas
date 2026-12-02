@@ -2,7 +2,7 @@ use ctk_runtime::platform::{LoopWaker, RuntimeClock};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -17,7 +17,7 @@ pub fn monotonic_ns() -> u64 {
         .saturating_add(time.tv_nsec.max(0) as u64)
 }
 
-pub fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
+pub(crate) fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
     if wl_time_ms == 0 || now_ns < 1_000_000 {
         return now_ns;
     }
@@ -33,7 +33,7 @@ pub fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
         .min(now_ns)
 }
 
-pub fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -44,7 +44,7 @@ pub fn thread_cpu_ms() -> f64 {
     ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1_000_000.0
 }
 
-pub struct LinuxClock;
+pub(crate) struct LinuxClock;
 
 impl RuntimeClock for LinuxClock {
     fn now_ns(&self) -> u64 {
@@ -52,14 +52,14 @@ impl RuntimeClock for LinuxClock {
     }
 }
 
-pub struct EventFdLoopWaker {
+pub(crate) struct EventFdLoopWaker {
     eventfd: OwnedFd,
     timerfd: OwnedFd,
     armed_deadline: AtomicU64,
 }
 
 impl EventFdLoopWaker {
-    pub fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if efd < 0 {
             return Err(std::io::Error::last_os_error().to_string());

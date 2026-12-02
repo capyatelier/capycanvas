@@ -4,7 +4,7 @@ use ctk_scene::{EffectId, Rect, SceneTransaction, ScrollId, TransformId, Transfo
 
 use crate::component::slider_fraction;
 use crate::dispatch::DEFAULT_DRAG_SLOP;
-use crate::sliders::{ScrollKey, slider_thumb_offset};
+use crate::sliders::{ScrollAreaKey, slider_thumb_offset};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DirectGestureBinding {
@@ -17,7 +17,7 @@ pub enum DirectGestureBinding {
         clamp_max: [f32; 2],
     },
     Scroll {
-        key: ScrollKey,
+        key: ScrollAreaKey,
         transform_id: TransformId,
         origin_y: f32,
         start_offset_y: f32,
@@ -80,15 +80,14 @@ impl DirectGestureBinding {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectScrollTarget {
-    pub key: ScrollKey,
+    pub key: ScrollAreaKey,
     pub transform_id: TransformId,
     pub viewport_rect: Rect,
     pub offset_y: f32,
     pub max_scroll_y: f32,
 }
 
-pub const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
-pub const BUBBLE_SPRING_STEP_S: f32 = 1.0 / 240.0;
+const BUBBLE_SPRING_STEP_S: f32 = 1.0 / 240.0;
 const BUBBLE_SPRING_STIFFNESS: f32 = 420.0;
 const BUBBLE_SPRING_DAMPING: f32 = 41.0;
 const FLING_DECELERATION: f32 = 4.2;
@@ -106,7 +105,7 @@ pub struct TransformAnim {
 }
 
 impl TransformAnim {
-    pub fn evaluate(&self, now_ns: u64) -> ([f32; 2], [f32; 2], bool) {
+    fn evaluate(&self, now_ns: u64) -> ([f32; 2], [f32; 2], bool) {
         let (eased, done) = ease_out_cubic(now_ns, self.start_ns, self.duration_ns);
         let translation = [
             lerp(self.from_translation[0], self.to_translation[0], eased),
@@ -130,7 +129,7 @@ pub struct OpacityAnim {
 }
 
 impl OpacityAnim {
-    pub fn evaluate(&self, now_ns: u64) -> (f32, bool) {
+    fn evaluate(&self, now_ns: u64) -> (f32, bool) {
         let (eased, done) = ease_out_cubic(now_ns, self.start_ns, self.duration_ns);
         (lerp(self.from, self.to, eased).clamp(0.0, 1.0), done)
     }
@@ -139,11 +138,11 @@ impl OpacityAnim {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringBubbleAnim {
     pub bubble_id: u32,
-    pub transform: TransformId,
+    transform: TransformId,
     pub position: [f32; 2],
-    pub velocity: [f32; 2],
-    pub target: [f32; 2],
-    pub last_ns: u64,
+    velocity: [f32; 2],
+    target: [f32; 2],
+    last_ns: u64,
 }
 
 impl SpringBubbleAnim {
@@ -202,7 +201,7 @@ impl SpringBubbleAnim {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollFlingAnim {
-    pub key: ScrollKey,
+    pub key: ScrollAreaKey,
     pub scroll_id: ScrollId,
     pub transform: TransformId,
     pub offset_y: f32,
@@ -212,7 +211,7 @@ pub struct ScrollFlingAnim {
 }
 
 impl ScrollFlingAnim {
-    pub fn step(&mut self, now_ns: u64) -> bool {
+    fn step(&mut self, now_ns: u64) -> bool {
         let dt = ((now_ns.saturating_sub(self.last_ns)) as f32 / 1_000_000_000.0).min(0.05);
         self.last_ns = now_ns;
         if dt <= 0.0 {
@@ -235,21 +234,21 @@ pub struct AnimationStepOutcome {
     pub any_active: bool,
     pub changed: bool,
     pub dirty_rects: Vec<Rect>,
-    pub completed_transforms: Vec<TransformId>,
-    pub completed_effects: Vec<EffectId>,
-    pub completed_bubbles: Vec<u32>,
-    pub scroll_updates: Vec<(ScrollKey, f32)>,
+    completed_transforms: Vec<TransformId>,
+    completed_effects: Vec<EffectId>,
+    completed_bubbles: Vec<u32>,
+    pub scroll_updates: Vec<(ScrollAreaKey, f32)>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CompositorMotionState {
-    pub transform_anims: Vec<TransformAnim>,
-    pub opacity_anims: Vec<OpacityAnim>,
+    transform_anims: Vec<TransformAnim>,
+    opacity_anims: Vec<OpacityAnim>,
     pub bubble_springs: Vec<SpringBubbleAnim>,
-    pub scroll_flings: Vec<ScrollFlingAnim>,
+    scroll_flings: Vec<ScrollFlingAnim>,
     pub local_offsets: HashMap<TransformId, [f32; 2]>,
     pub last_bounds: HashMap<TransformId, Rect>,
-    pub last_effect_bounds: HashMap<EffectId, Rect>,
+    last_effect_bounds: HashMap<EffectId, Rect>,
 }
 
 impl CompositorMotionState {
@@ -271,13 +270,13 @@ impl CompositorMotionState {
         }
     }
 
-    pub fn cancel_scroll_fling(&mut self, key: ScrollKey) {
+    pub fn cancel_scroll_fling(&mut self, key: ScrollAreaKey) {
         self.scroll_flings.retain(|f| f.key != key);
     }
 
     pub fn rebind_scroll_fling(
         &mut self,
-        key: ScrollKey,
+        key: ScrollAreaKey,
         scroll_id: ScrollId,
         transform: TransformId,
         max_scroll_y: f32,

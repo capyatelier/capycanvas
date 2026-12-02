@@ -28,6 +28,7 @@ use layer_ui::{
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
     TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset,
 };
+use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
@@ -397,6 +398,7 @@ struct OwnerRuntime {
     launch_probe_emitted: bool,
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
+    navigator_overviews: Vec<NavigatorOverviewSpec>,
     tabs: Vec<OwnerTab>,
     active_tab: usize,
     next_tab_id: u64,
@@ -1417,7 +1419,7 @@ impl OwnerRuntime {
             [0.88, 0.88, 0.90, 1.0]
         };
         let backdrops = to_backdrop_regions(&self.shared.still_backdrops.load());
-        let overviews_spec = self.shared.overviews.load_full();
+        let overviews_spec = &self.navigator_overviews;
         let overviews: Vec<layer_render_wgpu::OverviewPlacement> = if overviews_spec.is_empty() {
             Vec::new()
         } else {
@@ -2268,6 +2270,7 @@ impl OwnerRuntime {
             launch_probe_emitted: false,
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
+            navigator_overviews: Vec::new(),
             tabs: initial_tab,
             active_tab: 0,
             next_tab_id: 2,
@@ -2466,6 +2469,11 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::ChromeChanged => {
+                self.rt.needs_present = true;
+                *immediate_expedite = true;
+            }
+            OwnerMsg::NavigatorOverviews(overviews) => {
+                self.rt.navigator_overviews = overviews;
                 self.rt.needs_present = true;
                 *immediate_expedite = true;
             }

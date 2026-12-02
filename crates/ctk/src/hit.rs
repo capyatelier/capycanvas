@@ -1,4 +1,4 @@
-use ctk_scene::{HitRegion, HitTestRegions, NodeId, Rect, ScrollId};
+use ctk_scene::{HitRegionBuilder, HitTestRegions, NodeId, Rect, ScrollId, ScrollOffset};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HitShape {
@@ -8,7 +8,7 @@ pub enum HitShape {
 }
 
 pub const MIN_SCROLLABLE_EXTENT: f32 = 0.5;
-pub const SCROLL_HIT_OVERSCAN_PX: f32 = 64.0;
+const SCROLL_HIT_OVERSCAN_PX: f32 = 64.0;
 
 pub fn in_scroll_hit_range(screen_y: f32, height: f32, viewport: Rect) -> bool {
     screen_y + height >= viewport.y - SCROLL_HIT_OVERSCAN_PX
@@ -37,15 +37,15 @@ pub struct ScrollHitOffset {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct HitEntry<T> {
-    pub rect: Rect,
-    pub shape: HitShape,
-    pub blocks_canvas: bool,
-    pub scroll_id: Option<ScrollId>,
-    pub target: T,
+pub(crate) struct HitEntry<T> {
+    pub(crate) rect: Rect,
+    pub(crate) shape: HitShape,
+    pub(crate) blocks_canvas: bool,
+    pub(crate) scroll_id: Option<ScrollId>,
+    pub(crate) target: T,
 }
 
-pub fn circle_contains(rect: Rect, point: [f32; 2]) -> bool {
+fn circle_contains(rect: Rect, point: [f32; 2]) -> bool {
     [
         rect.x,
         rect.y,
@@ -64,7 +64,7 @@ pub fn circle_contains(rect: Rect, point: [f32; 2]) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct HitRegistry<T> {
-    regions: Vec<HitRegion>,
+    regions: HitRegionBuilder,
     shapes: Vec<HitShape>,
     targets: Vec<T>,
 }
@@ -72,7 +72,7 @@ pub struct HitRegistry<T> {
 impl<T> Default for HitRegistry<T> {
     fn default() -> Self {
         Self {
-            regions: Vec::new(),
+            regions: HitRegionBuilder::new(),
             shapes: Vec::new(),
             targets: Vec::new(),
         }
@@ -80,7 +80,7 @@ impl<T> Default for HitRegistry<T> {
 }
 
 impl<T> HitRegistry<T> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -90,7 +90,7 @@ impl<T> HitRegistry<T> {
         self.targets.clear();
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.targets.len()
     }
 
@@ -118,7 +118,7 @@ impl<T> HitRegistry<T> {
         self.push_shaped(rect, HitShape::Circle, blocks_canvas, scroll_id, target)
     }
 
-    pub fn push_shaped(
+    fn push_shaped(
         &mut self,
         rect: Rect,
         shape: HitShape,
@@ -126,32 +126,14 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        let id = NodeId((self.targets.len() + 1) as u32);
-        self.regions.push(HitRegion {
-            id,
-            rect,
-            blocks_canvas,
-            scroll_id,
-        });
+        let id = self.regions.push(rect, blocks_canvas, scroll_id);
         self.shapes.push(shape);
         self.targets.push(target);
         id
     }
 
-    pub fn extend_entries(&mut self, entries: impl IntoIterator<Item = HitEntry<T>>) {
-        for entry in entries {
-            self.push_shaped(
-                entry.rect,
-                entry.shape,
-                entry.blocks_canvas,
-                entry.scroll_id,
-                entry.target,
-            );
-        }
-    }
-
-    pub fn drain_entries(&mut self) -> Vec<HitEntry<T>> {
-        let regions = std::mem::take(&mut self.regions);
+    pub(crate) fn drain_entries(&mut self) -> Vec<HitEntry<T>> {
+        let regions = self.regions.drain();
         let shapes = std::mem::take(&mut self.shapes);
         let targets = std::mem::take(&mut self.targets);
         regions
@@ -168,12 +150,7 @@ impl<T> HitRegistry<T> {
             .collect()
     }
 
-    pub fn lookup(&self, id: NodeId) -> Option<&T> {
-        let idx = id.0.checked_sub(1)? as usize;
-        self.targets.get(idx)
-    }
-
-    pub fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect)> {
+    fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect)> {
         self.regions
             .iter()
             .zip(self.shapes.iter())
@@ -190,7 +167,7 @@ impl<T> HitRegistry<T> {
             })
     }
 
-    pub fn hit_test_matching<'a, R>(
+    fn hit_test_matching<'a, R>(
         &'a self,
         point: [f32; 2],
         mut f: impl FnMut(&'a Rect, &'a T) -> Option<R>,
@@ -211,7 +188,7 @@ impl<T> HitRegistry<T> {
             })
     }
 
-    pub fn hit_test_scrolled_with<'a, R>(
+    fn hit_test_scrolled_with<'a, R>(
         &'a self,
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
@@ -248,29 +225,25 @@ impl<T> HitRegistry<T> {
             })
     }
 
-    pub fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> {
+    fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> {
         self.regions
             .iter()
             .zip(self.targets.iter())
             .find_map(|(r, t)| pred(t).then_some(r.rect))
     }
 
-    pub fn find_map<R>(&self, f: impl Fn(&T) -> Option<R>) -> Option<R> {
+    fn find_map<R>(&self, f: impl Fn(&T) -> Option<R>) -> Option<R> {
         self.targets.iter().find_map(f)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
         self.regions
             .iter()
             .zip(self.targets.iter())
             .map(|(r, t)| (&r.rect, t))
     }
 
-    pub fn to_hit_test_regions(&self) -> HitTestRegions {
-        HitTestRegions::from_vec(self.regions.clone())
-    }
-
-    pub fn to_hit_test_regions_clipped(
+    fn to_hit_test_regions_clipped(
         &self,
         scroll_viewport: impl Fn(&T) -> Option<ScrollId>,
     ) -> HitTestRegions {
@@ -370,13 +343,13 @@ impl<T, O> OwnedHits<T, O> {
         )
     }
 
-    pub fn splice_entries(
+    pub(crate) fn splice_entries(
         &mut self,
         entries: &[HitEntry<T>],
         owners: &[O],
         offset: [f32; 2],
-        scroll_base: u32,
-        mut rebase_target: impl FnMut(&T, f32, f32, u32) -> T,
+        scroll_offset: ScrollOffset,
+        mut rebase_target: impl FnMut(&T, f32, f32, ScrollOffset) -> T,
         mut fallback_owner: impl FnMut(&T) -> O,
     ) where
         O: Clone,
@@ -384,8 +357,8 @@ impl<T, O> OwnedHits<T, O> {
         let [dx, dy] = offset;
         for (idx, entry) in entries.iter().enumerate() {
             let rect = entry.rect.translate(dx, dy);
-            let scroll_id = entry.scroll_id.map(|s| ScrollId(s.0 + scroll_base));
-            let target = rebase_target(&entry.target, dx, dy, scroll_base);
+            let scroll_id = entry.scroll_id.map(|s| scroll_offset.rebase(s));
+            let target = rebase_target(&entry.target, dx, dy, scroll_offset);
             let owner = owners
                 .get(idx)
                 .cloned()
@@ -492,10 +465,6 @@ impl<T, O> OwnedHits<T, O> {
 
     pub fn find_map<R>(&self, f: impl Fn(&T) -> Option<R>) -> Option<R> {
         self.inner.find_map(|routed| f(&routed.target))
-    }
-
-    pub fn to_hit_test_regions(&self) -> HitTestRegions {
-        self.inner.to_hit_test_regions()
     }
 
     pub fn to_hit_test_regions_clipped(

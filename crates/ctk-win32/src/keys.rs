@@ -4,44 +4,44 @@ use ctk::text_edit::{
 };
 use ctk::{KeyModifiers, KeyPress};
 
-pub const KEYSYM_TAB: u32 = 0xff09;
-pub const KEYSYM_UP: u32 = 0xff52;
-pub const KEYSYM_DOWN: u32 = 0xff54;
-pub const KEYSYM_PAGE_UP: u32 = 0xff55;
-pub const KEYSYM_PAGE_DOWN: u32 = 0xff56;
-pub const KEYSYM_F1: u32 = 0xffbe;
+const KEYSYM_TAB: u32 = 0xff09;
+const KEYSYM_UP: u32 = 0xff52;
+const KEYSYM_DOWN: u32 = 0xff54;
+const KEYSYM_PAGE_UP: u32 = 0xff55;
+const KEYSYM_PAGE_DOWN: u32 = 0xff56;
+const KEYSYM_F1: u32 = 0xffbe;
 
-pub const VK_BACK: u16 = 0x08;
-pub const VK_TAB: u16 = 0x09;
-pub const VK_RETURN: u16 = 0x0D;
-pub const VK_ESCAPE: u16 = 0x1B;
-pub const VK_SPACE: u16 = 0x20;
-pub const VK_PRIOR: u16 = 0x21;
-pub const VK_NEXT: u16 = 0x22;
-pub const VK_END: u16 = 0x23;
-pub const VK_HOME: u16 = 0x24;
-pub const VK_LEFT: u16 = 0x25;
-pub const VK_UP: u16 = 0x26;
-pub const VK_RIGHT: u16 = 0x27;
-pub const VK_DOWN: u16 = 0x28;
-pub const VK_DELETE: u16 = 0x2E;
-pub const VK_NUMPAD0: u16 = 0x60;
-pub const VK_NUMPAD9: u16 = 0x69;
-pub const VK_F1: u16 = 0x70;
-pub const VK_F12: u16 = 0x7B;
-pub const VK_OEM_1: u16 = 0xBA;
-pub const VK_OEM_PLUS: u16 = 0xBB;
-pub const VK_OEM_COMMA: u16 = 0xBC;
-pub const VK_OEM_MINUS: u16 = 0xBD;
-pub const VK_OEM_PERIOD: u16 = 0xBE;
-pub const VK_OEM_2: u16 = 0xBF;
-pub const VK_OEM_3: u16 = 0xC0;
-pub const VK_OEM_4: u16 = 0xDB;
-pub const VK_OEM_5: u16 = 0xDC;
-pub const VK_OEM_6: u16 = 0xDD;
-pub const VK_OEM_7: u16 = 0xDE;
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
+const VK_NUMPAD0: u16 = 0x60;
+const VK_NUMPAD9: u16 = 0x69;
+const VK_F1: u16 = 0x70;
+const VK_F12: u16 = 0x7B;
+const VK_OEM_1: u16 = 0xBA;
+const VK_OEM_PLUS: u16 = 0xBB;
+const VK_OEM_COMMA: u16 = 0xBC;
+const VK_OEM_MINUS: u16 = 0xBD;
+const VK_OEM_PERIOD: u16 = 0xBE;
+const VK_OEM_2: u16 = 0xBF;
+const VK_OEM_3: u16 = 0xC0;
+const VK_OEM_4: u16 = 0xDB;
+const VK_OEM_5: u16 = 0xDC;
+const VK_OEM_6: u16 = 0xDD;
+const VK_OEM_7: u16 = 0xDE;
 
-pub fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
+fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
     match vk {
         VK_BACK => KEYSYM_BACKSPACE,
         VK_TAB => KEYSYM_TAB,
@@ -154,7 +154,12 @@ pub fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str
     }
 }
 
-pub fn make_key_press(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: String) -> KeyPress {
+pub(crate) fn make_key_press(
+    vk: u16,
+    extended: bool,
+    modifiers: KeyModifiers,
+    utf8: String,
+) -> KeyPress {
     let keysym = vk_to_keysym(vk, extended, modifiers, &utf8);
     let filtered_utf8 = if modifiers.ctrl || modifiers.alt || modifiers.logo {
         String::new()

@@ -1,7 +1,7 @@
 use layer_ui::{ApplicationMenu, ContextMenu, UiAction};
 use ctk_scene::{Rect, SceneTransaction};
 use ctk::{
-    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, ResolvedColors, paint_popup_scene,
+    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupSceneProps, ResolvedColors,
 };
 
 use crate::theme::UiTheme;
@@ -65,5 +65,5 @@ pub fn paint_app_popup_scene(
     scale: f32,
 ) -> SceneTransaction {
     let style = theme.popup_style();
-    paint_popup_scene(popup, colors, &style, scale)
+    PopupSceneProps { popup, colors, style: &style, scale }.paint()
 }

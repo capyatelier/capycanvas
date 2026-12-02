@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use accesskit::{
-    Action, ActionRequest, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId, TreeInfo,
-    TreeUpdate,
+    Action, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use ctk_scene::Rect;
 
@@ -16,70 +15,35 @@ impl FocusPriority {
     pub const MODAL: Self = Self(4);
 }
 
-pub trait Region<EmitCtx: ?Sized, ActionCtx: ?Sized, Msg> {
-    fn emit(&self, ctx: &EmitCtx, tree: &mut TreeBuilder);
-
-    fn action(&mut self, ctx: &mut ActionCtx, req: &ActionRequest) -> Option<Msg> {
-        let _ = (ctx, req);
-        None
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeOwners<K = usize> {
+    owners: HashMap<NodeId, K>,
 }
 
-impl<T: Region<E, A, M> + ?Sized, E: ?Sized, A: ?Sized, M> Region<E, A, M> for &mut T {
-    fn emit(&self, ctx: &E, tree: &mut TreeBuilder) {
-        (**self).emit(ctx, tree);
-    }
-
-    fn action(&mut self, ctx: &mut A, req: &ActionRequest) -> Option<M> {
-        (**self).action(ctx, req)
-    }
-}
-
-impl<T: Region<E, A, M> + ?Sized, E: ?Sized, A: ?Sized, M> Region<E, A, M> for Box<T> {
-    fn emit(&self, ctx: &E, tree: &mut TreeBuilder) {
-        (**self).emit(ctx, tree);
-    }
-
-    fn action(&mut self, ctx: &mut A, req: &ActionRequest) -> Option<M> {
-        (**self).action(ctx, req)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NodeOwners {
-    owners: HashMap<NodeId, usize>,
-}
-
-impl NodeOwners {
-    pub fn owner_of(&self, node: NodeId) -> Option<usize> {
-        self.owners.get(&node).copied()
-    }
-
-    pub fn route_action<R, E, A, M>(
-        &self,
-        regions: &mut [R],
-        ctx: &mut A,
-        req: &ActionRequest,
-    ) -> Option<M>
-    where
-        R: Region<E, A, M>,
-        E: ?Sized,
-        A: ?Sized,
-    {
-        if let Some(owner) = self.owner_of(req.target_node) {
-            return regions.get_mut(owner)?.action(ctx, req);
+impl<K> Default for NodeOwners<K> {
+    fn default() -> Self {
+        Self {
+            owners: HashMap::new(),
         }
-        regions.iter_mut().find_map(|r| r.action(ctx, req))
     }
+}
+
+impl<K: Clone> NodeOwners<K> {
+    pub(crate) fn owner_of(&self, node: NodeId) -> Option<K> {
+        self.owners.get(&node).cloned()
+    }
+}
+
+impl<K> NodeOwners<K> {
 }
 
 #[derive(Debug)]
-pub struct BuiltTree {
-    pub update: TreeUpdate,
-    pub owners: NodeOwners,
+pub(crate) struct BuiltTree<K = usize> {
+    pub(crate) update: TreeUpdate,
+    pub(crate) owners: NodeOwners<K>,
 }
 
-pub struct TreeBuilder {
+pub struct TreeBuilder<K = usize> {
     root_id: NodeId,
     fallback_focus: NodeId,
     requested_focus: Option<NodeId>,
@@ -89,11 +53,11 @@ pub struct TreeBuilder {
     nodes: Vec<(NodeId, Node)>,
     index: HashMap<NodeId, usize>,
     children: HashMap<NodeId, Vec<NodeId>>,
-    owners: HashMap<NodeId, usize>,
-    current_owner: Option<usize>,
+    owners: HashMap<NodeId, K>,
+    current_owner: Option<K>,
 }
 
-impl TreeBuilder {
+impl<K: Clone> TreeBuilder<K> {
     pub fn new(root_id: NodeId, fallback_focus: NodeId) -> Self {
         Self {
             root_id,
@@ -142,13 +106,13 @@ impl TreeBuilder {
         let idx = self.nodes.len();
         self.nodes.push((id, node));
         self.index.insert(id, idx);
-        if let Some(owner) = self.current_owner {
+        if let Some(owner) = self.current_owner.clone() {
             self.owners.insert(id, owner);
         }
         true
     }
 
-    pub fn add_child(&mut self, parent: NodeId, child: NodeId) {
+    fn add_child(&mut self, parent: NodeId, child: NodeId) {
         self.children.entry(parent).or_default().push(child);
     }
 
@@ -161,24 +125,13 @@ impl TreeBuilder {
         }
     }
 
-    pub fn emit_region(&mut self, owner: usize, emit: impl FnOnce(&mut Self)) {
+    pub fn emit_keyed(&mut self, owner: K, emit: impl FnOnce(&mut Self)) {
         let prev = self.current_owner.replace(owner);
         emit(self);
         self.current_owner = prev;
     }
 
-    pub fn emit_regions<R, E, A, M>(&mut self, regions: &[R], ctx: &E)
-    where
-        R: Region<E, A, M>,
-        E: ?Sized,
-        A: ?Sized,
-    {
-        for (owner, region) in regions.iter().enumerate() {
-            self.emit_region(owner, |tree| region.emit(ctx, tree));
-        }
-    }
-
-    pub fn finish(mut self, root_node: Node) -> BuiltTree {
+    pub(crate) fn finish(mut self, root_node: Node) -> BuiltTree<K> {
         self.current_owner = None;
         self.push_node(self.root_id, root_node);
         for (parent_id, extra) in self.children {
@@ -217,10 +170,6 @@ impl TreeBuilder {
 
 pub fn ak_rect(r: Rect) -> AkRect {
     AkRect::new(f64::from(r.x), f64::from(r.y), f64::from(r.max_x()), f64::from(r.max_y()))
-}
-
-pub fn rect_from_ak(r: AkRect) -> Rect {
-    Rect::new(r.x0 as f32, r.y0 as f32, (r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32)
 }
 
 pub fn toggled(on: bool) -> Toggled {

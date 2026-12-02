@@ -63,7 +63,7 @@ impl PanelView for ColorPanel {
         (layout.map_or(wheel_w, |l| l.height().ceil()) + 14.0, None)
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_color_panel(ctx, body);
     }
 

@@ -4,7 +4,7 @@ use etagere::{AtlasAllocator, size2};
 use resvg::tiny_skia;
 use resvg::usvg;
 
-pub const ICON_ATLAS_SIZE: u32 = 1024;
+const ICON_ATLAS_SIZE: u32 = 1024;
 const ICON_PADDING: u32 = 1;
 
 const BUILTIN_ICONS: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/builtin_icons.rs"));
@@ -42,10 +42,10 @@ fn resolve_icon_alias(name: &str) -> &str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IconEntry {
-    pub uv: [f32; 4],
-    pub width: u32,
-    pub height: u32,
+pub(crate) struct IconEntry {
+    pub(crate) uv: [f32; 4],
+    width: u32,
+    height: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -54,7 +54,7 @@ struct IconKey {
     size_px: u32,
 }
 
-pub struct IconAtlas {
+pub(crate) struct IconAtlas {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     allocator: AtlasAllocator,
@@ -64,7 +64,7 @@ pub struct IconAtlas {
 }
 
 impl IconAtlas {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ui icon atlas"),
             size: wgpu::Extent3d {
@@ -98,27 +98,15 @@ impl IconAtlas {
         }
     }
 
-    pub fn register_svg(&mut self, name: &'static str, svg: &'static str) {
-        self.svgs.insert(name, svg);
-    }
-
-    pub fn view(&self) -> &wgpu::TextureView {
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
-    pub fn texture(&self) -> &wgpu::Texture {
-        &self.texture
-    }
-
-    pub fn raster_count(&self) -> u64 {
-        self.raster_count
-    }
-
-    pub fn estimated_bytes(&self) -> u64 {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
         u64::from(ICON_ATLAS_SIZE) * u64::from(ICON_ATLAS_SIZE) * 4
     }
 
-    pub fn get_or_rasterize(
+    pub(crate) fn get_or_rasterize(
         &mut self,
         queue: &wgpu::Queue,
         name: &'static str,

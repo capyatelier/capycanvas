@@ -4,13 +4,13 @@ use layer_ui::{
     PanelScrollMeasurement, PropertyKind, UiAction,
 };
 use ctk_scene::{Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, SliderId, paint_toggle_switch};
+use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, SliderId, ToggleSwitchProps};
 
 use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{
-    PanelContentContext, paint_gradient_bar_def, paint_menu_button_row, paint_numeric_slider,
-    scroll_keys,
+    MenuButtonRowProps, NumericSliderProps, PaintTarget, PanelContentContext,
+    paint_gradient_bar_def, paint_menu_button_row, paint_numeric_slider, scroll_keys,
 };
 use crate::panels::{
     AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView,
@@ -95,7 +95,7 @@ impl PanelView for PropertiesPanel {
         self.curve_drag.is_some()
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_properties_panel(ctx, body);
     }
 
@@ -240,7 +240,7 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         }
         if let Some(menu) = &props.add_filter {
             let btn_r = Rect::new(viewport.max_x() - btn_w, y, btn_w, row_h);
-            paint_menu_button_row(ctx, btn_r, Some("layer-add-filter-symbolic"), menu.title.as_str(), scroll_tx, scroll_clip, scroll_y, Some(scroll_id), viewport, None);
+            paint_menu_button_row(ctx, MenuButtonRowProps { rect: btn_r, icon: Some("layer-add-filter-symbolic"), label: menu.title.as_str(), target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action: None });
         }
         y += row_h + theme.gap_md;
     }
@@ -256,7 +256,7 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                 .or_else(|| props.pages.first())
                 .map_or("Page", |p| p.label.as_str());
             let pw = (inner_w * 0.45).clamp(64.0, 140.0);
-            paint_menu_button_row(ctx, Rect::new(x, y, pw, row_h), None, label, scroll_tx, scroll_clip, scroll_y, Some(scroll_id), viewport, None);
+            paint_menu_button_row(ctx, MenuButtonRowProps { rect: Rect::new(x, y, pw, row_h), icon: None, label, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action: None });
             x += pw + theme.gap_sm;
         }
         for act in &props.actions {
@@ -298,7 +298,7 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                 } else {
                     SliderId::LayerProperty { layer: layer_id, key: control.key.clone() }
                 };
-                paint_numeric_slider(ctx, slider_id, control.label.as_str(), numeric, value, Rect::new(viewport.x, y, inner_w, row_h), scroll_tx, scroll_clip, Some(scroll_id), scroll_y);
+                paint_numeric_slider(ctx, NumericSliderProps { id: slider_id, label: control.label.as_str(), numeric, base_value: value, rect: Rect::new(viewport.x, y, inner_w, row_h), target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y) });
                 y += row_h + theme.gap_sm;
             }
             PropertyKind::Toggle => {
@@ -307,7 +307,16 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                 let lr = Rect::new(viewport.x, y + theme.gap_md, (inner_w - 48.0).max(20.0), theme.line_height_lg);
                 ctx.label(control.label.as_str(), lr, theme.font_body, ctx.colors.text, scroll_tx, scroll_clip);
                 let sw_r = Rect::new(viewport.max_x() - theme.prop_toggle_width, y + (row_h - theme.prop_toggle_height) * 0.5, theme.prop_toggle_width, theme.prop_toggle_height);
-                paint_toggle_switch(ctx.list, ctx.colors, &widget_style, sw_r, on, scroll_tx, Some(scroll_clip), ctx.effect);
+                ToggleSwitchProps {
+                    colors: ctx.colors,
+                    style: &widget_style,
+                    rect: sw_r,
+                    on,
+                    transform: scroll_tx,
+                    clip: Some(scroll_clip),
+                    effect: ctx.effect,
+                }
+                .paint(ctx.list);
                 ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
                 ctx.record(ElementKind::Toggle, sw_r, None);
                 if !control.disabled && layer_id != 0 {
@@ -359,7 +368,7 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                         }
                     }
                 });
-                paint_menu_button_row(ctx, dd_r, None, chosen, scroll_tx, scroll_clip, scroll_y, Some(scroll_id), viewport, action);
+                paint_menu_button_row(ctx, MenuButtonRowProps { rect: dd_r, icon: None, label: chosen, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action });
                 y += row_h + theme.gap_md;
             }
             PropertyKind::Color { .. } => {

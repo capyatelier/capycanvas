@@ -4,6 +4,7 @@ use crate::timing::{
 };
 use layer_canvas_host::timing::Stats;
 use layer_ui::{CommandId, ContactPhase, UiAction};
+use layer_ui_app::TargetQuery;
 use ctk_runtime::state::{PopupFrameSample, WindowFrameSample};
 use layer_ui_owner::app::GpuApp;
 use layer_ui_owner::owner_state::OwnerQuery;
@@ -208,8 +209,8 @@ impl<I: InputDriver> JourneySession<I> {
         Ok(query)
     }
 
-    pub fn query_target(&self, name: &str) -> Result<Option<[f32; 4]>, String> {
-        Ok(self.app()?.query_target(name))
+    pub fn target_rect(&self, target: TargetQuery) -> Result<Option<[f32; 4]>, String> {
+        Ok(self.app()?.target_rect(target))
     }
 
     pub fn dispatch(&self, action: UiAction) -> Result<(), String> {

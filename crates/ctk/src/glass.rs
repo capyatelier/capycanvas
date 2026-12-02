@@ -1,15 +1,7 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use ctk_scene::{GlassMode, Radii, Rect};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GlassSurfaceId {
-    HeaderBar(u32),
-    Group(u32),
-    CollapsedColumn(u32),
-    Drawer(u32),
-    Bubble(u32),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlassSurfaceState {
@@ -24,23 +16,32 @@ pub struct StillBackdropRect {
     pub radii: Radii,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct GlassOwnership {
-    states: HashMap<GlassSurfaceId, GlassSurfaceState>,
+#[derive(Clone, Debug)]
+pub struct GlassOwnership<Id> {
+    states: HashMap<Id, GlassSurfaceState>,
     chrome_presented: u64,
 }
 
-impl GlassOwnership {
+impl<Id> Default for GlassOwnership<Id> {
+    fn default() -> Self {
+        Self {
+            states: HashMap::new(),
+            chrome_presented: 0,
+        }
+    }
+}
+
+impl<Id: Copy + Eq + Hash> GlassOwnership<Id> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn mark_moving(&mut self, id: GlassSurfaceId) -> bool {
+    pub fn mark_moving(&mut self, id: Id) -> bool {
         let prev = self.states.insert(id, GlassSurfaceState::Moving);
         prev != Some(GlassSurfaceState::Moving)
     }
 
-    pub fn mark_settled(&mut self, id: GlassSurfaceId, handoff_chrome_rev: u64) -> bool {
+    pub fn mark_settled(&mut self, id: Id, handoff_chrome_rev: u64) -> bool {
         let target_rev = handoff_chrome_rev.max(self.chrome_presented.saturating_add(1));
         match self.states.get(&id).copied() {
             Some(GlassSurfaceState::Moving) => {
@@ -99,15 +100,11 @@ impl GlassOwnership {
         transitioned
     }
 
-    pub fn remove(&mut self, id: GlassSurfaceId) {
-        self.states.remove(&id);
-    }
-
-    pub fn state(&self, id: GlassSurfaceId) -> GlassSurfaceState {
+    pub fn state(&self, id: Id) -> GlassSurfaceState {
         self.states.get(&id).copied().unwrap_or(GlassSurfaceState::Still)
     }
 
-    pub fn mode_for(&self, id: GlassSurfaceId) -> GlassMode {
+    pub fn mode_for(&self, id: Id) -> GlassMode {
         match self.state(id) {
             GlassSurfaceState::Still => GlassMode::StillCanvasBlur,
             GlassSurfaceState::Moving | GlassSurfaceState::Settling { .. } => {
@@ -116,20 +113,20 @@ impl GlassOwnership {
         }
     }
 
-    pub fn include_in_canvas_backdrops(&self, id: GlassSurfaceId) -> bool {
+    pub fn include_in_canvas_backdrops(&self, id: Id) -> bool {
         matches!(
             self.state(id),
             GlassSurfaceState::Still | GlassSurfaceState::Settling { .. }
         )
     }
 
-    pub fn any_moving(&self) -> bool {
+    fn any_moving(&self) -> bool {
         self.states
             .values()
             .any(|s| matches!(s, GlassSurfaceState::Moving))
     }
 
-    pub fn any_settling(&self) -> bool {
+    fn any_settling(&self) -> bool {
         self.states
             .values()
             .any(|s| matches!(s, GlassSurfaceState::Settling { .. }))

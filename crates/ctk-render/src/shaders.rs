@@ -1,5 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
+use ctk_scene::CustomNodeId;
+
 use crate::custom::PrewarmQueue;
 
 pub const SRGB_TO_DISPLAY_P3: [[f64; 3]; 3] = [
@@ -26,7 +28,7 @@ pub enum SurfaceColorSpace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PipelineKind {
+pub(crate) enum PipelineKind {
     QuadSdf,
     QuadHollow,
     QuadSolid,
@@ -40,80 +42,80 @@ pub enum PipelineKind {
     Glyph,
     Image,
     CachedLayer,
-    CustomDirect,
+    CustomDirect(CustomNodeId),
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GlobalsUniform {
-    pub viewport_and_blur: [f32; 4],
-    pub reproj_linear: [f32; 4],
-    pub reproj_offset: [f32; 4],
-    pub window_clip: [f32; 4],
+pub(crate) struct GlobalsUniform {
+    pub(crate) viewport_and_blur: [f32; 4],
+    pub(crate) reproj_linear: [f32; 4],
+    pub(crate) reproj_offset: [f32; 4],
+    pub(crate) window_clip: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct QuadInstance {
-    pub bounds: [f32; 4],
-    pub radii: [f32; 4],
-    pub fill: [f32; 4],
-    pub border_color: [f32; 4],
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
-    pub params: [f32; 4],
-    pub draw_rect: [f32; 4],
-    pub aabb_clip: [f32; 4],
+pub(crate) struct QuadInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) fill: [f32; 4],
+    pub(crate) border_color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
+    pub(crate) draw_rect: [f32; 4],
+    pub(crate) aabb_clip: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ShadowInstance {
-    pub bounds: [f32; 4],
-    pub radii: [f32; 4],
-    pub color: [f32; 4],
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
-    pub params: [f32; 4],
-    pub hole_rect: [f32; 4],
-    pub outer_rect: [f32; 4],
+pub(crate) struct ShadowInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
+    pub(crate) hole_rect: [f32; 4],
+    pub(crate) outer_rect: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GlassInstance {
-    pub bounds: [f32; 4],
-    pub radii: [f32; 4],
-    pub tint: [f32; 4],
-    pub border_color: [f32; 4],
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
-    pub params: [f32; 4],
+pub(crate) struct GlassInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) tint: [f32; 4],
+    pub(crate) border_color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct GlyphInstance {
-    pub bounds: [f32; 4],
-    pub uv: [f32; 4],
-    pub color: [f32; 4],
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
-    pub params: [f32; 4],
+pub(crate) struct GlyphInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) uv: [f32; 4],
+    pub(crate) color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ImageInstance {
-    pub bounds: [f32; 4],
-    pub uv: [f32; 4],
-    pub tint: [f32; 4],
-    pub radii: [f32; 4],
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
+pub(crate) struct ImageInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) uv: [f32; 4],
+    pub(crate) tint: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
 }
 
-pub fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
+pub(crate) fn slice_as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
@@ -1159,34 +1161,33 @@ fn fs_window_corner(in: CornerOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub struct UiPipelines {
-    pub format: wgpu::TextureFormat,
-    pub color_space: SurfaceColorSpace,
-    pub shader_prelude: Arc<str>,
-    pub saved_cache: Option<wgpu::PipelineCache>,
+pub(crate) struct UiPipelines {
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) shader_prelude: Arc<str>,
+    pub(crate) saved_cache: Option<wgpu::PipelineCache>,
     layout_storage_only: wgpu::PipelineLayout,
-    pub globals_layout: wgpu::BindGroupLayout,
-    pub storage_layout: wgpu::BindGroupLayout,
-    pub frag_storage_layout: wgpu::BindGroupLayout,
-    pub tex_sampler_layout: wgpu::BindGroupLayout,
-    pub glyph_atlas_layout: wgpu::BindGroupLayout,
-    pub quad_sdf: wgpu::RenderPipeline,
-    pub quad_solid: wgpu::RenderPipeline,
-    pub quad_solid_opaque: wgpu::RenderPipeline,
-    pub punch_hole: wgpu::RenderPipeline,
-    pub scissor_clear: wgpu::RenderPipeline,
-    pub window_corner_mask: wgpu::RenderPipeline,
+    pub(crate) globals_layout: wgpu::BindGroupLayout,
+    pub(crate) storage_layout: wgpu::BindGroupLayout,
+    pub(crate) frag_storage_layout: wgpu::BindGroupLayout,
+    pub(crate) tex_sampler_layout: wgpu::BindGroupLayout,
+    pub(crate) glyph_atlas_layout: wgpu::BindGroupLayout,
+    pub(crate) quad_sdf: wgpu::RenderPipeline,
+    pub(crate) quad_solid: wgpu::RenderPipeline,
+    pub(crate) quad_solid_opaque: wgpu::RenderPipeline,
+    pub(crate) punch_hole: wgpu::RenderPipeline,
+    pub(crate) scissor_clear: wgpu::RenderPipeline,
+    pub(crate) window_corner_mask: wgpu::RenderPipeline,
     shadow_sdf: Arc<OnceLock<wgpu::RenderPipeline>>,
     shadow_sdf_prewarm_queued: bool,
-    pub shadow_mask: wgpu::RenderPipeline,
-    pub glass: wgpu::RenderPipeline,
-    pub glass_interior: wgpu::RenderPipeline,
-    pub glyph: wgpu::RenderPipeline,
-    pub image: wgpu::RenderPipeline,
+    pub(crate) shadow_mask: wgpu::RenderPipeline,
+    pub(crate) glass: wgpu::RenderPipeline,
+    pub(crate) glass_interior: wgpu::RenderPipeline,
+    pub(crate) glyph: wgpu::RenderPipeline,
+    pub(crate) image: wgpu::RenderPipeline,
 }
 
 impl UiPipelines {
-    pub fn compile(
+    pub(crate) fn compile(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         color_space: SurfaceColorSpace,
@@ -1560,7 +1561,6 @@ impl UiPipelines {
 
         Self {
             format,
-            color_space,
             shader_prelude: Arc::from(prelude),
             saved_cache: cache.cloned(),
             layout_storage_only,
@@ -1585,7 +1585,11 @@ impl UiPipelines {
         }
     }
 
-    pub fn enqueue_shadow_sdf_prewarm(&mut self, device: &wgpu::Device, queue: &mut PrewarmQueue) {
+    pub(crate) fn enqueue_shadow_sdf_prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &mut PrewarmQueue,
+    ) {
         if self.shadow_sdf_prewarm_queued || self.shadow_sdf.get().is_some() {
             return;
         }
@@ -1615,7 +1619,7 @@ impl UiPipelines {
         }
     }
 
-    pub fn ensure_shadow_sdf(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+    pub(crate) fn ensure_shadow_sdf(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.shadow_sdf.get_or_init(|| {
             compile_shadow_sdf(
                 device,
@@ -1627,7 +1631,7 @@ impl UiPipelines {
         })
     }
 
-    pub fn shadow_sdf(&self) -> Option<&wgpu::RenderPipeline> {
+    pub(crate) fn shadow_sdf(&self) -> Option<&wgpu::RenderPipeline> {
         self.shadow_sdf.get()
     }
 }

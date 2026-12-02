@@ -1,5 +1,5 @@
-pub const INITIAL_LATCH_LEAD_NS: u64 = 2_000_000;
-pub const MIN_LATCH_LEAD_NS: u64 = 1_500_000;
+pub(crate) const INITIAL_LATCH_LEAD_NS: u64 = 2_000_000;
+const MIN_LATCH_LEAD_NS: u64 = 1_500_000;
 
 pub trait PresentationClock: Send + Sync + 'static {
     fn refresh(&self) -> Option<u64>;
@@ -8,7 +8,7 @@ pub trait PresentationClock: Send + Sync + 'static {
 }
 
 #[derive(Default)]
-pub struct NullPresentationClock;
+pub(crate) struct NullPresentationClock;
 
 impl PresentationClock for NullPresentationClock {
     fn refresh(&self) -> Option<u64> {
@@ -22,7 +22,7 @@ impl PresentationClock for NullPresentationClock {
     fn observe(&self, _presented_ns: u64, _refresh_ns: u64) {}
 }
 
-pub fn next_latch_slot(
+pub(crate) fn next_latch_slot(
     clock: &dyn PresentationClock,
     now_ns: u64,
     last_submitted_present_ns: u64,
@@ -47,7 +47,7 @@ pub struct UiLatchPacer {
 }
 
 impl UiLatchPacer {
-    pub fn effective_lead(&self, period_ns: u64) -> u64 {
+    pub(crate) fn effective_lead(&self, period_ns: u64) -> u64 {
         let half = (period_ns / 2).max(1);
         let max_lead = (period_ns * 3 / 4).max(half);
         let min_lead = MIN_LATCH_LEAD_NS.min(half);
@@ -60,7 +60,7 @@ impl UiLatchPacer {
         base.max(work_cushion).clamp(min_lead, max_lead)
     }
 
-    pub fn observe_render_duration(&mut self, duration_ns: u64) {
+    pub(crate) fn observe_render_duration(&mut self, duration_ns: u64) {
         self.recent_render_ns =
             duration_ns.max(self.recent_render_ns.saturating_sub(self.recent_render_ns / 16 + 1));
     }

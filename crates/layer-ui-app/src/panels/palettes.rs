@@ -51,7 +51,7 @@ impl PanelView for PalettesPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_palettes_panel(ctx, body);
     }
 }

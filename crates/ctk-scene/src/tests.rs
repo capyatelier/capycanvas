@@ -1,93 +1,9 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
+use crate::damage::MAX_DAMAGE_HISTORY;
 use crate::{
-    ClipNode, ClipTree, Color, Constraints, DamageTracker, DisplayList, DrawCmd, Edges, EffectId,
-    EffectTree, HitRegion, HitTestRegions, LayoutCtx, MAX_DAMAGE_HISTORY, NodeId,
-    OptimisticContact, PaintCtx, PixelRect, Point, Radii, Rect, SceneTree, ScrollId, ScrollNode,
-    ScrollTree, ShapeKind, Size, SyncedScrollOffset, TransformId, TransformTree, Widget,
+    ClipNode, ClipTree, Color, CustomNodeId, DamageTracker, DisplayList, DrawCmd, Edges, EffectId,
+    EffectTree, HitRegionBuilder, NodeId, OptimisticContact, PixelRect, Radii, Rect, ScrollNode,
+    ScrollTree, ShapeKind, Size, SyncedScrollOffset, TransformId, TransformTree,
 };
-
-struct FixedContainer {
-    child_origin: Point,
-    child_constraints: Constraints,
-    measures: Rc<Cell<u32>>,
-    paints: Rc<Cell<u32>>,
-    repaint_boundary: bool,
-}
-
-impl Widget for FixedContainer {
-    fn measure(&mut self, ctx: &mut LayoutCtx<'_>, node: NodeId, constraints: Constraints) -> Size {
-        self.measures.set(self.measures.get() + 1);
-        let children: Vec<NodeId> = ctx.children(node).to_vec();
-        for child in children {
-            ctx.measure_child(child, self.child_constraints);
-        }
-        constraints.constrain(Size::new(200.0, 200.0))
-    }
-
-    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, node: NodeId, _size: Size) {
-        let children: Vec<NodeId> = ctx.children(node).to_vec();
-        for child in children {
-            ctx.set_child_origin(child, self.child_origin);
-        }
-    }
-
-    fn paint(&self, ctx: &mut PaintCtx<'_>, node: NodeId, bounds: Rect) {
-        self.paints.set(self.paints.get() + 1);
-        ctx.push(DrawCmd::QuadSdf {
-            rect: bounds,
-            radii: Radii::uniform(18.0),
-            shape: ShapeKind::Squircle,
-            fill: Color::WHITE.to_array(),
-            border_color: Color::TRANSPARENT.to_array(),
-            border_width: 0.0,
-            transform: ctx.node_transform(node),
-            clip: ctx.node_clip(node),
-            effect: ctx.node_effect(node),
-        });
-        ctx.paint_children(node);
-    }
-
-    fn is_repaint_boundary(&self) -> bool {
-        self.repaint_boundary
-    }
-}
-
-struct LeafWidget {
-    desired: Size,
-    measures: Rc<Cell<u32>>,
-    paints: Rc<Cell<u32>>,
-    repaint_boundary: bool,
-}
-
-impl Widget for LeafWidget {
-    fn measure(&mut self, _ctx: &mut LayoutCtx<'_>, _node: NodeId, constraints: Constraints) -> Size {
-        self.measures.set(self.measures.get() + 1);
-        constraints.constrain(self.desired)
-    }
-
-    fn layout(&mut self, _ctx: &mut LayoutCtx<'_>, _node: NodeId, _size: Size) {}
-
-    fn paint(&self, ctx: &mut PaintCtx<'_>, node: NodeId, bounds: Rect) {
-        self.paints.set(self.paints.get() + 1);
-        ctx.push(DrawCmd::QuadSdf {
-            rect: bounds,
-            radii: Radii::uniform(8.0),
-            shape: ShapeKind::Squircle,
-            fill: [0.2, 0.5, 0.9, 1.0],
-            border_color: Color::TRANSPARENT.to_array(),
-            border_width: 0.0,
-            transform: ctx.node_transform(node),
-            clip: ctx.node_clip(node),
-            effect: ctx.node_effect(node),
-        });
-    }
-
-    fn is_repaint_boundary(&self) -> bool {
-        self.repaint_boundary
-    }
-}
 
 #[test]
 fn damage_ring_ages_alignment_disjoint_merge_and_bailout() {
@@ -137,70 +53,14 @@ fn damage_ring_ages_alignment_disjoint_merge_and_bailout() {
 }
 
 #[test]
-fn relayout_boundary_stops_root_cascade() {
-    let root_measures = Rc::new(Cell::new(0));
-    let panel_measures = Rc::new(Cell::new(0));
-    let leaf_measures = Rc::new(Cell::new(0));
-    let root_paints = Rc::new(Cell::new(0));
-    let panel_paints = Rc::new(Cell::new(0));
-    let leaf_paints = Rc::new(Cell::new(0));
-
-    let mut tree = SceneTree::new();
-    let root = tree.add_root(Box::new(FixedContainer {
-        child_origin: Point::new(16.0, 24.0),
-        child_constraints: Constraints::tight(Size::new(240.0, 320.0)),
-        measures: root_measures.clone(),
-        paints: root_paints.clone(),
-        repaint_boundary: true,
-    }));
-    let panel = tree.add_child(
-        root,
-        Box::new(FixedContainer {
-            child_origin: Point::new(8.0, 8.0),
-            child_constraints: Constraints::loose(Size::new(224.0, 304.0)),
-            measures: panel_measures.clone(),
-            paints: panel_paints.clone(),
-            repaint_boundary: true,
-        }),
-    );
-    let leaf = tree.add_child(
-        panel,
-        Box::new(LeafWidget {
-            desired: Size::new(100.0, 40.0),
-            measures: leaf_measures.clone(),
-            paints: leaf_paints.clone(),
-            repaint_boundary: false,
-        }),
-    );
-
-    let root_constraints = Constraints::tight(Size::new(1280.0, 800.0));
-    tree.flush_layout(root_constraints);
-    let (dl, dirty) = tree.flush_paint(Size::new(1280.0, 800.0), 1.0);
-    assert_eq!(dl.commands.len(), 3);
-    assert!(!dirty.is_empty());
-    assert_eq!(root_measures.get(), 1);
-    assert_eq!(panel_measures.get(), 1);
-    assert_eq!(leaf_measures.get(), 1);
-    assert!(tree.is_relayout_boundary(panel));
-    assert!(!tree.is_relayout_boundary(leaf));
-    assert_eq!(tree.world_rect(leaf), Rect::new(24.0, 32.0, 100.0, 40.0));
-
-    tree.mark_needs_layout(leaf);
-    tree.flush_layout(root_constraints);
-    assert_eq!(root_measures.get(), 1);
-    assert_eq!(panel_measures.get(), 2);
-    assert_eq!(leaf_measures.get(), 2);
-}
-
-#[test]
 fn property_trees_update_without_rebuilding_display_list() {
     let mut transforms = TransformTree::new();
-    let panel_tx = transforms.push(Some(TransformId(0)), [100.0, 50.0], [1.0, 1.0]);
+    let panel_tx = transforms.push(Some(TransformId::ROOT), [100.0, 50.0], [1.0, 1.0]);
     let content_tx = transforms.push(Some(panel_tx), [0.0, 0.0], [1.0, 1.0]);
     transforms.resolve();
 
     let mut effects = EffectTree::new();
-    let group_fx = effects.push(Some(EffectId(0)), 0.8);
+    let group_fx = effects.push(Some(EffectId::ROOT), 0.8);
     let child_fx = effects.push(Some(group_fx), 0.5);
     effects.resolve();
     assert!((effects.effective_opacity(child_fx) - 0.4).abs() < 1e-6);
@@ -276,7 +136,9 @@ fn synced_scroll_offset_reconciles_without_snapback() {
 
 #[test]
 fn optimistic_contact_holds_until_release_seq_acked() {
-    let mut contact = OptimisticContact::begin(NodeId(7), 1, [12.0, 34.0], 0.25);
+    let mut hits = HitRegionBuilder::new();
+    let widget_id = hits.push(Rect::new(0.0, 0.0, 80.0, 30.0), true, None);
+    let mut contact = OptimisticContact::begin(widget_id, 1, [12.0, 34.0], 0.25);
     contact.update(0.75);
     assert!(!contact.reconcile(0));
     assert!(!contact.reconcile(100));
@@ -290,36 +152,96 @@ fn optimistic_contact_holds_until_release_seq_acked() {
 
 #[test]
 fn hit_test_regions_returns_topmost_and_canvas_blocking() {
-    let regions = HitTestRegions::from_vec(vec![
-        HitRegion {
-            id: NodeId(1),
-            rect: Rect::new(0.0, 0.0, 300.0, 400.0),
-            blocks_canvas: true,
-            scroll_id: Some(ScrollId(0)),
-        },
-        HitRegion {
-            id: NodeId(2),
-            rect: Rect::new(20.0, 20.0, 100.0, 40.0),
-            blocks_canvas: true,
-            scroll_id: None,
-        },
-        HitRegion {
-            id: NodeId(3),
-            rect: Rect::new(500.0, 500.0, 80.0, 80.0),
-            blocks_canvas: false,
-            scroll_id: None,
-        },
-    ]);
+    let mut scrolls = ScrollTree::new();
+    let scroll_id = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(300.0, 800.0),
+        viewport_size: Size::new(300.0, 400.0),
+        transform: TransformId::ROOT,
+    });
+    let mut builder = HitRegionBuilder::new();
+    let id1 = builder.push(Rect::new(0.0, 0.0, 300.0, 400.0), true, Some(scroll_id));
+    let id2 = builder.push(Rect::new(20.0, 20.0, 100.0, 40.0), true, None);
+    let id3 = builder.push(Rect::new(500.0, 500.0, 80.0, 80.0), false, None);
+    assert_eq!(builder.index_of(id1), Some(0));
+    assert_eq!(builder.index_of(id2), Some(1));
+    assert_eq!(builder.index_of(id3), Some(2));
+    assert_eq!(builder.index_of(NodeId::ROOT), None);
+    let regions = builder.build();
 
-    assert_eq!(regions.hit_test([50.0, 30.0]).map(|r| r.id), Some(NodeId(2)));
-    assert_eq!(
-        regions.hit_test([250.0, 300.0]).map(|r| r.id),
-        Some(NodeId(1))
-    );
+    assert_eq!(regions.hit_test([50.0, 30.0]).map(|r| r.id), Some(id2));
+    assert_eq!(regions.hit_test([250.0, 300.0]).map(|r| r.id), Some(id1));
     assert_eq!(regions.hit_test([400.0, 400.0]), None);
     assert!(regions.blocks_canvas([50.0, 30.0]));
     assert!(!regions.blocks_canvas([400.0, 400.0]));
     assert!(!regions.blocks_canvas([520.0, 520.0]));
+}
+
+#[test]
+fn tree_issued_ids_roots_splicing_and_custom_node_allocation() {
+    let mut transforms = TransformTree::new();
+    let child_tx = transforms.push(Some(TransformId::ROOT), [10.0, 20.0], [1.0, 1.0]);
+    assert_ne!(child_tx, TransformId::ROOT);
+    transforms.set_node(child_tx, Some(TransformId::ROOT), [30.0, 40.0], [2.0, 2.0]);
+    transforms.resolve();
+    assert_eq!(transforms.world_offset(child_tx), [30.0, 40.0]);
+    assert_eq!(transforms.world_scale(child_tx), [2.0, 2.0]);
+
+    let mut effects = EffectTree::new();
+    let child_fx = effects.push(Some(EffectId::ROOT), 0.5);
+    assert_ne!(child_fx, EffectId::ROOT);
+
+    let mut sub_clips = ClipTree::new();
+    let c0 = sub_clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        radii: Radii::ZERO,
+        transform: TransformId::ROOT,
+    });
+    let c1 = sub_clips.push(ClipNode {
+        parent: Some(c0),
+        rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+        radii: Radii::ZERO,
+        transform: TransformId::ROOT,
+    });
+    let mut dst_clips = ClipTree::new();
+    let base_clip = dst_clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        radii: Radii::ZERO,
+        transform: TransformId::ROOT,
+    });
+    let clip_offset = dst_clips.splice(sub_clips.nodes());
+    assert!(!clip_offset.is_zero());
+    let rebased_c0 = clip_offset.rebase(c0);
+    let rebased_c1 = clip_offset.rebase(c1);
+    assert_ne!(rebased_c0, base_clip);
+    assert_eq!(dst_clips.get(rebased_c1).unwrap().parent, Some(rebased_c0));
+    assert_eq!(dst_clips.ids().collect::<Vec<_>>(), vec![base_clip, rebased_c0, rebased_c1]);
+
+    let mut sub_scrolls = ScrollTree::new();
+    let s0 = sub_scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(100.0, 400.0),
+        viewport_size: Size::new(100.0, 100.0),
+        transform: child_tx,
+    });
+    let mut dst_scrolls = ScrollTree::new();
+    let base_scroll = dst_scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(100.0, 200.0),
+        viewport_size: Size::new(100.0, 100.0),
+        transform: TransformId::ROOT,
+    });
+    let scroll_offset = dst_scrolls.splice(sub_scrolls.nodes());
+    assert!(!scroll_offset.is_zero());
+    let rebased_s0 = scroll_offset.rebase(s0);
+    assert_ne!(rebased_s0, base_scroll);
+    assert_eq!(dst_scrolls.get(rebased_s0).unwrap().transform, child_tx);
+
+    let a = CustomNodeId::allocate();
+    let b = CustomNodeId::allocate();
+    assert_ne!(a, b);
 }
 
 #[test]

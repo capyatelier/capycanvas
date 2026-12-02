@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use layer_ui::{Bounds, CommandState, Panel, TabHit, UiSnapshot};
-use ctk_scene::{Rect, ScrollId};
+use layer_ui::{Bounds, CommandState, TabHit, UiSnapshot};
+use ctk::{ResolvedColors, WindowChromeState};
+use ctk_scene::{Rect, ScrollOffset};
 pub use ctk::rect_bits;
 
 use crate::inventory::{PanelInventory, WorkspaceInventory};
@@ -12,17 +13,6 @@ use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::PanelDeps;
 use crate::property_nodes::ScenePropertyNodes;
 use crate::theme::UiTheme;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SubtreeKey {
-    Header,
-    Bridges,
-    CollapsedColumn(u32),
-    Group(u32),
-    Drawer(u32),
-    Bubble(u32),
-    DropHint,
-}
 
 #[derive(Clone, Debug)]
 pub struct StateGenerations {
@@ -298,139 +288,145 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
             .any(|(a, b)| a.id != b.id || a.selected != b.selected)
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct CapySubtreeData {
-    pub panel_output: PanelRenderOutput,
-    pub group_tabs: Option<(Vec<TabHit>, Bounds)>,
-    pub inventory: Option<PanelInventory>,
+pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey>;
+pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GlassSurfaceId {
+    HeaderBar(u32),
+    Group(u32),
+    CollapsedColumn(u32),
+    Drawer(u32),
+    Bubble(u32),
 }
 
-pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey, CapySubtreeData>;
-pub type SubtreeCache<K> = ctk::SubtreeCache<K, HitTarget, ComponentKey, CapySubtreeData>;
-pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey, CapySubtreeData>;
+pub type GlassOwnership = ctk::GlassOwnership<GlassSurfaceId>;
 
 pub fn bounds_bits(b: Bounds) -> [u32; 4] {
     [b.x.to_bits(), b.y.to_bits(), b.width.to_bits(), b.height.to_bits()]
 }
 
-pub struct SubtreeSpliceTarget<'a> {
-    pub scene: ctk::SubtreeSpliceTarget<'a, HitTarget, ComponentKey>,
-    pub panel_output: &'a mut PanelRenderOutput,
-    pub property_nodes: &'a mut ScenePropertyNodes,
-    pub group_tabs: &'a mut HashMap<u32, (Vec<TabHit>, Bounds)>,
-    pub inventory: Option<&'a mut WorkspaceInventory>,
+pub(crate) fn colors_fingerprint(c: &ResolvedColors) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.dark.hash(&mut h);
+    for rgba in [
+        c.panel_glass,
+        c.strip_glass,
+        c.source_glass,
+        c.chip_glass,
+        c.switcher_glass,
+        c.selection_glass,
+        c.header_selection_glass,
+        c.document_tab_glass,
+        c.text,
+        c.secondary_text,
+        c.accent,
+        c.accent_fg,
+        c.dialog_scrim,
+        c.destructive,
+        c.destructive_fill,
+        c.error,
+        c.control_fill,
+        c.control_hover,
+        c.border,
+        c.divider_line,
+        c.shadow,
+        c.expanded_shadow,
+        c.drop_hint_body,
+        c.drop_hint_border,
+    ] {
+        rgba.map(f32::to_bits).hash(&mut h);
+    }
+    h.finish()
 }
 
-impl<'a> Deref for SubtreeSpliceTarget<'a> {
-    type Target = ctk::SubtreeSpliceTarget<'a, HitTarget, ComponentKey>;
+pub(crate) fn hash_chrome(chrome: WindowChromeState, h: &mut impl Hasher) {
+    chrome.maximized.hash(h);
+    chrome.fullscreen.hash(h);
+    chrome.outer_corner_radius.to_bits().hash(h);
+    chrome.capabilities.window_menu.hash(h);
+    chrome.capabilities.maximize.hash(h);
+    chrome.capabilities.minimize.hash(h);
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.scene
+pub fn rebase_panel_output(
+    src: &PanelRenderOutput,
+    translation: [f32; 2],
+    scroll_offset: ScrollOffset,
+    dst: &mut PanelRenderOutput,
+    property_nodes: &mut ScenePropertyNodes,
+) {
+    for (&key, binding) in &src.scroll_bindings {
+        let mut rebased = *binding;
+        rebased.scroll_id = scroll_offset.rebase(binding.scroll_id);
+        rebased.viewport_rect = binding.viewport_rect.translate(translation[0], translation[1]);
+        dst.scroll_bindings.insert(key, rebased);
+        property_nodes.scrolls.insert(key, rebased);
+    }
+
+    for ((panel, id), binding) in &src.slider_bindings {
+        let mut rebased = *binding;
+        rebased.track = binding.track.translate(translation[0], translation[1]);
+        dst.slider_bindings.insert((*panel, id.clone()), rebased);
+        property_nodes
+            .panel_sliders
+            .insert((*panel, id.clone()), rebased);
+        property_nodes.sliders.insert(id.clone(), rebased);
+    }
+
+    for (&layer_id, &tx) in &src.layer_row_transforms {
+        dst.layer_row_transforms.insert(layer_id, tx);
+        property_nodes.layer_rows.insert(layer_id, tx);
+    }
+
+    dst.requested_thumbnails
+        .extend_from_slice(&src.requested_thumbnails);
+
+    for ov in &src.navigator_overviews {
+        let mut moved = *ov;
+        moved.overview_rect = ov.overview_rect.translate(translation[0], translation[1]);
+        moved.clip_rect = ov.clip_rect.translate(translation[0], translation[1]);
+        dst.navigator_overviews.push(moved);
+    }
+
+    if let Some(rename_rect) = src.inline_rename_rect {
+        dst.inline_rename_rect = Some(rename_rect.translate(translation[0], translation[1]));
     }
 }
 
-impl DerefMut for SubtreeSpliceTarget<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.scene
+pub fn rebase_group_metadata(
+    group_id: u32,
+    tabs: Option<&(Vec<TabHit>, Bounds)>,
+    panel_inv: Option<&PanelInventory>,
+    translation: [f32; 2],
+    group_tabs: &mut HashMap<u32, (Vec<TabHit>, Bounds)>,
+    inventory: Option<&mut WorkspaceInventory>,
+) {
+    if let Some((tabs, clip_bounds)) = tabs {
+        let moved_tabs: Vec<TabHit> = tabs
+            .iter()
+            .map(|t| TabHit {
+                group: t.group,
+                index: t.index,
+                bounds: Bounds {
+                    x: t.bounds.x + translation[0],
+                    y: t.bounds.y + translation[1],
+                    width: t.bounds.width,
+                    height: t.bounds.height,
+                },
+            })
+            .collect();
+        let moved_clip = Bounds {
+            x: clip_bounds.x + translation[0],
+            y: clip_bounds.y + translation[1],
+            width: clip_bounds.width,
+            height: clip_bounds.height,
+        };
+        group_tabs.insert(group_id, (moved_tabs, moved_clip));
     }
-}
 
-impl SubtreeSpliceTarget<'_> {
-    pub fn splice_subtree(
-        &mut self,
-        subtree: &RetainedSubtree,
-        live_translation: [f32; 2],
-        group_id_for_tabs: Option<u32>,
-        fallback_panel: Option<Panel>,
-    ) {
-        let offsets = subtree.splice_into(
-            live_translation,
-            &mut self.scene,
-            HitTarget::translated_and_rebased,
-            |target| target.default_owner(fallback_panel),
-        );
-        let scroll_base = offsets.scroll_base;
-        let extra = &subtree.extra;
-
-        for (&key, binding) in &extra.panel_output.scroll_bindings {
-            let mut rebased = *binding;
-            rebased.scroll_id = ScrollId(binding.scroll_id.0 + scroll_base);
-            rebased.viewport_rect = binding
-                .viewport_rect
-                .translate(live_translation[0], live_translation[1]);
-            self.panel_output.scroll_bindings.insert(key, rebased);
-            self.property_nodes.scrolls.insert(key, rebased);
-        }
-
-        for ((panel, id), binding) in &extra.panel_output.slider_bindings {
-            let mut rebased = *binding;
-            rebased.track = binding
-                .track
-                .translate(live_translation[0], live_translation[1]);
-            self.panel_output
-                .slider_bindings
-                .insert((*panel, id.clone()), rebased);
-            self.property_nodes
-                .panel_sliders
-                .insert((*panel, id.clone()), rebased);
-            self.property_nodes.sliders.insert(id.clone(), rebased);
-        }
-
-        for (&layer_id, &tx) in &extra.panel_output.layer_row_transforms {
-            self.panel_output
-                .layer_row_transforms
-                .insert(layer_id, tx);
-            self.property_nodes.layer_rows.insert(layer_id, tx);
-        }
-
-        self.panel_output
-            .requested_thumbnails
-            .extend_from_slice(&extra.panel_output.requested_thumbnails);
-
-        for ov in &extra.panel_output.navigator_overviews {
-            let mut moved = *ov;
-            moved.overview_rect = ov
-                .overview_rect
-                .translate(live_translation[0], live_translation[1]);
-            moved.clip_rect = ov
-                .clip_rect
-                .translate(live_translation[0], live_translation[1]);
-            self.panel_output.navigator_overviews.push(moved);
-        }
-
-        if let Some(rename_rect) = extra.panel_output.inline_rename_rect {
-            self.panel_output.inline_rename_rect =
-                Some(rename_rect.translate(live_translation[0], live_translation[1]));
-        }
-
-        if let (Some(gid), Some((tabs, clip_bounds))) = (group_id_for_tabs, &extra.group_tabs) {
-            let moved_tabs: Vec<TabHit> = tabs
-                .iter()
-                .map(|t| TabHit {
-                    group: t.group,
-                    index: t.index,
-                    bounds: Bounds {
-                        x: t.bounds.x + live_translation[0],
-                        y: t.bounds.y + live_translation[1],
-                        width: t.bounds.width,
-                        height: t.bounds.height,
-                    },
-                })
-                .collect();
-            let moved_clip = Bounds {
-                x: clip_bounds.x + live_translation[0],
-                y: clip_bounds.y + live_translation[1],
-                width: clip_bounds.width,
-                height: clip_bounds.height,
-            };
-            self.group_tabs.insert(gid, (moved_tabs, moved_clip));
-        }
-
-        if let (Some(ws_inv), Some(panel_inv)) =
-            (self.inventory.as_deref_mut(), extra.inventory.as_ref())
-        {
-            ws_inv.insert(panel_inv.translated(live_translation[0], live_translation[1]));
-        }
+    if let (Some(ws_inv), Some(panel_inv)) = (inventory, panel_inv) {
+        ws_inv.insert(panel_inv.translated(translation[0], translation[1]));
     }
 }
 
@@ -457,8 +453,8 @@ pub struct SurfaceDamageKey {
 pub struct SubtreeDamageTracker {
     prev_surface_key: Option<SurfaceDamageKey>,
     prev_zen_opacity_bits: Option<u32>,
-    prev_records: HashMap<SubtreeKey, SubtreeFrameRecord>,
-    curr_records: HashMap<SubtreeKey, SubtreeFrameRecord>,
+    prev_records: HashMap<ComponentKey, SubtreeFrameRecord>,
+    curr_records: HashMap<ComponentKey, SubtreeFrameRecord>,
     next_z_index: usize,
 }
 
@@ -474,11 +470,14 @@ impl SubtreeDamageTracker {
 
     pub fn record_subtree(
         &mut self,
-        key: SubtreeKey,
+        key: ComponentKey,
         subtree: &RetainedSubtree,
         translation: [f32; 2],
         theme: &UiTheme,
     ) {
+        if subtree.base_rect.is_empty() && subtree.content_damage_base.is_empty() {
+            return;
+        }
         let z_index = self.next_z_index;
         self.next_z_index += 1;
         let world_bounds = subtree

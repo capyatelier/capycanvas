@@ -83,11 +83,11 @@ const CSD_RESIZE_CORNER: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ToplevelStateFlags {
-    pub maximized: bool,
-    pub fullscreen: bool,
-    pub tiled: TiledEdges,
-    pub activated: bool,
-    pub resizing: bool,
+    maximized: bool,
+    fullscreen: bool,
+    tiled: TiledEdges,
+    activated: bool,
+    resizing: bool,
 }
 
 pub(crate) fn parse_toplevel_states(states: &[u8]) -> ToplevelStateFlags {
@@ -255,15 +255,15 @@ pub(crate) fn resolve_chrome_cursor_update(
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct FeedbackTag {
-    pub seq: u64,
-    pub popup_slot: Option<PopupSlot>,
+struct FeedbackTag {
+    seq: u64,
+    popup_slot: Option<PopupSlot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PopupTag {
-    pub slot: PopupSlot,
-    pub generation: u64,
+struct PopupTag {
+    slot: PopupSlot,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -633,40 +633,39 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
     }
 }
 
-pub struct ShellState {
-    pub shared: Arc<RuntimeCore>,
-    pub comp_tx: CompSender,
-    pub ui_tx: ShellUiSender,
-    pub router: InputRouter,
-    pub content_sink: Option<Arc<dyn ContentEventSink>>,
-    pub qh: QueueHandle<ShellState>,
-    pub wm_base: XdgWmBase,
-    pub surface: WlSurface,
-    pub xdg_surface: XdgSurface,
-    pub xdg_toplevel: XdgToplevel,
-    pub menu_surface: WlSurface,
-    pub tooltip_surface: WlSurface,
-    pub menu_viewport: Option<WpViewport>,
-    pub tooltip_viewport: Option<WpViewport>,
+struct ShellState {
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+    router: InputRouter,
+    content_sink: Option<Arc<dyn ContentEventSink>>,
+    qh: QueueHandle<ShellState>,
+    wm_base: XdgWmBase,
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    xdg_toplevel: XdgToplevel,
+    menu_surface: WlSurface,
+    tooltip_surface: WlSurface,
+    menu_viewport: Option<WpViewport>,
+    tooltip_viewport: Option<WpViewport>,
     active_menu: Option<ActiveWaylandPopup>,
     active_tooltip: Option<ActiveWaylandPopup>,
-    pub seat: Option<WlSeat>,
-    pub pointer: Option<WlPointer>,
-    pub touch: Option<WlTouch>,
-    pub keyboard: Option<WlKeyboard>,
-    pub pinch: Option<ZwpPointerGesturePinchV1>,
-    pub tablet_manager: Option<ZwpTabletManagerV2>,
-    pub tablet_seat: Option<ZwpTabletSeatV2>,
-    pub pointer_gestures: Option<ZwpPointerGesturesV1>,
-    pub text_input_manager: Option<ZwpTextInputManagerV3>,
-    pub text_input: Option<ZwpTextInputV3>,
-    pub cursor_shape_manager: Option<WpCursorShapeManagerV1>,
-    pub cursor_shape_device: Option<WpCursorShapeDeviceV1>,
-    pub fractional_scale: Option<WpFractionalScaleV1>,
-    pub presentation: Option<WpPresentation>,
-    pub presentation_monotonic: bool,
-    pub viewport: Option<WpViewport>,
-    pub tablet: TabletRegistry,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    touch: Option<WlTouch>,
+    keyboard: Option<WlKeyboard>,
+    pinch: Option<ZwpPointerGesturePinchV1>,
+    tablet_manager: Option<ZwpTabletManagerV2>,
+    tablet_seat: Option<ZwpTabletSeatV2>,
+    pointer_gestures: Option<ZwpPointerGesturesV1>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    text_input: Option<ZwpTextInputV3>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    presentation_monotonic: bool,
+    viewport: Option<WpViewport>,
+    tablet: TabletRegistry,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
     ime_entered: bool,
@@ -676,24 +675,24 @@ pub struct ShellState {
     serials: InputSerials,
     pointer_enter_serial: Option<u32>,
     current_cursor_shape: Option<CursorShape>,
-    pub logical_size: [u32; 2],
-    pub floating_logical_size: [u32; 2],
-    pub configure_bounds: Option<[u32; 2]>,
-    pub pending_size: Option<[u32; 2]>,
-    pub pending_maximized: bool,
-    pub pending_fullscreen: bool,
-    pub pending_tiled: TiledEdges,
-    pub pending_capabilities: WindowCapabilities,
-    pub pending_activated: bool,
-    pub pending_resizing: bool,
-    pub scale: f64,
-    pub has_fractional_scale: bool,
-    pub refresh_hz: f64,
-    pub output_extent: Option<[u32; 2]>,
-    pub output_width_mm: i32,
-    pub running: bool,
+    logical_size: [u32; 2],
+    floating_logical_size: [u32; 2],
+    configure_bounds: Option<[u32; 2]>,
+    pending_size: Option<[u32; 2]>,
+    pending_maximized: bool,
+    pending_fullscreen: bool,
+    pending_tiled: TiledEdges,
+    pending_capabilities: WindowCapabilities,
+    pending_activated: bool,
+    pending_resizing: bool,
+    scale: f64,
+    has_fractional_scale: bool,
+    refresh_hz: f64,
+    output_extent: Option<[u32; 2]>,
+    output_width_mm: i32,
+    running: bool,
     pending_close_request: bool,
-    pub loop_signal: LoopSignal,
+    loop_signal: LoopSignal,
 }
 
 impl ShellState {
@@ -1090,7 +1089,7 @@ impl ShellState {
     }
 }
 
-pub fn spawn_shell_thread(
+fn spawn_shell_thread(
     config: ShellLaunchConfig,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -1222,7 +1221,7 @@ fn run_shell(
         surface: surface.clone(),
         xdg_surface: xdg_surface.clone(),
         viewport: viewport.clone(),
-        presentation: presentation.clone(),
+        presentation,
         menu_surface: menu_surface.clone(),
         menu_viewport: menu_viewport.clone(),
         tooltip_surface: tooltip_surface.clone(),
@@ -1261,7 +1260,6 @@ fn run_shell(
         cursor_shape_manager,
         cursor_shape_device: None,
         fractional_scale,
-        presentation,
         presentation_monotonic: false,
         viewport,
         tablet: TabletRegistry::default(),

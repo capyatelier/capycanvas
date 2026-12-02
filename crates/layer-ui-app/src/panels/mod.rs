@@ -20,15 +20,16 @@ use layer_core::color::hdr::SdrRendition;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    ContactPhase, DockLayout, EffectAction, GroupPlacement, HeaderItemBounds, NumericControl,
-    NumericOperation, Panel, PanelBodyMeasurement, PanelMeasurementBatch, PanelMeasurementReport,
-    PanelMetricContext, PanelScrollMeasurement, UiAction, UiSnapshot,
+    ApplicationMenu, CloseDecision, ContactPhase, DockLayout, EffectAction, GroupPlacement,
+    HeaderItemBounds, NumericControl, NumericOperation, Panel, PanelBodyMeasurement,
+    PanelMeasurementBatch, PanelMeasurementReport, PanelMetricContext, PanelScrollMeasurement,
+    UiAction, UiSnapshot,
 };
 use ctk_scene::Rect;
 use ctk::{
     EventResponse, ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, PointerEvent,
-    PointerPhase, ScrollBinding, ScrollHitOffset, ScrollKey, ScrollView, SliderGroup, SliderHit,
-    SliderId,
+    PointerPhase, ScrollBinding, ScrollHitOffset, ScrollAreaKey, ScrollView, SliderGroup, SliderHit,
+    SliderId, WindowCommand,
 };
 
 use crate::header::resolve_header_geometry;
@@ -46,6 +47,11 @@ pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 pub enum AppMsg {
     Ui(UiAction),
     Proof(ProofAction),
+    Window(WindowCommand),
+    SelectDrawingTab(String),
+    CloseConfirm(u32, CloseDecision),
+    WorkspaceCloseRecovery(bool),
+    OpenMenu(ApplicationMenu, Rect),
 }
 
 pub enum PanelHostEvent<'a> {
@@ -130,7 +136,7 @@ pub trait PanelView: Send {
     fn panel(&self) -> Panel;
     fn deps(&self) -> PanelDeps;
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>);
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect);
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
 
     fn scroll_view(&self) -> Option<&ScrollView<AppMsg>> {
         None
@@ -182,7 +188,7 @@ pub trait PanelView: Send {
     }
 
     fn paint_group_body(
-        &mut self,
+        &self,
         _layout: &DockLayout,
         _group: &GroupPlacement,
         body: Rect,
@@ -331,47 +337,58 @@ impl PanelRegistry {
         self.panels.get(&panel).map(Box::as_ref)
     }
 
-    pub fn get_mut(&mut self, panel: Panel) -> &mut dyn PanelView {
+    pub fn ensure_panel(&mut self, panel: Panel) {
         if !self.panels.contains_key(&panel) {
             self.panels
                 .insert(panel, Box::new(toolbar::ToolbarPanel::new(panel)));
         }
+    }
+
+    pub fn get_mut(&mut self, panel: Panel) -> &mut dyn PanelView {
+        self.ensure_panel(panel);
         self.panels.get_mut(&panel).unwrap().as_mut()
     }
 
-    pub fn prepare_paint_ctx(&mut self, panel: Panel, ctx: &mut PanelContentContext<'_>) {
-        let view = self.get_mut(panel);
-        ctx.panel_scroll_offset = view.scroll_view().map_or(0.0, ScrollView::offset_y);
-        if let Some(sg) = view.slider_group() {
-            ctx.load_sliders(sg.controller());
+    pub fn prepare_paint_ctx(&self, panel: Panel, ctx: &mut PanelContentContext<'_>) {
+        if let Some(view) = self.get(panel) {
+            ctx.panel_scroll_offset = view.scroll_view().map_or(0.0, ScrollView::offset_y);
+            if let Some(sg) = view.slider_group() {
+                ctx.load_sliders(sg.controller());
+            } else {
+                ctx.slider_overrides.clear();
+            }
+            if let Some(sdr) = view.optimistic_sdr() {
+                ctx.optimistic_sdr = Some(sdr);
+            }
         } else {
+            ctx.panel_scroll_offset = 0.0;
             ctx.slider_overrides.clear();
-        }
-        if let Some(sdr) = view.optimistic_sdr() {
-            ctx.optimistic_sdr = Some(sdr);
         }
     }
 
     pub fn paint_panel(
-        &mut self,
+        &self,
         panel: Panel,
         ctx: &mut PanelContentContext<'_>,
         body: Rect,
     ) {
         self.prepare_paint_ctx(panel, ctx);
-        self.get_mut(panel).paint(ctx, body);
+        if let Some(view) = self.get(panel) {
+            view.paint(ctx, body);
+        }
     }
 
     pub fn paint_group_body(
-        &mut self,
+        &self,
         layout: &DockLayout,
         group: &GroupPlacement,
         body: Rect,
         ctx: &mut PanelContentContext<'_>,
     ) {
         self.prepare_paint_ctx(group.active, ctx);
-        self.get_mut(group.active)
-            .paint_group_body(layout, group, body, ctx);
+        if let Some(view) = self.get(group.active) {
+            view.paint_group_body(layout, group, body, ctx);
+        }
     }
 
     pub fn deps(&self, panel: Panel) -> PanelDeps {
@@ -389,14 +406,14 @@ impl PanelRegistry {
             .any(|p| p.has_active_interaction())
     }
 
-    pub fn scroll_offset(&self, key: ScrollKey) -> f32 {
+    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 {
         self.panels
             .values()
             .find_map(|p| p.scroll_view().filter(|sv| sv.key() == key))
             .map_or(0.0, ScrollView::offset_y)
     }
 
-    pub fn built_scroll_offset(&self, key: ScrollKey) -> f32 {
+    pub fn built_scroll_offset(&self, key: ScrollAreaKey) -> f32 {
         self.panels
             .values()
             .find_map(|p| p.scroll_view().filter(|sv| sv.key() == key))
@@ -409,7 +426,7 @@ impl PanelRegistry {
             .find_map(|p| p.active_direct_gesture())
     }
 
-    pub fn sync_scroll_offset(&mut self, key: ScrollKey, offset_y: f32, max_y: Option<f32>) -> bool {
+    pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
         let mut changed = false;
         for panel in self.panels.values_mut() {
             if let Some(sv) = panel.scroll_view_mut().filter(|sv| sv.key() == key) {
@@ -419,7 +436,7 @@ impl PanelRegistry {
         changed
     }
 
-    pub fn on_scroll_built(&mut self, key: ScrollKey, binding: ScrollBinding) {
+    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) {
         for panel in self.panels.values_mut() {
             if panel.scroll_view().is_some_and(|sv| sv.key() == key) {
                 panel.on_scroll_built(binding);

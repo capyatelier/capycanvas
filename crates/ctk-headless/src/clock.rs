@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const DEFAULT_INITIAL_TIME_NS: u64 = 1_000_000_000;
-pub const DEFAULT_REFRESH_HZ: f64 = 120.0;
+pub(crate) const DEFAULT_INITIAL_TIME_NS: u64 = 1_000_000_000;
+pub(crate) const DEFAULT_REFRESH_HZ: f64 = 120.0;
 
 pub struct SyntheticClock {
     now_ns: AtomicU64,
@@ -9,7 +9,7 @@ pub struct SyntheticClock {
 }
 
 impl SyntheticClock {
-    pub fn new(initial_ns: u64, refresh_hz: f64) -> Self {
+    pub(crate) fn new(initial_ns: u64, refresh_hz: f64) -> Self {
         let clamped_hz = if refresh_hz.is_finite() && refresh_hz >= 1.0 {
             refresh_hz
         } else {
@@ -30,7 +30,7 @@ impl SyntheticClock {
         self.period_ns.load(Ordering::Acquire)
     }
 
-    pub fn refresh_hz(&self) -> f64 {
+    pub(crate) fn refresh_hz(&self) -> f64 {
         1_000_000_000.0 / self.period_ns().max(1) as f64
     }
 
@@ -41,19 +41,13 @@ impl SyntheticClock {
         }
     }
 
-    pub fn set_ns(&self, ns: u64) -> u64 {
-        let clamped = ns.max(1);
-        self.now_ns.store(clamped, Ordering::Release);
-        clamped
-    }
-
     pub fn advance_ns(&self, delta_ns: u64) -> u64 {
         self.now_ns
             .fetch_add(delta_ns, Ordering::AcqRel)
             .saturating_add(delta_ns)
     }
 
-    pub fn advance_to(&self, target_ns: u64) -> u64 {
+    pub(crate) fn advance_to(&self, target_ns: u64) -> u64 {
         let clamped = target_ns.max(1);
         self.now_ns
             .fetch_max(clamped, Ordering::AcqRel)

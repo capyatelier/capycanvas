@@ -63,12 +63,10 @@ pub struct InlineEditorGeometry {
     pub selection_rects: Vec<Rect>,
     pub caret_rect: Option<Rect>,
     pub preedit_underline: Option<Rect>,
-    pub is_composing: bool,
 }
 
 pub struct InlineTextEditor {
     pub layer_id: u64,
-    pub original: String,
     pub box_rect: Rect,
     scale: f32,
     editor: PlainEditor<[f32; 4]>,
@@ -98,7 +96,6 @@ impl InlineTextEditor {
         }
         Self {
             layer_id,
-            original: initial_text.to_owned(),
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
             scale,
             editor,
@@ -120,21 +117,12 @@ impl InlineTextEditor {
             .refresh_layout();
     }
 
-    pub fn is_composing(&self) -> bool {
-        self.editor.is_composing()
-    }
-
     pub fn display_text(&self) -> String {
         self.editor.raw_text().to_owned()
     }
 
     pub fn committed_text(&self) -> String {
         self.editor.text().to_string()
-    }
-
-    pub fn preedit_text(&self) -> Option<&str> {
-        let range = self.editor.raw_compose().as_ref()?;
-        self.editor.raw_text().get(range.clone())
     }
 
     pub fn handle_key(&mut self, key: &KeyPress) -> InlineEditResult {
@@ -228,6 +216,9 @@ impl InlineTextEditor {
                 }
             }
         }
+        self.editor
+            .driver(&mut self.font_cx, &mut self.layout_cx)
+            .refresh_layout();
         InlineEditResult::Continue
     }
 
@@ -300,10 +291,7 @@ impl InlineTextEditor {
         }
     }
 
-    pub fn paint_geometry(&mut self) -> InlineEditorGeometry {
-        self.editor
-            .driver(&mut self.font_cx, &mut self.layout_cx)
-            .refresh_layout();
+    pub fn paint_geometry(&self) -> InlineEditorGeometry {
         let inv_scale = 1.0 / self.scale.max(0.5);
         let max_w = (self.box_rect.width - 8.0).max(4.0);
         let box_h = self.box_rect.height.max(14.0);
@@ -336,7 +324,6 @@ impl InlineTextEditor {
             selection_rects,
             caret_rect,
             preedit_underline,
-            is_composing: self.editor.is_composing(),
         }
     }
 }

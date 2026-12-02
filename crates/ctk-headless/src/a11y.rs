@@ -87,7 +87,7 @@ pub struct HeadlessAccessibilityHandle {
 }
 
 impl HeadlessAccessibilityHandle {
-    pub fn bind(
+    pub(crate) fn bind(
         &self,
         initial: TreeUpdate,
         on_action: Box<dyn Fn(ActionRequest) + Send + Sync>,
@@ -110,14 +110,6 @@ impl HeadlessAccessibilityHandle {
         self.shared.lock().unwrap().materialized_tree()
     }
 
-    pub fn updates(&self) -> Vec<TreeUpdate> {
-        self.shared.lock().unwrap().updates.clone()
-    }
-
-    pub fn clear_updates(&self) {
-        self.shared.lock().unwrap().updates.clear();
-    }
-
     pub fn root_bounds(&self) -> Option<[f64; 2]> {
         self.shared.lock().unwrap().root_bounds
     }
@@ -137,20 +129,20 @@ impl HeadlessAccessibilityHandle {
     }
 }
 
-pub struct HeadlessAccessibility {
+pub(crate) struct HeadlessAccessibility {
     shared: Arc<Mutex<AccessibilityShared>>,
 }
 
 impl HeadlessAccessibility {
-    pub fn update_tree(&mut self, update: TreeUpdate) {
+    pub(crate) fn update_tree(&mut self, update: TreeUpdate) {
         self.shared.lock().unwrap().apply_update(update);
     }
 
-    pub fn set_root_bounds(&mut self, width: f64, height: f64) {
+    pub(crate) fn set_root_bounds(&mut self, width: f64, height: f64) {
         self.shared.lock().unwrap().root_bounds = Some([width, height]);
     }
 
-    pub fn set_focused(&mut self, focused: bool) {
+    pub(crate) fn set_focused(&mut self, focused: bool) {
         self.shared.lock().unwrap().focused = focused;
     }
 }

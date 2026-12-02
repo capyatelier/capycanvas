@@ -3,7 +3,9 @@ use ctk_scene::{Color, Rect};
 use ctk::{ScrollView, VIRTUAL_OVERSCAN_ROWS, visible_row_range};
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, paint_menu_button_row, scroll_keys};
+use crate::panel_ctx::{
+    MenuButtonRowProps, PaintTarget, PanelContentContext, paint_menu_button_row, scroll_keys,
+};
 use crate::panels::{AppMsg, PanelDeps, PanelMeasureContext, PanelView};
 
 pub struct AdjustmentsPanel {
@@ -48,7 +50,7 @@ impl PanelView for AdjustmentsPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_adjustments_panel(ctx, body);
     }
 }
@@ -73,17 +75,17 @@ pub fn paint_adjustments_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let hdr_h = theme.control_height;
     let dd_w = (inner_w - hdr_h - theme.gap_sm).max(40.0);
     let dd_r = Rect::new(body.x + pad, body.y + pad, dd_w, hdr_h);
+    let target = PaintTarget::static_in(ctx);
     paint_menu_button_row(
         ctx,
-        dd_r,
-        Some("layer-adjustments-symbolic"),
-        active_cat_label,
-        ctx.tx,
-        ctx.clip,
-        0.0,
-        None,
-        body,
-        None,
+        MenuButtonRowProps {
+            rect: dd_r,
+            icon: Some("layer-adjustments-symbolic"),
+            label: active_cat_label,
+            target,
+            viewport: body,
+            action: None,
+        },
     );
     let search_r = Rect::new(dd_r.max_x() + theme.gap_sm, body.y + pad, hdr_h, hdr_h);
     ctx.quad(search_r, theme.control_radius, ctx.colors.control_fill, ctx.tx, ctx.clip);

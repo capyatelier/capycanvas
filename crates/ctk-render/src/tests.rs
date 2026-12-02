@@ -4,10 +4,10 @@ use ctk_scene::{
     TransformId, TransformTree,
 };
 
+use crate::layer_cache::{LayerCache, bucket_size};
 use crate::{
     BackdropBinding, CompositorDriver, CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo,
-    CustomRenderNode, CustomStorageBuffer, LayerCache, PrewarmQueue, SurfaceColorSpace, UiRenderer,
-    bucket_size,
+    CustomRenderNode, CustomStorageBuffer, PrewarmQueue, SurfaceColorSpace, UiRenderer,
 };
 
 const CORNER_FIT: f32 = 0.54;
@@ -15,7 +15,7 @@ const TEST_SURFACE_RADIUS: f32 = 18.0;
 
 fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneTransaction {
     let mut transforms = TransformTree::new();
-    let moving_tx = transforms.push(Some(TransformId(0)), offset, [1.0, 1.0]);
+    let moving_tx = transforms.push(Some(TransformId::ROOT), offset, [1.0, 1.0]);
     transforms.resolve();
     let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
 
@@ -27,9 +27,9 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         color: [0.0, 0.0, 0.0, 0.24],
         offset: [0.0, 4.0],
         blur_radius: 10.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: left_panel,
@@ -38,18 +38,18 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         border_color: [1.0, 1.0, 1.0, 0.12],
         border_width: 1.0,
         mode: GlassMode::StillCanvasBlur,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::TextRun(TextRun::new(
         "Layers",
         Rect::new(40.0, 64.0, 180.0, 20.0),
         13.0,
         [0.95, 0.95, 0.97, 1.0],
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     )));
 
     let moving_panel = Rect::new(520.0, 120.0, 220.0, 260.0);
@@ -62,7 +62,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         blur_radius: 10.0,
         transform: moving_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::GlassPanel {
         rect: moving_panel,
@@ -73,7 +73,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         mode: GlassMode::MovingOwnsBlur,
         transform: moving_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::QuadSdf {
         rect: Rect::new(536.0, 176.0, 188.0, 32.0),
@@ -84,7 +84,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         border_width: 0.0,
         transform: moving_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     let dirty_rect = moving_panel.translate(offset[0], offset[1]).expand(32.0);
     SceneTransaction {
@@ -431,9 +431,9 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
                 fill,
                 border_color: Color::TRANSPARENT.to_array(),
                 border_width: 0.0,
-                transform: TransformId(0),
+                transform: TransformId::ROOT,
                 clip: None,
-                effect: EffectId(0),
+                effect: EffectId::ROOT,
             });
             let tx = SceneTransaction {
                 display_list: list,
@@ -534,9 +534,9 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
             Rect::new(16.0, 12.0 + i as f32 * 40.0, 608.0, 32.0),
             20.0,
             [1.0, 1.0, 1.0, 1.0],
-            TransformId(0),
+            TransformId::ROOT,
             None,
-            EffectId(0),
+            EffectId::ROOT,
         );
         let shaped = driver.renderer.glyph_atlas.shape_text_run(&run, 1.0);
         assert!(
@@ -706,9 +706,9 @@ fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
             color: [0.0, 0.0, 0.0, 0.16],
             offset: [0.0, 2.0],
             blur_radius: blur,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
     }
     let tx = SceneTransaction {
@@ -802,9 +802,9 @@ fn damage_render_area_does_not_stick_to_reused_view() {
             fill,
             border_color: Color::TRANSPARENT.to_array(),
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         SceneTransaction {
             display_list: list,
@@ -920,7 +920,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
 
     let build_panel_scene = |offset: [f32; 2], mode: ctk_scene::GlassMode, dirty: Vec<Rect>, full: bool| {
         let mut transforms = TransformTree::new();
-        let tx = transforms.push(Some(TransformId(0)), offset, [1.0, 1.0]);
+        let tx = transforms.push(Some(TransformId::ROOT), offset, [1.0, 1.0]);
         transforms.resolve();
         let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), 1.0);
         list.push(DrawCmd::GlassPanel {
@@ -932,7 +932,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
             mode,
             transform: tx,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         SceneTransaction {
             display_list: list,
@@ -1046,9 +1046,9 @@ fn text_clips_and_reflows_inside_narrowing_panel_rect() {
         Rect::new(10.0, 10.0, 260.0, 18.0),
         12.0,
         [1.0, 1.0, 1.0, 1.0],
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     )
     .with_max_lines(Some(1));
     let narrow = TextRun::new(
@@ -1056,9 +1056,9 @@ fn text_clips_and_reflows_inside_narrowing_panel_rect() {
         Rect::new(10.0, 10.0, 64.0, 18.0),
         12.0,
         [1.0, 1.0, 1.0, 1.0],
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     )
     .with_max_lines(Some(1));
 
@@ -1080,9 +1080,9 @@ fn text_clips_and_reflows_inside_narrowing_panel_rect() {
         Rect::new(10.0, 10.0, 96.0, 60.0),
         12.0,
         [1.0, 1.0, 1.0, 1.0],
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     )
     .with_max_lines(Some(3));
     let wrapped_glyphs = atlas.shape_text_run(&wrapped, 1.0).glyphs.clone();
@@ -1119,15 +1119,15 @@ fn punch_hole_clears_alpha_to_zero() {
         fill: [0.25, 0.28, 0.32, 0.95],
         border_color: [0.0; 4],
         border_width: 0.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::PunchHole {
         rect: Rect::new(64.0, 56.0, 160.0, 48.0),
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     let tx = SceneTransaction {
         display_list: list,
@@ -1182,9 +1182,9 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
             color: [0.0, 0.0, 0.0, alpha],
             offset,
             blur_radius: blur,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         let tx = SceneTransaction {
             display_list: list,
@@ -1242,7 +1242,8 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
     }
 }
 
-const TEST_CUSTOM_NODE: CustomNodeId = CustomNodeId(42);
+static TEST_CUSTOM_NODE: std::sync::LazyLock<CustomNodeId> =
+    std::sync::LazyLock::new(CustomNodeId::allocate);
 const TEST_CUSTOM_WGSL: &str = r#"
 struct TestCustomInst {
     bounds: vec4<f32>,
@@ -1438,24 +1439,24 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
         SurfaceColorSpace::Srgb,
         None,
     );
-    renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
+    renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
 
     let make_scene = |step: u64, rgb: [f32; 3], direct_rgb: [f32; 3]| {
         let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
         list.push(DrawCmd::Custom(CustomDraw {
-            node: TEST_CUSTOM_NODE,
+            node: *TEST_CUSTOM_NODE,
             rect: Rect::new(16.0, 16.0, 160.0, 160.0),
             cache_key: Some(step),
             cache_group: 0,
             params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             extra: None,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         }));
         list.push(DrawCmd::Custom(CustomDraw {
-            node: TEST_CUSTOM_NODE,
+            node: *TEST_CUSTOM_NODE,
             rect: Rect::new(192.0, 192.0, 48.0, 48.0),
             cache_key: None,
             cache_group: 1,
@@ -1474,9 +1475,9 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
                 0.0,
             ],
             extra: None,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         }));
         SceneTransaction {
             display_list: list,
@@ -1534,7 +1535,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
     );
     let node = TestColorNode::default();
     let bake_calls = node.bake_calls.clone();
-    renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(node));
+    renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(node));
     assert!(!renderer.pipelines_ready());
     renderer.prewarm_pipelines(&device).wait();
     assert!(renderer.pipelines_ready());
@@ -1561,15 +1562,15 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
     };
     let custom_cmd = |rect: Rect, key: u64, rgb: [f32; 3]| {
         DrawCmd::Custom(CustomDraw {
-            node: TEST_CUSTOM_NODE,
+            node: *TEST_CUSTOM_NODE,
             rect,
             cache_key: Some(key),
             cache_group: 0,
             params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             extra: None,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         })
     };
 
@@ -1593,9 +1594,9 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
                 fill: [0.1, 0.8, 0.2, 1.0],
                 border_color: Color::TRANSPARENT.to_array(),
                 border_width: 0.0,
-                transform: TransformId(0),
+                transform: TransformId::ROOT,
                 clip: None,
-                effect: EffectId(0),
+                effect: EffectId::ROOT,
             },
         ],
         false,
@@ -1674,7 +1675,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         SurfaceColorSpace::Bt2100Pq,
         None,
     );
-    pq_renderer.register_custom_node(TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
+    pq_renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(TestColorNode::default()));
     let pq_baseline = pq_renderer.layer_cache.total_bytes();
     let mut pq_driver = CompositorDriver::new(&device, &queue, pq_renderer);
 
@@ -1716,7 +1717,7 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         parent: None,
         rect: Rect::new(32.0, 32.0, 160.0, 160.0),
         radii: Radii::ZERO,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
     });
 
     let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
@@ -1727,9 +1728,9 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         fill: [0.15, 0.25, 0.45, 0.9],
         border_color: Color::TRANSPARENT.to_array(),
         border_width: 0.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::QuadSdf {
         rect: Rect::new(20.0, 48.0, 184.0, 64.0),
@@ -1738,9 +1739,9 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         fill: [0.85, 0.35, 0.20, 1.0],
         border_color: [1.0, 1.0, 1.0, 1.0],
         border_width: 2.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: Some(aabb_clip),
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::QuadSdf {
         rect: Rect::new(200.0, 200.0, 40.0, 40.0),
@@ -1749,9 +1750,9 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         fill: [0.0, 1.0, 0.0, 1.0],
         border_color: Color::TRANSPARENT.to_array(),
         border_width: 0.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: Some(aabb_clip),
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     list.push(DrawCmd::QuadSdf {
         rect: Rect::new(64.0, 64.0, 96.0, 96.0),
@@ -1760,9 +1761,9 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         fill: [0.20, 0.70, 0.35, 1.0],
         border_color: Color::TRANSPARENT.to_array(),
         border_width: 0.0,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
 
     let tx = SceneTransaction {
@@ -1831,18 +1832,18 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
                 Rect::new(12.0, 8.0 + i as f32 * 28.0, 140.0, 15.0),
                 12.0,
                 [1.0; 4],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             );
             let r1 = TextRun::new(
                 *shortcut,
                 Rect::new(152.0, 8.0 + i as f32 * 28.0, 72.0, 14.0),
                 11.0,
                 [0.8, 0.8, 0.8, 1.0],
-                TransformId(0),
+                TransformId::ROOT,
                 None,
-                EffectId(0),
+                EffectId::ROOT,
             );
             for run in [&r0, &r1] {
                 let shaped = atlas.shape_text_run(run, scale).glyphs.clone();
@@ -1861,9 +1862,9 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
         Rect::new(12.0, 92.0, 140.0, 15.0),
         12.0,
         [1.0; 4],
-        TransformId(0),
+        TransformId::ROOT,
         None,
-        EffectId(0),
+        EffectId::ROOT,
     );
     let shaped = atlas.shape_text_run(&repeat, 1.0).glyphs.clone();
     for sg in shaped {
@@ -1897,9 +1898,9 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
             fill: [1.0, 0.0, 0.0, 1.0],
             border_color: [0.0; 4],
             border_width: 0.0,
-            transform: TransformId(0),
+            transform: TransformId::ROOT,
             clip: None,
-            effect: EffectId(0),
+            effect: EffectId::ROOT,
         });
         SceneTransaction {
             display_list: list,

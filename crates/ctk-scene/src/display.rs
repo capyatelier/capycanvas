@@ -1,10 +1,11 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::geometry::{Radii, Rect, Size};
 use crate::property::{
-    ClipId, ClipTree, EffectId, EffectTree, ScrollId, ScrollTree, TransformId, TransformTree,
+    ClipId, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
+    TransformTree,
 };
-use crate::tree::NodeId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Color(pub [f32; 4]);
@@ -12,7 +13,6 @@ pub struct Color(pub [f32; 4]);
 impl Color {
     pub const TRANSPARENT: Self = Self([0.0, 0.0, 0.0, 0.0]);
     pub const WHITE: Self = Self([1.0, 1.0, 1.0, 1.0]);
-    pub const BLACK: Self = Self([0.0, 0.0, 0.0, 1.0]);
 
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self([r, g, b, a])
@@ -42,7 +42,14 @@ pub enum GlassMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct CustomNodeId(pub u32);
+pub struct CustomNodeId(u32);
+
+impl CustomNodeId {
+    pub fn allocate() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomDraw {
@@ -79,7 +86,7 @@ pub fn f32_key(v: f32) -> u32 {
     if v == 0.0 { 0 } else { v.to_bits() }
 }
 
-pub fn text_hash(text: &str) -> u64 {
+fn text_hash(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.as_bytes() {
         hash ^= u64::from(*byte);
@@ -306,6 +313,28 @@ pub struct HitRegion {
     pub scroll_id: Option<ScrollId>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HitRegionBuilder {
+    regions: Vec<HitRegion>,
+}
+
+impl HitRegionBuilder {
+    pub fn new() -> Self { Self::default() }
+    pub fn clear(&mut self) { self.regions.clear(); }
+    pub fn push(&mut self, rect: Rect, blocks_canvas: bool, scroll_id: Option<ScrollId>) -> NodeId {
+        let id = NodeId::from_raw((self.regions.len() + 1) as u32);
+        self.regions.push(HitRegion { id, rect, blocks_canvas, scroll_id });
+        id
+    }
+    pub fn index_of(&self, id: NodeId) -> Option<usize> {
+        let idx = id.raw().checked_sub(1)? as usize;
+        (idx < self.regions.len()).then_some(idx)
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, HitRegion> { self.regions.iter() }
+    pub fn drain(&mut self) -> Vec<HitRegion> { std::mem::take(&mut self.regions) }
+    pub fn build(self) -> HitTestRegions { HitTestRegions::from_vec(self.regions) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct HitTestRegions(pub Arc<[HitRegion]>);
 
@@ -329,10 +358,6 @@ impl HitTestRegions {
             .iter()
             .rev()
             .any(|r| r.blocks_canvas && r.rect.contains(point))
-    }
-
-    pub fn as_slice(&self) -> &[HitRegion] {
-        &self.0
     }
 }
 

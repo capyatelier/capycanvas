@@ -44,7 +44,7 @@ impl PanelView for FilterTypesPanel {
         (h, None)
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_filter_types_panel(ctx, body);
     }
 }

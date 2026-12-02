@@ -1,10 +1,7 @@
-use std::collections::HashSet;
-
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Rect as AkRect, Role};
-use ctk::SliderId;
+use ctk::{EventResponse, SliderId};
 use ctk::a11y::{
-    FocusPriority, Region, TreeBuilder, ak_rect, labeled_button, rect_from_ak, set_click_enabled,
-    text_run_node,
+    FocusPriority, TreeBuilder, ak_rect, labeled_button, set_click_enabled, text_run_node,
 };
 use ctk_scene::Rect;
 use layer_ui::{
@@ -12,36 +9,23 @@ use layer_ui::{
     NativeCaption, NumericOperation, Panel, ToolSetItem, UiAction, UiSnapshot,
 };
 
-use crate::hit::HitTarget;
-use crate::host::{UiEventOutcome, WorkspaceHost};
+use crate::drawers::{drawer_key, resolve_drawer_placement};
+use crate::hit::{ComponentKey, HitTarget, TargetQuery};
+use crate::host::{CapyCtx, HostState};
 use crate::panel_ctx::{resolve_slider_fill_and_text, resolve_slider_position};
+use crate::panels::AppMsg;
 use crate::theme::bounds_to_rect;
 
 use super::{
-    ActionCtx, BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLOR_WHEEL_NODE_ID, COLUMN_DRAWER_BASE,
-    COLUMN_ICON_BASE, CURVE_PLOT_BASE, DIVIDER_BASE, EmitCtx, GROUP_GRIP_BASE, HDR_ARC_NODE_ID,
+    BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLOR_WHEEL_NODE_ID, COLUMN_DRAWER_BASE,
+    COLUMN_ICON_BASE, CURVE_PLOT_BASE, DIVIDER_BASE, GROUP_GRIP_BASE, HDR_ARC_NODE_ID,
     LAYER_DELETE_NODE_ID, LAYER_NAME_BASE, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID,
     LAYER_RENAME_RUN_NODE_ID, LAYER_ROW_BASE, LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE,
     LAYERS_LIST_NODE_ID, NAVIGATOR_OVERVIEW_NODE_ID, PANEL_GROUP_BASE, PANEL_TAB_BASE,
     PANEL_TABLIST_OFFSET, SLIDER_BASE, SLIDER_INPUT_BASE, TOOL_DRAWER_NODE_ID, TOOL_GROUP_BASE,
-    WORKSPACE_CONTAINER_NODE_ID, action_outcome, labeled_tab, maybe_action_outcome, panel_slug,
-    rect_from_arr,
+    WORKSPACE_CONTAINER_NODE_ID, action_response, labeled_tab, maybe_action_response, panel_slug,
+    toolbars,
 };
-
-pub(super) struct PanelsRegion;
-
-impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for PanelsRegion {
-    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
-        let mut sliders = SliderPool::new(ctx.host);
-        emit_workspace_panels(ctx, tree, &mut sliders);
-        emit_drawer_panels(ctx, tree, &mut sliders);
-        emit_remaining_sliders(ctx, tree, &mut sliders);
-    }
-
-    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
-        apply_action(ctx.host, req)
-    }
-}
 
 struct SliderEntry {
     seq: usize,
@@ -52,22 +36,9 @@ struct SliderEntry {
     value: f32,
 }
 
-struct SliderPool {
-    entries: Vec<SliderEntry>,
-    emitted: HashSet<usize>,
-}
-
-impl SliderPool {
-    fn new(host: &WorkspaceHost) -> Self {
-        Self {
-            entries: collect_sliders(host),
-            emitted: HashSet::new(),
-        }
-    }
-}
-
-fn collect_sliders(host: &WorkspaceHost) -> Vec<SliderEntry> {
-    host.hits()
+fn collect_sliders(state: &HostState) -> Vec<SliderEntry> {
+    state
+        .hits
         .iter()
         .filter_map(|(rect, target)| match target {
             HitTarget::Slider {
@@ -137,10 +108,15 @@ fn slider_belongs_to_panel(id: &SliderId, panel: Panel) -> bool {
     }
 }
 
-fn emit_slider_at(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, entry: &SliderEntry, parent_id: NodeId) {
-    let host = ctx.host;
-    let snap = ctx.snap;
-    let live_val = host.optimistic_slider(&entry.id).unwrap_or(entry.value);
+fn emit_slider_at(
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
+    entry: &SliderEntry,
+    parent_id: NodeId,
+) {
+    let state = ctx.state();
+    let snap = state.snapshot.as_deref();
+    let live_val = state.panels.optimistic_slider(&entry.id).unwrap_or(entry.value);
     let (slider_id_str, input_id_opt) = slider_author_ids(&entry.id);
     let label = slider_label(&entry.id, snap);
     let seq = entry.seq as u64;
@@ -189,175 +165,290 @@ fn emit_slider_at(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, entry: &SliderEntry
     tree.push_child(parent_id, NodeId(SLIDER_BASE + seq), slider);
 }
 
-fn emit_remaining_sliders(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
-    for entry in &sliders.entries {
-        if sliders.emitted.insert(entry.seq) {
-            emit_slider_at(ctx, tree, entry, WORKSPACE_CONTAINER_NODE_ID);
+pub(crate) fn emit_remaining_panel_sliders(
+    panel: Panel,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
+) {
+    for entry in collect_sliders(ctx.state()) {
+        if slider_belongs_to_panel(&entry.id, panel)
+            && !tree.contains(NodeId(SLIDER_BASE + entry.seq as u64))
+        {
+            emit_slider_at(ctx, tree, &entry, WORKSPACE_CONTAINER_NODE_ID);
         }
     }
 }
 
-fn emit_workspace_panels(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
-    let host = ctx.host;
-    let snap = ctx.snap;
-
-    if let Some(resolved) = host.resolved_layout() {
-        let mut tab_seq = 0u64;
-        for group in &resolved.groups {
-            let group_node_id = NodeId(PANEL_GROUP_BASE + u64::from(group.id));
-            let tablist_id = NodeId(PANEL_TABLIST_OFFSET + u64::from(group.id));
-            let group_rect = Rect::new(
-                group.bounds.x,
-                group.bounds.y,
-                group.bounds.width,
-                group.bounds.height,
-            );
-            let tabbar_ak = AkRect::new(
-                f64::from(group.bounds.x),
-                f64::from(group.bounds.y),
-                f64::from(group.bounds.x + group.bounds.width),
-                f64::from(group.bounds.y + 28.0),
-            );
-            let active_title = group.active.localized_label(&ctx.loc).to_string();
-
-            let mut region = Node::new(Role::Group);
-            region.set_author_id(format!("workspace-group-{}", group.id));
-            region.set_label(active_title.clone());
-            region.set_bounds(ak_rect(group_rect));
-            if !tree.push_child(WORKSPACE_CONTAINER_NODE_ID, group_node_id, region) {
-                tab_seq += group.panels.len() as u64;
-                continue;
-            }
-
-            if let Some(grip_r) = host.hits().find_rect(
-                |t| matches!(t, HitTarget::GroupGrip { group: g, .. } if *g == group.id),
-            ) {
-                let grip_id = NodeId(GROUP_GRIP_BASE + u64::from(group.id));
-                let mut grip = Node::new(Role::Button);
-                grip.set_author_id(format!("group-grip-{}", group.id));
-                grip.set_label(ctx.loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref());
-                grip.set_bounds(ak_rect(grip_r));
-                grip.add_action(Action::Focus);
-                tree.push_child(group_node_id, grip_id, grip);
-            }
-
-            let mut tab_ids = Vec::new();
-            for panel in &group.panels {
-                let tid = NodeId(PANEL_TAB_BASE + tab_seq);
-                tab_seq += 1;
-                let bounds = host
-                    .hits()
-                    .find_rect(|t| {
-                        matches!(
-                            t,
-                            HitTarget::PanelTab { group: g, panel: p, .. }
-                                if *g == group.id && *p == *panel
-                        )
-                    })
-                    .map(ak_rect)
-                    .unwrap_or(tabbar_ak);
-                let tab = labeled_tab(
-                    format!("panel-tab-{}", panel_slug(*panel)),
-                    panel.localized_label(&ctx.loc).as_ref(),
-                    bounds,
-                );
-                if tree.push_node(tid, tab) {
-                    tab_ids.push(tid);
-                }
-            }
-            if !tab_ids.is_empty() {
-                let mut tablist = Node::new(Role::TabList);
-                tablist.set_label(format!("{active_title} Tabs"));
-                tablist.set_bounds(tabbar_ak);
-                tablist.set_children(tab_ids);
-                tree.push_child(group_node_id, tablist_id, tablist);
-            }
-
-            if let Some(snap) = snap {
-                emit_panel_content(ctx, tree, sliders, snap, group.active, group_rect, group_node_id);
-            }
-        }
-
-        for divider in &resolved.dividers {
-            if divider.fixed {
-                continue;
-            }
-            let did = NodeId(DIVIDER_BASE + u64::from(divider.id));
-            let div_rect = host
-                .hits()
-                .find_rect(|t| matches!(t, HitTarget::Divider { id, .. } if *id == divider.id))
-                .unwrap_or_else(|| bounds_to_rect(divider.bounds));
-            if div_rect.is_empty() {
-                continue;
-            }
-            let mut node = Node::new(Role::Splitter);
-            node.set_author_id(format!("divider-{}", divider.id));
-            node.set_bounds(ak_rect(div_rect));
-            node.add_action(Action::Focus);
-            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, did, node);
-        }
-    }
-
-    let mut col_icon_seq = 0u64;
-    for (rect, target) in host.hits().iter() {
-        if let HitTarget::CollapsedColumnIcon { panel, .. } = target {
-            let cid = NodeId(COLUMN_ICON_BASE + col_icon_seq);
-            col_icon_seq += 1;
-            let btn = labeled_button(
-                format!("column-icon-{}", panel_slug(*panel)),
-                panel.localized_label(&ctx.loc).as_ref(),
-                *rect,
-            );
-            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, cid, btn);
-        }
-    }
-}
-
-fn emit_drawer_panels(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
-    let Some(snap) = ctx.snap else {
+pub(crate) fn emit_group(id: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let Some(resolved) = state.resolved.as_ref() else {
         return;
     };
-    let drawers = snap
+    let Some(group) = resolved.groups.iter().find(|g| g.id == id) else {
+        return;
+    };
+    let base_tab_seq: u64 = resolved
+        .groups
+        .iter()
+        .take_while(|g| g.id != group.id)
+        .map(|g| g.panels.len() as u64)
+        .sum();
+    let group_node_id = NodeId(PANEL_GROUP_BASE + u64::from(group.id));
+    let tablist_id = NodeId(PANEL_TABLIST_OFFSET + u64::from(group.id));
+    let group_rect = Rect::new(
+        group.bounds.x,
+        group.bounds.y,
+        group.bounds.width,
+        group.bounds.height,
+    );
+    let tabbar_ak = AkRect::new(
+        f64::from(group.bounds.x),
+        f64::from(group.bounds.y),
+        f64::from(group.bounds.x + group.bounds.width),
+        f64::from(group.bounds.y + 28.0),
+    );
+    let loc = ctx.loc();
+    let active_title = group.active.localized_label(loc).to_string();
+
+    let mut region = Node::new(Role::Group);
+    region.set_author_id(format!("workspace-group-{}", group.id));
+    region.set_label(active_title.clone());
+    region.set_bounds(ak_rect(group_rect));
+    if !tree.push_child(WORKSPACE_CONTAINER_NODE_ID, group_node_id, region) {
+        return;
+    }
+
+    if let Some(grip_r) = state
+        .hits
+        .find_rect(|t| matches!(t, HitTarget::GroupGrip { group: g, .. } if *g == group.id))
+    {
+        let grip_id = NodeId(GROUP_GRIP_BASE + u64::from(group.id));
+        let mut grip = Node::new(Role::Button);
+        grip.set_author_id(format!("group-grip-{}", group.id));
+        grip.set_label(loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref());
+        grip.set_bounds(ak_rect(grip_r));
+        grip.add_action(Action::Focus);
+        tree.push_child(group_node_id, grip_id, grip);
+    }
+
+    let mut tab_ids = Vec::new();
+    for (idx, panel) in group.panels.iter().enumerate() {
+        let tid = NodeId(PANEL_TAB_BASE + base_tab_seq + idx as u64);
+        let bounds = state
+            .hits
+            .find_rect(|t| {
+                matches!(
+                    t,
+                    HitTarget::PanelTab { group: g, panel: p, .. }
+                        if *g == group.id && *p == *panel
+                )
+            })
+            .map(ak_rect)
+            .unwrap_or(tabbar_ak);
+        let tab = labeled_tab(
+            format!("panel-tab-{}", panel_slug(*panel)),
+            panel.localized_label(loc).as_ref(),
+            bounds,
+        );
+        if tree.push_node(tid, tab) {
+            tab_ids.push(tid);
+        }
+    }
+    if !tab_ids.is_empty() {
+        let mut tablist = Node::new(Role::TabList);
+        tablist.set_label(format!("{active_title} Tabs"));
+        tablist.set_bounds(tabbar_ak);
+        tablist.set_children(tab_ids);
+        tree.push_child(group_node_id, tablist_id, tablist);
+    }
+
+    if let Some(snap) = state.snapshot.as_deref() {
+        tree.emit_keyed(ComponentKey::Panel(group.active), |t| {
+            emit_panel_content(ctx, t, snap, group.active, group_rect, group_node_id);
+        });
+    }
+}
+
+pub(crate) fn action_group(
+    id: u32,
+    ctx: &mut CapyCtx<'_>,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
+    if req.action != Action::Click {
+        return None;
+    }
+    let raw = req.target_node.0;
+    if !(PANEL_TAB_BASE..PANEL_TAB_BASE + 5_000).contains(&raw) {
+        return None;
+    }
+    let target_seq = (raw - PANEL_TAB_BASE) as usize;
+    let resolved = ctx.state().resolved.as_ref()?;
+    let mut seq = 0usize;
+    for group in &resolved.groups {
+        let len = group.panels.len();
+        if group.id == id {
+            if target_seq >= seq && target_seq < seq + len {
+                let panel = group.panels[target_seq - seq];
+                return Some(action_response(UiAction::SelectPanelTab {
+                    group: group.id,
+                    panel,
+                }));
+            }
+            return None;
+        }
+        seq += len;
+    }
+    None
+}
+
+pub(crate) fn emit_dividers(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let Some(resolved) = state.resolved.as_ref() else {
+        return;
+    };
+    for divider in &resolved.dividers {
+        if divider.fixed {
+            continue;
+        }
+        let did = NodeId(DIVIDER_BASE + u64::from(divider.id));
+        let div_rect = state
+            .hits
+            .find_rect(|t| matches!(t, HitTarget::Divider { id, .. } if *id == divider.id))
+            .unwrap_or_else(|| bounds_to_rect(divider.bounds));
+        if div_rect.is_empty() {
+            continue;
+        }
+        let mut node = Node::new(Role::Splitter);
+        node.set_author_id(format!("divider-{}", divider.id));
+        node.set_bounds(ak_rect(div_rect));
+        node.add_action(Action::Focus);
+        tree.push_child(WORKSPACE_CONTAINER_NODE_ID, did, node);
+    }
+}
+
+pub(crate) fn emit_collapsed_column(
+    column_id: u32,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
+) {
+    let state = ctx.state();
+    let loc = ctx.loc();
+    let mut col_icon_seq = 0u64;
+    for (rect, target) in state.hits.iter() {
+        if let HitTarget::CollapsedColumnIcon { column, panel, .. } = target {
+            let cid = NodeId(COLUMN_ICON_BASE + col_icon_seq);
+            col_icon_seq += 1;
+            if *column == column_id {
+                let btn = labeled_button(
+                    format!("column-icon-{}", panel_slug(*panel)),
+                    panel.localized_label(loc).as_ref(),
+                    *rect,
+                );
+                tree.push_child(WORKSPACE_CONTAINER_NODE_ID, cid, btn);
+            }
+        }
+    }
+}
+
+pub(crate) fn action_collapsed_column(
+    column_id: u32,
+    ctx: &mut CapyCtx<'_>,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
+    if req.action != Action::Click {
+        return None;
+    }
+    let raw = req.target_node.0;
+    if !(COLUMN_ICON_BASE..COLUMN_ICON_BASE + 1_000).contains(&raw) {
+        return None;
+    }
+    let idx = (raw - COLUMN_ICON_BASE) as usize;
+    let found = ctx
+        .state()
+        .hits
+        .iter()
+        .filter_map(|(_, t)| match t {
+            HitTarget::CollapsedColumnIcon { column, group, panel } => Some((*column, *group, *panel)),
+            _ => None,
+        })
+        .nth(idx)?;
+    if found.0 != column_id {
+        return None;
+    }
+    Some(action_response(UiAction::Customize {
+        action: CustomizationAction::ToggleColumnDrawer {
+            group: found.1,
+            panel: found.2,
+        },
+    }))
+}
+
+pub(crate) fn emit_drawer(key: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let Some(snap) = state.snapshot.as_deref() else {
+        return;
+    };
+    let layout = &snap.layout.workspace.layout;
+    let vp = state.last_viewport;
+
+    let found = snap
         .customization
         .drawer
-        .iter()
-        .map(|d| (TOOL_DRAWER_NODE_ID, &d.columns))
-        .chain(snap.customization.column_drawers.iter().filter_map(|d| {
-            let DrawerAnchor::Column { group, .. } = d.anchor else {
-                return None;
-            };
-            Some((NodeId(COLUMN_DRAWER_BASE + u64::from(group)), &d.columns))
-        }));
-    for (drawer_id, columns) in drawers {
-        let Some(bounds) = tree.node(drawer_id).and_then(Node::bounds) else {
-            continue;
-        };
-        let rect = rect_from_ak(bounds);
-        for panel in columns.iter().flatten() {
-            emit_panel_content(ctx, tree, sliders, snap, *panel, rect, drawer_id);
-        }
+        .as_ref()
+        .filter(|d| drawer_key(d.anchor) == key)
+        .map(|d| (d, TOOL_DRAWER_NODE_ID, "tool-drawer".to_owned()))
+        .or_else(|| {
+            snap.customization.column_drawers.iter().find_map(|d| {
+                if drawer_key(d.anchor) != key {
+                    return None;
+                }
+                let DrawerAnchor::Column { group, .. } = d.anchor else {
+                    return None;
+                };
+                Some((
+                    d,
+                    NodeId(COLUMN_DRAWER_BASE + u64::from(group)),
+                    format!("column-drawer-{group}"),
+                ))
+            })
+        });
+    let Some((drawer, drawer_id, author_id)) = found else {
+        return;
+    };
+    let Some(placement) = resolve_drawer_placement(drawer, layout, vp, &state.theme) else {
+        return;
+    };
+    let rect = bounds_to_rect(placement.bounds);
+    let mut node = Node::new(Role::Group);
+    node.set_author_id(author_id);
+    node.set_bounds(ak_rect(rect));
+    if !tree.push_child(WORKSPACE_CONTAINER_NODE_ID, drawer_id, node) {
+        return;
+    }
+    for &panel in drawer.columns.iter().flatten() {
+        tree.emit_keyed(ComponentKey::Panel(panel), |t| {
+            emit_panel_content(ctx, t, snap, panel, rect, drawer_id);
+        });
     }
 }
 
 fn emit_panel_content(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
-    sliders: &mut SliderPool,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     snap: &UiSnapshot,
     panel: Panel,
     panel_bounds: Rect,
     parent_id: NodeId,
 ) {
-    for entry in &sliders.entries {
-        if !sliders.emitted.contains(&entry.seq)
+    for entry in collect_sliders(ctx.state()) {
+        if !tree.contains(NodeId(SLIDER_BASE + entry.seq as u64))
             && slider_belongs_to_panel(&entry.id, panel)
             && (panel_bounds.is_empty()
                 || !panel_bounds.intersect(entry.hit_rect).is_empty()
                 || panel == Panel::Layers
                 || panel == Panel::ToolSettings)
         {
-            sliders.emitted.insert(entry.seq);
-            emit_slider_at(ctx, tree, entry, parent_id);
+            emit_slider_at(ctx, tree, &entry, parent_id);
         }
     }
 
@@ -371,19 +462,24 @@ fn emit_panel_content(
         Panel::Properties => emit_properties_panel(ctx, tree, parent_id),
         _ => {}
     }
+
+    if toolbars::is_toolbar_panel(panel) {
+        toolbars::emit_for_panel(ctx, tree, snap, panel, parent_id);
+    }
 }
 
 fn emit_layers_panel(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     snap: &UiSnapshot,
     parent_id: NodeId,
 ) {
-    let host = ctx.host;
+    let state = ctx.state();
+    let loc = ctx.loc();
     let mut list = Node::new(Role::List);
     list.set_author_id("layer-list");
-    list.set_label(ctx.loc.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref());
-    if let Some(r) = host.query_target("list:layers").map(rect_from_arr) {
+    list.set_label(loc.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref());
+    if let Some(r) = state.target_rect(TargetQuery::LayersList) {
         list.set_bounds(ak_rect(r));
     }
     if tree.push_child(parent_id, LAYERS_LIST_NODE_ID, list) {
@@ -395,13 +491,13 @@ fn emit_layers_panel(
                 NativeCaption::LayerRow {
                     title: layer.label.clone(),
                 }
-                .message(&ctx.loc),
+                .message(loc),
             );
             row.add_action(Action::Click);
             row.add_action(Action::ScrollIntoView);
             row.add_action(Action::Focus);
 
-            let hit_entry = host.hits().iter().find_map(|(r, t)| match t {
+            let hit_entry = state.hits.iter().find_map(|(r, t)| match t {
                 HitTarget::LayerRow { id, row_rect, .. } if *id == layer.id => Some((*r, *row_rect)),
                 _ => None,
             });
@@ -413,7 +509,7 @@ fn emit_layers_panel(
             }
 
             if let Some((body_hit, _)) = hit_entry {
-                if let Some(vis_r) = host.hits().find_rect(|t| {
+                if let Some(vis_r) = state.hits.find_rect(|t| {
                     matches!(
                         t,
                         HitTarget::ActionButton {
@@ -425,13 +521,13 @@ fn emit_layers_panel(
                 }) {
                     let vis = labeled_button(
                         format!("layer-{}-visibility", layer.id),
-                        ctx.loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(),
+                        loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(),
                         vis_r,
                     );
                     tree.push_child(rid, NodeId(LAYER_VISIBILITY_BASE + idx as u64), vis);
                 }
 
-                if let Some(sel_r) = host.hits().find_rect(|t| {
+                if let Some(sel_r) = state.hits.find_rect(|t| {
                     matches!(
                         t,
                         HitTarget::ActionButton {
@@ -441,7 +537,7 @@ fn emit_layers_panel(
                         } if *id == layer.id
                     )
                 }) {
-                    let selected_label = ctx.loc.text(MessageId::NATIVE_SEARCH_SELECTED);
+                    let selected_label = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
                     let mut sel = labeled_button(
                         format!("layer-{}-selection", layer.id),
                         selected_label.as_ref(),
@@ -461,7 +557,7 @@ fn emit_layers_panel(
                 tree.push_child(rid, NodeId(LAYER_NAME_BASE + idx as u64), name_btn);
             }
 
-            if let Some(editor) = host.inline_rename_editor()
+            if let Some(editor) = state.panels.inline_rename_editor()
                 && editor.layer_id == layer.id
             {
                 let text = editor.display_text();
@@ -483,7 +579,7 @@ fn emit_layers_panel(
         }
     }
 
-    if let Some(new_r) = host.hits().find_rect(|t| {
+    if let Some(new_r) = state.hits.find_rect(|t| {
         matches!(
             t,
             HitTarget::ActionButton {
@@ -497,11 +593,15 @@ fn emit_layers_panel(
             }
         )
     }) {
-        let btn = labeled_button("layer-new", ctx.loc.text(MessageId::COMMAND_ADD_LAYER).as_ref(), new_r);
+        let btn = labeled_button(
+            "layer-new",
+            loc.text(MessageId::COMMAND_ADD_LAYER).as_ref(),
+            new_r,
+        );
         tree.push_child(parent_id, LAYER_NEW_NODE_ID, btn);
     }
 
-    if let Some(del_r) = host.hits().find_rect(|t| {
+    if let Some(del_r) = state.hits.find_rect(|t| {
         matches!(
             t,
             HitTarget::ActionButton {
@@ -517,7 +617,8 @@ fn emit_layers_panel(
     }) {
         let btn = labeled_button(
             "layer-delete",
-            ctx.loc.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS).as_ref(),
+            loc.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS)
+                .as_ref(),
             del_r,
         );
         tree.push_child(parent_id, LAYER_DELETE_NODE_ID, btn);
@@ -525,20 +626,20 @@ fn emit_layers_panel(
 }
 
 fn emit_color_panel(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     snap: &UiSnapshot,
     parent_id: NodeId,
 ) {
-    let host = ctx.host;
-    if let Some(wheel_r) = host.query_target("color:wheel").map(rect_from_arr) {
+    let state = ctx.state();
+    if let Some(wheel_r) = state.target_rect(TargetQuery::ColorWheel) {
         let mut wheel = Node::new(Role::ColorWell);
         wheel.set_label("Color Wheel");
         wheel.set_bounds(ak_rect(wheel_r));
         wheel.add_action(Action::Focus);
         tree.push_child(parent_id, COLOR_WHEEL_NODE_ID, wheel);
     }
-    if let Some(arc_r) = host.query_target("color:hdr-arc").map(rect_from_arr) {
+    if let Some(arc_r) = state.target_rect(TargetQuery::ColorHdrArc) {
         let ev = snap.brush.colors.hdr_intensity();
         let mut hdr = Node::new(Role::Slider);
         hdr.set_label("HDR Intensity");
@@ -553,7 +654,7 @@ fn emit_color_panel(
 }
 
 fn build_tool_set_button(
-    ctx: &EmitCtx<'_>,
+    ctx: &CapyCtx<'_>,
     item: &ToolSetItem,
     author_id: String,
     fallback_bounds: Option<Rect>,
@@ -562,11 +663,11 @@ fn build_tool_set_button(
     btn.set_author_id(author_id);
     btn.set_label(item.label.as_ref());
     if item.selected {
-        btn.set_state_description(ctx.loc.text(MessageId::NATIVE_SEARCH_SELECTED).as_ref());
+        btn.set_state_description(ctx.loc().text(MessageId::NATIVE_SEARCH_SELECTED).as_ref());
     }
     if let Some(r) = ctx
-        .host
-        .hits()
+        .state()
+        .hits
         .find_rect(|t| matches!(t, HitTarget::ActionButton { action } if *action == item.action))
         .or(fallback_bounds)
     {
@@ -577,14 +678,14 @@ fn build_tool_set_button(
 }
 
 fn emit_brushes_panel(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     snap: &UiSnapshot,
     panel: Panel,
     panel_bounds: Rect,
     parent_id: NodeId,
 ) {
-    let host = ctx.host;
+    let state = ctx.state();
     let tool_set = if panel == Panel::Tools {
         &snap.brush.tool_panels.tools
     } else {
@@ -596,8 +697,8 @@ fn emit_brushes_panel(
         tree.push_child(parent_id, NodeId(TOOL_GROUP_BASE + idx as u64), btn);
     }
     let mut list = Node::new(Role::List);
-    list.set_label(ctx.loc.text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref());
-    if let Some(r) = host.query_target("list:brushes").map(rect_from_arr) {
+    list.set_label(ctx.loc().text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref());
+    if let Some(r) = state.target_rect(TargetQuery::BrushesList) {
         list.set_bounds(ak_rect(r));
     }
     if tree.push_child(parent_id, BRUSHES_LIST_NODE_ID, list) {
@@ -608,21 +709,32 @@ fn emit_brushes_panel(
     }
 }
 
-fn emit_navigator_panel(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, parent_id: NodeId) {
-    if let Some(nav_r) = ctx.host.query_target("navigator:overview").map(rect_from_arr) {
+fn emit_navigator_panel(
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
+    parent_id: NodeId,
+) {
+    if let Some(nav_r) = ctx.state().target_rect(TargetQuery::NavigatorOverview) {
         let mut nav = Node::new(Role::Canvas);
         nav.set_author_id("navigator-overview");
-        nav.set_label(ctx.loc.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref());
+        nav.set_label(
+            ctx.loc()
+                .text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW)
+                .as_ref(),
+        );
         nav.set_bounds(ak_rect(nav_r));
         nav.add_action(Action::Focus);
         tree.push_child(parent_id, NAVIGATOR_OVERVIEW_NODE_ID, nav);
     }
 }
 
-fn emit_properties_panel(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, parent_id: NodeId) {
-    let host = ctx.host;
+fn emit_properties_panel(
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
+    parent_id: NodeId,
+) {
     let mut curve_seq = 0u64;
-    for (rect, target) in host.hits().iter() {
+    for (rect, target) in ctx.state().hits.iter() {
         if let HitTarget::CurvePlot { key, label, .. } = target {
             let cid = NodeId(CURVE_PLOT_BASE + curve_seq);
             curve_seq += 1;
@@ -636,13 +748,17 @@ fn emit_properties_panel(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, parent_id: N
     }
 }
 
-fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEventOutcome> {
+pub(crate) fn action_panel(
+    ctx: &mut CapyCtx<'_>,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
     let raw = req.target_node.0;
 
     if req.action == Action::Click {
         if req.target_node == LAYER_NEW_NODE_ID {
-            let action = host
-                .hits()
+            let action = ctx
+                .state()
+                .hits
                 .iter()
                 .find_map(|(_, t)| match t {
                     HitTarget::ActionButton {
@@ -659,59 +775,21 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
                 .unwrap_or(UiAction::Invoke {
                     command: CommandId::AddLayer,
                 });
-            return Some(action_outcome(action));
+            return Some(action_response(action));
         }
 
         if req.target_node == LAYER_DELETE_NODE_ID {
-            return Some(action_outcome(UiAction::Layer {
+            return Some(action_response(UiAction::Layer {
                 action: LayerAction::DeleteSelected,
             }));
         }
 
-        if (PANEL_TAB_BASE..PANEL_TAB_BASE + 5_000).contains(&raw) {
-            let target_seq = (raw - PANEL_TAB_BASE) as usize;
-            let action = host.resolved_layout().and_then(|resolved| {
-                let mut seq = 0usize;
-                for group in &resolved.groups {
-                    for panel in &group.panels {
-                        if seq == target_seq {
-                            return Some(UiAction::SelectPanelTab {
-                                group: group.id,
-                                panel: *panel,
-                            });
-                        }
-                        seq += 1;
-                    }
-                }
-                None
-            });
-            return Some(maybe_action_outcome(action));
-        }
-
-        if (COLUMN_ICON_BASE..COLUMN_ICON_BASE + 1_000).contains(&raw) {
-            let idx = (raw - COLUMN_ICON_BASE) as usize;
-            let action = host
-                .hits()
-                .iter()
-                .filter_map(|(_, t)| match t {
-                    HitTarget::CollapsedColumnIcon { group, panel, .. } => {
-                        Some(UiAction::Customize {
-                            action: CustomizationAction::ToggleColumnDrawer {
-                                group: *group,
-                                panel: *panel,
-                            },
-                        })
-                    }
-                    _ => None,
-                })
-                .nth(idx);
-            return Some(maybe_action_outcome(action));
-        }
-
         if (TOOL_GROUP_BASE..TOOL_GROUP_BASE + 512).contains(&raw) {
             let idx = (raw - TOOL_GROUP_BASE) as usize;
-            return Some(maybe_action_outcome(
-                host.snapshot()
+            return Some(maybe_action_response(
+                ctx.state()
+                    .snapshot
+                    .as_deref()
                     .and_then(|s| s.brush.tool_set.groups.get(idx))
                     .filter(|g| g.enabled)
                     .map(|g| g.action.clone()),
@@ -720,8 +798,10 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
 
         if (BRUSH_ROW_BASE..BRUSH_ROW_BASE + 1_000).contains(&raw) {
             let idx = (raw - BRUSH_ROW_BASE) as usize;
-            return Some(maybe_action_outcome(
-                host.snapshot()
+            return Some(maybe_action_response(
+                ctx.state()
+                    .snapshot
+                    .as_deref()
                     .and_then(|s| s.brush.tool_set.subtools.get(idx))
                     .filter(|p| p.enabled)
                     .map(|p| p.action.clone()),
@@ -730,7 +810,7 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
 
         if (LAYER_NAME_BASE..LAYER_NAME_BASE + 1_900).contains(&raw) {
             let idx = (raw - LAYER_NAME_BASE) as usize;
-            return Some(layer_action_outcome(host, idx, |l| LayerAction::Select {
+            return Some(layer_action_response(ctx.state(), idx, |l| LayerAction::Select {
                 id: l.id,
                 mask: false,
             }));
@@ -738,14 +818,14 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
 
         if (LAYER_SELECTION_BASE..LAYER_SELECTION_BASE + 1_900).contains(&raw) {
             let idx = (raw - LAYER_SELECTION_BASE) as usize;
-            return Some(layer_action_outcome(host, idx, |l| {
+            return Some(layer_action_response(ctx.state(), idx, |l| {
                 LayerAction::ToggleSelection { id: l.id }
             }));
         }
 
         if (LAYER_VISIBILITY_BASE..LAYER_VISIBILITY_BASE + 1_900).contains(&raw) {
             let idx = (raw - LAYER_VISIBILITY_BASE) as usize;
-            return Some(layer_action_outcome(host, idx, |l| {
+            return Some(layer_action_response(ctx.state(), idx, |l| {
                 LayerAction::Visibility {
                     id: l.id,
                     value: !l.visible,
@@ -755,16 +835,18 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
     }
 
     if (LAYER_ROW_BASE..LAYER_ROW_BASE + 1_900).contains(&raw) {
-        let mut out = UiEventOutcome::default();
+        let mut resp = EventResponse::default();
         let idx = (raw - LAYER_ROW_BASE) as usize;
-        if let Some(layer_id) = host
-            .snapshot()
+        if let Some(layer_id) = ctx
+            .state()
+            .snapshot
+            .as_deref()
             .and_then(|s| s.document.layers.get(idx))
             .map(|l| l.id)
         {
             match req.action {
                 Action::Click => {
-                    return Some(action_outcome(UiAction::Layer {
+                    return Some(action_response(UiAction::Layer {
                         action: LayerAction::Select {
                             id: layer_id,
                             mask: false,
@@ -772,54 +854,61 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
                     }));
                 }
                 Action::ScrollIntoView => {
-                    let changed = host.scroll_layer_into_view(layer_id);
-                    out.consumed = true;
-                    out.needs_rebuild |= changed;
-                    out.a11y_changed |= changed;
+                    let changed = ctx.state_mut().scroll_layer_into_view(layer_id);
+                    resp.consumed = true;
+                    resp.needs_rebuild |= changed;
+                    resp.a11y_changed |= changed;
                 }
                 _ => {}
             }
         }
-        return Some(out);
+        return Some(resp);
     }
 
     if req.target_node == LAYER_RENAME_NODE_ID && req.action == Action::SetValue {
-        let mut out = UiEventOutcome::default();
+        let mut resp = EventResponse::default();
         if let Some(ActionData::Value(val)) = req.data.as_ref() {
-            host.set_inline_rename_text(val);
-            out.consumed = true;
-            out.needs_rebuild = true;
-            out.a11y_changed = true;
+            ctx.state_mut().set_inline_rename_text(val);
+            resp.consumed = true;
+            resp.needs_rebuild = true;
+            resp.a11y_changed = true;
         }
-        return Some(out);
+        return Some(resp);
     }
 
-    apply_slider_action(host, req)
+    if let Some(resp) = apply_slider_action(ctx.state_mut(), req) {
+        return Some(resp);
+    }
+
+    toolbars::action(ctx, req)
 }
 
-fn layer_action_outcome(
-    host: &WorkspaceHost,
+fn layer_action_response(
+    state: &HostState,
     idx: usize,
     build: impl FnOnce(&layer_ui::LayerState) -> LayerAction,
-) -> UiEventOutcome {
-    let action = host
-        .snapshot()
+) -> EventResponse<AppMsg> {
+    let action = state
+        .snapshot
+        .as_deref()
         .and_then(|s| s.document.layers.get(idx))
         .map(|l| UiAction::Layer { action: build(l) });
-    maybe_action_outcome(action)
+    maybe_action_response(action)
 }
 
-fn apply_slider_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEventOutcome> {
+fn apply_slider_action(
+    state: &mut HostState,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
     let raw = req.target_node.0;
 
     if (SLIDER_INPUT_BASE..SLIDER_INPUT_BASE + 1_000).contains(&raw)
         && req.action == Action::SetValue
     {
-        let mut out = UiEventOutcome::default();
         let idx = (raw - SLIDER_INPUT_BASE) as usize;
-        let slider_info = collect_sliders(host).into_iter().nth(idx);
+        let slider_info = collect_sliders(state).into_iter().nth(idx);
         if let (Some(entry), Some(ActionData::Value(text))) = (slider_info, req.data.as_ref()) {
-            let live = host.optimistic_slider(&entry.id).unwrap_or(entry.value);
+            let live = state.panels.optimistic_slider(&entry.id).unwrap_or(entry.value);
             let parsed = entry
                 .numeric
                 .resolve(
@@ -841,28 +930,28 @@ fn apply_slider_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<
                         } else {
                             v
                         };
-                        (unscaled as f32).clamp(entry.numeric.min as f32, entry.numeric.max as f32)
+                        (unscaled as f32)
+                            .clamp(entry.numeric.min as f32, entry.numeric.max as f32)
                     })
                 });
             if let Some(next) = parsed {
-                apply_slider_a11y_value(host, &entry.id, next, &mut out);
+                return Some(apply_slider_a11y_value(state, &entry.id, next));
             }
         }
-        return Some(out);
+        return Some(EventResponse::default());
     }
 
     if (SLIDER_BASE..SLIDER_BASE + 1_000).contains(&raw) {
-        let mut out = UiEventOutcome::default();
         let idx = (raw - SLIDER_BASE) as usize;
-        let slider_info = collect_sliders(host).into_iter().nth(idx);
+        let slider_info = collect_sliders(state).into_iter().nth(idx);
         if let Some(entry) = slider_info {
-            let live = host.optimistic_slider(&entry.id).unwrap_or(entry.value);
+            let live = state.panels.optimistic_slider(&entry.id).unwrap_or(entry.value);
             let min = entry.numeric.min as f32;
             let max = entry.numeric.max as f32;
             let next = match req.action {
                 Action::SetValue => match req.data.as_ref() {
                     Some(ActionData::NumericValue(v)) => (*v as f32).clamp(min, max),
-                    _ => return Some(out),
+                    _ => return Some(EventResponse::default()),
                 },
                 Action::Increment => {
                     let frac = ((live - min) / (max - min).max(1e-6) + 0.05).clamp(0.0, 1.0);
@@ -872,52 +961,52 @@ fn apply_slider_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<
                     let frac = ((live - min) / (max - min).max(1e-6) - 0.05).clamp(0.0, 1.0);
                     resolve_slider_position(&entry.numeric, live, frac)
                 }
-                _ => return Some(out),
+                _ => return Some(EventResponse::default()),
             };
-            apply_slider_a11y_value(host, &entry.id, next, &mut out);
+            return Some(apply_slider_a11y_value(state, &entry.id, next));
         }
-        return Some(out);
+        return Some(EventResponse::default());
     }
 
     None
 }
 
 fn apply_slider_a11y_value(
-    host: &mut WorkspaceHost,
+    state: &mut HostState,
     slider_id: &SliderId,
     value: f32,
-    out: &mut UiEventOutcome,
-) {
+) -> EventResponse<AppMsg> {
+    let release_seq = Some(state.next_action_seq());
+    let mut resp = state
+        .panels
+        .set_slider_value(slider_id, value, ContactPhase::Up, release_seq);
     match slider_id {
         SliderId::LayerOpacity(layer_id) => {
-            host.set_slider_value(slider_id, value, ContactPhase::Up, out);
-            out.actions.retain(|a| {
+            resp.messages.retain(|m| {
                 !matches!(
-                    a,
-                    UiAction::Effect {
+                    m,
+                    AppMsg::Ui(UiAction::Effect {
                         action: layer_ui::EffectAction::Gesture { .. }
-                    }
+                    })
                 )
             });
-            out.actions.push(UiAction::SetLayerOpacity {
+            resp.messages.push(AppMsg::Ui(UiAction::SetLayerOpacity {
                 id: Some(*layer_id),
                 opacity: value,
-            });
+            }));
         }
         SliderId::ToolSetting(name) => {
-            host.set_slider_value(slider_id, value, ContactPhase::Up, out);
-            out.actions
-                .retain(|a| !matches!(a, UiAction::ToolSettingContact { .. }));
-            out.actions.push(UiAction::SetToolSetting {
+            resp.messages
+                .retain(|m| !matches!(m, AppMsg::Ui(UiAction::ToolSettingContact { .. })));
+            resp.messages.push(AppMsg::Ui(UiAction::SetToolSetting {
                 id: (*name).into(),
                 value,
-            });
+            }));
         }
-        _ => {
-            host.set_slider_value(slider_id, value, ContactPhase::Up, out);
-        }
+        _ => {}
     }
-    out.consumed = true;
-    out.needs_rebuild = true;
-    out.a11y_changed = true;
+    resp.consumed = true;
+    resp.needs_rebuild = true;
+    resp.a11y_changed = true;
+    resp
 }

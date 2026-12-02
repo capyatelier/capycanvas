@@ -221,9 +221,9 @@ impl PanelView for LayersPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let drop_hint = self.drop_hint();
-        let rename_geom = self.inline_rename.as_mut().map(|e| (e.layer_id, e.paint_geometry()));
+        let rename_geom = self.inline_rename.as_ref().map(|e| (e.layer_id, e.paint_geometry()));
         let state = LayersPaintState {
             thumbnails: &self.thumbnails,
             swipe_offsets: &self.swipe_offsets,
@@ -531,7 +531,20 @@ fn paint_layers_panel(ctx: &mut PanelContentContext<'_>, body: Rect, state: &Lay
             }
         }
 
-        paint_layer_row(ctx, state, layer, row_r, list_vp, row_tx, scroll_clip, scroll_id, scroll_y, swipe_dx);
+        paint_layer_row(
+            ctx,
+            state,
+            layer,
+            LayerRowLayout {
+                row_r,
+                list_vp,
+                row_tx,
+                scroll_clip,
+                scroll_id,
+                scroll_y,
+                swipe_dx,
+            },
+        );
 
         if let Some((drop_target, fraction)) = state.drop_hint {
             if drop_target == layer.id {
@@ -636,11 +649,7 @@ fn paint_layer_connections(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_layer_row(
-    ctx: &mut PanelContentContext<'_>,
-    state: &LayersPaintState<'_>,
-    layer: &LayerState,
+struct LayerRowLayout {
     row_r: Rect,
     list_vp: Rect,
     row_tx: TransformId,
@@ -648,7 +657,23 @@ fn paint_layer_row(
     scroll_id: ScrollId,
     scroll_y: f32,
     swipe_dx: f32,
+}
+
+fn paint_layer_row(
+    ctx: &mut PanelContentContext<'_>,
+    state: &LayersPaintState<'_>,
+    layer: &LayerState,
+    layout: LayerRowLayout,
 ) {
+    let LayerRowLayout {
+        row_r,
+        list_vp,
+        row_tx,
+        scroll_clip,
+        scroll_id,
+        scroll_y,
+        swipe_dx,
+    } = layout;
     let theme = *ctx.theme;
     let selected = layer.selected || layer.editing;
     let opacity_override = ctx.slider_overrides.iter().find_map(|(id, v)| (*id == SliderId::LayerOpacity(layer.id)).then_some(*v));

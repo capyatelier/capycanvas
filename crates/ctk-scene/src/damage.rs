@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use crate::geometry::PixelRect;
 
-pub const MAX_DAMAGE_HISTORY: usize = 8;
+pub(crate) const MAX_DAMAGE_HISTORY: usize = 8;
 
 #[derive(Clone, Debug, Default)]
 pub struct DamageTracker {

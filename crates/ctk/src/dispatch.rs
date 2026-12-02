@@ -1,7 +1,7 @@
 use ctk_scene::TransformId;
 
 use crate::motion::ScrollFlingAnim;
-use crate::sliders::ScrollKey;
+use crate::sliders::ScrollAreaKey;
 
 pub const DEFAULT_DRAG_SLOP: f32 = 6.0;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
@@ -23,7 +23,7 @@ pub enum PointerSource {
 }
 
 impl PointerSource {
-    pub fn matches_continuation(self, other: Self) -> bool {
+    fn matches_continuation(self, other: Self) -> bool {
         match (self, other) {
             (Self::Mouse { .. }, Self::Mouse { .. }) => true,
             (Self::Touch { id: a }, Self::Touch { id: b }) => a == b,
@@ -32,11 +32,11 @@ impl PointerSource {
         }
     }
 
-    pub fn is_touch(self) -> bool {
+    fn is_touch(self) -> bool {
         matches!(self, Self::Touch { .. })
     }
 
-    pub fn is_pen(self) -> bool {
+    fn is_pen(self) -> bool {
         matches!(self, Self::Pen)
     }
 }
@@ -67,11 +67,10 @@ pub struct ScrollInput {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CaptureAction {
+pub(crate) enum CaptureAction {
     #[default]
     None,
     Request,
-    Keep,
     Release,
 }
 
@@ -80,12 +79,12 @@ pub struct EventResponse<Msg> {
     pub messages: Vec<Msg>,
     pub consumed: bool,
     pub needs_rebuild: bool,
-    pub capture: CaptureAction,
+    pub(crate) capture: CaptureAction,
     pub compositor_override: Option<(TransformId, [f32; 2])>,
     pub clear_compositor_override: Option<TransformId>,
-    pub scroll_update: Option<(ScrollKey, f32)>,
+    pub scroll_update: Option<(ScrollAreaKey, f32)>,
     pub start_scroll_fling: Option<ScrollFlingAnim>,
-    pub cancel_scroll_fling: Option<ScrollKey>,
+    pub cancel_scroll_fling: Option<ScrollAreaKey>,
     pub start_window_move: bool,
     pub glass_changed: bool,
     pub popup_changed: bool,
@@ -115,6 +114,10 @@ impl<Msg> Default for EventResponse<Msg> {
 }
 
 impl<Msg> EventResponse<Msg> {
+    pub fn ignored() -> Self {
+        Self::default()
+    }
+
     pub fn consumed() -> Self {
         Self {
             consumed: true,
@@ -151,12 +154,12 @@ impl<Msg> EventResponse<Msg> {
         self
     }
 
-    pub fn with_override(mut self, tx: TransformId, offset: [f32; 2]) -> Self {
+    pub(crate) fn with_override(mut self, tx: TransformId, offset: [f32; 2]) -> Self {
         self.compositor_override = Some((tx, offset));
         self
     }
 
-    pub fn with_clear_override(mut self, tx: TransformId) -> Self {
+    pub(crate) fn with_clear_override(mut self, tx: TransformId) -> Self {
         self.clear_compositor_override = Some(tx);
         self
     }
@@ -218,11 +221,11 @@ pub enum GestureDecision {
 #[derive(Clone, Copy, Debug)]
 pub struct GestureArbiter {
     pub origin: [f32; 2],
-    pub last_pos: [f32; 2],
-    pub last_ns: u64,
+    last_pos: [f32; 2],
+    last_ns: u64,
     pub velocity: [f32; 2],
     pub decision: GestureDecision,
-    pub slop: f32,
+    slop: f32,
 }
 
 impl GestureArbiter {
@@ -278,31 +281,21 @@ impl GestureArbiter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActiveCapture<K> {
-    pub owner: K,
-    pub source: PointerSource,
-    pub contact_gen: u64,
-    pub origin: [f32; 2],
-    pub current: [f32; 2],
-    pub started_ns: u64,
-    pub moved_past_slop: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ClickRecord {
-    tag: u64,
-    time_ns: u64,
-    pos: [f32; 2],
+struct ActiveCapture<K> {
+    owner: K,
+    source: PointerSource,
+    contact_gen: u64,
+    origin: [f32; 2],
+    current: [f32; 2],
+    started_ns: u64,
+    moved_past_slop: bool,
 }
 
 #[derive(Clone, Debug)]
-pub struct InputDispatcher<K> {
+pub(crate) struct InputDispatcher<K> {
     active_capture: Option<ActiveCapture<K>>,
     next_contact_gen: u64,
-    last_click: Option<ClickRecord>,
-    pub drag_slop: f32,
-    pub double_click_ns: u64,
-    pub double_click_dist: f32,
+    drag_slop: f32,
 }
 
 impl<K> Default for InputDispatcher<K> {
@@ -312,66 +305,37 @@ impl<K> Default for InputDispatcher<K> {
 }
 
 impl<K> InputDispatcher<K> {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             active_capture: None,
             next_contact_gen: 1,
-            last_click: None,
             drag_slop: DEFAULT_DRAG_SLOP,
-            double_click_ns: DEFAULT_DOUBLE_CLICK_NS,
-            double_click_dist: DEFAULT_DOUBLE_CLICK_DIST,
         }
     }
 
-    pub fn has_capture(&self) -> bool {
+    pub(crate) fn has_capture(&self) -> bool {
         self.active_capture.is_some()
-    }
-
-    pub fn active_capture(&self) -> Option<&ActiveCapture<K>> {
-        self.active_capture.as_ref()
     }
 
     pub fn captured_owner(&self) -> Option<K>
     where
-        K: Copy,
+        K: Clone,
     {
-        self.active_capture.as_ref().map(|c| c.owner)
+        self.active_capture.as_ref().map(|c| c.owner.clone())
     }
 
-    pub fn captured_source(&self) -> Option<PointerSource> {
-        self.active_capture.as_ref().map(|c| c.source)
-    }
-
-    pub fn alloc_contact_gen(&mut self) -> u64 {
+    fn alloc_contact_gen(&mut self) -> u64 {
         let generation = self.next_contact_gen;
         self.next_contact_gen = self.next_contact_gen.wrapping_add(1).max(1);
         generation
     }
 
-    pub fn check_and_record_double_click(&mut self, tag: u64, pos: [f32; 2], now_ns: u64) -> bool {
-        let is_double = self.last_click.is_some_and(|prev| {
-            prev.tag == tag
-                && now_ns.saturating_sub(prev.time_ns) <= self.double_click_ns
-                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= self.double_click_dist
-        });
-        if is_double {
-            self.last_click = None;
-        } else {
-            self.last_click = Some(ClickRecord {
-                tag,
-                time_ns: now_ns,
-                pos,
-            });
-        }
-        is_double
-    }
-
-    pub fn cancel_active<Msg>(
+    pub(crate) fn cancel_active<Msg>(
         &mut self,
         cancel_fn: impl FnOnce(K) -> EventResponse<Msg>,
     ) -> EventResponse<Msg>
     where
-        K: Copy,
+        K: Clone,
     {
         let Some(cap) = self.active_capture.take() else {
             return EventResponse::default();
@@ -379,34 +343,25 @@ impl<K> InputDispatcher<K> {
         cancel_fn(cap.owner)
     }
 
-    pub fn on_popup_opened<Msg>(
+    #[cfg(test)]
+    pub(crate) fn on_popup_opened<Msg>(
         &mut self,
         cancel_fn: impl FnOnce(K) -> EventResponse<Msg>,
     ) -> EventResponse<Msg>
     where
-        K: Copy,
+        K: Clone,
     {
         self.cancel_active(cancel_fn)
     }
 
-    pub fn on_pointer_leave<Msg>(
-        &mut self,
-        cancel_fn: impl FnOnce(K) -> EventResponse<Msg>,
-    ) -> EventResponse<Msg>
-    where
-        K: Copy,
-    {
-        self.cancel_active(cancel_fn)
-    }
-
-    pub fn dispatch_pointer<Msg, FHit, FRoute>(
+    pub(crate) fn dispatch_pointer<Msg, FHit, FRoute>(
         &mut self,
         event: PointerEvent,
         hit_fn: FHit,
         mut route_fn: FRoute,
     ) -> EventResponse<Msg>
     where
-        K: Copy,
+        K: Clone,
         FHit: FnOnce([f32; 2]) -> Option<K>,
         FRoute: FnMut(K, &PointerEvent) -> EventResponse<Msg>,
     {
@@ -432,7 +387,7 @@ impl<K> InputDispatcher<K> {
                 let Some(owner) = hit_fn(event.pos) else {
                     return combined;
                 };
-                let resp = route_fn(owner, &event);
+                let resp = route_fn(owner.clone(), &event);
                 if resp.capture == CaptureAction::Request && !resp.popup_changed {
                     let contact_gen = self.alloc_contact_gen();
                     self.active_capture = Some(ActiveCapture {
@@ -461,7 +416,7 @@ impl<K> InputDispatcher<K> {
                 {
                     cap.moved_past_slop = true;
                 }
-                let owner = cap.owner;
+                let owner = cap.owner.clone();
                 let resp = route_fn(owner, &event);
                 if resp.capture == CaptureAction::Release {
                     self.active_capture = None;

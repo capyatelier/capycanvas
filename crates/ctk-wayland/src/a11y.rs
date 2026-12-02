@@ -54,7 +54,7 @@ impl AccessibilityBridge {
         Self::new_lazy(initial, on_action, || {})
     }
 
-    pub fn new_lazy(
+    pub(crate) fn new_lazy(
         initial: TreeUpdate,
         on_action: impl Fn(ActionRequest) + Send + Sync + 'static,
         on_activate: impl Fn() + Send + Sync + 'static,
@@ -81,7 +81,7 @@ impl AccessibilityBridge {
         }
     }
 
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
 

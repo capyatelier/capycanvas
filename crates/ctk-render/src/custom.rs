@@ -2,8 +2,6 @@ use std::sync::{Arc, OnceLock};
 
 use ctk_scene::{CustomDraw, Rect};
 
-use crate::shaders::SurfaceColorSpace;
-
 pub const fn custom_cache_format(surface_format: wgpu::TextureFormat) -> wgpu::TextureFormat {
     match surface_format {
         wgpu::TextureFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgba16Float,
@@ -12,14 +10,13 @@ pub const fn custom_cache_format(surface_format: wgpu::TextureFormat) -> wgpu::T
 }
 
 pub struct CustomRenderInfo<'a> {
-    pub format: wgpu::TextureFormat,
-    pub cache_format: wgpu::TextureFormat,
-    pub color_space: SurfaceColorSpace,
-    pub globals_layout: &'a wgpu::BindGroupLayout,
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) cache_format: wgpu::TextureFormat,
+    pub(crate) globals_layout: &'a wgpu::BindGroupLayout,
     pub storage_layout: &'a wgpu::BindGroupLayout,
     pub frag_storage_layout: &'a wgpu::BindGroupLayout,
-    pub shader_prelude: &'a Arc<str>,
-    pub pipeline_cache: Option<&'a wgpu::PipelineCache>,
+    pub(crate) shader_prelude: &'a Arc<str>,
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
 }
 
 #[derive(Default)]
@@ -44,20 +41,20 @@ pub struct PrewarmQueue {
 }
 
 impl PrewarmQueue {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn push(&mut self, task: impl FnOnce() + Send + 'static) {
+    pub(crate) fn push(&mut self, task: impl FnOnce() + Send + 'static) {
         self.tasks.push(Box::new(task));
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn push(&mut self, _task: impl FnOnce() + 'static) {}
+    fn push(&mut self, _task: impl FnOnce() + 'static) {}
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn spawn(self) -> PrewarmHandle {
+    pub(crate) fn spawn(self) -> PrewarmHandle {
         if self.tasks.is_empty() {
             return PrewarmHandle { thread: None };
         }
@@ -74,7 +71,7 @@ impl PrewarmQueue {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn spawn(self) -> PrewarmHandle {
+    fn spawn(self) -> PrewarmHandle {
         PrewarmHandle {}
     }
 }
@@ -236,7 +233,7 @@ fn build_custom_pipeline_for_format(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn create_custom_pipeline(
+fn create_custom_pipeline(
     device: &wgpu::Device,
     info: &CustomRenderInfo<'_>,
     label: &str,

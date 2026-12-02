@@ -4,11 +4,13 @@ use ctk_scene::{
     Size, SyncedScrollOffset, TextAlign, TransformId, TransformTree,
 };
 
+use crate::dispatch::{CaptureAction, InputDispatcher};
+use crate::hit::{HitEntry, HitShape};
+use crate::retained::SubtreeCache;
 use crate::{
-    CaptureAction, CompositorMotionState, EventResponse, HitEntry, HitShape, InputDispatcher,
-    MouseButton, OwnedHits, PointerEvent, PointerPhase, PointerSource, ResolvedColors,
-    RetainedSubtree, RoutedHit, ScrollController, ScrollHitOffset, ScrollKey, ScrollView,
-    SliderController, SliderGroup, SliderHit, SpliceOffsets, SubtreeBuilder, SubtreeCache,
+    CompositorMotionState, EventResponse, MouseButton, OwnedHits, PointerEvent, PointerPhase,
+    PointerSource, ResolvedColors, RetainedSubtree, RoutedHit, ScrollAreaKey, ScrollController,
+    ScrollHitOffset, ScrollView, SliderController, SliderGroup, SliderHit, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, ThemeMetrics, rect_bits, slider_thumb_offset,
 };
 
@@ -156,7 +158,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
     let mut ctrl: SliderController<u32> = SliderController::new();
     let track = Rect::new(10.0, 20.0, 200.0, 6.0);
-    let tx = TransformId(7);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
 
     let (v0, off0) = ctrl.begin_drag(1, tx, track, false, 0.5, [110.0, 23.0], |f| (f, f));
     assert!((v0 - 0.5).abs() < 1e-4);
@@ -189,10 +192,19 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
 
 #[test]
 fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
-    let mut scroll: ScrollController<&str> = ScrollController::new(ScrollKey(42));
-    let tx = TransformId(9);
+    let area = ScrollAreaKey(42);
+    let mut scroll: ScrollController<&str> = ScrollController::new(area);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let mut scrolls = ScrollTree::new();
+    let sid = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(200.0, 600.0),
+        viewport_size: Size::new(200.0, 200.0),
+        transform: tx,
+    });
 
-    let down = scroll.begin_drag(ScrollId(0), Some(tx), 400.0, [50.0, 100.0], 1_000_000, Some("tap"));
+    let down = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000, Some("tap"));
     assert!(down.consumed);
     let small = scroll.move_drag([50.0, 98.0], 5_000_000);
     assert!(small.compositor_override.is_none());
@@ -200,14 +212,16 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert_eq!(up.messages, vec!["tap"]);
     assert!(up.start_scroll_fling.is_none());
 
-    let _ = scroll.begin_drag(ScrollId(0), Some(tx), 400.0, [50.0, 200.0], 20_000_000, Some("tap"));
+    let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000, Some("tap"));
     let mv = scroll.move_drag([50.0, 140.0], 36_000_000);
     assert_eq!(mv.compositor_override, Some((tx, [0.0, -60.0])));
     let up_fling = scroll.end_drag(40_000_000);
     assert!(up_fling.messages.is_empty());
-    assert!(up_fling.start_scroll_fling.is_some());
+    let fling = up_fling.start_scroll_fling.expect("scroll fling");
+    assert_eq!(fling.key, area);
+    assert_eq!(fling.scroll_id, sid);
 
-    let _ = scroll.begin_drag(ScrollId(0), Some(tx), 400.0, [50.0, 200.0], 50_000_000, None);
+    let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000, None);
     let cancel = scroll.cancel_drag();
     assert_eq!(cancel.clear_compositor_override, Some(tx));
     assert!(!scroll.has_active_drag());
@@ -216,7 +230,7 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
 #[test]
 fn motion_bounds_include_descendant_transforms_for_nested_sliders_and_scrolls() {
     let mut transforms = TransformTree::new();
-    let group_tx = transforms.push(Some(TransformId(0)), [0.0, 0.0], [1.0, 1.0]);
+    let group_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let scroll_tx = transforms.push(Some(group_tx), [0.0, -10.0], [1.0, 1.0]);
     let track = Rect::new(100.0, 100.0, 120.0, 6.0);
     let thumb_tx = transforms.push(
@@ -237,7 +251,7 @@ fn motion_bounds_include_descendant_transforms_for_nested_sliders_and_scrolls() 
         border_width: 1.0,
         transform: thumb_tx,
         clip: None,
-        effect: EffectId(0),
+        effect: EffectId::ROOT,
     });
     let before = list.commands[0].world_bounds(&transforms);
 
@@ -277,7 +291,8 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert!(group.accepts(&1));
     assert!(!group.accepts(&10));
     let track = Rect::new(20.0, 20.0, 200.0, 8.0);
-    let tx = TransformId(7);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let meta = (0.0_f32, 100.0_f32);
     let mut seq = 1u64;
     let down_ev = PointerEvent {
@@ -315,8 +330,16 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert_eq!(cancel.messages, vec![(1, PointerPhase::Cancel, 20.0)]);
     assert!(!group.has_active());
 
-    let mut scroll: ScrollView<u32> = ScrollView::new(ScrollKey(9));
-    let tap_down = scroll.handle_pointer(&down_ev, Some((ScrollId(2), TransformId(8), 200.0)), Some(42));
+    let mut scroll: ScrollView<u32> = ScrollView::new(ScrollAreaKey(9));
+    let mut scrolls = ScrollTree::new();
+    let scroll_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let scroll_id = scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(200.0, 400.0),
+        viewport_size: Size::new(200.0, 200.0),
+        transform: scroll_tx,
+    });
+    let tap_down = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), Some(42));
     assert_eq!(tap_down.capture, CaptureAction::Request);
     let tap_up = scroll.handle_pointer(&PointerEvent { phase: PointerPhase::Up, ..down_ev }, None, None);
     assert_eq!(tap_up.capture, CaptureAction::Release);
@@ -355,19 +378,38 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     assert_eq!(corner_owner, Owner::PanelA);
     assert_eq!(*corner_target, ToyHit::Button(1));
 
+    let mut sub_scrolls = ScrollTree::new();
+    let local_scroll = sub_scrolls.push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(100.0, 240.0),
+        viewport_size: Size::new(100.0, 80.0),
+        transform: TransformId::ROOT,
+    });
+    let mut dst_scrolls = ScrollTree::new();
+    for _ in 0..3 {
+        dst_scrolls.push(ScrollNode {
+            offset: SyncedScrollOffset::default(),
+            content_size: Size::new(100.0, 100.0),
+            viewport_size: Size::new(100.0, 100.0),
+            transform: TransformId::ROOT,
+        });
+    }
+    let scroll_offset = dst_scrolls.splice(sub_scrolls.nodes());
+    let rebased_scroll = scroll_offset.rebase(local_scroll);
+
     let entries = vec![
         HitEntry {
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             shape: HitShape::Rect,
             blocks_canvas: true,
             scroll_id: None,
-            target: ToyHit::ScrollViewport { scroll_id: ScrollId(1) },
+            target: ToyHit::ScrollViewport { scroll_id: local_scroll },
         },
         HitEntry {
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             shape: HitShape::Rect,
             blocks_canvas: true,
-            scroll_id: Some(ScrollId(1)),
+            scroll_id: Some(local_scroll),
             target: ToyHit::Row { id: 9, rect: Rect::new(5.0, 50.0, 90.0, 20.0) },
         },
     ];
@@ -375,10 +417,10 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         &entries,
         &[Owner::PanelA],
         [200.0, 100.0],
-        3,
-        |t, dx, dy, scroll_base| match t {
+        scroll_offset,
+        |t, dx, dy, offset| match t {
             ToyHit::ScrollViewport { scroll_id } => ToyHit::ScrollViewport {
-                scroll_id: ScrollId(scroll_id.0 + scroll_base),
+                scroll_id: offset.rebase(*scroll_id),
             },
             ToyHit::Row { id, rect } => ToyHit::Row {
                 id: *id,
@@ -390,7 +432,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     );
 
     let scroll_offsets = [ScrollHitOffset {
-        scroll_id: ScrollId(4),
+        scroll_id: rebased_scroll,
         viewport_rect: Rect::new(200.0, 100.0, 100.0, 80.0),
         delta_y: -30.0,
     }];
@@ -426,7 +468,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             |t, _| t.clone(),
         )
         .expect("scroll viewport stays unshifted");
-    assert_eq!(vp_target, ToyHit::ScrollViewport { scroll_id: ScrollId(4) });
+    assert_eq!(vp_target, ToyHit::ScrollViewport { scroll_id: rebased_scroll });
     assert_eq!(vp_hit_rect, Rect::new(200.0, 100.0, 100.0, 80.0));
 
     let matched = hits.hit_test_matching([40.0, 50.0], |_rect, owner, target| match target {
@@ -465,17 +507,9 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     assert!(hits.is_empty());
 }
 
-#[test]
-fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_and_transforms() {
-    let mut cache: SubtreeCache<u32, ToyHit, Owner> = SubtreeCache::default();
-    let mut build_count = 0usize;
-    let root_tx = TransformId(2);
-    let child_tx = TransformId(3);
-    let base_rect = Rect::new(10.0, 20.0, 120.0, 80.0);
-    assert_ne!(rect_bits(base_rect), rect_bits(base_rect.translate(1.0, 0.0)));
-
-    let colors = ResolvedColors {
-        dark: true,
+fn test_colors(dark: bool) -> ResolvedColors {
+    ResolvedColors {
+        dark,
         panel_glass: [0.2, 0.2, 0.2, 0.8],
         strip_glass: [0.2, 0.2, 0.2, 0.8],
         source_glass: [0.2, 0.2, 0.2, 0.8],
@@ -500,7 +534,21 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         expanded_shadow: [0.0, 0.0, 0.0, 0.34],
         drop_hint_body: [0.3, 0.6, 1.0, 0.16],
         drop_hint_border: [0.3, 0.6, 1.0, 0.72],
-    };
+    }
+}
+
+#[test]
+fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_and_transforms() {
+    let mut cache: SubtreeCache<u32, ToyHit, Owner> = SubtreeCache::default();
+    let mut build_count = 0usize;
+    let mut alloc_transforms = TransformTree::new();
+    let _unused_tx = alloc_transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let root_tx = alloc_transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let child_tx = alloc_transforms.push(Some(root_tx), [4.0, 6.0], [1.0, 1.0]);
+    let base_rect = Rect::new(10.0, 20.0, 120.0, 80.0);
+    assert_ne!(rect_bits(base_rect), rect_bits(base_rect.translate(1.0, 0.0)));
+
+    let colors = test_colors(true);
 
     let make_subtree = |rev: u64| -> RetainedSubtree<ToyHit, Owner> {
         let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0);
@@ -524,7 +572,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             &colors,
             &ThemeMetrics::DEFAULT,
             root_tx,
-            EffectId(0),
+            EffectId::ROOT,
         );
         let clip0 = builder.clips.push(ClipNode {
             parent: None,
@@ -553,7 +601,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             0.0,
             child_tx,
             Some(clip1),
-            EffectId(0),
+            EffectId::ROOT,
         );
         builder.push_icon(
             Rect::new(60.0, 25.0, 16.0, 16.0),
@@ -561,7 +609,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             [1.0; 4],
             child_tx,
             Some(clip0),
-            EffectId(0),
+            EffectId::ROOT,
         );
         builder.push_text(
             "demo",
@@ -572,7 +620,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             TextAlign::Start,
             child_tx,
             Some(clip1),
-            EffectId(0),
+            EffectId::ROOT,
         );
         builder.hits.push(
             Rect::new(15.0, 25.0, 40.0, 20.0),
@@ -634,14 +682,14 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         parent: None,
         rect: Rect::new(0.0, 0.0, 800.0, 600.0),
         radii: Radii::ZERO,
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
     });
     let mut scrolls = ScrollTree::new();
     let _pre_scroll = scrolls.push(ScrollNode {
         offset: SyncedScrollOffset::default(),
         content_size: Size::new(100.0, 200.0),
         viewport_size: Size::new(100.0, 100.0),
-        transform: TransformId(0),
+        transform: TransformId::ROOT,
     });
     let mut list = DisplayList::new(Size::new(800.0, 600.0), 1.0);
     let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new();
@@ -658,29 +706,26 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let offsets = subtree.splice_into(
         [100.0, 50.0],
         &mut target,
-        |t, dx, dy, scroll_base| match t {
+        |t, dx, dy, scroll_offset| match t {
             ToyHit::Row { id, rect } => ToyHit::Row {
                 id: *id,
                 rect: rect.translate(dx, dy),
             },
             ToyHit::ScrollViewport { scroll_id } => ToyHit::ScrollViewport {
-                scroll_id: ScrollId(scroll_id.0 + scroll_base),
+                scroll_id: scroll_offset.rebase(*scroll_id),
             },
             ToyHit::Button(id) => ToyHit::Button(*id),
         },
         |_| Owner::PanelB,
     );
-    assert_eq!(
-        offsets,
-        SpliceOffsets {
-            clip_base: 1,
-            scroll_base: 1,
-        }
-    );
+    assert!(!offsets.clip.is_zero());
+    assert!(!offsets.scroll.is_zero());
 
     assert_eq!(transforms.get(root_tx).unwrap().translation, [100.0, 50.0]);
     assert_eq!(transforms.get(child_tx).unwrap().translation, [4.0, 6.0]);
-    assert_eq!(clips.get(ClipId(2)).unwrap().parent, Some(ClipId(1)));
+    let clip_ids: Vec<ClipId> = clips.ids().collect();
+    assert_eq!(clip_ids.len(), 3);
+    assert_eq!(clips.get(clip_ids[2]).unwrap().parent, Some(clip_ids[1]));
     assert_eq!(scrolls.len(), 2);
     assert_eq!(still_backdrops.len(), 1);
     assert_eq!(still_backdrops[0].rect, base_rect.translate(100.0, 50.0));
@@ -699,7 +744,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         .collect();
     assert_eq!(
         rebased_clips,
-        vec![None, None, Some(ClipId(2)), Some(ClipId(1)), Some(ClipId(2))]
+        vec![None, None, Some(clip_ids[2]), Some(clip_ids[1]), Some(clip_ids[2])]
     );
 
     let (_, btn_owner, btn_target, btn_rect) = hits
@@ -709,8 +754,11 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     assert_eq!(*btn_target, ToyHit::Button(1));
     assert_eq!(btn_rect, Rect::new(115.0, 75.0, 40.0, 20.0));
 
+    let rebased_scroll = offsets.scroll.rebase(
+        subtree.hits[1].scroll_id.expect("subtree scroll id"),
+    );
     let scroll_offsets = [ScrollHitOffset {
-        scroll_id: ScrollId(1),
+        scroll_id: rebased_scroll,
         viewport_rect: Rect::new(100.0, 50.0, 160.0, 120.0),
         delta_y: -15.0,
     }];
@@ -739,40 +787,10 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     );
 }
 
-struct ToyRegion {
-    parent: accesskit::NodeId,
-    node_id: accesskit::NodeId,
-    label: &'static str,
-    focus_priority: Option<crate::FocusPriority>,
-    calls: usize,
-}
-
-impl crate::Region<Rect, usize, &'static str> for ToyRegion {
-    fn emit(&self, bounds: &Rect, tree: &mut crate::TreeBuilder) {
-        tree.push_child(self.parent, self.node_id, crate::a11y::labeled_button(self.label, self.label, *bounds));
-        if let Some(p) = self.focus_priority {
-            tree.request_focus(p, self.node_id);
-        }
-    }
-
-    fn action(&mut self, counter: &mut usize, req: &accesskit::ActionRequest) -> Option<&'static str> {
-        self.calls += 1;
-        if req.action == accesskit::Action::Click && req.target_node == self.node_id {
-            *counter += 1;
-            Some(self.label)
-        } else {
-            None
-        }
-    }
-}
-
 #[test]
-fn a11y_tree_builder_assembles_parents_focus_and_routes_by_owner() {
+fn a11y_tree_builder_assembles_parents_focus_and_keyed_owners() {
     let (root_id, container_id, fallback_id) = (accesskit::NodeId(1), accesskit::NodeId(2), accesskit::NodeId(3));
     let (id0, id1, id2) = (accesskit::NodeId(10), accesskit::NodeId(20), accesskit::NodeId(30));
-    let mut r0 = ToyRegion { parent: container_id, node_id: id0, label: "first", focus_priority: Some(crate::FocusPriority::SEARCH), calls: 0 };
-    let mut r1 = ToyRegion { parent: container_id, node_id: id1, label: "second", focus_priority: Some(crate::FocusPriority::MODAL), calls: 0 };
-    let mut r2 = ToyRegion { parent: root_id, node_id: id2, label: "third", focus_priority: Some(crate::FocusPriority::MODAL), calls: 0 };
 
     let bounds = Rect::new(10.0, 20.0, 100.0, 30.0);
     let mut builder = crate::TreeBuilder::new(root_id, fallback_id)
@@ -782,39 +800,41 @@ fn a11y_tree_builder_assembles_parents_focus_and_routes_by_owner() {
     container.set_children(vec![fallback_id]);
     builder.push_node(fallback_id, accesskit::Node::new(accesskit::Role::Pane));
     builder.push_child(root_id, container_id, container);
-    {
-        let regions: [&mut dyn crate::Region<Rect, usize, &'static str>; 3] = [&mut r0, &mut r1, &mut r2];
-        builder.emit_regions(&regions, &bounds);
-    }
+    builder.emit_keyed("first", |tree| {
+        tree.push_child(container_id, id0, crate::a11y::labeled_button("first", "first", bounds));
+        tree.request_focus(crate::FocusPriority::SEARCH, id0);
+    });
+    builder.emit_keyed("second", |tree| {
+        tree.push_child(container_id, id1, crate::a11y::labeled_button("second", "second", bounds));
+        tree.request_focus(crate::FocusPriority::MODAL, id1);
+    });
+    builder.emit_keyed("third", |tree| {
+        tree.push_child(root_id, id2, crate::a11y::labeled_button("third", "third", bounds));
+        tree.request_focus(crate::FocusPriority::MODAL, id2);
+    });
     assert!(!builder.push_node(id0, accesskit::Node::new(accesskit::Role::Button)));
     assert_eq!(builder.node(id0).and_then(|n| n.label()), Some("first"));
 
     let built = builder.finish(accesskit::Node::new(accesskit::Role::Window));
     assert_eq!(built.update.focus, id2);
-    assert_eq!((built.owners.owner_of(id0), built.owners.owner_of(id1), built.owners.owner_of(id2), built.owners.owner_of(root_id)), (Some(0), Some(1), Some(2), None));
+    assert_eq!(
+        (
+            built.owners.owner_of(id0),
+            built.owners.owner_of(id1),
+            built.owners.owner_of(id2),
+            built.owners.owner_of(root_id),
+        ),
+        (Some("first"), Some("second"), Some("third"), None)
+    );
     let nodes: std::collections::HashMap<_, _> = built.update.nodes.into_iter().collect();
     assert_eq!(nodes[&root_id].children(), &[container_id, id2]);
     assert_eq!(nodes[&container_id].children(), &[fallback_id, id0, id1]);
 
-    let mut handled = 0usize;
-    let click = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: id1, data: None };
-    let inc = accesskit::ActionRequest { action: accesskit::Action::Increment, ..click.clone() };
-    let mut regions: [&mut dyn crate::Region<Rect, usize, &'static str>; 3] = [&mut r0, &mut r1, &mut r2];
-    assert_eq!(built.owners.route_action(&mut regions, &mut handled, &click), Some("second"));
-    assert_eq!(built.owners.route_action(&mut regions, &mut handled, &inc), None);
-    drop(regions);
-    assert_eq!((handled, r0.calls, r1.calls, r2.calls), (1, 0, 2, 0));
-
-    let mut regions: [&mut dyn crate::Region<Rect, usize, &'static str>; 3] = [&mut r0, &mut r1, &mut r2];
-    assert_eq!(crate::NodeOwners::default().route_action(&mut regions, &mut handled, &click), Some("second"));
-    drop(regions);
-    assert_eq!((handled, r0.calls, r1.calls, r2.calls), (2, 1, 3, 0));
-
-    let mut b_present = crate::TreeBuilder::new(root_id, fallback_id).with_requested_focus(Some(id0));
+    let mut b_present = crate::TreeBuilder::<usize>::new(root_id, fallback_id).with_requested_focus(Some(id0));
     b_present.push_child(root_id, id0, accesskit::Node::new(accesskit::Role::Button));
     assert_eq!(b_present.finish(accesskit::Node::new(accesskit::Role::Window)).update.focus, id0);
 
-    let mut b_missing = crate::TreeBuilder::new(root_id, fallback_id).with_requested_focus(Some(accesskit::NodeId(99)));
+    let mut b_missing = crate::TreeBuilder::<usize>::new(root_id, fallback_id).with_requested_focus(Some(accesskit::NodeId(99)));
     b_missing.push_child(root_id, fallback_id, accesskit::Node::new(accesskit::Role::Pane));
     assert_eq!(b_missing.finish(accesskit::Node::new(accesskit::Role::Window)).update.focus, fallback_id);
 }
@@ -890,4 +910,845 @@ fn placement_places_flips_aligns_and_clamps_within_viewport() {
     assert!(placed.flipped);
     assert!(placed.rect.max_x() <= vp.max_x() && placed.rect.y >= 0.0);
     assert_eq!(popup.placed_rect(vp), placed.rect);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ToyKey {
+    Button,
+    Slider,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ToyTarget {
+    ButtonHit(u32),
+    SliderHit(Rect),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ToyMsg {
+    Pressed(u32),
+    Dragged(f32),
+    A11yClicked(ToyKey),
+}
+
+struct ToyCtx<'a> {
+    button_gen: u64,
+    slider_gen: u64,
+    button_offset: [f32; 2],
+    slider_visible: bool,
+    root_a11y: accesskit::NodeId,
+    label: &'a str,
+    routed_events: usize,
+}
+
+struct ToyButton {
+    rect: Rect,
+    tx: TransformId,
+    node_id: accesskit::NodeId,
+    builds: usize,
+    pointer_calls: usize,
+    a11y_calls: usize,
+}
+
+struct ToySlider {
+    rect: Rect,
+    node_id: accesskit::NodeId,
+    dragging: bool,
+    builds: usize,
+    pointer_calls: usize,
+    a11y_calls: usize,
+}
+
+enum ToyComponent {
+    Button(ToyButton),
+    Slider(ToySlider),
+}
+
+impl crate::Component for ToyComponent {
+    type Key = ToyKey;
+    type Ctx<'a> = ToyCtx<'a>;
+    type Target = ToyTarget;
+    type Msg = ToyMsg;
+
+    fn key(&self) -> ToyKey {
+        match self {
+            Self::Button(_) => ToyKey::Button,
+            Self::Slider(_) => ToyKey::Slider,
+        }
+    }
+
+    fn visible(&self, ctx: &ToyCtx<'_>) -> bool {
+        match self {
+            Self::Button(_) => true,
+            Self::Slider(_) => ctx.slider_visible,
+        }
+    }
+
+    fn translation(&self, ctx: &ToyCtx<'_>) -> [f32; 2] {
+        match self {
+            Self::Button(_) => ctx.button_offset,
+            Self::Slider(_) => [0.0, 0.0],
+        }
+    }
+
+    fn fingerprint(&self, ctx: &ToyCtx<'_>) -> u64 {
+        match self {
+            Self::Button(_) => ctx.button_gen,
+            Self::Slider(_) => ctx.slider_gen,
+        }
+    }
+
+    fn build(
+        &mut self,
+        _ctx: &ToyCtx<'_>,
+        out: &mut crate::SubtreeBuilder<ToyTarget, ToyKey>,
+    ) {
+        match self {
+            Self::Button(btn) => {
+                btn.builds += 1;
+                out.set_root_transform(btn.tx);
+                out.base_rect = btn.rect;
+                out.push_quad(
+                    btn.rect,
+                    Radii::uniform(6.0),
+                    ShapeKind::Squircle,
+                    [0.2, 0.4, 0.8, 1.0],
+                    [0.0; 4],
+                    0.0,
+                    btn.tx,
+                    None,
+                    EffectId::ROOT,
+                );
+                out.hits.push(btn.rect, true, None, ToyTarget::ButtonHit(7));
+            }
+            Self::Slider(sl) => {
+                sl.builds += 1;
+                out.base_rect = sl.rect;
+                out.push_quad(
+                    sl.rect,
+                    Radii::uniform(4.0),
+                    ShapeKind::Squircle,
+                    [0.8, 0.3, 0.2, 1.0],
+                    [0.0; 4],
+                    0.0,
+                    TransformId::ROOT,
+                    None,
+                    EffectId::ROOT,
+                );
+                out.hits.push(sl.rect, true, None, ToyTarget::SliderHit(sl.rect));
+            }
+        }
+    }
+
+    fn accessibility(&self, ctx: &ToyCtx<'_>, tree: &mut crate::TreeBuilder<ToyKey>) {
+        match self {
+            Self::Button(btn) => {
+                let node = crate::a11y::labeled_button(
+                    "toy-btn",
+                    ctx.label,
+                    btn.rect.translate(ctx.button_offset[0], ctx.button_offset[1]),
+                );
+                tree.push_child(ctx.root_a11y, btn.node_id, node);
+            }
+            Self::Slider(sl) => {
+                let mut node = accesskit::Node::new(accesskit::Role::Slider);
+                node.set_label("toy-slider");
+                node.set_bounds(crate::a11y::ak_rect(sl.rect));
+                node.add_action(accesskit::Action::Click);
+                tree.push_child(ctx.root_a11y, sl.node_id, node);
+            }
+        }
+    }
+
+    fn handle(
+        &mut self,
+        ctx: &mut ToyCtx<'_>,
+        hit: Option<&crate::RoutedHit<ToyTarget, ToyKey>>,
+        _hit_rect: Rect,
+        input: crate::ComponentInput<'_>,
+    ) -> EventResponse<ToyMsg> {
+        let crate::ComponentInput::Pointer(ev) = input else {
+            return EventResponse::ignored();
+        };
+        ctx.routed_events += 1;
+        match self {
+            Self::Button(btn) => {
+                btn.pointer_calls += 1;
+                if ev.phase == PointerPhase::Down
+                    && let Some(crate::RoutedHit {
+                        target: ToyTarget::ButtonHit(id),
+                        ..
+                    }) = hit
+                {
+                    EventResponse::action(ToyMsg::Pressed(*id))
+                } else {
+                    EventResponse::ignored()
+                }
+            }
+            Self::Slider(sl) => {
+                sl.pointer_calls += 1;
+                match ev.phase {
+                    PointerPhase::Down => {
+                        sl.dragging = true;
+                        EventResponse::action(ToyMsg::Dragged(ev.pos[0])).with_capture()
+                    }
+                    PointerPhase::Move if sl.dragging => {
+                        EventResponse::action(ToyMsg::Dragged(ev.pos[0]))
+                    }
+                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if sl.dragging => {
+                        sl.dragging = false;
+                        EventResponse::consumed().with_release()
+                    }
+                    _ => EventResponse::ignored(),
+                }
+            }
+        }
+    }
+
+    fn accessibility_action(
+        &mut self,
+        ctx: &mut ToyCtx<'_>,
+        req: &accesskit::ActionRequest,
+    ) -> Option<EventResponse<ToyMsg>> {
+        ctx.routed_events += 1;
+        match self {
+            Self::Button(btn) => {
+                btn.a11y_calls += 1;
+                (req.target_node == btn.node_id && req.action == accesskit::Action::Click)
+                    .then(|| EventResponse::action(ToyMsg::A11yClicked(ToyKey::Button)))
+            }
+            Self::Slider(sl) => {
+                sl.a11y_calls += 1;
+                (req.target_node == sl.node_id && req.action == accesskit::Action::Click)
+                    .then(|| EventResponse::action(ToyMsg::A11yClicked(ToyKey::Slider)))
+            }
+        }
+    }
+}
+
+fn splice_toy_scene(
+    host: &mut crate::Components<ToyComponent>,
+    ctx: &ToyCtx<'_>,
+) -> (TransformTree, DisplayList, crate::OwnedHits<ToyTarget, ToyKey>) {
+    let mut transforms = TransformTree::new();
+    let mut clips = ClipTree::new();
+    let mut scrolls = ScrollTree::new();
+    let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+    let mut hits = crate::OwnedHits::new();
+    let mut backdrops = Vec::new();
+    let mut target = crate::SubtreeSpliceTarget {
+        transforms: &mut transforms,
+        clips: &mut clips,
+        scrolls: &mut scrolls,
+        list: &mut list,
+        hits: &mut hits,
+        still_backdrops: &mut backdrops,
+    };
+    host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target, |t, dx, dy, _| match t {
+        ToyTarget::ButtonHit(id) => ToyTarget::ButtonHit(*id),
+        ToyTarget::SliderHit(r) => ToyTarget::SliderHit(r.translate(dx, dy)),
+    });
+    (transforms, list, hits)
+}
+
+#[test]
+fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
+    let root_id = accesskit::NodeId(1);
+    let btn_node = accesskit::NodeId(10);
+    let slider_node = accesskit::NodeId(20);
+    let mut alloc_tx = TransformTree::new();
+    let btn_tx = alloc_tx.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+
+    let mut host = crate::Components::new();
+    host.push(ToyComponent::Button(ToyButton {
+        rect: Rect::new(10.0, 10.0, 80.0, 30.0),
+        tx: btn_tx,
+        node_id: btn_node,
+        builds: 0,
+        pointer_calls: 0,
+        a11y_calls: 0,
+    }));
+    host.push(ToyComponent::Slider(ToySlider {
+        rect: Rect::new(10.0, 60.0, 120.0, 24.0),
+        node_id: slider_node,
+        dragging: false,
+        builds: 0,
+        pointer_calls: 0,
+        a11y_calls: 0,
+    }));
+
+    let mut ctx = ToyCtx {
+        button_gen: 1,
+        slider_gen: 1,
+        button_offset: [0.0, 0.0],
+        slider_visible: true,
+        root_a11y: root_id,
+        label: "Apply",
+        routed_events: 0,
+    };
+
+    let (_, list0, _) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(list0.commands.len(), 2);
+    let btn_rev0 = host.revision(&ToyKey::Button).unwrap();
+    let sl_rev0 = host.revision(&ToyKey::Slider).unwrap();
+
+    ctx.button_offset = [50.0, 20.0];
+    let (transforms1, list1, hits1) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(list1.commands.len(), 2);
+    assert_eq!(host.revision(&ToyKey::Button), Some(btn_rev0));
+    assert_eq!(host.revision(&ToyKey::Slider), Some(sl_rev0));
+    assert_eq!(transforms1.get(btn_tx).unwrap().translation, [50.0, 20.0]);
+
+    ctx.slider_gen = 2;
+    let (_, _, hits2) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(host.revision(&ToyKey::Button), Some(btn_rev0));
+    assert_eq!(host.revision(&ToyKey::Slider), Some(sl_rev0 + 1));
+
+    let builds = |h: &crate::Components<ToyComponent>| {
+        let b = match h.get(&ToyKey::Button).unwrap() {
+            ToyComponent::Button(x) => x.builds,
+            _ => unreachable!(),
+        };
+        let s = match h.get(&ToyKey::Slider).unwrap() {
+            ToyComponent::Slider(x) => x.builds,
+            _ => unreachable!(),
+        };
+        (b, s)
+    };
+    assert_eq!(builds(&host), (1, 2));
+
+    let (_, owner_b, _, _) = hits1.hit_test_owned([70.0, 40.0]).expect("translated button hit");
+    assert_eq!(owner_b, ToyKey::Button);
+    let (_, owner_s, _, _) = hits2.hit_test_owned([40.0, 70.0]).expect("slider hit");
+    assert_eq!(owner_s, ToyKey::Slider);
+
+    let click_btn = host.route_pointer(
+        &mut ctx,
+        &hits2,
+        PointerEvent {
+            source: PointerSource::Mouse {
+                button: MouseButton::Primary,
+            },
+            phase: PointerPhase::Down,
+            pos: [70.0, 40.0],
+            viewport: [400.0, 300.0],
+            now_ns: 1,
+        },
+    );
+    assert_eq!(click_btn.messages, vec![ToyMsg::Pressed(7)]);
+
+    let miss = host.route_pointer(
+        &mut ctx,
+        &hits2,
+        PointerEvent {
+            source: PointerSource::Mouse {
+                button: MouseButton::Primary,
+            },
+            phase: PointerPhase::Down,
+            pos: [350.0, 250.0],
+            viewport: [400.0, 300.0],
+            now_ns: 2,
+        },
+    );
+    assert!(!miss.consumed);
+
+    let down_sl = host.route_pointer(
+        &mut ctx,
+        &hits2,
+        PointerEvent {
+            source: PointerSource::Mouse {
+                button: MouseButton::Primary,
+            },
+            phase: PointerPhase::Down,
+            pos: [40.0, 70.0],
+            viewport: [400.0, 300.0],
+            now_ns: 3,
+        },
+    );
+    assert_eq!(down_sl.messages, vec![ToyMsg::Dragged(40.0)]);
+    assert_eq!(host.captured_owner(), Some(ToyKey::Slider));
+
+    let move_sl = host.route_pointer(
+        &mut ctx,
+        &hits2,
+        PointerEvent {
+            source: PointerSource::Mouse {
+                button: MouseButton::Primary,
+            },
+            phase: PointerPhase::Move,
+            pos: [95.0, 70.0],
+            viewport: [400.0, 300.0],
+            now_ns: 4,
+        },
+    );
+    assert_eq!(move_sl.messages, vec![ToyMsg::Dragged(95.0)]);
+
+    let up_sl = host.route_pointer(
+        &mut ctx,
+        &hits2,
+        PointerEvent {
+            source: PointerSource::Mouse {
+                button: MouseButton::Primary,
+            },
+            phase: PointerPhase::Up,
+            pos: [95.0, 70.0],
+            viewport: [400.0, 300.0],
+            now_ns: 5,
+        },
+    );
+    assert!(up_sl.consumed);
+    assert!(!host.has_capture());
+
+    let tree0 = host.build_accessibility(
+        &ctx,
+        crate::TreeBuilder::new(root_id, btn_node),
+        accesskit::Node::new(accesskit::Role::Window),
+    );
+    let nodes0: std::collections::HashMap<_, _> = tree0.nodes.into_iter().collect();
+    assert_eq!(nodes0[&root_id].children(), &[btn_node, slider_node]);
+    assert_eq!(host.a11y_owner_of(btn_node), Some(ToyKey::Button));
+    assert_eq!(host.a11y_owner_of(slider_node), Some(ToyKey::Slider));
+
+    let req_slider = accesskit::ActionRequest {
+        action: accesskit::Action::Click,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: slider_node,
+        data: None,
+    };
+    let a11y_sl = host
+        .route_accessibility_action(&mut ctx, &req_slider)
+        .expect("slider a11y handled");
+    assert_eq!(a11y_sl.messages, vec![ToyMsg::A11yClicked(ToyKey::Slider)]);
+    let a11y_counts = |h: &crate::Components<ToyComponent>| {
+        let b = match h.get(&ToyKey::Button).unwrap() {
+            ToyComponent::Button(x) => x.a11y_calls,
+            _ => unreachable!(),
+        };
+        let s = match h.get(&ToyKey::Slider).unwrap() {
+            ToyComponent::Slider(x) => x.a11y_calls,
+            _ => unreachable!(),
+        };
+        (b, s)
+    };
+    assert_eq!(a11y_counts(&host), (0, 1));
+
+    let req_btn = accesskit::ActionRequest {
+        target_node: btn_node,
+        ..req_slider
+    };
+    let a11y_btn = host
+        .route_accessibility_action(&mut ctx, &req_btn)
+        .expect("button a11y handled");
+    assert_eq!(a11y_btn.messages, vec![ToyMsg::A11yClicked(ToyKey::Button)]);
+    assert_eq!(a11y_counts(&host), (1, 1));
+    assert_eq!(ctx.routed_events, 6);
+
+    host.sync_order(&[ToyKey::Slider, ToyKey::Button], |_| unreachable!());
+    assert_eq!(host.revision(&ToyKey::Button), Some(btn_rev0));
+    assert_eq!(host.revision(&ToyKey::Slider), Some(sl_rev0 + 1));
+
+    let tree1 = host.build_accessibility(
+        &ctx,
+        crate::TreeBuilder::new(root_id, btn_node),
+        accesskit::Node::new(accesskit::Role::Window),
+    );
+    let nodes1: std::collections::HashMap<_, _> = tree1.nodes.into_iter().collect();
+    assert_eq!(nodes1[&root_id].children(), &[slider_node, btn_node]);
+
+    ctx.slider_visible = false;
+    let (_, list_hidden, _) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(list_hidden.commands.len(), 1);
+    assert_eq!(builds(&host), (1, 2));
+}
+
+#[test]
+fn slider_and_widget_props_paint_expected_commands_and_layouts() {
+    let colors = test_colors(true);
+    let slider_style = crate::SliderStyle::default();
+    let widget_style = crate::WidgetStyle::default();
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let thumb_tx = transforms.push(Some(tx), [0.0, 0.0], [1.0, 1.0]);
+    let mut base_clips = ClipTree::new();
+    let clip = Some(base_clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+        radii: Radii::ZERO,
+        transform: tx,
+    }));
+    let mut effects = EffectTree::new();
+    let effect = effects.push(Some(EffectId::ROOT), 0.9);
+
+    let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+    let labeled_rect = Rect::new(10.0, 20.0, 200.0, 36.0);
+    let labeled_layout = crate::LabeledSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        label: "Opacity",
+        readout: "50%",
+        fill: 0.5,
+        rect: labeled_rect,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert!(labeled_layout.label_rect.max_x() < labeled_layout.readout_rect.x);
+    assert!(labeled_layout.track_rect.y > labeled_layout.label_rect.y);
+    assert_eq!(list.commands.len(), 5);
+    assert!(matches!(
+        &list.commands[0],
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Opacity" && run.transform == tx && run.clip == clip && run.effect == effect
+    ));
+    assert!(matches!(
+        &list.commands[1],
+        DrawCmd::TextRun(run) if run.text.as_ref() == "50%" && run.align == TextAlign::End
+    ));
+    assert!(matches!(
+        &list.commands[4],
+        DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, clip: c, effect: e, .. }
+            if *transform == thumb_tx && *c == clip && *e == effect
+    ));
+
+    list.clear();
+    crate::LabeledSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        label: "Opacity",
+        readout: "0%",
+        fill: 0.0,
+        rect: labeled_rect,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert_eq!(list.commands.len(), 4);
+
+    list.clear();
+    let mut clips = ClipTree::new();
+    let parent_clip = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+        radii: Radii::ZERO,
+        transform: tx,
+    });
+    let compact_rect = Rect::new(10.0, 70.0, 90.0, 24.0);
+    let compact_text_rect = crate::CompactSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        readout: "60%",
+        fill: 0.6,
+        enabled: true,
+        rect: compact_rect,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip: Some(parent_clip),
+        effect,
+    }
+    .paint(&mut list, &mut clips);
+    let clip_ids: Vec<ClipId> = clips.ids().collect();
+    assert_eq!(clip_ids.len(), 2);
+    let fill_clip = clip_ids[1];
+    assert_eq!(clips.get(fill_clip).unwrap().parent, Some(parent_clip));
+    assert_eq!(list.commands.len(), 3);
+    assert_eq!(compact_text_rect.height, slider_style.compact_text_height);
+    assert!(matches!(
+        &list.commands[1],
+        DrawCmd::QuadSdf { transform, clip: Some(c), .. } if *transform == thumb_tx && *c == fill_clip
+    ));
+    assert!(matches!(
+        &list.commands[2],
+        DrawCmd::TextRun(run) if run.text.as_ref() == "60%" && run.color == colors.text
+    ));
+
+    list.clear();
+    crate::CompactSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        readout: "0%",
+        fill: 0.0,
+        enabled: false,
+        rect: compact_rect,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip: Some(parent_clip),
+        effect,
+    }
+    .paint(&mut list, &mut clips);
+    assert_eq!(list.commands.len(), 2);
+    assert!(matches!(
+        &list.commands[1],
+        DrawCmd::TextRun(run) if run.color == colors.secondary_text
+    ));
+
+    list.clear();
+    let vert_track = crate::AxisSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        readout: "48px",
+        fill: 0.75,
+        vertical: true,
+        rect: Rect::new(10.0, 10.0, 44.0, 140.0),
+        radius: 10.0,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert!(vert_track.height > vert_track.width);
+    assert_eq!(list.commands.len(), 5);
+    assert!(matches!(
+        &list.commands[4],
+        DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, .. } if *transform == thumb_tx
+    ));
+
+    list.clear();
+    let horiz_track = crate::AxisSliderProps {
+        colors: &colors,
+        style: &slider_style,
+        readout: "48px",
+        fill: 0.25,
+        vertical: false,
+        rect: Rect::new(10.0, 10.0, 180.0, 36.0),
+        radius: 10.0,
+        transform: tx,
+        thumb_transform: thumb_tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert!(horiz_track.width > horiz_track.height);
+    assert_eq!(list.commands.len(), 5);
+
+    list.clear();
+    let sep_rect = Rect::new(12.0, 90.0, 160.0, 1.0);
+    crate::SeparatorProps {
+        colors: &colors,
+        rect: sep_rect,
+        transform: tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert_eq!(list.commands.len(), 1);
+    assert!(matches!(
+        &list.commands[0],
+        DrawCmd::QuadSdf { rect, radii, fill, transform, clip: c, effect: e, .. }
+            if *rect == sep_rect && *radii == Radii::ZERO && *fill == colors.border && *transform == tx && *c == clip && *e == effect
+    ));
+
+    list.clear();
+    let menu_rect = Rect::new(10.0, 110.0, 180.0, 28.0);
+    let with_icon = crate::MenuButtonProps {
+        colors: &colors,
+        style: &widget_style,
+        rect: menu_rect,
+        icon: Some("brush-symbolic"),
+        label: "Normal",
+        transform: tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert!(with_icon.icon_rect.is_some());
+    assert!(with_icon.text_rect.x > with_icon.icon_rect.unwrap().max_x());
+    assert!(with_icon.chevron_rect.x > with_icon.text_rect.max_x());
+    assert_eq!(list.commands.len(), 4);
+
+    list.clear();
+    let without_icon = crate::MenuButtonProps {
+        colors: &colors,
+        style: &widget_style,
+        rect: menu_rect,
+        icon: None,
+        label: "Multiply",
+        transform: tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    assert!(without_icon.icon_rect.is_none());
+    assert_eq!(without_icon.text_rect.x, menu_rect.x + 8.0);
+    assert_eq!(list.commands.len(), 3);
+
+    let toggle_rect = Rect::new(150.0, 150.0, 40.0, 20.0);
+    list.clear();
+    crate::ToggleSwitchProps {
+        colors: &colors,
+        style: &widget_style,
+        rect: toggle_rect,
+        on: false,
+        transform: tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    let (off_pill_fill, off_knob_x) = match (&list.commands[0], &list.commands[1]) {
+        (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
+        _ => panic!("expected two quads for toggle switch"),
+    };
+    assert_eq!(off_pill_fill, colors.control_fill);
+
+    list.clear();
+    crate::ToggleSwitchProps {
+        colors: &colors,
+        style: &widget_style,
+        rect: toggle_rect,
+        on: true,
+        transform: tx,
+        clip,
+        effect,
+    }
+    .paint(&mut list);
+    let (on_pill_fill, on_knob_x) = match (&list.commands[0], &list.commands[1]) {
+        (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
+        _ => panic!("expected two quads for toggle switch"),
+    };
+    assert_eq!(on_pill_fill, colors.accent);
+    assert!(on_knob_x > off_knob_x);
+}
+
+#[test]
+fn window_controls_and_popup_scene_props_paint_scenes() {
+    let metrics = crate::WindowControlMetrics {
+        tile: 36.0,
+        margin: 6.0,
+        icon_size: 16.0,
+        spacing: crate::WINDOW_CONTROL_SPACING,
+    };
+    let wc_colors = crate::WindowControlColors {
+        fill: [0.16, 0.16, 0.18, 0.72],
+        border: [1.0, 1.0, 1.0, 0.10],
+        icon: [0.95, 0.95, 0.96, 1.0],
+    };
+
+    let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
+    let buttons = crate::WindowControlsProps {
+        metrics,
+        viewport_width: 1200.0,
+        chrome: crate::WindowChromeState::default(),
+        hovered: Some(crate::WindowControlButton::Minimize),
+        pressed: Some(crate::WindowControlButton::Close),
+        colors: wc_colors,
+        effect: EffectId::ROOT,
+    }
+    .paint(&mut list);
+    assert_eq!(buttons.len(), 3);
+    assert_eq!(list.commands.len(), 6);
+
+    list.clear();
+    let fullscreen_buttons = crate::WindowControlsProps {
+        metrics,
+        viewport_width: 1200.0,
+        chrome: crate::WindowChromeState::from_flags(
+            false,
+            true,
+            crate::TiledEdges::default(),
+            crate::WindowCapabilities::default(),
+        ),
+        hovered: None,
+        pressed: None,
+        colors: wc_colors,
+        effect: EffectId::ROOT,
+    }
+    .paint(&mut list);
+    assert!(fullscreen_buttons.is_empty());
+    assert!(list.commands.is_empty());
+
+    let popup_style = crate::PopupStyle::default();
+    let mut menu: crate::PopupModel<&str, u32> = crate::PopupModel::from_sections(
+        1,
+        "edit",
+        "Edit".into(),
+        vec![
+            vec![crate::PopupItemSpec {
+                label: "Copy".into(),
+                shortcut: Some("Ctrl+C".into()),
+                enabled: true,
+                selected: Some(true),
+                has_submenu: false,
+                action: Some(1),
+            }],
+            vec![
+                crate::PopupItemSpec {
+                    label: "Transform".into(),
+                    shortcut: None,
+                    enabled: false,
+                    selected: None,
+                    has_submenu: true,
+                    action: None,
+                },
+                crate::PopupItemSpec {
+                    label: "Paste".into(),
+                    shortcut: None,
+                    enabled: true,
+                    selected: None,
+                    has_submenu: false,
+                    action: Some(2),
+                },
+            ],
+        ],
+        Rect::new(20.0, 20.0, 80.0, 28.0),
+        &popup_style,
+        10,
+    );
+    menu.hovered_item = Some(0);
+    let dark_colors = test_colors(true);
+    let menu_scene = crate::PopupSceneProps {
+        popup: &menu,
+        colors: &dark_colors,
+        style: &popup_style,
+        scale: 2.0,
+    }
+    .paint();
+    assert!(menu_scene.full_redraw);
+    assert_eq!(menu_scene.display_list.scale, 2.0);
+    assert_eq!(menu_scene.hit_regions.0.len(), 1);
+    assert!(menu_scene.hit_regions.0[0].blocks_canvas);
+    let icons: Vec<&str> = menu_scene
+        .display_list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::Icon { name, .. } => Some(*name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(icons, vec!["object-select-symbolic", "go-next-symbolic"]);
+    let texts: Vec<&str> = menu_scene
+        .display_list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["Copy", "Ctrl+C", "Transform", "Paste"]);
+
+    let tooltip: crate::PopupModel<&str, u32> = crate::PopupModel::tooltip(
+        2,
+        "Brush Tip".into(),
+        Rect::new(40.0, 40.0, 24.0, 24.0),
+        &popup_style,
+        20,
+    );
+    let light_colors = test_colors(false);
+    let tooltip_scene = crate::PopupSceneProps {
+        popup: &tooltip,
+        colors: &light_colors,
+        style: &popup_style,
+        scale: 0.25,
+    }
+    .paint();
+    assert_eq!(tooltip_scene.display_list.scale, 0.5);
+    assert_eq!(tooltip_scene.display_list.commands.len(), 2);
+    assert!(matches!(
+        &tooltip_scene.display_list.commands[1],
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Brush Tip" && run.align == TextAlign::Center
+    ));
 }

@@ -1,14 +1,14 @@
-pub const SWAPCHAIN_BUCKET_PX: u32 = 128;
+const SWAPCHAIN_BUCKET_PX: u32 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BucketedExtent {
-    pub logical: [u32; 2],
-    pub physical: [u32; 2],
-    pub swapchain: [u32; 2],
+pub(crate) struct BucketedExtent {
+    pub(crate) logical: [u32; 2],
+    pub(crate) physical: [u32; 2],
+    pub(crate) swapchain: [u32; 2],
 }
 
 impl BucketedExtent {
-    pub fn from_logical(logical: [u32; 2], scale: f64) -> Self {
+    pub(crate) fn from_logical(logical: [u32; 2], scale: f64) -> Self {
         let clamped_logical = [logical[0].max(1), logical[1].max(1)];
         let safe_scale = if scale.is_finite() && scale > 0.0 {
             scale
@@ -27,7 +27,7 @@ impl BucketedExtent {
         }
     }
 
-    pub fn from_logical_sticky(
+    pub(crate) fn from_logical_sticky(
         logical: [u32; 2],
         scale: f64,
         previous: Option<Self>,
@@ -63,23 +63,23 @@ impl BucketedExtent {
         }
     }
 
-    pub fn needs_reconfigure(&self, previous: Option<Self>) -> bool {
+    pub(crate) fn needs_reconfigure(&self, previous: Option<Self>) -> bool {
         match previous {
             None => true,
             Some(prev) => prev.swapchain != self.swapchain,
         }
     }
 
-    pub fn viewport_source(&self) -> (f64, f64, f64, f64) {
+    pub(crate) fn viewport_source(&self) -> (f64, f64, f64, f64) {
         (0.0, 0.0, self.physical[0] as f64, self.physical[1] as f64)
     }
 
-    pub fn viewport_destination(&self) -> (i32, i32) {
+    pub(crate) fn viewport_destination(&self) -> (i32, i32) {
         (self.logical[0] as i32, self.logical[1] as i32)
     }
 }
 
-pub fn bucket_dim(px: u32) -> u32 {
+fn bucket_dim(px: u32) -> u32 {
     px.max(1).div_ceil(SWAPCHAIN_BUCKET_PX) * SWAPCHAIN_BUCKET_PX
 }
 

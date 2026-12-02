@@ -2,7 +2,6 @@ use crate::surface::PopupSlot;
 
 pub const KEYSYM_ESCAPE: u32 = 0xff1b;
 pub const KEYSYM_RETURN: u32 = 0xff0d;
-pub const KEYSYM_BACKSPACE: u32 = 0xff08;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputPhase {
@@ -44,10 +43,10 @@ pub enum PinchPhase {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyModifiers {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    pub logo: bool,
+    pub(crate) ctrl: bool,
+    pub(crate) shift: bool,
+    pub(crate) alt: bool,
+    pub(crate) logo: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,10 +68,10 @@ pub struct ImeEvent {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImeState {
     pub enabled: bool,
-    pub cursor_rect: [f32; 4],
-    pub surrounding_text: String,
-    pub cursor_byte: usize,
-    pub anchor_byte: usize,
+    pub(crate) cursor_rect: [f32; 4],
+    pub(crate) surrounding_text: String,
+    pub(crate) cursor_byte: usize,
+    pub(crate) anchor_byte: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

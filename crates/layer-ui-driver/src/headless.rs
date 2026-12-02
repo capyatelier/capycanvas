@@ -12,6 +12,7 @@ use layer_canvas_host::pacing::StrokeTarget;
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
 use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
+use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
     CanvasHostInit, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
 };
@@ -760,7 +761,7 @@ impl HeadlessApp {
                     && query.workspace_ready
                     && !query.workspace_busy
                     && !query.pending_document_edits
-                    && self.app.query_target("menu:main").is_some()
+                    && self.app.target_rect(TargetQuery::MainMenu).is_some()
                 {
                     if self.presentation().mode() == PresentationMode::Manual {
                         self.tick_vblank();
@@ -793,7 +794,7 @@ impl HeadlessApp {
 
     pub fn wait_idle(&self, timeout: Duration) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
-        let _ = self.app.query_target("");
+        self.app.sync_ui();
         loop {
             let query = self.app.query_owner()?;
             if let Some(error) = &query.host_error {

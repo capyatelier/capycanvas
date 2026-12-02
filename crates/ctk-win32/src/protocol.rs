@@ -3,9 +3,9 @@ use ctk::{PlacementRequest, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::path::PathBuf;
 
-pub const COPYDATA_OPEN_PATHS_TAG: usize = 0x4341_5059;
+pub(crate) const COPYDATA_OPEN_PATHS_TAG: usize = 0x4341_5059;
 
-pub fn instance_window_class(instance_key: &str) -> String {
+pub(crate) fn instance_window_class(instance_key: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in instance_key.as_bytes() {
         hash ^= u64::from(*byte);
@@ -14,7 +14,7 @@ pub fn instance_window_class(instance_key: &str) -> String {
     format!("CapyCanvasGpu_{hash:016x}")
 }
 
-pub fn encode_open_paths_payload(paths: &[String]) -> Vec<u8> {
+pub(crate) fn encode_open_paths_payload(paths: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     for path in paths {
         if path.is_empty() {
@@ -28,7 +28,7 @@ pub fn encode_open_paths_payload(paths: &[String]) -> Vec<u8> {
     out
 }
 
-pub fn decode_open_paths_payload(bytes: &[u8]) -> Vec<PathBuf> {
+pub(crate) fn decode_open_paths_payload(bytes: &[u8]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + 4 <= bytes.len() {
@@ -52,22 +52,22 @@ pub fn decode_open_paths_payload(bytes: &[u8]) -> Vec<PathBuf> {
     out
 }
 
-pub fn normalize_pen_pressure(raw: u32, has_pressure: bool) -> f32 {
+pub(crate) fn normalize_pen_pressure(raw: u32, has_pressure: bool) -> f32 {
     if !has_pressure {
         return 1.0;
     }
     (raw.min(1024) as f32) / 1024.0
 }
 
-pub fn tilt_deg_to_rad(deg: i32) -> f32 {
+pub(crate) fn tilt_deg_to_rad(deg: i32) -> f32 {
     (deg.clamp(-90, 90) as f32).to_radians()
 }
 
-pub fn rotation_deg_to_rad(deg: u32) -> f32 {
+pub(crate) fn rotation_deg_to_rad(deg: u32) -> f32 {
     ((deg % 360) as f32).to_radians()
 }
 
-pub fn place_popup_logical(
+pub(crate) fn place_popup_logical(
     anchor_rect: [f32; 4],
     logical_size: [u32; 2],
     viewport: [u32; 2],
@@ -81,7 +81,7 @@ pub fn place_popup_logical(
     [placed.x, placed.y, placed.width, placed.height]
 }
 
-pub fn apply_dpi_scale_to_tree_update(
+pub(crate) fn apply_dpi_scale_to_tree_update(
     update: &mut TreeUpdate,
     known_root: Option<NodeId>,
     scale: f64,

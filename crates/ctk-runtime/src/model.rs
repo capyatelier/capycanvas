@@ -120,7 +120,7 @@ impl<M> Inbox<M> {
         }
     }
 
-    pub fn blocking(rx: mpsc::Receiver<M>) -> Self {
+    pub(crate) fn blocking(rx: mpsc::Receiver<M>) -> Self {
         Self {
             rx,
             carried: VecDeque::new(),

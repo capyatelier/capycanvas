@@ -69,9 +69,9 @@ impl Clock {
 
 #[derive(Clone, Copy)]
 pub struct BackdropBinding<'a> {
-    pub view: &'a wgpu::TextureView,
-    pub blur_size: [u32; 2],
-    pub reprojection: [f32; 6],
+    view: &'a wgpu::TextureView,
+    blur_size: [u32; 2],
+    reprojection: [f32; 6],
 }
 
 impl<'a> BackdropBinding<'a> {
@@ -493,9 +493,9 @@ pub struct UiRenderer {
     merged_batches: Vec<MergedBatch>,
     merged_batch_count: usize,
     batches: Vec<DrawBatch>,
-    pub glyph_atlas: GlyphAtlas,
-    pub icon_atlas: IconAtlas,
-    pub layer_cache: LayerCache,
+    pub(crate) glyph_atlas: GlyphAtlas,
+    icon_atlas: IconAtlas,
+    pub(crate) layer_cache: LayerCache,
     window_clip_px: [f32; 3],
     total_allocs: u64,
 }
@@ -808,22 +808,6 @@ impl UiRenderer {
         self.custom_cache.len()
     }
 
-    pub fn unregister_custom_node(&mut self, id: CustomNodeId) {
-        self.custom_nodes.remove(&id);
-        let layer_cache = &mut self.layer_cache;
-        self.custom_cache.retain(|k, v| {
-            if k.node == id {
-                layer_cache.release(v.handle.id);
-                false
-            } else {
-                true
-            }
-        });
-        self.layer_cache.evict_over_budget();
-        self.layer_bind_groups
-            .retain(|hid, _| self.layer_cache.contains(*hid));
-    }
-
     pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ui registered texture"),
@@ -840,10 +824,6 @@ impl UiRenderer {
             ],
         });
         self.external_textures.insert(id, group);
-    }
-
-    pub fn unregister_texture(&mut self, id: u64) {
-        self.external_textures.remove(&id);
     }
 
     fn push_batch(
@@ -1708,10 +1688,10 @@ impl UiRenderer {
         let scale = tx.display_list.scale.max(0.1);
         let clip_count = tx.clips.len();
         self.resolved_clips.reserve(clip_count);
-        for cid in 0..clip_count {
+        for cid in tx.clips.ids() {
             let entry = tx
                 .clips
-                .resolved(ctk_scene::ClipId(cid as u32), &tx.transforms)
+                .resolved(cid, &tx.transforms)
                 .map(|(rect, radii)| {
                     let cr = rect.scale(scale);
                     let r = radii.scale(scale).clamped(cr.width, cr.height).0;
@@ -2527,8 +2507,8 @@ impl UiRenderer {
                             self.custom_direct_nodes.push(draw.node);
                         }
                         self.push_batch(
-                            PipelineKind::CustomDirect,
-                            u64::from(draw.node.0),
+                            PipelineKind::CustomDirect(draw.node),
+                            0,
                             start,
                             1,
                             px_rect,
@@ -2641,12 +2621,11 @@ impl UiRenderer {
                     }
                     (start, self.sorted_images.len() as u32 - start)
                 }
-                PipelineKind::CustomDirect => {
+                PipelineKind::CustomDirect(node_id) => {
                     self.custom_slice_scratch.clear();
                     for s in &batch.slices {
                         self.custom_slice_scratch.push((s.start, s.count));
                     }
-                    let node_id = CustomNodeId(batch.texture_id as u32);
                     if let Some(node) = self.custom_nodes.get_mut(&node_id) {
                         node.compact_direct(&self.custom_slice_scratch)
                     } else {
@@ -2810,11 +2789,8 @@ impl UiRenderer {
                 if !is_full && batch.bounds.intersect(*rect).is_empty() {
                     continue;
                 }
-                if batch.pipeline == PipelineKind::CustomDirect {
-                    if let Some(node) = self
-                        .custom_nodes
-                        .get(&CustomNodeId(batch.texture_id as u32))
-                    {
+                if let PipelineKind::CustomDirect(node_id) = batch.pipeline {
+                    if let Some(node) = self.custom_nodes.get(&node_id) {
                         pass.set_bind_group(0, &self.globals_bind_group, &[]);
                         node.draw_direct(&mut pass, batch.start, batch.count);
                         active_pipeline = None;
@@ -2834,7 +2810,7 @@ impl UiRenderer {
                     PipelineKind::Glyph => 7,
                     PipelineKind::Image | PipelineKind::CachedLayer => 8,
                     PipelineKind::PunchHole => 9,
-                    PipelineKind::CustomDirect => unreachable!(),
+                    PipelineKind::CustomDirect(_) => unreachable!(),
                 };
                 if active_pipeline != Some(pipe_id) {
                     active_pipeline = Some(pipe_id);
@@ -2964,7 +2940,6 @@ fn custom_render_info(pipelines: &UiPipelines) -> CustomRenderInfo<'_> {
     CustomRenderInfo {
         format: pipelines.format,
         cache_format: custom_cache_format(pipelines.format),
-        color_space: pipelines.color_space,
         globals_layout: &pipelines.globals_layout,
         storage_layout: &pipelines.storage_layout,
         frag_storage_layout: &pipelines.frag_storage_layout,
@@ -3037,7 +3012,7 @@ fn resolve_cached_clip(
     clip: Option<ctk_scene::ClipId>,
     item_px: Rect,
 ) -> ResolvedClip {
-    let Some(cached) = clip.and_then(|id| clips.get(id.0 as usize).copied().flatten()) else {
+    let Some(cached) = clip.and_then(|id| clips.get(id.index()).copied().flatten()) else {
         return ResolvedClip::Unclipped;
     };
     let cr = cached.rect;

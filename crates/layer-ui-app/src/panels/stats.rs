@@ -45,7 +45,7 @@ impl PanelView for StatsPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_stats_panel(ctx, body);
     }
 }

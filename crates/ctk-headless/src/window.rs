@@ -6,12 +6,12 @@ use crate::surface::{PopupSlot, PresentationMode};
 pub struct HeadlessWindowConfig {
     pub app_id: String,
     pub initial_size: [u32; 2],
-    pub maximized_size: [u32; 2],
-    pub scale: f64,
-    pub refresh_hz: f64,
-    pub initial_time_ns: u64,
-    pub presentation_mode: PresentationMode,
-    pub surface_format: wgpu::TextureFormat,
+    maximized_size: [u32; 2],
+    scale: f64,
+    pub(crate) refresh_hz: f64,
+    pub(crate) initial_time_ns: u64,
+    pub(crate) presentation_mode: PresentationMode,
+    pub(crate) surface_format: wgpu::TextureFormat,
 }
 
 impl Default for HeadlessWindowConfig {
@@ -55,7 +55,7 @@ impl HeadlessWindowConfig {
         self
     }
 
-    pub fn clamped_scale(&self) -> f64 {
+    pub(crate) fn clamped_scale(&self) -> f64 {
         if self.scale.is_finite() && self.scale > 0.0 {
             self.scale
         } else {
@@ -65,30 +65,30 @@ impl HeadlessWindowConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActivePopupState {
-    pub generation: u64,
-    pub logical_size: [u32; 2],
-    pub opened_input_ns: u64,
+pub(crate) struct ActivePopupState {
+    pub(crate) generation: u64,
+    pub(crate) logical_size: [u32; 2],
+    pub(crate) opened_input_ns: u64,
 }
 
 #[derive(Clone, Debug)]
-pub struct HeadlessWindowState {
-    pub logical_size: [u32; 2],
-    pub unmaximized_size: [u32; 2],
-    pub maximized_size: [u32; 2],
-    pub scale: f64,
-    pub maximized: bool,
-    pub activated: bool,
-    pub configured: bool,
-    pub closed: bool,
+pub(crate) struct HeadlessWindowState {
+    pub(crate) logical_size: [u32; 2],
+    unmaximized_size: [u32; 2],
+    maximized_size: [u32; 2],
+    pub(crate) scale: f64,
+    pub(crate) maximized: bool,
+    pub(crate) activated: bool,
+    pub(crate) configured: bool,
+    pub(crate) closed: bool,
     configure_serial: u32,
     active_menu: Option<ActivePopupState>,
     active_tooltip: Option<ActivePopupState>,
-    pub ime_state: ImeState,
+    pub(crate) ime_state: ImeState,
 }
 
 impl HeadlessWindowState {
-    pub fn new(config: &HeadlessWindowConfig) -> Self {
+    pub(crate) fn new(config: &HeadlessWindowConfig) -> Self {
         let size = [config.initial_size[0].max(280), config.initial_size[1].max(280)];
         Self {
             logical_size: size,
@@ -109,12 +109,12 @@ impl HeadlessWindowState {
         }
     }
 
-    pub fn next_serial(&mut self) -> u32 {
+    pub(crate) fn next_serial(&mut self) -> u32 {
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         self.configure_serial
     }
 
-    pub fn apply_configure(
+    pub(crate) fn apply_configure(
         &mut self,
         logical_size: [u32; 2],
         scale: f64,
@@ -132,7 +132,7 @@ impl HeadlessWindowState {
         focus_changed
     }
 
-    pub fn maximize(&mut self) -> u32 {
+    pub(crate) fn maximize(&mut self) -> u32 {
         if !self.maximized {
             self.unmaximized_size = self.logical_size;
         }
@@ -141,27 +141,28 @@ impl HeadlessWindowState {
         self.next_serial()
     }
 
-    pub fn unmaximize(&mut self) -> u32 {
+    pub(crate) fn unmaximize(&mut self) -> u32 {
         let target = self.unmaximized_size;
         self.apply_configure(target, self.scale, false, self.activated);
         self.next_serial()
     }
 
-    pub fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
+    #[cfg(test)]
+    pub(crate) fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
         match slot {
             PopupSlot::Menu => self.active_menu,
             PopupSlot::Tooltip => self.active_tooltip,
         }
     }
 
-    pub fn popup_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupState> {
+    pub(crate) fn popup_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupState> {
         match slot {
             PopupSlot::Menu => &mut self.active_menu,
             PopupSlot::Tooltip => &mut self.active_tooltip,
         }
     }
 
-    pub fn open_popup(
+    pub(crate) fn open_popup(
         &mut self,
         slot: PopupSlot,
         generation: u64,
@@ -187,11 +188,11 @@ impl HeadlessWindowState {
         (closed, serial, size)
     }
 
-    pub fn close_popup(&mut self, slot: PopupSlot) -> Option<ActivePopupState> {
+    pub(crate) fn close_popup(&mut self, slot: PopupSlot) -> Option<ActivePopupState> {
         self.popup_mut(slot).take()
     }
 
-    pub fn close_all_popups(&mut self) -> Vec<(PopupSlot, ActivePopupState)> {
+    pub(crate) fn close_all_popups(&mut self) -> Vec<(PopupSlot, ActivePopupState)> {
         let mut closed = Vec::new();
         if let Some(tip) = self.active_tooltip.take() {
             closed.push((PopupSlot::Tooltip, tip));
@@ -200,9 +201,5 @@ impl HeadlessWindowState {
             closed.push((PopupSlot::Menu, menu));
         }
         closed
-    }
-
-    pub fn has_any_popup(&self) -> bool {
-        self.active_menu.is_some() || self.active_tooltip.is_some()
     }
 }

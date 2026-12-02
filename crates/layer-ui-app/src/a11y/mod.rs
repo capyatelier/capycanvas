@@ -1,19 +1,21 @@
-mod canvas;
-mod header;
-mod panels;
-mod popups;
-mod toolbars;
+pub(crate) mod canvas;
+pub(crate) mod header;
+pub(crate) mod panels;
+pub(crate) mod popups;
+pub(crate) mod toolbars;
 
 use std::fmt;
-use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest, Node, NodeId, Rect as AkRect, Role, TreeUpdate};
-use ctk::a11y::{Region, TreeBuilder};
+use ctk::EventResponse;
+use ctk::a11y::TreeBuilder;
 use ctk_scene::Rect;
-use layer_ui::{CommandId, Localizer, Panel, UiAction, UiLanguage, UiSnapshot};
+use layer_ui::{CommandId, Panel, UiAction};
 use serde::Serialize;
 
-use crate::host::{UiEventOutcome, WorkspaceHost};
+use crate::hit::ComponentKey;
+use crate::host::{HostState, UiEventOutcome, WorkspaceHost};
+use crate::panels::AppMsg;
 
 pub const ROOT_NODE_ID: NodeId = NodeId(1);
 pub const HEADER_NODE_ID: NodeId = NodeId(2);
@@ -158,15 +160,11 @@ pub(crate) fn command_id_slug(command: CommandId) -> String {
         .unwrap_or_else(|_| format!("{command:?}").to_lowercase())
 }
 
-fn panel_slug(panel: Panel) -> String {
+pub(super) fn panel_slug(panel: Panel) -> String {
     String::from(panel)
 }
 
-fn rect_from_arr(a: [f32; 4]) -> Rect {
-    Rect::new(a[0], a[1], a[2], a[3])
-}
-
-fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
+pub(super) fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
     if acc.is_empty() { rect } else { acc.union(rect) }
 }
 
@@ -184,98 +182,50 @@ pub(super) fn labeled_tab(
     tab
 }
 
-fn action_outcome(action: UiAction) -> UiEventOutcome {
-    UiEventOutcome {
-        actions: vec![action],
-        consumed: true,
-        needs_rebuild: true,
-        a11y_changed: true,
-        ..UiEventOutcome::default()
-    }
+pub(super) fn vp_ak_rect(vp: [f32; 2]) -> AkRect {
+    AkRect::new(0.0, 0.0, f64::from(vp[0]), f64::from(vp[1]))
 }
 
-fn maybe_action_outcome(action: Option<UiAction>) -> UiEventOutcome {
-    action.map(action_outcome).unwrap_or_default()
+pub(super) fn action_response(action: UiAction) -> EventResponse<AppMsg> {
+    let mut r = EventResponse::action(AppMsg::Ui(action));
+    r.a11y_changed = true;
+    r
 }
 
-pub(super) struct EmitCtx<'a> {
-    pub(super) host: &'a WorkspaceHost,
-    pub(super) vp: [f32; 2],
-    pub(super) vp_rect: AkRect,
-    pub(super) snap: Option<&'a UiSnapshot>,
-    pub(super) loc: Arc<Localizer>,
+pub(super) fn maybe_action_response(action: Option<UiAction>) -> EventResponse<AppMsg> {
+    action.map(action_response).unwrap_or_default()
 }
 
-impl<'a> EmitCtx<'a> {
-    fn new(host: &'a WorkspaceHost) -> Self {
-        let vp = host.last_viewport();
-        let vp_rect = AkRect::new(0.0, 0.0, f64::from(vp[0]), f64::from(vp[1]));
-        let snap = host.snapshot().map(|s| s.as_ref());
-        let loc = snap
-            .map(|s| s.settings.localization.clone())
-            .unwrap_or_else(|| Localizer::shared(UiLanguage::English));
-        Self {
-            host,
-            vp,
-            vp_rect,
-            snap,
-            loc,
-        }
-    }
-}
-
-pub(super) struct ActionCtx<'a> {
-    pub(super) host: &'a mut WorkspaceHost,
-    pub(super) now_ns: u64,
-}
-
-fn with_regions<'e, 'a, T>(
-    f: impl FnOnce(&mut [&mut dyn Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome>]) -> T,
-) -> T {
-    let mut canvas = canvas::CanvasRegion;
-    let mut header = header::HeaderRegion;
-    let mut popups = popups::PopupsRegion;
-    let mut panels = panels::PanelsRegion;
-    let mut toolbars = toolbars::ToolbarsRegion;
-    let mut regions: [&mut dyn Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome>; 5] = [
-        &mut canvas,
-        &mut header,
-        &mut popups,
-        &mut panels,
-        &mut toolbars,
-    ];
-    f(&mut regions)
-}
-
-pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate {
-    let ctx = EmitCtx::new(host);
-    let bootstrap = layer_ui::bootstrap_view(&ctx.loc);
+pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>, Node) {
+    let loc = state.localizer();
+    let vp_rect = vp_ak_rect(state.last_viewport);
+    let bootstrap = layer_ui::bootstrap_view(&loc);
     let mut tree = TreeBuilder::new(ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID)
         .with_toolkit("Capy Canvas", env!("CARGO_PKG_VERSION"))
-        .with_requested_focus(host.focused_a11y_node());
+        .with_requested_focus(state.focused_a11y_node);
 
     let mut workspace_root = Node::new(Role::Group);
     workspace_root.set_label(bootstrap.drawing_workspace.as_ref());
-    workspace_root.set_bounds(ctx.vp_rect);
+    workspace_root.set_bounds(vp_rect);
     tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, workspace_root);
 
     let mut workspace_container = Node::new(Role::Group);
     workspace_container.set_label(bootstrap.drawing_workspace.as_ref());
-    workspace_container.set_bounds(ctx.vp_rect);
+    workspace_container.set_bounds(vp_rect);
     tree.push_child(
         DRAWING_WORKSPACE_ROOT_NODE_ID,
         WORKSPACE_CONTAINER_NODE_ID,
         workspace_container,
     );
 
-    with_regions(|regions| tree.emit_regions(regions, &ctx));
-
     let mut root = Node::new(Role::Window);
-    root.set_label(header::window_title(ctx.snap, &ctx.loc));
-    root.set_bounds(ctx.vp_rect);
-    let built = tree.finish(root);
-    host.set_a11y_owners(built.owners);
-    built.update
+    root.set_label(header::window_title(state.snapshot.as_deref(), &loc));
+    root.set_bounds(vp_rect);
+    (tree, root)
+}
+
+pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate {
+    host.build_accessibility_tree()
 }
 
 pub fn apply_accessibility_action(
@@ -283,21 +233,5 @@ pub fn apply_accessibility_action(
     req: ActionRequest,
     now_ns: u64,
 ) -> UiEventOutcome {
-    if req.action == Action::Focus {
-        host.set_focused_a11y_node(Some(req.target_node));
-        return UiEventOutcome {
-            consumed: true,
-            a11y_changed: true,
-            ..UiEventOutcome::default()
-        };
-    }
-
-    let owners = std::mem::take(host.a11y_owners_mut());
-    let outcome = with_regions(|regions| {
-        let mut ctx = ActionCtx { host, now_ns };
-        owners.route_action(regions, &mut ctx, &req)
-    })
-    .unwrap_or_default();
-    *host.a11y_owners_mut() = owners;
-    outcome
+    host.apply_accessibility_action(req, now_ns)
 }

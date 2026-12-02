@@ -1,66 +1,39 @@
 use accesskit::{Action, ActionRequest, NodeId};
-use ctk::a11y::{Region, TreeBuilder, labeled_button};
+use ctk::EventResponse;
+use ctk::a11y::{TreeBuilder, labeled_button};
 use layer_ui::{
     DrawerAnchor, Localizer, Panel, ToolVariant, ToolbarControl, UiAction, UiSnapshot,
     tool_choice_localized,
 };
 
-use crate::hit::HitTarget;
-use crate::host::{UiEventOutcome, WorkspaceHost};
+use crate::hit::{ComponentKey, HitTarget};
+use crate::host::{CapyCtx, HostState};
+use crate::panels::AppMsg;
 
 use super::{
-    ActionCtx, COLUMN_DRAWER_BASE, EmitCtx, PANEL_GROUP_BASE, TOOL_DRAWER_NODE_ID,
-    TOOLBAR_TILE_BASE, maybe_action_outcome, panel_slug,
+    COLUMN_DRAWER_BASE, PANEL_GROUP_BASE, TOOL_DRAWER_NODE_ID, TOOLBAR_TILE_BASE,
+    maybe_action_response, panel_slug,
 };
 
-pub(super) struct ToolbarsRegion;
-
-impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for ToolbarsRegion {
-    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
-        let Some(snap) = ctx.snap else {
-            return;
-        };
-        let mut tile_seq = 0u64;
-        for_each_toolbar_panel(ctx.host, |parent_id, panel| {
-            if tree.contains(parent_id) {
-                emit_toolbar_tiles(ctx, tree, snap, panel, parent_id, &mut tile_seq);
-            }
-            None::<()>
-        });
-    }
-
-    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
-        let raw = req.target_node.0;
-        if (TOOLBAR_TILE_BASE..TOOLBAR_TILE_BASE + 2_000).contains(&raw)
-            && req.action == Action::Click
-        {
-            let target_seq = (raw - TOOLBAR_TILE_BASE) as usize;
-            let action = resolve_toolbar_tile_by_seq(ctx.host, target_seq)
-                .map(|(panel, tile)| UiAction::ActivateTile { panel, tile });
-            return Some(maybe_action_outcome(action));
-        }
-        None
-    }
-}
-
-fn is_toolbar_panel(panel: Panel) -> bool {
+pub(crate) fn is_toolbar_panel(panel: Panel) -> bool {
     matches!(panel, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))
 }
 
 fn for_each_toolbar_panel<T>(
-    host: &WorkspaceHost,
+    state: &HostState,
     mut visit: impl FnMut(NodeId, Panel) -> Option<T>,
 ) -> Option<T> {
-    if let Some(resolved) = host.resolved_layout() {
+    if let Some(resolved) = state.resolved.as_ref() {
         for group in &resolved.groups {
             if is_toolbar_panel(group.active)
-                && let Some(found) = visit(NodeId(PANEL_GROUP_BASE + u64::from(group.id)), group.active)
+                && let Some(found) =
+                    visit(NodeId(PANEL_GROUP_BASE + u64::from(group.id)), group.active)
             {
                 return Some(found);
             }
         }
     }
-    if let Some(snap) = host.snapshot() {
+    if let Some(snap) = state.snapshot.as_deref() {
         if let Some(drawer) = snap.customization.drawer.as_ref() {
             for &panel in drawer.columns.iter().flatten() {
                 if is_toolbar_panel(panel)
@@ -85,6 +58,26 @@ fn for_each_toolbar_panel<T>(
         }
     }
     None
+}
+
+fn toolbar_tile_count(state: &HostState, panel: Panel) -> u64 {
+    state
+        .hits
+        .iter()
+        .filter(|(_, target)| matches!(target, HitTarget::ToolbarTile { panel: tp, .. } if *tp == panel))
+        .count() as u64
+}
+
+fn toolbar_tile_base_seq(state: &HostState, target_parent: NodeId, target_panel: Panel) -> u64 {
+    let mut seq = 0u64;
+    for_each_toolbar_panel(state, |parent_id, panel| {
+        if parent_id == target_parent && panel == target_panel {
+            return Some(seq);
+        }
+        seq += toolbar_tile_count(state, panel);
+        None
+    })
+    .unwrap_or(seq)
 }
 
 fn toolbar_tile_label(control: ToolbarControl, snap: &UiSnapshot, loc: &Localizer) -> String {
@@ -129,16 +122,17 @@ fn toolbar_tile_label(control: ToolbarControl, snap: &UiSnapshot, loc: &Localize
     }
 }
 
-fn emit_toolbar_tiles(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
+pub(crate) fn emit_for_panel(
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     snap: &UiSnapshot,
     panel: Panel,
     parent_id: NodeId,
-    tile_seq: &mut u64,
 ) {
+    let state = ctx.state();
+    let mut tile_seq = toolbar_tile_base_seq(state, parent_id, panel);
     let pslug = panel_slug(panel);
-    for (rect, target) in ctx.host.hits().iter() {
+    for (rect, target) in state.hits.iter() {
         if let HitTarget::ToolbarTile {
             panel: tp,
             tile_id,
@@ -146,11 +140,11 @@ fn emit_toolbar_tiles(
         } = target
             && *tp == panel
         {
-            let tid = NodeId(TOOLBAR_TILE_BASE + *tile_seq);
-            *tile_seq += 1;
+            let tid = NodeId(TOOLBAR_TILE_BASE + tile_seq);
+            tile_seq += 1;
             let btn = labeled_button(
                 format!("tile-{pslug}-{tile_id}"),
-                toolbar_tile_label(*control, snap, &ctx.loc),
+                toolbar_tile_label(*control, snap, ctx.loc()),
                 *rect,
             );
             tree.push_child(parent_id, tid, btn);
@@ -158,10 +152,10 @@ fn emit_toolbar_tiles(
     }
 }
 
-fn resolve_toolbar_tile_by_seq(host: &WorkspaceHost, target_seq: usize) -> Option<(Panel, u32)> {
+fn resolve_toolbar_tile_by_seq(state: &HostState, target_seq: usize) -> Option<(Panel, u32)> {
     let mut seq = 0usize;
-    for_each_toolbar_panel(host, |_, panel| {
-        for (_, target) in host.hits().iter() {
+    for_each_toolbar_panel(state, |_, panel| {
+        for (_, target) in state.hits.iter() {
             if let HitTarget::ToolbarTile {
                 panel: tp, tile_id, ..
             } = target
@@ -175,4 +169,19 @@ fn resolve_toolbar_tile_by_seq(host: &WorkspaceHost, target_seq: usize) -> Optio
         }
         None
     })
+}
+
+pub(crate) fn action(
+    ctx: &mut CapyCtx<'_>,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
+    let raw = req.target_node.0;
+    if (TOOLBAR_TILE_BASE..TOOLBAR_TILE_BASE + 2_000).contains(&raw) && req.action == Action::Click
+    {
+        let target_seq = (raw - TOOLBAR_TILE_BASE) as usize;
+        let action = resolve_toolbar_tile_by_seq(ctx.state(), target_seq)
+            .map(|(panel, tile)| UiAction::ActivateTile { panel, tile });
+        return Some(maybe_action_response(action));
+    }
+    None
 }

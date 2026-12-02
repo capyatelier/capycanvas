@@ -3,10 +3,9 @@ use ctk_scene::{DisplayList, DrawCmd, EffectId, Radii, Rect, ShapeKind, Transfor
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
-pub const WINDOW_DRAG_SLOP: f32 = 4.0;
-pub const DOUBLE_CLICK_MS: u64 = DEFAULT_DOUBLE_CLICK_NS / 1_000_000;
-pub const DOUBLE_CLICK_NS: u64 = DEFAULT_DOUBLE_CLICK_NS;
-pub const DOUBLE_CLICK_DIST: f32 = DEFAULT_DOUBLE_CLICK_DIST;
+const WINDOW_DRAG_SLOP: f32 = 4.0;
+const DOUBLE_CLICK_NS: u64 = DEFAULT_DOUBLE_CLICK_NS;
+const DOUBLE_CLICK_DIST: f32 = DEFAULT_DOUBLE_CLICK_DIST;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiledEdges {
@@ -127,7 +126,7 @@ pub struct WindowControlMetrics {
 }
 
 impl WindowControlMetrics {
-    pub fn visible_buttons(chrome: WindowChromeState) -> Vec<WindowControlButton> {
+    fn visible_buttons(chrome: WindowChromeState) -> Vec<WindowControlButton> {
         if chrome.fullscreen {
             return Vec::new();
         }
@@ -142,7 +141,7 @@ impl WindowControlMetrics {
         out
     }
 
-    pub fn total_width_for(self, count: usize) -> f32 {
+    fn total_width_for(self, count: usize) -> f32 {
         if count == 0 {
             0.0
         } else {
@@ -231,70 +230,73 @@ pub fn concentric_window_radii(
     Radii(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn paint_window_controls(
-    metrics: WindowControlMetrics,
-    viewport_width: f32,
-    chrome: WindowChromeState,
-    hovered: Option<WindowControlButton>,
-    pressed: Option<WindowControlButton>,
-    colors: WindowControlColors,
-    effect: EffectId,
-    list: &mut DisplayList,
-) -> Vec<(WindowControlButton, Rect)> {
-    let disc_d = (metrics.tile * (2.0 / 3.0)).round();
-    let buttons = metrics.buttons(viewport_width, chrome);
-    for &(button, rect) in &buttons {
-        let disc_rect = Rect::new(
-            rect.x + (rect.width - disc_d) * 0.5,
-            rect.y + (rect.height - disc_d) * 0.5,
-            disc_d,
-            disc_d,
-        );
-        let fill = if pressed == Some(button) {
-            alpha_over(colors.fill, colors.icon, 0.16)
-        } else if hovered == Some(button) {
-            alpha_over(colors.fill, colors.icon, 0.10)
-        } else {
-            colors.fill
-        };
-        list.push(DrawCmd::QuadSdf {
-            rect: disc_rect,
-            radii: Radii::uniform(disc_d * 0.5),
-            shape: ShapeKind::Circle,
-            fill,
-            border_color: colors.border,
-            border_width: 1.0,
-            transform: TransformId(0),
-            clip: None,
-            effect,
-        });
-        let icon_name = match button {
-            WindowControlButton::Minimize => "window-minimize",
-            WindowControlButton::Maximize => {
-                if chrome.maximized {
-                    "window-restore"
-                } else {
-                    "window-maximize"
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowControlsProps {
+    pub metrics: WindowControlMetrics,
+    pub viewport_width: f32,
+    pub chrome: WindowChromeState,
+    pub hovered: Option<WindowControlButton>,
+    pub pressed: Option<WindowControlButton>,
+    pub colors: WindowControlColors,
+    pub effect: EffectId,
+}
+
+impl WindowControlsProps {
+    pub fn paint(&self, list: &mut DisplayList) -> Vec<(WindowControlButton, Rect)> {
+        let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
+        let buttons = self.metrics.buttons(self.viewport_width, self.chrome);
+        for &(button, rect) in &buttons {
+            let disc_rect = Rect::new(
+                rect.x + (rect.width - disc_d) * 0.5,
+                rect.y + (rect.height - disc_d) * 0.5,
+                disc_d,
+                disc_d,
+            );
+            let fill = if self.pressed == Some(button) {
+                alpha_over(self.colors.fill, self.colors.icon, 0.16)
+            } else if self.hovered == Some(button) {
+                alpha_over(self.colors.fill, self.colors.icon, 0.10)
+            } else {
+                self.colors.fill
+            };
+            list.push(DrawCmd::QuadSdf {
+                rect: disc_rect,
+                radii: Radii::uniform(disc_d * 0.5),
+                shape: ShapeKind::Circle,
+                fill,
+                border_color: self.colors.border,
+                border_width: 1.0,
+                transform: TransformId::ROOT,
+                clip: None,
+                effect: self.effect,
+            });
+            let icon_name = match button {
+                WindowControlButton::Minimize => "window-minimize",
+                WindowControlButton::Maximize => {
+                    if self.chrome.maximized {
+                        "window-restore"
+                    } else {
+                        "window-maximize"
+                    }
                 }
-            }
-            WindowControlButton::Close => "window-close",
-        };
-        list.push(DrawCmd::Icon {
-            rect: Rect::new(
-                disc_rect.x + (disc_rect.width - metrics.icon_size) * 0.5,
-                disc_rect.y + (disc_rect.height - metrics.icon_size) * 0.5,
-                metrics.icon_size,
-                metrics.icon_size,
-            ),
-            name: icon_name,
-            tint: colors.icon,
-            transform: TransformId(0),
-            clip: None,
-            effect,
-        });
+                WindowControlButton::Close => "window-close",
+            };
+            list.push(DrawCmd::Icon {
+                rect: Rect::new(
+                    disc_rect.x + (disc_rect.width - self.metrics.icon_size) * 0.5,
+                    disc_rect.y + (disc_rect.height - self.metrics.icon_size) * 0.5,
+                    self.metrics.icon_size,
+                    self.metrics.icon_size,
+                ),
+                name: icon_name,
+                tint: self.colors.icon,
+                transform: TransformId::ROOT,
+                clip: None,
+                effect: self.effect,
+            });
+        }
+        buttons
     }
-    buttons
 }
 
 #[derive(Clone, Debug, Default)]
@@ -434,7 +436,7 @@ impl WindowChromeInteraction {
         self.pending_move_origin = None;
     }
 
-    pub fn command_for_button(button: WindowControlButton) -> WindowCommand {
+    fn command_for_button(button: WindowControlButton) -> WindowCommand {
         match button {
             WindowControlButton::Minimize => WindowCommand::Minimize,
             WindowControlButton::Maximize => WindowCommand::ToggleMaximize,
@@ -563,33 +565,33 @@ mod tests {
         };
 
         let mut dark_list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-        paint_window_controls(
-            SMALL_METRICS,
-            1200.0,
-            WindowChromeState::default(),
-            Some(WindowControlButton::Minimize),
-            Some(WindowControlButton::Close),
-            dark_colors,
-            EffectId(0),
-            &mut dark_list,
-        );
+        WindowControlsProps {
+            metrics: SMALL_METRICS,
+            viewport_width: 1200.0,
+            chrome: WindowChromeState::default(),
+            hovered: Some(WindowControlButton::Minimize),
+            pressed: Some(WindowControlButton::Close),
+            colors: dark_colors,
+            effect: EffectId::ROOT,
+        }
+        .paint(&mut dark_list);
 
         let mut light_list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-        paint_window_controls(
-            SMALL_METRICS,
-            1200.0,
-            WindowChromeState::from_flags(
+        WindowControlsProps {
+            metrics: SMALL_METRICS,
+            viewport_width: 1200.0,
+            chrome: WindowChromeState::from_flags(
                 true,
                 false,
                 TiledEdges::default(),
                 WindowCapabilities::default(),
             ),
-            None,
-            None,
-            light_colors,
-            EffectId(0),
-            &mut light_list,
-        );
+            hovered: None,
+            pressed: None,
+            colors: light_colors,
+            effect: EffectId::ROOT,
+        }
+        .paint(&mut light_list);
 
         let dark_icons: Vec<&str> = dark_list
             .commands

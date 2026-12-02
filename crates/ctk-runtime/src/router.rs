@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputTimestamp {
-    pub ui_ns: u64,
-    pub content_ns: u64,
+    ui_ns: u64,
+    content_ns: u64,
 }
 
 impl InputTimestamp {
@@ -42,7 +42,7 @@ pub enum PenContactPhase {
 }
 
 impl PenContactPhase {
-    pub const fn to_pointer_phase(self) -> Option<PointerPhase> {
+    const fn to_pointer_phase(self) -> Option<PointerPhase> {
         match self {
             Self::Down => Some(PointerPhase::Down),
             Self::Move => Some(PointerPhase::Move),
@@ -117,7 +117,7 @@ pub trait ContentEventSink: Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureTarget {
+enum CaptureTarget {
     Ui,
     Content,
 }
@@ -968,8 +968,8 @@ mod tests {
     use super::*;
     use crate::platform::LoopWaker;
     use crate::state::DirectGestureState;
-    use ctk::{DirectGestureBinding, DirectScrollTarget, KeyModifiers, ScrollKey};
-    use ctk_scene::{HitRegion, HitTestRegions, NodeId, Rect, TransformId};
+    use ctk::{DirectGestureBinding, DirectScrollTarget, KeyModifiers, ScrollAreaKey};
+    use ctk_scene::{HitRegionBuilder, Rect, TransformId, TransformTree};
     use std::sync::mpsc;
 
     struct NoopWaker;
@@ -988,12 +988,9 @@ mod tests {
     impl RouterFixture {
         fn new() -> Self {
             let shared = Arc::new(RuntimeCore::default());
-            shared.hit_regions.store(Arc::new(HitTestRegions::from_vec(vec![HitRegion {
-                id: NodeId(1),
-                rect: Rect::new(0.0, 0.0, 300.0, 900.0),
-                blocks_canvas: true,
-                scroll_id: None,
-            }])));
+            let mut hit_builder = HitRegionBuilder::new();
+            hit_builder.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
+            shared.hit_regions.store(Arc::new(hit_builder.build()));
             let (comp_tx, comp_rx) = mpsc::channel();
             let (ui_tx, ui_rx) = mpsc::channel();
             let comp_sender = CompSender::new(comp_tx, Arc::new(NoopWaker));
@@ -1301,11 +1298,16 @@ mod tests {
         });
         while f.ui_rx.try_recv().is_ok() {}
 
+        let mut t = TransformTree::new();
+        let tx3 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx19 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx21 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+
         f.shared.direct_gesture.store(Arc::new(Some(DirectGestureState {
             scene_seq: 7,
             contact: DirectContact::Pointer,
             binding: DirectGestureBinding::Translate {
-                transforms: vec![TransformId(3)],
+                transforms: vec![tx3],
                 origin: [100.0, 200.0],
                 base_offset: [0.0, 0.0],
                 axis_mask: [1.0, 0.0],
@@ -1327,10 +1329,7 @@ mod tests {
                 input_ns,
                 input_seq,
             } => {
-                assert_eq!(
-                    (scene_seq, id, offset, input_ns),
-                    (7, TransformId(3), [40.0, 0.0], 30)
-                );
+                assert_eq!((scene_seq, id, offset, input_ns), (7, tx3, [40.0, 0.0], 30));
                 input_seq
             }
             _ => panic!("expected LocalTransform for direct gesture"),
@@ -1357,8 +1356,8 @@ mod tests {
         f.shared.direct_scrolls.lock().unwrap().update(
             8,
             vec![DirectScrollTarget {
-                key: ScrollKey(4),
-                transform_id: TransformId(19),
+                key: ScrollAreaKey(4),
+                transform_id: tx19,
                 viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),
                 offset_y: 10.0,
                 max_scroll_y: 200.0,
@@ -1371,7 +1370,7 @@ mod tests {
         });
         assert!(matches!(
             f.comp_rx.try_recv().unwrap(),
-            CompMsg::CancelScrollFling(ScrollKey(4))
+            CompMsg::CancelScrollFling(ScrollAreaKey(4))
         ));
         let seq2 = match f.comp_rx.try_recv().unwrap() {
             CompMsg::LocalTransform {
@@ -1381,10 +1380,7 @@ mod tests {
                 input_ns,
                 input_seq,
             } => {
-                assert_eq!(
-                    (scene_seq, id, offset, input_ns),
-                    (8, TransformId(19), [0.0, -35.0], 50)
-                );
+                assert_eq!((scene_seq, id, offset, input_ns), (8, tx19, [0.0, -35.0], 50));
                 input_seq
             }
             _ => panic!("expected LocalTransform for direct scroll"),
@@ -1416,7 +1412,7 @@ mod tests {
             scene_seq: 9,
             contact: DirectContact::Touch(touch_id),
             binding: DirectGestureBinding::Translate {
-                transforms: vec![TransformId(21)],
+                transforms: vec![tx21],
                 origin: [100.0, 200.0],
                 base_offset: [0.0, 0.0],
                 axis_mask: [0.0, 1.0],
@@ -1440,10 +1436,7 @@ mod tests {
                 input_ns,
                 input_seq,
             } => {
-                assert_eq!(
-                    (scene_seq, id, offset, input_ns),
-                    (9, TransformId(21), [0.0, 30.0], 70)
-                );
+                assert_eq!((scene_seq, id, offset, input_ns), (9, tx21, [0.0, 30.0], 70));
                 input_seq
             }
             _ => panic!("expected LocalTransform for touch direct gesture"),

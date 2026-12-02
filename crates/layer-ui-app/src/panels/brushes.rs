@@ -57,7 +57,7 @@ impl PanelView for BrushesPanel {
         )
     }
 
-    fn paint(&mut self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         paint_brushes_panel(ctx, body);
     }
 }

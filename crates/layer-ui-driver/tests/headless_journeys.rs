@@ -1,9 +1,12 @@
 use accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
-use layer_ui::{CommandId, ContactPhase, LayerAction, Panel, UiAction, pending_close_confirm};
+use layer_ui::{
+    CloseDecision, CommandId, ContactPhase, LayerAction, Panel, UiAction, pending_close_confirm,
+};
 use layer_ui_app::a11y::{
     CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
     ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
 };
+use layer_ui_app::{TargetQuery, WindowControlButton};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
 use layer_ui_driver::protocol::{DriverInput, JourneySession};
 use ctk_headless::{
@@ -43,18 +46,18 @@ fn launch_initial_scene_and_offscreen_pixel_readback() {
     assert!(headless.presentation().main_presents() > 0);
     assert!(headless.canvas().presents() > 0);
 
-    for target in ["menu:main", "zen", "slider:size"] {
+    for target in [TargetQuery::MainMenu, TargetQuery::Zen, TargetQuery::SizeSlider] {
         let rect = headless
             .app()
-            .query_target(target)
-            .unwrap_or_else(|| panic!("missing target {target}"));
-        assert!(rect[2] > 0.0 && rect[3] > 0.0, "empty rect for {target}: {rect:?}");
+            .target_rect(target)
+            .unwrap_or_else(|| panic!("missing target {target:?}"));
+        assert!(rect[2] > 0.0 && rect[3] > 0.0, "empty rect for {target:?}: {rect:?}");
         assert!(
             rect[0] >= 0.0
                 && rect[1] >= 0.0
                 && rect[0] + rect[2] <= 1200.5
                 && rect[1] + rect[3] <= 900.5,
-            "target {target} outside viewport: {rect:?}"
+            "target {target:?} outside viewport: {rect:?}"
         );
     }
 
@@ -132,7 +135,7 @@ fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
     let size_before = initial.active_brush_diameter;
     let slider = headless
         .app()
-        .query_target("slider:size")
+        .target_rect(TargetQuery::SizeSlider)
         .expect("slider:size target");
     let vertical = slider[3] > slider[2];
     let center = rect_center(slider);
@@ -209,14 +212,14 @@ fn scripted_scroll_and_fling_journey() {
     }
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("list:brushes").is_some()
+            headless.app().target_rect(TargetQuery::BrushesList).is_some()
         }),
         "list:brushes never appeared"
     );
 
     let list = headless
         .app()
-        .query_target("list:brushes")
+        .target_rect(TargetQuery::BrushesList)
         .expect("list:brushes target");
     let center = rect_center(list);
 
@@ -259,7 +262,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
 
     let menu_rect = headless
         .app()
-        .query_target("menu:main")
+        .target_rect(TargetQuery::MainMenu)
         .expect("menu:main target");
     let menu_center = rect_center(menu_rect);
 
@@ -295,7 +298,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
         "menu popup did not dismiss on Escape"
     );
 
-    let zen_rect = headless.app().query_target("zen").expect("zen target");
+    let zen_rect = headless.app().target_rect(TargetQuery::Zen).expect("zen target");
     headless.pointer_move(rect_center(zen_rect));
     headless.sync_shell();
     assert!(
@@ -516,8 +519,8 @@ fn manual_synthetic_clock_and_driver_stage_timing_journey() {
     session.clear_frames().expect("clear frames");
 
     let slider = session
-        .query_target("slider:size")
-        .expect("query_target")
+        .target_rect(TargetQuery::SizeSlider)
+        .expect("size slider target")
         .expect("slider:size");
     let center = rect_center(slider);
     let vertical = slider[3] > slider[2];
@@ -851,7 +854,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
 
     let close_rect = headless
         .app()
-        .query_target("window:close")
+        .target_rect(TargetQuery::WindowControl(WindowControlButton::Close))
         .expect("window:close target");
     headless.pointer_click(rect_center(close_rect));
     headless.sync_shell();
@@ -953,9 +956,9 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
                 .as_ref()
                 .as_ref()
                 .is_some_and(|s| pending_close_confirm(&s.host.requests).is_some())
-                && headless.app().query_target("close-confirm:cancel").is_some()
-                && headless.app().query_target("close-confirm:discard").is_some()
-                && headless.app().query_target("close-confirm:save").is_some()
+                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
+                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard)).is_some()
+                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Save)).is_some()
         }),
         "CommandId::CloseDocument on modified drawing did not open Save/Discard/Cancel prompt"
     );
@@ -997,7 +1000,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .expect("reopen close confirm");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("close-confirm:cancel").is_some()
+            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
         })
     );
     assert!(headless.accessibility().send_action(ActionRequest {
@@ -1008,7 +1011,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     }));
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("close-confirm:cancel").is_none()
+            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_none()
         }),
         "Cancel did not dismiss close confirmation"
     );
@@ -1026,7 +1029,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .expect("reopen close confirm for discard");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("close-confirm:discard").is_some()
+            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard)).is_some()
         })
     );
     assert!(headless.accessibility().send_action(ActionRequest {
@@ -1072,7 +1075,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .expect("open prompt before window close");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("close-confirm:cancel").is_some()
+            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
         })
     );
 
@@ -1085,7 +1088,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
 
     let cancel_rect = headless
         .app()
-        .query_target("close-confirm:cancel")
+        .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
         .expect("close-confirm:cancel");
     headless.pointer_click(rect_center(cancel_rect));
     headless.sync_shell();
@@ -1198,13 +1201,13 @@ fn column_drawer_pull_and_workspace_switch_journey() {
 
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().query_target("drawer:layers").is_some()
+            headless.app().target_rect(TargetQuery::DrawerToggle(Panel::Layers)).is_some()
         }),
         "drawer:layers grip did not appear"
     );
     let grip = headless
         .app()
-        .query_target("drawer:layers")
+        .target_rect(TargetQuery::DrawerToggle(Panel::Layers))
         .expect("drawer:layers grip");
     let start = rect_center(grip);
     let area = settled.work_area_logical;

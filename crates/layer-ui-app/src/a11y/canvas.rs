@@ -1,34 +1,29 @@
 use accesskit::{Action, ActionRequest, Node, NodeId, Role};
-use ctk::a11y::{Region, TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
+use ctk::EventResponse;
+use ctk::a11y::{TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
 use ctk_scene::Rect;
 use layer_ui::{CommandId, MessageId, UiAction, UiSnapshot};
 
-use crate::hit::HitTarget;
-use crate::host::{UiEventOutcome, WorkspaceHost};
+use crate::hit::{ComponentKey, HitTarget};
+use crate::host::CapyCtx;
+use crate::panels::AppMsg;
 
 use super::{
-    ActionCtx, CANVAS_ACTION_BAR_NODE_ID, CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID,
-    CANVAS_NOTICE_NODE_ID, CANVAS_NOTICE_TEXT_NODE_ID, CANVAS_STATUS_NODE_ID,
-    CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, EmitCtx,
-    WORKSPACE_CONTAINER_NODE_ID, union_non_empty,
+    CANVAS_ACTION_BAR_NODE_ID, CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID, CANVAS_NOTICE_NODE_ID,
+    CANVAS_NOTICE_TEXT_NODE_ID, CANVAS_STATUS_NODE_ID, CANVAS_VIEW_INFO_NODE_ID,
+    DRAWING_CANVAS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID,
+    union_non_empty, vp_ak_rect,
 };
 
-pub(super) struct CanvasRegion;
-
-impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for CanvasRegion {
-    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
-        let bootstrap = layer_ui::bootstrap_view(&ctx.loc);
-        let modal_open = ctx.host.pending_close_confirm().is_some()
-            || ctx.host.workspace_close_recovery_open();
-        emit_drawing_canvas(ctx, tree, bootstrap.drawing_canvas.as_ref(), modal_open);
-        emit_view_info(ctx, tree);
-        emit_canvas_bar_and_notice(ctx, tree);
-        emit_host_status(ctx, tree);
-    }
-
-    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
-        apply_action(ctx.host, req)
-    }
+pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let bootstrap = layer_ui::bootstrap_view(ctx.loc());
+    let modal_open =
+        state.pending_close_confirm().is_some() || state.workspace_close_recovery_open;
+    emit_drawing_canvas(ctx, tree, bootstrap.drawing_canvas.as_ref(), modal_open);
+    emit_view_info(ctx, tree);
+    emit_canvas_bar_and_notice(ctx, tree);
+    emit_host_status(ctx, tree);
 }
 
 fn camera_readout(snap: Option<&UiSnapshot>) -> String {
@@ -41,15 +36,15 @@ fn camera_readout(snap: Option<&UiSnapshot>) -> String {
 }
 
 fn emit_drawing_canvas(
-    ctx: &EmitCtx<'_>,
-    tree: &mut TreeBuilder,
+    ctx: &CapyCtx<'_>,
+    tree: &mut TreeBuilder<ComponentKey>,
     label: &str,
     modal_open: bool,
 ) {
     let mut canvas = Node::new(Role::Pane);
     canvas.set_author_id("drawing-canvas");
     canvas.set_label(label);
-    canvas.set_bounds(ctx.vp_rect);
+    canvas.set_bounds(vp_ak_rect(ctx.state().last_viewport));
     if modal_open {
         canvas.set_disabled();
     } else {
@@ -67,12 +62,13 @@ fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
     node
 }
 
-fn emit_view_info(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
-    let view_info_rect = ctx.host.canvas_view_info_rect();
-    let readout = camera_readout(ctx.snap);
+fn emit_view_info(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let view_info_rect = state.canvas_view_info_rect();
+    let readout = camera_readout(state.snapshot.as_deref());
     let view_info = labeled_button(
         "canvas-view-info",
-        ctx.loc.text(MessageId::COMMAND_ZOOM).as_ref(),
+        ctx.loc().text(MessageId::COMMAND_ZOOM).as_ref(),
         view_info_rect,
     );
     tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, view_info);
@@ -83,9 +79,9 @@ fn emit_view_info(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     );
 }
 
-fn emit_canvas_bar_and_notice(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
-    let host = ctx.host;
-    let Some(snap) = ctx.snap else {
+fn emit_canvas_bar_and_notice(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let Some(snap) = state.snapshot.as_deref() else {
         return;
     };
 
@@ -93,7 +89,7 @@ fn emit_canvas_bar_and_notice(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
         let mut bar_children = Vec::new();
         let mut bar_bounds = Rect::ZERO;
         let mut bar_seq = 0u64;
-        for (rect, target) in host.hits().iter() {
+        for (rect, target) in state.hits.iter() {
             if let HitTarget::CanvasBarAction {
                 author_id,
                 label,
@@ -130,7 +126,7 @@ fn emit_canvas_bar_and_notice(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     }
 
     if let Some(notice) = snap.host.notice.as_ref() {
-        let banner_rect = host.host_banner_rect();
+        let banner_rect = state.host_banner_rect();
         let mut frame = Node::new(Role::Status);
         frame.set_author_id("canvas-notice");
         frame.set_label(notice.text.as_str());
@@ -144,11 +140,16 @@ fn emit_canvas_bar_and_notice(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     }
 }
 
-fn emit_host_status(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
-    let Some(err) = ctx.snap.and_then(|s| s.host.host_error.as_deref()) else {
+fn emit_host_status(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
+    let state = ctx.state();
+    let Some(err) = state
+        .snapshot
+        .as_deref()
+        .and_then(|s| s.host.host_error.as_deref())
+    else {
         return;
     };
-    let banner_rect = ctx.host.host_banner_rect();
+    let banner_rect = state.host_banner_rect();
     tree.push_child(
         DRAWING_WORKSPACE_ROOT_NODE_ID,
         CANVAS_STATUS_NODE_ID,
@@ -156,28 +157,26 @@ fn emit_host_status(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     );
 }
 
-fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEventOutcome> {
+pub(crate) fn action(
+    ctx: &mut CapyCtx<'_>,
+    req: &ActionRequest,
+) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {
         return None;
     }
     let raw = req.target_node.0;
 
     if req.target_node == CANVAS_VIEW_INFO_NODE_ID {
-        return Some(UiEventOutcome {
-            actions: vec![UiAction::Invoke {
-                command: CommandId::FitCanvas,
-            }],
-            consumed: true,
-            needs_rebuild: true,
-            ..UiEventOutcome::default()
-        });
+        return Some(EventResponse::action(AppMsg::Ui(UiAction::Invoke {
+            command: CommandId::FitCanvas,
+        })));
     }
 
     if (CANVAS_BAR_ITEM_BASE..CANVAS_BAR_ITEM_BASE + 100).contains(&raw) {
-        let mut out = UiEventOutcome::default();
         let idx = (raw - CANVAS_BAR_ITEM_BASE) as usize;
-        let hit = host
-            .hits()
+        let hit = ctx
+            .state()
+            .hits
             .iter()
             .filter_map(|(_, t)| match t {
                 HitTarget::CanvasBarAction {
@@ -189,18 +188,19 @@ fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEvent
                 _ => None,
             })
             .nth(idx);
+        let mut resp = EventResponse::default();
         if let Some((context, action, enabled)) = hit {
             if enabled {
-                out.actions.push(UiAction::CanvasBarEdit {
+                resp.messages.push(AppMsg::Ui(UiAction::CanvasBarEdit {
                     context,
                     action: Box::new(action),
-                });
-                out.needs_rebuild = true;
-                out.a11y_changed = true;
+                }));
+                resp.needs_rebuild = true;
+                resp.a11y_changed = true;
             }
-            out.consumed = true;
+            resp.consumed = true;
         }
-        return Some(out);
+        return Some(resp);
     }
 
     None
