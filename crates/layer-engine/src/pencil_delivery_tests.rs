@@ -207,3 +207,70 @@ fn pencil_sensor_noise_keeps_the_platform_tip() {
     };
     assert_eq!(pencil_tip_retractions(delivery), 0);
 }
+
+#[test]
+fn pencil_lifts_store_the_force_corrections_that_follow_them() {
+    let force = |k: usize| if k < 8 { 0.6 } else { 0.6 * (14 - k) as f32 / 7. };
+    let curve: PressureCurve = layer_core::PressureResponse::default().into();
+    for strength in [0., 0.1] {
+        for late_ns in [500_000u64, 17_000_000] {
+            let label = format!("smoothing {strength}, last updates {late_ns} ns after the lift");
+            let (mut input, mut engine) = engine("pencil lift", 2048, 512);
+            let mut brush = default_brush(DefaultBrushPreset::Pencil);
+            brush.stabilization.strength = strength;
+            engine.set_brush(brush).unwrap();
+            engine.set_pressure_curve(curve.clone());
+            let start = 1_000_000_000u64;
+            let samples: Vec<PenEvent> = (0..14)
+                .map(|k| PenEvent {
+                    sequence: k as u64 + 1,
+                    timestamp_ns: start + k as u64 * 4_166_667,
+                    phase: if k == 0 { PenPhase::Down } else { PenPhase::Move },
+                    surface_position: Point { x: 100. + 40. * k as f32, y: 256. },
+                    pressure: if k < 5 { 0.08 } else { force(k - 5) },
+                    flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0),
+                    ..event(1, PenPhase::Move, 0.)
+                })
+                .collect();
+            let lift = PenEvent {
+                sequence: 15,
+                timestamp_ns: start + 14 * 4_166_667,
+                phase: PenPhase::Up,
+                pressure: 0.,
+                flags: SampleFlags::PRIMARY,
+                ..samples[13]
+            };
+            let lifted = lift.timestamp_ns + 1_000_000;
+            let mut deliveries: Vec<(u64, PenEvent)> = samples
+                .iter()
+                .map(|sample| (sample.timestamp_ns + 1_000_000, *sample))
+                .chain(samples.iter().enumerate().map(|(k, sample)| {
+                    let due = sample.timestamp_ns + 21_000_000;
+                    let due = if due > lifted { lifted + late_ns } else { due };
+                    (due, PenEvent { pressure: force(k), flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0), ..*sample })
+                }))
+                .chain([(lifted, lift)])
+                .collect();
+            deliveries.sort_by_key(|(due, event)| (*due, event.flags.contains(SampleFlags::CORRECTION)));
+            engine.render_frame_for(start, start + 14_500_000).unwrap();
+            let mut delivered = 0;
+            let mut stroke = None;
+            for frame in 1..40u64 {
+                let now = start + frame * 8_333_333;
+                while delivered < deliveries.len() && deliveries[delivered].0 <= now {
+                    input.push(deliveries[delivered].1).unwrap();
+                    delivered += 1;
+                }
+                engine.render_frame_for(now, now + 14_500_000).unwrap();
+                stroke = stroke.or_else(|| engine.completed_stroke.clone());
+            }
+            let stroke = stroke.unwrap_or_else(|| panic!("{label}: the stroke closes"));
+            let stored: Vec<f32> = stroke.points[..14].iter().map(|point| point.pressure).collect();
+            let measured: Vec<f32> = (0..14).map(|k| curve.map(force(k))).collect();
+            assert_eq!(stored, measured, "{label}: the stored stroke keeps the Pencil's measured force");
+            let mut replay = Vec::new();
+            DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay);
+            assert_eq!(engine.backend().persistent, replay, "{label}: the canvas shows the stored stroke");
+        }
+    }
+}

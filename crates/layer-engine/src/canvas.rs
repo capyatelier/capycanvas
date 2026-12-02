@@ -2057,7 +2057,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let settled = self.frame_clock_ns.map_or(u32::MAX, |now| (now.saturating_sub(parked) / 1_000).min(u64::from(u32::MAX)) as u32);
             let active = self.active_stroke.as_ref().unwrap();
             let duration = active.momentum.as_ref().map_or_else(
-                || pen_up_settlement_micros(&active.brush.stabilization),
+                || pen_up_settlement_micros(&active.brush.stabilization, !self.estimates.live.is_empty()),
                 |(tail, _)| (tail.len() as u32 * 1_000_000).div_ceil(60));
             let interrupted = self.input.peek().is_some_and(|event| event.phase != PenPhase::Hover && !event.flags.contains(SampleFlags::CORRECTION));
             let finish = self.frame_clock_ns.is_none() || settled >= duration || interrupted
@@ -2340,7 +2340,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.builder.push(event, transform, self.settings.pressure.clone());
                     self.record_builder_sample(event);
                     let active = self.active_stroke.as_ref().unwrap();
-                    if self.frame_clock_ns.is_some() && pen_up_settlement_micros(&active.brush.stabilization) > 0 && active.tip.curve_preview.is_present() {
+                    let settles = pen_up_settlement_micros(&active.brush.stabilization, false) > 0 && active.tip.curve_preview.is_present();
+                    if self.frame_clock_ns.is_some() && (settles || !self.estimates.live.is_empty()) {
                         let frozen = if crate::brush::has_completions(&active.brush) {
                             let real = self.builder.real_points();
                             let lift = self.dab_generator.prepare_lift(
@@ -7789,7 +7790,7 @@ mod tests {
             }
             assert!(tool == ToolKind::Mouse || predicted_frames > 20 && engine.metrics().platform_prediction_frames > 20, "{tool:?}");
             if engine.pending_up.is_some() {
-                let now = 1_000_000_000 + 119 * 4_000_000 + u64::from(pen_up_settlement_micros(&engine.settings.brush.stabilization)) * 1000;
+                let now = 1_000_000_000 + 119 * 4_000_000 + u64::from(pen_up_settlement_micros(&engine.settings.brush.stabilization, false)) * 1000;
                 engine.render_frame_for(now, now + 8_000_000).unwrap();
             }
             let stroke = engine.completed_stroke.as_ref().unwrap();
@@ -8467,7 +8468,7 @@ mod tests {
                         }
                     }
                     if engine.pending_up.is_some() {
-                        let now = 1_000_000_000 + 179 * 4_000_000 + u64::from(pen_up_settlement_micros(&engine.settings.brush.stabilization)) * 1000;
+                        let now = 1_000_000_000 + 179 * 4_000_000 + u64::from(pen_up_settlement_micros(&engine.settings.brush.stabilization, false)) * 1000;
                         engine.render_frame_for(now, now + 8_000_000).unwrap();
                     }
                     let stroke = engine.completed_stroke.as_ref().unwrap();

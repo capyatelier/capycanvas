@@ -85,10 +85,11 @@ roll, as Apple documents in
 - Unresolved estimates stay in the replaceable brush tail only for the shared
   maximum feedback window; they never hold the whole stroke in preview.
 - Committed ink is never rebuilt: an update that arrives after its sample's ink
-  was committed is ignored. A lift that is still settling takes updates until its
-  last samples are drawn. The stroke keeps its raster root and Undo step, and Redo
-  is kept. Swift still forwards these updates, because only the shared engine
-  knows which samples are committed.
+  was committed is ignored. A lift waits for updates its uncommitted samples still
+  expect, at any smoothing strength and at most 32 ms after the latest one, and
+  takes them before its last samples are drawn. The stroke keeps its raster root
+  and Undo step, and Redo is kept. Swift still forwards these updates, because
+  only the shared engine knows which samples are committed.
 - Retention is bounded (4096 UIKit observations; 8192 engine tokens, counting
   committed observations whose capture facts are kept for repeated deliveries,
   all released when the contact closes). On overflow the oldest committed

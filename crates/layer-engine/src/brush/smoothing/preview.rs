@@ -64,8 +64,8 @@ pub(crate) struct CurvePreview { current: Option<Display>, landing: Option<Landi
 const REMAINING_STEPS: u32 = 16;
 const UNTRIMMED_STRENGTH: f64 = 0.1;
 
-pub(crate) fn pen_up_settlement_micros(settings: &BrushStabilization) -> u32 {
-    if settings.strength > 0. { 32_000 } else { 0 }
+pub(crate) fn pen_up_settlement_micros(settings: &BrushStabilization, awaiting_sensor: bool) -> u32 {
+    if settings.strength > 0. || awaiting_sensor { 32_000 } else { 0 }
 }
 impl CurvePreview {
     pub(crate) fn is_present(&self) -> bool { self.current.is_some() }

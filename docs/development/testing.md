@@ -274,10 +274,10 @@ adds new ones. Never freeze old Rust types or change an input to hide a regressi
 - **Settle before reading.** Completed-stroke fixtures wait for
   `has_pending_document_edits` to clear before reading pixels or starting
   another edit: draining input does not publish delayed pen-up work, and a
-  smoothed pen-up settles for 32 ms. Observe a frame before asserting that no
-  ink was deposited. Undo availability reports history entries, not raster
-  backing readiness. Native GPU fixtures fit the current viewport and project
-  authored points through that camera.
+  smoothed pen-up, or one still awaiting sensor updates, settles for 32 ms.
+  Observe a frame before asserting that no ink was deposited. Undo availability
+  reports history entries, not raster backing readiness. Native GPU fixtures fit
+  the current viewport and project authored points through that camera.
 - **Previews.** Check a moving preview in the display cache: document export
   readback rebuilds a full-resolution result instead.
 - **Cold devices.** Readiness and cold-capture tests use a fresh device; a warm
