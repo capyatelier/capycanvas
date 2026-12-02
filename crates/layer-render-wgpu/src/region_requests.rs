@@ -1607,6 +1607,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn scoped_snap_fallback_to_full_lines_completes_without_retrying_forever() {
+        let extent=[384,256];
+        let mut document=layer_core::Document::new(layer_core::authored::PortableId::random(),extent[0],extent[1],
+            layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
+        placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,y| {
+            let barrier=y==129;
+            let bump=y==128 && (124..=132).contains(&x);
+            let cap=(123..=126).contains(&y) && (124..=132).contains(&x);
+            let ends=y==127 && ((90..=122).contains(&x) || (134..=166).contains(&x));
+            if barrier || bump || cap || ends {[20,20,20,255]}else{[200,40,40,255]}
+        }));
+        let source=RegionSource::Scene {snapshot:document.snapshot(),scope:SceneScope::Raw(placement::target(&document))};
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        test_support::submit_ready(&mut r,test_support::packet(document.scene(),extent)).unwrap();
+        r.set_refine_chunk(Some(1_048_576.));
+        r.prepare_regions(Some(&RegionPreparation {source:source.clone(),reference_count:None,paper:None,tolerance:0.1,refinement:Default::default(),enclosed:false}));
+        test_support::submit_settled(&mut r,test_support::packet(document.scene(),extent));
+        let refinement=RegionRefinement {close_gaps:true,edges:layer_render::RegionEdges::LineMiddle,smooth_edges:false};
+        let query=|request_id,position|RegionRequest {request_id,position,tolerance:0.1,refinement,..reference_query(source.clone())};
+        test_support::receive_request(&mut r,query(1,[40,40]));
+        assert!(!r.regions.as_ref().unwrap().flood.lines_full());
+        assert!(r.request_region(query(2,[128,127]).into()).unwrap());
+        let mut saw_full=false;
+        let mut result=None;
+        for _ in 0..400 {
+            if let Some(done)=r.take_region() {result=Some(done.unwrap());break;}
+            saw_full|=r.regions.as_ref().is_some_and(|regions|matches!(regions.scope,Some((2,Scope::Full))));
+            test_support::complete(&r);
+        }
+        assert!(saw_full,"the test setup must trigger Scope::Full fallback from scope_snap");
+        let RegionOutput::Mask(mask)=result.expect("Scope::Full retry after scope_snap must complete instead of spinning") else {panic!("expected region mask")};
+        assert!(mask.pixels.bounds()[3]>130,"snapped flood must reach the bottom half");
+    }
+
+    #[test]
     fn background_cache_prepares_query_recipes_before_becoming_idle() {
         let (mut r,source)=prepared_reference();
         let RegionSource::Scene {snapshot,..}=&source else {unreachable!()};

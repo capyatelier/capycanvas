@@ -872,7 +872,7 @@ fn reset_ends(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroup
         return;
     }
     if line.options.x==2u {if index==0u{atomicStore(&cached[line.offsets.y+3u],select(0u,INVALID,line.options.z!=0u));}return;}
-    if index==0u {atomicStore(&cached[line.offsets.y],0u);atomicStore(&cached[line.offsets.y+1u],0u);}
+    if index==0u {atomicStore(&cached[line.offsets.y],0u);atomicStore(&cached[line.offsets.y+1u],0u);atomicAnd(&cached[line.offsets.y+2u],~4u);}
     if index<line.offsets.z-line.offsets.y-HEADER_WORDS {atomicStore(&cached[line.offsets.y+HEADER_WORDS+index],0u);}
 }
 
