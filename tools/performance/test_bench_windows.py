@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,8 +74,12 @@ public static class CapyBenchScreen {
 }
 '@
 $review=[Diagnostics.Process]::GetCurrentProcess()
-$script:attempt=0;$script:time=0
+$script:attempt=0;$script:time=0;$script:lastPresent=[long]0
 function Now {$script:time+=100000000;$script:time}
+function Last-CanvasPresent {
+ if($script:attempt -ge 6){$script:lastPresent=[long]620000000}
+ $script:lastPresent
+}
 function Find([string]$Name,[switch]$Visible){
  if($Name -ne 'drawing-canvas' -or !$Visible){throw 'Expected the visible canvas peer'}
  $script:time+=20000000
@@ -87,11 +92,83 @@ function Find([string]$Name,[switch]$Visible){
  }
  [pscustomobject]@{Current=[pscustomobject]@{BoundingRectangle=$rect}}
 }
-$settled=Observe {$script:attempt++;$script:attempt -gt 1} 'Observation did not settle' 2 -Stable -Changed 0
+$settled=Observe {$script:attempt++;$script:attempt -gt 1} 'Observation did not settle' 2 -Stable -Changed 0 -After 100000000 -Surface 'canvas'
+$hashesAfterChanged=[CapyBenchScreen]::X.Count
+$script:attempt=0;$script:time=2000000000;$script:lastPresent=[long]2150000000
+$windowSettled=Observe {$true} 'Window observation did not settle' 2 -Stable -After 2000000000 -Surface 'window'
+$hashesAfterWindow=[CapyBenchScreen]::X.Count
+$script:time=4000000000;$script:lastPresent=[long]3900000000
+$noPresentSettled=Observe {$true} 'Canvas observation without new present did not settle' 2 -Stable -After 4000000000 -Surface 'canvas'
 $null=Screen-Hash ([Windows.Rect]::new(10,0,30,30))
-@{settled=$settled;captures=@([CapyBenchScreen]::X);current_x=$script:canvasRect.X}|ConvertTo-Json -Compress
+@{
+ settled=$settled
+ window_settled=$windowSettled
+ no_present_settled=$noPresentSettled
+ captures=@([CapyBenchScreen]::X)
+ hashes_after_changed=$hashesAfterChanged
+ hashes_after_window=$hashesAfterWindow
+ current_x=$script:canvasRect.X
+}|ConvertTo-Json -Compress
 ''')
-        self.assertEqual(result, {'settled': 580000000, 'captures': [0, 2, 2, 2, 10], 'current_x': 2})
+        self.assertEqual(result, {
+            'settled': 620000000,
+            'window_settled': 2120000000,
+            'no_present_settled': 4120000000,
+            'captures': [0, 2, 2, 2, 2, 2, 2, 10],
+            'hashes_after_changed': 7,
+            'hashes_after_window': 7,
+            'current_x': 2,
+        })
+
+    def test_presentmon_stream_tracks_canvas_swapchains_and_buffers_early_rows(self):
+        result = self.run_functions(('Ns',), r'''
+$typeText=($ast.Find({param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst] -and $node.Value -like '*class CapyBenchPresentMon*'},$true)).Value
+Add-Type -TypeDefinition $typeText
+$qpcFrequency=[long]10000000
+$pm=[CapyBenchPresentMon]::new([uint32]4936,$qpcFrequency)
+$ignored=$pm.ParseLine('not a csv header')
+$missingDropped=$pm.ParseLine('Application,ProcessID,SwapChainAddress,msUntilDisplayed,QPCTime')
+$header=$pm.ParseLine(([char]0xFEFF)+'Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,Dropped,TimeInSeconds,msInPresentAPI,msBetweenPresents,AllowsTearing,PresentMode,msUntilRenderComplete,msUntilDisplayed,msBetweenDisplayChange,msFlipDelay,msUntilRenderStart,msGPUActive,msSinceInput,QPCTime')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,0,1.0,0.1,16.0,0,Composed: Flip,2.0,20.0,16.0,0.0,1.0,1.0,0.0,10000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,1,1.5,0.1,16.0,0,Composed: Flip,2.0,0.0,0.0,0.0,1.0,1.0,0.0,15000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,1,1.6,0.1,16.0,0,Composed: Flip,2.0,12.0,0.0,0.0,1.0,1.0,0.0,16000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x000001815754DB50,DXGI,0,0,0,2.0,0.1,16.0,0,Composed: Flip,2.0,10.0,16.0,0.0,1.0,1.0,0.0,20000000')
+$null=$pm.ParseLine('other.exe,9999,0x0000018157546950,DXGI,0,512,0,3.0,0.1,16.0,0,Composed: Flip,2.0,10.0,16.0,0.0,1.0,1.0,0.0,30000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,0,4.0,0.1,16.0,0,Composed: Flip,2.0,NA,16.0,0.0,1.0,1.0,0.0,40000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0')
+$beforeChains=$pm.LastCanvasPresentNs()
+$pm.SetCanvasChains([uint64[]]@([uint64]0x18157546950))
+$afterChains=$pm.LastCanvasPresentNs()
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x000001815754DB50,DXGI,0,0,0,5.0,0.1,16.0,0,Composed: Flip,2.0,10.0,16.0,0.0,1.0,1.0,0.0,50000000')
+$afterWindow=$pm.LastCanvasPresentNs()
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,0,6.0,0.1,16.0,0,Composed: Flip,2.0,15.5,16.0,0.0,1.0,1.0,0.0,60000000')
+$afterCanvas=$pm.LastCanvasPresentNs()
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,1,7.0,0.1,16.0,0,Composed: Flip,2.0,0.0,0.0,0.0,1.0,1.0,0.0,70000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,1,8.0,0.1,16.0,0,Composed: Flip,2.0,12.0,0.0,0.0,1.0,1.0,0.0,80000000')
+$null=$pm.ParseLine('layer-windows-gpu.exe,4936,0x0000018157546950,DXGI,0,512,true,9.0,0.1,16.0,0,Composed: Flip,2.0,12.0,0.0,0.0,1.0,1.0,0.0,90000000')
+$afterDropped=$pm.LastCanvasPresentNs()
+$pm.Dispose()
+@{
+ ignored=$ignored
+ missing_dropped=$missingDropped
+ header=$header
+ before_chains=$beforeChains
+ after_chains=$afterChains
+ after_window=$afterWindow
+ after_canvas=$afterCanvas
+ after_dropped=$afterDropped
+}|ConvertTo-Json -Compress
+''')
+        self.assertEqual(result, {
+            'ignored': False,
+            'missing_dropped': False,
+            'header': True,
+            'before_chains': 0,
+            'after_chains': 1020000000,
+            'after_window': 1020000000,
+            'after_canvas': 6015500000,
+            'after_dropped': 6015500000,
+        })
 
     def test_drawing_tab_uses_compact_drawing_row_title(self):
         result = self.run_functions(('Drawing-Tab',), r'''
@@ -307,6 +384,109 @@ class CommandTest(unittest.TestCase):
         self.assertIn('if((Test-IsElevated) -and (Test-Path -LiteralPath $PresentMon)){Assert-EtwSessionHeadroom}', text)
         self.assertIn('Stop-PresentMonSession $script:presentMonSession', text)
         self.assertIn('Stop-PresentMonSession "CapyBench-$($review.Id)"', text)
+
+    def test_windows_runner_settles_on_presentmon_canvas_presents(self):
+        text = (bench.REPO / 'tools/performance/bench-chain-windows.ps1').read_text()
+        self.assertIn('class CapyBenchPresentMon', text)
+        self.assertIn("'--output_stdout'", text)
+        self.assertNotIn("'--output_file'", text)
+        self.assertIn('function Last-CanvasPresent', text)
+        self.assertIn('function Set-CanvasChains', text)
+        self.assertIn("else{{Canvas-Ready}}", text)
+        self.assertNotIn('$oHash -ne $oLast', text)
+        self.assertNotIn('if($Stable -or $null -ne $Changed){$oHash=Screen-Hash', text)
+
+    def test_windows_runner_filters_dropped_presents(self):
+        text = (bench.REPO / 'tools/performance/bench-chain-windows.ps1').read_text()
+        self.assertIn('public static bool IsDisplayed(string dropped,double shownMs)', text)
+        self.assertIn('name.Equals("Dropped",StringComparison.OrdinalIgnoreCase)', text)
+        self.assertIn('if(!IsDisplayed(parts[droppedCol],shown))return true;', text)
+        self.assertIn('[CapyBenchPresentMon]::IsDisplayed([string]$row.Dropped,$shown)', text)
+
+    def test_windows_runner_script_scope_variables_do_not_collide_case_insensitively(self):
+        runner = bench.REPO / 'tools/performance/bench-chain-windows.ps1'
+        text = runner.read_text()
+        ps = re.sub(r"@'.*?\n'@", '', text, flags=re.S)
+        param_match = re.match(r'\s*param\s*\((.*?)\n\)', ps, flags=re.S)
+        self.assertIsNotNone(param_match)
+        param_names = []
+        for line in param_match.group(1).splitlines():
+            lhs = line.split('=', 1)[0]
+            param_names.extend(re.findall(r'\$([A-Za-z_][A-Za-z0-9_]*)', lhs))
+        names_by_lower = {}
+        for name in param_names:
+            names_by_lower.setdefault(name.lower(), set()).add(name)
+        in_sq = in_dq = False
+        depth = 0
+        for lineno, line in enumerate(ps.splitlines(), 1):
+            for match in re.finditer(r'\$script:([A-Za-z_][A-Za-z0-9_]*)', line):
+                name = match.group(1)
+                names_by_lower.setdefault(name.lower(), set()).add(name)
+            j = 0
+            top = []
+            while j < len(line):
+                ch = line[j]
+                if in_sq:
+                    if ch == "'":
+                        if j + 1 < len(line) and line[j + 1] == "'":
+                            j += 2
+                            continue
+                        in_sq = False
+                    j += 1
+                    continue
+                if in_dq:
+                    if ch == '`' and j + 1 < len(line):
+                        j += 2
+                        continue
+                    if ch == '"':
+                        in_dq = False
+                    j += 1
+                    continue
+                if ch == '#':
+                    break
+                if ch == "'":
+                    in_sq = True
+                elif ch == '"':
+                    in_dq = True
+                elif ch == '{':
+                    depth += 1
+                elif ch == '}':
+                    depth -= 1
+                elif depth == 0:
+                    top.append(ch)
+                j += 1
+            if lineno > param_match.group(0).count('\n') + 1:
+                for match in re.finditer(r'\$(?:script:)?([A-Za-z_][A-Za-z0-9_]*)\s*=', ''.join(top)):
+                    name = match.group(1)
+                    names_by_lower.setdefault(name.lower(), set()).add(name)
+        collisions = {low: sorted(forms) for low, forms in names_by_lower.items() if len(forms) > 1}
+        self.assertEqual(collisions, {}, f'Case-insensitive script-scope variable collisions: {collisions}')
+        pwsh = shutil.which('pwsh') or (shutil.which('powershell') if sys.platform == 'win32' else None)
+        if pwsh:
+            setup_end = text.index('function Ns([long]$Ticks)')
+            preamble = text[:setup_end]
+            body = preamble[preamble.index('$review=$null'):]
+            probe = (
+                param_match.group(0) + '\n$chainData=[pscustomobject]@{steps=@()}\n' + body
+                + '\n@{present_mon=$PresentMon;stream=$presentMonStream}|ConvertTo-Json -Compress\n'
+            )
+            with tempfile.NamedTemporaryFile('w', suffix='.ps1', delete=False) as handle:
+                handle.write(probe)
+                probe_path = Path(handle.name)
+            self.addCleanup(probe_path.unlink, missing_ok=True)
+            invoke = (
+                f"& '{str(probe_path).replace(chr(39), chr(39) * 2)}' "
+                "-Executable 'C:\\app.exe' -Chain 'C:\\chain.json' -Pass 1 "
+                "-Device 'surfacepro' -Version 'v' -Documents @{} -OutputDirectory 'C:\\out' "
+                "-PresentMon 'C:\\tools\\PresentMon.exe'"
+            )
+            result = subprocess.run(
+                [pwsh, '-NoProfile', '-NonInteractive', '-EncodedCommand',
+                 base64.b64encode(invoke.encode('utf-16-le')).decode()],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {'present_mon': 'C:\\tools\\PresentMon.exe', 'stream': None})
 
 
 class RunTest(unittest.TestCase):

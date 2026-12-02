@@ -17,7 +17,7 @@ $scripts=Join-Path $PSScriptRoot '../../apps/layer-windows/scripts'
 Add-Type -Path (Join-Path $PSScriptRoot 'WindowsPenMotion.cs')
 Add-Type -Path (Join-Path $scripts 'RowPointerDriver.cs')
 if(!('CapyBenchScreen' -as [type])){Add-Type -TypeDefinition @'
-using System;using System.Diagnostics;using System.IO;using System.Runtime.InteropServices;using System.Text;using System.Threading;
+using System;using System.Collections.Generic;using System.Diagnostics;using System.Globalization;using System.IO;using System.Runtime.InteropServices;using System.Text;using System.Threading;
 public static class CapyBenchScreen {
  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window,IntPtr dc);
@@ -102,6 +102,163 @@ public sealed class CapyBenchMemory:IDisposable {
  }
  public void Dispose() {lock(output){if(closed)return;closed=true;timer.Dispose();output.Dispose();PdhCloseQuery(query);}}
 }
+public sealed class CapyBenchPresentMon:IDisposable {
+ [DllImport("advapi32.dll",CharSet=CharSet.Unicode)] static extern uint ControlTraceW(ulong handle,string name,IntPtr properties,uint control);
+ readonly object gate=new object();
+ readonly object flushGate=new object();
+ readonly string pidText;
+ readonly long qpcFrequency;
+ readonly string sessionName;
+ readonly Process process;
+ readonly StreamWriter csvWriter;
+ readonly StreamWriter errorWriter;
+ readonly Thread stdoutThread;
+ readonly Thread stderrThread;
+ IntPtr flushBuffer;
+ int pidCol=-1,chainCol=-1,shownCol=-1,qpcCol=-1,droppedCol=-1,minCols;
+ HashSet<ulong> canvasChains;
+ readonly List<KeyValuePair<ulong,long>> buffered=new List<KeyValuePair<ulong,long>>();
+ long lastCanvasPresentNs;
+ long lastFlushTicks;
+ bool disposed;
+ public static long FrameTimeNs(long qpcTicks,double shownMs,long qpcFrequency) {
+  return (long)Math.Truncate((decimal)qpcTicks*1000000000m/qpcFrequency)+Convert.ToInt64(shownMs*1e6);
+ }
+ public static bool IsDisplayed(string dropped,double shownMs) {
+  if(double.IsNaN(shownMs)||double.IsInfinity(shownMs)||shownMs<=0.0)return false;
+  if(string.IsNullOrWhiteSpace(dropped))return false;
+  var value=dropped.Trim();
+  return value=="0"||value.Equals("false",StringComparison.OrdinalIgnoreCase);
+ }
+ public static bool TryParseAddress(string text,out ulong value) {
+  value=0;
+  if(string.IsNullOrWhiteSpace(text))return false;
+  var s=text.Trim();
+  if(s.StartsWith("0x",StringComparison.OrdinalIgnoreCase))s=s.Substring(2);
+  return ulong.TryParse(s,NumberStyles.HexNumber,CultureInfo.InvariantCulture,out value);
+ }
+ public CapyBenchPresentMon(uint processId,long qpcFrequency) {
+  pidText=processId.ToString(CultureInfo.InvariantCulture);
+  this.qpcFrequency=qpcFrequency;
+ }
+ public CapyBenchPresentMon(string executable,string arguments,uint processId,string csvPath,string errorLogPath,string sessionName,long qpcFrequency):this(processId,qpcFrequency) {
+  this.sessionName=sessionName;
+  flushBuffer=Marshal.AllocHGlobal(4096);
+  try {
+   csvWriter=new StreamWriter(csvPath,false,new UTF8Encoding(false));
+   csvWriter.AutoFlush=true;
+   errorWriter=new StreamWriter(errorLogPath,false,new UTF8Encoding(false));
+   errorWriter.AutoFlush=true;
+   var start=new ProcessStartInfo();
+   start.FileName=executable;
+   start.Arguments=arguments;
+   start.UseShellExecute=false;
+   start.CreateNoWindow=true;
+   start.RedirectStandardOutput=true;
+   start.RedirectStandardError=true;
+   start.StandardOutputEncoding=Encoding.UTF8;
+   start.StandardErrorEncoding=Encoding.UTF8;
+   process=Process.Start(start);
+   stdoutThread=new Thread(ReadStdout);stdoutThread.IsBackground=true;stdoutThread.Start();
+   stderrThread=new Thread(ReadStderr);stderrThread.IsBackground=true;stderrThread.Start();
+  } catch {
+   Dispose();
+   throw;
+  }
+ }
+ void ReadStdout() {
+  try {
+   string line;
+   while((line=process.StandardOutput.ReadLine())!=null) {
+    if(ParseLine(line))csvWriter.WriteLine(line.Length>0&&line[0]=='\uFEFF'?line.Substring(1):line);
+   }
+  } catch {}
+ }
+ void ReadStderr() {
+  try {
+   string line;
+   while((line=process.StandardError.ReadLine())!=null)errorWriter.WriteLine(line);
+  } catch {}
+ }
+ public bool ParseLine(string line) {
+  if(string.IsNullOrEmpty(line))return false;
+  if(line[0]=='\uFEFF')line=line.Substring(1);
+  if(pidCol<0) {
+   var cols=line.Split(',');
+   int p=-1,c=-1,s=-1,q=-1,d=-1;
+   for(int i=0;i<cols.Length;i++) {
+    var name=cols[i].Trim();
+    if(name.Equals("ProcessID",StringComparison.OrdinalIgnoreCase))p=i;
+    else if(name.Equals("SwapChainAddress",StringComparison.OrdinalIgnoreCase))c=i;
+    else if(name.Equals("msUntilDisplayed",StringComparison.OrdinalIgnoreCase))s=i;
+    else if(name.Equals("TimeInQPC",StringComparison.OrdinalIgnoreCase)||name.Equals("QPCTime",StringComparison.OrdinalIgnoreCase))q=i;
+    else if(name.Equals("Dropped",StringComparison.OrdinalIgnoreCase))d=i;
+   }
+   if(p<0||c<0||s<0||q<0||d<0)return false;
+   pidCol=p;chainCol=c;shownCol=s;qpcCol=q;droppedCol=d;
+   minCols=Math.Max(Math.Max(Math.Max(p,c),Math.Max(s,q)),d)+1;
+   return true;
+  }
+  var parts=line.Split(',');
+  if(parts.Length<minCols)return true;
+  if(parts[pidCol].Trim()!=pidText)return true;
+  double shown;long qpc;ulong chain;
+  if(!double.TryParse(parts[shownCol].Trim(),NumberStyles.Float,CultureInfo.InvariantCulture,out shown))return true;
+  if(!IsDisplayed(parts[droppedCol],shown))return true;
+  if(!long.TryParse(parts[qpcCol].Trim(),NumberStyles.Integer,CultureInfo.InvariantCulture,out qpc))return true;
+  if(!TryParseAddress(parts[chainCol],out chain))return true;
+  long tNs=FrameTimeNs(qpc,shown,qpcFrequency);
+  lock(gate) {
+   if(canvasChains==null)buffered.Add(new KeyValuePair<ulong,long>(chain,tNs));
+   else if(canvasChains.Contains(chain)&&tNs>lastCanvasPresentNs)lastCanvasPresentNs=tNs;
+  }
+  return true;
+ }
+ public void SetCanvasChains(ulong[] chains) {
+  lock(gate) {
+   canvasChains=new HashSet<ulong>(chains??new ulong[0]);
+   for(int i=0;i<buffered.Count;i++) {
+    var item=buffered[i];
+    if(canvasChains.Contains(item.Key)&&item.Value>lastCanvasPresentNs)lastCanvasPresentNs=item.Value;
+   }
+   buffered.Clear();
+  }
+ }
+ public void Flush() {
+  if(string.IsNullOrEmpty(sessionName))return;
+  long now=Stopwatch.GetTimestamp();
+  long minInterval=qpcFrequency/20;
+  lock(flushGate) {
+   if(disposed||flushBuffer==IntPtr.Zero||now-lastFlushTicks<minInterval)return;
+   lastFlushTicks=now;
+   for(int i=0;i<128;i+=8)Marshal.WriteInt64(flushBuffer,i,0);
+   Marshal.WriteInt32(flushBuffer,0,4096);
+   Marshal.WriteInt32(flushBuffer,44,0x00020000);
+   Marshal.WriteInt32(flushBuffer,108+IntPtr.Size,112+IntPtr.Size);
+   ControlTraceW(0,sessionName,flushBuffer,3);
+  }
+ }
+ public long LastCanvasPresentNs() {
+  Flush();
+  lock(gate) {return lastCanvasPresentNs;}
+ }
+ public bool HasExited {get {return process==null||process.HasExited;}}
+ public void StopAndDispose(int timeoutMs) {
+  if(process!=null) {
+   try {if(!process.WaitForExit(timeoutMs)){process.Kill();process.WaitForExit(5000);}} catch {}
+  }
+  if(stdoutThread!=null)try {stdoutThread.Join(5000);} catch {}
+  if(stderrThread!=null)try {stderrThread.Join(5000);} catch {}
+  if(csvWriter!=null)try {csvWriter.Dispose();} catch {}
+  if(errorWriter!=null)try {errorWriter.Dispose();} catch {}
+  if(process!=null)try {process.Dispose();} catch {}
+  lock(flushGate) {
+   disposed=true;
+   if(flushBuffer!=IntPtr.Zero){Marshal.FreeHGlobal(flushBuffer);flushBuffer=IntPtr.Zero;}
+  }
+ }
+ public void Dispose() {StopAndDispose(0);}
+}
 '@}
 [CapyWindowApi]::SetThreadDpiAwarenessContext([IntPtr](-4))|Out-Null
 $CapyWaitSeconds=30
@@ -154,7 +311,7 @@ $brushTools=@{
 }
 $tools=@{lasso='Lasso selection';magic_wand='Auto select';fill='Fill';move='Operation'}
 $workspaceIds=@{photo='builtin:workspace:photographer'}
-$review=$null;$root=$null;$window=$null;$drawing=$null;$probe=$null;$surfaceInfo=$null;$windowId=$null;$sampler=$null;$presentMonProcess=$null;$presentMonSession=$null;$area=$null;$canvasRect=$null;$inputs=0
+$review=$null;$root=$null;$window=$null;$drawing=$null;$probe=$null;$surfaceInfo=$null;$windowId=$null;$sampler=$null;$presentMonStream=$null;$presentMonSession=$null;$area=$null;$canvasRect=$null;$inputs=0
 $openDocuments=@{};$saved=@{};$active=$null
 $checks=[ordered]@{start=$null;end=$null};$memoryEnd=$null;$failure=$null;$framesNote=$null
 $entries=[Collections.Generic.List[object]]::new();$strokeIds=@($chainData.steps|Where-Object {$_.'do' -eq 'stroke'}|ForEach-Object {$_.id})
@@ -197,29 +354,34 @@ function Bench-Window{
 }
 function Canvas-Ready{$canvas=Find 'drawing-canvas';$canvas -and $canvas.Current.IsEnabled -and !(Find 'launch-splash' -Visible) -and !(Find 'canvas-status' -Visible)}
 function Screen-Hash([Windows.Rect]$Rect=$script:canvasRect){[CapyBenchScreen]::Hash([int]$Rect.X,[int]$Rect.Y,[int]$Rect.Width,[int]$Rect.Height)}
-function Observe([scriptblock]$Ready,[string]$Message,[double]$Seconds=30,[switch]$Stable,$Changed,[switch]$Quiet){
- $oWatch=[Diagnostics.Stopwatch]::StartNew();$oSince=$null;$oLast=$null
+function Last-CanvasPresent{if($script:presentMonStream){$script:presentMonStream.LastCanvasPresentNs()}else{[long]0}}
+function Set-CanvasChains($Addresses){if($script:presentMonStream -and $Addresses){$script:presentMonStream.SetCanvasChains([uint64[]]@($Addresses|ForEach-Object {[Convert]::ToUInt64(($_ -replace '^0x',''),16)}))}}
+function Observe([scriptblock]$Ready,[string]$Message,[double]$Seconds=30,[switch]$Stable,$Changed,[switch]$Quiet,[long]$After=0,[string]$Surface='canvas',[long]$QuietNs=500000000){
+ $oWatch=[Diagnostics.Stopwatch]::StartNew();$oSince=$null
  do{
   $oRect=try{if(!$Ready -or [bool](& $Ready)){(Find 'drawing-canvas' -Visible).Current.BoundingRectangle}}catch [System.Windows.Automation.ElementNotAvailableException]{$null}
   $oOk=$oRect -and !$oRect.IsEmpty -and $oRect.Width -gt 0 -and $oRect.Height -gt 0 -and !(@($oRect.X,$oRect.Y,$oRect.Width,$oRect.Height)|Where-Object {[double]::IsNaN($_) -or [double]::IsInfinity($_)})
   $oHash=$null
   if($oOk){
-   if($oRect -ne $script:canvasRect){$oLast=$null}
+   if($oRect -ne $script:canvasRect){$oSince=$null}
    $script:canvasRect=$oRect
-   if($Stable -or $null -ne $Changed){$oHash=Screen-Hash $oRect}
+   if($null -ne $Changed){$oHash=Screen-Hash $oRect}
   }
   $oAt=Now
   if($oOk -and ($null -eq $Changed -or $oHash -ne $Changed)){
    if(!$Stable){return $oAt}
-   if($null -eq $oLast -or $oHash -ne $oLast){$oLast=$oHash;$oSince=$oAt}elseif($oAt-$oSince -ge 200000000){return $oSince}
-  }else{$oLast=$null}
+   if($null -eq $oSince){$oSince=$oAt}
+   $oPresent=Last-CanvasPresent
+   $oLast=[Math]::Max($oSince,$oPresent)
+   if($oAt-$oLast -ge $QuietNs){return $(if($Surface -eq 'canvas' -and $oPresent -gt $After){$oPresent}else{$oSince})}
+  }else{$oSince=$null}
   $review.Refresh();if($review.HasExited){throw "The app exited with code $($review.ExitCode) while waiting: $Message"}
   Start-Sleep -Milliseconds 5
  }while($oWatch.Elapsed.TotalSeconds -lt $Seconds)
  if($Quiet){return $null}
  throw [TimeoutException]::new("$Message (waited $Seconds s)")
 }
-function Wait-Idle{$null=Observe {Canvas-Ready} 'The canvas did not settle before the next input' 60 -Stable}
+function Wait-Idle{$null=Observe {Canvas-Ready} 'The canvas did not settle before the next input' 60 -Stable -After (Now)}
 function Chord([uint16[]]$Modifiers,[uint16]$Key){Navigation-Focus;[CapyRowPointer]::Chord([uint32]$review.Id,$Modifiers,$Key)}
 function Clear-Work-Area([Windows.Rect]$Bounds,[Windows.Rect[]]$Obstacles){
  $minWidth=$Bounds.Width/4;$minHeight=$Bounds.Height/4
@@ -267,19 +429,19 @@ function Latency($Entry,[string]$Name,[long]$InputNs,[long]$Observed,[string]$Su
  $Entry.latency+=[ordered]@{name=$Name;input_ns=$InputNs;ready_ns=$Observed;surface=$Surface;observed_ns=$Observed;evidence='completed'}
 }
 function Key-Latency($Entry,[string]$Name,[uint16[]]$Modifiers,[uint16]$Key,[scriptblock]$Ready,[switch]$Changed,[switch]$Stable,[string]$Surface='canvas'){
- Wait-Idle;Navigation-Focus;$before=Screen-Hash
+ Wait-Idle;Navigation-Focus;$before=if($Changed){Screen-Hash}
  $at=Now;[CapyRowPointer]::Chord([uint32]$review.Id,$Modifiers,$Key)
- Latency $Entry $Name $at (Observe $Ready "$Name did not complete" 60 -Stable:$Stable -Changed $(if($Changed){$before})) $Surface
+ Latency $Entry $Name $at (Observe $Ready "$Name did not complete" 60 -Stable:$Stable -Changed $before -After $at -Surface $Surface) $Surface
 }
 function Tap-Latency($Entry,[string]$Name,[int[]]$Point,[uint32]$Kind,[scriptblock]$Ready,[switch]$Changed,[switch]$Stable,[string]$Surface,[double]$Seconds=60){
- Wait-Idle;[CapyWindowApi]::SetForegroundWindow($window)|Out-Null;$before=Screen-Hash
+ Wait-Idle;[CapyWindowApi]::SetForegroundWindow($window)|Out-Null;$before=if($Changed){Screen-Hash}
  $tap=Inject $Kind 1 (@($Point)*6) $(if($Kind -eq 3){@(1024)*6}) $Name
  $at=if($Kind -eq 3){$tap.down_ns}else{$tap.up_ns}
- Latency $Entry $Name $at (Observe $Ready "$Name did not complete" $Seconds -Stable:$Stable -Changed $(if($Changed){$before})) $Surface
+ Latency $Entry $Name $at (Observe $Ready "$Name did not complete" $Seconds -Stable:$Stable -Changed $before -After $at -Surface $Surface) $Surface
 }
 function Search-Latency($Entry,[string]$Name,[string]$Label,[scriptblock]$Ready,[string]$Surface){
  Wait-Idle;$at=Ns (Navigation-Command $Label -Enter)
- Latency $Entry $Name $at (Observe $Ready "$Name did not complete" 60 -Stable) $Surface
+ Latency $Entry $Name $at (Observe $Ready "$Name did not complete" 60 -Stable -After $at -Surface $Surface) $Surface
  Wait-Until {!(Find 'command-search' -Visible)} "Command search did not close after $Label"
 }
 function Skip($Entry,[string]$Reason){$Entry.status='skipped';$Entry.reason=$Reason}
@@ -490,7 +652,8 @@ function Drag-Path([string]$Kind,[int[]]$Start,[int]$Frames,[double]$Extent,[int
  $path.ToArray()
 }
 function Settle($Entry,[long]$CapMs){
- $observed=Observe {Canvas-Ready} 'settle' ($CapMs/1000.0) -Stable -Quiet
+ $after=if($Entry.contacts.Count){$Entry.contacts[-1].up_ns}else{Now}
+ $observed=Observe {Canvas-Ready} 'settle' ($CapMs/1000.0) -Stable -Quiet -After $after -Surface 'canvas'
  if($null -eq $observed){$Entry.extra.settle='capped'}else{$Entry.extra.settle_observed_ns=$observed}
 }
 $handlers=@{
@@ -503,6 +666,7 @@ $handlers=@{
   Start-PresentMon
   Wait-Until {$script:probe=Trace-File 'presentation-probe';$probe} 'Launch: the renderer did not record a ready brush (presentation-probe trace)' 120
   $meta=Read-Snapshot $probe;$script:windowId=[long]$meta.window_id;$script:surfaceInfo=$meta
+  Set-CanvasChains $surfaceInfo.swap_chain_addresses
   $inputReady=Observe {Canvas-Ready} 'Launch: the canvas did not become ready for input' 120
   Latency $e 'launch' $at ([long]$meta.ready_qpc_ns) 'canvas'
   $e.extra.input_ready_ns=$inputReady
@@ -531,7 +695,7 @@ $handlers=@{
    $now=Status-Error;if($now -and $now -ne $statusError){throw [CapyBenchRefused]::new($now)}
    $root.Current.Name -like "*$stem*" -and (Canvas-Ready)
   }
-  Latency $e "open.$($s.document)" $at (Observe $ready "Open: $path did not become the ready drawing" 180 -Stable) 'canvas'
+  Latency $e "open.$($s.document)" $at (Observe $ready "Open: $path did not become the ready drawing" 180 -Stable -After $at -Surface 'canvas') 'canvas'
   $e.extra.disk_free_bytes=@($free,(Free-Bytes));$openDocuments[$s.document]=$true;$script:active=$s.document
   if($s.reopen){Chord @(0x11) 0x30;Wait-Idle;$e.extra.composite_after=Canvas-Signature}
   elseif($chainData.documents.($s.document).kind -eq 'photo'){
@@ -633,7 +797,7 @@ $handlers=@{
   if($s.target -ne 'canvas'){Skip $e "Tap target '$($s.target)' has no Windows mapping";return}
   $reason=Place $s;if($reason){Skip $e $reason;return}
   if($s.tool){Navigation-Command $tools[$s.tool]}
-  $ready=if($s.tool -eq 'magic_wand'){{(Find 'canvas-bar-deselect' -Visible) -and (Canvas-Ready)}}
+  $ready=if($s.tool -eq 'magic_wand'){{(Find 'canvas-bar-deselect' -Visible) -and (Canvas-Ready)}}else{{Canvas-Ready}}
   $index=0
   foreach($point in $s.points){
    $index++
@@ -735,7 +899,7 @@ $handlers=@{
   Wait-Until {$pattern.Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Minimized} 'Resume: the window did not minimize'
   Start-Sleep -Seconds 1;$hidden=Screen-Hash $rect
   $at=Now;[CapyWindowApi]::ShowWindow($window,9)|Out-Null;[CapyWindowApi]::SetForegroundWindow($window)|Out-Null
-  Latency $e 'resume' $at (Observe {$pattern.Current.WindowVisualState -ne [System.Windows.Automation.WindowVisualState]::Minimized -and (Canvas-Ready)} 'Resume: the window did not come back with a settled canvas' 60 -Stable -Changed $hidden) 'window'
+  Latency $e 'resume' $at (Observe {$pattern.Current.WindowVisualState -ne [System.Windows.Automation.WindowVisualState]::Minimized -and (Canvas-Ready)} 'Resume: the window did not come back with a settled canvas' 60 -Stable -Changed $hidden -After $at -Surface 'window') 'window'
  }
  close={param($s,$e)
   for($i=0;$i -lt 10 -and !$review.HasExited;$i++){
@@ -779,10 +943,12 @@ function Start-PresentMon{
  Stop-PresentMonSession $session
  Assert-EtwSessionHeadroom
  $script:presentMonSession=$session
- $script:presentMonProcess=Start-Process -FilePath $PresentMon -ArgumentList @('--process_id',$review.Id,'--output_file',('"'+(Join-Path $passDirectory 'presentmon.csv')+'"'),'--v1_metrics','--qpc_time','--no_console_stats','--terminate_on_proc_exit','--stop_existing_session','--session_name',$session) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $passDirectory 'presentmon.log') -RedirectStandardError (Join-Path $passDirectory 'presentmon-error.log')
+ $arguments=@('--process_id',$review.Id,'--output_stdout','--v1_metrics','--qpc_time','--no_console_stats','--terminate_on_proc_exit','--stop_existing_session','--session_name',$session)
+ $script:presentMonStream=[CapyBenchPresentMon]::new($PresentMon,($arguments -join ' '),[uint32]$review.Id,(Join-Path $passDirectory 'presentmon.csv'),(Join-Path $passDirectory 'presentmon-error.log'),$session,$qpcFrequency)
  Start-Sleep -Seconds 1
- if($presentMonProcess.HasExited){
-  $script:presentMonProcess=$null
+ if($script:presentMonStream.HasExited){
+  $script:presentMonStream.Dispose()
+  $script:presentMonStream=$null
   Stop-PresentMonSession $script:presentMonSession
   $script:presentMonSession=$null
   $script:framesNote='PresentMon exited at start (see presentmon-error.log), so frames come from DXGI frame statistics'
@@ -790,7 +956,7 @@ function Start-PresentMon{
 }
 function Run-Step($Step,[string[]]$Needs,[switch]$Drain){
  $script:area=$null
- if($Drain){$null=Observe {Canvas-Ready} 'The canvas did not settle after a timed-out step' 300 -Stable -Quiet}
+ if($Drain){$null=Observe {Canvas-Ready} 'The canvas did not settle after a timed-out step' 300 -Stable -Quiet -After (Now)}
  $surface=if($Step.surface){$Step.surface}elseif($Step.'do' -in 'resume','save','close' -or ($Step.'do' -eq 'drag' -and $Step.target -notmatch '^(canvas|object:)')){'window'}else{'canvas'}
  $e=[ordered]@{id=$Step.id;status='ok';reason=$null;input='real';begin_ns=(Now);end_ns=$null;surface=$surface;motion=@();contacts=@();completions=@();settled_ns=$null;latency=@();extra=[ordered]@{}}
  try{
@@ -816,10 +982,11 @@ function PresentMon-Frames{
  $column=@('TimeInQPC','QPCTime'|Where-Object {$rows[0].PSObject.Properties.Name -contains $_})[0]
  if(!$column){throw "PresentMon CSV has no QPC time column: $($rows[0].PSObject.Properties.Name -join ',')"}
  $chains=@($surfaceInfo.swap_chain_addresses|ForEach-Object {[Convert]::ToUInt64(($_ -replace '^0x',''),16)})
+ $hasDropped=$rows[0].PSObject.Properties.Name -contains 'Dropped'
  foreach($row in $rows){
-  $shown=0.0;if([string]$row.ProcessID -ne [string]$review.Id -or ![double]::TryParse([string]$row.MsUntilDisplayed,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$shown)){continue}
-  $chain=[Convert]::ToUInt64(([string]$row.SwapChainAddress -replace '^0x',''),16)
-  [pscustomobject]@{t_ns=(Ns ([long]$row.$column))+[long]($shown*1e6);surface=$(if($chains -contains $chain){'canvas'}else{'window'})}
+  $shown=0.0;$qpc=[long]0;if([string]$row.ProcessID -ne [string]$review.Id -or ![double]::TryParse([string]$row.MsUntilDisplayed,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$shown) -or ($hasDropped -and ![CapyBenchPresentMon]::IsDisplayed([string]$row.Dropped,$shown)) -or ![long]::TryParse([string]$row.$column,[Globalization.NumberStyles]::Integer,[Globalization.CultureInfo]::InvariantCulture,[ref]$qpc)){continue}
+  $chain=[uint64]0;if(![CapyBenchPresentMon]::TryParseAddress([string]$row.SwapChainAddress,[ref]$chain)){continue}
+  [pscustomobject]@{t_ns=[CapyBenchPresentMon]::FrameTimeNs($qpc,$shown,$qpcFrequency);surface=$(if($chains -contains $chain){'canvas'}else{'window'})}
  }
 }
 function Last-Frame([long[]]$Frames,[long]$After,[long]$Until){
@@ -847,7 +1014,7 @@ finally{
    try{Close-App}catch{Write-Host "Close failed: $($_.Exception.Message)";if(!$review.WaitForExit(5000)){Stop-Process -Id $review.Id -Force;$framesNote='The app was force-stopped, so its latency trace was not written'}}
   }
   if($sampler){$sampler.Dispose()}
-  if($presentMonProcess -and !$presentMonProcess.WaitForExit(30000)){Stop-Process -Id $presentMonProcess.Id -Force}
+  if($presentMonStream){$presentMonStream.StopAndDispose(30000)}
  }finally{
   Stop-PresentMonSession $script:presentMonSession
   if($review){Stop-PresentMonSession "CapyBench-$($review.Id)"}
@@ -855,7 +1022,7 @@ finally{
  }
 }
 $frames=$null;$framesSource='dxgi'
-if($presentMonProcess){try{$frames=@(PresentMon-Frames);$framesSource='presentmon'}catch{$framesNote="PresentMon frames unusable: $($_.Exception.Message)"}}
+if($presentMonStream){try{$frames=@(PresentMon-Frames);$framesSource='presentmon'}catch{$framesNote="PresentMon frames unusable: $($_.Exception.Message)"}}
 if($null -eq $frames -and $review){$frames=@(Canvas-Frames)}
 $frames=@($frames|Where-Object {$_}|Sort-Object t_ns)
 [IO.File]::WriteAllLines((Join-Path $passDirectory 'frames.jsonl'),[string[]]@($frames|ForEach-Object {'{"t_ns":'+$_.t_ns+',"surface":"'+$_.surface+'"}'}))
