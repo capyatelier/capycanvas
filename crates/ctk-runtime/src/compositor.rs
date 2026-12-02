@@ -3,7 +3,7 @@ use crate::pacing::next_latch_slot;
 use crate::platform::{BackdropSource, CompositorPlatform, GpuBackendFactory, LoopWaker, PopupAck};
 use crate::state::{
     CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot,
-    ScaledStillBackdrops, SharedState, TextureKey, TexturePoolSpec, UiMsg,
+    ScaledStillBackdrops, SharedState, SharedTelemetry, TextureKey, TexturePoolSpec, UiMsg,
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
@@ -323,39 +323,17 @@ impl PooledPopupState {
         if let Some((serial, ack_handle, logical, _, _)) = ack {
             ack_handle.ack(serial, logical);
         }
-        let seq = shared
-            .telemetry
-            .next_feedback_seq
-            .fetch_add(1, Ordering::AcqRel);
         let now_ns = shared.now_ns();
-        if platform.request_popup_presentation_feedback(self.slot, seq) {
-            shared
-                .telemetry
-                .pending_popup_feedback
-                .lock()
-                .unwrap()
-                .insert(
-                    seq,
-                    PendingPopupFeedback {
-                        slot: self.slot,
-                        generation: self.configured_gen,
-                        opened_input_ns: self.opened_input_ns,
-                        presented_fallback_ns: now_ns,
-                    },
-                );
-        } else {
-            shared
-                .telemetry
-                .popup_frames
-                .lock()
-                .unwrap()
-                .push(PopupFrameSample {
-                    is_menu: self.slot == PopupSlot::Menu,
-                    generation: self.configured_gen,
-                    opened_input_ns: self.opened_input_ns,
-                    presented_ns: now_ns,
-                });
-        }
+        register_popup_presentation_feedback(
+            &shared.telemetry,
+            platform,
+            PendingPopupFeedback {
+                slot: self.slot,
+                generation: self.configured_gen,
+                opened_input_ns: self.opened_input_ns,
+                presented_fallback_ns: now_ns,
+            },
+        );
         let damage = [wgpu::SurfaceDamageRect {
             x: 0,
             y: 0,
@@ -1094,14 +1072,6 @@ fn run_compositor<App: CtkApp>(
         platform.request_main_frame_callback();
         frame_callback_inflight = true;
 
-        let feedback_seq = shared
-            .telemetry
-            .next_feedback_seq
-            .fetch_add(1, Ordering::AcqRel);
-        let feedback_registered = platform.request_main_presentation_feedback(feedback_seq);
-
-        platform.flush();
-
         let frame_end_ns = shared.now_ns();
         let cpu_after = thread_cpu_ms();
         shared
@@ -1124,21 +1094,9 @@ fn run_compositor<App: CtkApp>(
             swapchain_reconfigured: needs_reconfig,
             thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
         };
-        if feedback_registered {
-            shared
-                .telemetry
-                .pending_feedback
-                .lock()
-                .unwrap()
-                .insert(feedback_seq, meta);
-        } else {
-            shared
-                .telemetry
-                .window_frames
-                .lock()
-                .unwrap()
-                .push(meta.into_sample(frame_end_ns));
-        }
+        register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta);
+
+        platform.flush();
 
         drop(target_view);
         frame.present(
@@ -1170,6 +1128,65 @@ fn run_compositor<App: CtkApp>(
     drop(driver);
     drop(main_target);
     Ok(())
+}
+
+fn register_main_presentation_feedback(
+    telemetry: &SharedTelemetry,
+    platform: &dyn CompositorPlatform,
+    meta: PendingFrameMeta,
+) {
+    let feedback_seq = telemetry.next_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    telemetry
+        .pending_feedback
+        .lock()
+        .unwrap()
+        .insert(feedback_seq, meta);
+    if !platform.request_main_presentation_feedback(feedback_seq)
+        && let Some(meta) = telemetry
+            .pending_feedback
+            .lock()
+            .unwrap()
+            .remove(&feedback_seq)
+    {
+        let frame_end_ns = meta.frame_end_ns;
+        telemetry
+            .window_frames
+            .lock()
+            .unwrap()
+            .push(meta.into_sample(frame_end_ns));
+    }
+}
+
+fn register_popup_presentation_feedback(
+    telemetry: &SharedTelemetry,
+    platform: &dyn CompositorPlatform,
+    pending: PendingPopupFeedback,
+) {
+    let seq = telemetry.next_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    let slot = pending.slot;
+    telemetry
+        .pending_popup_feedback
+        .lock()
+        .unwrap()
+        .insert(seq, pending);
+    if !platform.request_popup_presentation_feedback(slot, seq)
+        && let Some(pending) = telemetry
+            .pending_popup_feedback
+            .lock()
+            .unwrap()
+            .remove(&seq)
+    {
+        telemetry
+            .popup_frames
+            .lock()
+            .unwrap()
+            .push(PopupFrameSample {
+                is_menu: pending.slot == PopupSlot::Menu,
+                generation: pending.generation,
+                opened_input_ns: pending.opened_input_ns,
+                presented_ns: pending.presented_fallback_ns,
+            });
+    }
 }
 
 #[cfg(test)]
@@ -1269,5 +1286,141 @@ mod tests {
             pick_present_mode(SurfaceRole::Popup, &fifo_only_caps),
             wgpu::PresentMode::Fifo
         );
+    }
+
+    struct ScriptedFeedbackPlatform {
+        telemetry: Arc<SharedTelemetry>,
+        register: bool,
+        deliver_immediately_at: Option<u64>,
+    }
+
+    impl CompositorPlatform for ScriptedFeedbackPlatform {
+        fn create_main_surface(&self, _: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn create_popup_surface(
+            &self,
+            _: &wgpu::Instance,
+            _: PopupSlot,
+        ) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn set_main_viewport(&self, _: (f64, f64, f64, f64), _: (i32, i32)) {}
+        fn ack_main_configure(&self, _: u32, _: [u32; 2]) {}
+        fn request_main_frame_callback(&self) {}
+        fn request_main_presentation_feedback(&self, seq: u64) -> bool {
+            if self.register
+                && let Some(presented_ns) = self.deliver_immediately_at
+                && let Some(meta) = self.telemetry.pending_feedback.lock().unwrap().remove(&seq)
+            {
+                self.telemetry
+                    .window_frames
+                    .lock()
+                    .unwrap()
+                    .push(meta.into_sample(presented_ns));
+            }
+            self.register
+        }
+        fn set_popup_viewport(&self, _: PopupSlot, _: (f64, f64, f64, f64), _: (i32, i32)) {}
+        fn request_popup_presentation_feedback(&self, _: PopupSlot, seq: u64) -> bool {
+            if self.register
+                && let Some(presented_ns) = self.deliver_immediately_at
+                && let Some(pending) = self
+                    .telemetry
+                    .pending_popup_feedback
+                    .lock()
+                    .unwrap()
+                    .remove(&seq)
+            {
+                self.telemetry
+                    .popup_frames
+                    .lock()
+                    .unwrap()
+                    .push(PopupFrameSample {
+                        is_menu: pending.slot == PopupSlot::Menu,
+                        generation: pending.generation,
+                        opened_input_ns: pending.opened_input_ns,
+                        presented_ns,
+                    });
+            }
+            self.register
+        }
+        fn commit_main_only(&self) {}
+        fn flush(&self) {}
+    }
+
+    fn sample_meta(newest_input_ns: u64, frame_end_ns: u64) -> PendingFrameMeta {
+        PendingFrameMeta {
+            frame_start_ns: frame_end_ns - 1_000_000,
+            frame_end_ns,
+            newest_input_ns,
+            ui_build_ns: 200_000,
+            target_present_ns: frame_end_ns + 4_000_000,
+            logical_size: [1600, 1000],
+            cpu_prepare_ns: 100_000,
+            cpu_encode_ns: 150_000,
+            cpu_submit_ns: 50_000,
+            gpu_pass_ns: None,
+            alloc_count: 0,
+            swapchain_reconfigured: false,
+            thread_cpu_ms: 0.3,
+        }
+    }
+
+    #[test]
+    fn presentation_feedback_arriving_before_registration_returns_is_not_dropped() {
+        let telemetry = Arc::new(SharedTelemetry::default());
+        let immediate = ScriptedFeedbackPlatform {
+            telemetry: telemetry.clone(),
+            register: true,
+            deliver_immediately_at: Some(50_000_000),
+        };
+        register_main_presentation_feedback(&telemetry, &immediate, sample_meta(41_000_000, 42_000_000));
+        register_popup_presentation_feedback(
+            &telemetry,
+            &immediate,
+            PendingPopupFeedback {
+                slot: PopupSlot::Menu,
+                generation: 3,
+                opened_input_ns: 41_000_000,
+                presented_fallback_ns: 42_000_000,
+            },
+        );
+        assert!(telemetry.pending_feedback.lock().unwrap().is_empty());
+        assert!(telemetry.pending_popup_feedback.lock().unwrap().is_empty());
+        let main_frames = telemetry.window_frames.lock().unwrap().clone();
+        assert_eq!(main_frames.len(), 1);
+        assert_eq!(main_frames[0].presented_ns, 50_000_000);
+        assert_eq!(main_frames[0].newest_input_ns, 41_000_000);
+        let popup_frames = telemetry.popup_frames.lock().unwrap().clone();
+        assert_eq!(popup_frames.len(), 1);
+        assert_eq!(popup_frames[0].presented_ns, 50_000_000);
+        assert_eq!(popup_frames[0].generation, 3);
+
+        let fallback = ScriptedFeedbackPlatform {
+            telemetry: telemetry.clone(),
+            register: false,
+            deliver_immediately_at: None,
+        };
+        register_main_presentation_feedback(&telemetry, &fallback, sample_meta(60_000_000, 61_000_000));
+        register_popup_presentation_feedback(
+            &telemetry,
+            &fallback,
+            PendingPopupFeedback {
+                slot: PopupSlot::Tooltip,
+                generation: 4,
+                opened_input_ns: 60_000_000,
+                presented_fallback_ns: 61_000_000,
+            },
+        );
+        assert!(telemetry.pending_feedback.lock().unwrap().is_empty());
+        assert!(telemetry.pending_popup_feedback.lock().unwrap().is_empty());
+        let main_frames = telemetry.window_frames.lock().unwrap();
+        assert_eq!(main_frames.len(), 2);
+        assert_eq!(main_frames[1].presented_ns, 61_000_000);
+        let popup_frames = telemetry.popup_frames.lock().unwrap();
+        assert_eq!(popup_frames.len(), 2);
+        assert_eq!(popup_frames[1].presented_ns, 61_000_000);
+        assert!(!popup_frames[1].is_menu);
     }
 }
