@@ -415,14 +415,14 @@ impl RegionRequests {
         };
         let Some(probe)=probe else {
             self.scope=Some((id,Scope::Full));
-            return if self.scoped_lines(&input,encoder,(grain,radius),None)? {Ok(())}else{Err(GpuRasterError::NotReady)};
+            return if self.scoped_lines(&input,encoder,(grain,radius),None)? {Ok(())}else{Err(self.await_lines())};
         };
         if probe.stale&1!=0 {self.reclassify();return Err(GpuRasterError::NotReady);}
         let blocks=self.flood.scope_blocks(request.position,probe.flagged.iter().copied());
         let built=self.scoped_lines(&input,encoder,(grain,radius),Some(blocks));
         if built.as_ref().is_ok_and(|built|*built) {self.flood.check_snap(&input,encoder,request.position,&probe,self.stop_mask.as_ref(),request.fill.as_ref());}
         self.scope=Some((id,Scope::Known(probe)));
-        if built? {Ok(())}else{Err(GpuRasterError::NotReady)}
+        if built? {Ok(())}else{Err(self.await_lines())}
     }
     fn scoped_lines(&mut self,input:&flood::Input<'_>,encoder:&mut crate::submission::CommandEncoder,paper:(paper::Grain,u32),blocks:Option<std::collections::BTreeSet<[u32;2]>>)->Result<bool,GpuRasterError> {
         Ok(self.flood.build_scope(input,encoder,paper,flood::CHUNK_NANOSECONDS*f64::from(self.pieces),blocks)?.0)
@@ -1895,5 +1895,98 @@ pub(crate) mod tests {
         ) else { panic!("expected fill mask") };
         assert_eq!(result.request_id, 41);
         assert_ne!(result.pixels.bounds(), [0; 4]);
+    }
+
+    #[test]
+    fn scoped_line_waits_sleep_on_their_gpu_submission() {
+        let extent=[256,128];
+        let mut document=layer_core::Document::new(layer_core::authored::PortableId::random(),extent[0],extent[1],
+            layer_core::DocumentNames {paint:"Photo".into(),paper:"Paper".into()});
+        placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,y| {
+            if (x+y)%37==0 {[20,20,20,255]}else if x<128 {[200,40,40,255]}else{[40,40,200,255]}
+        }));
+        let source=RegionSource::Scene {snapshot:document.snapshot(),scope:SceneScope::Raw(placement::target(&document))};
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        test_support::submit_ready(&mut r,test_support::packet(document.scene(),extent)).unwrap();
+        r.set_refine_chunk(Some(1_048_576.));
+        r.prepare_regions(Some(&RegionPreparation {source:source.clone(),reference_count:None,paper:None,tolerance:0.,refinement:Default::default(),enclosed:false}));
+        test_support::submit_settled(&mut r,test_support::packet(document.scene(),extent));
+        r.set_preparation_wake(Arc::new(||{}));
+        let query=|request_id,position,contiguous|RegionRequest {request_id,position,contiguous,
+            refinement:RegionRefinement {close_gaps:true,edges:layer_render::RegionEdges::Exact,smooth_edges:false},..reference_query(source.clone())};
+
+        let (mut saw_known,mut saw_full)=(false,false);
+        for req in [query(1,[64,64],true),query(2,[192,64],false)] {
+            assert!(r.request_region(req.into()).unwrap());
+            let mut check_wait=|r:&WgpuRasterizer| {
+                let regions=r.regions.as_ref().unwrap();
+                let Some((_,wait))=&regions.waiting else {return;};
+                if !regions.flood.lines_building() {return;}
+                match regions.scope.as_ref().map(|(_,scope)|scope) {
+                    Some(Scope::Known(_))=>{
+                        saw_known=true;
+                        assert!(matches!(wait,frame_demand::UnitWait::Input(frame_demand::Producer::Gpu(build),_)
+                            if regions.flood.lines_submission().is_some_and(|lines|lines.same(build))),"Scope::Known wait was {wait:?}");
+                    },
+                    Some(Scope::Full)=>{
+                        saw_full=true;
+                        assert!(matches!(wait,frame_demand::UnitWait::Input(frame_demand::Producer::Gpu(build),_)
+                            if regions.flood.lines_submission().is_some_and(|lines|lines.same(build))),"Scope::Full wait was {wait:?}");
+                    },
+                    _=>(),
+                }
+            };
+            check_wait(&r);
+            let _=test_support::prepare_raster(&mut r,|r| {
+                check_wait(r);
+                r.take_region().unwrap_or(Err(GpuRasterError::NotReady))
+            }).unwrap();
+        }
+        assert!(saw_known && saw_full,"missing scope observations: known={saw_known} full={saw_full}");
+
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        test_support::submit_ready(&mut r,test_support::packet(document.scene(),extent)).unwrap();
+        r.set_refine_chunk(Some(1_048_576.));
+        r.prepare_regions(Some(&RegionPreparation {source:source.clone(),reference_count:None,paper:None,tolerance:0.,refinement:Default::default(),enclosed:false}));
+        test_support::submit_settled(&mut r,test_support::packet(document.scene(),extent));
+        r.set_preparation_wake(Arc::new(||{}));
+        let tap=query(3,[64,64],true);
+        assert!(r.request_region(tap.clone().into()).unwrap());
+        let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
+        while std::time::Instant::now()<deadline {
+            if matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Probe(..)))) {break;}
+            assert!(r.take_region().is_none());test_support::complete(&r);
+        }
+        assert!(matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Probe(..)))));
+        let deadline=std::time::Instant::now()+READBACK_TIMEOUT;
+        while std::time::Instant::now()<deadline {
+            test_support::complete(&r);
+            let mut regions=r.regions.take().unwrap();
+            let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
+            let classified=regions.raw.mask().unwrap();
+            regions.awaiting=None;
+            let outcome=regions.scope_lines(&mut r,&tap,&mut encoder,&classified);
+            if matches!(regions.scope,Some((_,Scope::Known(_)))) {
+                assert!(matches!(outcome,Err(GpuRasterError::NotReady)));
+                assert!(encoder.has_work());
+                let wait=regions.stopped(&GpuRasterError::NotReady,frame_demand::Allowance::Fresh);
+                regions.waiting=Some((tap.clone(),wait));
+                r.regions=Some(regions);
+                assert_eq!(r.regions_outstanding(),Some(frame_demand::Outstanding::Blocked(frame_demand::Input::Gpu)));
+                assert!(!r.region_results_awaited());
+                assert_ne!(r.frame_demand(),layer_render::FrameDemand::Work);
+                let before=test_support::PassCounts::snapshot();
+                for _ in 0..4 {assert!(r.take_region().is_none());}
+                assert_eq!(test_support::PassCounts::snapshot().delta(before).submissions,0);
+                encoder.submit(&r.queue);
+                break;
+            }
+            r.regions=Some(regions);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(matches!(r.regions.as_ref().unwrap().scope,Some((_,Scope::Known(_)))));
+        let RegionOutput::Mask(result)=test_support::prepare_raster(&mut r,|r|r.take_region().unwrap_or(Err(GpuRasterError::NotReady))).unwrap() else {panic!("expected region mask")};
+        assert_eq!(result.request_id,3);
+        assert!(!r.region_pending());
     }
 }
