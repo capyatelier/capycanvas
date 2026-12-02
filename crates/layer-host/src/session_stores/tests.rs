@@ -1412,3 +1412,126 @@ fn forced_checkpoint_is_due_immediately_while_a_package_copy_is_pending() {
     fixture.run();fixture.run();assert!(matches!(reply.try_take(),Some(Ok(StoreResult::Checkpoint(_)))));
     assert!(!session.engine().document().memory().package_pending());
 }
+
+#[test]
+fn serialized_host_checkpoint_tracks_published_history_prefixes() {
+    use layer_core::{
+        Document, DocumentNames,
+        raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey},
+    };
+    use layer_render::{CanvasRenderer, FramePacket, ReadySubmission, StampDisplay, SubmissionTurn};
+    use layer_ui::{CommandId, Platform, UiAction, UiSession};
+
+    #[derive(Default)]
+    struct PrivatePubRenderer {
+        hold_captures: bool,
+        held: Vec<layer_core::raster::RasterRevision>,
+        stamp_display: StampDisplay,
+    }
+    impl CanvasRenderer for PrivatePubRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: layer_core::authored::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn set_stamp_display(&mut self, display: StampDisplay) { self.stamp_display = display; }
+        fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> SubmissionTurn<Self::Error> {
+            SubmissionTurn::Ready(ReadySubmission::new(0, packet))
+        }
+        fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+            for (_, rev) in packet.scene.targets()
+                .filter_map(|target| packet.scene.raster(target).map(|r| (target, r)))
+                .chain(packet.stamp_publication)
+                .filter(|(_, rev)| packet.commit_rasters && rev.try_data().is_none())
+            {
+                if self.hold_captures {
+                    self.held.push(rev.clone());
+                } else {
+                    let desc = RasterPlane::Color.descriptor(Default::default());
+                    let blob = TileBlob::encode(desc, &vec![42u8; desc.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap();
+                    let mut data = RasterData::default();
+                    data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(blob));
+                    let _ = rev.publish(Ok(data));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let doc = Document::new(PortableId::random(), 256, 256, DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut session = UiSession::new(PrivatePubRenderer::default(), doc, [256, 256], Platform::Gtk).unwrap();
+    session
+        .dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 })
+        .unwrap();
+    session.frame(1_000_000, 1_000_000).unwrap();
+
+    session.renderer_mut().hold_captures = true;
+    for (seq, phase, x) in [
+        (1, layer_engine::PenPhase::Down, 40.0),
+        (2, layer_engine::PenPhase::Move, 80.0),
+        (3, layer_engine::PenPhase::Up, 120.0),
+    ] {
+        session.pen(layer_engine::PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: seq * 10_000_000,
+            view_revision: session.state().camera.revision,
+            phase,
+            tool: layer_engine::ToolKind::Pen,
+            surface_position: layer_core::Point { x, y: 120.0 },
+            pressure: if phase == layer_engine::PenPhase::Up { 0.0 } else { 0.8 },
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            flags: layer_engine::SampleFlags::PRIMARY,
+        });
+    }
+    session.frame(50_000_000, 50_000_000).unwrap();
+    while session.engine().metrics().committed_strokes == 0 {
+        session.frame(80_000_000, 80_000_000).unwrap();
+    }
+    assert_eq!(session.engine().metrics().committed_strokes, 1);
+
+    session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!(!session.renderer_mut().stamp_display.is_empty());
+    assert!(!session.recovery_document().busy);
+
+    let stamp1 = session.session_stamp();
+    assert!(fixture.stores.checkpoint_due(1, stamp1.clone(), true).unwrap());
+    let cap1 = session.capture_session().unwrap();
+    let reply1 = fixture.stores.checkpoint(1, cap1, stamp1.clone(), true).unwrap();
+    fixture.run();
+    assert!(matches!(reply1.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+    assert!(fixture.stores.is_current(1, &stamp1));
+
+    let held = session.renderer_mut().held.pop().unwrap();
+    let desc = RasterPlane::Color.descriptor(Default::default());
+    let blob = TileBlob::encode(desc, &vec![99u8; desc.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap();
+    let mut data = RasterData::default();
+    data.tiles.insert(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(blob));
+    held.publish(Ok(data)).unwrap();
+    session.frame(110_000_000, 110_000_000).unwrap();
+    assert!(session.engine().can_redo());
+    assert!(session.renderer_mut().stamp_display.is_empty());
+
+    let stamp2 = session.session_stamp();
+    assert_ne!(stamp2.revision, stamp1.revision);
+    assert!(!fixture.stores.is_current(1, &stamp2));
+    assert!(fixture.stores.checkpoint_due(1, stamp2.clone(), true).unwrap());
+
+    let cap2 = session.capture_session().unwrap();
+    let reply2 = fixture.stores.checkpoint(1, cap2, stamp2.clone(), true).unwrap();
+    fixture.run();
+    assert!(matches!(reply2.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
+    assert!(fixture.stores.is_current(1, &stamp2));
+
+    let restore = fixture.stores.restore(1, ProjectLimits::default()).unwrap();
+    fixture.run();
+    let Some(Ok(StoreResult::Restored { session: Some(restored), .. })) = restore.try_take() else {
+        panic!("expected restored session");
+    };
+    assert!(restored.editor.can_redo());
+}

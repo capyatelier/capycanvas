@@ -1028,6 +1028,7 @@ pub struct Workspace {
     selection_refine: crate::preview_dialog::PreviewDialog,
     frequency_separation: crate::preview_dialog::PreviewDialog,
     pub(crate) canvas_size: Rc<crate::canvas_size::CanvasSizeDialog>,
+    pub(crate) brush_settings: Rc<crate::brush_settings::BrushSettingsDialog>,
     pub(crate) image_size: Rc<crate::image_size::ImageSizeDialog>,
     color_panel: crate::tool_panels::ColorPanel,
     palette_panel: Rc<crate::color_library::PalettePanel>,
@@ -1436,6 +1437,7 @@ impl Workspace {
                 |radius| UiAction::FrequencySeparation { action: layer_ui::FrequencySeparationAction::Radius { radius: radius as f32 } },
             ),
             canvas_size: Rc::new(crate::canvas_size::CanvasSizeDialog::new()),
+            brush_settings: Rc::new(crate::brush_settings::BrushSettingsDialog::new()),
             image_size: Rc::new(crate::image_size::ImageSizeDialog::new()),
             color_panel,
             palette_panel,
@@ -1509,6 +1511,7 @@ impl Workspace {
             action: if apply { layer_ui::FrequencySeparationAction::Apply } else { layer_ui::FrequencySeparationAction::Cancel },
         });
         this.canvas_size.bind(&this);
+        this.brush_settings.bind(&this);
         this.image_size.bind(&this);
         this.color_panel.bind(&this);
         this.palette_panel.bind(&this);
@@ -1684,9 +1687,7 @@ impl Workspace {
                 {
                     return glib::Propagation::Proceed;
                 }
-                let editing = gtk::prelude::GtkWindowExt::focus(&this.window).is_some_and(|w| {
-                    w.is::<gtk::Text>() || w.is::<gtk::Entry>() || w.is::<gtk::TextView>() || w.is::<gtk::Range>() || w.is::<gtk::DropDown>()
-                });
+                let editing = crate::input::editing_focus(&this.window);
                 if this
                     .interact(crate::input::key_input(key, keycode, true, modifiers, editing, None))
                     .handled
@@ -2153,7 +2154,7 @@ impl Workspace {
     pub fn interact(self: &Rc<Self>, input: UiInput) -> InputReply {
         if let Some(dialog) = self.visible_dialog()
             && (matches!(input, UiInput::Pointer { phase: ContactPhase::Down | ContactPhase::Move, .. } | UiInput::ColorPickerHold { .. })
-                || (dialog != self.preferences.dialog && !self.preferences.recording() && matches!(input, UiInput::Key { pressed: true, .. }))) {
+                || (dialog != self.preferences.dialog && dialog != self.brush_settings.dialog && !self.preferences.recording() && matches!(input, UiInput::Key { pressed: true, .. }))) {
             return InputReply { handled: true, ..Default::default() };
         }
         let navigation = matches!(input, UiInput::Pointer { phase: ContactPhase::Move, .. });
@@ -3152,6 +3153,7 @@ impl Workspace {
                 PreviewValue { dialog: v.dialog, title: v.title, label: v.label, value: v.radius.into(), numeric: &v.numeric }
             }));
             self.canvas_size.refresh(self, &state);
+            self.brush_settings.refresh(self, &state);
             self.image_size.refresh(self, &state);
         }
         if regions & (regions::COLOR_PREVIEW | regions::BRUSH | regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS) != 0 {

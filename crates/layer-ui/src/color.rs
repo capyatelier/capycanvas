@@ -34,6 +34,7 @@ pub use palette_view::{
     selected_swatch,
 };
 pub use library::{ColorLibrary, ColorLibraryAction, ColorPalette, ColorReorderPreview, SavedColor};
+pub(crate) use library::numbered_name;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

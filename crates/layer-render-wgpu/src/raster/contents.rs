@@ -50,6 +50,15 @@ impl Versions {
         true
     }
 
+    pub fn with_stamp_pages(&self, plane: RasterPlane, pages: &[([u32; 2], ContentVersion)]) -> Self {
+        let mut out = self.clone();
+        let tree = &mut out.pages[index(plane)];
+        for (coordinate, version) in pages {
+            tree.set_version(*coordinate, version.clone());
+        }
+        out
+    }
+
     #[cfg(test)]
     pub fn authored_changes(&self, after: &Self, plane: RasterPlane, changed: impl FnMut([u32; 2])) -> bool {
         let plane = index(plane);
@@ -124,9 +133,12 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn raster_versions(&self,scene:SceneView<'_>,target:SourceTarget)->Result<Versions,GpuRasterError> {
+        if let Some(versions) = self.stamp.display_base_versions(target) {
+            return Ok(versions.clone());
+        }
         let revision=scene.raster(target).ok_or(GpuRasterError::NotReady)?;
         if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target))
-            && &current.revision==revision {return Ok(current.contents.versions());}
+            && self.matches_target_revision(target, revision, current) {return Ok(current.contents.versions());}
         declared_versions(scene,target)
     }
     pub(crate) fn current_raster_versions(&self,target:SourceTarget)->Result<Versions,GpuRasterError> {
@@ -142,8 +154,11 @@ impl WgpuRasterizer {
     }
 
     pub(crate) fn raster_version_for(&self,scene:SceneView<'_>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Result<ContentVersion,GpuRasterError> {
+        if let Some(versions) = self.stamp.display_base_versions(target) {
+            return Ok(versions.tile(plane, coordinate));
+        }
         let root=scene.raster(target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-        if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|current.revision==*root) {
+        if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|self.matches_target_revision(target, root, current)) {
             return Ok(current.contents.version(TileKey {plane,coordinate}));
         }
         let data=root.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?;
@@ -153,8 +168,15 @@ impl WgpuRasterizer {
         match wanted.and_then(|frame|frame.tile_version(target,plane,coordinate)) {Some(version)=>Ok(version),None=>self.raster_version_for(scene,target,plane,coordinate)}
     }
     pub(crate) fn raster_tile_for(&self,scene:SceneView<'_>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2])->Result<Option<Arc<TileBlob>>,GpuRasterError> {
+        if let Some(data) = self.stamp.display_base_data(target) {
+            let key = TileKey { plane, coordinate };
+            let Some(tile) = data.tiles.get(&key) else {
+                return Ok(None);
+            };
+            return tile.try_backing().ok_or(GpuRasterError::NotPublished)?.map(Some).map_err(GpuRasterError::Effect);
+        }
         let root=scene.raster(target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-        let current=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|current.revision==*root);
+        let current=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|self.matches_target_revision(target, root, current));
         let data=if let Some(current)=current {current.contents.data().clone()}else {
             root.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?};
         let key=TileKey {plane,coordinate};
@@ -164,6 +186,23 @@ impl WgpuRasterizer {
         };
         if tile.content_version().matches(&self.raster_version_for(scene,target,plane,coordinate)?)!=Some(true) {return Err(GpuRasterError::NotReady);}
         tile.try_backing().ok_or(GpuRasterError::NotPublished)?.map(Some).map_err(GpuRasterError::Effect)
+    }
+    pub(crate) fn read_stamp_display_color_input<'a>(
+        &'a self,
+        scene: SceneView<'_>,
+        target: SourceTarget,
+        coordinate: [u32; 2],
+        wanted: Option<&scene::SignatureFrame>,
+        consumer: Option<&submission::Submission>,
+    ) -> Result<Option<Option<crate::resident::Read<'a, crate::source_access::RawTile>>>, GpuRasterError> {
+        let Some(entry) = self.stamp.display_base_color_page(target, coordinate) else {
+            return Ok(None);
+        };
+        let Some(saved) = entry else {
+            return Ok(Some(None));
+        };
+        let expected = self.frame_version_for(scene, target, RasterPlane::Color, coordinate, wanted)?;
+        Ok(Some(saved.read(expected, consumer)))
     }
     fn preview_input_version(&self,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],wanted:Option<&scene::SignatureFrame>)->Result<ContentVersion,GpuRasterError> {
         if let Some(frame)=wanted {
@@ -200,16 +239,24 @@ impl WgpuRasterizer {
             .map(|target|target.contents.intent(TileKey {plane,coordinate})).ok_or(GpuRasterError::Invariant("authored target is not registered"))
     }
     pub(crate) fn mask_version(&self,target:SourceTarget,source:&layer_core::CoverageSource,coordinate:[u32;2])->Result<ContentVersion,GpuRasterError> {
+        if let Some(versions) = self.stamp.display_base_versions(target) {
+            return Ok(versions.tile(RasterPlane::Mask, coordinate));
+        }
         if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target))
-            && current.revision==source.raster {
+            && self.matches_target_revision(target, &source.raster, current) {
             return Ok(current.contents.version(TileKey {plane:RasterPlane::Mask,coordinate}));
         }
         command_mask(source,None,coordinate)
     }
     pub(crate) fn mask_data(&self,target:SourceTarget,source:&layer_core::CoverageSource)->Result<Arc<RasterData>,GpuRasterError> {
+        if let Some(data) = self.stamp.display_base_data(target) {
+            return Ok(data.clone());
+        }
+        if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|target_state|self.matches_target_revision(target, &source.raster, target_state)) {
+            return Ok(current.contents.data().clone());
+        }
         if let Some(data)=source.raster.try_data() {return data.map_err(GpuRasterError::Effect);}
-        self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|target|target.revision==source.raster)
-            .map(|target|target.contents.data().clone()).ok_or(GpuRasterError::NotReady)
+        Err(GpuRasterError::NotReady)
     }
     pub(crate) fn current_mask_version(&self,target:SourceTarget,coordinate:[u32;2])->Result<ContentVersion,GpuRasterError> {
         let source=self.layer_masks.definitions.get(&target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
@@ -230,8 +277,11 @@ impl WgpuRasterizer {
                 .ok_or(GpuRasterError::NotReady)?;
             return preview.page.read(expected,receipt).map(Some);
         }
+        if let Some(saved) = self.stamp.display_base_mask_page(target, coordinate) {
+            return Ok(saved.and_then(|page| page.read(&selected, receipt).ok()));
+        }
         let read=self.layer_masks.pages.get(&(target,coordinate)).and_then(|page|page.read(&selected,receipt).ok());
-        if read.is_none() && selected.matches(&command_mask(source,None,coordinate)?)!=Some(true) {return Err(GpuRasterError::NotReady);}
+        if read.is_none() && self.stamp.display_base_data(target).is_none() && selected.matches(&command_mask(source,None,coordinate)?)!=Some(true) {return Err(GpuRasterError::NotReady);}
         Ok(read)
     }
     pub(crate) fn reconcile_mask_previews(&mut self) {
@@ -246,6 +296,12 @@ impl WgpuRasterizer {
     pub(crate) fn raster_generation(&self,target:SourceTarget)->Option<[u64;3]> {
         let runtime=self.raster.as_ref()?;let current=runtime.targets.get(&target)?.contents.generation();
         Some([runtime.generation+runtime.targets.values().map(|target|target.contents.generation()[0]).sum::<u64>(),current[0],current[1]])
+    }
+    pub(crate) fn can_record_raster_write(&self, target: SourceTarget, written: &crate::resident::Written) -> bool {
+        self.raster
+            .as_ref()
+            .and_then(|runtime| runtime.targets.get(&target))
+            .is_some_and(|target| target.contents.can_write(written))
     }
     pub(crate) fn record_raster_write(&mut self,target:SourceTarget,written:crate::resident::Written)->Result<(),GpuRasterError> {
         if self.raster.as_mut().and_then(|runtime|runtime.targets.get_mut(&target)).is_some_and(|target|target.contents.written(written)) {Ok(())}
@@ -389,6 +445,11 @@ impl Contents {
 
     pub fn accepts(&self,intent:&Intent)->bool {
         Arc::ptr_eq(&self.selection,&intent.selection) && intent.version.matches(&self.version(intent.key))==Some(true)
+    }
+
+    pub fn can_write(&self, written: &crate::resident::Written) -> bool {
+        let Some(intent) = written.intent() else { return false; };
+        self.accepts(intent) && !written.submission().discarded()
     }
 
     pub fn written(&mut self, written: crate::resident::Written) -> bool {

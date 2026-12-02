@@ -115,6 +115,7 @@ impl ColorCanvas {
             dabs: &[],
             dab_batches: &[],
             restore_rasters: &restored,
+            stamp_publication: None,
             reset_layers: !self.submitted,
             composite_all: !self.submitted,
             blend_space: document.composition().blend,

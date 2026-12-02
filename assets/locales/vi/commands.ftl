@@ -111,6 +111,7 @@ command-rotate-right = Xoay khung nhìn 90° sang phải
 command-flip-horizontal = Lật khung nhìn ngang
 command-flip-vertical = Lật khung nhìn dọc
 command-settings = Tùy chọn
+command-edit-brush = Chỉnh sửa cọ…
 command-toggle-theme = Chế độ tối
 command-add-layer = Lớp mới
 command-delete-layer = Xóa lớp

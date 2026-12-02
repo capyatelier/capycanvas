@@ -787,7 +787,7 @@ impl Liquify {
             let extent=original_scene.view().composition().size;
             let source=scene::Input::from_declared(FramePacket {scene:original_scene.view(),view:layer_render::ViewState {width_px:extent[0],height_px:extent[1],document_to_surface:[1.,0.,0.,1.,0.,0.]},
                 document_extent:extent,time_seconds:original_scene.context.elapsed,blend_space:original_scene.view().composition().blend,
-                dabs:&[],dab_batches:&[],restore_rasters:&[],reset_layers:false,composite_all:false,commit_rasters:true,inspect_mask:None,selection_overlays:None},
+                dabs:&[],dab_batches:&[],restore_rasters:&[],stamp_publication:None,reset_layers:false,composite_all:false,commit_rasters:true,inspect_mask:None,selection_overlays:None},
                 crate::IdMap::from_iter([(batch.target,versions)]))?;
             let replaced=self.strokes.insert(batch.target, Stroke { pending:None,source,id: batch.stroke_id, preview_only: preview, original, dirty: Default::default(),
                 colored_tiles: previous.map_or_default(|f| f.tiles.clone()),

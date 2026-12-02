@@ -1,0 +1,4186 @@
+pub(crate) mod binning;
+pub(crate) mod pipelines;
+pub(crate) mod pool;
+pub(crate) mod qualify;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    GpuRasterError, IdMap, PAGE_SIZE, PixelRect, PipelineDevice, WgpuRasterizer, bindings,
+    layer_masks::MaskPage,
+    native_tiles::NativeTransfer,
+    page_coordinates, page_rect, paper, residency, resident, submission,
+};
+use binning::{
+    AccumUniform, CopyParams, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN,
+    FLAG_MOVING_GRAIN, FLAG_NO_AA, PodBytes, PreviewDab, PreviewParams, PromoteParams,
+    PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE,
+    RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN,
+    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, ResolveParams, TileJob,
+    as_bytes, bin_dabs, bin_dabs_shifted, classify_batch_dabs, classify_storage,
+    classify_storage_for, dab_flow_cap, dab_is_fed, dab_moving_grain_xform, dab_pixel_bounds,
+    encode_dab_geom, encode_dab_rgb, grain_mode_code, native_quant_params, needs_per_dab_blend,
+    pack2x16unorm, rule_code, stroke_grain_transform, stroke_grain_transform_shifted,
+};
+use layer_core::{
+    BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainPlacement, LayerBlend,
+    SourceTarget, StrokeId, color::{DocumentColor, LayerColorMode},
+    raster::{ContentName, ContentVersion, RasterData, RasterRevision},
+};
+use layer_render::{
+    BrushStampRequest, Dab, DabBatch, DabBatchKind, DabMode, DabStyle, ReadbackImage, StampDisplay,
+};
+use pipelines::StampPipelines;
+use pool::{SLOT_SIDE, SlotPool, StorageMode};
+use qualify::{ReducedCert, TipSource};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
+
+pub(crate) const MERGE_CHUNK_PAGES: usize = crate::native_tiles::MAX_BATCH_TILES;
+pub(crate) const IDLE_MERGE_CHUNK_PAGES: usize = crate::native_tiles::MAX_BATCH_TILES * 4;
+const PREVIEW_SLOT_BIT: u32 = 0x4000_0000;
+
+fn preview_max_slots(device: &PipelineDevice, mode: StorageMode) -> u32 {
+    let cap = match mode {
+        StorageMode::ReducedSingle | StorageMode::Scalar => 1024,
+        StorageMode::ReducedAnchor4 => 512,
+        StorageMode::ColorSdr | StorageMode::ColorHdr16 => 256,
+        StorageMode::ColorF32 => 128,
+    };
+    SlotPool::max_slots_for(device, mode).min(cap)
+}
+
+pub(crate) fn view_zoom(transform: [f32; 6]) -> f32 {
+    crate::display_mips::view_scale(transform).unwrap_or(0.0) as f32
+}
+
+fn is_fast_resolve_style(
+    style: &DabStyle,
+    is_mask: bool,
+    color_mode: LayerColorMode,
+    doc_color: DocumentColor,
+    per_stroke_grain: bool,
+    apply_edges: bool,
+    has_base: Option<bool>,
+    blend_code: u32,
+) -> bool {
+    !is_mask
+        && color_mode == LayerColorMode::FullColor
+        && style.selection.is_none()
+        && !apply_edges
+        && !per_stroke_grain
+        && style.rendering.alpha_threshold <= 0.0
+        && !style.alpha_locked
+        && !doc_color.depth.is_float()
+        && match style.mode {
+            DabMode::Erase => has_base.unwrap_or(true),
+            DabMode::Paint => {
+                has_base == Some(false)
+                    || (style.rendering.blend_mode != BrushBlendMode::Behind
+                        && (blend_code & 0xff) <= 1)
+            }
+        }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_preview_display_shift(
+    view: layer_render::ViewState,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    active: &StrokeResources,
+    target_storage: StorageMode,
+    active_empty: bool,
+    color_mode: LayerColorMode,
+    doc_color: DocumentColor,
+    allow_display_preview: bool,
+) -> u32 {
+    if !allow_display_preview
+        || active.reduced.is_some()
+        || active.edge_radius > 0
+        || !active.preview_slots.is_empty()
+        || (!active_empty && target_storage != active.storage)
+    {
+        return 0;
+    }
+    let resolve_style = if active_empty { style } else { &active.style };
+    let per_stroke_grain = resolve_style
+        .grain
+        .as_ref()
+        .is_some_and(|g| g.placement == GrainPlacement::PerStroke && active.grain_depth > 0.0);
+    let blend_code = resolve_blend_code(resolve_style, doc_color);
+    if !is_fast_resolve_style(
+        resolve_style,
+        active.is_mask,
+        color_mode,
+        doc_color,
+        per_stroke_grain,
+        false,
+        None,
+        blend_code,
+    ) {
+        return 0;
+    }
+    let associative = match target_storage {
+        StorageMode::Scalar => matches!(
+            style.rendering.accumulation,
+            BrushAccumulation::Max | BrushAccumulation::Flow
+        ),
+        StorageMode::ColorSdr => {
+            style.rendering.accumulation == BrushAccumulation::Flow
+                && !needs_per_dab_blend(style, active.is_mask)
+        }
+        _ => false,
+    };
+    if !associative || view_zoom(view.document_to_surface) >= 0.75 {
+        return 0;
+    }
+    let level = crate::display_mips::view_level(view.document_to_surface, 2).unwrap_or(0);
+    if level == 0 || extent[0] < 256 || extent[1] < 256 {
+        return 0;
+    }
+    if active.display_preview_shift != 0 {
+        return if active.display_preview_shift == level {
+            level
+        } else {
+            0
+        };
+    }
+    let max_dab_diam = dabs
+        .iter()
+        .fold(0.0_f32, |m, d| m.max(d.radii[0].max(d.radii[1]) * 2.0));
+    if style.diameter.max(max_dab_diam) >= 256.0 {
+        level
+    } else {
+        0
+    }
+}
+
+fn init_buf<T: PodBytes>(
+    device: &PipelineDevice,
+    label: &str,
+    data: &[T],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: as_bytes(data),
+        usage,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResolveRegion {
+    pub src_origin: [u32; 2],
+    pub out_origin: [u32; 2],
+    pub size: [u32; 2],
+    pub valid_size: [u32; 2],
+    pub reduce_shift: u32,
+    pub reduce_perceptual: bool,
+    pub slot_mask: u16,
+}
+
+impl ResolveRegion {
+    pub const fn full_page() -> Self {
+        Self {
+            src_origin: [0, 0],
+            out_origin: [0, 0],
+            size: [PAGE_SIZE, PAGE_SIZE],
+            valid_size: [PAGE_SIZE, PAGE_SIZE],
+            reduce_shift: 0,
+            reduce_perceptual: false,
+            slot_mask: 0xffff,
+        }
+    }
+}
+
+fn union_page_rect(map: &mut IdMap<[u32; 2], PixelRect>, page: [u32; 2], rect: PixelRect) {
+    if rect.is_empty() {
+        return;
+    }
+    let entry = map.entry(page).or_insert(PixelRect::EMPTY);
+    *entry = entry.union(rect);
+}
+
+fn rect_slot_mask(page: [u32; 2], rect: PixelRect) -> u16 {
+    let local = rect.page_local(page);
+    if local.is_empty() {
+        return 0;
+    }
+    let sx0 = local.min_x() / SLOT_SIDE;
+    let sy0 = local.min_y() / SLOT_SIDE;
+    let sx1 = local.max_x().div_ceil(SLOT_SIDE).min(4);
+    let sy1 = local.max_y().div_ceil(SLOT_SIDE).min(4);
+    let mut mask = 0u16;
+    for sy in sy0..sy1 {
+        for sx in sx0..sx1 {
+            mask |= 1u16 << (sy * 4 + sx);
+        }
+    }
+    mask
+}
+
+fn record_rect_page_slots(map: &mut IdMap<[u32; 2], u16>, rect: PixelRect) {
+    if rect.is_empty() {
+        return;
+    }
+    for page in page_coordinates(rect) {
+        let mask = rect_slot_mask(page, rect);
+        if mask != 0 {
+            *map.entry(page).or_insert(0) |= mask;
+        }
+    }
+}
+
+fn record_rect_pages(map: &mut IdMap<[u32; 2], PixelRect>, rect: PixelRect) {
+    if rect.is_empty() {
+        return;
+    }
+    for page in page_coordinates(rect) {
+        union_page_rect(map, page, rect.intersect(page_rect(page)));
+    }
+}
+
+fn grain_tone_mode(style: &DabStyle, force_multiply: bool) -> (f32, f32, u32, bool) {
+    style.grain.as_ref().map_or((0.0, 0.0, 0, false), |g| {
+        (
+            g.brightness.clamp(-1.0, 1.0),
+            g.contrast.clamp(-1.0, 1.0),
+            if force_multiply { 0 } else { grain_mode_code(g.mode) },
+            g.invert,
+        )
+    })
+}
+
+pub(crate) fn batch_has_fed_dabs(batch: &DabBatch, dabs: &[Dab]) -> bool {
+    let start = batch.first_dab as usize;
+    let end = start.saturating_add(batch.dab_count as usize);
+    let Some(slice) = dabs.get(start..end) else {
+        return false;
+    };
+    slice.iter().any(|d| dab_is_fed(batch.style.rendering.accumulation, d))
+}
+
+fn first_fed_rgb(
+    style: &DabStyle,
+    dabs: &[Dab],
+    space: layer_core::color::RgbSpace,
+) -> Option<[f32; 3]> {
+    let rule = style.rendering.accumulation;
+    dabs.iter().find(|d| dab_is_fed(rule, d)).map(|d| {
+        encode_dab_rgb(
+            [d.color_rgba_linear[0], d.color_rgba_linear[1], d.color_rgba_linear[2]],
+            space,
+            style.blend_space,
+            style.mode,
+        )
+    })
+}
+
+fn add_dab_pages(
+    pages: &mut BTreeSet<[u32; 2]>,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    pad: u32,
+) {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let rule = style.rendering.accumulation;
+    let halo = edge_radius_of(style).max(pad);
+    let sx_max = extent[0].div_ceil(SLOT_SIDE);
+    let sy_max = extent[1].div_ceil(SLOT_SIDE);
+    for dab in dabs {
+        if !dab_is_fed(rule, dab) {
+            continue;
+        }
+        if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
+            let sx0 = min_x.saturating_sub(pad) / SLOT_SIDE;
+            let sy0 = min_y.saturating_sub(pad) / SLOT_SIDE;
+            let sx1 = max_x.saturating_add(pad).min(extent[0]).div_ceil(SLOT_SIDE).min(sx_max);
+            let sy1 = max_y.saturating_add(pad).min(extent[1]).div_ceil(SLOT_SIDE).min(sy_max);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    insert_slot_pages(pages, [sx, sy], halo, extent);
+                }
+            }
+        }
+    }
+}
+
+fn insert_slot_pages(pages: &mut BTreeSet<[u32; 2]>, slot: [u32; 2], halo: u32, extent: [u32; 2]) {
+    let min_x = slot[0] * SLOT_SIDE;
+    let min_y = slot[1] * SLOT_SIDE;
+    if min_x >= extent[0] || min_y >= extent[1] {
+        return;
+    }
+    let rect = PixelRect::new(
+        min_x,
+        min_y,
+        (min_x + SLOT_SIDE).min(extent[0]),
+        (min_y + SLOT_SIDE).min(extent[1]),
+    );
+    let expanded = if halo > 0 {
+        rect.expand(halo, extent)
+    } else {
+        rect
+    };
+    pages.extend(page_coordinates(expanded));
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StampOverlaySignature {
+    pub pages: Arc<[([u32; 2], ContentVersion)]>,
+}
+
+pub(crate) struct PreparedStampResolve {
+    offset: u32,
+    group0: wgpu::BindGroup,
+}
+
+#[derive(Clone)]
+pub(crate) struct StampResolveJob {
+    pub target: SourceTarget,
+    pub storage: StorageMode,
+    pub fast: bool,
+    pub mask_out: bool,
+    pub half_out: bool,
+    pub base: wgpu::TextureView,
+    pub output: wgpu::TextureView,
+    pub dispatch: [u32; 2],
+    pub work_pixels: u32,
+    params: ResolveParams,
+    grain: wgpu::TextureView,
+    pool_buffer: wgpu::Buffer,
+    preview_buffer: wgpu::Buffer,
+    transfer_buffer: wgpu::Buffer,
+    group1: wgpu::BindGroup,
+}
+
+impl StampResolveJob {
+    pub fn write_rect(&self) -> PixelRect {
+        let [x, y] = [self.params.out_origin_reduce[0], self.params.out_origin_reduce[1]];
+        PixelRect::new(x, y, x + self.params.dirty_origin_size[2], y + self.params.dirty_origin_size[3])
+    }
+
+    pub fn pipeline<'a>(&self, pipelines: &'a StampPipelines) -> &'a crate::Deferred<wgpu::ComputePipeline> {
+        if self.mask_out {
+            pipelines.resolve_mask_pipeline(self.storage)
+        } else if self.fast {
+            if self.half_out {
+                pipelines.resolve_fast_half_pipeline(self.storage)
+            } else {
+                pipelines.resolve_fast_pipeline(self.storage)
+            }
+        } else if self.half_out {
+            pipelines.resolve_half_pipeline(self.storage)
+        } else {
+            pipelines.resolve_pipeline(self.storage)
+        }
+    }
+
+    pub fn encode<'a>(
+        &'a self,
+        pass: &mut wgpu::ComputePass<'a>,
+        pipelines: &'a StampPipelines,
+        prepared: &'a PreparedStampResolve,
+    ) {
+        pass.set_pipeline(self.pipeline(pipelines));
+        pass.set_bind_group(0, &prepared.group0, &[prepared.offset]);
+        pass.set_bind_group(1, &self.group1, &[0]);
+        pass.dispatch_workgroups(self.dispatch[0], self.dispatch[1], 1);
+    }
+}
+
+type ResolveKey = (
+    u8,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+);
+
+#[derive(Default)]
+struct ResolveStaging {
+    buffer: Option<wgpu::Buffer>,
+    capacity: usize,
+    stride: usize,
+    cursor: usize,
+    last_submission: Option<submission::Submission>,
+    upload: Vec<u8>,
+    bindings: crate::scene::RecentBindings<ResolveKey>,
+}
+
+impl ResolveStaging {
+    fn begin_frame(&mut self) {
+        self.bindings.begin_frame();
+    }
+
+    fn stage(
+        &mut self,
+        device: &PipelineDevice,
+        pipelines: &StampPipelines,
+        grain_sampler: &wgpu::Sampler,
+        uploads: &mut crate::Uploads,
+        encoder: &mut submission::CommandEncoder,
+        jobs: &[&StampResolveJob],
+    ) -> Result<Vec<PreparedStampResolve>, GpuRasterError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let param_size = std::mem::size_of::<ResolveParams>();
+        let align = (device.limits().min_uniform_buffer_offset_alignment as usize).max(1);
+        let stride = param_size.next_multiple_of(align);
+        let sub = encoder.submission();
+        if self.last_submission.as_ref().is_none_or(|prev| !prev.same(&sub)) {
+            self.cursor = 0;
+            self.last_submission = Some(sub);
+        }
+        let mut base = self.cursor;
+        let needed = base + jobs.len();
+        if self.buffer.is_none() || needed > self.capacity || stride != self.stride {
+            self.stride = stride;
+            self.capacity = needed.max(256).next_power_of_two();
+            let new_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stamp resolve params ring"),
+                size: (self.capacity * stride) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(old) = self.buffer.replace(new_buf) {
+                encoder.retire(old);
+            }
+            self.bindings.clear();
+            base = 0;
+            self.cursor = jobs.len();
+        } else {
+            self.cursor = needed;
+        }
+        let buf = self.buffer.as_ref().unwrap().clone();
+        self.upload.resize(jobs.len() * stride, 0);
+        for (slot, job) in self.upload.chunks_exact_mut(stride).zip(jobs.iter()) {
+            slot[..param_size].copy_from_slice(as_bytes(std::slice::from_ref(&job.params)));
+        }
+        uploads.write_at(encoder, &buf, (base * stride) as u64, &self.upload)?;
+
+        let param_binding_size = std::num::NonZeroU64::new(param_size as u64);
+        let mut prepared = Vec::with_capacity(jobs.len());
+        for (i, job) in jobs.iter().enumerate() {
+            let offset = ((base + i) * stride) as u32;
+            let out_kind = if job.mask_out { 2u8 } else if job.half_out { 1u8 } else { 0u8 };
+            let key = (
+                out_kind,
+                buf.clone(),
+                job.pool_buffer.clone(),
+                job.preview_buffer.clone(),
+                job.transfer_buffer.clone(),
+                job.base.clone(),
+                job.output.clone(),
+                job.grain.clone(),
+            );
+            let layout = if job.mask_out {
+                &pipelines.resolve_mask_layout
+            } else if job.half_out {
+                &pipelines.resolve_half_layout
+            } else {
+                &pipelines.resolve_layout
+            };
+            let group0 = self
+                .bindings
+                .get(&key, || {
+                    bindings::group(
+                        device,
+                        "stamp resolve",
+                        layout,
+                        [
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &buf,
+                                offset: 0,
+                                size: param_binding_size,
+                            }),
+                            wgpu::BindingResource::TextureView(&job.base),
+                            wgpu::BindingResource::TextureView(&job.output),
+                            job.pool_buffer.as_entire_binding(),
+                            wgpu::BindingResource::TextureView(&job.grain),
+                            wgpu::BindingResource::Sampler(grain_sampler),
+                            job.transfer_buffer.as_entire_binding(),
+                            job.preview_buffer.as_entire_binding(),
+                        ],
+                    )
+                })
+                .clone();
+            prepared.push(PreparedStampResolve { offset, group0 });
+        }
+        Ok(prepared)
+    }
+}
+
+struct StrokeResources {
+    target: SourceTarget,
+    stroke_id: StrokeId,
+    generation: u64,
+    extent: [u32; 2],
+    is_mask: bool,
+    mask_default: f32,
+    style: DabStyle,
+    storage: StorageMode,
+    reduced: Option<ReducedCert>,
+    constant_rgb: [f32; 3],
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    grain_lod: f32,
+    grain_depth: f32,
+    grain_view: wgpu::TextureView,
+    selection_bind_group: wgpu::BindGroup,
+    committed_slots: IdMap<[u32; 2], u32>,
+    preview_slots: IdMap<[u32; 2], u32>,
+    display_preview_shift: u32,
+    display_preview_slots: IdMap<[u32; 2], u32>,
+    committed_pages: BTreeSet<[u32; 2]>,
+    committed_page_generations: IdMap<[u32; 2], u64>,
+    committed_page_names: IdMap<[u32; 2], ContentName>,
+    preview_pages: BTreeSet<[u32; 2]>,
+    preview_page_names: IdMap<[u32; 2], ContentName>,
+    preview_page_damage: IdMap<[u32; 2], PixelRect>,
+    preview_page_slots: IdMap<[u32; 2], u16>,
+    preview_generation: u64,
+    committed_bounds: PixelRect,
+    preview_bounds: PixelRect,
+    edge_radius: u32,
+    edge_after_stroke: bool,
+    last_submission: Option<submission::Submission>,
+    last_preview_submission: Option<submission::Submission>,
+}
+
+struct ActiveSnapshot {
+    storage: StorageMode,
+    reduced: Option<ReducedCert>,
+    constant_rgb: [f32; 3],
+    committed_slots: IdMap<[u32; 2], u32>,
+    preview_slots: IdMap<[u32; 2], u32>,
+    display_preview_shift: u32,
+    display_preview_slots: IdMap<[u32; 2], u32>,
+    committed_pages: BTreeSet<[u32; 2]>,
+    committed_page_generations: IdMap<[u32; 2], u64>,
+    committed_page_names: IdMap<[u32; 2], ContentName>,
+    preview_pages: BTreeSet<[u32; 2]>,
+    preview_page_names: IdMap<[u32; 2], ContentName>,
+    preview_page_damage: IdMap<[u32; 2], PixelRect>,
+    preview_page_slots: IdMap<[u32; 2], u16>,
+    preview_generation: u64,
+    committed_bounds: PixelRect,
+    preview_bounds: PixelRect,
+    generation: u64,
+    last_submission: Option<submission::Submission>,
+    last_preview_submission: Option<submission::Submission>,
+}
+
+enum FrameCheckpointState {
+    Empty,
+    Replaced(StrokeResources),
+    Mutated(ActiveSnapshot),
+}
+
+struct FrameCheckpoint {
+    submission: submission::Submission,
+    state: FrameCheckpointState,
+}
+
+struct CommittedMergeRollback {
+    stroke: StrokeResources,
+    flipped_paint: Vec<(SourceTarget, [u32; 2], bool)>,
+    inserted_paint: Vec<(SourceTarget, [u32; 2], Option<crate::LayerPage>)>,
+    replaced_masks: Vec<(SourceTarget, [u32; 2], Option<MaskPage>)>,
+    prev_predecessor: Option<PredecessorPages>,
+    replaced_predecessor: bool,
+}
+
+struct MergeCheckpoint {
+    submission: submission::Submission,
+    started_this_frame: bool,
+    prev_next_page: usize,
+    prev_paint_len: usize,
+    prev_new_paint_len: usize,
+    prev_masks_len: usize,
+    prev_last_submission: Option<submission::Submission>,
+    prev_edge_state: Option<(u64, IdMap<[u32; 2], u64>, IdMap<[u32; 2], ContentName>)>,
+    committed: Option<CommittedMergeRollback>,
+}
+
+pub(crate) struct PredecessorPages {
+    pub target: SourceTarget,
+    pub stroke_id: Option<StrokeId>,
+    pub predecessor_rev: RasterRevision,
+    pub publication_rev: Option<RasterRevision>,
+    pub adopted: bool,
+    pub bounds: PixelRect,
+    pub versions: crate::raster::contents::Versions,
+    pub data: Arc<RasterData>,
+    pub color_pages: IdMap<[u32; 2], Option<resident::Resident<crate::source_access::RawTile>>>,
+    pub mask_pages: IdMap<[u32; 2], Option<MaskPage>>,
+}
+
+impl StrokeResources {
+    fn total_bounds(&self) -> PixelRect {
+        let combined = self.committed_bounds.union(self.preview_bounds);
+        if combined.is_empty() {
+            return PixelRect::EMPTY;
+        }
+        if self.edge_radius > 0 {
+            combined.expand(self.edge_radius, self.extent)
+        } else {
+            combined
+        }
+    }
+
+    fn has_any_pages(&self, include_preview: bool) -> bool {
+        !self.committed_pages.is_empty() || (include_preview && !self.preview_pages.is_empty())
+    }
+
+    fn touches_page(&self, page: [u32; 2], include_preview: bool) -> bool {
+        self.committed_pages.contains(&page)
+            || (include_preview && self.preview_pages.contains(&page))
+    }
+
+    fn signature(&self, include_preview: bool) -> Option<StampOverlaySignature> {
+        if !self.has_any_pages(include_preview) {
+            return None;
+        }
+        let pages: Vec<([u32; 2], ContentVersion)> = if !include_preview || self.preview_pages.is_empty() {
+            self.committed_pages
+                .iter()
+                .filter_map(|&p| {
+                    self.committed_page_names
+                        .get(&p)
+                        .copied()
+                        .map(|n| (p, ContentVersion::from(n)))
+                })
+                .collect()
+        } else if self.committed_pages.is_empty() {
+            self.preview_pages
+                .iter()
+                .filter_map(|&p| {
+                    self.preview_page_names
+                        .get(&p)
+                        .copied()
+                        .map(|n| (p, ContentVersion::from(n)))
+                })
+                .collect()
+        } else {
+            self.committed_pages
+                .union(&self.preview_pages)
+                .filter_map(|&p| {
+                    let name = if self.preview_pages.contains(&p) {
+                        self.preview_page_names.get(&p).copied()
+                    } else {
+                        self.committed_page_names.get(&p).copied()
+                    };
+                    name.map(|n| (p, ContentVersion::from(n)))
+                })
+                .collect()
+        };
+        (!pages.is_empty()).then(|| StampOverlaySignature {
+            pages: pages.into(),
+        })
+    }
+
+    fn slot_index(&self, coord: [i32; 2], use_preview: bool) -> i32 {
+        if coord[0] < 0 || coord[1] < 0 {
+            return -1;
+        }
+        let key = [coord[0] as u32, coord[1] as u32];
+        if use_preview
+            && let Some(&slot) = self.preview_slots.get(&key)
+        {
+            return (slot | PREVIEW_SLOT_BIT) as i32;
+        }
+        self.committed_slots.get(&key).map_or(-1, |&slot| slot as i32)
+    }
+
+    fn slot_grid(&self, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
+        let mut flat = [-1i32; 36];
+        let base_sx = (page[0] * 4) as i32 - 1;
+        let base_sy = (page[1] * 4) as i32 - 1;
+        for ty in 0..6i32 {
+            for tx in 0..6i32 {
+                flat[(ty * 6 + tx) as usize] =
+                    self.slot_index([base_sx + tx, base_sy + ty], use_preview);
+            }
+        }
+        std::array::from_fn(|i| [flat[i * 4], flat[i * 4 + 1], flat[i * 4 + 2], flat[i * 4 + 3]])
+    }
+}
+
+struct MergingStampStroke {
+    stroke: StrokeResources,
+    pages: Vec<[u32; 2]>,
+    next_page: usize,
+    color_mode: LayerColorMode,
+    empty_targets: IdMap<[u32; 2], crate::LayerPage>,
+    staged_paint: Vec<([u32; 2], bool, resident::Written)>,
+    staged_new_paint: Vec<([u32; 2], crate::LayerPage, resident::Written)>,
+    staged_masks: Vec<([u32; 2], MaskPage, resident::Written)>,
+}
+
+pub(crate) struct StampEngine {
+    pools: [Option<SlotPool>; StorageMode::COUNT],
+    preview_pools: [Option<SlotPool>; StorageMode::COUNT],
+    preview_tier: Arc<residency::Tier>,
+    dummy_copy_src: Option<wgpu::Buffer>,
+    active: Option<StrokeResources>,
+    merging: Option<MergingStampStroke>,
+    merge_urgent: bool,
+    predecessor: Option<PredecessorPages>,
+    display: StampDisplay,
+    display_dirty: bool,
+    frame_checkpoint: Option<FrameCheckpoint>,
+    merge_checkpoint: Option<MergeCheckpoint>,
+    frame_page_damage: IdMap<SourceTarget, IdMap<[u32; 2], PixelRect>>,
+    frame_page_slots: IdMap<SourceTarget, IdMap<[u32; 2], u16>>,
+    resolve_staging: ResolveStaging,
+    next_generation: u64,
+}
+
+fn edge_radius_of(style: &DabStyle) -> u32 {
+    let r = style.rendering;
+    if r.wet_edge > 0.0 || r.burnt_edge > 0.0 {
+        r.edge_width.clamp(1.0, 16.0).ceil() as u32
+    } else {
+        0
+    }
+}
+
+fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
+    let mode = LayerBlend::from(style.rendering.blend_mode).code();
+    let perceptual = if style.blend_space == BlendSpace::Perceptual { 256 } else { 0 };
+    let float_flag = if color.depth.is_float() { 512 } else { 0 };
+    mode | perceptual | float_flag
+}
+
+#[derive(Default)]
+pub(crate) struct StampPacketRequirements {
+    pub modes: [bool; StorageMode::COUNT],
+    pub resolve_mask_modes: [bool; StorageMode::COUNT],
+    pub promote: bool,
+    pub promote_reduced: bool,
+    pub copy_slots: bool,
+}
+
+impl StampEngine {
+    pub fn new(display_tier: &Arc<residency::Tier>) -> Self {
+        Self {
+            pools: std::array::from_fn(|_| None),
+            preview_pools: std::array::from_fn(|_| None),
+            preview_tier: residency::Tier::within(display_tier),
+            dummy_copy_src: None,
+            active: None,
+            merging: None,
+            merge_urgent: false,
+            predecessor: None,
+            display: StampDisplay::default(),
+            display_dirty: false,
+            frame_checkpoint: None,
+            merge_checkpoint: None,
+            frame_page_damage: IdMap::default(),
+            frame_page_slots: IdMap::default(),
+            resolve_staging: ResolveStaging::default(),
+            next_generation: 1,
+        }
+    }
+
+    pub(crate) fn rebind_preview_tier(&mut self, display_tier: &Arc<residency::Tier>) {
+        self.preview_pools = std::array::from_fn(|_| None);
+        self.preview_tier = residency::Tier::within(display_tier);
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame_page_damage.clear();
+        self.frame_page_slots.clear();
+        self.resolve_staging.begin_frame();
+    }
+
+    pub fn note_frame_page_slots(
+        &mut self,
+        target: SourceTarget,
+        slots: &IdMap<[u32; 2], u16>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
+        let dst = self.frame_page_slots.entry(target).or_default();
+        for (&page, &mask) in slots {
+            if mask != 0 {
+                *dst.entry(page).or_insert(0) |= mask;
+            }
+        }
+    }
+
+    pub fn frame_page_slot_mask(&self, target: SourceTarget, page: [u32; 2]) -> Option<u16> {
+        self.frame_page_slots
+            .get(&target)
+            .and_then(|pages| pages.get(&page).copied())
+    }
+
+    pub fn note_frame_page_damage(
+        &mut self,
+        target: SourceTarget,
+        pages: &IdMap<[u32; 2], PixelRect>,
+    ) {
+        if pages.is_empty() {
+            return;
+        }
+        let dst = self.frame_page_damage.entry(target).or_default();
+        for (&page, &rect) in pages {
+            union_page_rect(dst, page, rect);
+        }
+    }
+
+    pub fn frame_page_damage(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], PixelRect>> {
+        self.frame_page_damage.get(&target).filter(|m| !m.is_empty())
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        let g = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        g
+    }
+
+    fn pool_mut<'a>(
+        pools: &'a mut [Option<SlotPool>; StorageMode::COUNT],
+        device: &PipelineDevice,
+        tier: &Arc<residency::Tier>,
+        mode: StorageMode,
+    ) -> &'a mut SlotPool {
+        pools[mode.index()].get_or_insert_with(|| SlotPool::new(device, tier, mode))
+    }
+
+    fn prepare_real_pool_growth(&mut self, device: &PipelineDevice, mode: StorageMode, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let needed = match self.pools[mode.index()].as_mut() {
+            Some(pool) => pool.growth_bytes(count),
+            None => {
+                u64::from(SlotPool::INITIAL_SLOTS.min(SlotPool::max_slots_for(device, mode)))
+                    * mode.slot_bytes()
+            }
+        };
+        if needed > 0 {
+            self.release_idle_preview_pools();
+        }
+    }
+
+    fn alloc_real_slots(
+        &mut self,
+        device: &PipelineDevice,
+        paint_tier: &Arc<residency::Tier>,
+        encoder: &mut submission::CommandEncoder,
+        mode: StorageMode,
+        count: usize,
+    ) -> Result<Vec<u32>, GpuRasterError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.prepare_real_pool_growth(device, mode, count);
+        let pool = Self::pool_mut(&mut self.pools, device, paint_tier, mode);
+        pool.alloc_many(device, encoder, count)
+    }
+
+    fn release_idle_preview_pools(&mut self) {
+        for slot in &mut self.preview_pools {
+            if slot.as_mut().is_some_and(SlotPool::is_idle) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn reclaim_idle_preview_pools(&mut self) {
+        if self.active.is_none()
+            || self.preview_tier.headroom(residency::Class::Refinement) == 0
+        {
+            self.release_idle_preview_pools();
+        }
+    }
+
+    fn try_alloc_preview_slots(
+        &mut self,
+        device: &PipelineDevice,
+        encoder: &mut submission::CommandEncoder,
+        mode: StorageMode,
+        count: usize,
+    ) -> Option<Vec<u32>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let max_slots = preview_max_slots(device, mode).max(1);
+        if count as u32 > max_slots {
+            return None;
+        }
+        if self.preview_pools[mode.index()].is_none() {
+            let initial_cap = (count as u32)
+                .max(SlotPool::INITIAL_SLOTS)
+                .next_power_of_two()
+                .min(max_slots);
+            let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
+            if self.preview_tier.headroom(residency::Class::Refinement) < needed_bytes {
+                self.release_idle_preview_pools();
+                if self.preview_tier.headroom(residency::Class::Refinement) < needed_bytes {
+                    return None;
+                }
+            }
+            self.preview_pools[mode.index()] = Some(SlotPool::with_initial_capacity(
+                device,
+                &self.preview_tier,
+                mode,
+                initial_cap,
+                max_slots,
+            ));
+        }
+        if !self.preview_pools[mode.index()]
+            .as_mut()?
+            .can_allocate_within(count, &self.preview_tier)
+        {
+            for (idx, slot) in self.preview_pools.iter_mut().enumerate() {
+                if idx != mode.index() && slot.as_mut().is_some_and(SlotPool::is_idle) {
+                    *slot = None;
+                }
+            }
+            if !self.preview_pools[mode.index()]
+                .as_mut()?
+                .can_allocate_within(count, &self.preview_tier)
+            {
+                return None;
+            }
+        }
+        self.preview_pools[mode.index()]
+            .as_mut()?
+            .alloc_many(device, encoder, count)
+            .ok()
+    }
+
+    fn dummy_copy_src_buf(&mut self, device: &PipelineDevice) -> wgpu::Buffer {
+        self.dummy_copy_src
+            .get_or_insert_with(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stamp copy dummy source"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone()
+    }
+
+    fn pool(&self, mode: StorageMode) -> Option<&SlotPool> {
+        self.pools[mode.index()].as_ref()
+    }
+
+    fn preview_pool(&self, mode: StorageMode) -> Option<&SlotPool> {
+        self.preview_pools[mode.index()].as_ref()
+    }
+
+    pub fn force_reclaim_all(&mut self) {
+        for pool in self.pools.iter_mut().flatten() {
+            pool.force_reclaim_all();
+        }
+        for pool in self.preview_pools.iter_mut().flatten() {
+            pool.force_reclaim_all();
+        }
+        self.reclaim_idle_preview_pools();
+    }
+
+    fn record_frame_checkpoint(&mut self, submission: submission::Submission, replacing: bool) {
+        if self
+            .frame_checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.submission.same(&submission))
+        {
+            return;
+        }
+        if self.frame_checkpoint.is_some() {
+            return;
+        }
+        let state = if replacing {
+            match self.active.take() {
+                Some(old) => FrameCheckpointState::Replaced(old),
+                None => FrameCheckpointState::Empty,
+            }
+        } else if let Some(active) = &self.active {
+            FrameCheckpointState::Mutated(ActiveSnapshot {
+                storage: active.storage,
+                reduced: active.reduced.clone(),
+                constant_rgb: active.constant_rgb,
+                committed_slots: active.committed_slots.clone(),
+                preview_slots: active.preview_slots.clone(),
+                display_preview_shift: active.display_preview_shift,
+                display_preview_slots: active.display_preview_slots.clone(),
+                committed_pages: active.committed_pages.clone(),
+                committed_page_generations: active.committed_page_generations.clone(),
+                committed_page_names: active.committed_page_names.clone(),
+                preview_pages: active.preview_pages.clone(),
+                preview_page_names: active.preview_page_names.clone(),
+                preview_page_damage: active.preview_page_damage.clone(),
+                preview_page_slots: active.preview_page_slots.clone(),
+                preview_generation: active.preview_generation,
+                committed_bounds: active.committed_bounds,
+                preview_bounds: active.preview_bounds,
+                generation: active.generation,
+                last_submission: active.last_submission.clone(),
+                last_preview_submission: active.last_preview_submission.clone(),
+            })
+        } else {
+            FrameCheckpointState::Empty
+        };
+        self.frame_checkpoint = Some(FrameCheckpoint {
+            submission,
+            state,
+        });
+    }
+
+    pub fn reconcile_pools(&mut self) {
+        for pool in self.pools.iter_mut().flatten() {
+            pool.reconcile();
+        }
+        for pool in self.preview_pools.iter_mut().flatten() {
+            pool.reconcile();
+        }
+        if let Some(cp) = self.frame_checkpoint.take() {
+            if cp.submission.discarded() {
+                match cp.state {
+                    FrameCheckpointState::Empty => {
+                        self.active = None;
+                    }
+                    FrameCheckpointState::Replaced(old) => {
+                        self.active = Some(old);
+                    }
+                    FrameCheckpointState::Mutated(snap) => {
+                        if let Some(active) = self.active.as_mut() {
+                            active.storage = snap.storage;
+                            active.reduced = snap.reduced;
+                            active.constant_rgb = snap.constant_rgb;
+                            active.committed_slots = snap.committed_slots;
+                            active.preview_slots = snap.preview_slots;
+                            active.display_preview_shift = snap.display_preview_shift;
+                            active.display_preview_slots = snap.display_preview_slots;
+                            active.committed_pages = snap.committed_pages;
+                            active.committed_page_generations = snap.committed_page_generations;
+                            active.committed_page_names = snap.committed_page_names;
+                            active.preview_pages = snap.preview_pages;
+                            active.preview_page_names = snap.preview_page_names;
+                            active.preview_page_damage = snap.preview_page_damage;
+                            active.preview_page_slots = snap.preview_page_slots;
+                            active.preview_generation = snap.preview_generation;
+                            active.committed_bounds = snap.committed_bounds;
+                            active.preview_bounds = snap.preview_bounds;
+                            active.generation = snap.generation;
+                            active.last_submission = snap.last_submission;
+                            active.last_preview_submission = snap.last_preview_submission;
+                        }
+                    }
+                }
+            } else if cp.submission.submitted() {
+                if let FrameCheckpointState::Replaced(old) = cp.state {
+                    self.retire_stroke(old, None);
+                }
+            } else {
+                self.frame_checkpoint = Some(cp);
+            }
+        }
+        self.reclaim_idle_preview_pools();
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn merge_pending(&self) -> bool {
+        self.merging.is_some()
+    }
+
+    pub fn has_hidden_display(&self) -> bool {
+        !self.display.is_empty()
+    }
+
+    pub fn display_dirty(&self) -> bool {
+        self.display_dirty
+    }
+
+    pub fn clear_display_dirty(&mut self) {
+        self.display_dirty = false;
+    }
+
+    pub fn set_display(&mut self, display: StampDisplay) -> Vec<(SourceTarget, PixelRect)> {
+        if self.display == display {
+            return Vec::new();
+        }
+        let previous = self.display;
+        self.display = display;
+        self.display_dirty = true;
+        let mut damaged = Vec::new();
+        let toggled = |id: StrokeId| previous.hides(id) != display.hides(id);
+        for stroke in [
+            self.active.as_ref(),
+            self.merging.as_ref().map(|m| &m.stroke),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if toggled(stroke.stroke_id) {
+                let bounds = stroke.total_bounds();
+                if !bounds.is_empty() {
+                    damaged.push((stroke.target, bounds));
+                }
+            }
+        }
+        if let Some(pred) = &self.predecessor
+            && pred.stroke_id.is_some_and(toggled)
+            && !pred.bounds.is_empty()
+        {
+            damaged.push((pred.target, pred.bounds));
+        }
+        damaged
+    }
+
+    fn hidden_predecessor(&self, target: SourceTarget) -> Option<&PredecessorPages> {
+        self.predecessor.as_ref().filter(|p| {
+            p.target == target && p.stroke_id.is_some_and(|id| self.display.hides(id))
+        })
+    }
+
+    pub fn display_base_versions(
+        &self,
+        target: SourceTarget,
+    ) -> Option<&crate::raster::contents::Versions> {
+        self.hidden_predecessor(target).map(|p| &p.versions)
+    }
+
+    pub fn display_base_data(&self, target: SourceTarget) -> Option<&Arc<RasterData>> {
+        self.hidden_predecessor(target).map(|p| &p.data)
+    }
+
+    pub fn display_base_color_page(
+        &self,
+        target: SourceTarget,
+        coordinate: [u32; 2],
+    ) -> Option<Option<&resident::Resident<crate::source_access::RawTile>>> {
+        self.hidden_predecessor(target)?
+            .color_pages
+            .get(&coordinate)
+            .map(Option::as_ref)
+    }
+
+    pub fn display_base_mask_page(
+        &self,
+        target: SourceTarget,
+        coordinate: [u32; 2],
+    ) -> Option<Option<&MaskPage>> {
+        self.hidden_predecessor(target)?
+            .mask_pages
+            .get(&coordinate)
+            .map(Option::as_ref)
+    }
+
+    pub fn matches_pending_predecessor(
+        &self,
+        target: SourceTarget,
+        scene_rev: &RasterRevision,
+        current_rev: &RasterRevision,
+    ) -> bool {
+        self.predecessor.as_ref().is_some_and(|p| {
+            p.target == target
+                && !p.adopted
+                && p.predecessor_rev == *scene_rev
+                && p.publication_rev.as_ref() == Some(current_rev)
+        })
+    }
+
+    pub fn note_private_publication(
+        &mut self,
+        target: SourceTarget,
+        predecessor_rev: RasterRevision,
+        publication_rev: RasterRevision,
+        versions: crate::raster::contents::Versions,
+        data: Arc<RasterData>,
+    ) {
+        if let Some(entry) = self
+            .predecessor
+            .as_mut()
+            .filter(|p| p.target == target && p.publication_rev.is_none())
+        {
+            entry.publication_rev = Some(publication_rev);
+            return;
+        }
+        self.predecessor = Some(PredecessorPages {
+            target,
+            stroke_id: None,
+            predecessor_rev,
+            publication_rev: Some(publication_rev),
+            adopted: false,
+            bounds: PixelRect::EMPTY,
+            versions,
+            data,
+            color_pages: IdMap::default(),
+            mask_pages: IdMap::default(),
+        });
+    }
+
+    pub fn mark_publication_adopted(&mut self, target: SourceTarget, revision: &RasterRevision) {
+        if let Some(pred) = self.predecessor.as_mut()
+            && pred.target == target
+            && pred.publication_rev.as_ref() == Some(revision)
+        {
+            pred.adopted = true;
+        }
+    }
+
+    pub fn prune_predecessors(&mut self, settling: bool) {
+        let keep = self.predecessor.as_ref().is_some_and(|p| {
+            if p.stroke_id.is_some_and(|id| self.display.hides(id)) {
+                return true;
+            }
+            if !p.adopted {
+                return p.publication_rev.as_ref().is_some_and(|r| !r.failed())
+                    || (p.publication_rev.is_none() && settling);
+            }
+            false
+        });
+        if !keep {
+            self.predecessor = None;
+        }
+    }
+
+    pub fn clear_unadopted_publications(&mut self, target: SourceTarget) {
+        if self
+            .predecessor
+            .as_ref()
+            .is_some_and(|p| p.target == target && !p.adopted)
+        {
+            self.predecessor = None;
+        }
+    }
+
+    pub fn backing_pending(&self) -> bool {
+        self.predecessor.as_ref().is_some_and(|p| {
+            !p.adopted
+                && p.publication_rev
+                    .as_ref()
+                    .is_some_and(|r| !r.host_backed() && !r.failed())
+        })
+    }
+
+    pub fn predecessor_holds_texture(
+        &self,
+        target: SourceTarget,
+        coordinate: [u32; 2],
+        texture: &wgpu::Texture,
+    ) -> bool {
+        self.predecessor.as_ref().is_some_and(|p| {
+            p.target == target
+                && p.color_pages
+                    .get(&coordinate)
+                    .and_then(|entry| entry.as_ref())
+                    .is_some_and(|resident| resident.holds_texture(texture))
+        })
+    }
+
+    pub fn fail_pending_publications(&mut self, reason: &str) {
+        if let Some(pub_rev) = self
+            .predecessor
+            .as_ref()
+            .and_then(|p| p.publication_rev.as_ref())
+            && pub_rev.try_data().is_none()
+        {
+            let _ = pub_rev.publish(Err(reason.to_owned()));
+        }
+        self.predecessor = None;
+    }
+
+    pub(crate) fn merging_page_bytes(&self, textures: &mut crate::RetainedTextures) -> u64 {
+        let Some(merging) = self.merging.as_ref() else {
+            return 0;
+        };
+        let mut bytes = 0u64;
+        for page in merging
+            .empty_targets
+            .values()
+            .chain(merging.staged_new_paint.iter().map(|(_, p, _)| p))
+        {
+            if page.primary.account_texture(textures) {
+                bytes = bytes.saturating_add(page.primary.storage_bytes());
+            }
+        }
+        bytes
+    }
+
+    pub fn note_resolve_submission(&mut self, target: SourceTarget, submission: submission::Submission) {
+        if let Some(active) = self.active.as_mut()
+            && active.target == target
+        {
+            active.last_submission = Some(submission.clone());
+            if !active.preview_slots.is_empty() || !active.display_preview_slots.is_empty() {
+                active.last_preview_submission = Some(submission.clone());
+            }
+        }
+        if let Some(merging) = self.merging.as_mut()
+            && merging.stroke.target == target
+        {
+            merging.stroke.last_submission = Some(submission);
+        }
+    }
+
+    pub fn packet_requirements(
+        &self,
+        packet: &layer_render::FramePacket<'_>,
+        space: layer_core::color::RgbSpace,
+        is_float: bool,
+    ) -> StampPacketRequirements {
+        let mut reqs = StampPacketRequirements::default();
+        let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool| {
+            reqs.modes[mode.index()] = true;
+            if is_mask {
+                reqs.resolve_mask_modes[mode.index()] = true;
+            }
+        };
+        let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
+            mark_mode(reqs, stroke.storage, stroke.is_mask);
+            if stroke.storage.is_reduced() {
+                reqs.promote_reduced = true;
+            }
+        };
+        if let Some(m) = &self.merging
+            && !packet.reset_layers
+            && !packet.restore_rasters.iter().any(|(t, _)| *t == m.stroke.target)
+        {
+            mark_stroke_modes(&mut reqs, &m.stroke);
+        }
+
+        struct SimStroke {
+            target: SourceTarget,
+            stroke_id: StrokeId,
+            storage: StorageMode,
+            constant_rgb: [f32; 3],
+            has_committed: bool,
+        }
+
+        let mut sim = self.active.as_ref().and_then(|a| {
+            if packet.reset_layers || packet.restore_rasters.iter().any(|(t, _)| *t == a.target) {
+                return None;
+            }
+            mark_stroke_modes(&mut reqs, a);
+            Some(SimStroke {
+                target: a.target,
+                stroke_id: a.stroke_id,
+                storage: a.storage,
+                constant_rgb: a.constant_rgb,
+                has_committed: !a.committed_slots.is_empty(),
+            })
+        });
+
+        let mut step = |batch: &DabBatch, is_mask: bool| {
+            let dabs = packet
+                .dabs
+                .get(batch.first_dab as usize..batch.first_dab.saturating_add(batch.dab_count) as usize)
+                .unwrap_or_default();
+            let extent = packet.scene.target_extent(batch.target);
+            let matches = sim
+                .as_ref()
+                .is_some_and(|s| s.target == batch.target && s.stroke_id == batch.stroke_id);
+            let existing = if matches {
+                let s = sim.as_ref().unwrap();
+                s.has_committed.then_some((s.storage, s.constant_rgb))
+            } else {
+                None
+            };
+            let decision = classify_batch_dabs(
+                &batch.style,
+                dabs,
+                extent,
+                is_mask,
+                space,
+                is_float,
+                existing,
+            );
+            let Some(first_rgb) = decision.first_rgb else {
+                if batch.stroke_end && matches {
+                    sim = None;
+                }
+                return;
+            };
+            if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
+                mark_mode(&mut reqs, rmode, is_mask);
+                reqs.promote_reduced = true;
+            }
+            reqs.copy_slots = true;
+            if !matches {
+                let mode = decision.storage;
+                mark_mode(&mut reqs, mode, is_mask);
+                sim = Some(SimStroke {
+                    target: batch.target,
+                    stroke_id: batch.stroke_id,
+                    storage: mode,
+                    constant_rgb: first_rgb,
+                    has_committed: true,
+                });
+            } else if let Some(s) = sim.as_mut() {
+                let empty_stroke = !s.has_committed;
+                let current = s.storage;
+                let target_mode = decision.storage;
+                let promote = !empty_stroke && target_mode.rank() > current.rank();
+                mark_mode(&mut reqs, target_mode, is_mask);
+                if promote {
+                    if current.is_reduced() {
+                        reqs.promote_reduced = true;
+                    } else {
+                        reqs.promote = true;
+                    }
+                }
+                if empty_stroke {
+                    s.storage = target_mode;
+                    s.constant_rgb = first_rgb;
+                } else if promote {
+                    s.storage = target_mode;
+                }
+                s.has_committed = true;
+            }
+            if batch.stroke_end || !batch.style.is_stamp() {
+                sim = None;
+            }
+        };
+
+        for batch in packet.dab_batches {
+            if batch.kind == DabBatchKind::Persistent
+                && crate::is_stamp_batch(batch)
+                && crate::layer_masks::MaskRenderer::is_mask(packet.scene, batch.target)
+            {
+                step(batch, true);
+            }
+        }
+        for batch in packet.dab_batches {
+            if batch.kind == DabBatchKind::Persistent
+                && crate::is_stamp_batch(batch)
+                && !crate::layer_masks::MaskRenderer::is_mask(packet.scene, batch.target)
+            {
+                step(batch, false);
+            }
+        }
+
+        reqs
+    }
+
+    pub fn required_storage(
+        &self,
+        target: SourceTarget,
+        stroke_id: StrokeId,
+        style: &DabStyle,
+        dabs: &[Dab],
+        is_mask: bool,
+        space: layer_core::color::RgbSpace,
+        is_float: bool,
+    ) -> (StorageMode, bool) {
+        if let Some(active) = &self.active
+            && active.target == target
+            && active.stroke_id == stroke_id
+        {
+            let empty_stroke = active.committed_slots.is_empty();
+            let current = active.storage;
+            let existing = (!empty_stroke).then_some((current, active.constant_rgb));
+            let target_mode = classify_storage_for(style, dabs, is_mask, space, is_float, existing);
+            let promote = !empty_stroke && target_mode.rank() > current.rank();
+            return (target_mode, promote);
+        }
+        (classify_storage(style, dabs, is_mask, space, is_float), false)
+    }
+
+    fn stroke_for_target(&self, target: SourceTarget) -> Option<(&StrokeResources, bool)> {
+        [
+            self.active.as_ref().map(|a| (a, true)),
+            self.merging.as_ref().map(|m| (&m.stroke, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|(s, _)| s.target == target && !self.display.hides(s.stroke_id))
+    }
+
+    pub fn has_overlay(&self, target: SourceTarget) -> bool {
+        self.stroke_for_target(target)
+            .is_some_and(|(s, is_live)| s.has_any_pages(is_live))
+    }
+
+    pub fn has_any_overlay(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| !self.display.hides(s.stroke_id) && s.has_any_pages(true))
+            || self
+                .merging
+                .as_ref()
+                .is_some_and(|m| !self.display.hides(m.stroke.stroke_id) && m.stroke.has_any_pages(false))
+    }
+
+    pub fn overlay_targets(&self) -> impl Iterator<Item = SourceTarget> + '_ {
+        self.active
+            .iter()
+            .filter(|s| !self.display.hides(s.stroke_id) && s.has_any_pages(true))
+            .map(|s| s.target)
+            .chain(
+                self.merging
+                    .iter()
+                    .filter(|m| !self.display.hides(m.stroke.stroke_id) && m.stroke.has_any_pages(false))
+                    .map(|m| m.stroke.target),
+            )
+    }
+
+    pub fn has_preview(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| !s.preview_pages.is_empty())
+    }
+
+    pub fn note_preview_clear_damage(&mut self) -> Option<(SourceTarget, PixelRect)> {
+        let (target, bounds, page_damage, page_slots) = {
+            let s = self.active.as_ref()?;
+            if s.preview_bounds.is_empty() && s.preview_page_damage.is_empty() {
+                return None;
+            }
+            let bounds = if s.edge_radius > 0 {
+                s.preview_bounds.expand(s.edge_radius, s.extent)
+            } else {
+                s.preview_bounds
+            };
+            (
+                s.target,
+                bounds,
+                s.preview_page_damage.clone(),
+                s.preview_page_slots.clone(),
+            )
+        };
+        if !page_damage.is_empty() {
+            self.note_frame_page_damage(target, &page_damage);
+            if !page_slots.is_empty() {
+                self.note_frame_page_slots(target, &page_slots);
+            }
+        } else if !bounds.is_empty() {
+            let mut pages = IdMap::default();
+            let mut slots = IdMap::default();
+            record_rect_pages(&mut pages, bounds);
+            record_rect_page_slots(&mut slots, bounds);
+            self.note_frame_page_damage(target, &pages);
+            self.note_frame_page_slots(target, &slots);
+        }
+        Some((target, bounds))
+    }
+
+    pub fn overlay_signature(&self, target: SourceTarget) -> Option<StampOverlaySignature> {
+        self.stroke_for_target(target)
+            .and_then(|(s, is_live)| s.signature(is_live))
+    }
+
+    pub fn committed_overlay_signature(&self, target: SourceTarget) -> Option<StampOverlaySignature> {
+        self.stroke_for_target(target)
+            .and_then(|(s, _)| s.signature(false))
+    }
+
+    pub fn active_stroke(&self, target: SourceTarget) -> Option<StrokeId> {
+        self.active
+            .as_ref()
+            .filter(|s| s.target == target)
+            .map(|s| s.stroke_id)
+    }
+
+    pub fn committed_page_generations(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], u64>> {
+        self.active
+            .as_ref()
+            .filter(|s| s.target == target)
+            .map(|s| &s.committed_page_generations)
+    }
+
+    pub fn preview_pages(&self, target: SourceTarget) -> BTreeSet<[u32; 2]> {
+        self.active
+            .as_ref()
+            .filter(|s| s.target == target)
+            .map(|s| s.preview_pages.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn overlay_touches(&self, target: SourceTarget, page: [u32; 2]) -> bool {
+        self.stroke_for_target(target)
+            .is_some_and(|(s, is_live)| s.touches_page(page, is_live))
+    }
+
+    pub fn stroke_pages_for_batches(
+        &self,
+        target: SourceTarget,
+        stroke_id: StrokeId,
+        batches: &[DabBatch],
+        dabs: &[Dab],
+        extent: [u32; 2],
+    ) -> Vec<[u32; 2]> {
+        let mut pages = BTreeSet::new();
+        if let Some(active) = &self.active
+            && active.target == target
+            && active.stroke_id == stroke_id
+        {
+            pages.extend(active.committed_pages.iter().copied());
+        }
+        for batch in batches {
+            if batch.target != target
+                || batch.stroke_id != stroke_id
+                || batch.kind != DabBatchKind::Persistent
+                || !crate::is_stamp_batch(batch)
+                || batch.dab_count == 0
+            {
+                continue;
+            }
+            let start = batch.first_dab as usize;
+            let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else {
+                continue;
+            };
+            let active_pitch = self
+                .active
+                .as_ref()
+                .filter(|a| a.target == target && a.stroke_id == stroke_id)
+                .and_then(|a| a.reduced.as_ref())
+                .map_or(0, |c| c.pitch);
+            let pad = if active_pitch > 0 {
+                active_pitch
+            } else if qualify::static_reduced_mode_for_style(&batch.style, target.is_coverage()).is_some() {
+                4
+            } else {
+                0
+            };
+            add_dab_pages(&mut pages, &batch.style, slice, extent, pad);
+        }
+        pages.into_iter().collect()
+    }
+
+    fn retire_stroke(&mut self, mut stroke: StrokeResources, submission: Option<submission::Submission>) {
+        let sub = submission.or(stroke.last_submission.take());
+        let prev_sub = stroke.last_preview_submission.take().or_else(|| sub.clone());
+        let committed: Vec<u32> = stroke.committed_slots.drain().map(|(_, s)| s).collect();
+        let preview: Vec<u32> = stroke.preview_slots.drain().map(|(_, s)| s).collect();
+        let display_preview: Vec<u32> = stroke.display_preview_slots.drain().map(|(_, s)| s).collect();
+        if let Some(pool) = self.pools[stroke.storage.index()].as_mut() {
+            pool.retire(sub, committed);
+        }
+        if let Some(pool) = self.preview_pools[stroke.storage.index()].as_mut() {
+            pool.retire(prev_sub.clone(), preview);
+            pool.retire(prev_sub, display_preview);
+        }
+        self.reclaim_idle_preview_pools();
+    }
+
+    pub fn clear_preview(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let committed_empty = active.committed_slots.is_empty() && active.committed_pages.is_empty();
+        if !committed_empty
+            && active.preview_slots.is_empty()
+            && active.display_preview_slots.is_empty()
+            && active.display_preview_shift == 0
+            && active.preview_pages.is_empty()
+            && active.preview_bounds.is_empty()
+        {
+            return;
+        }
+        let slots: Vec<u32> = active.preview_slots.drain().map(|(_, s)| s).collect();
+        let disp_slots: Vec<u32> = active.display_preview_slots.drain().map(|(_, s)| s).collect();
+        active.display_preview_shift = 0;
+        let sub = active.last_preview_submission.take();
+        if let Some(pool) = self.preview_pools[active.storage.index()].as_mut() {
+            if !slots.is_empty() {
+                match sub.clone() {
+                    Some(s) if s.discarded() => {}
+                    Some(s) if !s.submitted() && !s.complete() => pool.retire_on_submit(s, slots),
+                    other => pool.retire(other, slots),
+                }
+            }
+            if !disp_slots.is_empty() {
+                match sub {
+                    Some(s) if s.discarded() => {}
+                    Some(s) if !s.submitted() && !s.complete() => pool.retire_on_submit(s, disp_slots),
+                    other => pool.retire(other, disp_slots),
+                }
+            }
+        }
+        active.preview_pages.clear();
+        active.preview_page_names.clear();
+        active.preview_page_damage.clear();
+        active.preview_page_slots.clear();
+        active.preview_bounds = PixelRect::EMPTY;
+        active.preview_generation = 0;
+        active.generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        if committed_empty {
+            self.active = None;
+        }
+        self.reclaim_idle_preview_pools();
+    }
+
+    pub fn cancel_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            self.retire_stroke(active, None);
+        }
+    }
+
+    pub fn set_merge_urgent(&mut self) {
+        if self.merge_pending() {
+            self.merge_urgent = true;
+        }
+    }
+
+    pub fn take_merge_urgent(&mut self) -> bool {
+        std::mem::take(&mut self.merge_urgent)
+    }
+
+    pub fn cancel_merge(&mut self) {
+        self.merge_checkpoint = None;
+        self.merge_urgent = false;
+        if let Some(merging) = self.merging.take() {
+            self.retire_stroke(merging.stroke, None);
+        }
+    }
+
+    pub fn cancel_target(&mut self, target: SourceTarget) {
+        if self.active.as_ref().is_some_and(|s| s.target == target) {
+            let active = self.active.take().unwrap();
+            self.retire_stroke(active, None);
+        }
+        if self.merging.as_ref().is_some_and(|m| m.stroke.target == target) {
+            self.merge_urgent = false;
+            let merging = self.merging.take().unwrap();
+            self.retire_stroke(merging.stroke, None);
+        }
+        if self.predecessor.as_ref().is_some_and(|p| p.target == target) {
+            self.predecessor = None;
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        if let Some(cp) = self.frame_checkpoint.take()
+            && let FrameCheckpointState::Replaced(old) = cp.state
+        {
+            self.retire_stroke(old, None);
+        }
+        if let Some(mut mcp) = self.merge_checkpoint.take()
+            && let Some(committed) = mcp.committed.take()
+        {
+            self.retire_stroke(committed.stroke, None);
+        }
+        self.cancel_active();
+        self.cancel_merge();
+        self.predecessor = None;
+        self.display = StampDisplay::default();
+        self.display_dirty = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_resolve_job(
+        &self,
+        empty_view: &wgpu::TextureView,
+        transfer: &NativeTransfer,
+        native_enabled: bool,
+        doc_color: DocumentColor,
+        color_mode: LayerColorMode,
+        target: SourceTarget,
+        page: [u32; 2],
+        base: Option<&wgpu::TextureView>,
+        output: &wgpu::TextureView,
+        convert_mode: u32,
+        mask_out: bool,
+        region: ResolveRegion,
+    ) -> Option<StampResolveJob> {
+        let (stroke, is_live) = self
+            .stroke_for_target(target)
+            .filter(|(s, live)| s.touches_page(page, *live))?;
+        self.prepare_resolve_job_for_stroke(
+            stroke,
+            is_live,
+            empty_view,
+            transfer,
+            native_enabled,
+            doc_color,
+            color_mode,
+            page,
+            base,
+            output,
+            convert_mode,
+            mask_out,
+            region,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resolve_job_for_stroke(
+        &self,
+        stroke: &StrokeResources,
+        is_live: bool,
+        empty_view: &wgpu::TextureView,
+        transfer: &NativeTransfer,
+        native_enabled: bool,
+        doc_color: DocumentColor,
+        color_mode: LayerColorMode,
+        page: [u32; 2],
+        base: Option<&wgpu::TextureView>,
+        output: &wgpu::TextureView,
+        convert_mode: u32,
+        mask_out: bool,
+        region: ResolveRegion,
+    ) -> Option<StampResolveJob> {
+        let target = stroke.target;
+        if !stroke.touches_page(page, is_live) || region.size[0] == 0 || region.size[1] == 0 {
+            return None;
+        }
+        let use_preview = is_live && stroke.preview_pages.contains(&page);
+        let has_display_preview = use_preview && stroke.display_preview_shift > 0;
+        let storage = stroke.storage;
+        let real_pool = self.pool(storage);
+        let preview_pool = self.preview_pool(storage);
+        let pool_buffer = real_pool.or(preview_pool)?.buffer().clone();
+        let preview_buffer = preview_pool.or(real_pool)?.buffer().clone();
+        let reduced_cert = storage.is_reduced().then_some(stroke.reduced.as_ref()).flatten();
+        let post_grain_mult =
+            reduced_cert.is_some_and(|c| c.plan.post_grain_mult && stroke.grain_depth > 0.0);
+        let apply_edges = stroke.edge_radius > 0 && (!is_live || !stroke.edge_after_stroke);
+        let per_stroke_grain = post_grain_mult
+            || stroke
+                .style
+                .grain
+                .as_ref()
+                .is_some_and(|g| g.placement == GrainPlacement::PerStroke && stroke.grain_depth > 0.0);
+        let invert_grain = stroke.style.grain.as_ref().is_some_and(|g| g.invert);
+        let mut mode_flags = 0u32;
+        if stroke.style.mode == DabMode::Erase {
+            mode_flags |= RESOLVE_ERASE;
+        }
+        if stroke.style.rendering.blend_mode == BrushBlendMode::Behind {
+            mode_flags |= RESOLVE_BEHIND;
+        }
+        if stroke.style.alpha_locked && !stroke.is_mask {
+            mode_flags |= RESOLVE_ALPHA_LOCKED;
+        }
+        if stroke.style.blend_space == BlendSpace::Perceptual && !stroke.is_mask {
+            mode_flags |= RESOLVE_PERCEPTUAL;
+        }
+        if per_stroke_grain {
+            mode_flags |= RESOLVE_PER_STROKE_GRAIN;
+        }
+        if invert_grain {
+            mode_flags |= RESOLVE_INVERT_GRAIN;
+        }
+        if apply_edges {
+            mode_flags |= RESOLVE_APPLY_EDGES;
+        }
+        if !stroke.style.rendering.anti_aliasing {
+            mode_flags |= RESOLVE_NO_AA;
+        }
+        if base.is_some() {
+            mode_flags |= RESOLVE_HAS_BASE;
+        }
+        if stroke.is_mask {
+            mode_flags |= RESOLVE_MASK;
+        }
+        if region.reduce_perceptual {
+            mode_flags |= RESOLVE_REDUCE_PERCEPTUAL;
+        }
+        if reduced_cert.is_some_and(|c| c.pitch == 4) {
+            mode_flags |= RESOLVE_PITCH_4;
+        }
+
+        let [cm_code, cm_thresh, _, _] = crate::layer_color_parameters(color_mode, doc_color);
+        let rendering = stroke.style.rendering;
+        let constant_color = if stroke.is_mask {
+            [stroke.mask_default, 0.0, 0.0, stroke.style.opacity.clamp(0.0, 1.0)]
+        } else {
+            [
+                stroke.constant_rgb[0],
+                stroke.constant_rgb[1],
+                stroke.constant_rgb[2],
+                stroke.style.opacity.clamp(0.0, 1.0),
+            ]
+        };
+
+        let blend_code = resolve_blend_code(&stroke.style, doc_color);
+        let native_quant = native_quant_params(
+            native_enabled,
+            stroke.is_mask,
+            doc_color,
+            color_mode,
+            transfer.curve,
+        );
+        let valid_packed = (region.valid_size[0] & 0xffff) | ((region.valid_size[1] & 0xffff) << 16);
+        let (grain_brightness, grain_contrast, grain_mode, _) =
+            grain_tone_mode(&stroke.style, post_grain_mult);
+        let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
+        let fast = matches!(storage, StorageMode::Scalar | StorageMode::ColorSdr)
+            && ((native_quant[3] & 2) == 0 || (native_quant[0] > 0 && (native_quant[3] & 1) != 0))
+            && is_fast_resolve_style(
+                &stroke.style,
+                mask_out,
+                color_mode,
+                doc_color,
+                per_stroke_grain,
+                apply_edges,
+                Some(base.is_some()),
+                blend_code,
+            );
+        let preview_shift = if fast && has_display_preview {
+            stroke.display_preview_shift
+        } else {
+            0
+        };
+        let preview_slots = if preview_shift > 0 {
+            let mut ps = [-1i32; 4];
+            if preview_shift == 1 {
+                let bx = page[0] * 2;
+                let by = page[1] * 2;
+                for dy in 0..2u32 {
+                    for dx in 0..2u32 {
+                        if let Some(&slot) = stroke.display_preview_slots.get(&[bx + dx, by + dy]) {
+                            ps[(dy * 2 + dx) as usize] = slot as i32;
+                        }
+                    }
+                }
+            } else {
+                let bx = page[0] >> (preview_shift - 2);
+                let by = page[1] >> (preview_shift - 2);
+                if let Some(&slot) = stroke.display_preview_slots.get(&[bx, by]) {
+                    ps[0] = slot as i32;
+                }
+            }
+            ps
+        } else {
+            [-1; 4]
+        };
+        let preview_is_max =
+            preview_shift > 0 && stroke.style.rendering.accumulation == BrushAccumulation::Max;
+        let packed_reduce = (region.reduce_shift & 0xf)
+            | ((preview_shift & 0xf) << 4)
+            | (u32::from(preview_is_max) << 8);
+        let slots = stroke.slot_grid(page, use_preview && !has_display_preview);
+        let params = ResolveParams {
+            page_origin_extent: [
+                page[0] * PAGE_SIZE,
+                page[1] * PAGE_SIZE,
+                stroke.extent[0],
+                stroke.extent[1],
+            ],
+            constant_color,
+            grain_tile: stroke.grain_tile,
+            grain_axes: stroke.grain_axes,
+            grain_edge: [
+                stroke.grain_depth,
+                rendering.wet_edge.clamp(0.0, 1.0),
+                rendering.burnt_edge.clamp(0.0, 1.0),
+                rendering.edge_width.clamp(1.0, 16.0),
+            ],
+            grain_tone: [grain_brightness, grain_contrast, 0.0, 0.0],
+            threshold_color_mode: [
+                stroke.style.rendering.alpha_threshold.clamp(0.0, 1.0),
+                cm_code,
+                cm_thresh,
+                stroke.grain_lod,
+            ],
+            flags: [
+                blend_code,
+                mode_flags,
+                if stroke.is_mask { 0 } else { convert_mode },
+                u32::from(region.slot_mask) | (grain_mode << 16),
+            ],
+            native_quant,
+            dirty_origin_size: [
+                region.src_origin[0],
+                region.src_origin[1],
+                region.size[0],
+                region.size[1],
+            ],
+            out_origin_reduce: [
+                region.out_origin[0],
+                region.out_origin[1],
+                packed_reduce,
+                valid_packed,
+            ],
+            slots,
+            preview_slots,
+        };
+
+        Some(StampResolveJob {
+            target,
+            storage,
+            fast,
+            mask_out,
+            half_out,
+            output: output.clone(),
+            dispatch: [region.size[0].div_ceil(8), region.size[1].div_ceil(8)],
+            work_pixels: region.size[0].saturating_mul(region.size[1]),
+            params,
+            base: base.unwrap_or(empty_view).clone(),
+            grain: stroke.grain_view.clone(),
+            pool_buffer,
+            preview_buffer,
+            transfer_buffer: transfer.table.clone(),
+            group1: stroke.selection_bind_group.clone(),
+        })
+    }
+}
+
+fn resolve_grain_source(
+    r: &WgpuRasterizer,
+    style: &DabStyle,
+) -> Result<(wgpu::TextureView, [u32; 2], paper::Grain, f32, u64), GpuRasterError> {
+    let Some(grain) = style.grain.as_ref() else {
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0));
+    };
+    if let Some(asset_id) = &grain.texture {
+        let mask = r.mask(asset_id)?;
+        return Ok((
+            mask.view.clone(),
+            [mask.extent[0], mask.extent[1]],
+            paper::Grain::FLAT,
+            1.0,
+            mask.identity,
+        ));
+    }
+    if let Some(binding) = style.paper.as_ref()
+        && let Ok(tile) = paper::PaperTile::new(&binding.surface)
+    {
+        let id = tile.id(&binding.surface);
+        if let Some(view) = r.papers.view(&id) {
+            let relief = r.papers.relief(&id).unwrap_or(1.0);
+            return Ok((view.clone(), tile.texels(), tile.grain(binding), relief, 0));
+        }
+    }
+    Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0))
+}
+
+pub fn batch_touched_pages(style: &DabStyle, dabs: &[Dab], extent: [u32; 2]) -> BTreeSet<[u32; 2]> {
+    let mut pages = BTreeSet::new();
+    add_dab_pages(&mut pages, style, dabs, extent, 0);
+    pages
+}
+
+fn resolve_tip_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<TipSource, GpuRasterError> {
+    match &style.tip {
+        BrushTip::AnalyticEllipse => Ok(TipSource {
+            view: r.empty_paper_view.clone(),
+            side: 1,
+            identity: 0,
+            is_bitmap: false,
+            l_tip_euc: f32::INFINITY,
+            rim_max: 1.0,
+        }),
+        BrushTip::Mask(id) => {
+            let mask = r.mask(id)?;
+            Ok(TipSource {
+                view: mask.view.clone(),
+                side: mask.extent[0].max(mask.extent[1]).max(1),
+                identity: mask.identity,
+                is_bitmap: true,
+                l_tip_euc: mask.l_tip_euc,
+                rim_max: mask.rim_max,
+            })
+        }
+    }
+}
+
+struct ReducedPromoteMeta {
+    pitch: u32,
+    post_grain_mult: bool,
+    grain_view: wgpu::TextureView,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    grain_params: [f32; 4],
+    invert_grain: bool,
+}
+
+impl WgpuRasterizer {
+    pub(crate) fn stage_stamp_resolve_jobs(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        jobs: &[&StampResolveJob],
+    ) -> Result<Vec<PreparedStampResolve>, GpuRasterError> {
+        self.stamp.resolve_staging.stage(
+            &self.device,
+            &self.pipelines.stamp,
+            &self.brush_sampler,
+            &mut self.uploads,
+            encoder,
+            jobs,
+        )
+    }
+
+    pub(crate) fn has_stamp_overlay(&self, target: SourceTarget) -> bool {
+        self.stamp.has_overlay(target)
+    }
+
+    pub(crate) fn stamp_overlay_touches(&self, target: SourceTarget, page: [u32; 2]) -> bool {
+        self.stamp.overlay_touches(target, page)
+    }
+
+    pub(crate) fn stamp_overlay_signature(&self, target: SourceTarget) -> Option<StampOverlaySignature> {
+        self.stamp.overlay_signature(target)
+    }
+
+    pub(crate) fn stamp_committed_overlay_signature(
+        &self,
+        target: SourceTarget,
+    ) -> Option<StampOverlaySignature> {
+        self.stamp.committed_overlay_signature(target)
+    }
+
+    pub(crate) fn stamp_active_stroke(&self, target: SourceTarget) -> Option<StrokeId> {
+        self.stamp.active_stroke(target)
+    }
+
+    pub(crate) fn stamp_committed_page_generations(
+        &self,
+        target: SourceTarget,
+    ) -> Option<&IdMap<[u32; 2], u64>> {
+        self.stamp.committed_page_generations(target)
+    }
+
+    pub(crate) fn stamp_preview_pages(&self, target: SourceTarget) -> BTreeSet<[u32; 2]> {
+        self.stamp.preview_pages(target)
+    }
+
+    pub(crate) fn stamp_frame_damage_regions(
+        &self,
+        target: SourceTarget,
+    ) -> impl Iterator<Item = PixelRect> + '_ {
+        self.stamp
+            .frame_page_damage(target)
+            .into_iter()
+            .flat_map(|pages| pages.values().copied())
+    }
+
+    pub(crate) fn stamp_frame_slot_mask(&self, target: SourceTarget, page: [u32; 2]) -> Option<u16> {
+        self.stamp.frame_page_slot_mask(target, page)
+    }
+
+    fn dispatch_promote_pairs(
+        &self,
+        encoder: &mut submission::CommandEncoder,
+        src_mode: StorageMode,
+        dst_mode: StorageMode,
+        constant_rgb: [f32; 3],
+        pairs: &[[u32; 2]],
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        let params = PromoteParams {
+            constant_rgb: [constant_rgb[0], constant_rgb[1], constant_rgb[2], 1.0],
+            modes_count: [src_mode.index() as u32, dst_mode.index() as u32, pairs.len() as u32, 0],
+        };
+        let params_buf = init_buf(
+            &self.device,
+            "stamp promote params",
+            std::slice::from_ref(&params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let pairs_buf = init_buf(&self.device, "stamp promote pairs", pairs, wgpu::BufferUsages::STORAGE);
+        let src_buf = self.stamp.pools[src_mode.index()]
+            .as_ref()
+            .expect("source stamp pool exists")
+            .buffer();
+        let dst_buf = self.stamp.pools[dst_mode.index()]
+            .as_ref()
+            .expect("destination stamp pool exists")
+            .buffer();
+        let group = bindings::group(
+            &self.device,
+            "stamp promote",
+            &self.pipelines.stamp.promote_layout,
+            [
+                params_buf.as_entire_binding(),
+                pairs_buf.as_entire_binding(),
+                src_buf.as_entire_binding(),
+                dst_buf.as_entire_binding(),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("stamp promote"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipelines.stamp.promote);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(64, pairs.len() as u32, 1);
+    }
+
+    fn dispatch_promote_reduced(
+        &self,
+        encoder: &mut submission::CommandEncoder,
+        src_mode: StorageMode,
+        dst_mode: StorageMode,
+        constant_rgb: [f32; 3],
+        src_map: &IdMap<[u32; 2], u32>,
+        meta: &ReducedPromoteMeta,
+        out: &[([u32; 2], u32)],
+    ) {
+        if out.is_empty() {
+            return;
+        }
+        let mut slot_entries = Vec::with_capacity(out.len());
+        for &(coord, dst_slot) in out {
+            let mut flat = [-1i32; 12];
+            for dy in 0..3i32 {
+                for dx in 0..3i32 {
+                    let nx = coord[0] as i32 + dx - 1;
+                    let ny = coord[1] as i32 + dy - 1;
+                    if nx >= 0
+                        && ny >= 0
+                        && let Some(&src_slot) = src_map.get(&[nx as u32, ny as u32])
+                    {
+                        flat[(dy * 3 + dx) as usize] = src_slot as i32;
+                    }
+                }
+            }
+            slot_entries.push(PromoteReducedSlot {
+                origin_dst: [coord[0] * SLOT_SIDE, coord[1] * SLOT_SIDE, dst_slot, 0],
+                neighbors: [
+                    [flat[0], flat[1], flat[2], flat[3]],
+                    [flat[4], flat[5], flat[6], flat[7]],
+                    [flat[8], flat[9], flat[10], flat[11]],
+                ],
+            });
+        }
+        let params = PromoteReducedParams {
+            constant_rgb: [constant_rgb[0], constant_rgb[1], constant_rgb[2], 1.0],
+            grain_tile: meta.grain_tile,
+            grain_axes: meta.grain_axes,
+            grain_params: meta.grain_params,
+            modes_count: [
+                u32::from(src_mode == StorageMode::ReducedAnchor4),
+                dst_mode.index() as u32,
+                meta.pitch,
+                slot_entries.len() as u32,
+            ],
+            flags: [u32::from(meta.post_grain_mult), u32::from(meta.invert_grain), 0, 0],
+        };
+        let params_buf = init_buf(
+            &self.device,
+            "stamp promote reduced params",
+            std::slice::from_ref(&params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let slots_buf = init_buf(
+            &self.device,
+            "stamp promote reduced slots",
+            &slot_entries,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let src_buf = self.stamp.pools[src_mode.index()]
+            .as_ref()
+            .expect("source reduced stamp pool exists")
+            .buffer();
+        let dst_buf = self.stamp.pools[dst_mode.index()]
+            .as_ref()
+            .expect("destination stamp pool exists")
+            .buffer();
+        let group = bindings::group(
+            &self.device,
+            "stamp promote reduced",
+            &self.pipelines.stamp.promote_reduced_layout,
+            [
+                params_buf.as_entire_binding(),
+                slots_buf.as_entire_binding(),
+                src_buf.as_entire_binding(),
+                dst_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(&meta.grain_view),
+                wgpu::BindingResource::Sampler(&self.brush_sampler),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("stamp promote reduced"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipelines.stamp.promote_reduced);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(32, slot_entries.len() as u32, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_slot_entries(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        src_mode: StorageMode,
+        dst_mode: StorageMode,
+        constant_rgb: [f32; 3],
+        entries: &[([u32; 2], u32)],
+        reduced_src: Option<(&IdMap<[u32; 2], u32>, &ReducedPromoteMeta)>,
+        retire_old: Option<(StorageMode, Vec<u32>)>,
+    ) -> Result<Vec<([u32; 2], u32)>, GpuRasterError> {
+        let allocated = self.stamp.alloc_real_slots(
+            &self.device,
+            &self.raster_tiers.paint,
+            encoder,
+            dst_mode,
+            entries.len(),
+        )?;
+        let mut pairs = Vec::with_capacity(entries.len());
+        let mut out = Vec::with_capacity(entries.len());
+        for (&(coord, src_slot), dst_slot) in entries.iter().zip(allocated) {
+            pairs.push([src_slot, dst_slot]);
+            out.push((coord, dst_slot));
+        }
+        if !out.is_empty() {
+            if src_mode.is_reduced() {
+                let (src_map, meta) = reduced_src.expect("reduced promotion metadata");
+                self.dispatch_promote_reduced(
+                    encoder,
+                    src_mode,
+                    dst_mode,
+                    constant_rgb,
+                    src_map,
+                    meta,
+                    &out,
+                );
+            } else {
+                self.dispatch_promote_pairs(encoder, src_mode, dst_mode, constant_rgb, &pairs);
+            }
+        }
+        if let Some((mode, slots)) = retire_old
+            && !slots.is_empty()
+            && let Some(pool) = self.stamp.pools[mode.index()].as_mut()
+        {
+            pool.retire_on_submit(encoder.submission(), slots);
+        }
+        Ok(out)
+    }
+
+    fn promote_stamp_storage(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        dst_mode: StorageMode,
+        incoming_touched: &[[u32; 2]],
+    ) -> Result<(), GpuRasterError> {
+        let Some(active) = self.stamp.active.as_ref() else {
+            return Ok(());
+        };
+        let committed_mode = active.storage;
+        if dst_mode.rank() <= committed_mode.rank() {
+            return Ok(());
+        }
+        let constant_rgb = active.constant_rgb;
+        let (grain_brightness, grain_contrast, _, invert_grain) =
+            grain_tone_mode(&active.style, false);
+        let reduced_meta = active.reduced.as_ref().map(|c| ReducedPromoteMeta {
+            pitch: c.pitch,
+            post_grain_mult: c.plan.post_grain_mult,
+            grain_view: active.grain_view.clone(),
+            grain_tile: active.grain_tile,
+            grain_axes: active.grain_axes,
+            grain_params: [active.grain_depth, active.grain_lod, grain_brightness, grain_contrast],
+            invert_grain,
+        });
+        let src_entries: Vec<_> = active.committed_slots.iter().map(|(&c, &s)| (c, s)).collect();
+        let src_map = committed_mode.is_reduced().then(|| active.committed_slots.clone());
+        let extra_needed = incoming_touched
+            .iter()
+            .filter(|c| !active.committed_slots.contains_key(*c))
+            .count();
+        let total_needed = src_entries.len() + extra_needed;
+        self.stamp
+            .prepare_real_pool_growth(&self.device, dst_mode, total_needed);
+        if !StampEngine::pool_mut(&mut self.stamp.pools, &self.device, &self.raster_tiers.paint, dst_mode)
+            .can_allocate(total_needed)
+        {
+            return Err(GpuRasterError::StrokeMemory);
+        }
+        self.stamp.clear_preview();
+        let old_slots: Vec<u32> = src_entries.iter().map(|&(_, s)| s).collect();
+        let moved = self.promote_slot_entries(
+            encoder,
+            committed_mode,
+            dst_mode,
+            constant_rgb,
+            &src_entries,
+            src_map.as_ref().zip(reduced_meta.as_ref()),
+            Some((committed_mode, old_slots)),
+        )?;
+        let generation = self.stamp.bump_generation();
+        if let Some(active) = self.stamp.active.as_mut() {
+            active.committed_slots = moved.into_iter().collect();
+            active.storage = dst_mode;
+            active.reduced = None;
+            active.generation = generation;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_binned_accum(
+        &self,
+        encoder: &mut submission::CommandEncoder,
+        storage: StorageMode,
+        dst_preview: bool,
+        style: &DabStyle,
+        is_mask: bool,
+        extent: [u32; 2],
+        grain_tile: [f32; 4],
+        grain_axes: [f32; 4],
+        grain_depth: f32,
+        grain_lod: f32,
+        grain_view: &wgpu::TextureView,
+        tip_view: &wgpu::TextureView,
+        pitch: u32,
+        binned: &mut binning::BinnedBatch,
+        slot_fresh: &IdMap<[u32; 2], (u32, bool)>,
+    ) {
+        if binned.sub_tiles.is_empty() {
+            return;
+        }
+        binned.jobs.clear();
+        for (slot_coord, origin, range) in &binned.sub_tiles {
+            let &(slot_idx, fresh) = &slot_fresh[slot_coord];
+            let sub_x = origin[0] - slot_coord[0] * SLOT_SIDE;
+            let sub_y = origin[1] - slot_coord[1] * SLOT_SIDE;
+            binned.jobs.push(TileJob {
+                origin_x: origin[0],
+                origin_y: origin[1],
+                slot_idx,
+                sub_origin: (sub_x & 0xffff) | ((sub_y & 0xffff) << 16),
+                dab_start: range.start,
+                dab_count: range.end - range.start,
+                tile_size: binned.tile_size,
+                flags: u32::from(fresh),
+            });
+        }
+        let mut accum_flags = 0u32;
+        if binned.has_grain {
+            accum_flags |= FLAG_HAS_GRAIN;
+        }
+        if style.grain.as_ref().is_some_and(|g| g.invert) {
+            accum_flags |= FLAG_INVERT_GRAIN;
+        }
+        if binned.has_extra {
+            accum_flags |= FLAG_HAS_EXTRA;
+        }
+        if !style.rendering.anti_aliasing {
+            accum_flags |= FLAG_NO_AA;
+        }
+        if binned.moving_grain {
+            accum_flags |= FLAG_MOVING_GRAIN;
+        }
+        let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
+        let blend_code = if needs_per_dab_blend(style, is_mask) {
+            resolve_blend_code(style, self.document_color)
+        } else {
+            0
+        };
+        let uniform = AccumUniform {
+            extent_rule_flags: [
+                extent[0],
+                extent[1],
+                rule_code(style.rendering.accumulation),
+                accum_flags,
+            ],
+            grain_tile,
+            grain_axes,
+            grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
+            blend_params: [blend_code, grain_mode, pitch, 0],
+        };
+        let pool_buf = if dst_preview {
+            self.stamp.preview_pools[storage.index()]
+                .as_ref()
+                .expect("stamp preview pool exists")
+                .buffer()
+        } else {
+            self.stamp.pools[storage.index()]
+                .as_ref()
+                .expect("stamp pool exists")
+                .buffer()
+        };
+        let jobs_buf = init_buf(&self.device, "stamp tile jobs", &binned.jobs, wgpu::BufferUsages::STORAGE);
+        let dabs_buf = init_buf(&self.device, "stamp compact dabs", &binned.dabs, wgpu::BufferUsages::STORAGE);
+        let extras_buf = init_buf(&self.device, "stamp dab extras", &binned.extras, wgpu::BufferUsages::STORAGE);
+        let uniform_buf = init_buf(
+            &self.device,
+            "stamp accum uniform",
+            std::slice::from_ref(&uniform),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let data_group = bindings::group(
+            &self.device,
+            "stamp accum data",
+            &self.pipelines.stamp.accum_data_layout,
+            [
+                pool_buf.as_entire_binding(),
+                jobs_buf.as_entire_binding(),
+                dabs_buf.as_entire_binding(),
+                extras_buf.as_entire_binding(),
+            ],
+        );
+        let tex_group = bindings::group(
+            &self.device,
+            "stamp accum textures",
+            &self.pipelines.stamp.accum_tex_layout,
+            [
+                wgpu::BindingResource::TextureView(tip_view),
+                wgpu::BindingResource::TextureView(grain_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                wgpu::BindingResource::Sampler(&self.brush_sampler),
+                uniform_buf.as_entire_binding(),
+            ],
+        );
+        let use_fast_color = storage == StorageMode::ColorSdr
+            && (blend_code & 0xff) <= 1
+            && (accum_flags & FLAG_MOVING_GRAIN) == 0
+            && ((accum_flags & FLAG_HAS_GRAIN) == 0
+                || (grain_mode == 0 && grain_brightness == 0.0 && grain_contrast == 0.0));
+        let wg_y = match storage {
+            StorageMode::Scalar => (binned.tile_size >> 4).pow(2),
+            StorageMode::ColorSdr | StorageMode::ColorHdr16 | StorageMode::ColorF32 => {
+                (binned.tile_size >> 4) * (binned.tile_size >> 3)
+            }
+            StorageMode::ReducedSingle => ((SLOT_SIDE / pitch) >> 4).pow(2),
+            StorageMode::ReducedAnchor4 => ((SLOT_SIDE / pitch) >> 3).pow(2),
+        };
+        let accum_pipeline = if use_fast_color {
+            &self.pipelines.stamp.accum_color_fast
+        } else {
+            self.pipelines.stamp.accum_pipeline(storage)
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("stamp accum"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(accum_pipeline);
+        pass.set_bind_group(0, &data_group, &[]);
+        pass.set_bind_group(1, &tex_group, &[]);
+        pass.dispatch_workgroups(binned.jobs.len() as u32, wg_y, 1);
+    }
+
+    fn dispatch_slot_ops(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        storage: StorageMode,
+        dst_preview: bool,
+        pairs: &[[u32; 2]],
+    ) {
+        if pairs.is_empty() {
+            return;
+        }
+        let dummy = self.stamp.dummy_copy_src_buf(&self.device);
+        let (src_buf, dst_buf, stride_words) = if dst_preview {
+            let dst_pool = self.stamp.preview_pools[storage.index()]
+                .as_ref()
+                .expect("stamp preview pool exists");
+            let src_buf = self.stamp.pools[storage.index()]
+                .as_ref()
+                .map_or_else(|| dummy.clone(), |p| p.buffer().clone());
+            (src_buf, dst_pool.buffer().clone(), (dst_pool.slot_bytes() / 16) as u32)
+        } else {
+            let dst_pool = self.stamp.pools[storage.index()]
+                .as_ref()
+                .expect("stamp pool exists");
+            (dummy, dst_pool.buffer().clone(), (dst_pool.slot_bytes() / 16) as u32)
+        };
+        let copy_params = CopyParams {
+            stride_words,
+            pair_count: pairs.len() as u32,
+            pad0: 0,
+            pad1: 0,
+        };
+        let params_buf = init_buf(
+            &self.device,
+            "stamp copy params",
+            std::slice::from_ref(&copy_params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let pairs_buf = init_buf(&self.device, "stamp copy pairs", pairs, wgpu::BufferUsages::STORAGE);
+        let group = bindings::group(
+            &self.device,
+            "stamp copy slots",
+            &self.pipelines.stamp.copy_slots_layout,
+            [
+                params_buf.as_entire_binding(),
+                pairs_buf.as_entire_binding(),
+                src_buf.as_entire_binding(),
+                dst_buf.as_entire_binding(),
+            ],
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("stamp copy slots"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipelines.stamp.copy_slots);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(stride_words.div_ceil(64), pairs.len() as u32, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_display_preview_batch(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        batch: &layer_render::DabBatch,
+        slice: &[Dab],
+        display_shift: u32,
+        grain_view: wgpu::TextureView,
+        grain_extent: [u32; 2],
+        paper_grain: paper::Grain,
+        relief: f32,
+        tip: &TipSource,
+    ) -> Result<PixelRect, GpuRasterError> {
+        let space = self.device.working_space();
+        let (extent, is_mask, storage, grain_axes, grain_depth) = {
+            let active = self.stamp.active.as_ref().unwrap();
+            (
+                active.extent,
+                active.is_mask,
+                active.storage,
+                active.grain_axes,
+                active.grain_depth,
+            )
+        };
+        let display_extent = [
+            extent[0].div_ceil(1u32 << display_shift),
+            extent[1].div_ceil(1u32 << display_shift),
+        ];
+        let (display_grain_tile, _, display_grain_lod) = stroke_grain_transform_shifted(
+            &batch.style,
+            paper_grain,
+            grain_extent,
+            Some(batch.stroke_id.0),
+            display_shift,
+        );
+        let mut binned = bin_dabs_shifted(
+            &batch.style,
+            slice,
+            display_extent,
+            tip.side,
+            space,
+            storage,
+            relief,
+            display_grain_tile,
+            grain_axes,
+            None,
+            display_shift,
+        );
+        if binned.sub_tiles.is_empty() {
+            if self.stamp.active.as_ref().is_some_and(|a| {
+                a.committed_slots.is_empty()
+                    && a.preview_slots.is_empty()
+                    && a.display_preview_slots.is_empty()
+            }) {
+                self.stamp.active = None;
+            }
+            return Ok(PixelRect::EMPTY);
+        }
+
+        let missing_coords: Vec<[u32; 2]> = {
+            let active = self.stamp.active.as_ref().unwrap();
+            binned
+                .touched_slots
+                .iter()
+                .copied()
+                .filter(|coord| !active.display_preview_slots.contains_key(coord))
+                .collect()
+        };
+        let Some(allocated_slots) =
+            self.stamp
+                .try_alloc_preview_slots(&self.device, encoder, storage, missing_coords.len())
+        else {
+            if self.stamp.active.as_ref().is_some_and(|a| {
+                a.committed_slots.is_empty()
+                    && a.preview_slots.is_empty()
+                    && a.display_preview_slots.is_empty()
+            }) {
+                self.stamp.active = None;
+            }
+            return Ok(PixelRect::EMPTY);
+        };
+        let active = self.stamp.active.as_mut().unwrap();
+
+        let mut slot_fresh: IdMap<[u32; 2], (u32, bool)> = IdMap::default();
+        for &slot_coord in &binned.touched_slots {
+            if let Some(&existing) = active.display_preview_slots.get(&slot_coord) {
+                slot_fresh.insert(slot_coord, (existing, false));
+            }
+        }
+        let mut clear_pairs: Vec<[u32; 2]> = Vec::with_capacity(missing_coords.len());
+        for (slot_coord, slot) in missing_coords.into_iter().zip(allocated_slots) {
+            clear_pairs.push([u32::MAX, slot]);
+            slot_fresh.insert(slot_coord, (slot, true));
+            active.display_preview_slots.insert(slot_coord, slot);
+        }
+        active.display_preview_shift = display_shift;
+
+        self.dispatch_slot_ops(encoder, storage, true, &clear_pairs);
+        self.dispatch_binned_accum(
+            encoder,
+            storage,
+            true,
+            &batch.style,
+            is_mask,
+            display_extent,
+            display_grain_tile,
+            grain_axes,
+            grain_depth,
+            display_grain_lod,
+            &grain_view,
+            &tip.view,
+            0,
+            &mut binned,
+            &slot_fresh,
+        );
+
+        let analytic = matches!(batch.style.tip, BrushTip::AnalyticEllipse);
+        let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
+        let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
+        let mut damage = PixelRect::EMPTY;
+        for dab in slice {
+            if let Some((min_x, min_y, max_x, max_y)) =
+                binning::dab_pixel_bounds_shifted(dab, analytic, display_extent, display_shift)
+            {
+                let rect = PixelRect::new(
+                    (min_x << display_shift).min(extent[0]),
+                    (min_y << display_shift).min(extent[1]),
+                    (max_x << display_shift).min(extent[0]),
+                    (max_y << display_shift).min(extent[1]),
+                );
+                damage = damage.union(rect);
+                record_rect_pages(&mut batch_page_rects, rect);
+                record_rect_page_slots(&mut batch_page_slots, rect);
+            }
+        }
+        let batch_pages: BTreeSet<[u32; 2]> = batch_page_rects.keys().copied().collect();
+        let generation = self.stamp.bump_generation();
+        let receipt = encoder.submission();
+        if let Some(active) = self.stamp.active.as_mut() {
+            active.generation = generation;
+            active.preview_bounds = active.preview_bounds.union(damage);
+            active.preview_pages.extend(batch_pages.iter().copied());
+            for (&page, &rect) in &batch_page_rects {
+                union_page_rect(&mut active.preview_page_damage, page, rect);
+            }
+            for (&page, &mask) in &batch_page_slots {
+                if mask != 0 {
+                    *active.preview_page_slots.entry(page).or_insert(0) |= mask;
+                }
+            }
+            active.preview_generation = generation;
+            for &page in &batch_pages {
+                active.preview_page_names.insert(page, ContentName::fresh());
+            }
+            active.last_preview_submission = Some(receipt);
+        }
+        self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
+        self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
+        Ok(damage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_stamp_batch(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        batch: &layer_render::DabBatch,
+        dabs: &[Dab],
+        preview: bool,
+        color_mode: LayerColorMode,
+        view: layer_render::ViewState,
+        allow_display_preview: bool,
+    ) -> Result<PixelRect, GpuRasterError> {
+        self.stamp.reconcile_pools();
+        let extent = self.target_extent(batch.target);
+        let is_mask = batch.target.is_coverage();
+        let mask_default = if is_mask {
+            self.layer_masks
+                .definitions
+                .get(&batch.target)
+                .map_or(1.0, |m| m.default_coverage)
+        } else {
+            1.0
+        };
+        let need_new = match &self.stamp.active {
+            Some(active) => active.target != batch.target || active.stroke_id != batch.stroke_id,
+            None => true,
+        };
+        if preview {
+            if let Some(active) = &self.stamp.active {
+                if need_new || active.style.selection != batch.style.selection {
+                    return Ok(PixelRect::EMPTY);
+                }
+            } else if self.stamp.merging.is_some() {
+                return Ok(PixelRect::EMPTY);
+            } else if let Some(geometry) = &batch.style.selection
+                && !(self.selection_clip.matches(extent, geometry)
+                    && self.selection_clip.binding.is_some())
+            {
+                return Ok(PixelRect::EMPTY);
+            }
+        }
+        let selection_bind_group = if preview {
+            if let Some(active) = &self.stamp.active {
+                active.selection_bind_group.clone()
+            } else {
+                self.paint_target_binding(&batch.style).clone()
+            }
+        } else {
+            self.prepare_target_selection(encoder, &batch.style, extent)?;
+            if batch.style.selection.is_some() {
+                self.selection_clip.share_buffer();
+            }
+            self.paint_target_binding(&batch.style).clone()
+        };
+        let space = self.device.working_space();
+        let disk_clip_mask = is_mask && !batch.style.is_stamp();
+        let style: std::borrow::Cow<'_, DabStyle> = if disk_clip_mask {
+            let mut normalized = batch.style.clone();
+            normalized.execution = layer_core::BrushExecution::Dry;
+            normalized.grain = None;
+            normalized.rendering = Default::default();
+            normalized.opacity = 1.0;
+            std::borrow::Cow::Owned(normalized)
+        } else {
+            std::borrow::Cow::Borrowed(&batch.style)
+        };
+        let raw_slice = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
+        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+        let mut active_dabs = binning::filter_active_dabs(&style, raw_slice, extent);
+        if disk_clip_mask && batch.style.opacity != 1.0 {
+            for dab in active_dabs.to_mut() {
+                dab.flow *= batch.style.opacity;
+            }
+        }
+        let slice: &[Dab] = &active_dabs;
+
+        let tip = match resolve_tip_source(self, &style) {
+            Ok(tip) => tip,
+            Err(_) if preview => return Ok(PixelRect::EMPTY),
+            Err(err) => return Err(err),
+        };
+        let (grain_view, grain_extent, paper_grain, relief, grain_identity) =
+            match resolve_grain_source(self, &style) {
+                Ok(grain) => grain,
+                Err(_) if preview => return Ok(PixelRect::EMPTY),
+                Err(err) => return Err(err),
+            };
+
+        let is_float = self.document_color.depth.is_float();
+        if slice.is_empty() {
+            if !need_new
+                && !preview
+                && let Some(active) = self.stamp.active.as_mut()
+            {
+                active.selection_bind_group = selection_bind_group;
+                active.mask_default = mask_default;
+                if !active.storage.is_reduced() {
+                    active.grain_view = grain_view;
+                    active.style = style.into_owned();
+                }
+            }
+            return Ok(PixelRect::EMPTY);
+        }
+        let (grain_tile, grain_axes, grain_lod) = stroke_grain_transform(
+            &style,
+            paper_grain,
+            grain_extent,
+            Some(batch.stroke_id.0),
+        );
+        let grain_depth = style
+            .grain
+            .as_ref()
+            .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+
+        let (planned_storage, mut next_reduced, promote_needed, active_empty) = if need_new {
+            let constant_rgb = first_fed_rgb(&style, slice, space).unwrap_or([0.0; 3]);
+            let initial_reduced = qualify::try_initial_reduced(
+                &style,
+                slice,
+                &tip,
+                grain_identity,
+                extent,
+                space,
+                is_mask,
+                is_float,
+                color_mode,
+                grain_depth,
+                relief,
+                constant_rgb,
+            );
+            match initial_reduced {
+                Some(cert) => (cert.plan.mode, Some(cert), false, false),
+                None => (
+                    classify_storage(&style, slice, is_mask, space, is_float),
+                    None,
+                    false,
+                    false,
+                ),
+            }
+        } else {
+            let active = self.stamp.active.as_ref().unwrap();
+            let active_empty = if preview {
+                active.committed_slots.is_empty()
+                    && active.preview_slots.is_empty()
+                    && active.display_preview_slots.is_empty()
+            } else {
+                active.committed_slots.is_empty()
+            };
+            if active_empty {
+                let first_rgb =
+                    first_fed_rgb(&style, slice, space).unwrap_or(active.constant_rgb);
+                if let Some(cert) = qualify::try_initial_reduced(
+                    &style,
+                    slice,
+                    &tip,
+                    grain_identity,
+                    extent,
+                    space,
+                    is_mask,
+                    is_float,
+                    color_mode,
+                    active.grain_depth,
+                    relief,
+                    first_rgb,
+                ) {
+                    (cert.plan.mode, Some(cert), false, true)
+                } else {
+                    let full = classify_storage(&style, slice, is_mask, space, is_float);
+                    (full, None, false, true)
+                }
+            } else if active.storage.is_reduced() {
+                let checked = active.reduced.as_ref().and_then(|cert| {
+                    qualify::check_batch_cert(
+                        cert.plan,
+                        cert.pitch,
+                        Some(cert),
+                        &style,
+                        slice,
+                        &tip,
+                        grain_identity,
+                        extent,
+                        space,
+                        is_mask,
+                        is_float,
+                        color_mode,
+                        relief,
+                        active.constant_rgb,
+                    )
+                });
+                if let Some(updated) = checked {
+                    (active.storage, Some(updated), false, false)
+                } else {
+                    let full = classify_storage_for(
+                        &style,
+                        slice,
+                        is_mask,
+                        space,
+                        is_float,
+                        Some((active.storage, active.constant_rgb)),
+                    );
+                    (full, None, true, false)
+                }
+            } else {
+                let (target_mode, promote) = self.stamp.required_storage(
+                    batch.target,
+                    batch.stroke_id,
+                    &style,
+                    slice,
+                    is_mask,
+                    space,
+                    is_float,
+                );
+                let planned = if promote { target_mode } else { active.storage };
+                (planned, active.reduced.clone(), promote, false)
+            }
+        };
+
+        if preview {
+            if promote_needed
+                || (!need_new
+                    && !active_empty
+                    && planned_storage != self.stamp.active.as_ref().unwrap().storage)
+                || !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask)
+            {
+                return Ok(PixelRect::EMPTY);
+            }
+        }
+
+        self.stamp.record_frame_checkpoint(encoder.submission(), need_new);
+        if need_new {
+            let constant_rgb = first_fed_rgb(&style, slice, space).unwrap_or([0.0; 3]);
+            let generation = self.stamp.bump_generation();
+            let edge_radius = edge_radius_of(&style);
+            let edge_after_stroke = style.rendering.edge_after_stroke;
+            self.stamp.active = Some(StrokeResources {
+                target: batch.target,
+                stroke_id: batch.stroke_id,
+                generation,
+                extent,
+                is_mask,
+                mask_default,
+                style: style.as_ref().clone(),
+                storage: planned_storage,
+                reduced: next_reduced.take(),
+                constant_rgb,
+                grain_tile,
+                grain_axes,
+                grain_lod,
+                grain_depth,
+                grain_view: grain_view.clone(),
+                selection_bind_group: selection_bind_group.clone(),
+                committed_slots: IdMap::default(),
+                preview_slots: IdMap::default(),
+                display_preview_shift: 0,
+                display_preview_slots: IdMap::default(),
+                committed_pages: BTreeSet::new(),
+                committed_page_generations: IdMap::default(),
+                committed_page_names: IdMap::default(),
+                preview_pages: BTreeSet::new(),
+                preview_page_names: IdMap::default(),
+                preview_page_damage: IdMap::default(),
+                preview_page_slots: IdMap::default(),
+                preview_generation: 0,
+                committed_bounds: PixelRect::EMPTY,
+                preview_bounds: PixelRect::EMPTY,
+                edge_radius,
+                edge_after_stroke,
+                last_submission: None,
+                last_preview_submission: None,
+            });
+        }
+
+        if preview {
+            let disp_shift = choose_preview_display_shift(
+                view,
+                &style,
+                slice,
+                extent,
+                self.stamp.active.as_ref().unwrap(),
+                planned_storage,
+                active_empty,
+                color_mode,
+                self.document_color,
+                allow_display_preview,
+            );
+            if disp_shift > 0 {
+                return self.encode_display_preview_batch(
+                    encoder,
+                    batch,
+                    slice,
+                    disp_shift,
+                    grain_view,
+                    grain_extent,
+                    paper_grain,
+                    relief,
+                    &tip,
+                );
+            }
+            if self.stamp.active.as_ref().unwrap().display_preview_shift > 0 {
+                return Ok(PixelRect::EMPTY);
+            }
+        }
+
+        let (grain_tile, grain_axes) = {
+            let active = self.stamp.active.as_ref().unwrap();
+            (active.grain_tile, active.grain_axes)
+        };
+        let reduced_pitch = planned_storage
+            .is_reduced()
+            .then(|| {
+                next_reduced
+                    .as_ref()
+                    .or_else(|| self.stamp.active.as_ref().and_then(|a| a.reduced.as_ref()))
+                    .map(|c| c.pitch)
+            })
+            .flatten();
+        let mut binned = bin_dabs(
+            &style,
+            slice,
+            extent,
+            tip.side,
+            space,
+            planned_storage,
+            relief,
+            grain_tile,
+            grain_axes,
+            reduced_pitch,
+        );
+        if binned.sub_tiles.is_empty() {
+            if need_new {
+                self.stamp.active = None;
+            } else if !preview
+                && let Some(active) = self.stamp.active.as_mut()
+            {
+                active.selection_bind_group = selection_bind_group;
+                active.mask_default = mask_default;
+                if !active.storage.is_reduced() {
+                    active.grain_view = grain_view;
+                    active.style = style.into_owned();
+                }
+            }
+            return Ok(PixelRect::EMPTY);
+        }
+
+        if !need_new && !preview {
+            if active_empty {
+                self.stamp.clear_preview();
+                let active = self.stamp.active.as_mut().unwrap();
+                active.storage = planned_storage;
+                active.reduced = next_reduced.take();
+                if let Some(rgb) = first_fed_rgb(&style, slice, space) {
+                    active.constant_rgb = rgb;
+                }
+            } else if promote_needed {
+                self.promote_stamp_storage(encoder, planned_storage, &binned.touched_slots)?;
+            } else {
+                self.stamp.active.as_mut().unwrap().reduced = next_reduced.take();
+            }
+            if let Some(active) = self.stamp.active.as_mut() {
+                active.selection_bind_group = selection_bind_group;
+                active.mask_default = mask_default;
+                if !active.storage.is_reduced() {
+                    active.grain_view = grain_view.clone();
+                    active.style = style.as_ref().clone();
+                }
+            }
+        }
+
+        let storage = self.stamp.active.as_ref().unwrap().storage;
+        let mut damage = PixelRect::EMPTY;
+        let missing_coords: Vec<[u32; 2]> = {
+            let active = self.stamp.active.as_ref().unwrap();
+            binned
+                .touched_slots
+                .iter()
+                .copied()
+                .filter(|coord| {
+                    if preview {
+                        !active.preview_slots.contains_key(coord)
+                    } else {
+                        !active.committed_slots.contains_key(coord)
+                    }
+                })
+                .collect()
+        };
+        let allocated_slots = if preview {
+            let Some(slots) = self.stamp.try_alloc_preview_slots(
+                &self.device,
+                encoder,
+                storage,
+                missing_coords.len(),
+            ) else {
+                if need_new {
+                    self.stamp.active = None;
+                }
+                return Ok(PixelRect::EMPTY);
+            };
+            slots
+        } else {
+            self.stamp.alloc_real_slots(
+                &self.device,
+                &self.raster_tiers.paint,
+                encoder,
+                storage,
+                missing_coords.len(),
+            )?
+        };
+        let active = self.stamp.active.as_mut().unwrap();
+
+        let mut slot_fresh: IdMap<[u32; 2], (u32, bool)> = IdMap::default();
+        let mut copy_pairs: Vec<[u32; 2]> = Vec::new();
+        for &slot_coord in &binned.touched_slots {
+            if preview {
+                if let Some(&existing) = active.preview_slots.get(&slot_coord) {
+                    slot_fresh.insert(slot_coord, (existing, false));
+                }
+            } else if let Some(&existing) = active.committed_slots.get(&slot_coord) {
+                slot_fresh.insert(slot_coord, (existing, false));
+            }
+        }
+        for (slot_coord, slot) in missing_coords.into_iter().zip(allocated_slots) {
+            let fresh = if preview {
+                if let Some(&committed) = active.committed_slots.get(&slot_coord) {
+                    copy_pairs.push([committed, slot]);
+                    false
+                } else {
+                    copy_pairs.push([u32::MAX, slot]);
+                    true
+                }
+            } else {
+                copy_pairs.push([u32::MAX, slot]);
+                true
+            };
+            slot_fresh.insert(slot_coord, (slot, fresh));
+            if preview {
+                active.preview_slots.insert(slot_coord, slot);
+            } else {
+                active.committed_slots.insert(slot_coord, slot);
+            }
+        }
+        let pitch = if storage.is_reduced() {
+            active.reduced.as_ref().map_or(2, |c| c.pitch)
+        } else {
+            0
+        };
+        let halo = active.edge_radius.max(pitch);
+        let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
+        let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
+        for dab in slice {
+            if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
+                let rect = PixelRect::new(min_x, min_y, max_x, max_y);
+                let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
+                record_rect_pages(&mut batch_page_rects, expanded);
+                record_rect_page_slots(&mut batch_page_slots, expanded);
+            }
+        }
+        let mut batch_pages: BTreeSet<[u32; 2]> = batch_page_rects.keys().copied().collect();
+        for &slot_coord in &binned.touched_slots {
+            insert_slot_pages(&mut batch_pages, slot_coord, halo, extent);
+        }
+        if preview {
+            active.preview_pages.extend(batch_pages.iter().copied());
+            for (&page, &rect) in &batch_page_rects {
+                union_page_rect(&mut active.preview_page_damage, page, rect);
+            }
+            for (&page, &mask) in &batch_page_slots {
+                if mask != 0 {
+                    *active.preview_page_slots.entry(page).or_insert(0) |= mask;
+                }
+            }
+        } else {
+            active.committed_pages.extend(batch_pages.iter().copied());
+        }
+
+        for (_, origin, _) in &binned.sub_tiles {
+            let tile_rect = PixelRect::new(
+                origin[0],
+                origin[1],
+                (origin[0] + binned.tile_size).min(extent[0]),
+                (origin[1] + binned.tile_size).min(extent[1]),
+            );
+            damage = damage.union(tile_rect);
+        }
+
+        if preview {
+            active.preview_bounds = active.preview_bounds.union(damage);
+        } else {
+            active.committed_bounds = active.committed_bounds.union(damage);
+        }
+        let dirty = if halo > 0 {
+            damage.expand(halo, extent)
+        } else {
+            damage
+        };
+        let (active_grain_tile, active_grain_axes, active_grain_depth, active_grain_lod, active_is_mask) = (
+            active.grain_tile,
+            active.grain_axes,
+            active.grain_depth,
+            active.grain_lod,
+            active.is_mask,
+        );
+
+        self.dispatch_slot_ops(encoder, storage, preview, &copy_pairs);
+        self.dispatch_binned_accum(
+            encoder,
+            storage,
+            preview,
+            &style,
+            active_is_mask,
+            extent,
+            active_grain_tile,
+            active_grain_axes,
+            active_grain_depth,
+            active_grain_lod,
+            &grain_view,
+            &tip.view,
+            pitch,
+            &mut binned,
+            &slot_fresh,
+        );
+
+        let generation = self.stamp.bump_generation();
+        let receipt = encoder.submission();
+        if let Some(active) = self.stamp.active.as_mut() {
+            active.generation = generation;
+            if preview {
+                active.preview_generation = generation;
+                for &page in &batch_pages {
+                    active.preview_page_names.insert(page, ContentName::fresh());
+                }
+                active.last_preview_submission = Some(receipt);
+            } else {
+                for &page in &batch_pages {
+                    active.committed_page_generations.insert(page, generation);
+                    active.committed_page_names.insert(page, ContentName::fresh());
+                }
+                active.last_submission = Some(receipt);
+            }
+        }
+        self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
+        self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
+        Ok(dirty)
+    }
+
+    fn restore_empty_pages(&mut self, target: SourceTarget, pages: impl IntoIterator<Item = crate::LayerPage>) {
+        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target) {
+            layer.pages.extend(pages);
+        }
+    }
+
+    fn encode_stamp_resolve_pass(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        label: &str,
+        jobs: &[StampResolveJob],
+    ) -> Result<(), GpuRasterError> {
+        let job_refs: Vec<&StampResolveJob> = jobs.iter().collect();
+        let staged = self.stage_stamp_resolve_jobs(encoder, &job_refs)?;
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
+        });
+        for (job, prepared) in jobs.iter().zip(&staged) {
+            job.encode(&mut pass, &self.pipelines.stamp, prepared);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_stamp_frame(&mut self) {
+        if let Some(mut mcp) = self.stamp.merge_checkpoint.take() {
+            if mcp.submission.discarded() {
+                if let Some(committed) = mcp.committed.take() {
+                    if committed.replaced_predecessor {
+                        self.stamp.predecessor = committed.prev_predecessor;
+                    }
+                    for (target, c, prev_secondary) in committed.flipped_paint {
+                        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
+                            && let Some(page) = layer.pages.iter_mut().find(|p| p.coordinate == c)
+                        {
+                            page.active_secondary = prev_secondary;
+                        }
+                    }
+                    let mut restored_empty = Vec::with_capacity(committed.inserted_paint.len());
+                    for (target, c, prev) in committed.inserted_paint {
+                        if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target)
+                            && let Some(idx) = layer.pages.iter().position(|p| p.coordinate == c)
+                        {
+                            let removed = match prev {
+                                Some(old) => std::mem::replace(&mut layer.pages[idx], old),
+                                None => layer.pages.swap_remove(idx),
+                            };
+                            restored_empty.push((target, c, removed));
+                        }
+                    }
+                    for (target, c, old_mask) in committed.replaced_masks {
+                        match old_mask {
+                            Some(mask) => {
+                                self.layer_masks.pages.insert((target, c), mask);
+                            }
+                            None => {
+                                self.layer_masks.pages.remove(&(target, c));
+                            }
+                        }
+                    }
+                    if mcp.started_this_frame {
+                        for (target, _, page) in restored_empty {
+                            if let Some(layer) = self.paint_layers.iter_mut().find(|l| l.id == target) {
+                                layer.pages.push(page);
+                            }
+                        }
+                        let mut stroke = committed.stroke;
+                        stroke.last_submission = mcp.prev_last_submission;
+                        if let Some((prev_gen, prev_gens, prev_names)) = mcp.prev_edge_state {
+                            stroke.generation = prev_gen;
+                            stroke.committed_page_generations = prev_gens;
+                            stroke.committed_page_names = prev_names;
+                        }
+                        self.stamp.active = Some(stroke);
+                    } else {
+                        let pages = committed.stroke.committed_pages.iter().copied().collect();
+                        let color_mode = self
+                            .settling
+                            .as_ref()
+                            .map(|s| s.frame.scene.view().color_mode(committed.stroke.target))
+                            .unwrap_or(LayerColorMode::FullColor);
+                        let mut stroke = committed.stroke;
+                        stroke.last_submission = mcp.prev_last_submission;
+                        let mut empty_targets = IdMap::default();
+                        for (_, c, page) in restored_empty {
+                            empty_targets.insert(c, page);
+                        }
+                        self.stamp.merging = Some(MergingStampStroke {
+                            stroke,
+                            pages,
+                            next_page: 0,
+                            color_mode,
+                            empty_targets,
+                            staged_paint: Vec::new(),
+                            staged_new_paint: Vec::new(),
+                            staged_masks: Vec::new(),
+                        });
+                    }
+                } else if mcp.started_this_frame {
+                    if let Some(mut merging) = self.stamp.merging.take() {
+                        let target = merging.stroke.target;
+                        for (c, page, _) in merging.staged_new_paint.drain(..) {
+                            merging.empty_targets.insert(c, page);
+                        }
+                        merging.stroke.last_submission = mcp.prev_last_submission;
+                        if self.settling.is_some() {
+                            self.stamp.active = Some(merging.stroke);
+                            self.stamp.reconcile_pools();
+                            if let Some(stroke) = self.stamp.active.take() {
+                                let pages: Vec<[u32; 2]> = stroke.committed_pages.iter().copied().collect();
+                                if pages.is_empty() {
+                                    self.restore_empty_pages(target, merging.empty_targets.into_values());
+                                    self.stamp.retire_stroke(stroke, None);
+                                } else {
+                                    let page_set: BTreeSet<[u32; 2]> = pages.iter().copied().collect();
+                                    let mut kept_empty = IdMap::default();
+                                    let mut extra = Vec::new();
+                                    for (c, page) in merging.empty_targets {
+                                        if page_set.contains(&c) {
+                                            kept_empty.insert(c, page);
+                                        } else {
+                                            extra.push(page);
+                                        }
+                                    }
+                                    self.restore_empty_pages(target, extra);
+                                    self.stamp.merging = Some(MergingStampStroke {
+                                        stroke,
+                                        pages,
+                                        next_page: 0,
+                                        color_mode: merging.color_mode,
+                                        empty_targets: kept_empty,
+                                        staged_paint: Vec::new(),
+                                        staged_new_paint: Vec::new(),
+                                        staged_masks: Vec::new(),
+                                    });
+                                }
+                            } else {
+                                self.restore_empty_pages(target, merging.empty_targets.into_values());
+                            }
+                            return;
+                        }
+                        self.restore_empty_pages(target, merging.empty_targets.into_values());
+                        if let Some((prev_gen, prev_gens, prev_names)) = mcp.prev_edge_state {
+                            merging.stroke.generation = prev_gen;
+                            merging.stroke.committed_page_generations = prev_gens;
+                            merging.stroke.committed_page_names = prev_names;
+                        }
+                        self.stamp.active = Some(merging.stroke);
+                    }
+                } else if let Some(merging) = self.stamp.merging.as_mut() {
+                    merging.next_page = mcp.prev_next_page;
+                    merging.staged_paint.truncate(mcp.prev_paint_len);
+                    for (c, page, _) in merging.staged_new_paint.drain(mcp.prev_new_paint_len..) {
+                        merging.empty_targets.insert(c, page);
+                    }
+                    merging.staged_masks.truncate(mcp.prev_masks_len);
+                    merging.stroke.last_submission = mcp.prev_last_submission;
+                }
+            } else if mcp.submission.submitted() {
+                if let Some(committed) = mcp.committed.take() {
+                    self.stamp
+                        .retire_stroke(committed.stroke, Some(mcp.submission));
+                }
+            } else {
+                self.stamp.merge_checkpoint = Some(mcp);
+            }
+        }
+        self.stamp.reconcile_pools();
+    }
+
+    pub(crate) fn begin_stamp_merge(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        scene: layer_core::authored::SceneView<'_>,
+        target: SourceTarget,
+        stroke_id: StrokeId,
+        cooperative: bool,
+    ) -> Result<PixelRect, GpuRasterError> {
+        self.reconcile_stamp_frame();
+        self.stamp.clear_preview();
+        self.stamp.record_frame_checkpoint(encoder.submission(), false);
+        let Some(mut stroke) = self.stamp.active.take() else {
+            return Ok(PixelRect::EMPTY);
+        };
+        if stroke.target != target || stroke.stroke_id != stroke_id {
+            self.stamp.retire_stroke(stroke, None);
+            return Ok(PixelRect::EMPTY);
+        }
+        let bounds = stroke.total_bounds();
+        let pages: Vec<[u32; 2]> = stroke.committed_pages.iter().copied().collect();
+        if bounds.is_empty() || pages.is_empty() {
+            self.stamp.retire_stroke(stroke, None);
+            return Ok(PixelRect::EMPTY);
+        }
+        let edges_applied_now = stroke.edge_after_stroke && stroke.edge_radius > 0;
+        let prev_last_submission = stroke.last_submission.clone();
+        let prev_edge_state = if edges_applied_now {
+            let saved = (
+                stroke.generation,
+                stroke.committed_page_generations.clone(),
+                stroke.committed_page_names.clone(),
+            );
+            let mut edge_pages = IdMap::default();
+            let mut edge_slots = IdMap::default();
+            for &p in &pages {
+                union_page_rect(&mut edge_pages, p, page_rect(p).intersect(PixelRect::full(stroke.extent)));
+                edge_slots.insert(p, 0xffff);
+            }
+            self.stamp.note_frame_page_damage(target, &edge_pages);
+            self.stamp.note_frame_page_slots(target, &edge_slots);
+            let generation = self.stamp.bump_generation();
+            stroke.generation = generation;
+            for &p in &pages {
+                stroke.committed_page_generations.insert(p, generation);
+                stroke.committed_page_names.insert(p, ContentName::fresh());
+            }
+            Some(saved)
+        } else {
+            None
+        };
+        let color_mode = scene.color_mode(target);
+        let mut empty_targets = IdMap::default();
+        if !stroke.is_mask
+            && let Some(layer_idx) = self.paint_layers.iter().position(|l| l.id == target)
+        {
+            for &c in &pages {
+                let is_empty = self
+                    .raster_intent(target, layer_core::raster::RasterPlane::Color, c)
+                    .ok()
+                    .filter(|intent| {
+                        self.empty_page(target, layer_core::raster::RasterPlane::Color, c, intent.version())
+                    });
+                let Some(intent) = is_empty else {
+                    continue;
+                };
+                if let Some(page_idx) = self.paint_layers[layer_idx]
+                    .pages
+                    .iter()
+                    .position(|p| {
+                        p.coordinate == c
+                            && p.secondary.is_none()
+                            && !p.active_secondary
+                            && p.primary.read(intent.version(), None).is_some()
+                            && !self
+                                .stamp
+                                .predecessor_holds_texture(target, c, p.primary.value_texture())
+                    })
+                {
+                    let page = self.paint_layers[layer_idx].pages.swap_remove(page_idx);
+                    empty_targets.insert(c, page);
+                }
+            }
+        }
+        self.stamp.merge_urgent = false;
+        self.stamp.merging = Some(MergingStampStroke {
+            stroke,
+            pages,
+            next_page: 0,
+            color_mode,
+            empty_targets,
+            staged_paint: Vec::new(),
+            staged_new_paint: Vec::new(),
+            staged_masks: Vec::new(),
+        });
+        self.stamp.merge_checkpoint = Some(MergeCheckpoint {
+            submission: encoder.submission(),
+            started_this_frame: true,
+            prev_next_page: 0,
+            prev_paint_len: 0,
+            prev_new_paint_len: 0,
+            prev_masks_len: 0,
+            prev_last_submission,
+            prev_edge_state,
+            committed: None,
+        });
+
+        let result = if cooperative {
+            self.step_stamp_merge(encoder).map(|_| ())
+        } else {
+            let mut r = Ok(());
+            while self.stamp.merge_pending() {
+                if let Err(err) = self.step_stamp_merge(encoder) {
+                    r = Err(err);
+                    break;
+                }
+            }
+            r
+        };
+        if let Err(err) = result {
+            self.stamp.cancel_merge();
+            return Err(err);
+        }
+        Ok(if edges_applied_now || !cooperative {
+            bounds
+        } else {
+            PixelRect::EMPTY
+        })
+    }
+
+    pub(crate) fn step_stamp_merge(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+    ) -> Result<bool, GpuRasterError> {
+        self.step_stamp_merge_pages(encoder, MERGE_CHUNK_PAGES)
+    }
+
+    pub(crate) fn step_stamp_merge_pages(
+        &mut self,
+        encoder: &mut submission::CommandEncoder,
+        max_pages: usize,
+    ) -> Result<bool, GpuRasterError> {
+        let Some(merging) = self.stamp.merging.as_ref() else {
+            return Ok(false);
+        };
+        if self.stamp.merge_checkpoint.is_none() {
+            self.stamp.merge_checkpoint = Some(MergeCheckpoint {
+                submission: encoder.submission(),
+                started_this_frame: false,
+                prev_next_page: merging.next_page,
+                prev_paint_len: merging.staged_paint.len(),
+                prev_new_paint_len: merging.staged_new_paint.len(),
+                prev_masks_len: merging.staged_masks.len(),
+                prev_last_submission: merging.stroke.last_submission.clone(),
+                prev_edge_state: None,
+                committed: None,
+            });
+        }
+        let merging = self.stamp.merging.as_ref().unwrap();
+        let target = merging.stroke.target;
+        let is_mask = merging.stroke.is_mask;
+        let color_mode = merging.color_mode;
+        let chunk: Vec<([u32; 2], ContentName)> = merging.pages[merging.next_page..]
+            .iter()
+            .copied()
+            .take(max_pages)
+            .map(|c| {
+                let name = merging
+                    .stroke
+                    .committed_page_names
+                    .get(&c)
+                    .copied()
+                    .unwrap_or_else(ContentName::fresh);
+                (c, name)
+            })
+            .collect();
+        if chunk.is_empty() {
+            if merging.next_page >= merging.pages.len() {
+                let done = self.stamp.merging.take().unwrap();
+                self.commit_stamp_merge(done, encoder.submission())?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let transfer = self
+            .source_tiles
+            .borrow_mut()
+            .prepare_transfer(&self.device, self.document_color.space)?;
+        let receipt = encoder.submission();
+        let mut jobs = Vec::with_capacity(chunk.len());
+        let mut chunk_paint = Vec::new();
+        let mut chunk_new_paint = Vec::new();
+        let mut chunk_masks = Vec::new();
+
+        if is_mask {
+            for &(c, name) in &chunk {
+                let intent =
+                    self.raster_intent(target, layer_core::raster::RasterPlane::Mask, c)?;
+                let mut dst = MaskPage::new(&self.device, &self.raster_tiers.paint);
+                let (base_view, write) = if let Some(existing) = self.layer_masks.pages.get(&(target, c)) {
+                    let read = existing.read(intent.version(), Some(&receipt))?;
+                    let view = read.value().view.clone();
+                    let input = read.input();
+                    let w = dst
+                        .pixels_mut()
+                        .overwrite_from(&intent, &input, &receipt)
+                        .ok_or(GpuRasterError::Invariant("stamp mask merge target not writable"))?;
+                    (Some(view), w)
+                } else {
+                    let w = dst
+                        .pixels_mut()
+                        .initialize_for(&intent, &receipt)
+                        .ok_or(GpuRasterError::Invariant("stamp mask merge target not writable"))?;
+                    (None, w)
+                };
+                let out_view = write.value().view.clone();
+                let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
+                let job = self
+                    .stamp
+                    .prepare_resolve_job_for_stroke(
+                        merge_stroke,
+                        false,
+                        &self.empty_view,
+                        &transfer,
+                        self.native_edit.is_some(),
+                        self.document_color,
+                        color_mode,
+                        c,
+                        base_view.as_ref(),
+                        &out_view,
+                        0,
+                        true,
+                        ResolveRegion::full_page(),
+                    )
+                    .ok_or(GpuRasterError::Invariant("stamp mask merge job missing"))?;
+                let encoding = write.encoded(name);
+                jobs.push(job);
+                chunk_masks.push((c, dst, encoding));
+            }
+        } else {
+            let layer_idx = self
+                .paint_layers
+                .iter()
+                .position(|l| l.id == target)
+                .ok_or(GpuRasterError::MissingPaintLayer(target))?;
+            for &(c, name) in &chunk {
+                let intent =
+                    self.raster_intent(target, layer_core::raster::RasterPlane::Color, c)?;
+                if let Some(mut page) = self.stamp.merging.as_mut().unwrap().empty_targets.remove(&c) {
+                    let write = page
+                        .primary
+                        .overwrite_for(&intent, &receipt)
+                        .ok_or(GpuRasterError::Invariant("stamp merge empty paint target not writable"))?;
+                    let out_view = write.value().view.clone();
+                    let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
+                    let job = self
+                        .stamp
+                        .prepare_resolve_job_for_stroke(
+                            merge_stroke,
+                            false,
+                            &self.empty_view,
+                            &transfer,
+                            self.native_edit.is_some(),
+                            self.document_color,
+                            color_mode,
+                            c,
+                            None,
+                            &out_view,
+                            0,
+                            false,
+                            ResolveRegion::full_page(),
+                        )
+                        .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
+                    let encoding = write.encoded(name);
+                    jobs.push(job);
+                    chunk_new_paint.push((c, page, encoding));
+                    continue;
+                }
+                let Some(page_idx) = self.paint_layers[layer_idx]
+                    .pages
+                    .iter()
+                    .position(|p| p.coordinate == c)
+                else {
+                    return Err(GpuRasterError::Invariant("stamp merge paint page missing"));
+                };
+                let secondary = !self.paint_layers[layer_idx].pages[page_idx].active_secondary;
+                let needs_fresh_target = if secondary {
+                    self.paint_layers[layer_idx].pages[page_idx]
+                        .secondary
+                        .as_ref()
+                        .is_none_or(|s| {
+                            self.stamp
+                                .predecessor_holds_texture(target, c, s.value_texture())
+                        })
+                } else {
+                    self.stamp.predecessor_holds_texture(
+                        target,
+                        c,
+                        self.paint_layers[layer_idx].pages[page_idx]
+                            .primary
+                            .value_texture(),
+                    )
+                };
+                if needs_fresh_target {
+                    let surface =
+                        self.create_page_surface(&self.raster_tiers.paint, "stamp merge companion");
+                    let fresh = resident::Resident::unwritten(surface);
+                    if secondary {
+                        self.paint_layers[layer_idx].pages[page_idx].secondary = Some(fresh);
+                    } else {
+                        self.paint_layers[layer_idx].pages[page_idx].primary = fresh;
+                    }
+                }
+                let base_read = self.read_color_page(
+                    target,
+                    &self.paint_layers[layer_idx].pages[page_idx],
+                    false,
+                    Some(&receipt),
+                )?;
+                let base_view = base_read.value().view.clone();
+                let complete = base_read.complete();
+                let painted = &mut self.paint_layers[layer_idx].pages[page_idx];
+                let write = painted
+                    .write(secondary, &intent, &receipt)
+                    .ok_or(GpuRasterError::Invariant("stamp merge paint target not writable"))?
+                    .completed(complete);
+                let out_view = write.value().view.clone();
+                let merge_stroke = &self.stamp.merging.as_ref().unwrap().stroke;
+                let job = self
+                    .stamp
+                    .prepare_resolve_job_for_stroke(
+                        merge_stroke,
+                        false,
+                        &self.empty_view,
+                        &transfer,
+                        self.native_edit.is_some(),
+                        self.document_color,
+                        color_mode,
+                        c,
+                        Some(&base_view),
+                        &out_view,
+                        0,
+                        false,
+                        ResolveRegion::full_page(),
+                    )
+                    .ok_or(GpuRasterError::Invariant("stamp merge paint job missing"))?;
+                let encoding = write.encoded(name);
+                jobs.push(job);
+                chunk_paint.push((c, secondary, encoding));
+            }
+        }
+
+        self.encode_stamp_resolve_pass(encoder, "stamp merge chunk", &jobs)?;
+
+        let actual = encoder.submission();
+        let finished = {
+            let merging = self.stamp.merging.as_mut().unwrap();
+            for (c, secondary, encoding) in chunk_paint {
+                merging.staged_paint.push((c, secondary, encoding.publish(&actual)));
+            }
+            for (c, page, encoding) in chunk_new_paint {
+                merging.staged_new_paint.push((c, page, encoding.publish(&actual)));
+            }
+            for (c, dst, encoding) in chunk_masks {
+                merging.staged_masks.push((c, dst, encoding.publish(&actual)));
+            }
+            merging.stroke.last_submission = Some(actual.clone());
+            merging.next_page += chunk.len();
+            merging.next_page >= merging.pages.len()
+        };
+
+        if finished {
+            let done = self.stamp.merging.take().unwrap();
+            self.commit_stamp_merge(done, actual)?;
+        }
+        Ok(true)
+    }
+
+    fn commit_stamp_merge(
+        &mut self,
+        done: MergingStampStroke,
+        submission: submission::Submission,
+    ) -> Result<(), GpuRasterError> {
+        let target = done.stroke.target;
+        let is_mask = done.stroke.is_mask;
+        let staged_paint = done.staged_paint;
+        let staged_new_paint = done.staged_new_paint;
+        let staged_masks = done.staged_masks;
+        let stroke = done.stroke;
+        let predecessor_snapshot = self
+            .raster
+            .as_ref()
+            .and_then(|r| r.targets.get(&target))
+            .map(|current| {
+                (
+                    current.revision.clone(),
+                    current.contents.versions(),
+                    current.contents.data().clone(),
+                )
+            });
+        let mut pred_color_pages: IdMap<[u32; 2], Option<resident::Resident<crate::source_access::RawTile>>> =
+            IdMap::default();
+        let mut pred_mask_pages: IdMap<[u32; 2], Option<MaskPage>> = IdMap::default();
+        let mut flipped_paint = Vec::new();
+        let mut inserted_paint = Vec::new();
+        let mut replaced_masks = Vec::new();
+        let result = (|| -> Result<(), GpuRasterError> {
+            if is_mask {
+                for (_, _, written) in &staged_masks {
+                    if !self.can_record_raster_write(target, written) {
+                        return Err(GpuRasterError::Invariant(
+                            "authored publication does not match its target",
+                        ));
+                    }
+                }
+                for (c, dst, written) in staged_masks {
+                    let old = self.layer_masks.pages.insert((target, c), dst);
+                    pred_mask_pages.insert(c, old.clone());
+                    replaced_masks.push((target, c, old));
+                    self.layer_masks.previews.remove(&(target, c));
+                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
+                }
+            } else {
+                let layer_idx = self
+                    .paint_layers
+                    .iter()
+                    .position(|l| l.id == target)
+                    .ok_or(GpuRasterError::MissingPaintLayer(target))?;
+                for (c, _, written) in &staged_paint {
+                    if !self.paint_layers[layer_idx]
+                        .pages
+                        .iter()
+                        .any(|p| p.coordinate == *c)
+                        || !self.can_record_raster_write(target, written)
+                    {
+                        return Err(GpuRasterError::Invariant(
+                            "authored publication does not match its target",
+                        ));
+                    }
+                }
+                for (_, _, written) in &staged_new_paint {
+                    if !self.can_record_raster_write(target, written) {
+                        return Err(GpuRasterError::Invariant(
+                            "authored publication does not match its target",
+                        ));
+                    }
+                }
+                for (c, secondary, written) in staged_paint {
+                    let page = self.paint_layers[layer_idx]
+                        .pages
+                        .iter_mut()
+                        .find(|p| p.coordinate == c)
+                        .unwrap();
+                    pred_color_pages.insert(c, Some(page.active().texture_reference()));
+                    let prev = page.active_secondary;
+                    page.active_secondary = secondary;
+                    flipped_paint.push((target, c, prev));
+                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
+                }
+                for (c, page, written) in staged_new_paint {
+                    let prev = if let Some(idx) = self.paint_layers[layer_idx]
+                        .pages
+                        .iter()
+                        .position(|p| p.coordinate == c)
+                    {
+                        pred_color_pages.insert(
+                            c,
+                            Some(self.paint_layers[layer_idx].pages[idx].active().texture_reference()),
+                        );
+                        Some(std::mem::replace(&mut self.paint_layers[layer_idx].pages[idx], page))
+                    } else {
+                        pred_color_pages.insert(c, None);
+                        self.paint_layers[layer_idx].pages.push(page);
+                        None
+                    };
+                    inserted_paint.push((target, c, prev));
+                    self.record_raster_write(target, written.with_submission(submission.clone()))?;
+                }
+            }
+            Ok(())
+        })();
+        let (replaced_predecessor, prev_predecessor) = if result.is_ok()
+            && let Some((predecessor_rev, versions, data)) = predecessor_snapshot
+        {
+            let prev = self.stamp.predecessor.replace(PredecessorPages {
+                target,
+                stroke_id: Some(stroke.stroke_id),
+                predecessor_rev,
+                publication_rev: None,
+                adopted: false,
+                bounds: stroke.total_bounds(),
+                versions,
+                data,
+                color_pages: pred_color_pages,
+                mask_pages: pred_mask_pages,
+            });
+            (true, prev)
+        } else {
+            (false, None)
+        };
+        if result.is_ok()
+            && !submission.submitted()
+            && !submission.discarded()
+            && let Some(mcp) = self.stamp.merge_checkpoint.as_mut()
+        {
+            mcp.committed = Some(CommittedMergeRollback {
+                stroke,
+                flipped_paint,
+                inserted_paint,
+                replaced_masks,
+                prev_predecessor,
+                replaced_predecessor,
+            });
+            return Ok(());
+        }
+        self.stamp.merge_checkpoint = None;
+        self.stamp.retire_stroke(stroke, Some(submission));
+        result
+    }
+
+    pub(crate) fn request_stamp_preview(
+        &mut self,
+        id: u64,
+        request: &BrushStampRequest,
+    ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
+        let pipeline = self.pipelines.stamp.preview.clone();
+        if !self.background_pipeline_ready(&pipeline) || !self.paper_ready(&request.style, crate::startup::OTHER)? {
+            return Ok(None);
+        }
+        let [width, height] = request.size;
+        let tip = resolve_tip_source(self, &request.style)?;
+        let tip_view = tip.view;
+        let tip_side = tip.side;
+        let (grain_view, grain_extent, paper_grain, relief, _) =
+            resolve_grain_source(self, &request.style)?;
+        let (grain_tile, grain_axes, _) =
+            stroke_grain_transform(&request.style, paper_grain, grain_extent, None);
+        let doc_step_x = (request.bounds.max.x - request.bounds.min.x).abs() / width.max(1) as f32;
+        let doc_step_y = (request.bounds.max.y - request.bounds.min.y).abs() / height.max(1) as f32;
+        let preview_rate_x = ((grain_axes[0] * doc_step_x).hypot(grain_axes[2] * doc_step_y)
+            / grain_tile[0].max(1e-4))
+            * grain_extent[0].max(1) as f32;
+        let preview_rate_y = ((grain_axes[1] * doc_step_x).hypot(grain_axes[3] * doc_step_y)
+            / grain_tile[1].max(1e-4))
+            * grain_extent[1].max(1) as f32;
+        let grain_lod = preview_rate_x.max(preview_rate_y).max(1.0).log2().max(0.0);
+        let grain_depth = request
+            .style
+            .grain
+            .as_ref()
+            .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+        let analytic = matches!(request.style.tip, BrushTip::AnalyticEllipse);
+        let no_aa = !request.style.rendering.anti_aliasing;
+        let rule = request.style.rendering.accumulation;
+
+        let moving_grain = request
+            .style
+            .grain
+            .as_ref()
+            .is_some_and(|g| g.placement == GrainPlacement::Moving);
+        let mut dabs = Vec::with_capacity(request.dabs.len().max(1));
+        let mut extents = Vec::with_capacity(request.dabs.len().max(1));
+        for dab in &request.dabs {
+            let (ax, ay, lod, edge) = encode_dab_geom(dab, tip_side, analytic, no_aa);
+            let (eff_flow, cap) = dab_flow_cap(rule, dab);
+            let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
+            let grain_xform = if moving_grain {
+                dab_moving_grain_xform(&request.style, dab, grain_tile, grain_axes)
+            } else {
+                [0.0; 4]
+            };
+            dabs.push(PreviewDab {
+                c_ax: [dab.center.x, dab.center.y, ax[0], ax[1]],
+                ay_packed: [ay[0].to_bits(), ay[1].to_bits(), pack2x16unorm(eff_flow, cap), 0],
+                extra: [lod, edge, gd, 0.0],
+                grain_xform,
+            });
+            let b = dab.bounds();
+            extents.push([b.min.x, b.min.y, b.max.x, b.max.y]);
+        }
+        if dabs.is_empty() {
+            dabs.push(PreviewDab {
+                c_ax: [0.0; 4],
+                ay_packed: [0; 4],
+                extra: [0.0; 4],
+                grain_xform: [0.0; 4],
+            });
+            extents.push([0.0; 4]);
+        }
+
+        let has_grain_source = request
+            .style
+            .grain
+            .as_ref()
+            .is_some_and(|g| g.texture.is_some() || request.style.paper.is_some());
+        let per_dab_grain = has_grain_source
+            && request.style.grain.as_ref().is_some_and(|g| {
+                matches!(g.placement, GrainPlacement::CanvasFixed | GrainPlacement::Moving)
+                    && (grain_depth > 0.0
+                        || request
+                            .dabs
+                            .iter()
+                            .any(|d| (d.material[0] * relief).clamp(0.0, 1.0) > 0.0))
+            });
+        let per_stroke_grain = has_grain_source
+            && request
+                .style
+                .grain
+                .as_ref()
+                .is_some_and(|g| g.placement == GrainPlacement::PerStroke && grain_depth > 0.0);
+        let (grain_brightness, grain_contrast, grain_mode, invert_grain) =
+            grain_tone_mode(&request.style, false);
+        let mut pflags = 0u32;
+        if per_dab_grain {
+            pflags |= 1;
+        }
+        if per_stroke_grain {
+            pflags |= 2;
+        }
+        if invert_grain {
+            pflags |= 4;
+        }
+        if no_aa {
+            pflags |= 8;
+        }
+        if request.shape_strength.is_some() {
+            pflags |= 16;
+        }
+        if per_dab_grain && moving_grain {
+            pflags |= 32;
+        }
+
+        let params = PreviewParams {
+            bounds: [
+                request.bounds.min.x,
+                request.bounds.min.y,
+                request.bounds.max.x,
+                request.bounds.max.y,
+            ],
+            grain_tile,
+            grain_axes,
+            grain_tone: [grain_brightness, grain_contrast, 0.0, 0.0],
+            params_f: [
+                request.shape_strength.unwrap_or(1.0),
+                grain_lod,
+                request.style.opacity.clamp(0.0, 1.0),
+                grain_depth,
+            ],
+            params_u: [
+                width,
+                height,
+                request.dabs.len() as u32,
+                (rule_code(rule) & 7) | (pflags << 3) | (grain_mode << 9),
+            ],
+        };
+
+        let params_buf = init_buf(
+            &self.device,
+            "stamp preview params",
+            std::slice::from_ref(&params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let dabs_buf = init_buf(&self.device, "stamp preview dabs", &dabs, wgpu::BufferUsages::STORAGE);
+        let ext_buf = init_buf(&self.device, "stamp preview extents", &extents, wgpu::BufferUsages::STORAGE);
+        let output = self.create_stamp_output_buffer("stamp preview output", width, height);
+        let data_group = bindings::group(
+            &self.device,
+            "stamp preview data",
+            &self.pipelines.stamp.preview_data_layout,
+            [
+                params_buf.as_entire_binding(),
+                dabs_buf.as_entire_binding(),
+                ext_buf.as_entire_binding(),
+                output.as_entire_binding(),
+            ],
+        );
+        let tex_group = bindings::group(
+            &self.device,
+            "stamp preview textures",
+            &self.pipelines.stamp.preview_tex_layout,
+            [
+                wgpu::BindingResource::TextureView(&tip_view),
+                wgpu::BindingResource::TextureView(&grain_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+                wgpu::BindingResource::Sampler(&self.brush_sampler),
+            ],
+        );
+        Ok(Some(self.dispatch_stamp_readback(
+            id,
+            width,
+            height,
+            "stamp preview",
+            &pipeline,
+            &data_group,
+            &tex_group,
+            &output,
+        )))
+    }
+}

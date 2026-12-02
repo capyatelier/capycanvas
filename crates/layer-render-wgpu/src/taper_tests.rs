@@ -255,11 +255,12 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
     let to_surface = |e: PenEvent| PenEvent { surface_position: layer_core::Point { x: e.surface_position.x * scale, y: e.surface_position.y * scale }, ..e };
     let underlay: Vec<_> = stroke(1, 30, |t| ([100. + 820. * t, 512.], 1.)).into_iter().map(to_surface).collect();
     let events = stroke(100, 120, |t| ([80. + 840. * t, 512. + 60. * (t * std::f32::consts::TAU).sin()], 0.85));
-    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::TransparentGlaze] {
+    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::Airbrush, DefaultBrushPreset::TransparentGlaze] {
         let mut doc = paint_document(extent, "paint-taper-fit");
         let select = doc.select_occurrence_edit(occurrence_id(&doc)).unwrap();
         doc.apply(select).unwrap();
         let mut brush = default_brush(preset);
+        let is_stamp = brush.is_stamp();
         brush.stabilization.strength = 0.;
         brush.taper = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
         let run = |replayed: bool| {
@@ -285,6 +286,12 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
                     loop {
                         e.backend_mut().wait_idle().unwrap();
                         e.render_frame_at(event.timestamp_ns).unwrap();
+                        if !replayed && is_stamp && e.backend().stamp.has_preview() {
+                            if index < 20 {
+                                saw_precommit = true;
+                                assert_eq!(e.backend().paint_layers.iter().flat_map(|l| &l.pages).filter(|p| p.stroke_start.is_some()).count(), 0, "{preset:?} step={index}");
+                            }
+                        }
                         if !replayed && !e.backend().preview_pages.is_empty() && !e.backend().preview_footprint.is_empty() {
                             saw_reduced |= e.backend().preview_level > 0;
                             assert!(e.backend().preview_level > 0, "{preset:?} step={index}");
@@ -298,7 +305,13 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
                 }
             }
             settle(&mut e);
-            if !replayed { assert!(saw_reduced && saw_precommit, "{preset:?}"); }
+            if !replayed {
+                if is_stamp {
+                    assert!(saw_precommit, "{preset:?}");
+                } else {
+                    assert!(saw_reduced && saw_precommit, "{preset:?}");
+                }
+            }
             let result = tiles(&e);
             if replayed {
                 input.push(to_surface(PenEvent { pressure: 0.15, flags: SampleFlags::CORRECTION, ..events[60] })).unwrap();

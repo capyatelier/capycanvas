@@ -304,7 +304,7 @@ pub const BRUSH_CURVE_SAMPLES: usize = 16;
 pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
 pub const MAX_BRUSH_MAPPINGS: usize = 32;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
-pub const MAX_BRUSH_STAMP_COUNT: u8 = 16;
+pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -318,6 +318,8 @@ pub enum BrushSensor {
     StrokeDistance,
     StrokeTime,
     Random,
+    FadeSteps,
+    StrokeRandom,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -340,6 +342,7 @@ pub enum BrushTarget {
     Pull,
     Deposit,
     DeformStrength,
+    Count,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -473,22 +476,75 @@ impl BrushExecution {
 #[repr(u8)]
 pub enum BrushBlendMode {
     #[default]
-    Normal,
-    Multiply,
-    Screen,
-    Add,
-    Subtract,
-    Darken,
-    Lighten,
-    Overlay,
+    Normal = 0,
+    Multiply = 1,
+    Screen = 2,
+    Add = 3,
+    Subtract = 4,
+    Darken = 5,
+    Lighten = 6,
+    Overlay = 7,
+    Behind = 8,
+    SoftLight = 9,
+    Color = 10,
+    ColorBurn = 11,
+    LinearBurn = 12,
+    ColorDodge = 13,
+    HardLight = 14,
+    VividLight = 15,
+    LinearLight = 16,
+    PinLight = 17,
+    HardMix = 18,
+    Difference = 19,
+    Exclusion = 20,
+    Divide = 21,
+    Hue = 22,
+    Saturation = 23,
+    Luminosity = 24,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum BrushAccumulation {
     #[default]
-    Flow,
-    Uniform,
+    Flow = 0,
+    Uniform = 1,
+    Max = 2,
+    Gradual = 3,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum GrainPlacement {
+    #[default]
+    CanvasFixed = 0,
+    PerStroke = 1,
+    Moving = 2,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum GrainBlendMode {
+    #[default]
+    Multiply = 0,
+    Subtract = 1,
+    Height = 2,
+    LinearHeight = 3,
+    Outline = 4,
+    Burn = 5,
+    Dodge = 6,
+    Overlay = 7,
+    Darken = 8,
+    HardMix = 9,
+    Compare = 10,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -529,15 +585,17 @@ pub enum LiquifyMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushPath {
-    /// Random spacing deviation as a fraction of resolved spacing.
     pub spacing_jitter: f32,
-    /// Base along/across scatter in resolved brush diameters.
     pub jitter_along: f32,
     pub jitter_across: f32,
-    /// Fade distance in brush diameters. Zero disables falloff.
     pub falloff_distance: f32,
-    /// Stationary contact rate. Zero disables continuous spraying.
     pub continuous_rate_hz: f32,
+    #[serde(default)]
+    pub scatter_radial: bool,
+    #[serde(default)]
+    pub particle_bias: f32,
+    #[serde(default)]
+    pub fade_steps: u32,
 }
 
 impl Default for BrushPath {
@@ -548,6 +606,9 @@ impl Default for BrushPath {
             jitter_across: 0.0,
             falloff_distance: 0.0,
             continuous_rate_hz: 0.0,
+            scatter_radial: false,
+            particle_bias: 0.0,
+            fade_steps: 0,
         }
     }
 }
@@ -637,16 +698,17 @@ impl Default for BrushTaper {
 pub struct BrushShape {
     pub count: u8,
     pub count_jitter: f32,
-    /// Symmetric fractional radius variation applied independently to every
-    /// contact. A value of 0.1 resolves to a scale in [0.9, 1.1].
     pub size_jitter: f32,
-    /// Fraction of one full turn applied randomly per contact.
     pub rotation_jitter: f32,
     pub follow_direction: f32,
     pub follow_tilt: f32,
     pub follow_twist: f32,
     pub flip_x_probability: f32,
     pub flip_y_probability: f32,
+    #[serde(default)]
+    pub initial_direction: bool,
+    #[serde(default)]
+    pub tilt_gradation: f32,
 }
 
 impl Default for BrushShape {
@@ -661,13 +723,65 @@ impl Default for BrushShape {
             follow_twist: 0.0,
             flip_x_probability: 0.0,
             flip_y_probability: 0.0,
+            initial_direction: false,
+            tilt_gradation: 0.0,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BrushGrain {
     pub depth: f32,
+    #[serde(default)]
+    pub texture: Option<AssetId>,
+    #[serde(default)]
+    pub placement: GrainPlacement,
+    #[serde(default)]
+    pub mode: GrainBlendMode,
+    #[serde(default = "default_one")]
+    pub scale: f32,
+    #[serde(default)]
+    pub rotation_radians: f32,
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default)]
+    pub contrast: f32,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub offset_jitter: bool,
+    #[serde(default)]
+    pub scale_with_size: f32,
+    #[serde(default)]
+    pub rotate_with_stroke: f32,
+    #[serde(default)]
+    pub tilt_size_compression: bool,
+}
+
+impl Default for BrushGrain {
+    fn default() -> Self {
+        Self::paper(1.0)
+    }
+}
+
+impl BrushGrain {
+    pub fn paper(depth: f32) -> Self {
+        Self {
+            depth,
+            texture: None,
+            placement: GrainPlacement::CanvasFixed,
+            mode: GrainBlendMode::Multiply,
+            scale: 1.0,
+            rotation_radians: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            invert: false,
+            offset_jitter: false,
+            scale_with_size: 0.0,
+            rotate_with_stroke: 0.0,
+            tilt_size_compression: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -710,6 +824,8 @@ pub struct BrushRendering {
     pub burnt_edge: f32,
     pub edge_width: f32,
     pub edge_after_stroke: bool,
+    #[serde(default = "default_true")]
+    pub anti_aliasing: bool,
 }
 
 impl Default for BrushRendering {
@@ -722,6 +838,7 @@ impl Default for BrushRendering {
             burnt_edge: 0.0,
             edge_width: 0.0,
             edge_after_stroke: false,
+            anti_aliasing: true,
         }
     }
 }
@@ -1008,6 +1125,10 @@ impl Default for BrushSnapshot {
     }
 }
 
+pub fn is_stamp_config(execution: BrushExecution, contact: Option<BrushContact>) -> bool {
+    execution == BrushExecution::Dry && contact.is_none()
+}
+
 impl BrushSnapshot {
     pub fn reference_diameter(&self) -> f32 {
         self.diameter * self.contact.and_then(|c| c.dry).map_or(1., |d| d.extent())
@@ -1041,7 +1162,7 @@ impl BrushSnapshot {
         self.validate_advanced()?;
         if let Some(contact) = self.contact {
             contact.validate()?;
-            if contact.paper > 0.0 && self.grain.is_none() {
+            if (contact.paper > 0.0 && self.grain.is_none()) || matches!(self.tip, BrushTip::Mask(_)) {
                 return Err(BrushError::InvalidAdvanced);
             }
         }
@@ -1086,6 +1207,26 @@ impl BrushSnapshot {
         }
     }
 
+    pub fn is_stamp(&self) -> bool {
+        is_stamp_config(self.execution_class(), self.contact)
+    }
+
+    pub fn normalized_for_mask(&self) -> Self {
+        let mut brush = self.clone();
+        brush.execution = BrushExecution::Dry;
+        if !brush.contact.is_some_and(|c| c.dry.is_some()) {
+            brush.grain = None;
+            if let Some(contact) = &mut brush.contact {
+                contact.paper = 0.;
+            }
+            brush.rendering = Default::default();
+        }
+        brush.transport = None;
+        brush.wet_mix = Default::default();
+        brush.deform = Default::default();
+        brush
+    }
+
     pub fn execution_class(&self) -> BrushExecution {
         match self.execution {
             BrushExecution::Dry
@@ -1112,6 +1253,7 @@ impl BrushSnapshot {
             self.shape.follow_twist,
             self.shape.flip_x_probability,
             self.shape.flip_y_probability,
+            self.shape.tilt_gradation,
             self.color_dynamics.stamp_hue_jitter,
             self.color_dynamics.stamp_saturation_jitter,
             self.color_dynamics.stamp_lightness_jitter,
@@ -1191,6 +1333,9 @@ impl BrushSnapshot {
                 .any(|value| !value.is_finite())
             || !(0.0..=1.0).contains(&colors[3])
             || bounds.iter().any(|value| !value.is_finite())
+            || !self.path.particle_bias.is_finite()
+            || !(-1.0..=1.0).contains(&self.path.particle_bias)
+            || self.path.fade_steps > 100_000
             || self.path.jitter_along > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.jitter_across > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.continuous_rate_hz > 1_000.0
@@ -1259,7 +1404,7 @@ impl BrushSnapshot {
                 BrushTarget::Hue | BrushTarget::Saturation | BrushTarget::Lightness | BrushTarget::SecondaryColor))
     }
 
-    fn target_range(&self, target: BrushTarget) -> (f32, f32) {
+    pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
         let base = match target {
             BrushTarget::Diameter => self.diameter,
             BrushTarget::Opacity => self.opacity,
@@ -1278,6 +1423,7 @@ impl BrushSnapshot {
             BrushTarget::Pull => self.wet_mix.pull,
             BrushTarget::Deposit => self.wet_mix.attack,
             BrushTarget::DeformStrength => self.deform.strength,
+            BrushTarget::Count => f32::from(self.shape.count),
         };
         let mut range = (base, base);
         for mapping in self
@@ -1325,7 +1471,14 @@ impl BrushSnapshot {
 }
 
 fn validate_grain(grain: &BrushGrain, maximum_depth: f32) -> Result<(), BrushError> {
-    if !(0.0..=maximum_depth).contains(&grain.depth) {
+    if !(0.0..=maximum_depth).contains(&grain.depth)
+        || !(0.05..=16.0).contains(&grain.scale)
+        || !grain.rotation_radians.is_finite()
+        || !(-1.0..=1.0).contains(&grain.brightness)
+        || !(-1.0..=1.0).contains(&grain.contrast)
+        || !(0.0..=1.0).contains(&grain.scale_with_size)
+        || !(-1.0..=1.0).contains(&grain.rotate_with_stroke)
+    {
         return Err(BrushError::InvalidAdvanced);
     }
     Ok(())
@@ -2025,6 +2178,13 @@ impl Edit {
             _ => false,
         }
     }
+    pub fn single_raster_target(&self) -> Option<SourceTarget> {
+        match self {
+            Self::SetRaster { target, .. } => Some(*target),
+            Self::Batch(es) if es.len() == 1 => es[0].single_raster_target(),
+            _ => None,
+        }
+    }
     fn changes_project(&self) -> bool {
         match self {
             Self::Working(_) => false,
@@ -2221,7 +2381,7 @@ impl Edit {
             }
         }
     }
-    fn raster_roots<'a>(&'a self, out: &mut Vec<&'a raster::RasterRevision>) {
+    pub fn raster_roots<'a>(&'a self, out: &mut Vec<&'a raster::RasterRevision>) {
         let mut roots = RootInventory::default();
         self.roots(&mut roots);
         out.extend(roots.rasters);
@@ -2597,6 +2757,24 @@ impl Editor {
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+    pub fn has_unpublished_rasters(&self) -> bool {
+        let mut roots = RootInventory::default();
+        roots.document(&self.document);
+        if roots.rasters.iter().any(|root| !root.try_data().is_some_and(|d| d.is_ok())) {
+            return true;
+        }
+        self.undo.iter().chain(self.redo.iter()).any(|entry| {
+            let mut roots = Vec::new();
+            entry.edit.raster_roots(&mut roots);
+            roots.iter().any(|root| !root.try_data().is_some_and(|d| d.is_ok()))
+        })
     }
     pub fn next_history_edit(&self, redo: bool) -> Option<&Edit> {
         (if redo { &self.redo } else { &self.undo })
@@ -3509,6 +3687,79 @@ mod tests {
                 assert!(bad.validate().is_err());
             }
         }
+    }
+
+    #[test]
+    fn stamp_settings_deserialize_legacy_defaults_and_validate() {
+        let legacy_grain: BrushGrain = serde_json::from_str(r#"{"depth":0.6}"#).unwrap();
+        assert_eq!(legacy_grain, BrushGrain::paper(0.6));
+        let legacy_rendering: BrushRendering = serde_json::from_str(
+            r#"{"blend_mode":"Normal","accumulation":"Flow","alpha_threshold":0.0,"wet_edge":0.0,"burnt_edge":0.0,"edge_width":0.0,"edge_after_stroke":false}"#,
+        )
+        .unwrap();
+        assert!(legacy_rendering.anti_aliasing);
+        let legacy_path: BrushPath = serde_json::from_str(
+            r#"{"spacing_jitter":0.0,"jitter_along":0.0,"jitter_across":0.0,"falloff_distance":0.0,"continuous_rate_hz":0.0}"#,
+        )
+        .unwrap();
+        assert!(!legacy_path.scatter_radial);
+        assert_eq!(legacy_path.particle_bias, 0.0);
+        assert_eq!(legacy_path.fade_steps, 0);
+        let legacy_shape: BrushShape = serde_json::from_str(
+            r#"{"count":1,"count_jitter":0.0,"size_jitter":0.0,"rotation_jitter":0.0,"follow_direction":0.0,"follow_tilt":0.0,"follow_twist":0.0,"flip_x_probability":0.0,"flip_y_probability":0.0}"#,
+        )
+        .unwrap();
+        assert!(!legacy_shape.initial_direction);
+        assert_eq!(legacy_shape.tilt_gradation, 0.0);
+
+        let mut stamp = default_brush(DefaultBrushPreset::Paintbrush);
+        assert!(stamp.is_stamp());
+        assert!(default_brush(DefaultBrushPreset::Eraser).is_stamp());
+        assert!(default_brush(DefaultBrushPreset::Spray).is_stamp());
+        assert!(default_brush(DefaultBrushPreset::MultiplyGlaze).is_stamp());
+        assert!(!default_brush(DefaultBrushPreset::Pencil).is_stamp());
+        stamp.rendering.accumulation = BrushAccumulation::Max;
+        stamp.rendering.blend_mode = BrushBlendMode::Behind;
+        stamp.rendering.anti_aliasing = false;
+        stamp.grain = Some(BrushGrain {
+            depth: 0.75,
+            texture: Some(AssetId::from("grain:test")),
+            placement: GrainPlacement::PerStroke,
+            mode: GrainBlendMode::Height,
+            scale: 2.0,
+            rotation_radians: 0.5,
+            brightness: -0.2,
+            contrast: 0.3,
+            invert: true,
+            offset_jitter: true,
+            scale_with_size: 0.5,
+            rotate_with_stroke: -0.5,
+            tilt_size_compression: true,
+        });
+        stamp.path.fade_steps = 40;
+        stamp.shape.initial_direction = true;
+        stamp.validate().unwrap();
+        let roundtrip: BrushSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&stamp).unwrap()).unwrap();
+        assert_eq!(roundtrip, stamp);
+
+        let mut bad_grain = stamp.clone();
+        bad_grain.grain.as_mut().unwrap().scale = 0.01;
+        assert!(bad_grain.validate().is_err());
+        let mut bad_bias = stamp.clone();
+        bad_bias.path.particle_bias = 1.5;
+        assert!(bad_bias.validate().is_err());
+        let mut bad_fade = stamp.clone();
+        bad_fade.path.fade_steps = 100_001;
+        assert!(bad_fade.validate().is_err());
+        let mut bad_mask_contact = BrushSnapshot::default();
+        bad_mask_contact.tip = BrushTip::Mask(AssetId::from("test:mask-tip"));
+        bad_mask_contact.contact = Some(BrushContact::default());
+        assert_eq!(bad_mask_contact.validate(), Err(BrushError::InvalidAdvanced));
+        let mut ok_mask_stamp = BrushSnapshot::default();
+        ok_mask_stamp.tip = BrushTip::Mask(AssetId::from("test:mask-tip"));
+        ok_mask_stamp.validate().unwrap();
+        default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask().validate().unwrap();
     }
 }
 #[cfg(test)]

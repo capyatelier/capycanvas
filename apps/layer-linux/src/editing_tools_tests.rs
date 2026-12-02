@@ -15,7 +15,7 @@ pub(super) fn pixels(root: &RasterRevision) -> BTreeMap<TileKey, Vec<u8>> {
         (*key, tile.wait_backing().unwrap().decode_on_worker().unwrap())
     }).collect()
 }
-fn sample(paint: &BTreeMap<TileKey, Vec<u8>>, x: u32, y: u32) -> [u8; 4] {
+pub(super) fn sample(paint: &BTreeMap<TileKey, Vec<u8>>, x: u32, y: u32) -> [u8; 4] {
     let size = layer_core::raster::TILE_SIZE;
     paint.iter().find(|(key, _)| key.coordinate == [x / size, y / size]).map_or([0; 4], |(_, bytes)| {
         assert_eq!(bytes.len(), (size * size * 4) as usize);

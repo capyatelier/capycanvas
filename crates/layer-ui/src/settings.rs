@@ -792,15 +792,11 @@ impl PreferencesLayout {
     pub fn in_panes(single_pane: bool, subpage: bool, page_requested: bool) -> Self {
         Self { single_pane, subpage: subpage || single_pane && page_requested }
     }
-    pub fn resolve(phone: bool, width: f32, minimum: [f32; 2], subpage: bool, page_requested: bool) -> Self {
-        Self::in_panes(phone || !crate::dialog_panes_fit(width, minimum, 0.), subpage, page_requested)
-    }
 }
 
 impl crate::UiState {
     pub fn preferences_layout(&self, viewport: [f32; 2], width: f32, minimum: [f32; 2]) -> PreferencesLayout {
-        PreferencesLayout::resolve(self.dialog_presentation(crate::DialogRole::Editor, viewport).single_pane(),
-            width, minimum, self.preferences.subpage(), self.preferences.page_requested)
+        PreferencesLayout::in_panes(self.editor_single_pane(viewport, width, minimum), self.preferences.subpage(), self.preferences.page_requested)
     }
 }
 

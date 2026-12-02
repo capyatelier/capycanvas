@@ -11,6 +11,15 @@ pub use transfer::NativeTransfer;
 
 pub const MAX_BATCH_TILES: usize = 16;
 
+pub(crate) fn depth_quant_words(depth: SampleDepth) -> [u32; 2] {
+    if depth.is_float() {
+        [0, u32::from(depth.bits())]
+    } else {
+        let max = depth.maximum();
+        [max, 65535 / max]
+    }
+}
+
 /// Full default views shared only while recording one bounded publication.
 /// This owns no pixel allocation and is dropped before returning to input; it
 /// cannot keep cold working pages resident between frames. Always construct
@@ -232,8 +241,8 @@ impl NativeTileEncoder {
             let mode = if i < 32 { LayerColorMode::FullColor } else if i < 64 { LayerColorMode::Grayscale } else { LayerColorMode::TwoTone };
             let space = RgbSpace::ALL[(i % 32) / 8];
             let weights = space.to_xyz()[1].map(|v| (v as f32).to_bits());
-            [if depth.is_float() { 0 } else { depth.maximum() },
-                if depth.is_float() { depth.bits() as u32 } else { 65535 / depth.maximum() },
+            let [max, scale_or_bits] = depth_quant_words(depth);
+            [max, scale_or_bits,
                 if i < 32 { (i / 8) as u32 } else { match space { RgbSpace::Srgb | RgbSpace::DisplayP3 => 0, RgbSpace::AdobeRgb => 2, RgbSpace::ProPhoto => 3 } },
                 (i % 2) as u32, 0, 0, 256, 256,
                 weights[0], weights[1], weights[2],
@@ -330,12 +339,13 @@ impl NativeTileEncoder {
             None => include_str!("native_tiles/gray_alpha.wgsl").replace("PACKED_STORES", &packed_stores),
         });
         let source = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("sdr_color.wgsl"),
             include_str!("native_tiles/color_mode.wgsl"),
             include_str!("native_tiles/validity.wgsl"),
             include_str!("native_tiles/decode.wgsl"),
             include_str!("native_tiles/coverage.wgsl"),
+            include_str!("native_tiles/quantize_sdr.wgsl"),
             body
         );
         (entries,source)

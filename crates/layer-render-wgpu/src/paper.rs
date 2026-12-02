@@ -236,6 +236,9 @@ impl PaperTile {
         let scale = (a * d - b * c).abs().sqrt() / (a * d - b * c);
         [d * scale, -c * scale, -b * scale, a * scale].map(|v| v as f32)
     }
+    pub fn texels(&self) -> [u32; 2] {
+        self.texels
+    }
 }
 
 struct Programs {
@@ -248,6 +251,7 @@ struct SlopePrograms {
     layout: wgpu::BindGroupLayout,
     slope: Deferred<wgpu::RenderPipeline>,
     mip: Deferred<wgpu::RenderPipeline>,
+    height_mip: Deferred<wgpu::RenderPipeline>,
 }
 impl SlopePrograms {
     fn new(device: &PipelineDevice) -> Self {
@@ -261,14 +265,46 @@ impl SlopePrograms {
             immediate_size: 0,
         });
         let module = Deferred::wgsl(device, "paper slope", include_str!("paper_slope.wgsl"));
-        let pipeline = |entry: &'static str| {
+        let pipeline = |entry: &'static str, format: wgpu::TextureFormat| {
             let (device, layout, module) = (device.for_recipe(), pipeline_layout.clone(), module.clone());
-            Deferred::pipeline(move |mode| fullscreen_pipeline_recipe(mode, &device, &layout, &module, entry, None, SLOPE_FORMAT, "paper slope"))
+            Deferred::pipeline(move |mode| fullscreen_pipeline_recipe(mode, &device, &layout, &module, entry, None, format, "paper slope"))
         };
-        Self { slope: pipeline("paper_slope"), mip: pipeline("paper_slope_mip"), layout }
+        Self {
+            slope: pipeline("paper_slope", SLOPE_FORMAT),
+            mip: pipeline("paper_slope_mip", SLOPE_FORMAT),
+            height_mip: pipeline("paper_slope_mip", wgpu::TextureFormat::R8Unorm),
+            layout,
+        }
     }
     fn ready(&self) -> bool {
         self.slope.ready() && self.mip.ready()
+    }
+    fn encode_height_mips(&self, device: &PipelineDevice, queue: &wgpu::Queue, texture: &wgpu::Texture, levels: u32) -> Result<(), GpuRasterError> {
+        if levels <= 1 {
+            return Ok(());
+        }
+        let uniform = initialized_buffer(device, &wgpu::util::BufferInitDescriptor {
+            label: Some("paper height mip"),
+            contents: &[1f32, 1., 0., 0.].iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })?;
+        let level = |level: u32| texture.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: level,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paper height mips") });
+        for target in 1..levels {
+            let input = level(target - 1);
+            let output = level(target);
+            let group = bindings::group(device, "paper height mip", &self.layout, [uniform.as_entire_binding(), wgpu::BindingResource::TextureView(&input)]);
+            let mut pass = Papers::pass(&mut encoder, &output, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(&self.height_mip);
+            pass.set_bind_group(0, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        device.submit(queue, [encoder.finish()]);
+        Ok(())
     }
     fn encode(&self, device: &PipelineDevice, queue: &wgpu::Queue, heights: &wgpu::TextureView, scale: [f32; 2]) -> Result<wgpu::TextureView, GpuRasterError> {
         let source = heights.texture();
@@ -487,9 +523,10 @@ impl Papers {
         self.clock += 1;
         let clock = self.clock;
         let program = self.programs(device, &binding.surface.texture)?;
+        let slope = self.slope_programs.get_or_insert_with(|| self.recipes.slope.get_or_init(|| Arc::new(SlopePrograms::new(device))).clone());
         if let Some(compiler) = compiler {
             let programs = self.programs.iter().find(|p| p.id == program).expect("prepared paper program");
-            compiler.require([&programs.probe, &programs.bake], priority);
+            compiler.require([&programs.probe, &programs.bake, &slope.height_mip], priority);
         }
         if let Some(bake) = self.bakes.iter_mut().find(|b| b.id == id) {
             bake.priority = bake.priority.min(priority);
@@ -541,7 +578,9 @@ impl Papers {
             bake.wants_slope && bake.slope.is_none() && self.slope_programs.as_ref().is_some_and(|programs| programs.ready())
         } else {
             let program = self.programs.iter().find(|program| program.id == bake.program).expect("prepared paper program");
-            program.probe.ready() && program.bake.ready()
+            program.probe.ready()
+                && program.bake.ready()
+                && self.slope_programs.as_ref().is_some_and(|p| p.height_mip.ready())
         }
     }
 
@@ -572,7 +611,7 @@ impl Papers {
         #[cfg(not(target_arch="wasm32"))]
         if wait {
             pollster::block_on(device.compilation()?.prepare_all(self.programs.iter().flat_map(|program|[&program.probe,&program.bake])
-                .chain(self.slope_programs.iter().flat_map(|programs|[&programs.slope,&programs.mip])))).map_err(GpuRasterError::Effect)?;
+                .chain(self.slope_programs.iter().flat_map(|programs|[&programs.slope,&programs.mip,&programs.height_mip])))).map_err(GpuRasterError::Effect)?;
         }
         if !wait && !self.submitted.load(Ordering::Acquire) {
             return Ok(());
@@ -682,10 +721,11 @@ impl Papers {
                     TextureSource::Program(_) => (high - low) / REFERENCE_RELIEF_UM,
                     TextureSource::Image(_) => 1.,
                 };
+                let levels = 32 - bake.tile.texels[0].max(bake.tile.texels[1]).leading_zeros();
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("paper texture"),
                     size: wgpu::Extent3d { width: bake.tile.texels[0], height: bake.tile.texels[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
+                    mip_level_count: levels,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::R8Unorm,
@@ -701,7 +741,11 @@ impl Papers {
                 let end = if wait { total } else { (*next + PAGES_PER_STEP).min(total) };
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paper bake") });
                 {
-                    let view = texture.create_view(&Default::default());
+                    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: 0,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    });
                     let load = if *next == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
                     let mut pass = Self::pass(&mut encoder, &view, load);
                     pass.set_pipeline(&programs.bake);
@@ -716,6 +760,12 @@ impl Papers {
                 *next = end;
                 if end < total {
                     return Ok(true);
+                }
+                let levels = texture.mip_level_count();
+                if levels > 1
+                    && let Some(slope) = &self.slope_programs
+                {
+                    slope.encode_height_mips(device, queue, texture, levels)?;
                 }
                 Stage::Ready { view: texture.create_view(&Default::default()), relief: *relief }
             }

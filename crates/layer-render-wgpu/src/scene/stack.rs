@@ -27,6 +27,7 @@ pub(super) fn has_content(r: &WgpuRasterizer, scene: layer_core::SceneView<'_>, 
             r.native_color_coordinates(target).next().is_some()
                 || r.paint_layers.iter().any(|stored| stored.id == target && !stored.pages.is_empty())
                 || r.preview_layer_id == Some(target)
+                || r.has_stamp_overlay(target)
         })
 }
 

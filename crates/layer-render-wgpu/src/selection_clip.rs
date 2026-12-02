@@ -11,6 +11,7 @@ pub(super) struct SelectionClip {
     pipelines: Arc<Pipelines>,
     pub buffer: Option<wgpu::Buffer>,
     pub binding: Option<wgpu::BindGroup>,
+    buffer_shared: bool,
     geometry: Option<Arc<layer_core::Selection>>,
     region: Option<PixelRect>,
     extent: Option<[u32; 2]>,
@@ -33,7 +34,7 @@ impl std::ops::Deref for SelectionClip {
 impl SelectionClip {
     pub fn sharing(&self, tier: &Arc<crate::residency::Tier>) -> Self { Self::from_pipelines(self.pipelines.clone(), tier) }
     pub fn from_pipelines(pipelines: Arc<Pipelines>, tier: &Arc<crate::residency::Tier>) -> Self {
-        Self { pipelines, buffer: None, binding: None, geometry: None, region: None, extent: None, charge: tier.charge(0),
+        Self { pipelines, buffer: None, binding: None, buffer_shared: false, geometry: None, region: None, extent: None, charge: tier.charge(0),
             pixels: BTreeMap::new(), pixels_charge: tier.charge(0), pixel_clock: 0 }
     }
 }
@@ -73,11 +74,24 @@ impl SelectionClip {
     pub fn reset(&mut self) {
         self.buffer = None;
         self.binding = None;
+        self.buffer_shared = false;
         self.geometry = None;
         self.region = None;
         self.extent = None;
         self.charge.resize(0);
         self.prune_pixels();
+    }
+
+    pub fn matches(&self, extent: [u32; 2], geometry: &Arc<layer_core::Selection>) -> bool {
+        self.extent == Some(extent)
+            && self.region.is_none()
+            && self.geometry.as_ref().is_some_and(|old| old == geometry)
+    }
+
+    pub fn share_buffer(&mut self) {
+        if self.buffer.is_some() {
+            self.buffer_shared = true;
+        }
     }
     #[cfg(test)]
     pub fn storage_bytes(&self) -> u64 {
@@ -244,7 +258,10 @@ impl SelectionClip {
         {
             return Err(GpuRasterError::SizeOverflow);
         }
-        if bytes > self.charge.bytes() || self.buffer.is_none() || (region.is_some() && bytes != self.charge.bytes())
+        if self.buffer_shared
+            || bytes > self.charge.bytes()
+            || self.buffer.is_none()
+            || (region.is_some() && bytes != self.charge.bytes())
         {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("packed brush selection"),
@@ -256,6 +273,7 @@ impl SelectionClip {
             });
             self.binding = None;
             self.buffer = Some(buffer);
+            self.buffer_shared = false;
             self.charge.resize(bytes);
         }
         let offset = match geometry.shape {

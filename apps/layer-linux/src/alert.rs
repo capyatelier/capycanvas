@@ -31,6 +31,24 @@ impl Drop for Wait {
     }
 }
 
+pub fn name_prompt(localization: &layer_ui::Localizer, heading: &str, initial: &str, entry_name: &str, check: impl Fn(&str) -> Result<(), String> + 'static) -> (adw::AlertDialog, gtk::Entry) {
+    let common = layer_ui::CommonCopy::new(localization);
+    let dialog = adw::AlertDialog::builder().heading(heading).build();
+    dialog.add_responses(&[("cancel", common.cancel.as_ref()), ("save", common.save.as_ref())]);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("save"));
+    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
+    let entry = gtk::Entry::builder().text(initial).activates_default(true).build();
+    entry.set_widget_name(entry_name);
+    entry.connect_changed(glib::clone!(#[weak] dialog, move |entry| {
+        let checked = check(&entry.text());
+        crate::page_dialog::set_response_enabled(&dialog, "save", checked.is_ok());
+        entry.set_tooltip_text(checked.err().as_deref());
+    }));
+    dialog.set_extra_child(Some(&entry));
+    (dialog, entry)
+}
+
 pub async fn choose_intent(dialog: adw::AlertDialog, parent: &impl IsA<gtk::Widget>, intent: layer_ui::DialogIntent, primary: Option<&str>, secondary: &[&str]) -> glib::GString {
     let metadata = crate::page_dialog::Metadata::responses(primary, &dialog.close_response(), secondary).intent(intent);
     let state = Rc::new(RefCell::new(Response::default()));

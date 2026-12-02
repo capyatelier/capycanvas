@@ -136,6 +136,7 @@ struct Publication {
     id: SourceTarget,
     revision: RasterRevision,
     data: RasterData,
+    predecessor: Option<RasterRevision>,
 }
 pub(crate) struct NativeFrame {
     capture: Option<NativeCapture>,
@@ -192,7 +193,7 @@ impl NativeJob {
     fn remaining(&self) -> (u64, u64) {
         self.inputs[self.encoded..].iter().map(|(_,tile,_)|tile_output_bytes(tile)).fold((0,0),|(bytes,largest),size|(bytes.saturating_add(size),largest.max(size)))
     }
-    fn window_open(&self) -> bool {
+    pub(crate) fn window_open(&self) -> bool {
         self.frame.capture.as_ref().is_some_and(|capture|self.inputs.get(self.encoded)
             .is_none_or(|(_,tile,_)|capture.readback.is_some() && tile_output_bytes(tile)<=capture.allocation.bytes()))
     }
@@ -344,10 +345,15 @@ impl WgpuRasterizer {
         Ok(())
     }
 
-    pub(crate) fn encode_native_rasters(&mut self, scene: SceneView<'_>, encoder: &mut submission::CommandEncoder) -> Result<Option<NativeFrame>, GpuRasterError> {
+    pub(crate) fn encode_native_rasters(
+        &mut self,
+        scene: SceneView<'_>,
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+        encoder: &mut submission::CommandEncoder,
+    ) -> Result<Option<NativeFrame>, GpuRasterError> {
         if self.restore_preflight.as_ref().and_then(|restore|restore.native.as_ref()).is_some_and(|admission|!admission.whole()) {return Err(GpuRasterError::NotReady);}
         let submission=encoder.submission();
-        let Some(mut job) = self.prepare_native_rasters(scene,Some(&submission))? else { return Ok(None); };
+        let Some(mut job) = self.prepare_native_rasters(scene, private_publication, Some(&submission))? else { return Ok(None); };
         let timed = if crate::performance_trace::enabled() {
             let passes = job.pass_count(self.native_edit.as_ref().unwrap());
             let timed = encoder.can_fit_passes(passes + NativeJob::TIMING_PASSES)
@@ -398,11 +404,22 @@ impl WgpuRasterizer {
         Ok((bytes,largest))
     }
 
-    fn native_commit_keys(&self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])->Result<(usize,u64,u64),GpuRasterError> {
-        let pending=source_access::pending_roots(scene);
-        let keys=self.native_output_keys(&pending,outputs.iter().filter_map(|(target,output)|Some((*target,output.native_key()?))));
-        let (bytes,largest)=self.native_output_bytes(&pending,&keys)?;
-        Ok((keys.len(),bytes,largest))
+    fn native_commit_keys(
+        &self,
+        scene: SceneView<'_>,
+        outputs: &[(SourceTarget, RasterOutput)],
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+    ) -> Result<(usize, u64, u64), GpuRasterError> {
+        let mut pending = source_access::pending_roots(scene);
+        if let Some((target, pub_rev)) = private_publication
+            && pub_rev.try_data().is_none()
+            && scene.raster(target).is_some()
+        {
+            pending.entry(target).or_insert(scene);
+        }
+        let keys = self.native_output_keys(&pending, outputs.iter().filter_map(|(target, output)| Some((*target, output.native_key()?))));
+        let (bytes, largest) = self.native_output_bytes(&pending, &keys)?;
+        Ok((keys.len(), bytes, largest))
     }
 
     fn capture_minimum(capacity:usize,largest:u64)->Result<u64,GpuRasterError> {
@@ -411,18 +428,30 @@ impl WgpuRasterizer {
         Ok(capture_readback(largest,largest,0).saturating_add(status).saturating_add(largest))
     }
 
-    pub(crate) fn closing_capture(&self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])->u64 {
-        self.native_commit_keys(scene,outputs).and_then(|(capacity,_,largest)|Self::capture_minimum(capacity,largest)).unwrap_or(0)
+    pub(crate) fn closing_capture(
+        &self,
+        scene: SceneView<'_>,
+        outputs: &[(SourceTarget, RasterOutput)],
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+    ) -> u64 {
+        self.native_commit_keys(scene, outputs, private_publication)
+            .and_then(|(capacity, _, largest)| Self::capture_minimum(capacity, largest))
+            .unwrap_or(0)
     }
 
-    pub(crate) fn prepare_native_admission(&mut self,scene:SceneView<'_>,outputs:&[(SourceTarget,RasterOutput)])
-        ->Result<NativeAdmission,GpuRasterError> {
-        if !source_access::pending_roots(scene).is_empty() {
+    pub(crate) fn prepare_native_admission(
+        &mut self,
+        scene: SceneView<'_>,
+        outputs: &[(SourceTarget, RasterOutput)],
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+    ) -> Result<NativeAdmission, GpuRasterError> {
+        let has_private = private_publication.is_some_and(|(t, r)| r.try_data().is_none() && scene.raster(t).is_some());
+        if has_private || !source_access::pending_roots(scene).is_empty() {
             let runtime=self.raster.get_or_insert_with(Default::default);
             runtime.ensure_worker()?;
             if runtime.worker.as_ref().is_some_and(|worker|!worker.ready()) {return Err(GpuRasterError::NotReady);}
         }
-        let (capacity,bytes,largest)=self.native_commit_keys(scene,outputs)?;
+        let (capacity,bytes,largest)=self.native_commit_keys(scene,outputs,private_publication)?;
         if bytes>layer_core::raster::MAX_PUBLICATION_BYTES {return Err(GpuRasterError::SourceWorkingSetExceeded);}
         let readback=if capacity==0 {0}else {capture_readback(bytes,largest,u64::MAX)};
         let status=if capacity==0 {0}else {crate::native_tiles::comparison::CanonicalComparisons::bytes(capacity)?};
@@ -436,9 +465,30 @@ impl WgpuRasterizer {
         Ok(NativeAdmission {allocation,comparisons,capacity,bytes,readback})
     }
 
-    pub(crate) fn prepare_native_rasters(&mut self, scene: SceneView<'_>, submission:Option<&submission::Submission>) -> Result<Option<NativeJob>, GpuRasterError> {
-        let pending = source_access::pending_roots(scene);
+    pub(crate) fn prepare_native_rasters(
+        &mut self,
+        scene: SceneView<'_>,
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+        submission: Option<&submission::Submission>,
+    ) -> Result<Option<NativeJob>, GpuRasterError> {
+        self.prepare_native_rasters_with_admission(scene, private_publication, submission, None)
+    }
+
+    pub(crate) fn prepare_native_rasters_with_admission(
+        &mut self,
+        scene: SceneView<'_>,
+        private_publication: Option<(SourceTarget, &RasterRevision)>,
+        submission: Option<&submission::Submission>,
+        mut admission: Option<&mut Option<NativeAdmission>>,
+    ) -> Result<Option<NativeJob>, GpuRasterError> {
+        let mut pending = source_access::pending_roots(scene);
+        let private_target = private_publication
+            .filter(|(t, r)| r.try_data().is_none() && scene.raster(*t).is_some());
+        if let Some((target, _)) = private_target {
+            pending.entry(target).or_insert(scene);
+        }
         if self.native_edit.is_none() || pending.is_empty() {
+            if let Some(slot) = admission.as_mut() { **slot = None; }
             if let Some(restore)=&mut self.restore_preflight {restore.native=None;}
             return Ok(None);
         }
@@ -447,7 +497,6 @@ impl WgpuRasterizer {
             publications: Vec::new(),
             canonical_pages: Vec::new(),
         };
-        // Reserve the ordinary backing worker before borrowing live textures.
         let runtime = self.raster.get_or_insert_with(Default::default);
         if runtime.worker.as_ref().is_some_and(|w| !w.ready()) {
             return Err(GpuRasterError::Effect(
@@ -459,11 +508,29 @@ impl WgpuRasterizer {
         let mut inputs = Vec::new();
         let mut canonical=Vec::new();let mut intents=Vec::new();let mut working_inputs=Vec::new();
         for (&id, &scene) in &pending {
-            let revision = scene.raster(id).unwrap();
+            let scene_rev = scene.raster(id).unwrap();
+            let private = private_target.filter(|(t, _)| *t == id).map(|(_, r)| r);
+            let (revision, is_private) = match private {
+                Some(pub_rev) => (pub_rev, true),
+                None => (scene_rev, false),
+            };
+            if revision.try_data().is_some() {
+                continue;
+            }
             let Some(current) = runtime.targets.get(&id) else {
                 continue;
             };
-            if current.revision!=*revision {frame.publications.clear();return Err(GpuRasterError::Invariant("prepared prepare native rasters state is inconsistent"));}
+            let matches = if is_private {
+                current.revision == *scene_rev
+                    || (!current.revision.failed()
+                        && self.stamp.matches_pending_predecessor(id, scene_rev, &current.revision))
+            } else {
+                current.revision == *revision
+            };
+            if !matches {
+                frame.publications.clear();
+                return Err(GpuRasterError::Invariant("prepared prepare native rasters state is inconsistent"));
+            }
             let planned=self.restore_preflight.as_ref().map_or(&[][..],|restore|restore.outputs());
             let mut needed=self.native_capture_keys(scene,id,planned.iter().filter_map(|(target,output)|(*target==id).then(||output.native_key()).flatten()));
             let (physical,watercolor)=self.raster_inputs(id,submission,|key|needed.contains(&key))?;
@@ -471,8 +538,6 @@ impl WgpuRasterizer {
             needed.retain(wet);
             if physical.len()!=needed.len() {frame.publications.clear();return Err(GpuRasterError::Invariant("prepared prepare native rasters state is inconsistent"));}
             let mut data = RasterData {
-                // Cold, losslessly backed tiles remain part of every new
-                // revision even when they own no working GPU surface.
                 tiles: current.contents.data().tiles.clone(),
                 watercolor,
             };
@@ -491,17 +556,20 @@ impl WgpuRasterizer {
                 id,
                 revision: revision.clone(),
                 data,
+                predecessor: is_private.then(|| current.revision.clone()),
             });
         }
         if frame.publications.is_empty() {
             return Ok(None);
         }
-        self.native_capture_job(frame, inputs,canonical,intents,working_inputs).map(Some)
+        let held = admission.and_then(Option::take);
+        self.native_capture_job(frame, inputs, canonical, intents, working_inputs, held).map(Some)
     }
 
     fn native_capture_job(&mut self, mut frame: NativeFrame, inputs: Vec<(wgpu::Texture, RasterTile, layer_core::color::LayerColorMode)>,
         canonical:Vec<Option<layer_core::raster::CanonicalWriter>>,intents:Vec<Option<crate::raster::contents::Intent>>,
-        working_inputs:Vec<Option<crate::resident::Resident<source_access::RawTile>>>) -> Result<NativeJob, GpuRasterError> {
+        working_inputs:Vec<Option<crate::resident::Resident<source_access::RawTile>>>,
+        held_admission: Option<NativeAdmission>) -> Result<NativeJob, GpuRasterError> {
         let output_bytes: u64 = inputs
             .iter()
             .map(|(_, tile, _)| tile.descriptor().byte_len([PAGE_SIZE; 2]).unwrap() as u64)
@@ -514,7 +582,7 @@ impl WgpuRasterizer {
         validate_working_inputs(&inputs)?;
         let live=!frame.publications.is_empty();
         let (mut allocation,comparisons,readback)=if live {
-            let admission=self.restore_preflight.as_mut().and_then(|restore|restore.native.take());
+            let admission=held_admission.or_else(|| self.restore_preflight.as_mut().and_then(|restore|restore.native.take()));
             let Some(admission)=admission else {frame.publications.clear();return Err(GpuRasterError::Invariant("prepared native capture job state is inconsistent"));};
             if inputs.len()>admission.capacity || output_bytes>admission.bytes {frame.publications.clear();return Err(GpuRasterError::Invariant("prepared native capture job state is inconsistent"));}
             (admission.allocation,admission.comparisons,admission.readback)
@@ -555,7 +623,7 @@ impl WgpuRasterizer {
         crate::scene::sources::assert_reading("private tile capture");
         let frame = NativeFrame { capture: None, publications: Vec::new(), canonical_pages: Vec::new() };
         let count=inputs.len();
-        let mut job = self.native_capture_job(frame, inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count])?;
+        let mut job = self.native_capture_job(frame, inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count],None)?;
         while self.step_native_rasters(&mut job, encoder)? {}
         Ok(job.frame.capture.take().unwrap())
     }
@@ -737,13 +805,24 @@ impl WgpuRasterizer {
                 Arc::new(publication.data)
             };
             let current = runtime.targets.get_mut(&publication.id).unwrap();
-            current.revision = publication.revision;
+            let prev_versions = publication.predecessor.as_ref().map(|_| current.contents.versions());
+            let prev_data = publication.predecessor.as_ref().map(|_| current.contents.data().clone());
+            current.revision = publication.revision.clone();
             current.contents.published(data);
             self.native_edit
                 .as_mut()
                 .unwrap()
                 .backing
                 .insert(publication.id, current.contents.data().clone());
+            if let Some(predecessor) = publication.predecessor {
+                self.stamp.note_private_publication(
+                    publication.id,
+                    predecessor,
+                    publication.revision,
+                    prev_versions.unwrap(),
+                    prev_data.unwrap(),
+                );
+            }
         }
         Ok(())
     }

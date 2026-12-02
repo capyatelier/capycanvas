@@ -319,13 +319,16 @@ fn complete_editing(english:&Localizer)->EditingState {
     editing.region_gap_reach=Some(layer_render::RegionGapMasks::STOPS[1]);
     for id in brush_ids() {
         let defaults=layer_core::default_brush(preset(id).unwrap());
-        for control in crate::tool_settings::controls(id,&defaults,english) {
+        let controls=crate::tool_settings::controls(id,&defaults,english);
+        for control in &controls {
             let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;
             editing.tools.set_override(id,control.id,value,english).unwrap();
         }
+        editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());
         editing.tools.remember(id);
     }
     editing.preset=brush_ids().last().unwrap();
+    editing.tools.duplicate(editing.preset,english).unwrap();
     for slot in ToolSlotId::ALL {editing.tool_slots.choices.insert(slot,*slot.variants().last().unwrap());}
     editing.colors=complete_colors();editing.mask_colors=complete_colors();
     let color=editing.colors.foreground;
@@ -388,6 +391,7 @@ fn complete_settings()->Settings {
 const EDITING_STRUCTS:&[StructPair]=&[
     ("EditingState","",struct_fields::<EditingState>),
     ("ToolMemory","/tools",struct_fields::<ToolMemory>),
+    ("OwnBrush","/tools/brushes/16777216",struct_fields::<crate::tools::OwnBrush>),
     ("ColorLibrary","/color_library",struct_fields::<ColorLibrary>),
     ("ColorState","/colors",struct_fields::<ColorState>),
     ("ColorState","/mask_colors",struct_fields::<ColorState>),

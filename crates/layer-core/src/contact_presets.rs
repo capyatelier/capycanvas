@@ -2,7 +2,7 @@
 use crate::*;
 use std::sync::Arc;
 
-pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 25] = [
+pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 20] = [
     DefaultBrushPreset::Pencil,
     DefaultBrushPreset::PointyPencil,
     DefaultBrushPreset::ShadingPencil,
@@ -17,13 +17,8 @@ pub const CONTACT_BRUSH_PRESETS: [DefaultBrushPreset; 25] = [
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
     DefaultBrushPreset::BrushedInk,
-    DefaultBrushPreset::Eraser,
-    DefaultBrushPreset::Paintbrush,
     DefaultBrushPreset::BristlePaintbrush,
-    DefaultBrushPreset::Airbrush,
     DefaultBrushPreset::Chalk,
-    DefaultBrushPreset::Marker,
-    DefaultBrushPreset::DualTexture,
     DefaultBrushPreset::TexturedFlat,
     DefaultBrushPreset::DryScumble,
     DefaultBrushPreset::PastelBlock,
@@ -203,14 +198,13 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
 pub(crate) fn dry_material(preset: DefaultBrushPreset) -> BrushContact {
     use DefaultBrushPreset::*;
     match preset {
-        Eraser | Airbrush | Marker => BrushContact::default(),
-        Paintbrush | TexturedFlat | DualTexture => BrushContact {
-            fibers: if preset == TexturedFlat { 32. } else { 19. },
+        TexturedFlat => BrushContact {
+            fibers: 32.,
             fiber_strength: 0.78,
             depletion: 0.001,
-            edge_roughness: if preset == TexturedFlat { 0. } else { 0.08 },
+            edge_roughness: 0.,
             edge_scale: 1.7,
-            paper: if preset == DualTexture { 0.72 } else { 0.15 },
+            paper: 0.15,
             pressure_gain: 0.85,
             ..Default::default()
         },
@@ -222,8 +216,6 @@ pub(crate) fn dry_material(preset: DefaultBrushPreset) -> BrushContact {
             edge_roughness: 0.15,
             ..Default::default()
         },
-        // Glaze is a smooth translucent film; its soft edge supplies the wash
-        // character without a second paper modulation inside the contact.
         TransparentGlaze => BrushContact::default(),
         _ => unreachable!("only continuous dry presets use this material"),
     }

@@ -2832,7 +2832,7 @@ mod tests {
         }
         pointer(&mut host, 7, 0, 0, &records, false).unwrap();
         assert!(host.session.holding_input(), "the stroke waits instead of being dropped");
-        while host.session.holding_input() || host.session.engine().has_active_stroke() { frame_step(&mut host, &clock, deadline); }
+        while host.session.holding_input() || host.session.engine().has_active_stroke() || host.session.engine().has_pending_document_edits() { frame_step(&mut host, &clock, deadline); }
         for _ in 0..4 { frame_step(&mut host, &clock, deadline); }
         let doc = host.session.engine().document();
         let mask = doc.scene().occurrence(layer).unwrap().mask.clone().unwrap().source;

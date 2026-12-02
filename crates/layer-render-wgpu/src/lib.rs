@@ -165,6 +165,7 @@ mod region_requests;
 mod region_sources;
 mod retouch_sources;
 mod scene;
+mod stamp;
 mod selection_clip;
 mod selection_refine;
 mod selection_paint;
@@ -637,17 +638,6 @@ fn revisits_stroke(style: &layer_render::DabStyle) -> bool {
     style.rendering.edge_after_stroke || style.execution.heals()
 }
 
-#[repr(usize)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DirectPipelineKind {
-    TexturedPaint,
-    TexturedErase,
-}
-
-impl DirectPipelineKind {
-    const COUNT: usize = 2;
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BrushEncodingTarget {
     Persistent,
@@ -690,12 +680,15 @@ struct BrushEncodingContext<'a> {
     target: BrushEncodingTarget,
 }
 
+pub(crate) fn is_stamp_batch(batch: &DabBatch) -> bool {
+    !matches!(batch.kind, DabBatchKind::RasterOperation(_)) && batch.style.is_stamp()
+}
+
 /// Renderer-private compilation of a brush style into the passes and sparse
 /// state it needs. Keeping this decision in one place prevents allocation,
 /// preview, and encoding paths from drifting apart as brush features grow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct BrushPassPlan {
-    direct: Option<DirectPipelineKind>,
     material: MaterialOperation,
     coverage: bool,
     stroke_edge: bool,
@@ -710,12 +703,6 @@ impl BrushPassPlan {
             || (style.opacity < 1. && !grouped)
             || style.rendering.edge_after_stroke
             || stable_blender(style);
-        let needs_destination = style.execution != BrushExecution::Dry
-            || grouped
-            || style.alpha_locked
-            || style.rendering.blend_mode != BrushBlendMode::Normal
-            || coverage;
-        let edged = style.rendering.wet_edge > 0.0 || style.rendering.burnt_edge > 0.0;
         let material = match style.execution {
             BrushExecution::Liquify => MaterialOperation::Liquify,
             BrushExecution::Smudge => MaterialOperation::Smudge,
@@ -724,28 +711,11 @@ impl BrushPassPlan {
             BrushExecution::Dry | BrushExecution::Watercolor if coverage => MaterialOperation::Coverage,
             BrushExecution::Dry | BrushExecution::Watercolor => MaterialOperation::Deposit,
         };
-        let hardware_blending = style.blend_space == layer_core::BlendSpace::Linear;
-        let direct = (!needs_destination && edged && hardware_blending).then_some(match style.mode {
-            DabMode::Paint => DirectPipelineKind::TexturedPaint,
-            DabMode::Erase => DirectPipelineKind::TexturedErase,
-        });
         Self {
-            direct,
             material,
             coverage,
             stroke_edge: style.rendering.edge_after_stroke,
         }
-    }
-
-    fn for_device(style: &layer_render::DabStyle, device: &PipelineDevice) -> Self {
-        let mut plan = Self::for_style(style);
-        if device.portable_blend() {
-            plan.direct = None;
-        }
-        plan
-    }
-    fn requires_destination(self) -> bool {
-        self.direct.is_none()
     }
 }
 
@@ -984,12 +954,14 @@ impl LayerPage {
 
 struct MaskAsset {
     id: AssetId,
+    identity: u64,
     source: std::sync::Arc<[u8]>,
     extent: [u32; 3],
+    l_tip_euc: f32,
+    rim_max: f32,
     outline: std::sync::OnceLock<layer_render::TipOutline>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1009,17 +981,11 @@ struct TextureSet {
 struct Pipelines {
     dry_material: dry_material::Pipelines,
     destination_material: destination_material::Pipelines,
-    direct: [Deferred<wgpu::RenderPipeline>; DirectPipelineKind::COUNT],
+    stamp: stamp::pipelines::StampPipelines,
     stroke_edge: Deferred<wgpu::RenderPipeline>,
     watercolor_composite: Deferred<wgpu::RenderPipeline>,
     watercolor_compute: (wgpu::BindGroupLayout, Deferred<wgpu::ComputePipeline>),
     export: Deferred<wgpu::RenderPipeline>,
-}
-
-impl Pipelines {
-    fn direct(&self, kind: DirectPipelineKind) -> &wgpu::RenderPipeline {
-        &self.direct[kind as usize]
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1065,6 +1031,7 @@ pub struct WgpuRasterizer {
     raster_buffers: std::sync::Arc<raster::BufferPool>,
     raster_tiers: memory::RasterTiers,
     layer_masks: layer_masks::MaskRenderer,
+    stamp: stamp::StampEngine,
     selection_clip: selection_clip::SelectionClip,
     display_selection: Option<(layer_core::Selection, wgpu::Buffer)>,
     pending_display_selection: Option<(layer_core::Selection,frame_demand::UnitWait)>,
@@ -1203,12 +1170,12 @@ pub struct WgpuRasterizer {
     preview_contribution: bool,
     preview_level: u32,
     masks: Vec<MaskAsset>,
+    next_mask_identity: u64,
     papers: paper::Papers,
     texture_sets: Vec<TextureSet>,
     sampler: wgpu::Sampler,
     brush_sampler: wgpu::Sampler,
     style_layout: wgpu::BindGroupLayout,
-    texture_layout: wgpu::BindGroupLayout,
     float_texture_layout: wgpu::BindGroupLayout,
     advanced_texture_layout: wgpu::BindGroupLayout,
     target_layout: wgpu::BindGroupLayout,
@@ -1382,7 +1349,6 @@ impl WgpuRasterizer {
         let sampler = recipes.sampler.clone();
         let brush_sampler = recipes.brush_sampler.clone();
         let style_layout = recipes.style_layout.clone();
-        let texture_layout = recipes.texture_layout.clone();
         let float_texture_layout = recipes.float_texture_layout.clone();
         let advanced_texture_layout = recipes.advanced_texture_layout.clone();
         let target_layout = recipes.target_layout.clone();
@@ -1505,6 +1471,7 @@ impl WgpuRasterizer {
             document_extent: [0, 0],
             target_geometry: Default::default(),
             layer_masks,
+            stamp: stamp::StampEngine::new(&scene_tiers.display),
             selection_clip,
             display_selection: None,
             pending_display_selection: None,
@@ -1647,12 +1614,12 @@ impl WgpuRasterizer {
             preview_contribution: false,
             preview_level: 0,
             masks: Vec::with_capacity(8),
+            next_mask_identity: 1,
             papers,
             texture_sets: Vec::with_capacity(16),
             sampler,
             brush_sampler,
             style_layout,
-            texture_layout,
             float_texture_layout,
             advanced_texture_layout,
             target_layout,
@@ -1764,6 +1731,7 @@ impl WgpuRasterizer {
     pub(crate) fn display_published(&self)->bool {self.scale_display.as_ref().is_none_or(scene::scale::Cache::published)}
     fn retire_display_resources(&mut self, encoder: &mut submission::CommandEncoder, trim: bool) {
         if !trim {return;}
+        self.stamp.reclaim_idle_preview_pools();
         let (mut scene,mut cache)=(self.scene.take(),self.scale_display.take());
         self.retire_scratch(scene.as_deref_mut(),cache.as_mut(),encoder);
         self.scene=scene;self.scale_display=cache;
@@ -1877,9 +1845,9 @@ impl WgpuRasterizer {
         )
     }
 
-    // Called only after the common owned-source validation.
     fn upload_mask_source(&mut self, id: &AssetId, source: &layer_core::ProjectAsset) {
         let [width, height] = source.extent;
+        let levels = 32 - width.max(height).leading_zeros();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("layer R8 brush tip"),
             size: wgpu::Extent3d {
@@ -1887,55 +1855,79 @@ impl WgpuRasterizer {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &source.bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let mut cur_w = width;
+        let mut cur_h = height;
+        let mut cur: Vec<u8> = source.bytes.to_vec();
+        for mip in 0..levels {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 < levels {
+                let next_w = (cur_w / 2).max(1);
+                let next_h = (cur_h / 2).max(1);
+                let mut next = vec![0u8; (next_w * next_h) as usize];
+                for y in 0..next_h {
+                    let sy0 = (y * 2).min(cur_h - 1);
+                    let sy1 = (sy0 + 1).min(cur_h - 1);
+                    for x in 0..next_w {
+                        let sx0 = (x * 2).min(cur_w - 1);
+                        let sx1 = (sx0 + 1).min(cur_w - 1);
+                        let sum = u32::from(cur[(sy0 * cur_w + sx0) as usize])
+                            + u32::from(cur[(sy0 * cur_w + sx1) as usize])
+                            + u32::from(cur[(sy1 * cur_w + sx0) as usize])
+                            + u32::from(cur[(sy1 * cur_w + sx1) as usize]);
+                        next[(y * next_w + x) as usize] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+                cur = next;
+                cur_w = next_w;
+                cur_h = next_h;
+            }
+        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = create_texture_bind_group(
-            &self.device,
-            &self.texture_layout,
-            &view,
-            &self.sampler,
-            "layer brush tip binding",
-        );
+        let (l_tip_euc, rim_max) =
+            stamp::qualify::compute_mask_gradient_and_rim(&source.bytes, width, height);
+        let identity = self.next_mask_identity;
+        self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
         let asset = MaskAsset {
             id: id.clone(),
+            identity,
             source: source.bytes.clone(),
             extent: [width, height, width],
+            l_tip_euc,
+            rim_max,
             outline: std::sync::OnceLock::new(),
             _texture: texture,
             view,
-            bind_group,
         };
         if let Some(existing) = self.masks.iter_mut().find(|asset| asset.id == *id) {
             *existing = asset;
         } else {
             self.masks.push(asset);
         }
-        // These bind groups retain views of the prior asset generation.
         self.texture_sets.clear();
     }
 
@@ -1952,7 +1944,18 @@ impl WgpuRasterizer {
             BrushTip::AnalyticEllipse => white.clone(),
             BrushTip::Mask(id) => id.clone(),
         };
-        let grain = style.grain.and(style.paper.as_ref()).and_then(paper::PaperTile::id_for).unwrap_or_else(|| white.clone());
+        let grain = style
+            .grain
+            .as_ref()
+            .and_then(|g| g.texture.clone())
+            .or_else(|| {
+                style
+                    .grain
+                    .as_ref()
+                    .and(style.paper.as_ref())
+                    .and_then(paper::PaperTile::id_for)
+            })
+            .unwrap_or_else(|| white.clone());
         if style.contact.is_some_and(|c| c.bristles.is_some()) {
             return TextureSetKey {
                 primary: AssetId::from(bristle_table::HAIRS_ASSET),
@@ -1964,7 +1967,10 @@ impl WgpuRasterizer {
     }
 
     fn prepare_paper(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<(), GpuRasterError> {
-        let (Some(_), Some(binding)) = (style.grain, &style.paper) else { return Ok(()) };
+        let (Some(g), Some(binding)) = (style.grain.as_ref(), &style.paper) else { return Ok(()) };
+        if g.texture.is_some() {
+            return Ok(());
+        }
         self.prepare_paper_binding(binding, priority)
     }
 
@@ -1977,12 +1983,15 @@ impl WgpuRasterizer {
 
     fn paper_ready(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<bool, GpuRasterError> {
         self.prepare_paper(style, priority)?;
-        Ok(style.grain.and(style.paper.as_ref()).and_then(paper::PaperTile::id_for).is_none_or(|id| self.papers.view(&id).is_some()))
+        if style.grain.as_ref().is_some_and(|g| g.texture.is_some()) {
+            return Ok(true);
+        }
+        Ok(style.grain.as_ref().and(style.paper.as_ref()).and_then(paper::PaperTile::id_for).is_none_or(|id| self.papers.view(&id).is_some()))
     }
 
     fn paper_style(&self, style: &layer_render::DabStyle) -> (paper::Grain, f32) {
         let key = Self::texture_set_key(style);
-        style.grain.and(style.paper.as_ref()).and_then(|binding| {
+        style.grain.as_ref().and(style.paper.as_ref()).and_then(|binding| {
             let tile = paper::PaperTile::new(&binding.surface).ok()?;
             Some((tile.grain(binding), self.texture_sets.iter().find(|set| set.key == key)?.relief))
         }).unwrap_or((paper::Grain::FLAT, 1.))
@@ -2154,10 +2163,19 @@ impl WgpuRasterizer {
                 }
                 if batch.dab_count==0 {continue;}
             }
+            if is_stamp_batch(batch) {
+                if batch.kind != DabBatchKind::Preview {
+                    texture = texture.or(self.missing_brush_texture(&batch.style));
+                    if batch.style.selection.is_some() {
+                        self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute);
+                    }
+                }
+                continue;
+            }
             let missing = self.missing_brush_texture(&batch.style);
             texture = texture.or(missing);
             let dabs = packet.dabs.get(batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize).unwrap_or_default();
-            let far = destination_material::far_entries(BrushPassPlan::for_device(&batch.style, &self.device), packet.dab_batches, position, dabs,
+            let far = destination_material::far_entries(BrushPassPlan::for_style(&batch.style), packet.dab_batches, position, dabs,
                 packet.scene.target_extent(batch.target));
             self.require_brush(far.into_iter().map(|entry| self.pipelines.destination_material.kernel(&batch.style, destination_material::Taps::Far, entry)),
                 &mut compiling.compute);
@@ -2173,6 +2191,34 @@ impl WgpuRasterizer {
                 self.require_brush(&required.render, &mut compiling.render);
                 self.require_brush(&required.compute, &mut compiling.compute);
             }
+        }
+        let stamp_reqs = self.stamp.packet_requirements(
+            &packet,
+            self.device.working_space(),
+            self.document_color.depth.is_float(),
+        );
+        let include_half = !self.document_color.depth.is_float();
+        for mode in stamp::pool::StorageMode::ALL {
+            if stamp_reqs.modes[mode.index()] {
+                self.require_brush(
+                    self.pipelines.stamp.mode_pipelines(mode, include_half, stamp_reqs.resolve_mask_modes[mode.index()]),
+                    &mut compiling.compute,
+                );
+            } else if stamp_reqs.resolve_mask_modes[mode.index()] {
+                self.require_brush(
+                    [self.pipelines.stamp.resolve_mask_pipeline(mode)],
+                    &mut compiling.compute,
+                );
+            }
+        }
+        if stamp_reqs.promote {
+            self.require_brush([&self.pipelines.stamp.promote], &mut compiling.compute);
+        }
+        if stamp_reqs.promote_reduced {
+            self.require_brush([&self.pipelines.stamp.promote_reduced], &mut compiling.compute);
+        }
+        if stamp_reqs.copy_slots {
+            self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
         }
         if !compiling.render.is_empty() || !compiling.compute.is_empty() {
             return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));
@@ -2315,19 +2361,19 @@ impl WgpuRasterizer {
     }
 
     fn preview_from_persistent(&self, batches: &[DabBatch]) -> bool {
-        let mut previews = batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && has_brush_work(batch));
-        let Some(batch) = previews.next() else { return false; };
+        let mut previews = batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch));
+        let Some(_batch) = previews.next() else { return false; };
         self.fill_preview.is_none() && previews.next().is_none()
-            && BrushPassPlan::for_device(&batch.style, &self.device).requires_destination()
     }
 
     fn sparse_preview(batches: &[DabBatch]) -> bool {
-        batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && has_brush_work(batch))
+        batches.iter().filter(|batch| !batch.target.is_coverage() && batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && has_brush_work(batch))
             .all(|batch| (pointwise(&batch.style) || batch.style.execution == BrushExecution::Liquify)
                 && !batch.style.rendering.edge_after_stroke)
     }
 
     fn tracks_stroke_start(batch: &DabBatch) -> bool {
+        if batch.style.is_stamp() { return false; }
         pointwise(&batch.style) && batch.style.opacity < 1. || stable_blender(&batch.style)
     }
 
@@ -2337,14 +2383,16 @@ impl WgpuRasterizer {
     }
 
     fn preview_pages(batches: &[DabBatch], batch: &DabBatch, tiles: &[BrushTile], extent: [u32; 2]) -> std::collections::BTreeSet<[u32; 2]> {
-        if batch.kind != DabBatchKind::Preview || batch.target.is_coverage() || tiles.is_empty() { return Default::default(); }
+        if batch.kind != DabBatchKind::Preview || batch.target.is_coverage() || batch.style.is_stamp() || tiles.is_empty() { return Default::default(); }
         if Self::sparse_preview(batches) { tiles.iter().map(|tile| tile.coordinate).collect() }
         else { page_coordinates(Self::brush_display_damage(batch, tiles, extent)).collect() }
     }
 
     fn brush_display_damage(batch: &DabBatch, tiles: &[BrushTile], extent: [u32; 2]) -> PixelRect {
         let bounds=batch_pixel_rect(batch,extent);
-        if batch.style.execution==BrushExecution::Liquify {
+        if batch.style.is_stamp() {
+            bounds
+        } else if batch.style.execution==BrushExecution::Liquify {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(PixelRect::full(extent))
         } else if pointwise(&batch.style) && !batch.style.rendering.edge_after_stroke {
             tiles.iter().fold(PixelRect::EMPTY,|bounds,tile|bounds.union(page_rect(tile.coordinate))).intersect(bounds)
@@ -2352,8 +2400,8 @@ impl WgpuRasterizer {
     }
 
     fn clears_stroke_starts(&self, batch: &DabBatch, tiles: &[BrushTile], extent: [u32; 2]) -> bool {
-        batch.kind == DabBatchKind::Persistent && batch.stroke_start && batch.style.execution != BrushExecution::Liquify
-            && Self::brush_work_planned(batch, tiles, extent) && BrushPassPlan::for_device(&batch.style, &self.device).requires_destination()
+        !batch.style.is_stamp() && batch.kind == DabBatchKind::Persistent && batch.stroke_start && batch.style.execution != BrushExecution::Liquify
+            && Self::brush_work_planned(batch, tiles, extent)
     }
 
     fn destination_pages(
@@ -2364,8 +2412,8 @@ impl WgpuRasterizer {
         let mut destination_pages = std::collections::BTreeSet::new();
         for (batch, tiles) in batches.iter().zip(tiles).filter(|(batch, _)| {
             batch.kind == DabBatchKind::Persistent
+                && !batch.style.is_stamp()
                 && batch.style.execution != BrushExecution::Liquify
-                && BrushPassPlan::for_device(&batch.style, &self.device).requires_destination()
         }) {
             let revisits = batch.stroke_end && batch.style.rendering.edge_after_stroke;
             if !self.in_place_dry_material(batch) || revisits {
@@ -2578,7 +2626,7 @@ impl WgpuRasterizer {
             if let Some(declaration)=accepting {
                 let stage=scene::PreviewStage::AfterBatch(batch_index);
                 declaration.accept_reaching_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Color,history.clone(),&far)?;
-                if BrushPassPlan::for_device(&batch.style,&self.device).coverage {
+                if BrushPassPlan::for_style(&batch.style).coverage {
                     declaration.accept_reaching_inputs(batch.target,RasterPlane::Color,coordinate,stage,scene::PreviewPass::Coverage,history.clone(),&far)?;
                 }
             }
@@ -2644,8 +2692,7 @@ impl WgpuRasterizer {
     }
 
     fn reorders_dabs(&self,batch:&DabBatch)->bool {
-        batch.dab_count!=0 && (pointwise(&batch.style)||stable_blender(&batch.style))
-            && BrushPassPlan::for_device(&batch.style,&self.device).direct.is_none()
+        batch.dab_count!=0 && !batch.style.is_stamp() && (pointwise(&batch.style)||stable_blender(&batch.style))
     }
     fn prepare_uploads(
         &mut self,
@@ -2659,7 +2706,15 @@ impl WgpuRasterizer {
             .collect();
         let records=packet.dab_batches.len().checked_add(packet.scene.order().len())
             .and_then(|count|count.checked_add(removed_members.len())).ok_or(GpuRasterError::SizeOverflow)?;
-        let mut dabs=packet.dabs.len();
+        let legacy_dab_end = packet
+            .dab_batches
+            .iter()
+            .filter(|batch| !matches!(batch.kind, DabBatchKind::RasterOperation(_)) && !is_stamp_batch(batch) && batch.dab_count > 0)
+            .map(|batch| (batch.first_dab as usize).saturating_add(batch.dab_count as usize))
+            .max()
+            .unwrap_or(0)
+            .min(packet.dabs.len());
+        let mut dabs = legacy_dab_end;
         for (batch,tiles) in packet.dab_batches.iter().zip(batch_tiles.iter()) {
             let end=batch.first_dab.checked_add(batch.dab_count).ok_or(GpuRasterError::InvalidDabRange)?;
             if packet.dabs.get(batch.first_dab as usize..end as usize).is_none() {return Err(GpuRasterError::InvalidDabRange);}
@@ -2675,31 +2730,39 @@ impl WgpuRasterizer {
         self.ensure_upload_capacity(dabs,records)?;
         self.material_records.restart();
         self.dab_upload.clear();
-        self.dab_upload.extend(packet.dabs.iter().copied().map(DabGpu::from));
-        for batch in packet.dab_batches {
-            let range = batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize;
-            dry_material::prepare_geometry(&batch.style, &mut self.dab_upload[range.clone()]);
-            dry_material::prepare_colors(&batch.style, self.device.working_space(), &mut self.dab_upload[range.clone()]);
-        }
-        for (batch, tiles) in packet.dab_batches.iter().zip(batch_tiles) {
-            if !self.reorders_dabs(batch) {continue;}
-            for tile in tiles {
-                if tile.indices.is_empty() || tile.indices.len() == tile.dabs.len() { continue; }
-                let start = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
-                for &index in &tile.indices {
-                    let dab=*self.dab_upload.get(index as usize).ok_or(GpuRasterError::InvalidDabRange)?;
-                    self.dab_upload.push(dab);
+        if legacy_dab_end > 0 {
+            self.dab_upload.resize(legacy_dab_end, DabGpu::ZERO);
+            for batch in packet.dab_batches {
+                if matches!(batch.kind, DabBatchKind::RasterOperation(_)) || is_stamp_batch(batch) || batch.dab_count == 0 {
+                    continue;
                 }
-                let end = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
-                tile.dabs = start..end;
+                let range = batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize;
+                for (dst, &src) in self.dab_upload[range.clone()].iter_mut().zip(&packet.dabs[range.clone()]) {
+                    *dst = DabGpu::from(src);
+                }
+                dry_material::prepare_geometry(&batch.style, &mut self.dab_upload[range.clone()]);
+                dry_material::prepare_colors(&batch.style, self.device.working_space(), &mut self.dab_upload[range.clone()]);
             }
-        }
-        if !packet.dabs.is_empty() {
-            self.uploads.write(
-                encoder,
-                &self.dab_buffer,
-                dab_bytes(&self.dab_upload),
-            )?;
+            for (batch, tiles) in packet.dab_batches.iter().zip(batch_tiles) {
+                if !self.reorders_dabs(batch) {continue;}
+                for tile in tiles {
+                    if tile.indices.is_empty() || tile.indices.len() == tile.dabs.len() { continue; }
+                    let start = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
+                    for &index in &tile.indices {
+                        let dab=*self.dab_upload.get(index as usize).ok_or(GpuRasterError::InvalidDabRange)?;
+                        self.dab_upload.push(dab);
+                    }
+                    let end = u32::try_from(self.dab_upload.len()).map_err(|_| GpuRasterError::SizeOverflow)?;
+                    tile.dabs = start..end;
+                }
+            }
+            if !self.dab_upload.is_empty() {
+                self.uploads.write(
+                    encoder,
+                    &self.dab_buffer,
+                    dab_bytes(&self.dab_upload),
+                )?;
+            }
         }
         let used = self.style_stride as usize * records;
         let mut style_changed = self.style_upload.len() != used
@@ -2707,6 +2770,9 @@ impl WgpuRasterizer {
         self.style_upload.resize(used, 0);
         for index in 0..packet.dab_batches.len() {
             let batch = &packet.dab_batches[index];
+            if matches!(batch.kind, DabBatchKind::RasterOperation(_)) || is_stamp_batch(batch) {
+                continue;
+            }
             let block = self.dry_material_block(batch);
             let mut record = StyleGpu::brush(self.target_extent(batch.target), batch, block, &self.device, self.paper_style(&batch.style));
             if self.compact_preview_contribution(batch) {
@@ -2803,7 +2869,7 @@ impl WgpuRasterizer {
 
     fn preview_material_plans(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>],from_persistent:bool)->Result<Vec<Vec<BrushTile>>,GpuRasterError> {
         packet.dab_batches.iter().zip(plans).map(|(batch,tiles)| {
-            if batch.kind==DabBatchKind::Preview && !batch.target.is_coverage() && BrushPassPlan::for_device(&batch.style,&self.device).requires_destination() {
+            if batch.kind==DabBatchKind::Preview && !batch.target.is_coverage() && !batch.style.is_stamp() {
                 self.accepted_material_tiles(batch,BrushEncodingContext {source:packet.scene,batches:packet.dab_batches,dabs:packet.dabs,tiles,target_extent:self.target_extent(batch.target),
                     target:BrushEncodingTarget::Preview {from_persistent}}).map(|tiles|tiles.into_owned())
             }else {Ok(tiles.clone())}
@@ -2871,53 +2937,6 @@ impl WgpuRasterizer {
         );
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Brush batch encoding keeps target, scissor, bind group, and instance offset explicit")]
-    fn encode_batch_to_target(
-        &self,
-        encoder: &mut crate::submission::CommandEncoder,
-        batch_index: usize,
-        batch: &DabBatch,
-        target: &wgpu::TextureView,
-        scissor: PixelRect,
-        binding: &wgpu::BindGroup,
-        target_offset: u32,
-    ) -> Result<(), GpuRasterError> {
-        let start = batch.first_dab as u64 * mem::size_of::<DabGpu>() as u64;
-        let end = start
-            .checked_add(batch.dab_count as u64 * mem::size_of::<DabGpu>() as u64)
-            .ok_or(GpuRasterError::InvalidDabRange)?;
-        if end > self.dab_capacity_bytes {
-            return Err(GpuRasterError::InvalidDabRange);
-        }
-        let plan = BrushPassPlan::for_device(&batch.style, &self.device);
-        let direct = plan.direct.expect("destination brushes use the material encoder");
-        let pipeline = self.pipelines.direct(direct);
-        let key = Self::texture_set_key(&batch.style);
-        let texture_set = self
-            .texture_sets
-            .iter()
-            .find(|set| set.key == key)
-            .expect("advanced brush resources are prepared before encoding");
-        let mut pass = encoder.color_pass("layer raster brush batch", target, wgpu::LoadOp::Load);
-        pass.set_scissor_rect(
-            scissor.min_x(),
-            scissor.min_y(),
-            scissor.width(),
-            scissor.height(),
-        );
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(
-            0,
-            &self.style_bind_group,
-            &[batch_index as u32 * self.style_stride as u32],
-        );
-        pass.set_bind_group(1, binding, &[target_offset]);
-        pass.set_bind_group(2, &texture_set.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.dab_buffer.slice(start..end));
-        pass.draw(0..4, 0..batch.dab_count);
-        Ok(())
-    }
-
     fn prepare_target_selection(
         &mut self,
         encoder: &mut crate::submission::CommandEncoder,
@@ -2968,43 +2987,11 @@ impl WgpuRasterizer {
             return result;
         }
 
-        let plan = BrushPassPlan::for_device(&batch.style, &self.device);
-        if plan.requires_destination() {
-            self.material_reads=(!pointwise(&batch.style)).then(IdMap::default);
-            let encoded=self.encode_material_batch(encoder, batch_index, batch, context);
-            self.retouch_drawn();
-            self.material_reads=None;
-            encoded?;
-            return Ok(());
-        }
-
-        let preview=context.target.is_preview();
-        for tile in context.tiles {
-            self.accepted_raster_output(batch.target,if preview {RasterOutput::PreviewColor(tile.coordinate)}else {RasterOutput::Color(tile.coordinate)})?;
-            let receipt=encoder.submission();
-            let intent=self.raster_intent(batch.target,RasterPlane::Color,tile.coordinate)?;
-            let expected=if preview {
-                let page=prepared_raster_output(self.preview_pages.iter().find(|page|page.coordinate==tile.coordinate))?;
-                Some(self.preview_expected(batch.target,RasterPlane::Color,page.coordinate,scene::PreviewStage::BeforeBatch(batch_index))?)
-            }else {None};
-            let ticket=preview.then(||self.preview_version(batch.target,RasterPlane::Color,tile.coordinate,scene::PreviewStage::AfterBatch(batch_index))).transpose()?;
-            let pages=if preview {&mut self.preview_pages}else {&mut self.paint_layers.iter_mut().find(|layer|layer.id==batch.target)
-                .ok_or(GpuRasterError::MissingPaintLayer(batch.target))?.pages};
-            let page=prepared_raster_output(pages.iter_mut().find(|page|page.coordinate==tile.coordinate))?;
-            let write=if let Some(expected)=&expected {page.active_mut().revise(expected,&receipt)}else {page.active_mut().write(&intent,&receipt)}
-                .ok_or(GpuRasterError::Invariant("prepared encode brush batch state is inconsistent"))?;
-            let ticket=ticket.map(|ticket|ticket.written(write.complete()));
-            let target=write.value().view.clone();
-            let output=write.encoded(ticket.as_ref().map_or_else(||layer_core::raster::ContentName::fresh().into(),|ticket|ticket.version().clone()))
-                .certified(resident::Delta::InPlace(tile.local));
-            self.encode_batch_to_target(encoder,batch_index,batch,&target,tile.local,self.paint_target_binding(&batch.style),
-                self.layer_target_offset(batch.target,tile.coordinate))?;
-            let actual=encoder.submission();let written=output.publish(&actual);
-            if preview {
-                self.preview_pages.iter_mut().find(|page|page.coordinate==tile.coordinate).unwrap().derived=
-                    ticket;
-            }else {self.record_raster_write(batch.target,written)?;}
-        }
+        self.material_reads=(!pointwise(&batch.style)).then(IdMap::default);
+        let encoded=self.encode_material_batch(encoder, batch_index, batch, context);
+        self.retouch_drawn();
+        self.material_reads=None;
+        encoded?;
         Ok(())
     }
 
@@ -3359,6 +3346,9 @@ impl WgpuRasterizer {
         self.end_lane_with(loss.clone());
         if let Some(regions) = &mut self.regions { regions.end_waiting_with(&loss); }
         if let Some(pending) = self.settling.take() { pending.stop(&loss.to_string()); }
+        self.stamp.fail_pending_publications(&loss.to_string());
+        self.stamp.cancel_all();
+        self.stamp.force_reclaim_all();
         self.device.post_completion();
     }
     fn gpu_results_pending(&self) -> bool { self.frame_results_pending() || self.thumbnails_pending() }
@@ -3653,6 +3643,7 @@ impl CanvasRenderer for WgpuRasterizer {
             self.scene=previous.scene.take();
             std::mem::swap(&mut self.scene_tiers,&mut previous.scene_tiers);
             self.retired_display_bytes=residency::Tier::within(&self.scene_tiers.display);
+            self.stamp.rebind_preview_tier(&self.scene_tiers.display);
             self.device.analysis_memory=residency::Tier::within(&self.scene_tiers.display);
             self.transforms=self.transforms.take().map(|transforms|transforms.charged(&self.scene_tiers.display));
             previous.transforms=previous.transforms.take().map(|transforms|transforms.charged(&previous.scene_tiers.display));
@@ -3736,12 +3727,38 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refusals.pop_front() }
     fn has_pending_submission(&self) -> bool { self.settling.is_some() }
+    fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+        let damaged = self.stamp.set_display(display);
+        if damaged.is_empty() {
+            return;
+        }
+        let scene_snapshot = self
+            .settling
+            .as_ref()
+            .map(|p| p.frame.scene.clone())
+            .or_else(|| self.artwork_frame.as_ref().map(|f| f.scene.clone()));
+        if let Some(snapshot) = scene_snapshot {
+            let scene = snapshot.view();
+            for (target, rect) in damaged {
+                let doc = brush_tiles::document_damage(scene, target, rect, self.document_extent);
+                if !doc.is_empty() {
+                    self.document_damage.push(doc);
+                }
+            }
+        } else if !self.document_extent.contains(&0) {
+            self.document_damage.push(PixelRect::full(self.document_extent));
+        }
+    }
+    fn expedite_pending_merge(&mut self) {
+        self.stamp.set_merge_urgent();
+    }
     fn next_frame(&self) -> layer_render::FrameDemand { self.frame_demand() }
     fn waits_for_frame_slot(&self) -> bool { self.frame_slot_blocked() }
     fn skipped_filter_previews(&self) -> u64 { self.filter_skips }
     fn refused_filter_bakes(&self) -> u64 { self.filter_refusals }
     fn poll_pending(&mut self, view: layer_render::ViewState) -> Result<(), Self::Error> {
         self.settle_device_loss();
+        self.reconcile_stamp_frame();
         self.observed_completions.store(self.device.completions(), std::sync::atomic::Ordering::Release);
         self.refresh_memory_limits();
         if let Some((selection,wait)) = self.pending_display_selection.clone() && wait.eligible(self).is_some() { self.set_selection_outline(Some(&selection))?; }
@@ -3751,6 +3768,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.memory.claim(claimant);
         if let Some(operation) = operation && (self.take_lane_failure(operation).is_some() || result.as_ref().is_err_and(Self::is_memory_refusal)) {
             drop(self.settling.take());
+            self.stamp.cancel_merge();
             self.refusals.push_back(self.drawn.refusal(operation));
         }
         self.report_lane_end(None);
@@ -4069,25 +4087,67 @@ impl CanvasRenderer for WgpuRasterizer {
     }
 }
 impl WgpuRasterizer {
+    fn step_native_capture_window(
+        &mut self,
+        capture: &mut raster::native_edit::NativeJob,
+        encoder: &mut submission::CommandEncoder,
+        allow_first_when_tight: bool,
+    ) -> Result<bool, GpuRasterError> {
+        let mut any = false;
+        let mut batches = 0usize;
+        while batches < 4
+            && capture.window_open()
+            && !capture.complete()
+            && ((allow_first_when_tight && batches == 0) || encoder.can_fit_passes(4))
+        {
+            if !self.step_native_rasters(capture, encoder)? {
+                break;
+            }
+            any = true;
+            batches += 1;
+        }
+        Ok(any)
+    }
+
+    fn redraw_stamp_display(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
+        if !self.stamp.display_dirty() {
+            return Ok(());
+        }
+        let Some(frame) = self.settling.as_ref().map(|p| p.frame.clone()) else {
+            return Ok(());
+        };
+        let packet = frame.display_only(self.document_extent, view);
+        match self.submit_frame(packet, None, true, web_time::Instant::now()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_preparation_pending() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn settle_pending(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
         let turn = web_time::Instant::now();
         let Some(pending) = self.settling.as_mut() else { return Ok(()); };
         let moving = std::mem::replace(&mut pending.view, view) != view;
-        if moving || !self.settling_ready() { return Ok(()); }
+        if moving || !self.settling_ready() {
+            return self.redraw_stamp_display(view);
+        }
         let Some(mut pending) = self.settling.take() else { return Ok(()); };
         let healing = self.retouch.as_ref().is_some_and(|s| s.heal_pending());
-        if !healing && pending.capture.is_none() {
-            pending.capture=match self.prepare_native_rasters(pending.frame.scene.view(),None) {
+        let stamp_merging = self.stamp.merge_pending();
+        let private_pub = pending.frame.stamp_publication.clone();
+        let private_ref = private_pub.as_ref().map(|(t, r)| (*t, r));
+        if !healing && !stamp_merging && pending.capture.is_none() {
+            pending.capture=match self.prepare_native_rasters_with_admission(pending.frame.scene.view(),private_ref,None,Some(&mut pending.native_admission)) {
                 Ok(capture)=>capture,
-                Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return Ok(());},
+                Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return self.redraw_stamp_display(view);},
                 Err(error)=>return Err(error),
             };
         }
-        let work = healing || pending.capture.as_ref().is_some_and(|capture| !capture.complete());
+        let work = healing || stamp_merging || pending.capture.as_ref().is_some_and(|capture| !capture.complete());
         if healing { self.record_restore_uploads(|r, encoder| r.drain_image_decodes(encoder))?; }
-        if !healing && let Some(capture) = &mut pending.capture {
+        if !healing && !stamp_merging && let Some(capture) = &mut pending.capture {
             match self.admit_native_window(capture) {
-                Err(error) if error.is_preparation_pending() => { self.settling = Some(pending); return Ok(()); },
+                Err(error) if error.is_preparation_pending() => { self.settling = Some(pending); return self.redraw_stamp_display(view); },
                 result => result?,
             }
         }
@@ -4102,7 +4162,49 @@ impl WgpuRasterizer {
                     Err(error) if error.is_preparation_pending()=>{self.settling=Some(pending);return Ok(());},
                     result=>result?,
                 }
-            } else if let Some(capture) = &mut pending.capture { self.step_native_rasters(capture, &mut encoder)? } else { false };
+            } else if stamp_merging {
+                let urgent = self.stamp.take_merge_urgent();
+                let chunk_limit = if urgent { usize::MAX } else { stamp::IDLE_MERGE_CHUNK_PAGES };
+                let done_merge = match self.step_stamp_merge_pages(&mut encoder, chunk_limit) {
+                    Ok(stepped) => stepped,
+                    Err(error) if error.is_preparation_pending() => {
+                        if urgent {
+                            self.stamp.set_merge_urgent();
+                        }
+                        self.settling = Some(pending);
+                        return self.redraw_stamp_display(view);
+                    }
+                    Err(error) => {
+                        self.stamp.cancel_merge();
+                        return Err(error);
+                    }
+                };
+                if done_merge
+                    && !self.stamp.merge_pending()
+                    && pending.capture.is_none()
+                    && encoder.can_fit_passes(4)
+                {
+                    let sub = encoder.submission();
+                    match self.prepare_native_rasters_with_admission(pending.frame.scene.view(), private_ref, Some(&sub), Some(&mut pending.native_admission)) {
+                        Ok(Some(mut capture)) => match self.admit_native_window(&mut capture) {
+                            Ok(()) => {
+                                self.step_native_capture_window(&mut capture, &mut encoder, false)?;
+                                pending.capture = Some(capture);
+                            }
+                            Err(error) if error.is_preparation_pending() => {
+                                pending.capture = Some(capture);
+                            }
+                            Err(error) => return Err(error),
+                        },
+                        Ok(None) => {}
+                        Err(error) if error.is_preparation_pending() => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                done_merge
+            } else if let Some(capture) = &mut pending.capture {
+                self.step_native_capture_window(capture, &mut encoder, true)?
+            } else { false };
             self.telemetry.end(encoder.diagnostics());
             debug_assert!(stepped);
             self.apply_frame_grants(&mut encoder);
@@ -4111,14 +4213,33 @@ impl WgpuRasterizer {
             self.hold_background(false,&encoder);
             self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
             self.telemetry.submitted(&self.queue);
+            let ready_commit = !healing
+                && !self.stamp.merge_pending()
+                && pending.frame.stamp_publication.is_some()
+                && pending.capture.as_ref().is_some_and(|capture| capture.complete());
             self.settling = Some(pending);
+            if ready_commit && self.prepare_settlement(view) {
+                let Some(mut pending) = self.settling.take() else { return Ok(()); };
+                let frame = pending.frame.clone();
+                let native = pending.capture.take().map(|capture| capture.frame);
+                let held_preview = self.transform_preview.take();
+                let result = self.submit_frame(frame.settlement(self.document_extent, view, native.is_none()), native, true, turn);
+                self.transform_preview = held_preview;
+                debug_assert!(!result.as_ref().is_err_and(GpuRasterError::is_preparation_pending), "a ready settlement must not defer preparation during submission");
+                result?;
+                self.release_unused_retouch();
+            } else {
+                self.redraw_stamp_display(view)?;
+            }
         } else {
             self.settling = Some(pending);
-            if !self.prepare_settlement(view) { return Ok(()); }
+            if !self.prepare_settlement(view) { return self.redraw_stamp_display(view); }
             let Some(mut pending) = self.settling.take() else { return Ok(()); };
             let frame = pending.frame.clone();
             let native = pending.capture.take().map(|capture| capture.frame);
+            let held_preview = self.transform_preview.take();
             let result = self.submit_frame(frame.settlement(self.document_extent, view, native.is_none()), native, true, turn);
+            self.transform_preview = held_preview;
             debug_assert!(!result.as_ref().is_err_and(GpuRasterError::is_preparation_pending), "a ready settlement must not defer preparation during submission");
             result?;
             self.release_unused_retouch();
@@ -4188,7 +4309,8 @@ impl WgpuRasterizer {
     }
     fn empty_artwork_frame(&self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> bool {
         packet.commit_rasters && !packet.composite_all && !packet.reset_layers && packet.restore_rasters.is_empty()
-            && packet.dabs.is_empty() && packet.dab_batches.is_empty()
+            && packet.dabs.is_empty() && packet.dab_batches.is_empty() && packet.stamp_publication.is_none()
+            && !self.stamp.display_dirty()
             && preview.is_none() && self.transform_preview.is_none()
             && self.fill_preview.as_ref().map(layer_render::FillPreview::key)==self.fill_preview_drawn()
             && self.transform_damage.is_empty()
@@ -4223,10 +4345,17 @@ impl WgpuRasterizer {
         let revision = self.composite_revision;
         let submitted = self.metrics.submissions;
         let navigator_revision = self.navigator.revision;
+        let had_settling = self.settling.is_some();
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun);
         self.abandon_wet();
         self.wet_plan = Default::default();
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
+        if (result.is_err() || self.metrics.submissions == submitted) && !had_settling {
+            if let Some(pending) = self.settling.take() {
+                pending.disarm();
+            }
+        }
+        self.reconcile_stamp_frame();
         self.release_original_room();
         self.end_frame_memory();
         self.fit_grants();
@@ -4473,8 +4602,12 @@ impl WgpuRasterizer {
         };
         self.validate_and_prepare_brush_resources(packet.dab_batches)?;
         let blending_changed = std::mem::replace(&mut self.blend_space, packet.blend_space) != packet.blend_space;
-        let same_artwork = self.artwork_frame.as_ref().is_some_and(|frame| frame.same_artwork(packet));
+        let stamp_display_dirty = self.stamp.display_dirty();
+        let same_artwork = !self.stamp.has_preview()
+            && !stamp_display_dirty
+            && self.artwork_frame.as_ref().is_some_and(|frame| frame.same_artwork(packet));
         let same_preview = self.preview_valid
+            && !stamp_display_dirty
             && packet.commit_rasters
             && !packet.reset_layers
             && packet.restore_rasters.is_empty()
@@ -4496,7 +4629,7 @@ impl WgpuRasterizer {
             self.scale_display = Some(cache);
             rebuilt
         } else { false };
-        let packet = FramePacket { composite_all: packet.composite_all || blending_changed, ..packet };
+        let packet = FramePacket { composite_all: packet.composite_all || blending_changed || stamp_display_dirty, ..packet };
         self.prepare_selection_previews(packet)?;
         let mut batch_tiles=brush_tiles::plan_packet(FramePacket {dab_batches:original_batches,..packet},|target|self.target_extent(target))?;
         let reset = packet.reset_layers || resized;
@@ -4507,7 +4640,9 @@ impl WgpuRasterizer {
         let mut artwork_damage=self.transform_damage.iter().any(|(_,bounds)|!bounds.is_empty())
             || self.transform_preview.is_none() && self.transforms.as_ref().is_some_and(|transforms|transforms.has_preview());
         self.note_retouch_batches(packet.dab_batches, reset);
+        self.reconcile_stamp_frame();
         if reset {
+            self.stamp.cancel_all();
             if let Some(liquify) = &mut self.liquify { liquify.reset(); }
             self.layer_masks.pages.clear();
             if let Some(t) = &mut self.transforms {
@@ -4549,6 +4684,9 @@ impl WgpuRasterizer {
             self.transform_preview = None;
         }
         artwork_damage|=self.transform_damage.iter().any(|(_,bounds)|!bounds.is_empty());
+        for &(target, _) in packet.restore_rasters {
+            self.stamp.cancel_target(target);
+        }
         let raster_damage = self.reconcile_rasters(
             FramePacket {
                 dab_batches: original_batches,
@@ -4576,7 +4714,7 @@ impl WgpuRasterizer {
         let old_preview_level = self.preview_level;
         let old_preview_contribution = self.preview_contribution;
         let mut dirty = PixelRect::EMPTY;
-        if moving_images_changed { dirty = PixelRect::full(packet.document_extent); }
+        if moving_images_changed || stamp_display_dirty { dirty = PixelRect::full(packet.document_extent); }
         let mut new_preview_damage = PixelRect::EMPTY;
         let mut new_preview_layer = None;
         let mut new_preview_requires_base = false;
@@ -4590,20 +4728,17 @@ impl WgpuRasterizer {
             dirty = self.stroke_finish_pages(batch).fold(dirty, |damage, page| {
                 damage.union(page_rect(page).intersect(PixelRect::full(packet.document_extent)))
             });
-            if tiles.is_empty() || (batch.style.execution != BrushExecution::Liquify && (batch_dirty.is_empty() || dabs.is_empty())) {
+            if (!is_stamp_batch(batch) && tiles.is_empty()) || (batch.style.execution != BrushExecution::Liquify && (batch_dirty.is_empty() || dabs.is_empty())) {
                 continue;
             }
-            if batch.kind == DabBatchKind::Preview {
+            if batch.kind == DabBatchKind::Preview && !is_stamp_batch(batch) {
                 new_preview_footprint.extend(Self::preview_pages(packet.dab_batches, batch, tiles, self.target_extent(batch.target)));
                 if new_preview_layer.is_some_and(|id| id != batch.target) {
                     return Err(GpuRasterError::MultiplePreviewLayers);
                 }
                 new_preview_layer = Some(batch.target);
                 new_preview_damage = new_preview_damage.union(visual_dirty);
-                let plan = BrushPassPlan::for_device(&batch.style, &self.device);
-                new_preview_requires_base |=
-                    plan.requires_destination() || batch.style.mode == DabMode::Erase
-                    || packet.scene.color_mode(batch.target) != layer_core::color::LayerColorMode::FullColor;
+                new_preview_requires_base = true;
             }
             if batch.kind != DabBatchKind::Preview {
                 dirty = dirty.union(visual_dirty);
@@ -4679,7 +4814,7 @@ impl WgpuRasterizer {
                 unchanged && !display_rebuilt,
                 &mut encoder,
             );
-            if settled_commit.is_some() {
+            if settled_commit.is_some() || stamp_display_dirty {
                 changed_cells.force_all();
             }
             if let Some(scene) = &mut self.scene {
@@ -4720,8 +4855,7 @@ impl WgpuRasterizer {
 
         let stamps=self.scale_display.as_ref().and_then(|cache|cache.contact_stamps(packet));
         if stamps.is_none() {self.held_brush=None;}
-        self.brush_inputs=if packet.dab_batches.iter().any(|batch|!batch.target.is_coverage()
-            && BrushPassPlan::for_device(&batch.style,&self.device).requires_destination()) {
+        self.brush_inputs=if packet.dab_batches.iter().any(|batch|!batch.target.is_coverage() && !batch.style.is_stamp()) {
             Some(self.prepare_brush_inputs(new_preview_layer,stamps.clone())?)
         }else {None};
 
@@ -4790,6 +4924,16 @@ impl WgpuRasterizer {
         }
 
         self.validate_raster_outputs()?;
+        self.reconcile_stamp_frame();
+        self.stamp.begin_frame();
+        let mut stamp_extra_damage: Vec<(SourceTarget, PixelRect)> = Vec::new();
+        if settled_commit.is_none() {
+            if let Some((target, old_bounds)) = self.stamp.note_preview_clear_damage() {
+                stamp_extra_damage.push((target, old_bounds));
+                dirty = dirty.union(brush_tiles::document_damage(packet.scene, target, old_bounds, packet.document_extent));
+            }
+            self.stamp.clear_preview();
+        }
         self.encode_mask_dabs(
             &mut encoder,
             packet,
@@ -4797,6 +4941,14 @@ impl WgpuRasterizer {
             &committed_preview,
             false,
         )?;
+        if self.stamp.merge_pending() && self.settling.is_none() {
+            self.settling = Some(artwork::PendingFrame::new(
+                Arc::new(artwork::Frame::new(packet, context.clone())),
+                requested_view,
+                packet.operation(),
+                self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
+            ));
+        }
 
         if let Some(started) = started { cpu_phases[0] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.paint");
@@ -4853,6 +5005,37 @@ impl WgpuRasterizer {
                 ));
                 continue;
             }
+            if batch.style.is_stamp() {
+                if batch.dab_count > 0 {
+                    let color_mode = packet.scene.color_mode(batch.target);
+                    let d = self.encode_stamp_batch(&mut encoder, batch, packet.dabs, false, color_mode, requested_view, false)?;
+                    if !d.is_empty() {
+                        stamp_extra_damage.push((batch.target, d));
+                        dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
+                    }
+                }
+                if batch.stroke_end {
+                    let cooperative = packet.commit_rasters
+                        && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
+                    let merged = self.begin_stamp_merge(&mut encoder, packet.scene, batch.target, batch.stroke_id, cooperative)?;
+                    if !merged.is_empty() {
+                        stamp_extra_damage.push((batch.target, merged));
+                        dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, merged, packet.document_extent));
+                        if !packet.commit_rasters {
+                            self.transform_damage.push((batch.target, merged));
+                        }
+                    }
+                    if cooperative && self.stamp.merge_pending() && self.settling.is_none() {
+                        self.settling = Some(artwork::PendingFrame::new(
+                            Arc::new(artwork::Frame::new(packet, context.clone())),
+                            requested_view,
+                            packet.operation(),
+                            self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
+                        ));
+                    }
+                }
+                continue;
+            }
             self.encode_brush_batch(
                 &mut encoder,
                 index,
@@ -4865,14 +5048,19 @@ impl WgpuRasterizer {
                     target: BrushEncodingTarget::Persistent,
                 },
             )?;
-            if batch.stroke_end && BrushPassPlan::for_device(&batch.style, &self.device).stroke_edge {
+            if batch.stroke_end && BrushPassPlan::for_style(&batch.style).stroke_edge {
                 self.encode_stroke_edge(&mut encoder, index, batch)?;
             }
             if batch.stroke_end && batch.style.execution.heals() {
                 let cooperative = !packet.reset_layers && packet.dab_batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
                 self.encode_heal(batch, &mut encoder, cooperative)?;
                 if cooperative && self.retouch.as_ref().is_some_and(|s| s.heal_pending()) {
-                    self.settling = Some(artwork::PendingFrame::new(Arc::new(artwork::Frame::new(packet, context.clone())), requested_view, packet.operation()));
+                    self.settling = Some(artwork::PendingFrame::new(
+                        Arc::new(artwork::Frame::new(packet, context.clone())),
+                        requested_view,
+                        packet.operation(),
+                        self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
+                    ));
                 }
             }
         }
@@ -4880,7 +5068,12 @@ impl WgpuRasterizer {
         self.finish_wet(painting, frame_start, &mut encoder)?;
         artwork_damage |= self.wet.writes() != washes;
 
-        if self.settling.is_some() {
+        let stamp_merging = self.stamp.merge_pending();
+        if self.settling.is_some()
+            && !stamp_merging
+            && !self.stamp.has_active()
+            && !self.stamp.display_dirty()
+        {
             self.clear_preview_stamps();
             self.uploads.finish(&encoder);
             self.telemetry.phase_end(0, encoder.diagnostics());
@@ -4901,11 +5094,16 @@ impl WgpuRasterizer {
         let replay_window = !packet.commit_rasters && packet.dab_batches.iter().any(|batch| batch.kind == DabBatchKind::Persistent);
         let native_commit = match settled_commit {
             Some(frame) => Some(frame),
-            None if replay_window => None,
-            None => match self.encode_native_rasters(packet.scene,&mut encoder) {
+            None if replay_window || stamp_merging || self.settling.is_some() => None,
+            None => match self.encode_native_rasters(packet.scene, packet.stamp_publication, &mut encoder) {
                 Ok(commit)=>commit,
                 Err(error) if error.is_preparation_pending()=>{
-                    self.settling=Some(artwork::PendingFrame::new(Arc::new(artwork::Frame::new(packet,context.clone())),requested_view,packet.operation()));
+                    self.settling = Some(artwork::PendingFrame::new(
+                        Arc::new(artwork::Frame::new(packet, context.clone())),
+                        requested_view,
+                        packet.operation(),
+                        self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
+                    ));
                     None
                 },
                 Err(error)=>return Err(error),
@@ -4957,6 +5155,34 @@ impl WgpuRasterizer {
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
             requires_base:new_preview_requires_base || original_batches.iter().any(|batch|batch.kind==DabBatchKind::Preview && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
         reuse_preview&=declaration_matches;
+        if self.frame_pace.allow_stamp_preview() {
+            let stamp_previews: Vec<&DabBatch> = packet
+                .dab_batches
+                .iter()
+                .filter(|batch| batch.kind == DabBatchKind::Preview && batch.style.is_stamp() && batch.dab_count > 0)
+                .collect();
+            for batch in &stamp_previews {
+                let allow_display_preview = stamp_previews
+                    .iter()
+                    .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)
+                    .count()
+                    == 1;
+                let color_mode = packet.scene.color_mode(batch.target);
+                let d = self.encode_stamp_batch(
+                    &mut encoder,
+                    batch,
+                    packet.dabs,
+                    true,
+                    color_mode,
+                    requested_view,
+                    allow_display_preview,
+                )?;
+                if !d.is_empty() {
+                    stamp_extra_damage.push((batch.target, d));
+                    dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
+                }
+            }
+        }
         self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,true)?;
         if let Some(layer_id) =
             new_preview_layer.filter(|_| !reuse_preview && (fill_preview.is_none() || fill_changed))
@@ -4999,7 +5225,7 @@ impl WgpuRasterizer {
             for output in self.accepted_previews(layer_id) {
                 let RasterOutput::PreviewCoverage(coordinate,slabs,rgba)=output else {continue;};
                 let batch=prepared_raster_output(packet.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview && batch.target==layer_id
-                    && BrushPassPlan::for_device(&batch.style,&self.device).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
+                    && BrushPassPlan::for_style(&batch.style).coverage && stroke_coverage_slabs(&batch.style)==slabs && stable_blender(&batch.style)==rgba
                     && !batch_pixel_rect(batch,self.target_extent(batch.target)).intersect(page_rect(coordinate)).is_empty()))?;
                 let index=prepared_raster_output(self.preview_coverage_pages.iter().position(|page|page.matches(coordinate,&batch.style)))?;
                 let intent=self.raster_intent(layer_id,RasterPlane::Color,coordinate)?;
@@ -5025,7 +5251,7 @@ impl WgpuRasterizer {
                 .dab_batches
                 .iter()
                 .enumerate()
-                .filter(|(_, batch)| batch.kind == DabBatchKind::Preview)
+                .filter(|(_, batch)| batch.kind == DabBatchKind::Preview && !batch.style.is_stamp())
             {
                 self.encode_brush_batch(
                     &mut encoder,
@@ -5124,6 +5350,9 @@ impl WgpuRasterizer {
                     { include(batch.target, scene::scale::Damage::tile_region(tile)); }
                 }
             }
+            for &(id, region) in &stamp_extra_damage {
+                include(id, region);
+            }
         }
         for &(layer, bounds) in &self.transform_damage {
             let bounds = pixel_rect(
@@ -5208,7 +5437,7 @@ impl WgpuRasterizer {
         self.prefetch_retouch(&frame, moving, &mut encoder)?;
         self.prefetch_regions(&frame,&mut encoder,&mut work)?;
         let settled = !motion && !reset && !animated && !display_rebuilt && unchanged && dirty.is_empty()
-            && original_batches.is_empty() && packet.dabs.is_empty() && native_commit.is_none();
+            && original_batches.is_empty() && packet.dabs.is_empty() && native_commit.is_none() && !stamp_merging;
         if match scene::scale::Floor::publish(self,&mut encoder,settled) {Err(error) if error.is_preparation_pending()=>false,result=>result?} {
             let visible=display_mips::view_bounds(packet.view,self.document_extent,0).unwrap_or(PixelRect::EMPTY);
             let holes=self.selected_display_cache().map_or(visible,|cache|cache.hole_area(visible));
@@ -5240,6 +5469,13 @@ impl WgpuRasterizer {
         self.last_submission = Some(submission.clone());
         if let Some(commit) = native_commit {
             self.finish_native_rasters(commit, true)?;
+        } else if self.native_edit.is_none()
+            && self.settling.is_none()
+            && !stamp_merging
+            && let Some((_, pub_rev)) = packet.stamp_publication
+            && pub_rev.try_data().is_none()
+        {
+            let _ = pub_rev.publish(Ok(layer_core::raster::RasterData::default()));
         }
         if animated || !packet.dabs.is_empty() || artwork_damage || preview_changed || motion_changed || fill_changed
             || self.artwork_frame.as_ref().is_none_or(|old| !old.same_artwork(packet)) {
@@ -5250,6 +5486,7 @@ impl WgpuRasterizer {
         test_support::observe_submitted_artwork(FramePacket {dab_batches:original_batches,..packet}, artwork_revision_before, self.artwork_revision);
         self.submitted_context = Some(context);
         self.artwork_frame = Some(frame);
+        self.stamp.clear_display_dirty();
         self.transform_damage.clear();
         self.document_damage.clear();
         self.metrics.submissions = self.metrics.submissions.saturating_add(1);
@@ -5301,6 +5538,27 @@ fn midpoint_contact(mut dab:Dab)->Dab {
     if length2>0.00001 {dab.rotation=angle.map(|v|v/length2.sqrt().max(0.00001));}
     dab.previous=[dab.radii[0],dab.radii[1],dab.rotation[0],dab.rotation[1]];
     dab
+}
+
+impl DabGpu {
+    const ZERO: Self = Self {
+        dab: Dab {
+            center: layer_core::Point { x: 0., y: 0. },
+            radii: [0.; 2],
+            rotation: [0.; 2],
+            motion: [0.; 2],
+            color_rgba_linear: [0.; 4],
+            flow: 0.,
+            hardness: 0.,
+            texture_sign: [0.; 2],
+            material: [0.; 4],
+            previous: [0.; 4],
+            contact: [0.; 4],
+            previous_contact: [0.; 4],
+        },
+        metric: [0.; 4],
+        invariants: [0.; 4],
+    };
 }
 
 impl From<Dab> for DabGpu {
@@ -5840,13 +6098,11 @@ fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule
         let device = device.for_recipe();
         Deferred::new(move || {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("layer textured dry brush shader"),
+                label: Some("layer relief mask brush shader"),
                 source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
-                    &working_color::shader(&device),
                     include_str!("brush_types.wgsl"), include_str!("advanced_brush.wgsl"),
-                    include_str!("brush_math.wgsl"), include_str!("paper_sample.wgsl"), include_str!("contact_field.wgsl"),
-                    include_str!("analytic_coverage.wgsl"), include_str!("brush_coverage.wgsl"),
-                    include_str!("contact.wgsl"), &dry_material::relief_source(u32::MAX),
+                    include_str!("brush_math.wgsl"), include_str!("paper_sample.wgsl"),
+                    include_str!("contact_field.wgsl"), &dry_material::relief_source(u32::MAX),
                     include_str!("selection_clip.wgsl"),
                 ])),
             })
@@ -5854,14 +6110,12 @@ fn advanced_brush_shader(device: &PipelineDevice) -> Deferred<wgpu::ShaderModule
 }
 
 fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pipelines {
-    let advanced_brush = advanced_brush_shader(device);
-    // Native hosts request this feature only after checking Float32 read/write
-    // storage support. Each dry invocation owns exactly one destination texel.
     let material_layouts = [layouts.target, layouts.material, layouts.advanced_texture];
     let outputs = dry_material::output_layouts(device, false);
     let dry_material = dry_material::Pipelines::new(device, material_layouts,
         device.features().contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES), &outputs);
     let destination_material = destination_material::Pipelines::new(device, material_layouts, outputs);
+    let stamp = stamp::pipelines::StampPipelines::new(device, layouts.target);
     let stroke_edge_shader = {
         let device = device.for_recipe();
         Deferred::new(move || {
@@ -5893,15 +6147,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
             })
         })
     };
-    let advanced_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("layer textured brush pipeline layout"),
-        bind_group_layouts: &[
-            Some(layouts.style),
-            Some(layouts.target),
-            Some(layouts.advanced_texture),
-        ],
-        immediate_size: 0,
-    });
     let edge_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("layer post-stroke edge pipeline layout"),
         bind_group_layouts: &[
@@ -5938,28 +6183,6 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
             operation: wgpu::BlendOperation::Add,
         },
     };
-    let erase_blend = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-    };
-    let direct = [
-        (paint_blend, "layer textured paint"),
-        (erase_blend, "layer textured erase"),
-    ]
-    .map(|(blend, label)| {
-        let (device, layout, shader) = (device.for_recipe(), advanced_layout.clone(), advanced_brush.clone());
-        Deferred::pipeline(move |mode| {
-            brush_pipeline_format_recipe(mode, &device, &layout, &shader, "fragment_main", blend, device.working_format(), label)
-        })
-    });
     let stroke_edge = {
         let (device, layout, shader) = (
             device.for_recipe(),
@@ -6028,7 +6251,7 @@ fn create_pipelines(device: &PipelineDevice, layouts: PipelineLayouts<'_>) -> Pi
     Pipelines {
         dry_material,
         destination_material,
-        direct,
+        stamp,
         stroke_edge,
         watercolor_composite,
         watercolor_compute,
@@ -6467,7 +6690,11 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
     }
 
     pub(crate) fn unfed_erase_style() -> DabStyle {
-        DabStyle { mode: DabMode::Erase, ..test_style(BrushExecution::Dry) }
+        DabStyle {
+            mode: DabMode::Erase,
+            contact: Some(layer_core::BrushContact::default()),
+            ..test_style(BrushExecution::Dry)
+        }
     }
 
     #[test]

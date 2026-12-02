@@ -23,7 +23,30 @@ pub struct ToolSet {
     pub group_buttons: RefCell<Vec<gtk::Button>>,
     pub buttons: RefCell<Vec<(ToolSetItem, gtk::Button, Option<gtk::Picture>)>>,
     view: RefCell<ToolSetView>,
+    edit: Rc<RefCell<Option<UiAction>>>,
     theme: Cell<Option<Theme>>,
+    swatch_tick: Rc<RefCell<Option<gtk::TickCallbackId>>>,
+}
+thread_local! { static SWATCHES: RefCell<std::collections::HashMap<u32, (u64, Theme, gtk::gdk::Paintable)>> = Default::default(); }
+fn poll_swatches(w: &Rc<Workspace>, rows: &[(u32, gtk::Picture)], theme: Theme) -> bool {
+    let ink = if theme == Theme::Dark { gtk::gdk::RGBA::new(0.965, 0.961, 0.957, 1.) } else { gtk::gdk::RGBA::new(0.141, 0.122, 0.192, 1.) };
+    SWATCHES.with_borrow_mut(|swatches| {
+        let mut pending = false;
+        for (id, picture) in rows {
+            let known = swatches.get(id).filter(|(_, drawn, _)| *drawn == theme).map(|(request, ..)| *request);
+            let Some(Ok(stamp)) = w.gpu.borrow_mut().as_mut().map(|gpu| gpu.session.brush_swatch(*id, known)) else { continue };
+            let Some(stamp) = stamp else { pending = true; continue };
+            pending |= stamp.pending;
+            if !stamp.alpha.is_empty() {
+                swatches.insert(*id, (stamp.request_id, theme, crate::previews::mask_swatch(stamp.width, stamp.height, stamp.alpha, ink)));
+            }
+            if let Some((_, drawn, swatch)) = swatches.get(id)
+                && *drawn == theme && picture.paintable().as_ref() != Some(swatch) {
+                picture.set_paintable(Some(swatch));
+            }
+        }
+        pending
+    })
 }
 impl ToolSet {
     pub fn new() -> Self {
@@ -66,7 +89,9 @@ impl ToolSet {
             group_buttons: RefCell::default(),
             buttons: RefCell::default(),
             view: RefCell::default(),
+            edit: Rc::default(),
             theme: Cell::new(None),
+            swatch_tick: Rc::default(),
         }
     }
     pub fn refresh_state(&self, workspace: &Rc<Workspace>, state: &UiState) {
@@ -76,7 +101,8 @@ impl ToolSet {
         let presentation = view.presentation(self.panel, sets_column);
         self.group_rows.set(presentation.groups_are_rows);
         self.list.set_visible(presentation.subtools_visible);
-        let view = ToolSetView { groups: presentation.groups.to_vec(), subtools: presentation.subtools.to_vec() };
+        let view = ToolSetView { edit: view.edit.clone(), groups: presentation.groups.to_vec(), subtools: presentation.subtools.to_vec() };
+        self.edit.replace(view.edit.clone());
         let same = |a: &[ToolSetItem], b: &[ToolSetItem]| {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(a, b)| {
@@ -153,6 +179,16 @@ impl ToolSet {
                 if let Some(grab) = layer_ui::BubbleGrab::for_choice(&item.action) {
                     workspace.register_tear(&button, grab);
                 }
+                if matches!(item.action, UiAction::SelectBrush { .. }) {
+                    let edit = self.edit.clone();
+                    let twice = gtk::GestureClick::new();
+                    twice.set_button(0);
+                    twice.connect_released(glib::clone!(#[weak] workspace, move |_, presses, _, _| {
+                        let action = edit.borrow().clone();
+                        if presses == 2 && let Some(action) = action { workspace.dispatch(action); }
+                    }));
+                    button.add_controller(twice);
+                }
                 self.list.append(&button);
                 buttons.push((item.clone(), button, preview));
             }
@@ -163,17 +199,28 @@ impl ToolSet {
             if item.disabled_reason.is_none() { button.set_tooltip_text(Some(&item.label)); }
         }
         let theme_changed = self.theme.replace(Some(theme)) != Some(theme);
+        let mut own = Vec::new();
         for ((_, button, preview), item) in self.buttons.borrow().iter().zip(&view.subtools) {
             selected(button, item.selected);
             show_availability(button, item);
-            if (rebuild || theme_changed)
-                && let (Some(id), Some(preview)) = (item.preview, preview)
-            {
-                preview.set_paintable(Some(&crate::previews::texture(id, theme)));
+            match (item.preview, preview) {
+                (Some(id), Some(preview)) if id >= layer_ui::OWN_BRUSH_FIRST => own.push((id, preview.clone())),
+                (Some(id), Some(preview)) if rebuild || theme_changed => preview.set_paintable(Some(&crate::previews::texture(id, theme))),
+                _ => {}
             }
         }
         drop(previous);
         *self.view.borrow_mut() = view;
+        if let Some(tick) = self.swatch_tick.take() { tick.remove(); }
+        if poll_swatches(workspace, &own, theme) {
+            let slot = self.swatch_tick.clone();
+            let tick = self.list.add_tick_callback(glib::clone!(#[weak] workspace, #[upgrade_or] glib::ControlFlow::Break, move |_, _| {
+                if poll_swatches(&workspace, &own, theme) { return glib::ControlFlow::Continue; }
+                slot.take();
+                glib::ControlFlow::Break
+            }));
+            self.swatch_tick.replace(Some(tick));
+        }
     }
 }
 fn show_availability(button: &gtk::Button, item: &ToolSetItem) {
@@ -208,6 +255,13 @@ fn preview_caption(item: &ToolSetItem) -> gtk::Box {
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     row.append(&name);
     row
+}
+
+pub(crate) fn connect_setting(input: &NumberControl, id: &'static str, preview: bool, send: impl Fn(UiAction) + 'static) {
+    let send = Rc::new(send);
+    if preview { input.connect_edit_phase(glib::clone!(#[strong] send, move |phase| send(UiAction::ToolSettingContact { id: id.into(), phase, value: None }))); }
+    input.connect_reset_requested(glib::clone!(#[strong] send, move || send(UiAction::ResetToolSetting { id: id.into() })));
+    input.connect_value_changed(move |input| send(UiAction::SetToolSetting { id: id.into(), value: input.value() as f32 }));
 }
 
 pub fn icon_label(text: &str, icon: &str) -> gtk::Box {
@@ -393,7 +447,7 @@ impl ToolSettings {
         } else {
             for ((old,field),next) in self.extra_fields.borrow_mut().iter_mut().zip(&state.tool_extra) {field.refresh(next);*old=next.clone();}
         }
-        let controls = &state.tool_settings;
+        let controls = &state.tool_panel_settings().cloned().collect::<Vec<_>>();
         self.updating.set(true);
         let mut fields = self.fields.take();
         let mut actions = self.actions.take();
@@ -490,23 +544,9 @@ impl ToolSettings {
                 input.fit_spin_width();
                 if grid_group { input.set_slider_visible(false); }
                 input.set_widget_name(&format!("tool-setting-{}", control.id));
-                let id = control.id;
-                if control.preview { input.connect_edit_phase(glib::clone!(#[weak] workspace, move |phase| {
-                    workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(UiAction::ToolSettingContact { id: id.into(), phase, value: None }) });
-                })); }
-                input.connect_reset_requested(glib::clone!(#[weak] workspace, move || {
-                    workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(UiAction::ResetToolSetting { id: id.into() }) });
+                connect_setting(&input, control.id, control.preview, glib::clone!(#[weak] workspace, move |action| {
+                    workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action) });
                 }));
-                input.connect_value_changed(glib::clone!(
-                    #[weak]
-                    workspace,
-                    move |input| {
-                        workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(UiAction::SetToolSetting {
-                            id: id.into(),
-                            value: input.value() as f32,
-                        }) });
-                    }
-                ));
                 grouped.as_ref().unwrap_or(&self.form).append(&input);
                 fields.push((control.clone(), input));
             }

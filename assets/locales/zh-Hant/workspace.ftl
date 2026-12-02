@@ -319,6 +319,7 @@ workspace-tool-description-manage-toolbars = 選擇並刪除工具列
 workspace-tool-description-fit-canvas = 在可用空間中顯示整幅繪畫
 workspace-tool-description-actual-pixels = 每個影像像素對應一個螢幕像素
 workspace-tool-description-settings = 開啟應用程式偏好設定
+workspace-tool-description-edit-brush = 變更所選筆刷的所有設定
 workspace-tool-description-toggle-theme = 在淺色與深色外觀之間切換
 workspace-tool-description-add-layer = 建立新的繪畫圖層
 workspace-tool-description-delete-layer = 刪除目前圖層

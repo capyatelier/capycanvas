@@ -15,6 +15,7 @@ pub(super) struct Frame {
     pub previews: Vec<DabBatch>,
     preview_dabs: Vec<Dab>,
     pub commit_rasters: bool,
+    pub stamp_publication: Option<(SourceTarget, layer_core::raster::RasterRevision)>,
 }
 pub(super) struct PendingFrame {
     pub frame: Arc<Frame>,
@@ -22,18 +23,44 @@ pub(super) struct PendingFrame {
     pub operation: layer_core::StrokeId,
     pub capture: Option<raster::native_edit::NativeJob>,
     owned: Vec<layer_core::raster::RasterRevision>,
+    pub native_admission: Option<raster::native_edit::NativeAdmission>,
+    disarmed: bool,
 }
 impl PendingFrame {
-    pub fn new(frame: Arc<Frame>, view: ViewState, operation: layer_core::StrokeId) -> Self {
+    pub fn new(
+        frame: Arc<Frame>,
+        view: ViewState,
+        operation: layer_core::StrokeId,
+        native_admission: Option<raster::native_edit::NativeAdmission>,
+    ) -> Self {
         let scene = frame.scene.view();
         let owned = frame.commit_rasters.then(|| source_access::pending_rasters(scene).into_iter().map(|(_, root)| root).collect()).unwrap_or_default();
-        Self { frame, view, operation, capture: None, owned }
+        Self { frame, view, operation, capture: None, owned, native_admission, disarmed: false }
     }
     pub fn fail(&self, error: &str) {
+        if self.disarmed {
+            return;
+        }
         for root in self.owned.iter().filter(|root| root.try_data().is_none()) { let _ = root.publish(Err(error.into())); }
+        if let Some((_, root)) = &self.frame.stamp_publication
+            && root.try_data().is_none()
+        {
+            let _ = root.publish(Err(error.into()));
+        }
     }
     pub fn stop(&self, error: &str) {
+        if self.disarmed {
+            return;
+        }
         for root in self.owned.iter().filter(|root| root.try_data().is_none()) { let _ = root.fail(layer_core::raster::RasterFailure::Stopped(error.into())); }
+        if let Some((_, root)) = &self.frame.stamp_publication
+            && root.try_data().is_none()
+        {
+            let _ = root.fail(layer_core::raster::RasterFailure::Stopped(error.into()));
+        }
+    }
+    pub fn disarm(mut self) {
+        self.disarmed = true;
     }
 }
 impl Drop for PendingFrame {
@@ -118,11 +145,30 @@ impl Frame {
             previews,
             preview_dabs,
             commit_rasters: packet.commit_rasters,
+            stamp_publication: packet.stamp_publication.map(|(t, r)| (t, r.clone())),
         }
     }
     pub fn without_previews(&self) -> Self { Self { previews: Vec::new(), preview_dabs: Vec::new(), ..self.clone() } }
     pub fn settlement(&self, extent: [u32; 2], view: ViewState, composite_all: bool) -> FramePacket<'_> {
         FramePacket { view, composite_all, commit_rasters: self.commit_rasters, ..self.packet(extent) }
+    }
+    pub fn display_only(&self, extent: [u32; 2], view: ViewState) -> FramePacket<'_> {
+        FramePacket {
+            commit_rasters: true,
+            scene: self.scene.view().with_scope(&self.scope),
+            selection_overlays: None,
+            inspect_mask: self.inspect_mask,
+            view,
+            document_extent: extent,
+            time_seconds: self.time,
+            dabs: &[],
+            dab_batches: &[],
+            restore_rasters: &[],
+            reset_layers: false,
+            composite_all: false,
+            blend_space: self.blend_space,
+            stamp_publication: None,
+        }
     }
     pub fn packet(&self, extent: [u32; 2]) -> FramePacket<'_> {
         FramePacket {
@@ -139,6 +185,7 @@ impl Frame {
             reset_layers: false,
             composite_all: true,
             blend_space: self.blend_space,
+            stamp_publication: self.stamp_publication.as_ref().map(|(t, r)| (*t, r)),
         }
     }
 }

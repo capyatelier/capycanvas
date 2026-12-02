@@ -1020,6 +1020,19 @@ impl WgpuRasterizer {
             });
         }
         for (batch, tiles) in retouching {
+            if batch.style.is_stamp() {
+                let start = batch.first_dab as usize;
+                let end = start.saturating_add(batch.dab_count as usize).min(packet.dabs.len());
+                let extent = packet.scene.target_extent(batch.target);
+                let batch_rect = crate::batch_pixel_rect(batch, extent);
+                for coordinate in crate::stamp::batch_touched_pages(&batch.style, &packet.dabs[start..end], extent) {
+                    retouch.keep_page(self, batch.target, coordinate, encoder);
+                    let dabs = batch_rect.intersect(page_rect(coordinate));
+                    let damage = retouch.stroke.as_mut().unwrap().damage.entry(coordinate).or_default();
+                    *damage = damage.union(dabs);
+                }
+                continue;
+            }
             for tile in tiles {
                 retouch.keep_page(self, batch.target, tile.coordinate, encoder);
                 let [x, y] = tile.coordinate.map(|v| v * PAGE_SIZE);

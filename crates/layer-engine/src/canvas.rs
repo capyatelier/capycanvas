@@ -218,6 +218,10 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     completed_stroke: Option<Stroke>,
     completed_publication: Option<layer_core::raster::RasterRevision>,
     completed_before: Option<layer_core::raster::RasterRevision>,
+    completed_dab_limit: Option<u32>,
+    stamp_journal: crate::stamp_journal::StampJournal,
+    recently_published_stamp: Option<StrokeId>,
+    stamp_failures: Vec<String>,
     completed_clone_start: Option<CloneSource>,
     late_clone: Option<LateClone>,
     restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
@@ -309,6 +313,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             completed_stroke: None,
             completed_publication: None,
             completed_before: None,
+            completed_dab_limit: None,
+            stamp_journal: crate::stamp_journal::StampJournal::new(),
+            recently_published_stamp: None,
+            stamp_failures: Vec::new(),
             completed_clone_start: None,
             late_clone: None,
             restore_rasters: Vec::new(),
@@ -351,8 +359,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn raster_edit_pending(&self) -> bool {
-        self.rebuild_completed || self.batches.iter().any(|batch| matches!(batch.kind, DabBatchKind::RasterOperation(_))
-            || self.pending_frame.is_some() && batch.stroke_end)
+        self.rebuild_completed
+            || self.backend.has_pending_submission()
+            || self.stamp_journal.has_unpublished()
+            || self.batches.iter().any(|batch| {
+                matches!(batch.kind, DabBatchKind::RasterOperation(_))
+                    || self.pending_frame.is_some() && batch.stroke_end
+            })
+    }
+
+    pub fn session_capture_pending(&self) -> bool {
+        self.editor.has_unpublished_rasters()
+            || self.batches.iter().any(|batch| {
+                matches!(batch.kind, DabBatchKind::RasterOperation(_))
+                    || (!batch.style.is_stamp() && batch.stroke_end)
+            })
     }
 
     pub fn capture_artwork(&self, session_generation: u64) -> Result<layer_core::authored::ArtworkCapture, DocumentError> {
@@ -366,16 +387,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
             finalized_real_points:_,active_stroke:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_before:_,
-            completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
+            completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
             animation_seed:_,evaluation_context:_,metrics:_,admitted_pen:_,predicting_tools:_,wet:_}=self;
-        editor.capture_session(self.capture_artwork(session_generation)?)
+        if self.session_capture_pending() {
+            return Err(DocumentError::InvalidLayerOperation("Wait for the preceding raster edit"));
+        }
+        let artwork = editor.capture(session_generation, self.evaluation_context.clone())?;
+        editor.capture_session(artwork)
     }
 
     pub fn restore_editor(&mut self, editor: Editor) -> Result<(), DocumentError> {
         if self.has_pending_input() || self.has_active_stroke() || self.pending_frame.is_some()
             || !self.batches.is_empty() || self.rebuild_completed || self.raster_dirty
+            || self.stamp_journal.has_unpublished()
         {
             return Err(DocumentError::InvalidLayerOperation("Finish the current operation before restoring a session"));
         }
@@ -384,6 +410,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         self.editor = editor;
         self.release_completed_stroke();
+        self.recently_published_stamp = None;
+        self.stamp_failures.clear();
+        self.stamp_journal.clear();
         Ok(())
     }
 
@@ -493,8 +522,41 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.editor.can_redo()
     }
 
+    pub fn undo_len(&self) -> usize {
+        self.editor.undo_len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.editor.redo_len()
+    }
+
+    pub fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+        if display.is_empty() && !self.stamp_journal.has_unpublished() {
+            self.recently_published_stamp = None;
+        }
+        self.backend.set_stamp_display(display);
+    }
+
+    pub fn take_stamp_failures(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.stamp_failures)
+    }
+
+    pub fn stamp_display_chain(&self) -> (Option<StrokeId>, Option<StrokeId>) {
+        (
+            self.recently_published_stamp,
+            self.stamp_journal.pending_stroke_id(),
+        )
+    }
+
+    pub fn poll_stamp_publication(&mut self) -> Result<bool, EngineError<B::Error>> {
+        self.publish_ready_stamp_head()
+    }
+
     pub fn raster_backing_pending(&self) -> bool {
-        self.pending_up.is_some() || self.pending_frame.is_some() || self.backend.has_pending_submission()
+        self.pending_up.is_some()
+            || self.pending_frame.is_some()
+            || self.backend.has_pending_submission()
+            || self.stamp_journal.has_unpublished()
             || self.batches.iter().any(raster_edit_batch)
     }
 
@@ -1026,24 +1088,32 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     /// Readbacks must follow the frame that applies document edits, not capture
     /// old GPU pixels under the new document revision.
     pub fn has_pending_document_edits(&self) -> bool {
-        self.backend.has_pending_submission() || self.document_edits_queued()
+        self.backend.has_pending_submission()
+            || self.stamp_journal.has_unpublished()
+            || self.document_edits_queued()
     }
     fn document_edits_queued(&self) -> bool {
-        self.pending_up.is_some() || self.pending_frame.is_some()
+        self.pending_up.is_some()
+            || self.pending_frame.is_some()
             || self.wet.unsubmitted()
             || self.rebuild_all
             || self.rebuild_completed
             || self.composite_all
             || self.raster_dirty
-            || self
-                .batches
-                .iter()
-                .any(raster_edit_batch)
+            || self.stamp_journal.has_closing()
+            || self.stamp_journal.has_ready_head()
+            || self.batches.iter().any(raster_edit_batch)
     }
     pub fn frame_demand(&self) -> layer_render::FrameDemand {
         use layer_render::FrameDemand;
         let backend = self.backend.next_frame();
-        if self.waits_on_backend() { return backend; }
+        if self.waits_on_backend() {
+            return if self.stamp_journal.has_ready_head() {
+                FrameDemand::Work
+            } else {
+                backend
+            };
+        }
         let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() || self.wet.flowing() {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
@@ -1187,8 +1257,108 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.retire_completed_stroke();
         }
     }
+    fn queue_target_restore(&mut self, target: SourceTarget) {
+        if let Some(current) = self.document().target_raster(target).cloned() {
+            self.restore_rasters.retain(|(t, _)| *t != target);
+            self.restore_rasters.push((target, current));
+            self.raster_dirty = true;
+        }
+    }
+
+    fn restore_failed_stamp_predecessor(
+        &mut self,
+        entry: crate::stamp_journal::StampJournalEntry,
+        cause: String,
+    ) {
+        self.stamp_failures.push(cause);
+        if self
+            .completed_stroke
+            .as_ref()
+            .is_some_and(|s| s.id == entry.stroke_id)
+            || self.completed_publication.as_ref() == entry.publication.as_ref()
+                && entry.publication.is_some()
+        {
+            self.release_completed_stroke();
+        }
+        self.queue_target_restore(entry.target);
+    }
+
+    fn reject_stamp_head(&mut self, cause: String) {
+        let Some(entry) = self.stamp_journal.take_head() else {
+            return;
+        };
+        self.restore_failed_stamp_predecessor(entry, cause);
+    }
+
+    fn publish_ready_stamp_head(&mut self) -> Result<bool, EngineError<B::Error>> {
+        let Some(head) = self.stamp_journal.head() else {
+            return Ok(false);
+        };
+        if !head.sealed {
+            return Ok(false);
+        }
+        let Some(pub_rev) = head.publication.clone() else {
+            return Ok(false);
+        };
+        if pub_rev.failed() {
+            let cause = match pub_rev.try_data() {
+                Some(Err(msg)) => msg,
+                _ => "Could not save the stroke".to_owned(),
+            };
+            self.reject_stamp_head(cause);
+            return Ok(true);
+        }
+        if !pub_rev.host_backed() {
+            return Ok(false);
+        }
+        let target = head.target;
+        let expected_owner = head.expected_owner;
+        let expected_revision = head.expected_revision;
+        let expected_pred = head.predecessor.clone();
+        let matches_doc = self.document().owner == expected_owner
+            && self.document().revision == expected_revision
+            && expected_pred
+                .as_ref()
+                .is_some_and(|pred| self.document().target_raster(target) == Some(pred));
+        if !matches_doc {
+            self.reject_stamp_head("Stroke predecessor changed before publication".to_owned());
+            return Ok(true);
+        }
+        let entry = self.stamp_journal.take_head().expect("checked above");
+        match self.editor.perform(Edit::SetRaster {
+            target,
+            revision: pub_rev,
+        }) {
+            Ok(()) => {
+                if entry.persistent_started
+                    && let Some(color) = entry.paint_color
+                {
+                    self.used_colors.retain(|c| *c != color);
+                    if self.used_colors.len() == 64 {
+                        self.used_colors.remove(0);
+                    }
+                    self.used_colors.push(color);
+                }
+                self.recently_published_stamp = Some(entry.stroke_id);
+                Ok(true)
+            }
+            Err(err) => {
+                self.restore_failed_stamp_predecessor(entry, err.to_string());
+                Ok(true)
+            }
+        }
+    }
+
     fn retire_completed_stroke(&mut self) {
         let Some(publication) = self.completed_publication.as_ref() else { return; };
+        if self
+            .stamp_journal
+            .head()
+            .and_then(|h| h.publication.as_ref())
+            .is_some_and(|p| p.identity() == publication.identity())
+        {
+            return;
+        }
         let owned = self.completed_stroke.as_ref()
             .and_then(|stroke| self.document().target_raster(stroke.target))
             .is_some_and(|revision| revision.identity() == publication.identity());
@@ -1206,7 +1376,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.completed_stroke = None;
         self.completed_publication = None;
         self.completed_before = None;
+        self.completed_dab_limit = None;
         self.completed_clone_start = None;
+        self.rebuild_completed = false;
         if self.active_stroke.is_none() && self.pending_up.is_none() {
             self.backend.retire_stroke_sources();
         }
@@ -1400,15 +1572,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let before = frame(self.document());
         let rasters: std::collections::BTreeMap<_, _> = self.document().scene().targets().filter_map(|target|
             self.document().target_raster(target).map(|raster| (target, raster.clone()))).collect();
-        let changed = if redo { self.editor.redo()? } else { self.editor.undo()? };
+        let changed = if redo {
+            self.editor.redo()?
+        } else {
+            self.editor.undo()?
+        };
         if changed {
             self.release_completed_stroke();
+            self.recently_published_stamp = None;
             let changed: Vec<_> = self.document().scene().targets().filter_map(|target| {
                 let raster = self.document().target_raster(target)?;
                 (rasters.get(&target) != Some(raster)).then(|| (target, raster.clone()))
             }).collect();
             let document = self.editor.document();
-            self.restore_rasters.retain(|(target, _)| document.target_raster(*target).is_some() && !changed.iter().any(|(id, _)| id == target));
+            self.restore_rasters.retain(|(target, _)| {
+                document.target_raster(*target).is_some()
+                    && !changed.iter().any(|(id, _)| id == target)
+            });
             self.restore_rasters.extend(changed);
         }
         self.transform_preview = None;
@@ -1595,6 +1775,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(reservation) = reservation { self.editor.perform_reserved(edit, reservation)?; }
         else { self.editor.perform(edit)?; }
         self.release_completed_stroke();
+        self.recently_published_stamp = None;
         for (target, raster) in &mut self.restore_rasters {
             if replacements.contains(target)
                 && let Some(current) = self.editor.document().target_raster(*target)
@@ -1608,7 +1789,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn flush_pending_edits(&mut self) -> Result<(), DocumentError> {
-        if self.pending_up.is_some() || self.backend.has_pending_submission() {
+        let _ = self.publish_ready_stamp_head();
+        if self.pending_up.is_some()
+            || self.backend.has_pending_submission()
+            || self.stamp_journal.has_unpublished()
+        {
             return Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit"));
         }
         if self.pending_frame.is_some()
@@ -1628,6 +1813,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if self.pending_frame.is_some() {
                 return Err(DocumentError::InvalidLayerOperation(
                     "Raster restoration is busy; retry the edit",
+                ));
+            }
+            if self.backend.has_pending_submission() || self.stamp_journal.has_unpublished() {
+                return Err(DocumentError::InvalidLayerOperation(
+                    "Raster backing is busy; retry the edit",
                 ));
             }
         }
@@ -1669,6 +1859,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.frame_clock_ns = timestamp_ns;
         if let Some(presentation_ns) = presentation_timestamp_ns { self.presented(presentation_ns); }
         let view = self.view();
+        if self.stamp_journal.head().is_some()
+            && (!self.queued_contacts.is_empty()
+                || self.input.peek().is_some_and(|event| {
+                    event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)
+                }))
+        {
+            self.backend.expedite_pending_merge();
+        }
         match self.backend.poll_pending(view) {
             Err(error) if B::is_memory_refusal(&error) => if !self.refuse_reported_edits()? {
                 self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
@@ -1676,6 +1874,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             result => result.map_err(EngineError::Backend)?,
         }
         self.poll_wet().map_err(EngineError::Document)?;
+        self.publish_ready_stamp_head()?;
         if self.can_park() { self.editor.flush_memory(); }
         if !self.backend.can_submit() {
             return Ok(());
@@ -1700,11 +1899,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.build_full_scene();
             self.rebuild_all = false;
         }
-        // Complete queued raster operations before starting another contact.
-        if !input_limit_finished && !replaying_completed && !self
-            .batches
-            .iter()
-            .any(|b| matches!(b.kind, DabBatchKind::RasterOperation(_)) || b.stroke_end)
+        if !input_limit_finished
+            && !replaying_completed
+            && !self
+                .batches
+                .iter()
+                .any(|b| matches!(b.kind, DabBatchKind::RasterOperation(_)) || b.stroke_end)
         {
             self.process_input()?;
         }
@@ -1758,6 +1958,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let document = self.editor.document();
         let step = frame.steps.map(|steps| steps.next(document, &self.batches));
         let commit_rasters = step.as_ref().is_none_or(|(_, next)| next.is_none());
+        let dab_batches: &[DabBatch] = step.as_ref().map_or(&self.batches, |(batches, _)| batches);
+        let owned_stamp_publication = if commit_rasters {
+            self.stamp_journal.head().and_then(|head| {
+                let pub_rev = head.publication.as_ref()?;
+                let ends_head = dab_batches.iter().any(|batch| {
+                    batch.kind == DabBatchKind::Persistent
+                        && batch.style.is_stamp()
+                        && batch.stroke_id == head.stroke_id
+                        && batch.stroke_end
+                });
+                (ends_head && pub_rev.try_data().is_none()).then(|| (head.target, pub_rev.clone()))
+            })
+        } else {
+            None
+        };
         let scene = self.scene_preview.as_ref().map_or_else(|| self.editor.document().scene(), |preview| preview.scene.view());
         let packet = FramePacket {
             time_seconds: frame.time,
@@ -1767,8 +1982,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             inspect_mask: self.editor.document().working.inspect_mask,
             selection_overlays: Some(&self.editor.document().working.selection_overlays),
             dabs: &self.dabs,
-            dab_batches: step.as_ref().map_or(&self.batches, |(batches, _)| batches),
+            dab_batches,
             restore_rasters: &self.restore_rasters,
+            stamp_publication: owned_stamp_publication.as_ref().map(|(target, revision)| (*target, revision)),
             reset_layers: frame.reset,
             commit_rasters,
             composite_all: self.composite_all,
@@ -1802,6 +2018,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             },
             result => result.map(drop).map_err(EngineError::Backend),
         };
+        if result.is_ok() {
+            for batch in packet
+                .dab_batches
+                .iter()
+                .filter(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp() && b.stroke_end)
+            {
+                self.stamp_journal.finalize_seal(batch.stroke_id);
+            }
+        }
         if result.is_ok() && let Some(active) = &self.active_stroke {
             let own = |batch: &&DabBatch| batch.stroke_id == active.id && batch.kind == DabBatchKind::Persistent;
             if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) { self.admitted_samples.clear(); }
@@ -1826,6 +2051,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.restore_rasters.clear();
         if result.is_err() {
             self.rebuild_all = true;
+            if let Some((_, pub_rev)) = owned_stamp_publication {
+                if pub_rev.try_data().is_none() {
+                    let _ = pub_rev.publish(Err("Stroke submission failed".into()));
+                }
+                self.reject_stamp_head("Stroke submission failed".into());
+            } else if self.stamp_journal.head().is_some_and(|h| h.closing) {
+                if let Some(pub_rev) = self
+                    .stamp_journal
+                    .head()
+                    .and_then(|h| h.publication.clone())
+                {
+                    let _ = pub_rev.publish(Err("Stroke submission failed".into()));
+                }
+                self.reject_stamp_head("Stroke submission failed".into());
+            }
         } else {
             self.animation_time = frame.time;
             self.evaluation_context = self.backend.evaluation_context();
@@ -1834,6 +2074,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.editor.finish_raster_submission();
             let handed = Some((self.document().owner, self.document().revision));
             if self.handed_rasters.0 != handed { self.handed_rasters = (handed, pending_rasters(self.document()).cloned().collect()); }
+            self.publish_ready_stamp_head()?;
         }
         result
     }
@@ -1855,8 +2096,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             silence_micros, &active.brush, if chunked { &mut self.pending_chunk_dabs } else { &mut self.dabs },
         ) else { return; };
         let mark = count.min(u32::MAX as usize) as u32;
-        let rests = &mut self.active_stroke.as_mut().expect("stroke remains active").rests;
-        if let Some(last) = rests.last_mut().filter(|(n, _)| *n == mark) { last.1 = silence_micros; } else { rests.push((mark, silence_micros)); }
+        let active = self.active_stroke.as_mut().expect("stroke remains active");
+        let untapered_stamp = active.brush.is_stamp() && active.taper.is_none();
+        if untapered_stamp {
+            active.rests.push((mark, silence_micros));
+        } else if let Some(last) = active.rests.last_mut().filter(|(n, _)| *n == mark) {
+            last.1 = silence_micros;
+        } else {
+            active.rests.push((mark, silence_micros));
+        }
         if chunked { self.flush_material_chunks(false); return; }
         if self.admit_stroke_dabs(start) { damage = damage_for_dabs(&self.dabs[start..]); }
         self.push_persistent_dabs(start, damage);
@@ -1948,6 +2196,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if active { self.cancel_active(); self.liquify_preview = None; }
         if layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, stroke, false) || active { self.pending_frame = None; }
         if stroke.0 == 0 { self.restore_rasters.clear(); return; }
+        if let Some(cancelled) = self.stamp_journal.cancel(stroke) {
+            if let Some(pub_rev) = cancelled.publication
+                && pub_rev.try_data().is_none()
+            {
+                let _ = pub_rev.publish(Err(MEMORY_REFUSAL.into()));
+            }
+            self.queue_target_restore(cancelled.target);
+        }
         self.rebuild_completed &= !completed;
         if active || completed { self.release_completed_stroke(); }
     }
@@ -1973,20 +2229,43 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let (last, offset) = (stroke.points[samples - 1].position, layer_core::offsets::point(self.editor.document().target_offset(stroke.target)));
             self.settings.clone_source.end_stroke(layer_core::Point { x: last.x + offset.x, y: last.y + offset.y });
         }
+        let mut keep_pending_stamp = false;
         if active || self.batches.iter().any(|batch| batch.stroke_id == id) {
             (self.pending_frame, self.pending_up, self.liquify_preview) = (None, None, None);
             self.pending_chunk_dabs.clear();
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, id, true);
             if let Some(stroke) = self.active_stroke.as_mut().filter(|_| active) {
+                let saved_taper_cuts: Vec<u32> = stroke
+                    .taper
+                    .as_ref()
+                    .map_or_else(Vec::new, |taper| taper.cuts().to_vec());
                 (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
+                let is_stamp = stroke.brush.is_stamp();
+                let keep = drawn.min(u64::from(u32::MAX)) as u32;
                 self.builder.truncate_real(samples);
                 stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
+                keep_pending_stamp = is_stamp
+                    && self
+                        .completed_publication
+                        .as_ref()
+                        .is_some_and(|p| p.try_data().is_none());
+                if keep_pending_stamp {
+                    self.completed_dab_limit = Some(keep);
+                    if !saved_taper_cuts.is_empty()
+                        && let Some(completed) = self.completed_stroke.as_mut()
+                    {
+                        completed.taper_cuts = Arc::from(saved_taper_cuts);
+                    }
+                    self.stamp_journal.finalize_seal(id);
+                }
             }
             self.rebuild_completed = false;
         }
-        self.release_completed_stroke();
+        if !keep_pending_stamp {
+            self.release_completed_stroke();
+        }
         Ok(true)
     }
 
@@ -1995,6 +2274,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         for root in pending_rasters(self.document()).filter(|root| !self.handed_rasters.1.contains(root)) {
             let _ = root.fail(layer_core::raster::RasterFailure::Stopped(cause.into()));
         }
+        self.stamp_journal.fail_unpublished(cause);
         self.dabs.clear();
         self.batches.clear();
         self.restore_rasters.clear();
@@ -2005,12 +2285,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.liquify_preview = None;
         self.rebuild_completed = false;
         self.release_completed_stroke();
+        self.recently_published_stamp = None;
+        self.stamp_journal.clear();
     }
 
     /// Retired asynchronous frame producers have published their failures.
     /// Discard only the affected history suffix and restore the surviving roots.
     pub fn recover_failed_rasters(&mut self) -> Result<usize, DocumentError> {
         let discarded = self.editor.recover_failed_rasters()?;
+        if discarded > 0 {
+            self.stamp_journal
+                .fail_unpublished("Failed raster recovery cleared pending stamps");
+            self.stamp_journal.clear();
+            self.recently_published_stamp = None;
+        }
         self.rebuild_all = true;
         self.composite_all = true;
         Ok(discarded)
@@ -2056,6 +2344,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     break;
                 }
                 if self.active_stroke.is_none() && self.input.peek().is_some_and(|event| event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)) {
+                    if self.stamp_journal.head().is_some() || !self.backend.can_submit() {
+                        break;
+                    }
                     self.replay_retouch_misses().map_err(EngineError::Document)?;
                     if self.completed_replay_pending() {
                         break;
@@ -2194,18 +2485,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let mut brush = self.stroke_brush(&event);
                 let mut feedback = self.settings.instant_feedback;
                 if is_mask {
-                    // Coverage brushes use the same tip/dynamics, not pigment or fluid state.
+                    brush = brush.normalized_for_mask();
                     brush.color_rgba_linear = [1.0, 1.0, 1.0, brush.color_rgba_linear[3]];
                     brush.color_dynamics = Default::default();
-                    brush.execution = BrushExecution::Dry;
-                    if !brush.contact.is_some_and(|c| c.dry.is_some()) {
-                        brush.grain = None;
-                        if let Some(contact) = &mut brush.contact { contact.paper = 0.; }
-                        brush.rendering = Default::default();
-                    }
-                    brush.transport = None;
-                    brush.wet_mix = Default::default();
-                    brush.deform = Default::default();
                     feedback.enabled = false;
                     brush.stabilization.strength = 0.;
                     if inverted {
@@ -2226,8 +2508,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     if brush.deform.mode == layer_core::LiquifyMode::Reconstruct && style.liquify.as_ref().is_some_and(|c| c.field.is_none()) { return Ok(()); }
                 }
                 self.late_clone = self.late_clone();
-                (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_clone_start) = (None, None, None, None);
-                self.admitted_samples.clear();
                 style.blend_space = if is_mask { layer_core::BlendSpace::Linear } else { self.document().composition().blend };
                 style.paper = (style.grain.is_some() || style.execution == BrushExecution::Watercolor).then(|| self.document().paper_binding(target));
                 style.retouch = self.settings.retouch.map(|source| Retouch::for_target(self.document(), target, source));
@@ -2235,6 +2515,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     std::sync::Arc::new(selection.translated(layer_core::offsets::point(self.document().target_offset(target).map(|v| -v))))
                 });
                 let before = self.document().target_raster(target).unwrap().clone();
+                if brush.is_stamp() {
+                    let admitted = self.stamp_journal.begin(id, target, Some(before.clone()));
+                    debug_assert!(admitted);
+                }
+                self.recently_published_stamp = None;
+                (self.completed_stroke, self.completed_publication, self.completed_before, self.completed_dab_limit, self.completed_clone_start) = (None, None, None, None, None);
+                self.admitted_samples.clear();
                 let room = TileRoom {
                     before: before.try_data().and_then(Result::ok),
                     plane: if is_mask { layer_core::raster::RasterPlane::Mask } else { layer_core::raster::RasterPlane::Color },
@@ -2811,7 +3098,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let mut started = false;
             let liquify = stroke.brush.execution == BrushExecution::Liquify;
             if crate::brush::tapers(&stroke.brush) {
-                replay_tapered(stroke, &mut generator, &style, &mut self.dabs, &mut self.batches);
+                replay_tapered(
+                    stroke,
+                    &mut generator,
+                    &style,
+                    self.completed_dab_limit,
+                    &mut self.dabs,
+                    &mut self.batches,
+                );
             } else {
                 let mut rests: &[_] = &stroke.rests;
                 for (point_index, point) in stroke.points.iter().copied().enumerate() {
@@ -2860,6 +3154,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .find(|batch| batch.stroke_id == stroke.id)
             {
                 batch.stroke_end = true;
+            } else if stroke.brush.is_stamp() {
+                self.batches.push(DabBatch {
+                    preview_end: None,
+                    stroke_id: stroke.id,
+                    target: stroke.target,
+                    kind: DabBatchKind::Persistent,
+                    stroke_start: true,
+                    stroke_end: true,
+                    first_dab: self.dabs.len().min(u32::MAX as usize) as u32,
+                    dab_count: 0,
+                    first_stroke_dab: 0,
+                    style: style.clone(),
+                    damage: Rect::EMPTY,
+                });
             }
         }
         if let Some(active) = self.active_stroke.as_ref() {
@@ -2971,6 +3279,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.active_restore();
         if let Some(active) = &self.active_stroke {
             layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, active.id, false);
+            self.stamp_journal.cancel(active.id);
         }
         self.estimates.clear();
         self.builder.cancel();
@@ -3021,9 +3330,38 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.selection = active.style.selection.clone();
         stroke.retouch = active.style.retouch.clone();
         stroke.paper = active.style.paper.clone();
+        let is_stamp = stroke.brush.is_stamp();
+        let tile_bound = active.room.bound(&active.before);
+        if is_stamp {
+            let expected_owner = self.document().owner;
+            let expected_revision = self.document().revision;
+            let publication = layer_core::raster::RasterRevision::pending();
+            publication.bound_pending_tiles(tile_bound);
+            self.stamp_journal.mark_closing(
+                active.id,
+                Some(publication.clone()),
+                expected_owner,
+                expected_revision,
+                active.paint_color,
+                active.persistent_started,
+            );
+            self.completed_stroke = Some(stroke);
+            self.completed_dab_limit = None;
+            self.completed_before = Some(active.before);
+            self.completed_clone_start = None;
+            self.completed_publication = Some(publication);
+            if replay {
+                self.rebuild_all |= !self.backend.supports_raster_damage();
+                self.rebuild_completed = true;
+            }
+            self.metrics.committed_strokes = self.metrics.committed_strokes.saturating_add(1);
+            self.finalized_real_points = 0;
+            return Ok(());
+        }
         self.completed_stroke = Some(stroke);
+        self.completed_dab_limit = None;
         let publication = layer_core::raster::RasterRevision::pending();
-        publication.bound_pending_tiles(active.room.bound(&active.before));
+        publication.bound_pending_tiles(tile_bound);
         self.completed_before = Some(active.before);
         self.completed_clone_start = active.clone_start;
         self.editor
@@ -3080,7 +3418,14 @@ fn raster_edit_batch(batch: &DabBatch) -> bool {
         || batch.kind == DabBatchKind::Persistent && batch.style.liquify.as_ref().is_some_and(|context| context.amount.is_some())
 }
 
-fn replay_tapered(stroke: &Stroke, generator: &mut DabGenerator, style: &DabStyle, dabs: &mut Vec<Dab>, batches: &mut Vec<DabBatch>) {
+fn replay_tapered(
+    stroke: &Stroke,
+    generator: &mut DabGenerator,
+    style: &DabStyle,
+    dab_limit: Option<u32>,
+    dabs: &mut Vec<Dab>,
+    batches: &mut Vec<DabBatch>,
+) {
     let count = stroke.points.len() as u32;
     let whole = [count];
     let mut started = false;
@@ -3101,8 +3446,13 @@ fn replay_tapered(stroke: &Stroke, generator: &mut DabGenerator, style: &DabStyl
     generator.finish(&stroke.brush, &mut fed);
     replica.stage(generator, fed.drain(..), count);
     replica.seal();
+    let mut remaining = dab_limit.map_or(usize::MAX, |limit| limit as usize);
     replica.release(generator, &stroke.brush, Release::All, |slice| {
-        push_slice(dabs, batches, slice, stroke.id, stroke.target, style, &mut started);
+        let take = slice.len().min(remaining);
+        if take > 0 {
+            push_slice(dabs, batches, &slice[..take], stroke.id, stroke.target, style, &mut started);
+            remaining -= take;
+        }
     });
 }
 
@@ -3982,6 +4332,7 @@ mod tests {
     #[test]
     fn a_refused_contact_fails_only_its_own_roots_and_an_earlier_capture_in_flight_lands() {
         let (mut input, mut canvas) = engine("Refused beside a capture", 128, 128);
+        canvas.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         canvas.render_frame().unwrap();
         let checkpoint = canvas.checkpoint();
         canvas.backend_mut().hold_captures = true;
@@ -4006,6 +4357,7 @@ mod tests {
     #[test]
     fn a_refusal_the_renderer_reports_for_a_settled_stroke_leaves_the_live_contact_drawing() {
         let (mut input, mut canvas) = engine("Refused settled stroke", 128, 128);
+        canvas.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         canvas.render_frame().unwrap();
         let checkpoint = canvas.checkpoint();
         canvas.backend_mut().hold_captures = true;
@@ -4155,6 +4507,8 @@ mod tests {
         wet: layer_render::WetStatus,
         ended: Vec<(SourceTarget, u64)>,
         display_rates: Vec<u32>,
+        keep_pending_on_poll: bool,
+        stamp_display: layer_render::StampDisplay,
     }
 
     impl CanvasRenderer for RecordingRenderer {
@@ -4187,8 +4541,21 @@ mod tests {
             Ok(true)
         }
         fn poll_pending(&mut self, _view: ViewState) -> Result<(), Self::Error> {
-            self.unrelated_submission = false;
-            if !std::mem::take(&mut self.refuse_queued) { return Ok(()); }
+            if !self.keep_pending_on_poll {
+                self.unrelated_submission = false;
+            }
+            if !std::mem::take(&mut self.refuse_queued) {
+                if !self.hold_captures && !self.unrelated_submission
+                    && let Some((_, roots)) = self.settling.take()
+                {
+                    for root in roots {
+                        if root.try_data().is_none() {
+                            publish_backed(&root, layer_core::raster::RasterPlane::Color, self.color);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             let refusal = match self.settling.take() {
                 Some((refusal, roots)) => { for root in roots { let _ = root.publish(Err("settled capture refused".into())); } refusal },
                 None => layer_render::Refusal { stroke: self.operation, drawn: 0 },
@@ -4199,6 +4566,9 @@ mod tests {
         fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { (!self.refusals.is_empty()).then(|| self.refusals.remove(0)) }
         fn has_pending_submission(&self) -> bool {
             self.unrelated_submission || self.publish_root_in_next_frame.as_ref().is_some_and(|root| root.try_data().is_none())
+        }
+        fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+            self.stamp_display = display;
         }
         fn next_frame(&self) -> layer_render::FrameDemand {
             self.next_frame_calls.set(self.next_frame_calls.get() + 1);
@@ -4217,7 +4587,13 @@ mod tests {
         fn can_submit(&self) -> bool { !(self.slot_full && !self.slot_opened.get()) }
         fn waits_for_frame_slot(&self) -> bool { self.slot_full && !self.slot_opened.get() }
         fn submission_turn(&mut self, packet: FramePacket<'_>, _preview: Option<&layer_render::TransformPreview>) -> SubmissionTurn<Self::Error> {
-            if std::mem::take(&mut self.pending_preparation) || self.restore_blocked || self.held { return SubmissionTurn::Held; }
+            if std::mem::take(&mut self.pending_preparation)
+                || self.restore_blocked
+                || self.held
+                || packet.restore_rasters.iter().any(|(_, r)| r.try_data().is_none())
+            {
+                return SubmissionTurn::Held;
+            }
             if self.refuse_memory { return SubmissionTurn::Refused(self.drawn.refusal(packet.operation()), BackendError(MEMORY_REFUSED)); }
             SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet))
         }
@@ -4295,6 +4671,14 @@ mod tests {
             }
             for (revision, plane) in packet.scene.artwork().paint.iter().map(|(_, _, source)| (&source.raster, layer_core::raster::RasterPlane::Color))
                 .chain(packet.scene.artwork().coverage.iter().map(|(_, _, source)| (&source.raster, layer_core::raster::RasterPlane::Mask)))
+                .chain(packet.stamp_publication.into_iter().map(|(target, revision)| (
+                    revision,
+                    if target.is_coverage() {
+                        layer_core::raster::RasterPlane::Mask
+                    } else {
+                        layer_core::raster::RasterPlane::Color
+                    },
+                )))
                 .filter(|_| packet.commit_rasters && !self.hold_captures)
             {
                 if revision.try_data().is_none() {
@@ -4328,6 +4712,7 @@ mod tests {
             }
             self.saw_reset |= packet.reset_layers;
             let held: Vec<_> = packet.scene.artwork().paint.iter().map(|(_, _, source)| source.raster.clone())
+                .chain(packet.stamp_publication.into_iter().map(|(_, root)| root.clone()))
                 .filter(|root| self.hold_captures && packet.commit_rasters && root.try_data().is_none()).collect();
             if !held.is_empty() && self.settling.is_none() { self.settling = Some((self.drawn.refusal(packet.operation()), held)); }
             self.drawn.record(packet);
@@ -4476,6 +4861,7 @@ mod tests {
     #[test]
     fn a_backed_stroke_releases_its_sources_without_a_deadline() {
         let (mut input, mut engine) = engine("backed release", 64, 64);
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         engine.render_frame().unwrap();
         engine.backend_mut().hold_captures = true;
         for (sequence, phase, x) in [(1, PenPhase::Down, 8.), (2, PenPhase::Move, 20.), (3, PenPhase::Up, 30.)] {
@@ -5050,6 +5436,7 @@ mod tests {
     #[test]
     fn a_stroke_whose_commit_frame_failed_is_dropped_when_the_renderer_stops() {
         let (mut input, mut canvas) = engine("failed commit", 128, 128);
+        canvas.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         input.push(event(1, PenPhase::Down, 20.)).unwrap();
         input.push(event(2, PenPhase::Up, 80.)).unwrap();
         canvas.render_frame().unwrap();
@@ -6396,6 +6783,7 @@ mod tests {
     #[test]
     fn preparation_pending_retains_the_prepared_stroke_and_up_until_one_submission() {
         let (mut input, mut engine) = engine("pending submission", 64, 64);
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         engine.render_frame().unwrap();
         let frames = engine.metrics().frames;
         engine.backend_mut().pending_preparation = true;
@@ -6425,6 +6813,7 @@ mod tests {
     #[test]
     fn pending_restore_retains_one_prepared_frame_without_consuming_the_next_contact() {
         let (mut input, mut engine) = engine("deferred frame", 64, 64);
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         engine.render_frame().unwrap();
         let frames = engine.metrics().frames;
         engine.backend_mut().restore_blocked = true;
@@ -7022,6 +7411,7 @@ mod tests {
     #[test]
     fn a_held_stroke_publication_keeps_its_original_values_and_one_undo_step() {
         let (mut input, mut engine) = engine("delayed stroke publication", 64, 64);
+        engine.set_brush(default_brush(DefaultBrushPreset::GPen)).unwrap();
         engine.render_frame().unwrap();
         let before = active_paint(engine.document()).raster.identity();
         engine.backend_mut().restore_blocked = true;
@@ -9943,7 +10333,7 @@ mod tests {
                     assert_eq!(spray.len(), expected, "{preset:?} strength={strength} {kind:?}");
                     if preset == DefaultBrushPreset::Airbrush {
                         for dab in &spray {
-                            assert_eq!(dab.previous, [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]]);
+                            assert_eq!(dab.previous, [0.0; 4]);
                         }
                     }
                     let (short_spray, _) = run(preset, strength, 60, kind);
@@ -10073,4 +10463,346 @@ mod tests {
         }
     }
 
+    #[test]
+    fn untapered_stamp_replay_preserves_live_batch_cuts() {
+        let (mut input, mut engine) = engine("stamp-cuts", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        engine.set_brush(brush).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut down = event(1, PenPhase::Down, 20.0);
+        down.timestamp_ns = 1_000_000;
+        input.push(down).unwrap();
+        let mut m1 = event(2, PenPhase::Move, 80.0);
+        m1.timestamp_ns = 9_000_000;
+        input.push(m1).unwrap();
+        engine.render_frame_at(10_000_000).unwrap();
+        let mut m2 = event(3, PenPhase::Move, 160.0);
+        m2.timestamp_ns = 17_000_000;
+        input.push(m2).unwrap();
+        engine.render_frame_at(18_000_000).unwrap();
+        let mut up = event(4, PenPhase::Up, 240.0);
+        up.timestamp_ns = 25_000_000;
+        input.push(up).unwrap();
+        engine.render_frame_at(26_000_000).unwrap();
+        while engine.metrics().committed_strokes == 0 {
+            engine.render_frame().unwrap();
+        }
+        let live_dabs = engine.backend().persistent.clone();
+        assert!(!live_dabs.is_empty());
+        engine.rebuild_all = true;
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend().persistent, live_dabs);
+    }
+
+    #[test]
+    fn untapered_stationary_spray_replay_preserves_rest_dabs() {
+        let (mut input, mut engine) = engine("stamp-rest-cuts", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Spray);
+        brush.diameter = 24.0;
+        brush.spacing = 0.5;
+        brush.path.continuous_rate_hz = 60.0;
+        brush.shape.count = 2;
+        brush.shape.count_jitter = 0.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        engine.set_brush(brush).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut down = event(1, PenPhase::Down, 120.0);
+        down.timestamp_ns = 1_000_000;
+        down.pressure = 0.8;
+        input.push(down).unwrap();
+        engine.render_frame_at(1_000_000).unwrap();
+        for step in 1..=6u64 {
+            let now = 1_000_000 + step * 50_000_000;
+            engine.render_frame_at(now).unwrap();
+        }
+        let mut up = event(2, PenPhase::Up, 120.0);
+        up.timestamp_ns = 350_000_000;
+        up.pressure = 0.0;
+        input.push(up).unwrap();
+        engine.render_frame_at(350_000_000).unwrap();
+        while engine.metrics().committed_strokes == 0 {
+            engine.render_frame().unwrap();
+        }
+        let live_dabs = engine.backend().persistent.clone();
+        let stroke = engine.completed_stroke.as_ref().unwrap();
+        assert!(stroke.rests.len() >= 2);
+        engine.rebuild_all = true;
+        engine.render_frame().unwrap();
+        assert_eq!(engine.backend().persistent, live_dabs);
+    }
+
+    #[test]
+    fn serialized_stamp_publication_holds_history_until_backed_and_rejects_failed_backing() {
+        let (mut input, mut engine) = engine("stamp-serialized-pub", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        engine.set_brush(brush).unwrap();
+        let target = engine.document().working.target.unwrap();
+        let s0_id = engine.document().target_raster(target).unwrap().identity();
+        engine.backend_mut().hold_captures = true;
+
+        input.push(event(1, PenPhase::Down, 20.0)).unwrap();
+        input.push(event(2, PenPhase::Up, 80.0)).unwrap();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s0_id);
+        assert!(!engine.can_undo());
+        assert!(engine.raster_edit_pending());
+        assert!(engine.capture_artwork(1).is_err());
+        assert!(!engine.session_capture_pending());
+        assert!(engine.capture_session(1).is_ok());
+        assert!(engine.undo().is_err());
+
+        engine.backend_mut().hold_captures = false;
+        engine.render_frame().unwrap();
+        let s1_id = engine.document().target_raster(target).unwrap().identity();
+        assert_ne!(s1_id, s0_id);
+        assert!(engine.can_undo());
+        assert!(!engine.can_redo());
+        assert!(!engine.raster_edit_pending());
+        assert!(engine.capture_artwork(1).is_ok());
+        assert!(engine.undo().unwrap());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s0_id);
+        assert!(engine.redo().unwrap());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s1_id);
+        let cp_before_failure = engine.checkpoint();
+        let undo_before_failure = engine.undo_len();
+        let redo_before_failure = engine.redo_len();
+
+        engine.backend_mut().hold_captures = true;
+        input.push(event(3, PenPhase::Down, 120.0)).unwrap();
+        input.push(event(4, PenPhase::Up, 180.0)).unwrap();
+        engine.render_frame().unwrap();
+        let pub2 = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
+        pub2.publish(Err("backing failed".into())).unwrap();
+        assert!(engine.poll_stamp_publication().unwrap());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s1_id);
+        assert_eq!(engine.checkpoint(), cp_before_failure);
+        assert_eq!(engine.undo_len(), undo_before_failure);
+        assert_eq!(engine.redo_len(), redo_before_failure);
+        assert_eq!(engine.take_stamp_failures().len(), 1);
+        assert!(!engine.stamp_journal.has_unpublished());
+
+        engine.backend_mut().hold_captures = true;
+        input.push(event(5, PenPhase::Down, 120.0)).unwrap();
+        input.push(event(6, PenPhase::Up, 180.0)).unwrap();
+        engine.render_frame().unwrap();
+        let pub3 = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
+        let pending_tile = layer_core::raster::RasterTile::pending(
+            layer_core::raster::RasterPlane::Color.descriptor_for(
+                engine.document().composition().color,
+                layer_core::color::LayerColorMode::FullColor,
+            ),
+        );
+        let mut tiles = std::collections::BTreeMap::new();
+        tiles.insert(
+            layer_core::raster::TileKey {
+                plane: layer_core::raster::RasterPlane::Color,
+                coordinate: [0, 0],
+            },
+            pending_tile.clone(),
+        );
+        pub3.publish(Ok(layer_core::raster::RasterData { tiles: tiles.into(), watercolor: None })).unwrap();
+        assert!(pub3.try_data().is_some());
+        assert!(!pub3.host_backed());
+        assert!(!pub3.failed());
+        assert!(!engine.poll_stamp_publication().unwrap());
+        assert!(engine.capture_session(1).is_ok());
+
+        pending_tile.publish(Err("tile backing failed".into())).unwrap();
+        assert!(pub3.failed());
+        assert!(engine.poll_stamp_publication().unwrap());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s1_id);
+        assert_eq!(engine.checkpoint(), cp_before_failure);
+        assert_eq!(engine.undo_len(), undo_before_failure);
+        assert_eq!(engine.redo_len(), redo_before_failure);
+        assert_eq!(engine.take_stamp_failures().len(), 1);
+        assert!(!engine.stamp_journal.has_unpublished());
+        assert!(engine.capture_session(1).is_ok());
+    }
+
+    #[test]
+    fn single_pending_stamp_holds_next_contact_until_publish_or_failure() {
+        let (mut input, mut engine) = engine("stamp-single-queue", 512, 256);
+        let mut brush1 = default_brush(DefaultBrushPreset::Paintbrush);
+        brush1.diameter = 24.0;
+        brush1.stabilization.strength = 0.0;
+        brush1.taper.mode = layer_core::TaperMode::Off;
+        brush1.color_rgba_linear = [0.8, 0.1, 0.1, 1.0];
+        let mut brush2 = brush1.clone();
+        brush2.color_rgba_linear = [0.1, 0.8, 0.1, 1.0];
+        engine.set_brush(brush1).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let target = engine.document().working.target.unwrap();
+        let s0_id = engine.document().target_raster(target).unwrap().identity();
+        engine.backend_mut().hold_captures = true;
+
+        input.push(event(1, PenPhase::Down, 20.0)).unwrap();
+        input.push(event(2, PenPhase::Move, 80.0)).unwrap();
+        input.push(event(3, PenPhase::Up, 120.0)).unwrap();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        let pub1 = engine.stamp_journal.head().unwrap().publication.clone().unwrap();
+        assert!(pub1.try_data().is_none());
+        assert_eq!(engine.document().target_raster(target).unwrap().identity(), s0_id);
+
+        engine.set_brush(brush2).unwrap();
+        let mut s2_down = event(4, PenPhase::Down, 160.0);
+        s2_down.timestamp_ns = 20_000_000;
+        engine.capture_queued_contact(s2_down);
+        input.push(s2_down).unwrap();
+        let mut s2_up = event(5, PenPhase::Up, 220.0);
+        s2_up.timestamp_ns = 30_000_000;
+        input.push(s2_up).unwrap();
+        engine.render_frame_at(30_000_000).unwrap();
+        assert!(engine.has_pending_input());
+        assert!(!engine.has_active_stroke());
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        assert!(engine.capture_artwork(1).is_err());
+        assert!(engine.capture_session(1).is_ok());
+
+        publish_backed(&pub1, layer_core::raster::RasterPlane::Color, engine.document().composition().color);
+        engine.backend_mut().hold_captures = false;
+        engine.backend_mut().settling = None;
+
+        engine.render_frame_at(40_000_000).unwrap();
+        engine.render_frame_at(50_000_000).unwrap();
+        assert!(!engine.has_pending_input());
+        assert_eq!(engine.metrics().committed_strokes, 2);
+        assert_eq!(engine.undo_len(), 2);
+        assert!(engine.capture_artwork(1).is_ok());
+
+        let (mut input2, mut engine2) = self::engine("stamp-single-s1-fail", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        engine2.set_brush(brush).unwrap();
+        engine2
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let target2 = engine2.document().working.target.unwrap();
+        let base2 = engine2.document().target_raster(target2).unwrap().identity();
+        engine2.backend_mut().hold_captures = true;
+
+        input2.push(event(1, PenPhase::Down, 20.0)).unwrap();
+        input2.push(event(2, PenPhase::Up, 80.0)).unwrap();
+        engine2.render_frame().unwrap();
+        let bad_pub1 = engine2.stamp_journal.head().unwrap().publication.clone().unwrap();
+
+        input2.push(event(3, PenPhase::Down, 140.0)).unwrap();
+        input2.push(event(4, PenPhase::Up, 200.0)).unwrap();
+        engine2.render_frame().unwrap();
+        assert!(engine2.has_pending_input());
+        assert_eq!(engine2.metrics().committed_strokes, 1);
+
+        bad_pub1.publish(Err("s1 failed".into())).unwrap();
+        engine2.backend_mut().hold_captures = false;
+        engine2.backend_mut().settling = None;
+
+        engine2.render_frame().unwrap();
+        assert_eq!(engine2.undo_len(), 1);
+        assert_ne!(engine2.document().target_raster(target2).unwrap().identity(), base2);
+        assert_eq!(engine2.take_stamp_failures().len(), 1);
+        assert!(!engine2.stamp_journal.has_unpublished());
+    }
+
+    #[test]
+    fn closing_stamp_non_memory_submission_error_fails_publication_and_unblocks_painting() {
+        let (mut input, mut eng) = engine("stamp-sync-submit-err", 512, 256);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        eng.set_brush(brush).unwrap();
+        eng.set_instant_feedback(InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+        eng.backend_mut().fail_submit = true;
+
+        input.push(event(1, PenPhase::Down, 20.0)).unwrap();
+        input.push(event(2, PenPhase::Up, 80.0)).unwrap();
+        assert!(eng.render_frame().is_err());
+        assert!(!eng.stamp_journal.has_unpublished());
+        assert_eq!(eng.undo_len(), 0);
+        assert_eq!(eng.take_stamp_failures().len(), 1);
+
+        eng.backend_mut().fail_submit = false;
+        input.push(event(3, PenPhase::Down, 120.0)).unwrap();
+        input.push(event(4, PenPhase::Up, 180.0)).unwrap();
+        eng.render_frame().unwrap();
+        assert_eq!(eng.undo_len(), 1);
+    }
+
+    #[test]
+    fn serialized_session_capture_reads_published_editor_directly() {
+        let (mut input, mut eng) = engine("stamp-unpublished-current", 512, 256);
+        let target = eng.document().working.target.unwrap();
+        let initial_rev = eng.document().revision;
+        let initial_cp = eng.checkpoint();
+        let initial_raster_id = eng.document().target_raster(target).unwrap().identity();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        eng.set_brush(brush).unwrap();
+        eng.backend_mut().hold_captures = true;
+
+        input.push(event(1, PenPhase::Down, 20.0)).unwrap();
+        input.push(event(2, PenPhase::Up, 60.0)).unwrap();
+        eng.render_frame().unwrap();
+
+        assert!(!eng.backend().has_pending_submission());
+        assert!(eng.raster_edit_pending());
+        assert_eq!(eng.document().target_raster(target).unwrap().identity(), initial_raster_id);
+        assert!(!eng.session_capture_pending());
+        let captured = eng.capture_session(1).unwrap();
+        assert_eq!(captured.artwork().checkpoint.artwork_generation, initial_rev);
+        assert_eq!(captured.artwork().checkpoint.edit_checkpoint, initial_cp);
+        let SourceTarget::Paint(handle) = target else { panic!("paint target") };
+        let captured_raster = &captured.artwork().artwork.paint.get(handle).unwrap().raster;
+        assert_eq!(captured_raster.identity(), initial_raster_id);
+        assert!(captured_raster.try_data().is_some_and(|d| d.is_ok()));
+
+        let (_, mut non_stamp) = engine("nonstamp-unpublished-current", 512, 256);
+        let target2 = non_stamp.document().working.target.unwrap();
+        let pending = layer_core::raster::RasterRevision::pending();
+        non_stamp
+            .apply_edit(Edit::SetRaster { target: target2, revision: pending })
+            .unwrap();
+        assert!(!non_stamp.raster_edit_pending());
+        assert!(non_stamp.session_capture_pending());
+        assert!(non_stamp.capture_session(1).is_err());
+    }
 }

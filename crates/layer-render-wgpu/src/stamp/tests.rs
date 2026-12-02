@@ -1,0 +1,8859 @@
+use super::*;
+use crate::layer_tests::placement::{
+    mask_snapshot, occurrence_mut, paint_document, paint_mut, reveal_all, set_mask, target,
+};
+use crate::test_support::{canonical_pixels, complete, packet, submit_ready, submit_settled};
+use layer_core::color::{DocumentColor, LayerColorMode, RgbSpace, SampleDepth};
+use layer_core::{
+    AssetId, BlendSpace, BrushAccumulation, BrushBlendMode, BrushGrain, BrushRendering, BrushTip,
+    DefaultBrushPreset, Document, GrainBlendMode, GrainPlacement, Point, Rect, Selection, StrokeId,
+    StrokeTool, default_brush,
+};
+use layer_render::{
+    BrushStampRequest, CanvasRenderer, Dab, DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket,
+    HostImage, PixelFormat,
+};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+trait SlotPoolTestExt {
+    fn max_slots(&self) -> u32;
+    fn set_max_slots(&mut self, max_slots: u32);
+    fn active_slots(&self) -> u32;
+    fn storage_bytes(&self) -> u64;
+}
+
+impl SlotPoolTestExt for SlotPool {
+    fn max_slots(&self) -> u32 {
+        self.max_slots
+    }
+    fn set_max_slots(&mut self, max_slots: u32) {
+        self.max_slots = max_slots;
+    }
+    fn active_slots(&self) -> u32 {
+        let retired: u32 = self.retired.iter().map(|(_, s)| s.len() as u32).sum();
+        self.next_fresh.saturating_sub(self.free.len() as u32 + retired)
+    }
+    fn storage_bytes(&self) -> u64 {
+        self.buffer._charge.bytes()
+    }
+}
+
+trait StampTestExt {
+    fn storage_bytes(&self) -> u64;
+    fn active_slots(&self) -> u32;
+    fn active_storage_mode(&self) -> Option<(StorageMode, Option<u32>)>;
+    fn active_preview_storage_mode(&self) -> Option<(StorageMode, Option<u32>)>;
+    fn active_display_preview_shift(&self) -> u32;
+    fn reclaim_completed(&mut self);
+}
+
+impl StampTestExt for StampEngine {
+    fn storage_bytes(&self) -> u64 {
+        self.pools.iter().flatten().map(SlotPoolTestExt::storage_bytes).sum()
+    }
+    fn active_slots(&self) -> u32 {
+        self.pools.iter().flatten().map(SlotPoolTestExt::active_slots).sum()
+    }
+    fn active_storage_mode(&self) -> Option<(StorageMode, Option<u32>)> {
+        let active = self.active.as_ref()?;
+        Some((active.storage, active.reduced.as_ref().map(|c| c.pitch)))
+    }
+    fn active_preview_storage_mode(&self) -> Option<(StorageMode, Option<u32>)> {
+        self.active_storage_mode()
+    }
+    fn active_display_preview_shift(&self) -> u32 {
+        self.active.as_ref().map_or(0, |a| a.display_preview_shift)
+    }
+    fn reclaim_completed(&mut self) {
+        if self.merge_checkpoint.as_ref().is_some_and(|mcp| mcp.submission.submitted()) {
+            if let Some(mut mcp) = self.merge_checkpoint.take()
+                && let Some(committed) = mcp.committed.take()
+            {
+                self.retire_stroke(committed.stroke, Some(mcp.submission));
+            }
+        }
+        self.reconcile_pools();
+        for pool in self.pools.iter_mut().flatten() {
+            pool.reclaim_completed();
+        }
+        for pool in self.preview_pools.iter_mut().flatten() {
+            pool.reclaim_completed();
+        }
+        self.reclaim_idle_preview_pools();
+    }
+}
+
+fn navigator_snapshot_pixels(r: &WgpuRasterizer) -> Option<(crate::display_mips::Plan, Vec<[f32; 4]>)> {
+    let cache = r.navigator.cache()?;
+    let committed = cache.pixels.committed_root()?;
+    Some((cache.plan, crate::test_support::float_pixels(r, committed.view().texture())))
+}
+
+fn make_dab(center: [f32; 2], radius: f32, color: [f32; 4], flow: f32, hardness: f32) -> Dab {
+    Dab {
+        center: Point { x: center[0], y: center[1] },
+        radii: [radius, radius],
+        rotation: [1.0, 0.0],
+        motion: [0.0; 2],
+        color_rgba_linear: color,
+        flow,
+        hardness,
+        texture_sign: [1.0, 1.0],
+        material: [0.0; 4],
+        previous: [0.0; 4],
+        contact: [0.0; 4],
+        previous_contact: [0.0; 4],
+    }
+}
+
+fn stamp_style(
+    rule: BrushAccumulation,
+    opacity: f32,
+    blend_space: BlendSpace,
+    blend_mode: BrushBlendMode,
+) -> DabStyle {
+    DabStyle {
+        mode: DabMode::Paint,
+        execution: layer_core::BrushExecution::Dry,
+        blend_space,
+        tip: BrushTip::AnalyticEllipse,
+        diameter: 48.0,
+        spacing: 0.25,
+        opacity,
+        alpha_locked: false,
+        grain: None,
+        paper: None,
+        rendering: BrushRendering {
+            blend_mode,
+            accumulation: rule,
+            anti_aliasing: true,
+            ..Default::default()
+        },
+        wet_mix: Default::default(),
+        transport: None,
+        deform: Default::default(),
+        blender: Default::default(),
+        contact: None,
+        liquify: None,
+        retouch: None,
+        selection: None,
+    }
+}
+
+fn make_batch(
+    target: SourceTarget,
+    stroke_id: u64,
+    kind: DabBatchKind,
+    stroke_start: bool,
+    stroke_end: bool,
+    first_dab: u32,
+    dab_count: u32,
+    style: DabStyle,
+    extent: [u32; 2],
+) -> DabBatch {
+    DabBatch {
+        preview_end: None,
+        stroke_id: StrokeId(stroke_id),
+        target,
+        kind,
+        stroke_start,
+        stroke_end,
+        first_dab,
+        dab_count,
+        first_stroke_dab: 0,
+        style,
+        damage: Rect::from_extent(extent),
+    }
+}
+
+fn doc_with_color(extent: [u32; 2], color: DocumentColor, mode: LayerColorMode) -> Document {
+    let mut doc = paint_document(extent, "stamp-test");
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = color;
+    paint_mut(&mut doc).color_mode = mode;
+    doc
+}
+
+fn pixel_at(pixels: &[[f32; 4]], width: u32, x: u32, y: u32) -> [f32; 4] {
+    pixels[(y * width + x) as usize]
+}
+
+fn rgba8_at(bytes: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+}
+
+fn oracle_analytic_mask(world: [f64; 2], dab: &Dab, no_aa: bool) -> f64 {
+    let rx = f64::from(dab.radii[0].max(0.005));
+    let ry = f64::from(dab.radii[1].max(0.005));
+    let [cos, sin] = [f64::from(dab.rotation[0]), f64::from(dab.rotation[1])];
+    let dx = world[0] - f64::from(dab.center.x);
+    let dy = world[1] - f64::from(dab.center.y);
+    let lx = (dx * cos + dy * sin) / rx;
+    let ly = (-dx * sin + dy * cos) / ry;
+    let r = lx.hypot(ly);
+    let min_r = rx.min(ry);
+    let hardness = f64::from(dab.hardness.clamp(0.0, 1.0));
+    let edge = if no_aa {
+        1.0 - hardness
+    } else {
+        (1.0 - hardness).max(1.0 / min_r)
+    };
+    if r >= 1.0 {
+        return 0.0;
+    }
+    let solid = (1.0 - edge).max(0.0);
+    if r <= solid {
+        return 1.0;
+    }
+    ((1.0 - r) / edge).clamp(0.0, 1.0)
+}
+
+fn oracle_step_color(
+    rule: BrushAccumulation,
+    state: [f64; 4],
+    rgb: [f64; 3],
+    w_in: f64,
+    cap: f64,
+) -> [f64; 4] {
+    let w = w_in.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return state;
+    }
+    let a = state[3];
+    match rule {
+        BrushAccumulation::Uniform => {
+            if cap <= a {
+                return state;
+            }
+            let sa = (w * ((cap - a) / (1.0 - a))).clamp(0.0, 1.0);
+            let a_next = if w >= 1.0 { cap } else { (a + w * (cap - a)).min(cap) };
+            [
+                state[0] * (1.0 - sa) + rgb[0] * sa,
+                state[1] * (1.0 - sa) + rgb[1] * sa,
+                state[2] * (1.0 - sa) + rgb[2] * sa,
+                a_next,
+            ]
+        }
+        BrushAccumulation::Max => {
+            if w > a {
+                let d = w - a;
+                [state[0] + rgb[0] * d, state[1] + rgb[1] * d, state[2] + rgb[2] * d, w]
+            } else {
+                state
+            }
+        }
+        BrushAccumulation::Gradual => {
+            let rem = 1.0 - a;
+            let sa = (w * rem).clamp(0.0, 1.0);
+            let a_next = (a + sa * rem).clamp(0.0, 1.0);
+            [
+                state[0] * (1.0 - sa) + rgb[0] * sa,
+                state[1] * (1.0 - sa) + rgb[1] * sa,
+                state[2] * (1.0 - sa) + rgb[2] * sa,
+                a_next,
+            ]
+        }
+        BrushAccumulation::Flow => {
+            let a_next = if w >= 1.0 { 1.0 } else { (a + (1.0 - a) * w).clamp(0.0, 1.0) };
+            [
+                state[0] * (1.0 - w) + rgb[0] * w,
+                state[1] * (1.0 - w) + rgb[1] * w,
+                state[2] * (1.0 - w) + rgb[2] * w,
+                a_next,
+            ]
+        }
+    }
+}
+
+fn oracle_stroke_pixel(
+    world: [f64; 2],
+    rule: BrushAccumulation,
+    dabs: &[Dab],
+    space: RgbSpace,
+    blend_space: BlendSpace,
+) -> ([f64; 3], f64) {
+    let mut state = [0.0_f64; 4];
+    for dab in dabs {
+        let m = oracle_analytic_mask(world, dab, false);
+        if m <= 0.0 {
+            continue;
+        }
+        let pa = f64::from(dab.color_rgba_linear[3].clamp(0.0, 1.0));
+        let flow = f64::from(dab.flow.clamp(0.0, 1.0));
+        let (eff_flow, cap) = match rule {
+            BrushAccumulation::Uniform => (flow, pa),
+            _ => (flow * pa, 1.0),
+        };
+        let rgb = [
+            f64::from(dab.color_rgba_linear[0]),
+            f64::from(dab.color_rgba_linear[1]),
+            f64::from(dab.color_rgba_linear[2]),
+        ];
+        let rgb = if blend_space == BlendSpace::Perceptual {
+            rgb.map(|c| space.encode(c))
+        } else {
+            rgb
+        };
+        state = oracle_step_color(rule, state, rgb, eff_flow * m, cap);
+    }
+    let pigment = if state[3] > 1e-6 {
+        [state[0] / state[3], state[1] / state[3], state[2] / state[3]]
+    } else {
+        [0.0; 3]
+    };
+    (pigment, state[3])
+}
+
+#[test]
+fn prediction_promotion_drops_cleanly_and_same_mode_preview_uses_independent_pool() {
+    let extent = [1024, 256];
+    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    let committed_dabs = [
+        make_dab([32.0, 32.0], 18.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+        make_dab([800.0, 32.0], 18.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+    ];
+    let b1 = make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &committed_dabs,
+            dab_batches: &[b1],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+    let committed_slots = r.stamp.active_slots();
+
+    let preview_promote = [make_dab([40.0, 32.0], 18.0, [0.0, 0.0, 1.0, 1.0], 0.5, 1.0)];
+    let bp1 = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &preview_promote,
+            dab_batches: &[bp1],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    {
+        let active = r.stamp.active.as_ref().unwrap();
+        assert_eq!(active.storage, StorageMode::Scalar);
+        assert!(active.preview_slots.is_empty());
+        assert_eq!(r.stamp.active_slots(), committed_slots);
+        assert!(r.stamp.pools[StorageMode::ColorSdr.index()].is_none());
+    }
+
+    let preview_same = [make_dab([824.0, 32.0], 18.0, [1.0, 0.0, 0.0, 1.0], 0.5, 1.0)];
+    let bp2 = make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &preview_same,
+            dab_batches: &[bp2],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_slots(), committed_slots);
+    let live_preview = r.readback_srgb_rgba8().unwrap();
+    let p_far_live = rgba8_at(&live_preview, extent[0], 824, 32);
+    assert!(p_far_live[0] > 100 && p_far_live[3] > 80);
+
+    let commit_blue = [make_dab([48.0, 32.0], 18.0, [0.0, 0.0, 1.0, 1.0], 0.5, 1.0)];
+    let b2 = make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style, extent);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &commit_blue,
+            dab_batches: &[b2],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    complete(&r);
+    r.stamp.reclaim_completed();
+    assert_eq!(r.stamp.active_slots(), 0);
+    assert!(r.stamp.storage_bytes() > 0);
+
+    let final_img = r.readback_srgb_rgba8().unwrap();
+    let p_near = rgba8_at(&final_img, extent[0], 40, 32);
+    let p_far = rgba8_at(&final_img, extent[0], 800, 32);
+    let p_far_cleared = rgba8_at(&final_img, extent[0], 824, 32);
+    assert!(p_near[0] > 100 && p_near[2] > 100);
+    assert!(p_far[0] > 240 && p_far[2] < 10);
+    assert_eq!(p_far_cleared[3], 0);
+}
+
+#[test]
+fn pen_up_admits_all_earlier_slices_in_same_packet() {
+    let extent = [512, 256];
+    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    let dabs = [
+        make_dab([64.0, 64.0], 20.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+        make_dab([384.0, 64.0], 20.0, [0.0, 1.0, 0.0, 1.0], 1.0, 1.0),
+    ];
+    let batches = [
+        make_batch(tid, 10, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent),
+        make_batch(tid, 10, DabBatchKind::Persistent, false, true, 1, 1, style, extent),
+    ];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &dabs,
+            dab_batches: &batches,
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let img = r.readback_srgb_rgba8().unwrap();
+    let a = rgba8_at(&img, extent[0], 64, 64);
+    let b = rgba8_at(&img, extent[0], 384, 64);
+    assert!(a[0] > 240 && a[1] < 10 && a[3] == 255);
+    assert!(b[1] > 240 && b[0] < 10 && b[3] == 255);
+}
+
+#[test]
+fn cooperative_merge_cancellation_and_atomic_publication_error() {
+    let extent = [1536, 1536];
+    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    let grid_dabs = |color: [f32; 4]| -> Vec<Dab> {
+        (0..6)
+            .flat_map(|row| {
+                (0..6).map(move |col| {
+                    make_dab(
+                        [col as f32 * 256.0 + 128.0, row as f32 * 256.0 + 128.0],
+                        40.0,
+                        color,
+                        1.0,
+                        1.0,
+                    )
+                })
+            })
+            .collect()
+    };
+    let base_dabs = grid_dabs([0.0, 1.0, 0.0, 1.0]);
+    let base_batch = make_batch(
+        tid,
+        1,
+        DabBatchKind::Persistent,
+        true,
+        true,
+        0,
+        base_dabs.len() as u32,
+        style.clone(),
+        extent,
+    );
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &base_dabs,
+            dab_batches: &[base_batch],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let before = r.readback_srgb_rgba8().unwrap();
+
+    let red_dabs = grid_dabs([1.0, 0.0, 0.0, 1.0]);
+    let red_batch = make_batch(
+        tid,
+        2,
+        DabBatchKind::Persistent,
+        true,
+        true,
+        0,
+        red_dabs.len() as u32,
+        style.clone(),
+        extent,
+    );
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &red_dabs,
+            dab_batches: &[red_batch.clone()],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r.stamp.merge_pending());
+    assert!(r.has_pending_submission());
+    r.set_stamp_display(layer_render::StampDisplay {
+        hidden: Some(StrokeId(2)),
+    });
+    r.poll_pending(packet(doc.scene(), extent).view).unwrap();
+    complete(&r);
+    assert_eq!(r.readback_srgb_rgba8().unwrap(), before);
+    while r.has_pending_submission() || r.stamp.merge_pending() {
+        complete(&r);
+        r.poll_pending(packet(doc.scene(), extent).view).unwrap();
+    }
+    assert_eq!(r.readback_srgb_rgba8().unwrap(), before);
+    r.set_stamp_display(layer_render::StampDisplay::default());
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    assert_ne!(r.readback_srgb_rgba8().unwrap(), before);
+    r.stamp.reclaim_completed();
+    assert_eq!(r.stamp.active_slots(), 0);
+
+    let red_batch2 = DabBatch { stroke_id: StrokeId(3), ..red_batch.clone() };
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &red_dabs,
+            dab_batches: &[red_batch2],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r.stamp.merge_pending());
+    let layer = r.paint_layers.iter_mut().find(|l| l.id == tid).unwrap();
+    layer.pages.retain(|p| p.coordinate != [5, 5]);
+    let mut err = Ok(());
+    while err.is_ok() && r.stamp.merge_pending() {
+        complete(&r);
+        err = r.poll_pending(packet(doc.scene(), extent).view);
+    }
+    assert!(err.is_err());
+    assert!(!r.stamp.merge_pending());
+    assert!(!r.has_stamp_overlay(tid));
+    complete(&r);
+    r.stamp.reclaim_completed();
+    assert_eq!(r.stamp.active_slots(), 0);
+
+    let mut r2 = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_settled(
+        &mut r2,
+        FramePacket {
+            dabs: &base_dabs,
+            dab_batches: &[make_batch(
+                tid,
+                1,
+                DabBatchKind::Persistent,
+                true,
+                true,
+                0,
+                base_dabs.len() as u32,
+                style.clone(),
+                extent,
+            )],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    submit_ready(
+        &mut r2,
+        FramePacket {
+            dabs: &red_dabs,
+            dab_batches: &[make_batch(
+                tid,
+                4,
+                DabBatchKind::Persistent,
+                true,
+                true,
+                0,
+                red_dabs.len() as u32,
+                style,
+                extent,
+            )],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r2.stamp.merge_pending());
+    let selectors_before: Vec<([u32; 2], bool)> = r2
+        .paint_layers
+        .iter()
+        .find(|l| l.id == tid)
+        .unwrap()
+        .pages
+        .iter()
+        .map(|p| (p.coordinate, p.active_secondary))
+        .collect();
+    let mut enc = submission::CommandEncoder::new(&r2.device, &Default::default());
+    while r2.stamp.merge_pending() {
+        r2.step_stamp_merge(&mut enc).unwrap();
+    }
+    assert!(!r2.stamp.merge_pending());
+    r2.uploads.finish(&enc);
+    enc.submit(&r2.queue);
+    complete(&r2);
+    r2.stamp.reclaim_completed();
+    assert_eq!(r2.stamp.active_slots(), 0);
+
+    submit_ready(
+        &mut r2,
+        FramePacket {
+            dabs: &red_dabs,
+            dab_batches: &[make_batch(
+                tid,
+                5,
+                DabBatchKind::Persistent,
+                true,
+                true,
+                0,
+                red_dabs.len() as u32,
+                stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal),
+                extent,
+            )],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r2.stamp.merge_pending());
+    let selectors_mid: Vec<([u32; 2], bool)> = r2
+        .paint_layers
+        .iter()
+        .find(|l| l.id == tid)
+        .unwrap()
+        .pages
+        .iter()
+        .map(|p| (p.coordinate, p.active_secondary))
+        .collect();
+    assert_ne!(selectors_mid, selectors_before);
+    let done = r2.stamp.merging.take().unwrap();
+    assert!(!done.staged_paint.is_empty());
+    r2.raster = None;
+    let sub = done.stroke.last_submission.clone().unwrap();
+    let commit_err = r2.commit_stamp_merge(done, sub);
+    assert!(commit_err.is_err());
+    let selectors_after: Vec<([u32; 2], bool)> = r2
+        .paint_layers
+        .iter()
+        .find(|l| l.id == tid)
+        .unwrap()
+        .pages
+        .iter()
+        .map(|p| (p.coordinate, p.active_secondary))
+        .collect();
+    assert_eq!(selectors_after, selectors_mid);
+    complete(&r2);
+    r2.stamp.reclaim_completed();
+    assert_eq!(r2.stamp.active_slots(), 0);
+}
+
+#[test]
+fn varying_color_uniform_preserves_opaque_and_near_one_without_epsilon_bias() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let style = stamp_style(BrushAccumulation::Uniform, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    let dabs = [
+        make_dab([64.0, 64.0], 20.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+        make_dab([64.0, 64.0], 20.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0),
+    ];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+    assert!(px[0] > 0.99 && px[2] < 0.01 && px[3] > 0.99, "opaque red preserved: {px:?}");
+
+    let near_one = f32::from_bits(1.0_f32.to_bits() - 1);
+    let dabs_f32 = [
+        make_dab([32.0, 32.0], 16.0, [1.0, 0.0, 0.0, near_one], 1.0, 1.0),
+        make_dab([32.0, 32.0], 16.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0),
+        make_dab([96.0, 96.0], 8.0, [100000.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+    ];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs_f32,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 3, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_near = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    assert!(px_near.iter().all(|v| v.is_finite()), "finite result: {px_near:?}");
+    assert!(px_near[2] > 0.99 && px_near[0] < 0.01 && px_near[3] > 0.99, "exact blue without epsilon bias: {px_near:?}");
+}
+
+#[test]
+fn live_stamp_resolves_over_watercolor_wetness_and_matches_merged() {
+    let extent = [256, 256];
+    let mut doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+
+    submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+    let watercolor = layer_core::raster::RasterWatercolor { wet_edge: 0.72, burnt_edge: 0.18, edge_width: 10. };
+    let wet = RasterRevision::backed(crate::layer_tests::wet_fixture::wet_raster(
+        doc.composition().color,
+        watercolor,
+        [[0, 0]],
+        [26, 51, 204, 179],
+        220,
+        |x, y| (x as f32 + 0.5 - 128.).hypot(y as f32 + 0.5 - 128.) < 48.,
+    ));
+    let SourceTarget::Paint(handle) = tid else { unreachable!() };
+    doc.artwork.paint.get_mut(handle).unwrap().raster = wet.clone();
+    submit_settled(
+        &mut r,
+        FramePacket {
+            restore_rasters: &[(tid, wet)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(r.paint_layers[0].watercolor.is_some());
+    let before = r.readback_srgb_rgba8().unwrap();
+
+    let paint_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let paint_dab = make_dab([128.0, 128.0], 24.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[paint_dab],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, paint_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let live_paint = r.readback_srgb_rgba8().unwrap();
+    assert_ne!(live_paint, before);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, paint_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let merged_paint = r.readback_srgb_rgba8().unwrap();
+    assert_eq!(live_paint, merged_paint);
+
+    let mut erase_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    erase_style.mode = DabMode::Erase;
+    let erase_dab = make_dab([128.0, 128.0], 18.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[erase_dab],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, false, 0, 1, erase_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let live_erase = r.readback_srgb_rgba8().unwrap();
+    assert_ne!(live_erase, merged_paint);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, false, true, 0, 0, erase_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let merged_erase = r.readback_srgb_rgba8().unwrap();
+    assert_eq!(live_erase, merged_erase);
+}
+
+#[test]
+fn alpha_threshold_smooth_with_aa_and_hard_without_aa_on_paint_and_mask() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+
+    for is_mask in [false, true] {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let paint_tid = target(&doc);
+        let tid = if is_mask {
+            let mut mask = reveal_all(extent, [0, 0]);
+            mask.source.default_coverage = 0.0;
+            set_mask(&mut doc, mask);
+            SourceTarget::Coverage(mask_snapshot(&doc).target)
+        } else {
+            paint_tid
+        };
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        if is_mask {
+            let fill = make_dab([64.0, 64.0], 96.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+            let fill_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    dabs: &[fill],
+                    dab_batches: &[make_batch(paint_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, fill_style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+        }
+        let dab = make_dab([64.0, 64.0], 44.0, [1.0, 0.2, 0.1, 1.0], 1.0, 0.0);
+
+        let mut aa_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        aa_style.rendering.alpha_threshold = 0.45;
+        aa_style.rendering.anti_aliasing = true;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 1, aa_style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let aa_px = canonical_pixels(&mut r);
+        let aa_mid = aa_px.iter().filter(|p| p[3] > 0.05 && p[3] < 0.40).count();
+        assert!(aa_mid > 0, "is_mask={is_mask}: anti-aliased threshold must produce ramp pixels");
+
+        let mut r_hard = WgpuRasterizer::new_native_headless(color).unwrap();
+        if is_mask {
+            let fill = make_dab([64.0, 64.0], 96.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+            let fill_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            submit_settled(
+                &mut r_hard,
+                FramePacket {
+                    dabs: &[fill],
+                    dab_batches: &[make_batch(paint_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, fill_style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+        }
+        let mut hard_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        hard_style.rendering.alpha_threshold = 0.45;
+        hard_style.rendering.anti_aliasing = false;
+        submit_settled(
+            &mut r_hard,
+            FramePacket {
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 1, hard_style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let hard_px = canonical_pixels(&mut r_hard);
+        let hard_mid = hard_px.iter().filter(|p| p[3] > 0.01 && p[3] < 0.44).count();
+        assert_eq!(hard_mid, 0, "is_mask={is_mask}: hard threshold must leave no intermediate alpha");
+    }
+}
+
+#[test]
+fn grain_repeats_beyond_tile_boundary_and_honors_zero_base_depth_mapped_material() {
+    let extent = [256, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    let grain_id = AssetId::from("test:stamp-grain-stripe");
+    let grain_bytes: Vec<u8> = (0..32)
+        .flat_map(|_| (0..32).map(|x| if x < 16 { 0u8 } else { 255u8 }))
+        .collect();
+    r.prepare_asset(
+        &grain_id,
+        HostImage {
+            width: 32,
+            height: 32,
+            stride: 32,
+            format: PixelFormat::R8Unorm,
+            bytes: &grain_bytes,
+        },
+    )
+    .unwrap();
+
+    for placement in [GrainPlacement::CanvasFixed, GrainPlacement::PerStroke] {
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.grain = Some(BrushGrain {
+            depth: 1.0,
+            texture: Some(grain_id.clone()),
+            scale: 1.0,
+            rotation_radians: 0.0,
+            placement,
+            invert: false,
+            ..Default::default()
+        });
+        let mut d = make_dab([128.0, 32.0], 110.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+        d.material[0] = 1.0;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[d],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let px = canonical_pixels(&mut r);
+        for x in 32..64u32 {
+            let a0 = pixel_at(&px, extent[0], x, 32)[3];
+            let a1 = pixel_at(&px, extent[0], x + 32, 32)[3];
+            let a2 = pixel_at(&px, extent[0], x + 64, 32)[3];
+            let a3 = pixel_at(&px, extent[0], x + 96, 32)[3];
+            assert!((a0 - a1).abs() < 1e-3 && (a0 - a2).abs() < 1e-3 && (a0 - a3).abs() < 1e-3, "{placement:?} x={x}: {a0} {a1} {a2} {a3}");
+        }
+        let min_a = (32..96u32).map(|x| pixel_at(&px, extent[0], x, 32)[3]).fold(1.0_f32, f32::min);
+        let max_a = (32..96u32).map(|x| pixel_at(&px, extent[0], x, 32)[3]).fold(0.0_f32, f32::max);
+        assert!(min_a < 0.05 && max_a > 0.95, "{placement:?}: min={min_a} max={max_a}");
+    }
+
+    let mut zero_base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    zero_base_style.grain = Some(BrushGrain {
+        depth: 0.0,
+        texture: Some(grain_id.clone()),
+        scale: 1.0,
+        rotation_radians: 0.0,
+        placement: GrainPlacement::CanvasFixed,
+        invert: false,
+        ..Default::default()
+    });
+    let mut mapped = make_dab([128.0, 32.0], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    mapped.material[0] = 1.0;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[mapped],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 1, zero_base_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let min_a = (40..104u32).map(|x| pixel_at(&px, extent[0], x, 32)[3]).fold(1.0_f32, f32::min);
+    let max_a = (40..104u32).map(|x| pixel_at(&px, extent[0], x, 32)[3]).fold(0.0_f32, f32::max);
+    assert!(min_a < 0.05 && max_a > 0.95, "zero base depth with mapped material[0]=1 must apply grain: min={min_a} max={max_a}");
+
+    let tip_id = AssetId::from("test:stamp-tip-clamped");
+    let tip_bytes = vec![255u8; 32 * 32];
+    r.prepare_asset(
+        &tip_id,
+        HostImage {
+            width: 32,
+            height: 32,
+            stride: 32,
+            format: PixelFormat::R8Unorm,
+            bytes: &tip_bytes,
+        },
+    )
+    .unwrap();
+    let mut tip_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    tip_style.tip = BrushTip::Mask(tip_id);
+    let tip_dab = make_dab([64.0, 32.0], 16.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[tip_dab],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 1, tip_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    assert!(pixel_at(&px, extent[0], 64, 32)[3] > 0.95);
+    assert_eq!(pixel_at(&px, extent[0], 128, 32)[3], 0.0);
+}
+
+#[test]
+fn slot_pool_respects_max_slots_without_overflow_or_leak() {
+    let r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let mut pool = SlotPool::with_max_slots(&r.device, &r.raster_tiers.paint, StorageMode::ColorF32, 8);
+    assert_eq!(pool.max_slots(), 8);
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let mut slots = pool.alloc_many(&r.device, &mut enc, 8).unwrap();
+    assert_eq!(pool.active_slots(), 8);
+    assert_eq!(pool.storage_bytes(), 8 * StorageMode::ColorF32.slot_bytes());
+    assert!(matches!(pool.alloc_many(&r.device, &mut enc, 1), Err(GpuRasterError::StrokeMemory)));
+    pool.retire(None, slots.drain(..2).collect());
+    assert_eq!(pool.active_slots(), 6);
+    slots.extend(pool.alloc_many(&r.device, &mut enc, 2).unwrap());
+    assert!(matches!(pool.alloc_many(&r.device, &mut enc, 1), Err(GpuRasterError::StrokeMemory)));
+    pool.retire(None, slots);
+    assert_eq!(pool.active_slots(), 0);
+}
+
+#[test]
+fn sparse_diagonal_skips_off_diagonal_pages_and_stamp_frame_skips_legacy_dab_upload() {
+    let extent = [768, 768];
+    let doc = doc_with_color(extent, DocumentColor::default(), LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+
+    let dabs = [
+        make_dab([32.0, 32.0], 14.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+        make_dab([736.0, 736.0], 14.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0),
+    ];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(r.dab_upload.is_empty());
+    assert!(r.stamp_overlay_touches(tid, [0, 0]));
+    assert!(r.stamp_overlay_touches(tid, [2, 2]));
+    assert!(!r.stamp_overlay_touches(tid, [1, 1]));
+    assert!(!r.stamp_overlay_touches(tid, [2, 0]));
+    assert!(!r.stamp_overlay_touches(tid, [0, 2]));
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let layer = r.paint_layers.iter().find(|l| l.id == tid).unwrap();
+    assert!(layer.pages.iter().any(|p| p.coordinate == [0, 0]));
+    assert!(layer.pages.iter().any(|p| p.coordinate == [2, 2]));
+    assert!(!layer.pages.iter().any(|p| p.coordinate == [2, 0]));
+    assert!(!layer.pages.iter().any(|p| p.coordinate == [0, 2]));
+}
+
+#[test]
+fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotion() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    for rule in [
+        BrushAccumulation::Flow,
+        BrushAccumulation::Uniform,
+        BrushAccumulation::Max,
+        BrushAccumulation::Gradual,
+    ] {
+        for blend_space in [BlendSpace::Linear, BlendSpace::Perceptual] {
+            let dabs = [
+                make_dab([56.0, 64.0], 26.0, [0.85, 0.25, 0.15, 0.6], 0.55, 0.35),
+                make_dab([72.0, 64.0], 26.0, [0.15, 0.70, 0.90, 0.85], 0.65, 0.45),
+                make_dab([64.0, 58.0], 20.0, [0.30, 0.80, 0.20, 0.45], 0.40, 0.60),
+            ];
+            let style = stamp_style(rule, 0.75, blend_space, BrushBlendMode::Normal);
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    reset_layers: true,
+                    dabs: &dabs,
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 3, style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            let px = canonical_pixels(&mut r);
+            let mut max_err = 0.0_f64;
+            for y in (32..96u32).step_by(4) {
+                for x in (28..100u32).step_by(4) {
+                    let (pigment, a) = oracle_stroke_pixel(
+                        [f64::from(x) + 0.5, f64::from(y) + 0.5],
+                        rule,
+                        &dabs,
+                        color.space,
+                        blend_space,
+                    );
+                    let a_eff = (a * 0.75).clamp(0.0, 1.0);
+                    let expected = if a_eff <= 0.0 {
+                        [0.0; 4]
+                    } else if blend_space == BlendSpace::Perceptual {
+                        let dec = pigment.map(|c| color.space.decode(c));
+                        [dec[0] * a_eff, dec[1] * a_eff, dec[2] * a_eff, a_eff]
+                    } else {
+                        [pigment[0] * a_eff, pigment[1] * a_eff, pigment[2] * a_eff, a_eff]
+                    };
+                    let got = pixel_at(&px, extent[0], x, y);
+                    for c in 0..4 {
+                        max_err = max_err.max((f64::from(got[c]) - expected[c]).abs());
+                    }
+                }
+            }
+            assert!(max_err < 1e-3, "{rule:?} {blend_space:?}: max_err={max_err}");
+        }
+    }
+
+    let bg_dab = make_dab([64.0, 64.0], 56.0, [0.4, 0.5, 0.6, 0.5], 1.0, 1.0);
+    let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    for blend_mode in [
+        BrushBlendMode::Normal,
+        BrushBlendMode::Multiply,
+        BrushBlendMode::Screen,
+        BrushBlendMode::Overlay,
+        BrushBlendMode::SoftLight,
+        BrushBlendMode::ColorBurn,
+        BrushBlendMode::Luminosity,
+        BrushBlendMode::Hue,
+    ] {
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[bg_dab],
+                dab_batches: &[make_batch(tid, 10, DabBatchKind::Persistent, true, true, 0, 1, base_style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let style = stamp_style(BrushAccumulation::Flow, 0.8, BlendSpace::Linear, blend_mode);
+        let fg = make_dab([64.0, 64.0], 24.0, [0.8, 0.3, 0.2, 1.0], 1.0, 1.0);
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &[fg],
+                dab_batches: &[make_batch(tid, 11, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        let live = canonical_pixels(&mut r);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 11, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let merged = canonical_pixels(&mut r);
+        assert_eq!(live, merged, "blend_mode={blend_mode:?} live != merged");
+    }
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[bg_dab],
+            dab_batches: &[make_batch(tid, 12, DabBatchKind::Persistent, true, true, 0, 1, base_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let behind = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Behind);
+    let fg = make_dab([64.0, 64.0], 24.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[fg],
+            dab_batches: &[make_batch(tid, 13, DabBatchKind::Persistent, true, true, 0, 1, behind, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_behind = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+    assert!((px_behind[0] - (0.4 * 0.5 + 1.0 * 0.5)).abs() < 1e-3, "behind: {px_behind:?}");
+    assert!((px_behind[3] - 1.0).abs() < 1e-3);
+
+    occurrence_mut(&mut doc).alpha_locked = true;
+    let mut locked_erase = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    locked_erase.mode = DabMode::Erase;
+    locked_erase.alpha_locked = true;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[fg],
+            dab_batches: &[make_batch(tid, 14, DabBatchKind::Persistent, true, true, 0, 1, locked_erase, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_locked = pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64);
+    assert_eq!(px_locked, px_behind);
+    occurrence_mut(&mut doc).alpha_locked = false;
+
+    for feathered in [false, true] {
+        let sel = if feathered {
+            let mut words = Vec::with_capacity((extent[0] / 4 * extent[1]) as usize);
+            for y in 0..extent[1] {
+                for wx in 0..(extent[0] / 4) {
+                    let mut b = [0u8; 4];
+                    for k in 0..4u32 {
+                        let x = wx * 4 + k;
+                        b[k as usize] = if (40..88).contains(&x) && (40..88).contains(&y) {
+                            if x == 40 { 128 } else { 255 }
+                        } else {
+                            0
+                        };
+                    }
+                    words.push(u32::from_le_bytes(b));
+                }
+            }
+            Selection::pixels(Arc::new(
+                layer_core::SelectionPixels::bytes(extent, [40, 40, 88, 88], words).unwrap(),
+            ))
+        } else {
+            Selection::polygon(vec![
+                Point { x: 40.0, y: 40.0 },
+                Point { x: 88.0, y: 40.0 },
+                Point { x: 88.0, y: 88.0 },
+                Point { x: 40.0, y: 88.0 },
+            ])
+            .unwrap()
+        };
+        let mut sel_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        sel_style.selection = Some(Arc::new(sel));
+        let wide = make_dab([64.0, 64.0], 60.0, [1.0, 0.5, 0.0, 1.0], 1.0, 1.0);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[wide],
+                dab_batches: &[make_batch(tid, 15, DabBatchKind::Persistent, true, true, 0, 1, sel_style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let px = canonical_pixels(&mut r);
+        assert!(pixel_at(&px, extent[0], 64, 64)[3] > 0.95);
+        assert_eq!(pixel_at(&px, extent[0], 10, 10)[3], 0.0);
+        if feathered {
+            let border = pixel_at(&px, extent[0], 40, 64)[3];
+            assert!((border - (128.0 / 255.0)).abs() < 0.02, "feathered selection border: {border}");
+        }
+    }
+
+    let mut edge_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    edge_style.rendering.wet_edge = 0.8;
+    edge_style.rendering.burnt_edge = 0.8;
+    edge_style.rendering.edge_width = 4.0;
+    edge_style.rendering.edge_after_stroke = true;
+    let edge_dab = make_dab([64.0, 64.0], 30.0, [0.8, 0.8, 0.8, 1.0], 1.0, 0.9);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[edge_dab],
+            dab_batches: &[make_batch(tid, 16, DabBatchKind::Persistent, true, false, 0, 1, edge_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let live_edge = canonical_pixels(&mut r);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 16, DabBatchKind::Persistent, false, true, 0, 0, edge_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let merged_edge = canonical_pixels(&mut r);
+    let rim_live = pixel_at(&live_edge, extent[0], 92, 64);
+    let rim_merged = pixel_at(&merged_edge, extent[0], 92, 64);
+    assert!(rim_merged[3] > rim_live[3] + 0.05, "edge_after_stroke must boost wet rim alpha on pen-up: live={rim_live:?} merged={rim_merged:?}");
+    assert!(
+        rim_merged[0] / rim_merged[3] < rim_live[0] / rim_live[3] - 0.08,
+        "edge_after_stroke must darken rim pigment on pen-up: live={rim_live:?} merged={rim_merged:?}"
+    );
+
+    let hdr_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let s1 = [make_dab([24.0, 64.0], 12.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0)];
+    let s2 = [make_dab([48.0, 64.0], 12.0, [0.1, 0.3, 0.9, 1.0], 1.0, 1.0)];
+    let s3 = [make_dab([76.0, 64.0], 12.0, [-0.15, 0.7, 1.9, 1.0], 1.0, 1.0)];
+    let s4 = [make_dab([104.0, 64.0], 12.0, [100000.0, 0.2, 0.5, 1.0], 1.0, 1.0)];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &s1,
+            dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, true, false, 0, 1, hdr_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &s2,
+            dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, false, false, 0, 1, hdr_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::ColorSdr);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &s3,
+            dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, false, false, 0, 1, hdr_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::ColorHdr16);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &s4,
+            dab_batches: &[make_batch(tid, 17, DabBatchKind::Persistent, false, true, 0, 1, hdr_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_hdr = canonical_pixels(&mut r);
+    assert!((pixel_at(&px_hdr, extent[0], 24, 64)[0] - 0.8).abs() < 1e-3);
+    assert!((pixel_at(&px_hdr, extent[0], 48, 64)[2] - 0.9).abs() < 1e-3);
+    let p_hdr16 = pixel_at(&px_hdr, extent[0], 76, 64);
+    assert!((p_hdr16[0] - (-0.15)).abs() < 1e-2 && (p_hdr16[2] - 1.9).abs() < 1e-2);
+    let p_f32 = pixel_at(&px_hdr, extent[0], 104, 64);
+    assert!((p_f32[0] - 100000.0).abs() < 1.0);
+}
+
+#[test]
+fn live_resolve_equals_merged_exactly_across_depths_color_modes_and_masks() {
+    let extent = [128, 128];
+    let cases = [
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::FullColor),
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 }, LayerColorMode::FullColor),
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F16 }, LayerColorMode::FullColor),
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }, LayerColorMode::FullColor),
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::Grayscale),
+        (DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, LayerColorMode::TwoTone),
+    ];
+    for (color, mode) in cases {
+        let doc = doc_with_color(extent, color, mode);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let style = stamp_style(BrushAccumulation::Flow, 0.7, BlendSpace::Perceptual, BrushBlendMode::Multiply);
+        let bg = make_dab([64.0, 64.0], 50.0, [0.7, 0.5, 0.3, 0.8], 1.0, 0.5);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[bg],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let dabs = [
+            make_dab([54.0, 64.0], 24.0, [0.2, 0.6, 0.9, 0.8], 0.7, 0.4),
+            make_dab([74.0, 64.0], 24.0, [0.9, 0.3, 0.2, 0.6], 0.5, 0.3),
+        ];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        let live = canonical_pixels(&mut r);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let merged = canonical_pixels(&mut r);
+        assert_eq!(live, merged, "{color:?} {mode:?}: live != merged");
+    }
+
+    for default_cov in [0.0_f32, 0.5, 1.0] {
+        for mode in [DabMode::Paint, DabMode::Erase] {
+            let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let mut mask = reveal_all(extent, [0, 0]);
+            mask.source.default_coverage = default_cov;
+            set_mask(&mut doc, mask);
+            let paint_tid = target(&doc);
+            let mask_tid = SourceTarget::Coverage(mask_snapshot(&doc).target);
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let fill = make_dab([64.0, 64.0], 96.0, [0.8, 0.4, 0.2, 1.0], 1.0, 1.0);
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    dabs: &[fill],
+                    dab_batches: &[make_batch(paint_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            let mut mask_style = stamp_style(BrushAccumulation::Flow, 0.75, BlendSpace::Linear, BrushBlendMode::Normal);
+            mask_style.mode = mode;
+            let mdab = make_dab([64.0, 64.0], 30.0, [1.0, 1.0, 1.0, 1.0], 0.8, 0.4);
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    dabs: &[mdab],
+                    dab_batches: &[make_batch(mask_tid, 2, DabBatchKind::Persistent, true, false, 0, 1, mask_style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            let live = canonical_pixels(&mut r);
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    dabs: &[],
+                    dab_batches: &[make_batch(mask_tid, 2, DabBatchKind::Persistent, false, true, 0, 0, mask_style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            let merged = canonical_pixels(&mut r);
+            assert_eq!(live, merged, "mask default_cov={default_cov} {mode:?}: live != merged");
+        }
+    }
+}
+
+#[test]
+fn request_brush_stamp_serves_moved_stamp_presets() {
+    let mut r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let bounds = Rect::from_extent([128, 128]);
+    for (id, preset) in [
+        DefaultBrushPreset::Eraser,
+        DefaultBrushPreset::Paintbrush,
+        DefaultBrushPreset::Spray,
+        DefaultBrushPreset::MultiplyGlaze,
+        DefaultBrushPreset::Airbrush,
+        DefaultBrushPreset::Marker,
+        DefaultBrushPreset::DualTexture,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut brush = default_brush(preset);
+        brush.diameter = 48.0;
+        let tool = if preset == DefaultBrushPreset::Eraser {
+            StrokeTool::Eraser
+        } else {
+            StrokeTool::Brush
+        };
+        let style = DabStyle::for_brush(&brush, tool);
+        assert!(style.is_stamp());
+        let dabs = vec![
+            make_dab([48.0, 64.0], 20.0, [0.1, 0.2, 0.3, 1.0], 0.8, brush.hardness),
+            make_dab([80.0, 64.0], 20.0, [0.1, 0.2, 0.3, 1.0], 0.8, brush.hardness),
+        ];
+        let req = BrushStampRequest {
+            style,
+            dabs,
+            bounds,
+            shape_strength: None,
+            size: [128, 128],
+        };
+        let req_id = id as u64 + 1;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !r.request_brush_stamp(req_id, &req).unwrap() {
+            assert!(Instant::now() < deadline, "{preset:?} preview compile timeout");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let img = loop {
+            if let Some(res) = r.take_brush_stamp() {
+                break res.unwrap();
+            }
+            assert!(Instant::now() < deadline, "{preset:?} preview readback timeout");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!((img.request_id, img.width, img.height), (req_id, 128, 128));
+        assert!(img.bytes.iter().any(|&a| a > 0), "{preset:?} stamp preview must be non-empty");
+    }
+}
+
+#[test]
+fn pool_exhaustion_after_growth_preserves_previously_accepted_coverage() {
+    let extent = [512, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    r.stamp.pools[StorageMode::Scalar.index()] = Some(SlotPool::with_max_slots(
+        &r.device,
+        &r.raster_tiers.paint,
+        StorageMode::Scalar,
+        66,
+    ));
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut fill64 = Vec::new();
+    for sy in 0..8u32 {
+        for sx in 0..8u32 {
+            fill64.push(make_dab(
+                [sx as f32 * 64.0 + 32.0, sy as f32 * 64.0 + 32.0],
+                8.0,
+                [0.9, 0.2, 0.1, 1.0],
+                1.0,
+                1.0,
+            ));
+        }
+    }
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &fill64,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, fill64.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    let before = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    assert!((before[0] - 0.9).abs() < 1e-2 && (before[3] - 1.0).abs() < 1e-2);
+
+    let overflow = [
+        make_dab([32.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([96.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([160.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([224.0, 8.0 * 64.0 + 32.0], 8.0, [0.9, 0.2, 0.1, 1.0], 1.0, 1.0),
+    ];
+    let err = submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &overflow,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 4, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(matches!(err, Err(GpuRasterError::StrokeMemory)));
+    let _ = r.take_refused_stroke();
+    submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+    let after_refusal = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    assert_eq!(after_refusal, before);
+
+    let grow_two = [overflow[0], overflow[1]];
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &grow_two,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 2, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+    let after_discard = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    assert_eq!(after_discard, before);
+}
+
+#[test]
+fn undo_during_pending_gpu_merge_cancels_immediately_and_redo_restores_exact_pixels() {
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+
+    let extent = [2048u32, 2048];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_doc = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        doc
+    };
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 420.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    let events: Vec<PenEvent> = (0..=16)
+        .map(|i| {
+            let t = i as f32 / 16.0;
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i == 16 {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            PenEvent {
+                device_id: 1,
+                sequence: i as u64 + 1,
+                timestamp_ns: (i as u64 + 1) * 8_000_000,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point {
+                    x: 120.0 + 1800.0 * t,
+                    y: 120.0 + 1800.0 * t,
+                },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 0.85 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            }
+        })
+        .collect();
+
+    let run = |undo_and_redo: bool| {
+        let doc = make_doc();
+        let view = crate::test_support::view(extent);
+        let (mut input, consumer) = input_queue(64);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut engine = CanvasEngine::new(
+            r,
+            doc,
+            consumer,
+            view,
+            ViewTransform { revision: 0, surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] },
+        )
+        .unwrap();
+        engine.set_brush(brush.clone()).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while engine.backend().artwork_frame.is_none()
+                || engine.has_pending_document_edits()
+                || engine.backend().stamp.merge_pending()
+            {
+                assert!(Instant::now() < deadline);
+                engine.render_frame().unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+        };
+        settle(&mut engine);
+        let blank = canonical_pixels(engine.backend_mut());
+
+        for &ev in &events {
+            input.push(ev).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                engine.render_frame_at(ev.timestamp_ns).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                if !engine.has_pending_input() {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+            }
+        }
+        assert_eq!(engine.metrics().committed_strokes, 1);
+        if undo_and_redo {
+            assert!(engine.backend().stamp.merge_pending());
+            settle(&mut engine);
+            assert!(engine.undo().unwrap());
+            assert!(engine.can_redo());
+            settle(&mut engine);
+            assert_eq!(canonical_pixels(engine.backend_mut()), blank);
+            assert!(engine.redo().unwrap());
+        }
+        settle(&mut engine);
+        canonical_pixels(engine.backend_mut())
+    };
+
+    let expected = run(false);
+    let actual = run(true);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn very_low_flow_accumulates_on_paint_erase_and_mask() {
+    let extent = [64, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let low_flow = 1e-6_f32;
+    let dabs = vec![make_dab([32.0, 32.0], 16.0, [1.0, 1.0, 1.0, 1.0], low_flow, 1.0); 200];
+
+    let paint_doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let ptid = target(&paint_doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let paint_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    for step in 0..4u32 {
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &dabs[step as usize * 50..(step as usize + 1) * 50],
+                dab_batches: &[make_batch(ptid, 1, DabBatchKind::Persistent, step == 0, step == 3, 0, 50, paint_style.clone(), extent)],
+                ..packet(paint_doc.scene(), extent)
+            },
+        )
+        .unwrap();
+    }
+    submit_settled(&mut r, packet(paint_doc.scene(), extent));
+    let painted = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    assert!(painted[3] > 1.5e-4 && painted[3] < 2.5e-4, "paint low flow: {painted:?}");
+
+    let fill = make_dab([32.0, 32.0], 32.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[fill],
+            dab_batches: &[make_batch(ptid, 2, DabBatchKind::Persistent, true, true, 0, 1, paint_style.clone(), extent)],
+            ..packet(paint_doc.scene(), extent)
+        },
+    );
+    let mut erase_style = paint_style.clone();
+    erase_style.mode = DabMode::Erase;
+    for step in 0..4u32 {
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &dabs[step as usize * 50..(step as usize + 1) * 50],
+                dab_batches: &[make_batch(ptid, 3, DabBatchKind::Persistent, step == 0, step == 3, 0, 50, erase_style.clone(), extent)],
+                ..packet(paint_doc.scene(), extent)
+            },
+        )
+        .unwrap();
+    }
+    submit_settled(&mut r, packet(paint_doc.scene(), extent));
+    let erased = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32);
+    let erased_delta = 1.0 - erased[3];
+    assert!(erased_delta > 1.5e-4 && erased_delta < 2.5e-4, "erase low flow: {erased:?}");
+
+    let mut mask_doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let paint_tid = target(&mask_doc);
+    let mut mask = reveal_all(extent, [0, 0]);
+    mask.source.default_coverage = 0.0;
+    set_mask(&mut mask_doc, mask);
+    let mask_tid = SourceTarget::Coverage(mask_snapshot(&mask_doc).target);
+    let mut rm = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(
+        &mut rm,
+        FramePacket {
+            dabs: &[fill],
+            dab_batches: &[make_batch(paint_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, paint_style.clone(), extent)],
+            ..packet(mask_doc.scene(), extent)
+        },
+    );
+    for step in 0..4u32 {
+        submit_ready(
+            &mut rm,
+            FramePacket {
+                dabs: &dabs[step as usize * 50..(step as usize + 1) * 50],
+                dab_batches: &[make_batch(mask_tid, 2, DabBatchKind::Persistent, step == 0, step == 3, 0, 50, paint_style.clone(), extent)],
+                ..packet(mask_doc.scene(), extent)
+            },
+        )
+        .unwrap();
+    }
+    submit_settled(&mut rm, packet(mask_doc.scene(), extent));
+    let masked = pixel_at(&canonical_pixels(&mut rm), extent[0], 32, 32);
+    assert!(masked[3] > 1.5e-4 && masked[3] < 2.5e-4, "mask low flow: {masked:?}");
+}
+
+#[test]
+fn tiny_mapped_grain_depth_above_zero_base_is_not_omitted() {
+    let extent = [64, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let grain_id = AssetId::from("test:stamp-tiny-grain-zero");
+    let grain_bytes = vec![0u8; 64];
+    r.prepare_asset(
+        &grain_id,
+        HostImage {
+            width: 8,
+            height: 8,
+            stride: 8,
+            format: PixelFormat::R8Unorm,
+            bytes: &grain_bytes,
+        },
+    )
+    .unwrap();
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.grain = Some(layer_core::BrushGrain {
+        depth: 0.0,
+        texture: Some(grain_id),
+        placement: GrainPlacement::CanvasFixed,
+        ..layer_core::BrushGrain::paper(0.0)
+    });
+    let mut dab_zero = make_dab([32.0, 32.0], 16.0, [1.0, 1.0, 1.0, 1.0], 0.8, 1.0);
+    dab_zero.material[0] = 0.0;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab_zero],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let a_zero = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32)[3];
+
+    let mut dab_tiny = dab_zero;
+    dab_tiny.material[0] = 5e-5;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab_tiny],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let a_tiny = pixel_at(&canonical_pixels(&mut r), extent[0], 32, 32)[3];
+    assert!(a_zero - a_tiny > 1e-5, "tiny mapped grain depth was dropped: zero={a_zero} tiny={a_tiny}");
+}
+
+#[test]
+fn alpha_threshold_at_one_keeps_smooth_aa_ramp_on_paint_and_mask() {
+    let extent = [128, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let dab = make_dab([64.0, 64.0], 56.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
+    let count_mid = |px: &[[f32; 4]]| {
+        px.iter()
+            .filter(|p| p[3] > 0.05 && p[3] < 0.95)
+            .count()
+    };
+
+    for aa in [true, false] {
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.rendering.alpha_threshold = 1.0;
+        style.rendering.anti_aliasing = aa;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let mids = count_mid(&canonical_pixels(&mut r));
+        if aa {
+            assert!(mids > 0, "paint threshold=1.0 with AA must keep intermediate samples");
+        } else {
+            assert_eq!(mids, 0, "paint threshold=1.0 without AA must stay hard");
+        }
+
+        let mut mdoc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let ptid = target(&mdoc);
+        let mut mask = reveal_all(extent, [0, 0]);
+        mask.source.default_coverage = 0.0;
+        set_mask(&mut mdoc, mask);
+        let mtid = SourceTarget::Coverage(mask_snapshot(&mdoc).target);
+        let mut rm = WgpuRasterizer::new_native_headless(color).unwrap();
+        let fill = make_dab([64.0, 64.0], 96.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+        submit_settled(
+            &mut rm,
+            FramePacket {
+                dabs: &[fill],
+                dab_batches: &[make_batch(ptid, 1, DabBatchKind::Persistent, true, true, 0, 1, stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), extent)],
+                ..packet(mdoc.scene(), extent)
+            },
+        );
+        submit_settled(
+            &mut rm,
+            FramePacket {
+                dabs: &[dab],
+                dab_batches: &[make_batch(mtid, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(mdoc.scene(), extent)
+            },
+        );
+        let mask_mids = count_mid(&canonical_pixels(&mut rm));
+        if aa {
+            assert!(mask_mids > 0, "mask threshold=1.0 with AA must keep intermediate samples");
+        } else {
+            assert_eq!(mask_mids, 0, "mask threshold=1.0 without AA must stay hard");
+        }
+    }
+}
+
+#[test]
+fn promotion_and_same_frame_prediction_pool_exhaustion_rolls_back_cleanly() {
+    let extent = [512, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    r.stamp.pools[StorageMode::ColorSdr.index()] = Some(SlotPool::with_max_slots(
+        &r.device,
+        &r.raster_tiers.paint,
+        StorageMode::ColorSdr,
+        4,
+    ));
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let red = [
+        make_dab([32.0, 32.0], 8.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+        make_dab([96.0, 32.0], 8.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+    ];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &red,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+    let before = canonical_pixels(&mut r);
+    assert!((pixel_at(&before, extent[0], 32, 32)[0] - 0.9).abs() < 1e-2);
+
+    let frame2_dabs = [
+        make_dab([160.0, 32.0], 8.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
+        make_dab([224.0, 32.0], 8.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
+        make_dab([288.0, 32.0], 8.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
+        make_dab([352.0, 32.0], 8.0, [0.1, 0.8, 0.2, 1.0], 1.0, 1.0),
+    ];
+    let frame2_batches = [
+        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent),
+        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 1, 3, style.clone(), extent),
+    ];
+    let err = submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &frame2_dabs,
+            dab_batches: &frame2_batches,
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(matches!(err, Err(GpuRasterError::StrokeMemory)));
+    let _ = r.take_refused_stroke();
+    r.stamp.reclaim_completed();
+    let active = r.stamp.active.as_ref().unwrap();
+    assert_eq!(active.storage, StorageMode::Scalar);
+    assert_eq!(active.committed_slots.len(), 2);
+    assert!(active.preview_slots.is_empty());
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().active_slots(), 2);
+    assert_eq!(r.stamp.pools[StorageMode::ColorSdr.index()].as_ref().unwrap().active_slots(), 0);
+
+    submit_ready(&mut r, packet(doc.scene(), extent)).unwrap();
+    let after = canonical_pixels(&mut r);
+    assert_eq!(after, before);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert_eq!(canonical_pixels(&mut r), before);
+}
+
+#[test]
+fn discarded_preview_frame_does_not_double_free_or_alias_slots() {
+    let extent = [512, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let initial = [
+        make_dab([32.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([96.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+    ];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &initial,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+
+    let discarded_dabs = [
+        make_dab([160.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([224.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+    ];
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &discarded_dabs,
+            dab_batches: &[
+                make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent),
+                make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, style.clone(), extent),
+            ],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    r.stamp.reclaim_completed();
+    assert_eq!(r.stamp.active.as_ref().unwrap().committed_slots.len(), 2);
+    assert!(r.stamp.active.as_ref().unwrap().preview_slots.is_empty());
+    assert_eq!(r.stamp.active_slots(), 2);
+
+    let followup = [
+        make_dab([160.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([224.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([288.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+        make_dab([352.0, 32.0], 8.0, [0.8, 0.2, 0.1, 1.0], 1.0, 1.0),
+    ];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &followup,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 4, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let slots = &r.stamp.active.as_ref().unwrap().committed_slots;
+    let unique: std::collections::BTreeSet<u32> = slots.values().copied().collect();
+    assert_eq!(slots.len(), 6);
+    assert_eq!(unique.len(), 6);
+    assert_eq!(r.stamp.active_slots(), 6);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    for x in [32u32, 96, 160, 224, 288, 352] {
+        let c = pixel_at(&px, extent[0], x, 32);
+        assert!((c[0] - 0.8).abs() < 1e-2 && (c[3] - 1.0).abs() < 1e-2, "x={x}: {c:?}");
+    }
+}
+
+#[test]
+fn serialized_early_undo_during_gpu_merge_hides_immediately_and_preserves_redo_in_session_capture() {
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+    use layer_ui::{CommandId, Platform, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiSession};
+
+    let extent = [2048u32, 2048];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_session = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut session = UiSession::new(r, doc, extent, Platform::Gtk).unwrap();
+        session
+            .dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::Feedback,
+                    value: PreferenceValue::Bool(false),
+                },
+            })
+            .unwrap();
+        session
+            .dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 })
+            .unwrap();
+        session
+            .dispatch(UiAction::SetBrushSize { value: 420.0 })
+            .unwrap();
+        session
+            .dispatch(UiAction::SetBrushOpacity { value: 1.0 })
+            .unwrap();
+        session
+            .dispatch(UiAction::SetColor { rgba: [0.85, 0.15, 0.15, 1.0] })
+            .unwrap();
+        session
+    };
+    let settle_session = |session: &mut UiSession<WgpuRasterizer>, clock: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            *clock += 16_000_000;
+            session.frame(*clock, *clock).unwrap();
+            session.renderer_mut().wait_idle().unwrap();
+            let eng = session.engine();
+            if eng.backend().artwork_frame.is_some()
+                && !session.holding_input()
+                && !eng.has_pending_input()
+                && !eng.has_pending_document_edits()
+                && !eng.raster_backing_pending()
+                && !eng.backend().has_pending_submission()
+                && !eng.backend().stamp.merge_pending()
+                && !session.defers(&UiAction::Invoke { command: CommandId::Undo })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    };
+    let push_stroke = |session: &mut UiSession<WgpuRasterizer>, clock: &mut u64| {
+        let [a, b, c, d, x0, y0] = session.camera().document_to_surface();
+        let rev = session.camera().revision;
+        for i in 0..=16usize {
+            let t = i as f32 / 16.0;
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i == 16 {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            let px = 120.0 + 1800.0 * t;
+            let py = 120.0 + 1800.0 * t;
+            *clock += 8_000_000;
+            session.pen(PenEvent {
+                device_id: 1,
+                sequence: i as u64 + 1,
+                timestamp_ns: *clock,
+                view_revision: rev,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: a * px + c * py + x0, y: b * px + d * py + y0 },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 0.85 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            });
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while session.engine().has_pending_input() {
+                session.frame(*clock, *clock).unwrap();
+                session.renderer_mut().wait_idle().unwrap();
+                assert!(Instant::now() < deadline);
+            }
+        }
+    };
+
+    let mut ref_clock = 10_000_000u64;
+    let mut ref_session = make_session();
+    settle_session(&mut ref_session, &mut ref_clock);
+    let blank_display = ref_session.renderer_mut().readback_srgb_rgba8().unwrap();
+    let blank_canonical = canonical_pixels(ref_session.renderer_mut());
+    push_stroke(&mut ref_session, &mut ref_clock);
+    settle_session(&mut ref_session, &mut ref_clock);
+    let expected = canonical_pixels(ref_session.renderer_mut());
+
+    let mut clock = 10_000_000u64;
+    let mut session = make_session();
+    settle_session(&mut session, &mut clock);
+    push_stroke(&mut session, &mut clock);
+    assert!(session.renderer_mut().stamp.merge_pending());
+
+    session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!(session.command(CommandId::Redo).enabled);
+    assert!(!session.recovery_document().busy);
+    assert!(session.capture_session().is_ok());
+
+    while session.renderer_mut().stamp.merge_pending() {
+        clock += 16_000_000;
+        session.frame(clock, clock).unwrap();
+        session.renderer_mut().wait_idle().unwrap();
+        assert_eq!(session.renderer_mut().readback_srgb_rgba8().unwrap(), blank_display);
+    }
+
+    settle_session(&mut session, &mut clock);
+    assert_eq!(canonical_pixels(session.renderer_mut()), blank_canonical);
+    assert!(session.engine().can_redo());
+
+    let captured = session.capture_session().unwrap();
+    let store_path = std::env::temp_dir().join(format!(
+        "capy-stamp-early-undo-{}",
+        layer_core::PortableId::random()
+    ));
+    let _ = std::fs::remove_dir_all(&store_path);
+    let mut store = pollster::block_on(layer_core::package::session_store::SessionStore::open(&store_path)).unwrap();
+    pollster::block_on(captured.checkpoint(&mut store, &std::sync::atomic::AtomicBool::new(false))).unwrap();
+    let restored = layer_ui::SessionRestore::from_core(
+        pollster::block_on(store.load(
+            layer_core::ProjectLimits::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        ))
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&store_path);
+    let mut restored_clock = 10_000_000u64;
+    let mut restored_session = UiSession::from_project(
+        WgpuRasterizer::new_native_headless(color).unwrap(),
+        restored.document().clone(),
+        None,
+        extent,
+        Platform::Gtk,
+    )
+    .unwrap();
+    settle_session(&mut restored_session, &mut restored_clock);
+    restored_session.restore_session(restored, true, None).unwrap();
+    settle_session(&mut restored_session, &mut restored_clock);
+    assert_eq!(canonical_pixels(restored_session.renderer_mut()), blank_canonical);
+    assert!(restored_session.engine().can_redo());
+    restored_session.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+    settle_session(&mut restored_session, &mut restored_clock);
+    assert_eq!(canonical_pixels(restored_session.renderer_mut()), expected);
+}
+
+fn navigator_pixels(r: &WgpuRasterizer) -> (crate::display_mips::Plan, Vec<[f32; 4]>) {
+    navigator_snapshot_pixels(r).expect("committed navigator root")
+}
+
+#[test]
+fn large_photo_ellipse_stamp_stroke_presents_live_and_never_truncates() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintBase, PaintSource, RecordChange};
+    use layer_core::color::source::rgba8_source;
+    use layer_core::PortableId;
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [4248u32, 2832];
+    let make_photo_doc = |fill_paint_red: bool| {
+        let mut doc = paint_document(extent, "Paint");
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+        if fill_paint_red {
+            let paint_handle = match doc.scene().source_target(doc.scene().order()[0]).unwrap() {
+                SourceTarget::Paint(h) => h,
+                _ => unreachable!(),
+            };
+            let red = rgba8_source(extent, |_, _| [210, 30, 30, 255]);
+            doc.artwork.paint.get_mut(paint_handle).unwrap().base = Some(PaintBase::new(red.into()));
+        }
+        let photo = rgba8_source(extent, |x, y| {
+            [
+                40u8.wrapping_add((x / 17) as u8),
+                120u8.wrapping_add((y / 13) as u8),
+                200,
+                255,
+            ]
+        });
+        let photo_paint = doc
+            .artwork
+            .paint
+            .insert(
+                PortableId::random(),
+                PaintSource {
+                    color_mode: LayerColorMode::FullColor,
+                    domain: extent,
+                    raster: Default::default(),
+                    base: Some(PaintBase::new(photo.into())),
+                    operations: Arc::default(),
+                },
+            )
+            .unwrap();
+        let photo_occ = doc
+            .artwork
+            .occurrences
+            .insert(
+                PortableId::random(),
+                Occurrence::new(OccurrenceContent::Paint(photo_paint), "Photo"),
+            )
+            .unwrap();
+        let stack = doc.composition().result;
+        doc.artwork.stacks.get_mut(stack).unwrap().entries.push(photo_occ);
+        let edit = layer_core::Edit::Stack(RecordChange {
+            handle: stack,
+            id: doc.artwork.stacks.id(stack).unwrap(),
+            value: doc.artwork.stacks.get(stack).cloned(),
+        });
+        doc.apply(edit).unwrap();
+        let working = doc.scene().order()[0];
+        let tid = doc.scene().source_target(working).unwrap();
+        doc.working.occurrence = Some(working);
+        doc.working.target = Some(tid);
+        doc
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().navigator.pending()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let sample_plan = |buf: &[[f32; 4]], plan: crate::display_mips::Plan, doc_x: u32, doc_y: u32| -> [f32; 4] {
+        let tx = (doc_x >> plan.level).min(plan.size[0] - 1);
+        let ty = (doc_y >> plan.level).min(plan.size[1] - 1);
+        buf[(ty * plan.size[0] + tx) as usize]
+    };
+
+    let run_ellipse = |engine: &mut CanvasEngine<WgpuRasterizer>,
+                       input: &mut layer_engine::InputProducer<PenEvent>,
+                       zoom: f32,
+                       steps: usize,
+                       seq: &mut u64,
+                       ts: &mut u64|
+     -> usize {
+        let cx = 2124.0f32 * zoom;
+        let cy = 1416.0f32 * zoom;
+        let rx = 1502.0f32 * zoom;
+        let ry = 727.0f32 * zoom;
+        let mut rev_increments = 0usize;
+        for step in 0..=steps {
+            let angle = std::f32::consts::TAU * (step as f32 / steps as f32);
+            let phase = if step == 0 {
+                PenPhase::Down
+            } else if step == steps {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            let ev = PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *ts,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point {
+                    x: cx + rx * angle.cos(),
+                    y: cy + ry * angle.sin(),
+                },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            };
+            *seq += 1;
+            *ts += 8_000_000;
+            input.push(ev).unwrap();
+            let rev_before = engine.backend().composite_revision;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while engine.has_pending_input() {
+                engine.render_frame_at(ev.timestamp_ns).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                assert!(Instant::now() < deadline);
+            }
+            if step < steps && engine.backend().composite_revision != rev_before {
+                rev_increments += 1;
+            }
+        }
+        rev_increments
+    };
+
+    let quadrants = [
+        ("right", 3626u32, 1416u32),
+        ("left", 622u32, 1416u32),
+        ("top", 2124u32, 689u32),
+        ("bottom", 2124u32, 2143u32),
+    ];
+
+    for (zoom, expected_level) in [(0.2064f32, 2u32), (0.464f32, 1u32)] {
+        let inv_zoom = 1.0 / zoom;
+        let mut fit_view = crate::test_support::view([
+            (extent[0] as f32 * zoom).round() as u32,
+            (extent[1] as f32 * zoom).round() as u32,
+        ]);
+        fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let view_xform = ViewTransform {
+            revision: 0,
+            surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+        };
+
+        let doc = make_photo_doc(false);
+        let (mut input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 1024.0;
+        brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
+        engine.set_brush(brush).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        settle(&mut engine);
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().plan.level, expected_level);
+
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let _ = run_ellipse(&mut engine, &mut input, zoom, 20, &mut seq, &mut ts);
+        settle(&mut engine);
+        assert!(engine.undo().unwrap());
+        settle(&mut engine);
+
+        let steps = 40usize;
+        let rev_increments = run_ellipse(&mut engine, &mut input, zoom, steps, &mut seq, &mut ts);
+        assert_eq!(engine.metrics().stroke_memory_refusals, 0, "zoom={zoom}: no StrokeMemory refusal");
+        assert!(
+            rev_increments >= steps - 4,
+            "zoom={zoom}: live stroke must present every frame: {rev_increments}/{steps}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+        let disp_at_commit = crate::scene::scale::tests::display_pixels(engine.backend());
+        let plan = engine.backend().scale_display.as_ref().unwrap().plan;
+        for (label, x, y) in quadrants {
+            let px = sample_plan(&disp_at_commit, plan, x, y);
+            assert!(
+                px[2] < 0.35,
+                "zoom={zoom} Paintbrush AT COMMIT {label} must be dark, got {px:?}"
+            );
+        }
+
+        settle(&mut engine);
+        let disp = crate::scene::scale::tests::display_pixels(engine.backend());
+        let (nav_plan, nav) = navigator_pixels(engine.backend());
+        let canon = canonical_pixels(engine.backend_mut());
+        for (label, x, y) in quadrants {
+            let d = sample_plan(&disp, plan, x, y);
+            let n = sample_plan(&nav, nav_plan, x, y);
+            let c = pixel_at(&canon, extent[0], x, y);
+            assert!(d[2] < 0.35, "zoom={zoom} Paintbrush settled disp {label}: {d:?}");
+            assert!(n[2] < 0.35, "zoom={zoom} Paintbrush settled nav {label}: {n:?}");
+            assert!(c[2] < 0.15, "zoom={zoom} Paintbrush canonical {label}: {c:?}");
+        }
+    }
+
+    let zoom = 0.2064f32;
+    let inv_zoom = 1.0 / zoom;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+    };
+
+    {
+        let doc = make_photo_doc(true);
+        let (mut input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        let mut eraser = default_brush(DefaultBrushPreset::Eraser);
+        eraser.diameter = 1024.0;
+        engine.set_brush(eraser).unwrap();
+        engine.set_tool(layer_core::StrokeTool::Eraser);
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        settle(&mut engine);
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let _ = run_ellipse(&mut engine, &mut input, zoom, 20, &mut seq, &mut ts);
+        settle(&mut engine);
+        assert!(engine.undo().unwrap());
+        settle(&mut engine);
+        let steps = 40usize;
+        let rev_increments = run_ellipse(&mut engine, &mut input, zoom, steps, &mut seq, &mut ts);
+        assert_eq!(engine.metrics().stroke_memory_refusals, 0);
+        assert!(rev_increments >= steps - 4, "Eraser live updates: {rev_increments}/{steps}");
+        settle(&mut engine);
+        let disp = crate::scene::scale::tests::display_pixels(engine.backend());
+        let plan = engine.backend().scale_display.as_ref().unwrap().plan;
+        let (nav_plan, nav) = navigator_pixels(engine.backend());
+        for (label, x, y) in quadrants {
+            let d = sample_plan(&disp, plan, x, y);
+            let n = sample_plan(&nav, nav_plan, x, y);
+            assert!(d[2] > 0.60, "Eraser 1024 disp {label} must reveal blue photo, got {d:?}");
+            assert!(n[2] > 0.60, "Eraser 1024 nav {label} must reveal blue photo, got {n:?}");
+        }
+    }
+
+    {
+        let doc = make_photo_doc(false);
+        let (mut input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        let mut glaze = default_brush(DefaultBrushPreset::MultiplyGlaze);
+        glaze.diameter = 1024.0;
+        glaze.color_rgba_linear = [0.22, 0.22, 0.22, 1.0];
+        engine.set_brush(glaze).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        settle(&mut engine);
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let _ = run_ellipse(&mut engine, &mut input, zoom, 20, &mut seq, &mut ts);
+        settle(&mut engine);
+        assert!(engine.undo().unwrap());
+        settle(&mut engine);
+        let steps = 40usize;
+        let rev_increments = run_ellipse(&mut engine, &mut input, zoom, steps, &mut seq, &mut ts);
+        assert_eq!(engine.metrics().stroke_memory_refusals, 0);
+        assert!(rev_increments >= steps - 4, "MultiplyGlaze live updates: {rev_increments}/{steps}");
+        settle(&mut engine);
+        let disp = crate::scene::scale::tests::display_pixels(engine.backend());
+        let plan = engine.backend().scale_display.as_ref().unwrap().plan;
+        let (nav_plan, nav) = navigator_pixels(engine.backend());
+        let canon = canonical_pixels(engine.backend_mut());
+        for (label, x, y) in quadrants {
+            let d = sample_plan(&disp, plan, x, y);
+            let n = sample_plan(&nav, nav_plan, x, y);
+            let c = pixel_at(&canon, extent[0], x, y);
+            assert!(d[2] < 0.38, "MultiplyGlaze 1024 disp {label} must darken strongly, got {d:?}");
+            assert!(n[2] < 0.38, "MultiplyGlaze 1024 nav {label} must darken strongly, got {n:?}");
+            assert!(c[2] < 0.12, "MultiplyGlaze 1024 canonical {label} must darken below brush color, got {c:?}");
+        }
+    }
+
+    {
+        let doc = make_photo_doc(false);
+        let (mut input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        let mut spray = default_brush(DefaultBrushPreset::Spray);
+        spray.diameter = 256.0;
+        spray.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
+        engine.set_brush(spray).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        settle(&mut engine);
+        let disp_before = crate::scene::scale::tests::display_pixels(engine.backend());
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let _ = run_ellipse(&mut engine, &mut input, zoom, 20, &mut seq, &mut ts);
+        settle(&mut engine);
+        assert!(engine.undo().unwrap());
+        settle(&mut engine);
+        let steps = 40usize;
+        let rev_increments = run_ellipse(&mut engine, &mut input, zoom, steps, &mut seq, &mut ts);
+        assert_eq!(engine.metrics().stroke_memory_refusals, 0);
+        assert!(rev_increments >= steps - 4, "Spray 256 live updates: {rev_increments}/{steps}");
+        settle(&mut engine);
+        let disp_after = crate::scene::scale::tests::display_pixels(engine.backend());
+        let plan = engine.backend().scale_display.as_ref().unwrap().plan;
+        for (label, cx, cy) in quadrants {
+            let mut changed = 0usize;
+            for dy in (-160i32..=160).step_by(16) {
+                for dx in (-160i32..=160).step_by(16) {
+                    let x = (cx as i32 + dx).clamp(0, extent[0] as i32 - 1) as u32;
+                    let y = (cy as i32 + dy).clamp(0, extent[1] as i32 - 1) as u32;
+                    let b = sample_plan(&disp_before, plan, x, y);
+                    let a = sample_plan(&disp_after, plan, x, y);
+                    if (b[2] - a[2]).abs() > 0.05 {
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(changed > 0, "Spray 256 disp {label} band must contain painted particles");
+        }
+    }
+}
+
+#[test]
+fn multiply_glaze_overlapping_dabs_darken_per_dab_like_reference() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let encode_srgb = |c: f32| RgbSpace::Srgb.encode(f64::from(c)) as f32;
+    let decode_srgb = |c: f32| RgbSpace::Srgb.decode(f64::from(c)) as f32;
+    let mul_step = |src: [f32; 4], dst: [f32; 4]| -> [f32; 4] {
+        if src[3] == 0.0 {
+            return dst;
+        }
+        if dst[3] == 0.0 {
+            return src;
+        }
+        let s_rgb = [src[0] / src[3], src[1] / src[3], src[2] / src[3]];
+        let d_rgb = [dst[0] / dst[3], dst[1] / dst[3], dst[2] / dst[3]];
+        let a = src[3] + dst[3] * (1.0 - src[3]);
+        [
+            (1.0 - src[3]) * dst[0] + (1.0 - dst[3]) * src[0] + src[3] * dst[3] * (s_rgb[0] * d_rgb[0]),
+            (1.0 - src[3]) * dst[1] + (1.0 - dst[3]) * src[1] + src[3] * dst[3] * (s_rgb[1] * d_rgb[1]),
+            (1.0 - src[3]) * dst[2] + (1.0 - dst[3]) * src[2] + src[3] * dst[3] * (s_rgb[2] * d_rgb[2]),
+            a,
+        ]
+    };
+
+    for blend_space in [BlendSpace::Perceptual, BlendSpace::Linear] {
+        for diameter in [30.0f32, 256.0, 1024.0] {
+            let side = if diameter >= 512.0 { 1280u32 } else { 384u32 };
+            let extent = [side, side];
+            let center = side as f32 * 0.5;
+            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend_space;
+            let tid = target(&doc);
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let style = stamp_style(
+                BrushAccumulation::Flow,
+                1.0,
+                blend_space,
+                BrushBlendMode::Multiply,
+            );
+            let dab_rgb_lin = [0.22f32, 0.22, 0.22];
+            let flow = 0.22f32;
+            let n = 16usize;
+            let dabs = vec![
+                make_dab(
+                    [center, center],
+                    diameter * 0.5,
+                    [dab_rgb_lin[0], dab_rgb_lin[1], dab_rgb_lin[2], 1.0],
+                    flow,
+                    1.0,
+                );
+                n
+            ];
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    blend_space,
+                    dabs: &dabs[..1],
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            let one_dab_live = pixel_at(&canonical_pixels(&mut r), side, side / 2, side / 2);
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    blend_space,
+                    dabs: &dabs[1..],
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, (n - 1) as u32, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            let multi_live = pixel_at(&canonical_pixels(&mut r), side, side / 2, side / 2);
+
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    blend_space,
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            let multi_merged = pixel_at(&canonical_pixels(&mut r), side, side / 2, side / 2);
+
+            let dab_enc = if blend_space == BlendSpace::Perceptual {
+                encode_srgb(dab_rgb_lin[0])
+            } else {
+                dab_rgb_lin[0]
+            };
+            let mut state = [0.0f32; 4];
+            for _ in 0..n {
+                state = mul_step([dab_enc * flow, dab_enc * flow, dab_enc * flow, flow], state);
+            }
+            let expected_rgb = if blend_space == BlendSpace::Perceptual {
+                decode_srgb(state[0] / state[3]) * state[3]
+            } else {
+                state[0]
+            };
+            let expected_a = state[3];
+            assert!(
+                (multi_merged[0] - expected_rgb).abs() < 2e-3 && (multi_merged[3] - expected_a).abs() < 2e-3,
+                "{blend_space:?} d={diameter}: got {multi_merged:?}, expected rgb={expected_rgb} a={expected_a}"
+            );
+            assert!(
+                multi_merged[0] / multi_merged[3] < (one_dab_live[0] / one_dab_live[3]) * 0.35,
+                "{blend_space:?} d={diameter}: overlapping Multiply Glaze must darken strongly (1-dab={one_dab_live:?}, {n}-dab={multi_merged:?})"
+            );
+            for c in 0..4 {
+                assert!(
+                    (multi_live[c] - multi_merged[c]).abs() < 1e-4,
+                    "{blend_space:?} d={diameter}: live vs merged mismatch: {multi_live:?} vs {multi_merged:?}"
+                );
+            }
+        }
+    }
+
+    let extent = [256u32, 256];
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let normal = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    let base_dab = make_dab([128.0, 128.0], 120.0, [0.75, 0.65, 0.55, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &[base_dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, normal, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let glaze = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Multiply);
+    let glaze_dabs = vec![make_dab([128.0, 128.0], 64.0, [0.22, 0.22, 0.22, 1.0], 0.22, 1.0); 12];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            blend_space: BlendSpace::Perceptual,
+            dabs: &glaze_dabs,
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, glaze_dabs.len() as u32, glaze, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let actual = pixel_at(&canonical_pixels(&mut r), 256, 128, 128);
+    let mut state = [encode_srgb(0.75), encode_srgb(0.65), encode_srgb(0.55), 1.0];
+    let c_enc = encode_srgb(0.22);
+    for _ in 0..12 {
+        state = mul_step([c_enc * 0.22, c_enc * 0.22, c_enc * 0.22, 0.22], state);
+    }
+    let expected = [decode_srgb(state[0]), decode_srgb(state[1]), decode_srgb(state[2]), 1.0];
+    for c in 0..4 {
+        assert!(
+            (actual[c] - expected[c]).abs() < 2e-3,
+            "painted base channel {c}: actual={actual:?} expected={expected:?}"
+        );
+    }
+}
+
+#[test]
+fn discarded_stamp_pen_up_and_merge_chunk_preserve_all_pages() {
+    let extent = [3072u32, 1536];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let style = stamp_style(BrushAccumulation::Flow, 0.9, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dabs: Vec<Dab> = (0..6)
+        .flat_map(|row| {
+            (0..12).map(move |col| {
+                let idx = row * 12 + col;
+                make_dab(
+                    [128.0 + col as f32 * 256.0, 128.0 + row as f32 * 256.0],
+                    48.0,
+                    [
+                        0.1 + 0.01 * idx as f32,
+                        0.85 - 0.008 * idx as f32,
+                        0.15 + 0.005 * row as f32,
+                        1.0,
+                    ],
+                    0.85,
+                    0.9,
+                )
+            })
+        })
+        .collect();
+    let dab_count = dabs.len() as u32;
+
+    let mut r_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(
+        &mut r_ref,
+        FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dab_count, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let expected = canonical_pixels(&mut r_ref);
+
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &dabs,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dab_count, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+
+    r.test.discard_frame = true;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.merge_pending());
+    assert!(r.stamp.active.is_some());
+    assert!(!r.has_pending_submission());
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    complete(&r);
+    assert!(r.stamp.merge_pending());
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, MERGE_CHUNK_PAGES);
+
+    let mut dropped_mid = submission::CommandEncoder::new(
+        &r.device,
+        &wgpu::CommandEncoderDescriptor { label: Some("discarded mid merge chunk") },
+    );
+    assert!(r.step_stamp_merge(&mut dropped_mid).unwrap());
+    drop(dropped_mid);
+    r.reconcile_stamp_frame();
+    assert!(r.stamp.merge_pending());
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, MERGE_CHUNK_PAGES);
+
+    let mut chunk2 = submission::CommandEncoder::new(
+        &r.device,
+        &wgpu::CommandEncoderDescriptor { label: Some("merge chunk 2") },
+    );
+    assert!(r.step_stamp_merge(&mut chunk2).unwrap());
+    r.uploads.finish(&chunk2);
+    chunk2.submit(&r.queue);
+    complete(&r);
+    r.reconcile_stamp_frame();
+    assert!(r.stamp.merge_pending());
+    assert_eq!(r.stamp.merging.as_ref().unwrap().next_page, MERGE_CHUNK_PAGES * 2);
+
+    while r.stamp.merging.as_ref().unwrap().pages.len() - r.stamp.merging.as_ref().unwrap().next_page > MERGE_CHUNK_PAGES {
+        let mut mid = submission::CommandEncoder::new(
+            &r.device,
+            &wgpu::CommandEncoderDescriptor { label: Some("merge intermediate chunk") },
+        );
+        assert!(r.step_stamp_merge(&mut mid).unwrap());
+        r.uploads.finish(&mid);
+        mid.submit(&r.queue);
+        complete(&r);
+        r.reconcile_stamp_frame();
+        assert!(r.stamp.merge_pending());
+    }
+
+    let mut dropped_final = submission::CommandEncoder::new(
+        &r.device,
+        &wgpu::CommandEncoderDescriptor { label: Some("discarded final merge chunk") },
+    );
+    assert!(r.step_stamp_merge(&mut dropped_final).unwrap());
+    assert!(!r.stamp.merge_pending());
+    drop(dropped_final);
+    r.reconcile_stamp_frame();
+    assert!(r.stamp.merge_pending());
+
+    submit_settled(&mut r, packet(doc.scene(), extent));
+    assert!(!r.stamp.merge_pending());
+    let layer = r.paint_layers.iter().find(|l| l.id == tid).unwrap();
+    assert!(layer.pages.len() > MERGE_CHUNK_PAGES * 2);
+    assert!(
+        layer.pages.iter().all(|p| p.secondary.is_none() && !p.active_secondary),
+        "empty-layer stamp merge must not allocate companion surfaces even after discarded chunks"
+    );
+    let actual = canonical_pixels(&mut r);
+    assert_eq!(actual, expected);
+
+    let small_extent = [512u32, 256];
+    let small_doc = doc_with_color(small_extent, color, LayerColorMode::FullColor);
+    let small_tid = target(&small_doc);
+    let small_dabs = [dabs[0], dabs[1]];
+    let mut r_small_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(
+        &mut r_small_ref,
+        FramePacket {
+            dabs: &small_dabs,
+            dab_batches: &[make_batch(small_tid, 1, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), small_extent)],
+            ..packet(small_doc.scene(), small_extent)
+        },
+    );
+    let expected_small = canonical_pixels(&mut r_small_ref);
+
+    let mut r_small = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_ready(
+        &mut r_small,
+        FramePacket {
+            dabs: &small_dabs,
+            dab_batches: &[make_batch(small_tid, 1, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), small_extent)],
+            ..packet(small_doc.scene(), small_extent)
+        },
+    )
+    .unwrap();
+    complete(&r_small);
+    r_small.test.discard_frame = true;
+    submit_ready(
+        &mut r_small,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(small_tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), small_extent)],
+            ..packet(small_doc.scene(), small_extent)
+        },
+    )
+    .unwrap();
+    assert!(!r_small.stamp.merge_pending());
+    assert!(r_small.stamp.active.is_some());
+    submit_settled(
+        &mut r_small,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(small_tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, small_extent)],
+            ..packet(small_doc.scene(), small_extent)
+        },
+    );
+    assert_eq!(canonical_pixels(&mut r_small), expected_small);
+}
+
+#[test]
+fn randomized_stamp_sequence_matches_from_scratch_replay() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, RecordChange};
+    use layer_core::PortableId;
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn usize(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+        fn f32(&mut self) -> f32 {
+            ((self.next() >> 40) as f32) / ((1u64 << 24) as f32)
+        }
+    }
+
+    #[derive(Clone)]
+    struct RefStroke {
+        stroke_id: StrokeId,
+        layer: usize,
+        brush: layer_core::BrushSnapshot,
+        tool: layer_core::StrokeTool,
+        events: Vec<PenEvent>,
+        rest_ticks: Vec<u64>,
+        refuse_after_event: Option<usize>,
+    }
+
+    let extent = [1024u32, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_two_layer_doc = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let paint2 = doc
+            .artwork
+            .paint
+            .insert(
+                PortableId::random(),
+                PaintSource {
+                    color_mode: LayerColorMode::FullColor,
+                    domain: extent,
+                    raster: Default::default(),
+                    base: None,
+                    operations: Arc::default(),
+                },
+            )
+            .unwrap();
+        let occ2 = doc
+            .artwork
+            .occurrences
+            .insert(
+                PortableId::random(),
+                Occurrence::new(OccurrenceContent::Paint(paint2), "Layer 2"),
+            )
+            .unwrap();
+        let stack = doc.composition().result;
+        doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, occ2);
+        let edit = layer_core::Edit::Stack(RecordChange {
+            handle: stack,
+            id: doc.artwork.stacks.id(stack).unwrap(),
+            value: doc.artwork.stacks.get(stack).cloned(),
+        });
+        doc.apply(edit).unwrap();
+        let occs = [doc.scene().order()[0], doc.scene().order()[1]];
+        let targets = [
+            doc.scene().source_target(occs[0]).unwrap(),
+            doc.scene().source_target(occs[1]).unwrap(),
+        ];
+        doc.working.occurrence = Some(occs[0]);
+        doc.working.target = Some(targets[0]);
+        (doc, occs, targets)
+    };
+
+    let make_engine = |doc| {
+        let view = crate::test_support::view(extent);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut engine = CanvasEngine::new(
+            r,
+            doc,
+            consumer,
+            view,
+            ViewTransform { revision: 0, surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] },
+        )
+        .unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine)
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let select_layer = |engine: &mut CanvasEngine<WgpuRasterizer>, occ: layer_core::OccurrenceHandle, _tgt: SourceTarget| {
+        if engine.document().working.occurrence == Some(occ) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match engine.set_active_layer(occ) {
+                Ok(()) => break,
+                Err(layer_core::DocumentError::InvalidLayerOperation(_)) => {
+                    assert!(Instant::now() < deadline);
+                    engine.render_frame().unwrap();
+                    engine.backend_mut().wait_idle().unwrap();
+                }
+                Err(err) => panic!("unexpected set_active_layer error: {err:?}"),
+            }
+        }
+    };
+
+    let apply_stroke_refusal_mode = |engine: &mut CanvasEngine<WgpuRasterizer>,
+                                     input: &mut layer_engine::InputProducer<PenEvent>,
+                                     stroke: &RefStroke,
+                                     occs: [layer_core::OccurrenceHandle; 2],
+                                     targets: [SourceTarget; 2],
+                                     discard_idx: Option<usize>,
+                                     feedback: bool| {
+        select_layer(engine, occs[stroke.layer], targets[stroke.layer]);
+        engine.set_brush(stroke.brush.clone()).unwrap();
+        engine.set_tool(stroke.tool);
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: feedback,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut saved_caps: Vec<(usize, u32)> = Vec::new();
+        for (idx, &ev) in stroke.events.iter().enumerate() {
+            if stroke.refuse_after_event == Some(idx) {
+                engine.backend_mut().stamp.reclaim_completed();
+                for m in 0..StorageMode::COUNT {
+                    if let Some(pool) = engine.backend_mut().stamp.pools[m].as_mut() {
+                        saved_caps.push((m, pool.max_slots()));
+                        let active = pool.active_slots().max(1);
+                        pool.set_max_slots(active);
+                    }
+                }
+            }
+            input.push(ev).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while engine.has_pending_input() {
+                engine.render_frame_at(ev.timestamp_ns).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                assert!(Instant::now() < deadline);
+            }
+            if discard_idx == Some(idx) && ev.phase != PenPhase::Up {
+                engine.backend_mut().test.discard_frame = true;
+                engine.render_frame_at(ev.timestamp_ns).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+            if idx == 0 {
+                for &rt in &stroke.rest_ticks {
+                    engine.render_frame_at(rt).unwrap();
+                    engine.backend_mut().wait_idle().unwrap();
+                }
+            }
+            if stroke.refuse_after_event == Some(idx) {
+                for (m, cap) in saved_caps.drain(..) {
+                    if let Some(pool) = engine.backend_mut().stamp.pools[m].as_mut() {
+                        pool.set_max_slots(cap);
+                    }
+                }
+                break;
+            }
+        }
+    };
+
+    let replay_reference = |strokes: &[RefStroke]| -> Vec<[f32; 4]> {
+        let (doc, occs, targets) = make_two_layer_doc();
+        let (mut input, mut ref_engine) = make_engine(doc);
+        settle(&mut ref_engine);
+        for s in strokes {
+            while ref_engine.document().next_stroke_id().0 < s.stroke_id.0 {
+                let _ = ref_engine.allocate_stroke_id();
+            }
+            assert_eq!(ref_engine.document().next_stroke_id(), s.stroke_id);
+            apply_stroke_refusal_mode(&mut ref_engine, &mut input, s, occs, targets, None, false);
+            settle(&mut ref_engine);
+        }
+        canonical_pixels(ref_engine.backend_mut())
+    };
+
+    const SEEDS: [u64; 5] = [0x5EED_1001, 0x5EED_2002, 0x5EED_3003, 0x5EED_4004, 0x5EED_5005];
+    for seed in SEEDS {
+        let mut rng = Rng(seed);
+        let (doc, occs, targets) = make_two_layer_doc();
+        let (mut input, mut engine) = make_engine(doc);
+        settle(&mut engine);
+
+        let mut history: Vec<RefStroke> = Vec::new();
+        let mut cursor: usize = 0;
+        let mut seq = 1u64;
+        let mut clock = 10_000_000u64;
+        let mut active_layer = 0usize;
+        let store_path = std::env::temp_dir().join(format!(
+            "capy-stamp-rand-{}-{seed:x}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&store_path);
+        let mut session_store = pollster::block_on(
+            layer_core::package::session_store::SessionStore::open_with_cache(
+                &store_path,
+                crate::test_support::tile_read_cache(),
+            ),
+        )
+        .unwrap();
+
+        for op in 0..18usize {
+            let action = if op < 2 { 0 } else { rng.usize(10) };
+            match action {
+                0..=4 => {
+                    let kind = rng.usize(4);
+                    let (mut brush, tool) = match kind {
+                        0 => (default_brush(DefaultBrushPreset::Paintbrush), layer_core::StrokeTool::Brush),
+                        1 => (default_brush(DefaultBrushPreset::MultiplyGlaze), layer_core::StrokeTool::Brush),
+                        2 => (default_brush(DefaultBrushPreset::Eraser), layer_core::StrokeTool::Eraser),
+                        _ => {
+                            let mut b = default_brush(DefaultBrushPreset::Spray);
+                            b.path.continuous_rate_hz = 60.0;
+                            (b, layer_core::StrokeTool::Brush)
+                        }
+                    };
+                    brush.diameter = 96.0 + rng.f32() * 64.0;
+                    brush.stabilization.strength = 0.0;
+                    brush.taper.mode = layer_core::TaperMode::Off;
+                    brush.color_rgba_linear = [
+                        0.15 + rng.f32() * 0.75,
+                        0.15 + rng.f32() * 0.75,
+                        0.15 + rng.f32() * 0.75,
+                        1.0,
+                    ];
+                    let y0 = 80.0 + rng.f32() * 352.0;
+                    let y1 = 80.0 + rng.f32() * 352.0;
+                    let steps = 8usize;
+                    let mut events = Vec::with_capacity(steps + 1);
+                    let mut rest_ticks = Vec::new();
+                    for s in 0..=steps {
+                        let t = s as f32 / steps as f32;
+                        let phase = if s == 0 {
+                            PenPhase::Down
+                        } else if s == steps {
+                            PenPhase::Up
+                        } else {
+                            PenPhase::Move
+                        };
+                        clock += 10_000_000;
+                        events.push(PenEvent {
+                            device_id: 1,
+                            sequence: seq,
+                            timestamp_ns: clock,
+                            view_revision: 0,
+                            phase,
+                            tool: ToolKind::Pen,
+                            surface_position: Point {
+                                x: 64.0 + 896.0 * t,
+                                y: y0 + (y1 - y0) * t,
+                            },
+                            pressure: if phase == PenPhase::Up { 0.0 } else { 0.85 },
+                            tilt_radians: [0.0; 2],
+                            twist_radians: 0.0,
+                            distance: 0.0,
+                            flags: SampleFlags::PRIMARY,
+                        });
+                        seq += 1;
+                        if s == 0 && kind == 3 {
+                            clock += 140_000_000;
+                            rest_ticks.push(clock);
+                            clock += 50_000_000;
+                            rest_ticks.push(clock);
+                        }
+                    }
+                    let do_refusal = op > 2 && rng.usize(5) == 0 && kind != 2;
+                    let refuse_after_event = do_refusal.then_some(4);
+                    let discard_mid_stroke = (!do_refusal && rng.usize(4) == 0).then_some(3);
+                    let discard_merge_chunk = !do_refusal && rng.usize(3) == 0;
+                    let feedback = !do_refusal && rng.usize(2) == 0;
+                    let stroke_id = engine.document().next_stroke_id();
+                    let stroke = RefStroke {
+                        stroke_id,
+                        layer: active_layer,
+                        brush,
+                        tool,
+                        events,
+                        rest_ticks,
+                        refuse_after_event,
+                    };
+                    let committed_before = engine.metrics().committed_strokes;
+                    apply_stroke_refusal_mode(
+                        &mut engine,
+                        &mut input,
+                        &stroke,
+                        occs,
+                        targets,
+                        discard_mid_stroke,
+                        feedback,
+                    );
+                    if discard_merge_chunk && engine.backend().stamp.merge_pending() {
+                        let backend = engine.backend_mut();
+                        let mut dropped = submission::CommandEncoder::new(
+                            &backend.device,
+                            &wgpu::CommandEncoderDescriptor { label: Some("randomized discarded merge chunk") },
+                        );
+                        let _ = backend.step_stamp_merge(&mut dropped);
+                        drop(dropped);
+                        backend.reconcile_stamp_frame();
+                    }
+                    let partial = rng.usize(3);
+                    for _ in 0..partial {
+                        engine.render_frame().unwrap();
+                        engine.backend_mut().wait_idle().unwrap();
+                    }
+                    if engine.metrics().committed_strokes > committed_before {
+                        history.truncate(cursor);
+                        history.push(stroke);
+                        cursor = history.len();
+                    }
+                }
+                5 | 6 => {
+                    if cursor > 0 {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        loop {
+                            match engine.undo() {
+                                Ok(done) => {
+                                    assert!(done, "seed={seed:#x} op={op}: undo");
+                                    break;
+                                }
+                                Err(layer_core::DocumentError::InvalidLayerOperation(_)) => {
+                                    assert!(Instant::now() < deadline);
+                                    engine.render_frame().unwrap();
+                                    engine.backend_mut().wait_idle().unwrap();
+                                }
+                                Err(err) => panic!("seed={seed:#x} op={op}: undo error {err:?}"),
+                            }
+                        }
+                        cursor -= 1;
+                        if rng.usize(2) == 0 {
+                            settle(&mut engine);
+                        }
+                    }
+                }
+                7 => {
+                    if cursor < history.len() {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        loop {
+                            match engine.redo() {
+                                Ok(done) => {
+                                    assert!(done, "seed={seed:#x} op={op}: redo");
+                                    break;
+                                }
+                                Err(layer_core::DocumentError::InvalidLayerOperation(_)) => {
+                                    assert!(Instant::now() < deadline);
+                                    engine.render_frame().unwrap();
+                                    engine.backend_mut().wait_idle().unwrap();
+                                }
+                                Err(err) => panic!("seed={seed:#x} op={op}: redo error {err:?}"),
+                            }
+                        }
+                        cursor += 1;
+                        if rng.usize(2) == 0 {
+                            settle(&mut engine);
+                        }
+                    }
+                }
+                8 => {
+                    active_layer = 1 - active_layer;
+                    select_layer(&mut engine, occs[active_layer], targets[active_layer]);
+                }
+                _ => {
+                    settle(&mut engine);
+                    let captured = engine.capture_session(1).unwrap();
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    pollster::block_on(session_store.make_durable(&captured.retained_tiles(), &cancel))
+                        .unwrap();
+                    pollster::block_on(session_store.checkpoint(
+                        &captured,
+                        layer_core::package::session::SessionMetadata {
+                            value: Default::default(),
+                            profiles: Vec::new(),
+                        },
+                        &cancel,
+                    ))
+                    .unwrap();
+                    let restored_editor = pollster::block_on(session_store.load(Default::default(), &cancel))
+                        .unwrap()
+                        .unwrap()
+                        .editor;
+                    let (new_input, mut new_engine) = make_engine(restored_editor.document().clone());
+                    new_engine.restore_editor(restored_editor).unwrap();
+                    settle(&mut new_engine);
+                    input = new_input;
+                    engine = new_engine;
+                }
+            }
+            if !engine.has_pending_document_edits() {
+                assert_eq!(engine.can_undo(), cursor > 0, "seed={seed:#x} op={op}: can_undo");
+                assert_eq!(engine.can_redo(), cursor < history.len(), "seed={seed:#x} op={op}: can_redo");
+            }
+        }
+
+        settle(&mut engine);
+        let actual_final = canonical_pixels(engine.backend_mut());
+        let expected_final = replay_reference(&history[..cursor]);
+        let max_err = crate::test_support::max_error(&actual_final, &expected_final);
+        assert!(
+            max_err < 1e-4,
+            "seed={seed:#x}: final pixels differ from from-scratch replay by {max_err}"
+        );
+
+        while cursor > 0 {
+            assert!(engine.undo().unwrap());
+            cursor -= 1;
+        }
+        settle(&mut engine);
+        let blank_actual = canonical_pixels(engine.backend_mut());
+        let blank_expected = replay_reference(&[]);
+        assert_eq!(blank_actual, blank_expected, "seed={seed:#x}: full undo must restore blank canvas");
+
+        while cursor < history.len() {
+            assert!(engine.redo().unwrap());
+            settle(&mut engine);
+            cursor += 1;
+        }
+        settle(&mut engine);
+        let redone_actual = canonical_pixels(engine.backend_mut());
+        let redone_expected = replay_reference(&history);
+        let redo_err = crate::test_support::max_error(&redone_actual, &redone_expected);
+        assert!(
+            redo_err < 1e-4,
+            "seed={seed:#x}: full redo differs from from-scratch replay by {redo_err}"
+        );
+        drop(engine);
+        drop(session_store);
+        let _ = std::fs::remove_dir_all(&store_path);
+    }
+}
+
+#[test]
+fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
+    use layer_core::authored::{Occurrence, OccurrenceContent, PaintBase, PaintSource, RecordChange};
+    use layer_core::color::source::rgba8_source;
+    use layer_core::PortableId;
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [4248u32, 2832];
+    let zoom = 0.464f32;
+    let inv_zoom = 1.0 / zoom;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+    };
+
+    let make_doc = || {
+        let mut doc = paint_document(extent, "Paint");
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+        let photo = rgba8_source(extent, |x, y| {
+            [40u8.wrapping_add((x / 17) as u8), 120u8.wrapping_add((y / 13) as u8), 200, 255]
+        });
+        let photo_paint = doc
+            .artwork
+            .paint
+            .insert(
+                PortableId::random(),
+                PaintSource {
+                    color_mode: LayerColorMode::FullColor,
+                    domain: extent,
+                    raster: Default::default(),
+                    base: Some(PaintBase::new(photo.into())),
+                    operations: Arc::default(),
+                },
+            )
+            .unwrap();
+        let photo_occ = doc
+            .artwork
+            .occurrences
+            .insert(
+                PortableId::random(),
+                Occurrence::new(OccurrenceContent::Paint(photo_paint), "Photo"),
+            )
+            .unwrap();
+        let stack = doc.composition().result;
+        doc.artwork.stacks.get_mut(stack).unwrap().entries.push(photo_occ);
+        let edit = layer_core::Edit::Stack(RecordChange {
+            handle: stack,
+            id: doc.artwork.stacks.id(stack).unwrap(),
+            value: doc.artwork.stacks.get(stack).cloned(),
+        });
+        doc.apply(edit).unwrap();
+        let working = doc.scene().order()[0];
+        let tid = doc.scene().source_target(working).unwrap();
+        doc.working.occurrence = Some(working);
+        doc.working.target = Some(tid);
+        (doc, tid)
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| -> usize {
+        let mut frames = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().navigator.pending()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            frames += 1;
+        }
+        frames
+    };
+
+    struct Case {
+        label: &'static str,
+        preset: DefaultBrushPreset,
+        diameter: f32,
+        min_stroke_pages: usize,
+        max_late_pages: usize,
+        max_live_reads: u64,
+        max_live_passes: u64,
+        max_settle_first_reads: u64,
+        max_settle_first_px: u64,
+        max_capture_px: u64,
+        max_merge_steps: usize,
+    }
+
+    for case in [
+        Case {
+            label: "Paintbrush256",
+            preset: DefaultBrushPreset::Paintbrush,
+            diameter: 256.0,
+            min_stroke_pages: 32,
+            max_late_pages: 18,
+            max_live_reads: 600_000,
+            max_live_passes: 10,
+            max_settle_first_reads: 500_000,
+            max_settle_first_px: 1_400_000,
+            max_capture_px: 1_000_000,
+            max_merge_steps: 4,
+        },
+        Case {
+            label: "Spray256",
+            preset: DefaultBrushPreset::Spray,
+            diameter: 256.0,
+            min_stroke_pages: 130,
+            max_late_pages: 80,
+            max_live_reads: 3_200_000,
+            max_live_passes: 10,
+            max_settle_first_reads: 3_500_000,
+            max_settle_first_px: 1_400_000,
+            max_capture_px: 3_000_000,
+            max_merge_steps: 10,
+        },
+        Case {
+            label: "Paintbrush1024",
+            preset: DefaultBrushPreset::Paintbrush,
+            diameter: 1024.0,
+            min_stroke_pages: 80,
+            max_late_pages: 50,
+            max_live_reads: 2_300_000,
+            max_live_passes: 10,
+            max_settle_first_reads: 2_800_000,
+            max_settle_first_px: 1_000_000,
+            max_capture_px: 2_200_000,
+            max_merge_steps: 6,
+        },
+    ] {
+        let (doc, tid) = make_doc();
+        let (mut input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        let mut brush = default_brush(case.preset);
+        brush.diameter = case.diameter;
+        engine.set_brush(brush).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: true,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        settle(&mut engine);
+
+        let cx = 2124.0 * zoom;
+        let cy = 1416.0 * zoom;
+        let rx = 310.0f32;
+        let ry = 150.0f32;
+        let steps = 80usize;
+        let mut seq = 1u64;
+        let mut ts = 10_000_000u64;
+        let mut max_late_pages = 0usize;
+        let mut max_reads = 0u64;
+        let mut max_passes = 0u64;
+        let mut max_stroke_pages = 0usize;
+        let mut contact_ids = std::collections::BTreeSet::new();
+        for step in 0..=steps {
+            let angle = std::f32::consts::TAU * (step as f32 / steps as f32);
+            let phase = if step == 0 {
+                PenPhase::Down
+            } else if step == steps {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            input
+                .push(PenEvent {
+                    device_id: 1,
+                    sequence: seq,
+                    timestamp_ns: ts,
+                    view_revision: 0,
+                    phase,
+                    tool: ToolKind::Pen,
+                    surface_position: Point {
+                        x: cx + rx * angle.cos(),
+                        y: cy + ry * angle.sin(),
+                    },
+                    pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    flags: SampleFlags::PRIMARY,
+                })
+                .unwrap();
+            seq += 1;
+            ts += 5_000_000;
+            let reads_before = engine.backend().metrics.display_reduction_reads;
+            let passes_before = engine.backend().metrics.command_passes;
+            while engine.has_pending_input() {
+                engine.render_frame_at(ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+            let pages = engine.backend().metrics.frame_composited_pages.len();
+            let reads = engine.backend().metrics.display_reduction_reads - reads_before;
+            let passes = engine.backend().metrics.command_passes - passes_before;
+            if let Some(id) = engine.backend().scale_display.as_ref().and_then(|c| c.contact_id()) {
+                contact_ids.insert(id);
+            }
+            let stroke_pages = engine.backend().stamp.committed_page_generations(tid).map_or(0, |m| m.len());
+            max_stroke_pages = max_stroke_pages.max(stroke_pages);
+            if step > 5 && step < steps {
+                max_reads = max_reads.max(reads);
+                max_passes = max_passes.max(passes);
+            }
+            if step >= 70 && step < steps {
+                max_late_pages = max_late_pages.max(pages);
+            }
+        }
+
+        assert_eq!(contact_ids.len(), 1, "{}: contact broke mid-stroke ({contact_ids:?})", case.label);
+        assert!(
+            max_stroke_pages >= case.min_stroke_pages,
+            "{}: expected >= {} stroke pages, got {max_stroke_pages}",
+            case.label,
+            case.min_stroke_pages
+        );
+        assert!(
+            max_late_pages <= case.max_late_pages,
+            "{}: late-stroke composed pages {max_late_pages} exceeded bound {} (stroke_pages={max_stroke_pages})",
+            case.label,
+            case.max_late_pages
+        );
+        assert!(
+            max_reads <= case.max_live_reads,
+            "{}: per-frame reduction reads {max_reads} exceeded bound {}",
+            case.label,
+            case.max_live_reads
+        );
+        assert!(
+            max_passes <= case.max_live_passes,
+            "{}: per-frame GPU passes {max_passes} exceeded bound {}",
+            case.label,
+            case.max_live_passes
+        );
+
+        let mut merge_steps = 0usize;
+        let mut merge_commit_px = 0u64;
+        let mut merge_commit_reads = 0u64;
+        let mut settle_first_px = None;
+        let mut settle_first_reads = None;
+        let mut capture_px = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().navigator.pending()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline, "{}: settle timed out", case.label);
+            let merging_before = engine.backend().stamp.merge_pending();
+            let px_before = engine.backend().metrics.composited_pixels;
+            let reads_before = engine.backend().metrics.display_reduction_reads;
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            let dp = engine.backend().metrics.composited_pixels - px_before;
+            let dr = engine.backend().metrics.display_reduction_reads - reads_before;
+            if settle_first_reads.is_none() {
+                settle_first_px = Some(dp);
+                settle_first_reads = Some(dr);
+            } else if merging_before {
+                merge_steps += 1;
+                if engine.backend().stamp.merge_pending() {
+                    merge_commit_px += dp;
+                    merge_commit_reads += dr;
+                } else {
+                    capture_px += dp;
+                }
+            } else {
+                capture_px += dp;
+            }
+        }
+        let first_px = settle_first_px.unwrap_or(0);
+        let first_reads = settle_first_reads.unwrap_or(0);
+        assert!(
+            merge_steps <= case.max_merge_steps,
+            "{}: cooperative merge took {merge_steps} steps, expected <= {}",
+            case.label,
+            case.max_merge_steps
+        );
+        assert_eq!(merge_commit_px, 0, "{}: merge steps must not recompose display", case.label);
+        assert_eq!(merge_commit_reads, 0, "{}: merge steps must not re-reduce source pages", case.label);
+        assert!(
+            first_reads <= case.max_settle_first_reads,
+            "{}: pen-up preview clear reads {first_reads} exceeded bound {}",
+            case.label,
+            case.max_settle_first_reads
+        );
+        assert!(
+            first_px <= case.max_settle_first_px,
+            "{}: pen-up preview clear pixels {first_px} exceeded bound {}",
+            case.label,
+            case.max_settle_first_px
+        );
+        assert!(
+            capture_px <= case.max_capture_px,
+            "{}: capture recomposition pixels {capture_px} exceeded bound {}",
+            case.label,
+            case.max_capture_px
+        );
+
+        let settled_display = engine.backend_mut().readback_srgb_rgba8().unwrap();
+        let cold_doc = engine.document().clone();
+        let (_cold_in, cold_consumer) = input_queue(16);
+        let cold_r = WgpuRasterizer::new_native_headless(cold_doc.composition().color).unwrap();
+        let mut cold_engine = CanvasEngine::new(cold_r, cold_doc, cold_consumer, fit_view, view_xform).unwrap();
+        settle(&mut cold_engine);
+        let cold_display = cold_engine.backend_mut().readback_srgb_rgba8().unwrap();
+        let max_diff = settled_display
+            .iter()
+            .zip(cold_display.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "{}: settled display differed from cold display by {max_diff}",
+            case.label
+        );
+    }
+}
+
+fn oracle_sample_r8(bytes: &[u8], w: u32, h: u32, u: f64, v: f64, repeat: bool) -> f64 {
+    let wf = f64::from(w);
+    let hf = f64::from(h);
+    let (u, v) = if repeat {
+        (u.rem_euclid(1.0), v.rem_euclid(1.0))
+    } else {
+        (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+    };
+    let fx = u * wf - 0.5;
+    let fy = v * hf - 0.5;
+    let x0 = fx.floor() as i64;
+    let y0 = fy.floor() as i64;
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let at = |x: i64, y: i64| -> f64 {
+        let xi = if repeat {
+            x.rem_euclid(i64::from(w)) as usize
+        } else {
+            x.clamp(0, i64::from(w) - 1) as usize
+        };
+        let yi = if repeat {
+            y.rem_euclid(i64::from(h)) as usize
+        } else {
+            y.clamp(0, i64::from(h) - 1) as usize
+        };
+        f64::from(bytes[yi * w as usize + xi]) / 255.0
+    };
+    let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+    let b = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+    a * (1.0 - ty) + b * ty
+}
+
+fn oracle_adjust_grain(raw: f64, brightness: f64, contrast: f64, invert: bool) -> f64 {
+    let inv = if invert { 1.0 - raw } else { raw };
+    let c = if contrast > 0.0 {
+        1.0 / (1.0 - contrast * 0.9).max(0.05)
+    } else {
+        1.0 + contrast
+    };
+    ((inv - 0.5) * c + 0.5 + brightness).clamp(0.0, 1.0)
+}
+
+fn oracle_apply_grain(tip: f64, g: f64, depth: f64, mode: GrainBlendMode) -> f64 {
+    if tip <= 0.0 {
+        return 0.0;
+    }
+    let d = depth.clamp(0.0, 1.0);
+    if d <= 0.0 {
+        return tip;
+    }
+    let mix = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    match mode {
+        GrainBlendMode::Multiply => tip * mix(1.0, g, d),
+        GrainBlendMode::Subtract => (tip - (1.0 - g) * d).clamp(0.0, 1.0),
+        GrainBlendMode::Height => (tip * (1.0 + 4.0 * d) - (1.0 - g) * (4.0 * d)).clamp(0.0, 1.0),
+        GrainBlendMode::LinearHeight => (tip * (1.0 + 2.0 * d) - (1.0 - g) * d).clamp(0.0, 1.0),
+        GrainBlendMode::Outline => {
+            let edge = (1.0 - (2.0 * tip - 1.0).abs()).clamp(0.0, 1.0);
+            mix(tip, tip * g, d * edge).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Burn => {
+            let inv = 1.0 - tip;
+            let burned = if tip >= 1.0 {
+                1.0
+            } else if g > inv {
+                1.0 - inv / g
+            } else {
+                0.0
+            };
+            mix(tip, burned, d).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Dodge => {
+            let inv_g = 1.0 - g;
+            let dodged = if inv_g > tip { tip / inv_g } else { 1.0 };
+            mix(tip, dodged, d).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Overlay => {
+            let ov = if tip < 0.5 {
+                2.0 * tip * g
+            } else {
+                1.0 - 2.0 * (1.0 - tip) * (1.0 - g)
+            };
+            mix(tip, ov, d).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Darken => mix(tip, tip.min(g), d).clamp(0.0, 1.0),
+        GrainBlendMode::HardMix => {
+            let hm = if tip + g >= 1.0 { 1.0 } else { 0.0 };
+            mix(tip, hm, d).clamp(0.0, 1.0)
+        }
+        GrainBlendMode::Compare => {
+            let th = (1.0 - g) * d;
+            if tip >= th { tip } else { tip * (1.0 - d) }
+        }
+    }
+}
+
+fn oracle_bitmap_tip(world: [f64; 2], dab: &Dab, bytes: &[u8], side: u32) -> f64 {
+    let rx = f64::from(dab.radii[0].max(0.005));
+    let ry = f64::from(dab.radii[1].max(0.005));
+    let [cos, sin] = [f64::from(dab.rotation[0]), f64::from(dab.rotation[1])];
+    let dx = world[0] - f64::from(dab.center.x);
+    let dy = world[1] - f64::from(dab.center.y);
+    let lx = (dx * cos + dy * sin) / rx;
+    let ly = (-dx * sin + dy * cos) / ry;
+    if lx.abs() >= 1.0 || ly.abs() >= 1.0 {
+        return 0.0;
+    }
+    oracle_sample_r8(bytes, side, side, lx * 0.5 + 0.5, ly * 0.5 + 0.5, false)
+}
+
+#[test]
+fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
+    let extent = [256, 256];
+    let style_bin = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let small_particles: Vec<Dab> = (0..100)
+        .map(|i| {
+            let x = 24.0 + (i % 10) as f32 * 22.0;
+            let y = 24.0 + (i / 10) as f32 * 22.0;
+            make_dab([x, y], 6.0, [0.2, 0.4, 0.8, 1.0], 0.5, 0.8)
+        })
+        .collect();
+    let binned_small = bin_dabs(
+        &style_bin,
+        &small_particles,
+        extent,
+        1,
+        RgbSpace::Srgb,
+        StorageMode::Scalar,
+        0.0,
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+        None,
+    );
+    assert_eq!(binned_small.tile_size, 16);
+
+    let mut mixed = small_particles.clone();
+    mixed.push(make_dab([128.0, 128.0], 96.0, [0.2, 0.4, 0.8, 1.0], 0.5, 0.8));
+    let binned_mixed = bin_dabs(
+        &style_bin,
+        &mixed,
+        extent,
+        1,
+        RgbSpace::Srgb,
+        StorageMode::Scalar,
+        0.0,
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+        None,
+    );
+    assert_eq!(binned_mixed.tile_size, 16);
+
+    let big = [make_dab([256.0, 256.0], 220.0, [0.2, 0.4, 0.8, 1.0], 0.5, 0.8)];
+    let binned_big = bin_dabs(
+        &style_bin,
+        &big,
+        [512, 512],
+        1,
+        RgbSpace::Srgb,
+        StorageMode::Scalar,
+        0.0,
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+        None,
+    );
+    assert_eq!(binned_big.tile_size, 64);
+
+    let unfed = [
+        make_dab([64.0, 64.0], 20.0, [0.5, 0.5, 0.5, 0.0], 0.8, 0.5),
+        make_dab([96.0, 64.0], 20.0, [0.5, 0.5, 0.5, 1.0], 0.0, 0.5),
+    ];
+    let binned_unfed = bin_dabs(
+        &style_bin,
+        &unfed,
+        extent,
+        1,
+        RgbSpace::Srgb,
+        StorageMode::Scalar,
+        0.0,
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 1.0],
+        None,
+    );
+    assert!(binned_unfed.sub_tiles.is_empty());
+
+    let color = DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::F32,
+    };
+    let doc = doc_with_color([128, 128], color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let grain_id = AssetId::from("test:m2-grain-tex");
+    let gside = 32u32;
+    let grain_bytes: Vec<u8> = (0..gside * gside)
+        .map(|i| {
+            let x = (i % gside) as f64 / f64::from(gside);
+            let y = (i / gside) as f64 / f64::from(gside);
+            let v = 0.5 + 0.35 * (std::f64::consts::TAU * x).sin() * (std::f64::consts::TAU * y).cos()
+                + 0.12 * (std::f64::consts::TAU * (x + y)).cos();
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+    r.prepare_asset(
+        &grain_id,
+        HostImage {
+            width: gside,
+            height: gside,
+            stride: gside,
+            format: PixelFormat::R8Unorm,
+            bytes: &grain_bytes,
+        },
+    )
+    .unwrap();
+
+    let all_modes = [
+        GrainBlendMode::Multiply,
+        GrainBlendMode::Subtract,
+        GrainBlendMode::Height,
+        GrainBlendMode::LinearHeight,
+        GrainBlendMode::Outline,
+        GrainBlendMode::Burn,
+        GrainBlendMode::Dodge,
+        GrainBlendMode::Overlay,
+        GrainBlendMode::Darken,
+        GrainBlendMode::HardMix,
+        GrainBlendMode::Compare,
+    ];
+    let mut sid = 10u64;
+    for mode in all_modes {
+        for placement in [GrainPlacement::CanvasFixed, GrainPlacement::PerStroke] {
+            sid += 1;
+            let mut style = stamp_style(BrushAccumulation::Flow, 0.9, BlendSpace::Linear, BrushBlendMode::Normal);
+            style.grain = Some(BrushGrain {
+                depth: 0.7,
+                texture: Some(grain_id.clone()),
+                placement,
+                mode,
+                scale: 1.0,
+                rotation_radians: 0.0,
+                brightness: 0.08,
+                contrast: 0.25,
+                invert: false,
+                offset_jitter: false,
+                scale_with_size: 0.0,
+                rotate_with_stroke: 0.0,
+                tilt_size_compression: false,
+            });
+            let mut d0 = make_dab([52.0, 64.0], 26.0, [0.7, 0.2, 0.3, 1.0], 0.65, 0.35);
+            let mut d1 = make_dab([74.0, 64.0], 26.0, [0.7, 0.2, 0.3, 1.0], 0.65, 0.35);
+            d0.material[0] = 0.7;
+            d1.material[0] = 0.7;
+            let dabs = [d0, d1];
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    reset_layers: true,
+                    dabs: &dabs,
+                    dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), [128, 128])],
+                    ..packet(doc.scene(), [128, 128])
+                },
+            )
+            .unwrap();
+            let live = canonical_pixels(&mut r);
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), [128, 128])],
+                    ..packet(doc.scene(), [128, 128])
+                },
+            );
+            let merged = canonical_pixels(&mut r);
+            assert_eq!(live, merged, "{mode:?} {placement:?}: live != merged");
+            for (x, y) in [(52u32, 64u32), (63, 64), (38, 64), (78, 52)] {
+                let world = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+                let raw_g = oracle_sample_r8(&grain_bytes, gside, gside, world[0] / f64::from(gside), world[1] / f64::from(gside), true);
+                let g = oracle_adjust_grain(raw_g, 0.08, 0.25, false);
+                let mut a = 0.0_f64;
+                for dab in &dabs {
+                    let tip = oracle_analytic_mask(world, dab, false);
+                    let m = if placement == GrainPlacement::CanvasFixed {
+                        oracle_apply_grain(tip, g, 0.7, mode)
+                    } else {
+                        tip
+                    };
+                    let w = (f64::from(dab.flow) * m).clamp(0.0, 1.0);
+                    a = a + (1.0 - a) * w;
+                }
+                if placement == GrainPlacement::PerStroke && a > 0.0 {
+                    a = oracle_apply_grain(a, g, 0.7, mode);
+                }
+                let expected_a = (a * 0.9).clamp(0.0, 1.0);
+                let got = pixel_at(&merged, 128, x, y);
+                let tol = if mode == GrainBlendMode::HardMix || mode == GrainBlendMode::Compare { 0.02 } else { 3e-3 };
+                assert!(
+                    (f64::from(got[3]) - expected_a).abs() <= tol,
+                    "{mode:?} {placement:?} at ({x},{y}): got {} expected {expected_a}",
+                    got[3]
+                );
+            }
+        }
+    }
+
+    sid += 1;
+    let mut moving_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    moving_style.grain = Some(BrushGrain {
+        depth: 0.75,
+        texture: Some(grain_id.clone()),
+        placement: GrainPlacement::Moving,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        rotation_radians: 0.0,
+        brightness: 0.05,
+        contrast: 0.2,
+        invert: false,
+        offset_jitter: false,
+        scale_with_size: 0.8,
+        rotate_with_stroke: 1.0,
+        tilt_size_compression: true,
+    });
+    let mut md0 = make_dab([50.0, 64.0], 24.0, [0.8, 0.3, 0.1, 1.0], 0.7, 0.4);
+    md0.material[0] = 0.75;
+    md0.contact[1] = 0.5;
+    md0.previous_contact = [0.0, 0.0, 0.6, 32.0];
+    let mut md1 = make_dab([76.0, 64.0], 18.0, [0.2, 0.7, 0.4, 1.0], 0.7, 0.4);
+    md1.material[0] = 0.75;
+    md1.contact[1] = 0.2;
+    md1.previous_contact = [0.0, 0.0, -0.4, 32.0];
+    let mdabs = [md0, md1];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &mdabs,
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 2, moving_style.clone(), [128, 128])],
+            ..packet(doc.scene(), [128, 128])
+        },
+    )
+    .unwrap();
+    let live_m = canonical_pixels(&mut r);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 0, moving_style.clone(), [128, 128])],
+            ..packet(doc.scene(), [128, 128])
+        },
+    );
+    let merged_m = canonical_pixels(&mut r);
+    assert_eq!(live_m, merged_m, "Moving grain: live != merged");
+    let grain_tile = [f32::from(gside as u16), f32::from(gside as u16), 0.0, 0.0];
+    let grain_axes = [1.0, 0.0, 0.0, 1.0];
+    for (x, y) in [(50u32, 64u32), (62, 64), (76, 64)] {
+        let world = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+        let mut st = [0.0_f64; 4];
+        for dab in &mdabs {
+            let tip = oracle_analytic_mask(world, dab, false);
+            if tip <= 0.0 {
+                continue;
+            }
+            let xf = dab_moving_grain_xform(&moving_style, dab, grain_tile, grain_axes);
+            let dp = [world[0] - f64::from(dab.center.x), world[1] - f64::from(dab.center.y)];
+            let u = dp[0] * f64::from(xf[0]) + dp[1] * f64::from(xf[1]);
+            let v = dp[0] * f64::from(xf[2]) + dp[1] * f64::from(xf[3]);
+            let raw_g = oracle_sample_r8(&grain_bytes, gside, gside, u, v, true);
+            let g = oracle_adjust_grain(raw_g, 0.05, 0.2, false);
+            let m = oracle_apply_grain(tip, g, 0.75, GrainBlendMode::Multiply);
+            let rgb = [
+                f64::from(dab.color_rgba_linear[0]),
+                f64::from(dab.color_rgba_linear[1]),
+                f64::from(dab.color_rgba_linear[2]),
+            ];
+            st = oracle_step_color(BrushAccumulation::Flow, st, rgb, f64::from(dab.flow) * m, 1.0);
+        }
+        let got = pixel_at(&merged_m, 128, x, y);
+        for c in 0..4 {
+            assert!((f64::from(got[c]) - st[c]).abs() < 3e-3, "Moving ch {c} at ({x},{y})");
+        }
+    }
+
+    for varying in [false, true] {
+        sid += 1;
+        let gstyle = stamp_style(BrushAccumulation::Gradual, 0.85, BlendSpace::Linear, BrushBlendMode::Normal);
+        let c1 = if varying { [0.1, 0.8, 0.3, 1.0] } else { [0.9, 0.2, 0.1, 1.0] };
+        let gdabs = [
+            make_dab([56.0, 64.0], 24.0, [0.9, 0.2, 0.1, 1.0], 0.6, 0.5),
+            make_dab([68.0, 64.0], 24.0, c1, 0.5, 0.5),
+            make_dab([62.0, 64.0], 20.0, [0.9, 0.2, 0.1, 1.0], 0.4, 0.5),
+        ];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &gdabs,
+                dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 3, gstyle.clone(), [128, 128])],
+                ..packet(doc.scene(), [128, 128])
+            },
+        )
+        .unwrap();
+        let live_g = canonical_pixels(&mut r);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[],
+                dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 0, gstyle.clone(), [128, 128])],
+                ..packet(doc.scene(), [128, 128])
+            },
+        );
+        let merged_g = canonical_pixels(&mut r);
+        assert_eq!(live_g, merged_g, "Gradual varying={varying}: live != merged");
+        for (x, y) in [(56u32, 64u32), (62, 64), (72, 64)] {
+            let (pig, a) = oracle_stroke_pixel(
+                [f64::from(x) + 0.5, f64::from(y) + 0.5],
+                BrushAccumulation::Gradual,
+                &gdabs,
+                RgbSpace::Srgb,
+                BlendSpace::Linear,
+            );
+            let ae = a * 0.85;
+            let got = pixel_at(&merged_g, 128, x, y);
+            assert!((f64::from(got[3]) - ae).abs() < 2e-3);
+            for c in 0..3 {
+                assert!((f64::from(got[c]) - pig[c] * ae).abs() < 2e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn undo_after_large_eraser_shows_restored_paint_when_settled() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [4248u32, 2832];
+    let zoom = 0.21f32;
+    let inv_zoom = 1.0 / zoom;
+    let mut view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+    };
+
+    let mut doc = Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+    let working = doc.scene().order()[0];
+    let tid = doc.scene().source_target(working).unwrap();
+    doc.working.occurrence = Some(working);
+    doc.working.target = Some(tid);
+
+    let (mut input, consumer) = input_queue(256);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    r.set_preparation_wake(std::sync::Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || !engine.backend().settled()
+        {
+            assert!(Instant::now() < deadline);
+            if engine.backend().next_frame() != layer_render::FrameDemand::Work
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+            {
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+            *ts += 16_000_000;
+            engine.render_frame_at(*ts).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut ts = 100_000_000u64;
+    let mut seq = 1u64;
+    settle(&mut engine, &mut ts);
+
+    let paint_sweep = |engine: &mut CanvasEngine<WgpuRasterizer>,
+                       input: &mut layer_engine::InputProducer<PenEvent>,
+                       preset: DefaultBrushPreset,
+                       tool: StrokeTool,
+                       ts: &mut u64,
+                       seq: &mut u64| {
+        let mut brush = default_brush(preset);
+        brush.diameter = 1024.0;
+        brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
+        engine.set_brush(brush).unwrap();
+        engine.set_tool(tool);
+        settle(engine, ts);
+        let samples = 48usize;
+        let row = extent[1] as f32 * 0.5;
+        for i in 0..=samples {
+            let t = i as f32 / samples as f32;
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i == samples {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            let x = extent[0] as f32 * (0.08 + 0.84 * t);
+            let y = row + 40.0 * (t * std::f32::consts::TAU).sin();
+            *ts += 12_000_000;
+            input
+                .push(PenEvent {
+                    device_id: 1,
+                    sequence: *seq,
+                    timestamp_ns: *ts,
+                    view_revision: 0,
+                    phase,
+                    tool: ToolKind::Pen,
+                    surface_position: Point { x: x * zoom, y: y * zoom },
+                    pressure: if phase == PenPhase::Up {
+                        0.0
+                    } else {
+                        0.15 + 0.85 * (t * std::f32::consts::PI).sin()
+                    },
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    flags: SampleFlags::PRIMARY,
+                })
+                .unwrap();
+            *seq += 1;
+            while engine.has_pending_input() {
+                engine.render_frame_at(*ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+            }
+        }
+        settle(engine, ts);
+    };
+
+    let mut presenter = crate::ViewportPresenter::for_surface(
+        engine.backend(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        crate::SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+    let sample_display = |r: &WgpuRasterizer, presenter: &mut crate::ViewportPresenter| -> [u8; 5] {
+        let img = presenter.readback_rgba8(r, view, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        [0.15f32, 0.3, 0.5, 0.7, 0.85].map(|t| {
+            let sx = ((extent[0] as f32 * (0.08 + 0.84 * t)) * zoom) as usize;
+            let sy = ((extent[1] as f32 * 0.5 + 40.0 * (t * std::f32::consts::TAU).sin()) * zoom) as usize;
+            img.bytes[sy * img.stride as usize + sx * 4]
+        })
+    };
+
+    paint_sweep(&mut engine, &mut input, DefaultBrushPreset::Paintbrush, StrokeTool::Brush, &mut ts, &mut seq);
+    let painted = sample_display(engine.backend(), &mut presenter);
+    assert!(painted.iter().all(|&r| r < 120), "Paintbrush stroke is visible: {painted:?}");
+
+    paint_sweep(&mut engine, &mut input, DefaultBrushPreset::Eraser, StrokeTool::Eraser, &mut ts, &mut seq);
+    let erased = sample_display(engine.backend(), &mut presenter);
+    assert!(erased.iter().all(|&r| r > 200), "Eraser stroke clears displayed paint: {erased:?}");
+
+    assert!(engine.undo().unwrap());
+    let mut frames = 0usize;
+    let mut saw_unsettled_unpublished = false;
+    loop {
+        frames += 1;
+        if frames > 1 && engine.backend().next_frame() != layer_render::FrameDemand::Work {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+        }
+        ts += 16_000_000;
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        let settled = engine.backend().settled();
+        let published = engine.backend().display_published();
+        let shown = sample_display(engine.backend(), &mut presenter);
+        if !published {
+            assert!(!settled, "renderer must not report settled while Undo display is unpublished");
+            saw_unsettled_unpublished = true;
+        }
+        if settled {
+            assert!(published, "settled Undo frame must have published display");
+            assert!(shown.iter().all(|&r| r < 120), "settled Undo display must show restored paint: {shown:?}");
+            break;
+        }
+        assert!(frames < 40, "Undo of 1024 px Eraser never settled: {:?}", engine.backend().outstanding_terms());
+    }
+    assert!(saw_unsettled_unpublished, "large Undo must exercise multi-frame display staging");
+}
+
+#[test]
+fn fused_reduced_stamp_resolve_matches_settled_display_across_levels_and_formats() {
+    let extent = [1024u32, 1024];
+    for depth in [SampleDepth::U8, SampleDepth::F32] {
+        for blend_space in [BlendSpace::Linear, BlendSpace::Perceptual] {
+            for (level, zoom) in [(1u32, 0.45f32), (2u32, 0.22f32)] {
+                for with_base in [false, true] {
+                    for (label, mode, blend_mode, wet_edge, burnt_edge, edge_after_stroke) in [
+                        ("normal", DabMode::Paint, BrushBlendMode::Normal, 0.0, 0.0, false),
+                        ("multiply", DabMode::Paint, BrushBlendMode::Multiply, 0.0, 0.0, false),
+                        ("erase", DabMode::Erase, BrushBlendMode::Normal, 0.0, 0.0, false),
+                        ("live_edges", DabMode::Paint, BrushBlendMode::Normal, 0.6, 0.5, false),
+                        ("after_edges", DabMode::Paint, BrushBlendMode::Normal, 0.6, 0.5, true),
+                    ] {
+                        let color = DocumentColor { space: RgbSpace::Srgb, depth };
+                        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+                        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = blend_space;
+                        let tid = target(&doc);
+                        let mut view = crate::test_support::view([
+                            (extent[0] as f32 * zoom).round() as u32,
+                            (extent[1] as f32 * zoom).round() as u32,
+                        ]);
+                        view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+                        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+                        let scene = doc.scene();
+                        fn build_packet<'a>(
+                            scene: layer_core::authored::SceneView<'a>,
+                            extent: [u32; 2],
+                            view: layer_render::ViewState,
+                            blend_space: BlendSpace,
+                            dabs: &'a [Dab],
+                            batches: &'a [DabBatch],
+                        ) -> FramePacket<'a> {
+                            FramePacket {
+                                view,
+                                blend_space,
+                                dabs,
+                                dab_batches: batches,
+                                ..packet(scene, extent)
+                            }
+                        }
+
+                        if with_base {
+                            let base_style = stamp_style(
+                                BrushAccumulation::Flow,
+                                0.85,
+                                blend_space,
+                                BrushBlendMode::Normal,
+                            );
+                            let base_dabs = [
+                                make_dab([360.0, 360.0], 260.0, [0.2, 0.55, 0.85, 0.9], 0.5, 0.9),
+                                make_dab([640.0, 620.0], 280.0, [0.85, 0.7, 0.2, 0.85], 0.4, 0.9),
+                            ];
+                            let base_batch = make_batch(
+                                tid,
+                                1,
+                                DabBatchKind::Persistent,
+                                true,
+                                true,
+                                0,
+                                base_dabs.len() as u32,
+                                base_style,
+                                extent,
+                            );
+                            submit_settled(&mut r, build_packet(scene, extent, view, blend_space, &base_dabs, &[base_batch]));
+                        } else {
+                            submit_settled(&mut r, build_packet(scene, extent, view, blend_space, &[], &[]));
+                        }
+
+                        let mut style = stamp_style(BrushAccumulation::Flow, 0.8, blend_space, blend_mode);
+                        style.mode = mode;
+                        style.rendering.wet_edge = wet_edge;
+                        style.rendering.burnt_edge = burnt_edge;
+                        style.rendering.edge_width = 6.0;
+                        style.rendering.edge_after_stroke = edge_after_stroke;
+
+                        let dabs = [
+                            make_dab([300.0, 320.0], 170.0, [0.9, 0.2, 0.15, 0.85], 0.45, 0.8),
+                            make_dab([512.0, 512.0], 190.0, [0.15, 0.75, 0.3, 0.9], 0.55, 0.85),
+                            make_dab([700.0, 680.0], 160.0, [0.8, 0.3, 0.7, 0.8], 0.5, 0.8),
+                        ];
+                        let live_batch = make_batch(
+                            tid,
+                            2,
+                            DabBatchKind::Persistent,
+                            true,
+                            false,
+                            0,
+                            dabs.len() as u32,
+                            style.clone(),
+                            extent,
+                        );
+                        submit_ready(&mut r, build_packet(scene, extent, view, blend_space, &dabs, &[live_batch])).unwrap();
+                        complete(&r);
+                        let live_pixels = r.readback_srgb_rgba8().unwrap();
+
+                        let end_batch = make_batch(
+                            tid,
+                            2,
+                            DabBatchKind::Persistent,
+                            false,
+                            true,
+                            0,
+                            0,
+                            style,
+                            extent,
+                        );
+                        submit_settled(&mut r, build_packet(scene, extent, view, blend_space, &[], &[end_batch]));
+                        let settled_pixels = r.readback_srgb_rgba8().unwrap();
+
+                        if !edge_after_stroke {
+                            let max_diff = live_pixels
+                                .iter()
+                                .zip(settled_pixels.iter())
+                                .map(|(&a, &b)| a.abs_diff(b))
+                                .max()
+                                .unwrap_or(0);
+                            assert!(
+                                max_diff <= 1,
+                                "depth={depth:?} blend={blend_space:?} level={level} base={with_base} {label}: live fused reduced resolve differed from settled display by {max_diff}"
+                            );
+                        } else {
+                            let end_after_cold = {
+                                let mut r_cold = WgpuRasterizer::new_native_headless(color).unwrap();
+                                submit_settled(&mut r_cold, build_packet(scene, extent, view, blend_space, &[], &[]));
+                                r_cold.readback_srgb_rgba8().unwrap()
+                            };
+                            assert_ne!(
+                                settled_pixels, end_after_cold,
+                                "depth={depth:?} blend={blend_space:?} level={level} base={with_base} {label}: stroke with deferred edges must be visible after settle"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scattered_stamp_dabs_bound_reduction_reads_to_dirty_slots_and_match_settled() {
+    let extent = [1024u32, 1024];
+    let zoom = 0.45f32;
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+    let tid = target(&doc);
+    let mut view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let scene = doc.scene();
+    fn build_pkt<'a>(
+        scene: layer_core::authored::SceneView<'a>,
+        extent: [u32; 2],
+        view: layer_render::ViewState,
+        composite_all: bool,
+        dabs: &'a [Dab],
+        batches: &'a [DabBatch],
+    ) -> FramePacket<'a> {
+        FramePacket {
+            view,
+            blend_space: BlendSpace::Perceptual,
+            composite_all,
+            dabs,
+            dab_batches: batches,
+            ..packet(scene, extent)
+        }
+    }
+
+    submit_settled(&mut r, build_pkt(scene, extent, view, true, &[], &[]));
+
+    let style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    let f1_dabs = [make_dab([128.0, 128.0], 20.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9)];
+    let f1_batches = [make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)];
+    submit_ready(&mut r, build_pkt(scene, extent, view, false, &f1_dabs, &f1_batches)).unwrap();
+    complete(&r);
+
+    let f1b_dabs = [make_dab([132.0, 132.0], 20.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9)];
+    let f1b_batches = [make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)];
+    submit_ready(&mut r, build_pkt(scene, extent, view, false, &f1b_dabs, &f1b_batches)).unwrap();
+    complete(&r);
+    let contact1 = r.scale_display.as_ref().and_then(|c| c.contact_id());
+    assert!(contact1.is_some(), "stamp stroke must establish display contact");
+
+    let reads_before_f2 = r.metrics.display_reduction_reads;
+    let f2_dabs = [
+        make_dab([20.0, 20.0], 12.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9),
+        make_dab([236.0, 236.0], 12.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9),
+        make_dab([20.0, 236.0], 12.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9),
+    ];
+    let f2_batches = [
+        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 2, style.clone(), extent),
+        make_batch(tid, 1, DabBatchKind::Preview, false, false, 2, 1, style.clone(), extent),
+    ];
+    submit_ready(&mut r, build_pkt(scene, extent, view, false, &f2_dabs, &f2_batches)).unwrap();
+    complete(&r);
+    let f2_reads = r.metrics.display_reduction_reads - reads_before_f2;
+    assert_eq!(r.scale_display.as_ref().and_then(|c| c.contact_id()), contact1);
+    assert!(
+        f2_reads > 0 && f2_reads <= 3 * 64 * 64,
+        "opposite-corner scattered dabs plus preview must read at most 3 slots (<= 12288 px), read {f2_reads}"
+    );
+
+    let reads_before_f3 = r.metrics.display_reduction_reads;
+    let f3_dabs = [make_dab([236.0, 20.0], 12.0, [0.1, 0.25, 0.75, 1.0], 0.8, 0.9)];
+    let f3_batches = [make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)];
+    submit_ready(&mut r, build_pkt(scene, extent, view, false, &f3_dabs, &f3_batches)).unwrap();
+    complete(&r);
+    let f3_reads = r.metrics.display_reduction_reads - reads_before_f3;
+    assert_eq!(r.scale_display.as_ref().and_then(|c| c.contact_id()), contact1);
+    assert!(
+        f3_reads > 0 && f3_reads <= 2 * 64 * 64,
+        "preview clear plus 1 opposite-corner dab must read at most 2 slots (<= 8192 px), read {f3_reads}"
+    );
+    let live_display = r.readback_srgb_rgba8().unwrap();
+
+    let end_batches = [make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)];
+    submit_settled(&mut r, build_pkt(scene, extent, view, false, &[], &end_batches));
+    let settled_display = r.readback_srgb_rgba8().unwrap();
+    let max_diff = live_display
+        .iter()
+        .zip(settled_display.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "live slot-masked display differed from settled display by {max_diff}"
+    );
+}
+
+#[test]
+fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_resolve() {
+    let extent = [1536u32, 1536];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+    let tid = target(&doc);
+    let mut view = crate::test_support::view([768, 768]);
+    view.document_to_surface = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let scene = doc.scene();
+    fn build_pkt<'a>(
+        scene: layer_core::authored::SceneView<'a>,
+        extent: [u32; 2],
+        view: layer_render::ViewState,
+        dabs: &'a [Dab],
+        batches: &'a [DabBatch],
+    ) -> FramePacket<'a> {
+        FramePacket {
+            view,
+            blend_space: BlendSpace::Perceptual,
+            dabs,
+            dab_batches: batches,
+            ..packet(scene, extent)
+        }
+    }
+
+    submit_settled(&mut r, build_pkt(scene, extent, view, &[], &[]));
+
+    let mut dabs = Vec::new();
+    for py in 0..6u32 {
+        for px in 0..6u32 {
+            dabs.push(make_dab(
+                [(px * PAGE_SIZE + 128) as f32, (py * PAGE_SIZE + 128) as f32],
+                80.0,
+                [0.2, 0.55, 0.85, 1.0],
+                0.7,
+                0.85,
+            ));
+        }
+    }
+    let normal_style = stamp_style(BrushAccumulation::Flow, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    submit_ready(
+        &mut r,
+        build_pkt(
+            scene,
+            extent,
+            view,
+            &dabs,
+            &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, normal_style.clone(), extent)],
+        ),
+    )
+    .unwrap();
+    complete(&r);
+
+    submit_ready(
+        &mut r,
+        build_pkt(
+            scene,
+            extent,
+            view,
+            &[],
+            &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, normal_style, extent)],
+        ),
+    )
+    .unwrap();
+    complete(&r);
+    assert!(r.stamp.merge_pending());
+    let mut capture_steps = 0usize;
+    while r.settling.is_some() || r.stamp.merge_pending() || r.has_pending_submission() {
+        let in_capture = !r.stamp.merge_pending()
+            && r.settling
+                .as_ref()
+                .is_some_and(|p| p.capture.as_ref().is_some_and(|c| !c.complete()));
+        r.poll_pending(view).unwrap();
+        complete(&r);
+        if in_capture {
+            capture_steps += 1;
+        }
+        if r.settling.is_none() && r.has_pending_submission() {
+            complete(&r);
+        }
+    }
+    assert!(
+        capture_steps <= 1,
+        "36-tile native capture with open window must batch into 1 settle step, took {capture_steps}"
+    );
+    let layer = r.paint_layers.iter().find(|l| l.id == tid).unwrap();
+    assert_eq!(layer.pages.len(), 36);
+    assert!(
+        layer.pages.iter().all(|p| p.secondary.is_none() && !p.active_secondary),
+        "blank-layer stamp merge must keep secondary=None on all newly created pages"
+    );
+
+    let mult_style = stamp_style(BrushAccumulation::Flow, 0.8, BlendSpace::Perceptual, BrushBlendMode::Multiply);
+    let mult_dabs = [
+        make_dab([128.0, 128.0], 110.0, [0.85, 0.3, 0.2, 1.0], 0.5, 0.75),
+        make_dab([148.0, 140.0], 110.0, [0.85, 0.3, 0.2, 1.0], 0.5, 0.75),
+    ];
+    submit_ready(
+        &mut r,
+        build_pkt(
+            scene,
+            extent,
+            view,
+            &mult_dabs,
+            &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 2, mult_style.clone(), extent)],
+        ),
+    )
+    .unwrap();
+    complete(&r);
+    let transfer = r
+        .source_tiles
+        .borrow_mut()
+        .prepare_transfer(&r.device, color.space)
+        .unwrap();
+    let job = r
+        .stamp
+        .prepare_resolve_job(
+            &r.empty_view,
+            &transfer,
+            r.native_edit.is_some(),
+            color,
+            LayerColorMode::FullColor,
+            tid,
+            [0, 0],
+            Some(&r.empty_view),
+            &r.empty_view,
+            0,
+            false,
+            ResolveRegion::full_page(),
+        )
+        .unwrap();
+    assert!(job.fast, "MultiplyGlaze over existing base must use resolve_fast");
+    let live_mult = r.readback_srgb_rgba8().unwrap();
+
+    submit_settled(
+        &mut r,
+        build_pkt(scene, extent, view, &[], &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, mult_style, extent)]),
+    );
+    let settled_mult = r.readback_srgb_rgba8().unwrap();
+    let max_diff = live_mult
+        .iter()
+        .zip(settled_mult.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_diff <= 1,
+        "MultiplyGlaze over base fast resolve differed from settled display by {max_diff}"
+    );
+    let touched = r
+        .paint_layers
+        .iter()
+        .find(|l| l.id == tid)
+        .unwrap()
+        .pages
+        .iter()
+        .find(|p| p.coordinate == [0, 0])
+        .unwrap();
+    assert!(touched.secondary.is_some(), "existing non-empty page must still allocate companion on second stroke");
+}
+
+#[test]
+fn m2_tip_reduced_qualification_parity_and_canonical_promotion() {
+    let extent = [512, 512];
+    let color = DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::U8,
+    };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    let side = 32u32;
+    let smooth_tip_id = AssetId::from("test:m2-smooth-tip");
+    let smooth_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 + 0.5;
+            let y = (i / side) as f64 + 0.5;
+            let dist = ((x - 16.0) / 14.0).hypot((y - 16.0) / 14.0);
+            if dist >= 1.0 {
+                0
+            } else {
+                let v = 0.5 * (1.0 + (std::f64::consts::PI * dist).cos());
+                (v * 255.0).round() as u8
+            }
+        })
+        .collect();
+    r.prepare_asset(
+        &smooth_tip_id,
+        HostImage {
+            width: side,
+            height: side,
+            stride: side,
+            format: PixelFormat::R8Unorm,
+            bytes: &smooth_bytes,
+        },
+    )
+    .unwrap();
+
+    let rim_tip_id = AssetId::from("test:m2-rim-tip");
+    let rim_bytes = vec![255u8; (side * side) as usize];
+    r.prepare_asset(
+        &rim_tip_id,
+        HostImage {
+            width: side,
+            height: side,
+            stride: side,
+            format: PixelFormat::R8Unorm,
+            bytes: &rim_bytes,
+        },
+    )
+    .unwrap();
+
+    let grain_id = AssetId::from("test:m2-reduced-grain");
+    let grain_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 / f64::from(side);
+            let y = (i / side) as f64 / f64::from(side);
+            let v = 0.5 + 0.4 * (std::f64::consts::TAU * x).sin() * (std::f64::consts::TAU * y).cos();
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+    r.prepare_asset(
+        &grain_id,
+        HostImage {
+            width: side,
+            height: side,
+            stride: side,
+            format: PixelFormat::R8Unorm,
+            bytes: &grain_bytes,
+        },
+    )
+    .unwrap();
+
+    let eval_ref_alpha = |style: &DabStyle, dabs: &[Dab], x: u32, y: u32| -> f64 {
+        let world = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+        let g = style.grain.as_ref().map_or(1.0, |gr| {
+            let raw = oracle_sample_r8(
+                &grain_bytes,
+                side,
+                side,
+                world[0] / f64::from(side),
+                world[1] / f64::from(side),
+                true,
+            );
+            oracle_adjust_grain(raw, f64::from(gr.brightness), f64::from(gr.contrast), gr.invert)
+        });
+        let rule = style.rendering.accumulation;
+        let mut s = 0.0_f64;
+        for dab in dabs {
+            let tip = oracle_bitmap_tip(world, dab, &smooth_bytes, side);
+            if tip <= 0.0 {
+                continue;
+            }
+            let m = match style.grain.as_ref() {
+                Some(gr) if gr.placement == GrainPlacement::CanvasFixed => {
+                    oracle_apply_grain(tip, g, f64::from(dab.material[0]), gr.mode)
+                }
+                _ => tip,
+            };
+            let (ef, cap) = dab_flow_cap(rule, dab);
+            let w = (f64::from(ef) * m).clamp(0.0, 1.0);
+            s = match rule {
+                BrushAccumulation::Flow => s + (1.0 - s) * w,
+                BrushAccumulation::Uniform => {
+                    let c = f64::from(cap);
+                    if c <= s { s } else { (s + w * (c - s)).min(c) }
+                }
+                BrushAccumulation::Max => s.max(w),
+                BrushAccumulation::Gradual => s + w * (1.0 - s) * (1.0 - s),
+            };
+        }
+        if let Some(gr) = style.grain.as_ref()
+            && gr.placement == GrainPlacement::PerStroke
+            && s > 0.0
+        {
+            s = oracle_apply_grain(s, g, f64::from(gr.depth), gr.mode);
+        }
+        (s * f64::from(style.opacity)).clamp(0.0, 1.0)
+    };
+
+    let mut sid = 100u64;
+    let check_qualified = |r: &mut WgpuRasterizer,
+                           sid: &mut u64,
+                           style: DabStyle,
+                           dabs: &[Dab],
+                           expected_mode: StorageMode,
+                           expected_pitch: u32,
+                           label: &str| {
+        *sid += 1;
+        submit_ready(
+            r,
+            FramePacket {
+                reset_layers: true,
+                dabs,
+                dab_batches: &[make_batch(tid, *sid, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r.stamp.active_storage_mode(),
+            Some((expected_mode, Some(expected_pitch))),
+            "{label}"
+        );
+        let live = canonical_pixels(r);
+        submit_settled(
+            r,
+            FramePacket {
+                dabs: &[],
+                dab_batches: &[make_batch(tid, *sid, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let merged = canonical_pixels(r);
+        assert_eq!(live, merged, "{label}: live != merged");
+        let mut worst = 0.0_f64;
+        for y in (160..352u32).step_by(7) {
+            for x in (160..352u32).step_by(7) {
+                let ref_a = eval_ref_alpha(&style, dabs, x, y);
+                let got_a = f64::from(pixel_at(&merged, extent[0], x, y)[3]);
+                worst = worst.max((got_a - ref_a).abs());
+            }
+        }
+        assert!(worst <= 2.0 / 255.0 + 1e-4, "{label}: max alpha err {:.4}/255", worst * 255.0);
+    };
+
+    let mut base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    base_style.tip = BrushTip::Mask(smooth_tip_id.clone());
+
+    let p4_dabs = [make_dab([256.0, 256.0], 112.0, [0.8, 0.2, 0.1, 1.0], 0.08, 0.5)];
+    check_qualified(&mut r, &mut sid, base_style.clone(), &p4_dabs, StorageMode::ReducedSingle, 4, "ReducedSingle p4 Flow");
+
+    let p2_dabs = [make_dab([256.0, 256.0], 48.0, [0.8, 0.2, 0.1, 1.0], 0.08, 0.5)];
+    check_qualified(&mut r, &mut sid, base_style.clone(), &p2_dabs, StorageMode::ReducedSingle, 2, "ReducedSingle p2 Flow");
+
+    let mut max_grain_style = base_style.clone();
+    max_grain_style.rendering.accumulation = BrushAccumulation::Max;
+    max_grain_style.grain = Some(BrushGrain {
+        depth: 0.65,
+        texture: Some(grain_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(0.65)
+    });
+    let mut mg_dab = make_dab([256.0, 256.0], 112.0, [0.3, 0.5, 0.8, 1.0], 0.08, 0.5);
+    mg_dab.material[0] = 0.65;
+    check_qualified(&mut r, &mut sid, max_grain_style, &[mg_dab], StorageMode::ReducedSingle, 4, "ReducedSingle p4 Max+CanvasGrain");
+
+    let mut anchor4_style = base_style.clone();
+    anchor4_style.grain = Some(BrushGrain {
+        depth: 0.5,
+        texture: Some(grain_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(0.5)
+    });
+    let a4_dabs: Vec<Dab> = (0..5)
+        .map(|i| {
+            let mut d = make_dab([240.0 + i as f32 * 8.0, 256.0], 128.0, [0.2, 0.6, 0.4, 1.0], 0.018, 0.5);
+            d.material[0] = 0.5;
+            d
+        })
+        .collect();
+    check_qualified(&mut r, &mut sid, anchor4_style.clone(), &a4_dabs, StorageMode::ReducedAnchor4, 4, "ReducedAnchor4 p4 Flow 5-hit");
+
+    let mut a4_uniform = anchor4_style.clone();
+    a4_uniform.rendering.accumulation = BrushAccumulation::Uniform;
+    let a4_u_dabs: Vec<Dab> = (0..5)
+        .map(|i| {
+            let mut d = make_dab([240.0 + i as f32 * 8.0, 256.0], 128.0, [0.2, 0.6, 0.4, 0.7], 0.025, 0.5);
+            d.material[0] = 0.5;
+            d
+        })
+        .collect();
+    check_qualified(&mut r, &mut sid, a4_uniform, &a4_u_dabs, StorageMode::ReducedAnchor4, 4, "ReducedAnchor4 p4 Uniform 5-hit");
+
+    sid += 1;
+    let mut d_prom0 = make_dab([256.0, 256.0], 128.0, [0.2, 0.6, 0.4, 1.0], 0.03, 0.5);
+    d_prom0.material[0] = 0.5;
+    let mut d_prom1 = make_dab([264.0, 256.0], 24.0, [0.2, 0.6, 0.4, 1.0], 0.4, 0.5);
+    d_prom1.material[0] = 0.5;
+    let mut d_prom2 = make_dab([248.0, 256.0], 40.0, [0.9, 0.2, 0.1, 1.0], 0.3, 0.5);
+    d_prom2.material[0] = 0.5;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[d_prom0],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedAnchor4, Some(4))));
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d_prom1],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Preview, false, false, 0, 1, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedAnchor4, Some(4))));
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d_prom1],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, false, 0, 1, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::Scalar, None)));
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d_prom2],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, false, 0, 1, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ColorSdr, None)));
+    let live_prom = canonical_pixels(&mut r);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 0, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let merged_prom = canonical_pixels(&mut r);
+    assert_eq!(live_prom, merged_prom, "Mid-stroke promotion: live != merged");
+    let prom_all = [d_prom0, d_prom1, d_prom2];
+    for (x, y) in [(256u32, 256u32), (264, 256), (248, 256), (210, 256)] {
+        let ref_a = eval_ref_alpha(&anchor4_style, &prom_all, x, y);
+        let got_a = f64::from(pixel_at(&merged_prom, extent[0], x, y)[3]);
+        assert!((got_a - ref_a).abs() <= 2.5 / 255.0, "promoted err at ({x},{y})");
+    }
+
+    let disqualifiers: Vec<(&str, DabStyle, Vec<Dab>)> = vec![
+        ("analytic", stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), p4_dabs.to_vec()),
+        ("nonzero_rim", { let mut s = base_style.clone(); s.tip = BrushTip::Mask(rim_tip_id); s }, p4_dabs.to_vec()),
+        ("gradual", { let mut s = base_style.clone(); s.rendering.accumulation = BrushAccumulation::Gradual; s }, p4_dabs.to_vec()),
+        ("no_aa", { let mut s = base_style.clone(); s.rendering.anti_aliasing = false; s }, p4_dabs.to_vec()),
+        ("threshold", { let mut s = base_style.clone(); s.rendering.alpha_threshold = 0.2; s }, p4_dabs.to_vec()),
+        ("wet_edge", { let mut s = base_style.clone(); s.rendering.wet_edge = 0.3; s }, p4_dabs.to_vec()),
+        ("moving_grain", {
+            let mut s = base_style.clone();
+            s.grain = Some(BrushGrain { depth: 0.5, texture: Some(grain_id.clone()), placement: GrainPlacement::Moving, mode: GrainBlendMode::Multiply, ..BrushGrain::paper(0.5) });
+            s
+        }, a4_dabs[..1].to_vec()),
+        ("canvas_height", {
+            let mut s = base_style.clone();
+            s.grain = Some(BrushGrain { depth: 0.5, texture: Some(grain_id.clone()), placement: GrainPlacement::CanvasFixed, mode: GrainBlendMode::Height, ..BrushGrain::paper(0.5) });
+            s
+        }, a4_dabs[..1].to_vec()),
+        ("per_stroke_overlay", {
+            let mut s = base_style.clone();
+            s.grain = Some(BrushGrain { depth: 0.5, texture: Some(grain_id.clone()), placement: GrainPlacement::PerStroke, mode: GrainBlendMode::Overlay, ..BrushGrain::paper(0.5) });
+            s
+        }, p4_dabs.to_vec()),
+        ("mapped_depth", anchor4_style.clone(), {
+            let mut d = a4_dabs[0];
+            d.material[0] = 0.25;
+            vec![a4_dabs[0], d]
+        }),
+        ("varying_uniform_cap", {
+            let mut s = anchor4_style.clone();
+            s.rendering.accumulation = BrushAccumulation::Uniform;
+            s
+        }, {
+            let mut d0 = a4_dabs[0];
+            d0.color_rgba_linear[3] = 0.5;
+            let mut d1 = a4_dabs[0];
+            d1.color_rgba_linear[3] = 0.8;
+            vec![d0, d1]
+        }),
+        ("canvas_border", base_style.clone(), vec![make_dab([40.0, 256.0], 112.0, [0.8, 0.2, 0.1, 1.0], 0.08, 0.5)]),
+        ("stationary_overlap", base_style.clone(), vec![make_dab([256.0, 256.0], 112.0, [0.8, 0.2, 0.1, 1.0], 0.8, 0.5); 20]),
+    ];
+    for (label, style, dabs) in disqualifiers {
+        sid += 1;
+        submit_ready(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        let (mode, pitch) = r.stamp.active_storage_mode().expect(label);
+        assert!(!mode.is_reduced() && pitch.is_none(), "{label} unexpectedly stayed reduced: {mode:?} {pitch:?}");
+    }
+}
+
+#[test]
+fn back_to_back_stroke_after_pen_up_and_undo_bounds_merge_chunks() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    assert!(MERGE_CHUNK_PAGES <= crate::native_tiles::MAX_BATCH_TILES);
+    let extent = [2048u32, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let view = crate::test_support::view(extent);
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+
+    let make_engine = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, view_xform).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine)
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x, y },
+        pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 320.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.7, 0.15, 0.1, 1.0];
+
+    let mut brush2 = brush.clone();
+    brush2.diameter = 120.0;
+    brush2.color_rgba_linear = [0.1, 0.25, 0.8, 1.0];
+
+    let stroke1: Vec<PenEvent> = (0..=8)
+        .map(|i| {
+            let phase = match i {
+                0 => PenPhase::Down,
+                8 => PenPhase::Up,
+                _ => PenPhase::Move,
+            };
+            let x = 160.0 + (i as f32 / 8.0) * 1720.0;
+            let y = if i % 2 == 0 { 260.0 } else { 760.0 };
+            pen((i + 1) as u64, (i as u64 + 1) * 10_000_000, phase, x, y)
+        })
+        .collect();
+    let stroke2: Vec<PenEvent> = [
+        pen(20, 110_000_000, PenPhase::Down, 400.0, 512.0),
+        pen(21, 120_000_000, PenPhase::Move, 900.0, 512.0),
+        pen(22, 130_000_000, PenPhase::Up, 900.0, 512.0),
+    ]
+    .to_vec();
+
+    let (mut ref_in, mut ref_engine) = make_engine();
+    ref_engine.set_brush(brush.clone()).unwrap();
+    settle(&mut ref_engine);
+    for &ev in &stroke1 {
+        ref_in.push(ev).unwrap();
+        while ref_engine.has_pending_input() {
+            ref_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            ref_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut ref_engine);
+    ref_engine.set_brush(brush2.clone()).unwrap();
+    for &ev in &stroke2 {
+        ref_in.push(ev).unwrap();
+        while ref_engine.has_pending_input() {
+            ref_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            ref_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut ref_engine);
+    let expected_both = canonical_pixels(ref_engine.backend_mut());
+
+    let (mut input, mut engine) = make_engine();
+    engine.set_brush(brush.clone()).unwrap();
+    settle(&mut engine);
+    for &ev in &stroke1 {
+        input.push(ev).unwrap();
+        while engine.has_pending_input() {
+            engine.render_frame_at(ev.timestamp_ns).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(engine.backend().stamp.merge_pending());
+    let total_pages = engine.backend().stamp.merging.as_ref().unwrap().pages.len();
+    assert!(total_pages > MERGE_CHUNK_PAGES, "expected > {MERGE_CHUNK_PAGES} pages, got {total_pages}");
+    let mut prev_next = engine.backend().stamp.merging.as_ref().unwrap().next_page;
+    assert!(prev_next <= MERGE_CHUNK_PAGES);
+
+    engine.set_brush(brush2.clone()).unwrap();
+    for &ev in &stroke2 {
+        input.push(ev).unwrap();
+    }
+    let mut merge_ticks = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine.has_pending_input() || engine.backend().stamp.merge_pending() || engine.backend().has_pending_submission() {
+        assert!(Instant::now() < deadline);
+        let merging_before = engine.backend().stamp.merge_pending();
+        engine.render_frame_at(140_000_000).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        if merging_before {
+            merge_ticks += 1;
+            if let Some(m) = engine.backend().stamp.merging.as_ref() {
+                assert!(m.next_page - prev_next <= MERGE_CHUNK_PAGES);
+                prev_next = m.next_page;
+            }
+        }
+    }
+    assert!(merge_ticks >= 1);
+    settle(&mut engine);
+    let actual_both = canonical_pixels(engine.backend_mut());
+    let diff = crate::test_support::max_error(&actual_both, &expected_both);
+    assert!(
+        diff < 1e-4,
+        "back-to-back stroke differed from settled reference by {diff} (ref_strokes={}, actual_strokes={})",
+        ref_engine.metrics().committed_strokes,
+        engine.metrics().committed_strokes,
+    );
+
+    let (mut u_in, mut u_engine) = make_engine();
+    u_engine.set_brush(brush).unwrap();
+    settle(&mut u_engine);
+    let blank_display = u_engine.backend_mut().readback_srgb_rgba8().unwrap();
+    for &ev in &stroke1 {
+        u_in.push(ev).unwrap();
+        while u_engine.has_pending_input() {
+            u_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            u_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(u_engine.backend().stamp.merge_pending());
+    let s1_id = u_engine.stamp_display_chain().1.unwrap();
+    u_engine.set_stamp_display(layer_render::StampDisplay {
+        hidden: Some(s1_id),
+    });
+    u_engine.render_frame().unwrap();
+    u_engine.backend_mut().wait_idle().unwrap();
+    assert_eq!(u_engine.backend_mut().readback_srgb_rgba8().unwrap(), blank_display);
+    settle(&mut u_engine);
+    assert_eq!(u_engine.backend_mut().readback_srgb_rgba8().unwrap(), blank_display);
+    u_engine.set_stamp_display(layer_render::StampDisplay::default());
+    u_engine.render_frame().unwrap();
+    u_engine.backend_mut().wait_idle().unwrap();
+    assert_ne!(u_engine.backend_mut().readback_srgb_rgba8().unwrap(), blank_display);
+}
+
+#[test]
+fn tip_reduced_fused_display_matches_settled_near_slot_edges() {
+    let extent = [512u32, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let side = 64u32;
+    let smooth_tip_id = AssetId::from("test:m2-fused-smooth-tip");
+    let smooth_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = ((i % side) as f32 + 0.5) / side as f32 * 2.0 - 1.0;
+            let y = ((i / side) as f32 + 0.5) / side as f32 * 2.0 - 1.0;
+            let r2 = (x * x + y * y).min(1.0);
+            let t = 1.0 - r2;
+            ((t * t * t).clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+    let grain_id = AssetId::from("test:m2-fused-grain");
+    let grain_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 / f64::from(side);
+            let y = (i / side) as f64 / f64::from(side);
+            let v = 0.5 + 0.4 * (std::f64::consts::TAU * x).sin() * (std::f64::consts::TAU * y).cos();
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
+        .collect();
+
+    let single_style = {
+        let mut s = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+        s.tip = BrushTip::Mask(smooth_tip_id.clone());
+        s
+    };
+    let anchor_style = {
+        let mut s = single_style.clone();
+        s.grain = Some(BrushGrain {
+            depth: 0.5,
+            texture: Some(grain_id.clone()),
+            placement: GrainPlacement::CanvasFixed,
+            mode: GrainBlendMode::Multiply,
+            scale: 1.0,
+            ..BrushGrain::paper(0.5)
+        });
+        s
+    };
+
+    for (label, style, expected_mode, zoom) in [
+        ("ReducedSingle-half", single_style.clone(), StorageMode::ReducedSingle, 0.5f32),
+        ("ReducedSingle-quarter", single_style, StorageMode::ReducedSingle, 0.25f32),
+        ("ReducedAnchor4-half", anchor_style.clone(), StorageMode::ReducedAnchor4, 0.5f32),
+        ("ReducedAnchor4-quarter", anchor_style, StorageMode::ReducedAnchor4, 0.25f32),
+    ] {
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        r.prepare_asset(
+            &smooth_tip_id,
+            HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+        )
+        .unwrap();
+        r.prepare_asset(
+            &grain_id,
+            HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &grain_bytes },
+        )
+        .unwrap();
+        let mut view = crate::test_support::view([
+            (extent[0] as f32 * zoom) as u32,
+            (extent[1] as f32 * zoom) as u32,
+        ]);
+        view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let mut dab = make_dab([192.0, 192.0], 128.0, [0.18, 0.55, 0.85, 1.0], 0.03, 0.5);
+        dab.material[0] = 0.5;
+        let dabs = [dab];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        assert_eq!(r.stamp.active_storage_mode(), Some((expected_mode, Some(4))), "{label}");
+        let live_rgba = r.readback_srgb_rgba8().unwrap();
+        submit_settled(
+            &mut r,
+            FramePacket {
+                view,
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let settled_rgba = r.readback_srgb_rgba8().unwrap();
+        let max_diff = live_rgba
+            .iter()
+            .zip(settled_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "{label}: live fused reduced display differed from settled by {max_diff}");
+    }
+}
+
+#[test]
+fn navigator_shows_full_stamp_stroke_after_commit() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [1200u32, 900];
+    let zoom = 0.73f32;
+    let inv_zoom = 1.0 / zoom;
+    let mut view = crate::test_support::view([980, 920]);
+    view.document_to_surface = [zoom, 0.0, 0.0, zoom, 52.0, 131.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, -52.0 * inv_zoom, -131.0 * inv_zoom],
+    };
+
+    let mut doc = Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().blend = BlendSpace::Perceptual;
+    let working = doc.scene().order()[0];
+    let tid = doc.scene().source_target(working).unwrap();
+    doc.working.occurrence = Some(working);
+    doc.working.target = Some(tid);
+
+    let (mut input, consumer) = input_queue(256);
+    let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            *ts += 16_000_000;
+            engine.render_frame_at(*ts).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut ts = 100_000_000u64;
+    settle(&mut engine, &mut ts);
+    let mut seq = 1u64;
+    let samples = 48usize;
+    let brushes = [
+        DefaultBrushPreset::Paintbrush,
+        DefaultBrushPreset::Eraser,
+        DefaultBrushPreset::Spray,
+        DefaultBrushPreset::MultiplyGlaze,
+        DefaultBrushPreset::Airbrush,
+        DefaultBrushPreset::Marker,
+        DefaultBrushPreset::DualTexture,
+    ];
+    let rows = brushes.len() as f32 + 1.0;
+    for (index, preset) in brushes.into_iter().enumerate() {
+        let mut brush = default_brush(preset);
+        brush.diameter = 48.0;
+        brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
+        engine.set_brush(brush).unwrap();
+        engine.set_tool(if preset == DefaultBrushPreset::Eraser {
+            StrokeTool::Eraser
+        } else {
+            StrokeTool::Brush
+        });
+        settle(&mut engine, &mut ts);
+        let row = if preset == DefaultBrushPreset::Eraser {
+            900.0 / rows
+        } else {
+            900.0 * (index as f32 + 1.0) / rows
+        };
+        let mut last_pt = Point { x: 0.0, y: 0.0 };
+        for i in 0..=samples {
+            let t = i as f32 / samples as f32;
+            let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+            let doc_x = 1200.0 * (0.08 + 0.84 * t);
+            let doc_y = row + 40.0 * (t * std::f32::consts::TAU).sin();
+            last_pt = Point { x: doc_x * zoom + 52.0, y: doc_y * zoom + 131.0 };
+            ts += 12_000_000;
+            input
+                .push(PenEvent {
+                    device_id: 1,
+                    sequence: seq,
+                    timestamp_ns: ts,
+                    view_revision: 0,
+                    phase,
+                    tool: ToolKind::Pen,
+                    surface_position: last_pt,
+                    pressure: 0.15 + 0.85 * (t * std::f32::consts::PI).sin(),
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    flags: SampleFlags::PRIMARY,
+                })
+                .unwrap();
+            seq += 1;
+            let idle_frames = if i == 0 { 4 } else if i % 2 == 0 { 1 } else { 0 };
+            while engine.has_pending_input() {
+                engine.render_frame_at(ts).unwrap();
+            }
+            for _ in 0..idle_frames {
+                ts += 8_000_000;
+                engine.render_frame_at(ts).unwrap();
+            }
+        }
+        ts += 12_000_000;
+        input
+            .push(PenEvent {
+                device_id: 1,
+                sequence: seq,
+                timestamp_ns: ts,
+                view_revision: 0,
+                phase: PenPhase::Up,
+                tool: ToolKind::Pen,
+                surface_position: last_pt,
+                pressure: 0.0,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        seq += 1;
+        while engine.has_pending_input() {
+            engine.render_frame_at(ts).unwrap();
+        }
+        settle(&mut engine, &mut ts);
+    }
+    assert!(!engine.backend().navigator.pending(), "navigator still pending after FrameDemand::Wait");
+
+    let (nav_plan, nav_pixels) = navigator_snapshot_pixels(engine.backend()).expect("navigator snapshot");
+    let cold_doc = engine.document().clone();
+    let (_cold_in, cold_consumer) = input_queue(16);
+    let cold_r = WgpuRasterizer::new_native_headless(cold_doc.composition().color).unwrap();
+    let mut cold_engine = CanvasEngine::new(cold_r, cold_doc, cold_consumer, view, view_xform).unwrap();
+    let mut cold_ts = 100_000_000u64;
+    settle(&mut cold_engine, &mut cold_ts);
+    let (cold_plan, cold_pixels) = navigator_snapshot_pixels(cold_engine.backend()).expect("cold navigator snapshot");
+    assert_eq!(nav_plan, cold_plan);
+    let max_err = crate::test_support::max_error(&nav_pixels, &cold_pixels);
+    assert!(
+        max_err < 1e-2,
+        "navigator snapshot differed from cold navigator by {max_err}"
+    );
+}
+
+#[test]
+fn m2_review_reduced_gate_regressions() {
+    let extent = [512, 512];
+    let u8_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, u8_color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(u8_color).unwrap();
+
+    let side = 32u32;
+    let smooth_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 + 0.5;
+            let y = (i / side) as f64 + 0.5;
+            let dist = ((x - 16.0) / 14.0).hypot((y - 16.0) / 14.0);
+            if dist >= 1.0 {
+                0
+            } else {
+                (0.5 * (1.0 + (std::f64::consts::PI * dist).cos()) * 255.0).round() as u8
+            }
+        })
+        .collect();
+    let tip_id = AssetId::from("test:m2-review-smooth-tip");
+    r.prepare_asset(
+        &tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+    )
+    .unwrap();
+
+    let grain_id = AssetId::from("test:m2-review-grain");
+    let grain_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 / f64::from(side);
+            let y = (i / side) as f64 / f64::from(side);
+            ((0.5 + 0.4 * (std::f64::consts::TAU * x).sin() * (std::f64::consts::TAU * y).cos()) * 255.0).round() as u8
+        })
+        .collect();
+    r.prepare_asset(
+        &grain_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &grain_bytes },
+    )
+    .unwrap();
+
+    let mut base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    base_style.tip = BrushTip::Mask(tip_id.clone());
+
+    let commit_dab = make_dab([256.0, 256.0], 112.0, [0.4, 0.3, 0.2, 1.0], 0.04, 0.5);
+    let prev_dab = make_dab([256.0, 256.0], 112.0, [0.4, 0.3, 0.2, 1.0], 0.04, 0.5);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, base_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[prev_dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, base_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_preview_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+
+    let two_previews = [prev_dab, prev_dab, prev_dab];
+    let two_preview_batches = [
+        make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, base_style.clone(), extent),
+        make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, base_style.clone(), extent),
+        make_batch(tid, 1, DabBatchKind::Preview, false, false, 2, 1, base_style.clone(), extent),
+    ];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &two_previews,
+            dab_batches: &two_preview_batches,
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+    assert_eq!(r.stamp.active_preview_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+
+    let replace_tip_id = AssetId::from("test:m2-review-replace-tip");
+    let mut replace_style = base_style.clone();
+    replace_style.tip = BrushTip::Mask(replace_tip_id.clone());
+    r.prepare_asset(
+        &replace_tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, replace_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+    let solid_bytes = vec![255u8; (side * side) as usize];
+    r.prepare_asset(
+        &replace_tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &solid_bytes },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, false, 0, 1, replace_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::Scalar, None)));
+
+    r.prepare_asset(
+        &replace_tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, false, 0, 1, replace_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+    r.prepare_asset(
+        &replace_tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, false, false, 0, 1, replace_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::Scalar, None)));
+
+    let mut anchor4_style = base_style.clone();
+    anchor4_style.grain = Some(BrushGrain {
+        depth: 0.5,
+        texture: Some(grain_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(0.5)
+    });
+    let mut gd0 = make_dab([256.0, 256.0], 128.0, [0.2, 0.5, 0.7, 1.0], 0.02, 0.5);
+    gd0.material[0] = 0.5;
+    let mut gd1 = gd0;
+    gd1.material[0] = 0.5 + 5e-7;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[gd0, gd1],
+            dab_batches: &[make_batch(tid, 4, DabBatchKind::Persistent, true, false, 0, 2, anchor4_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
+
+    let mut uniform_anchor4 = anchor4_style;
+    uniform_anchor4.rendering.accumulation = BrushAccumulation::Uniform;
+    let mut uc0 = gd0;
+    uc0.color_rgba_linear[3] = 0.5;
+    let mut uc1 = uc0;
+    uc1.color_rgba_linear[3] = 0.5 + 5e-7;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[uc0, uc1],
+            dab_batches: &[make_batch(tid, 5, DabBatchKind::Persistent, true, false, 0, 2, uniform_anchor4, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
+
+    let large_extent = [2048, 2048];
+    let large_doc = doc_with_color(large_extent, u8_color, LayerColorMode::FullColor);
+    let large_tid = target(&large_doc);
+    let sharp_tip_id = AssetId::from("test:m2-review-sharp-interior");
+    let mut sharp_bytes = vec![0u8; (side * side) as usize];
+    for y in 2..side - 2 {
+        for x in 2..side - 2 {
+            sharp_bytes[(y * side + x) as usize] = 255;
+        }
+    }
+    r.prepare_asset(
+        &sharp_tip_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &sharp_bytes },
+    )
+    .unwrap();
+    let mut sharp_style = base_style.clone();
+    sharp_style.tip = BrushTip::Mask(sharp_tip_id);
+    let many_high_mag = vec![make_dab([1024.0, 1024.0], 768.0, [0.4, 0.3, 0.2, 1.0], 0.015, 0.5); 12];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &many_high_mag,
+            dab_batches: &[make_batch(large_tid, 6, DabBatchKind::Persistent, true, false, 0, many_high_mag.len() as u32, sharp_style, large_extent)],
+            ..packet(large_doc.scene(), large_extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
+
+    let hdr_pigment = [make_dab([256.0, 256.0], 112.0, [2.5, 0.3, 0.2, 1.0], 0.04, 0.5)];
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &hdr_pigment,
+            dab_batches: &[make_batch(tid, 7, DabBatchKind::Persistent, true, false, 0, 1, base_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
+
+    let twotone_doc = doc_with_color(extent, u8_color, LayerColorMode::TwoTone);
+    let twotone_tid = target(&twotone_doc);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(twotone_tid, 8, DabBatchKind::Persistent, true, false, 0, 1, base_style.clone(), extent)],
+            ..packet(twotone_doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active_storage_mode().unwrap().0.is_reduced());
+
+    let f32_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let f32_doc = doc_with_color(extent, f32_color, LayerColorMode::FullColor);
+    let f32_tid = target(&f32_doc);
+    let mut r_f32 = WgpuRasterizer::new_native_headless(f32_color).unwrap();
+    r_f32
+        .prepare_asset(
+            &tip_id,
+            HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+        )
+        .unwrap();
+    submit_ready(
+        &mut r_f32,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[commit_dab],
+            dab_batches: &[make_batch(f32_tid, 9, DabBatchKind::Persistent, true, false, 0, 1, base_style, extent)],
+            ..packet(f32_doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r_f32.stamp.active_storage_mode().unwrap().0.is_reduced());
+}
+
+#[test]
+fn m2_review_grain_and_moving_grain_regressions() {
+    let extent = [256, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    let zero_grain_id = AssetId::from("test:m2-review-zero-grain");
+    r.prepare_asset(
+        &zero_grain_id,
+        HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes: &[0u8; 256] },
+    )
+    .unwrap();
+
+    let mut sid = 10u64;
+    let run_stroke = |r: &mut WgpuRasterizer, sid: &mut u64, style: DabStyle, dabs: &[Dab]| -> Vec<[f32; 4]> {
+        *sid += 1;
+        submit_settled(
+            r,
+            FramePacket {
+                reset_layers: true,
+                dabs,
+                dab_batches: &[make_batch(tid, *sid, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(r)
+    };
+
+    let mut burn_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    burn_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(zero_grain_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Burn,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut solid_dab = make_dab([128.5, 128.5], 32.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    solid_dab.material[0] = 1.0;
+    let burn_end = run_stroke(&mut r, &mut sid, burn_style.clone(), &[solid_dab]);
+    assert!((pixel_at(&burn_end, extent[0], 128, 128)[3] - 1.0).abs() < 1e-4);
+
+    let mut dodge_near = burn_style.clone();
+    dodge_near.grain.as_mut().unwrap().mode = GrainBlendMode::Dodge;
+    dodge_near.grain.as_mut().unwrap().brightness = 1.0 - 2e-5;
+    let mut tiny_tip_dab = make_dab([128.5 - 99.999, 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
+    tiny_tip_dab.material[0] = 1.0;
+    let dodge_px = run_stroke(&mut r, &mut sid, dodge_near, &[tiny_tip_dab]);
+    let dodge_a = pixel_at(&dodge_px, extent[0], 128, 128)[3];
+    assert!((dodge_a - 0.5).abs() < 0.05, "expected continuous dodge near 0.5, got {dodge_a}");
+
+    let mut burn_near = burn_style.clone();
+    burn_near.grain.as_mut().unwrap().brightness = 2e-5;
+    let mut high_tip_dab = make_dab([128.5 - 0.001, 128.5], 100.0, [1.0, 1.0, 1.0, 1.0], 1.0, 0.0);
+    high_tip_dab.material[0] = 1.0;
+    let burn_px = run_stroke(&mut r, &mut sid, burn_near, &[high_tip_dab]);
+    let burn_a = pixel_at(&burn_px, extent[0], 128, 128)[3];
+    assert!((burn_a - 0.5).abs() < 0.05, "expected continuous burn near 0.5, got {burn_a}");
+
+    let mut hm_style = burn_style.clone();
+    hm_style.grain.as_mut().unwrap().mode = GrainBlendMode::HardMix;
+    hm_style.grain.as_mut().unwrap().brightness = 0.500001;
+    let mut hm_dab = make_dab([128.5 - 50.0004, 128.5], 100.0, [0.4, 0.5, 0.6, 1.0], 1.0, 0.0);
+    hm_dab.material[0] = 1.0;
+    let mut extra_color_dab = make_dab([220.0, 220.0], 8.0, [0.9, 0.1, 0.2, 1.0], 1.0, 1.0);
+    extra_color_dab.material[0] = 1.0;
+    let hm_scalar = run_stroke(&mut r, &mut sid, hm_style.clone(), &[hm_dab]);
+    let hm_color = run_stroke(&mut r, &mut sid, hm_style.clone(), &[hm_dab, extra_color_dab]);
+    assert_eq!(
+        pixel_at(&hm_scalar, extent[0], 128, 128)[3],
+        pixel_at(&hm_color, extent[0], 128, 128)[3],
+        "Scalar and ColorSdr must agree on HardMix threshold"
+    );
+    assert!(pixel_at(&hm_scalar, extent[0], 128, 128)[3] < 1e-4);
+
+    let mut cmp_style = hm_style;
+    cmp_style.grain.as_mut().unwrap().mode = GrainBlendMode::Compare;
+    let cmp_scalar = run_stroke(&mut r, &mut sid, cmp_style.clone(), &[hm_dab]);
+    let cmp_color = run_stroke(&mut r, &mut sid, cmp_style, &[hm_dab, extra_color_dab]);
+    assert_eq!(
+        pixel_at(&cmp_scalar, extent[0], 128, 128)[3],
+        pixel_at(&cmp_color, extent[0], 128, 128)[3],
+        "Scalar and ColorSdr must agree on Compare threshold"
+    );
+    assert!(pixel_at(&cmp_scalar, extent[0], 128, 128)[3] < 1e-4);
+
+    let asym_id = AssetId::from("test:m2-review-asym-grain");
+    let asym_bytes: Vec<u8> = (0..64 * 64)
+        .map(|i| if (i % 64) < 32 { 255u8 } else { 0u8 })
+        .collect();
+    r.prepare_asset(
+        &asym_id,
+        HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &asym_bytes },
+    )
+    .unwrap();
+    let mut wrap_brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Spray);
+    wrap_brush.stabilization.strength = 0.0;
+    wrap_brush.diameter = 48.0;
+    wrap_brush.spacing = 0.5;
+    wrap_brush.shape.count = 1;
+    wrap_brush.shape.count_jitter = 0.0;
+    wrap_brush.path.jitter_along = 0.0;
+    wrap_brush.path.jitter_across = 0.0;
+    wrap_brush.shape.follow_direction = 0.0;
+    wrap_brush.shape.rotation_jitter = 0.0;
+    let mut generator = layer_engine::DabGenerator::new(RgbSpace::Srgb);
+    generator.reset_for_stroke(StrokeId(400), &wrap_brush);
+    let mut gen_dabs = Vec::new();
+    let mut px = 40.0_f32;
+    let mut py = 128.0_f32;
+    generator.append(layer_core::StrokePoint { position: Point { x: px, y: py }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 }, &wrap_brush, &mut gen_dabs);
+    for (i, deg) in [359.9_f32, 0.1_f32].into_iter().enumerate() {
+        let rad = deg.to_radians();
+        px += rad.cos() * 40.0;
+        py += rad.sin() * 40.0;
+        generator.append(layer_core::StrokePoint { position: Point { x: px, y: py }, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: (i as u32 + 1) * 10_000 }, &wrap_brush, &mut gen_dabs);
+    }
+    let d_before = gen_dabs[gen_dabs.len() - 2];
+    let d_after = gen_dabs[gen_dabs.len() - 1];
+    let mut moving_asym_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    moving_asym_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(asym_id),
+        placement: GrainPlacement::Moving,
+        mode: GrainBlendMode::Multiply,
+        rotate_with_stroke: 0.5,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut da = make_dab([128.0, 128.0], 24.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    da.material[0] = 1.0;
+    da.previous_contact = d_before.previous_contact;
+    let mut db = da;
+    db.previous_contact = d_after.previous_contact;
+    let img_a = run_stroke(&mut r, &mut sid, moving_asym_style.clone(), &[da]);
+    let img_b = run_stroke(&mut r, &mut sid, moving_asym_style, &[db]);
+    let mut wrap_diff = 0.0_f32;
+    for y in 112..144u32 {
+        for x in 112..144u32 {
+            wrap_diff = wrap_diff.max((pixel_at(&img_a, extent[0], x, y)[3] - pixel_at(&img_b, extent[0], x, y)[3]).abs());
+        }
+    }
+    assert!(wrap_diff < 0.05, "moving grain flipped across heading wrap: max diff={wrap_diff}");
+
+    let checker2_id = AssetId::from("test:m2-review-checker2");
+    let checker2_bytes: Vec<u8> = (0..64 * 64)
+        .map(|i| {
+            let x = (i % 64) / 2;
+            let y = (i / 64) / 2;
+            if ((x + y) & 1) == 0 { 255u8 } else { 0u8 }
+        })
+        .collect();
+    r.prepare_asset(
+        &checker2_id,
+        HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &checker2_bytes },
+    )
+    .unwrap();
+    let mut mip_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    mip_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(checker2_id),
+        placement: GrainPlacement::Moving,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        scale_with_size: 1.0,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut quarter_dab = make_dab([128.0, 128.0], 25.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    quarter_dab.material[0] = 1.0;
+    quarter_dab.previous_contact[3] = 200.0;
+    let mip_img = run_stroke(&mut r, &mut sid, mip_style.clone(), &[quarter_dab]);
+    let mut min_a = 1.0_f32;
+    let mut max_a = 0.0_f32;
+    for y in 116..140u32 {
+        for x in 116..140u32 {
+            let a = pixel_at(&mip_img, extent[0], x, y)[3];
+            min_a = min_a.min(a);
+            max_a = max_a.max(a);
+        }
+    }
+    assert!(
+        max_a - min_a < 0.05 && (min_a - 0.5).abs() < 0.05,
+        "quarter-size moving grain must sample mip 2 (~0.5), got [{min_a}, {max_a}]"
+    );
+
+    let preview_req = BrushStampRequest {
+        style: mip_style,
+        dabs: vec![quarter_dab],
+        bounds: layer_core::Rect::around([Point { x: 96.0, y: 96.0 }, Point { x: 160.0, y: 160.0 }]),
+        shape_strength: None,
+        size: [64, 64],
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !r.request_brush_stamp(9001, &preview_req).unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let prev_img = loop {
+        if let Some(res) = r.take_brush_stamp() {
+            break res.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let mut p_min = 255u8;
+    let mut p_max = 0u8;
+    for y in 20..44usize {
+        for x in 20..44usize {
+            let v = prev_img.bytes[y * 64 + x];
+            p_min = p_min.min(v);
+            p_max = p_max.max(v);
+        }
+    }
+    assert!(
+        p_max.saturating_sub(p_min) <= 10 && p_min.abs_diff(128) <= 10,
+        "preview moving grain must sample mip 2 (~128), got [{p_min}, {p_max}]"
+    );
+
+    let paper_tex = layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap();
+    let paper_angle = 0.6_f64;
+    let paper_scale = 300.0 / 25.4;
+    let (ps, pc) = paper_angle.sin_cos();
+    let paper_binding = layer_core::paper::PaperBinding {
+        surface: Arc::new(layer_core::paper::PaperSurface {
+            texture: paper_tex,
+            mapping: layer_core::Affine64([paper_scale * pc, paper_scale * ps, -paper_scale * ps, paper_scale * pc, 19.0, 31.0]),
+        }),
+        target_offset: [41, 29],
+    };
+    r.prepare_paper_binding(&paper_binding, crate::startup::BRUSH).unwrap();
+    let mut paper_fixed_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    paper_fixed_style.paper = Some(paper_binding);
+    paper_fixed_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut paper_moving_style = paper_fixed_style.clone();
+    paper_moving_style.grain.as_mut().unwrap().placement = GrainPlacement::Moving;
+    paper_moving_style.grain.as_mut().unwrap().scale_with_size = 0.0;
+    paper_moving_style.grain.as_mut().unwrap().rotate_with_stroke = 0.0;
+    paper_moving_style.grain.as_mut().unwrap().tilt_size_compression = false;
+    let mut origin_dab = make_dab([0.0, 0.0], 96.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    origin_dab.material[0] = 1.0;
+    let fixed_paper_px = run_stroke(&mut r, &mut sid, paper_fixed_style, &[origin_dab]);
+    let moving_paper_px = run_stroke(&mut r, &mut sid, paper_moving_style, &[origin_dab]);
+    let mut paper_diff = 0.0_f32;
+    let mut paper_sum = 0.0_f64;
+    for y in 4..48u32 {
+        for x in 4..48u32 {
+            let d = (pixel_at(&fixed_paper_px, extent[0], x, y)[3] - pixel_at(&moving_paper_px, extent[0], x, y)[3]).abs();
+            paper_diff = paper_diff.max(d);
+            paper_sum += f64::from(d);
+        }
+    }
+    let paper_mean = paper_sum / (44.0 * 44.0);
+    assert!(
+        paper_diff < 1.0 / 255.0 && paper_mean < 1e-4,
+        "rotated offset paper moving grain differed from canvas-fixed at origin dab: max={paper_diff} mean={paper_mean}"
+    );
+
+    let ramp_id = AssetId::from("test:m2-review-ramp256");
+    let ramp_bytes: Vec<u8> = (0..256 * 256).map(|i| (i % 256) as u8).collect();
+    r.prepare_asset(
+        &ramp_id,
+        HostImage { width: 256, height: 256, stride: 256, format: PixelFormat::R8Unorm, bytes: &ramp_bytes },
+    )
+    .unwrap();
+    let mut jitter_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    jitter_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(ramp_id),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        offset_jitter: true,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut j_min = 1.0_f32;
+    let mut j_max = 0.0_f32;
+    for _ in 0..8 {
+        let px = run_stroke(&mut r, &mut sid, jitter_style.clone(), &[solid_dab]);
+        let a = pixel_at(&px, extent[0], 128, 128)[3];
+        j_min = j_min.min(a);
+        j_max = j_max.max(a);
+    }
+    assert!(
+        j_max - j_min > 0.4,
+        "custom 256x256 offset_jitter must cover the grain period, got span {}",
+        j_max - j_min
+    );
+}
+
+#[test]
+fn m2_recheck_gate_grain_and_preview_regressions() {
+    let extent = [512, 512];
+    let color = DocumentColor {
+        space: RgbSpace::Srgb,
+        depth: SampleDepth::U8,
+    };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut sid = 9600u64;
+
+    let side = 32u32;
+    let gentle_id = AssetId::from("test:m2-recheck-gentle-tip");
+    let gentle_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = i % side;
+            let y = i / side;
+            if x == 0 || y == 0 || x + 1 == side || y + 1 == side { 0 } else { 1 }
+        })
+        .collect();
+    r.prepare_asset(
+        &gentle_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &gentle_bytes },
+    )
+    .unwrap();
+    let mut d3d_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    d3d_style.tip = BrushTip::Mask(gentle_id);
+    let d3d_dabs = [
+        make_dab([256.0, 256.0], 64.0, [0.4, 0.3, 0.2, 1.0], 1.0, 0.5),
+        make_dab([256.0, 256.0], 64.0, [0.4, 0.3, 0.2, 1.0], 1.0, 0.5),
+    ];
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &d3d_dabs,
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 2, d3d_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.stamp.active_storage_mode(),
+        Some((StorageMode::Scalar, None)),
+        "D3D 1/510 filter rounding bound must reject a 2-hit full-flow batch"
+    );
+
+    let smooth_id = AssetId::from("test:m2-recheck-smooth-tip");
+    let smooth_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 + 0.5;
+            let y = (i / side) as f64 + 0.5;
+            let dist = ((x - 16.0) / 14.0).hypot((y - 16.0) / 14.0);
+            if dist >= 1.0 {
+                0
+            } else {
+                (0.5 * (1.0 + (std::f64::consts::PI * dist).cos()) * 255.0).round() as u8
+            }
+        })
+        .collect();
+    r.prepare_asset(
+        &smooth_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &smooth_bytes },
+    )
+    .unwrap();
+    let lin_dab = make_dab([256.0, 256.0], 112.0, [0.0, 0.0, 0.0, 1.0], 0.08, 0.5);
+    let mut lin_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    lin_style.tip = BrushTip::Mask(smooth_id.clone());
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[lin_dab],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, lin_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+
+    let mut perc_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    perc_style.tip = BrushTip::Mask(smooth_id.clone());
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[lin_dab],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, perc_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.stamp.active_storage_mode(),
+        Some((StorageMode::Scalar, None)),
+        "Perceptual decode gain near white must reject coverage error exceeding BUDGET / 2.275"
+    );
+
+    let perc_small_dab = make_dab([256.0, 256.0], 112.0, [0.0, 0.0, 0.0, 1.0], 0.025, 0.5);
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[perc_small_dab],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, perc_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.stamp.active_storage_mode(),
+        Some((StorageMode::ReducedSingle, Some(4))),
+        "Low-flow perceptual batch within gain-scaled budget still qualifies"
+    );
+
+    let shared_id = AssetId::from("test:m2-recheck-shared-tip-grain");
+    let v1_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 + 0.5;
+            let y = (i / side) as f64 + 0.5;
+            let dist = ((x - 16.0) / 14.0).hypot((y - 16.0) / 14.0);
+            if dist >= 1.0 { 0 } else { (0.5 * (1.0 + (std::f64::consts::PI * dist).cos()) * 255.0).round() as u8 }
+        })
+        .collect();
+    let v2_bytes: Vec<u8> = (0..side * side)
+        .map(|i| {
+            let x = (i % side) as f64 + 0.5;
+            let y = (i / side) as f64 + 0.5;
+            let dist = ((x - 16.0) / 14.0).hypot((y - 16.0) / 14.0);
+            if dist >= 1.0 { 0 } else { (0.5 * (1.0 + (std::f64::consts::PI * dist).cos()) * 24.0).round() as u8 }
+        })
+        .collect();
+    r.prepare_asset(
+        &shared_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &v1_bytes },
+    )
+    .unwrap();
+    let mut shared_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    shared_style.tip = BrushTip::Mask(shared_id.clone());
+    shared_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(shared_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut d_left = make_dab([144.0, 144.0], 112.0, [0.3, 0.5, 0.8, 1.0], 0.08, 0.5);
+    d_left.material[0] = 1.0;
+    let mut d_right = make_dab([368.0, 144.0], 112.0, [0.3, 0.5, 0.8, 1.0], 0.08, 0.5);
+    d_right.material[0] = 1.0;
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[d_left],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, shared_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+    r.prepare_asset(
+        &shared_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &v2_bytes },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d_right],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 1, shared_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let shared_px = canonical_pixels(&mut r);
+    let left_a = pixel_at(&shared_px, extent[0], 144, 144)[3];
+    let right_a = pixel_at(&shared_px, extent[0], 368, 144)[3];
+    assert!(
+        left_a > 0.06 && right_a < 0.01,
+        "promotion must bake original CanvasFixed grain view before switching: left={left_a}, right={right_a}"
+    );
+
+    let sep_grain_id = AssetId::from("test:m2-recheck-sep-grain");
+    let g_hi = vec![240u8; (side * side) as usize];
+    let g_lo = vec![20u8; (side * side) as usize];
+    r.prepare_asset(
+        &sep_grain_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &g_hi },
+    )
+    .unwrap();
+    let mut sep_style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    sep_style.tip = BrushTip::Mask(smooth_id);
+    sep_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(sep_grain_id.clone()),
+        placement: GrainPlacement::CanvasFixed,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        ..BrushGrain::paper(1.0)
+    });
+    sid += 1;
+    submit_ready(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[d_left],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, false, 0, 1, sep_style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.active_storage_mode(), Some((StorageMode::ReducedSingle, Some(4))));
+    r.prepare_asset(
+        &sep_grain_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &g_lo },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &[d_right],
+            dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, false, true, 0, 1, sep_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let sep_px = canonical_pixels(&mut r);
+    let sep_left_a = pixel_at(&sep_px, extent[0], 144, 144)[3];
+    let sep_right_a = pixel_at(&sep_px, extent[0], 368, 144)[3];
+    assert!(
+        sep_left_a > 0.06 && sep_right_a < 0.015,
+        "replacing grain asset alone must promote reduced prefix with old grain: left={sep_left_a}, right={sep_right_a}"
+    );
+
+    let zero_grain_id = AssetId::from("test:m2-recheck-zero-grain");
+    let zero_bytes = vec![0u8; (side * side) as usize];
+    r.prepare_asset(
+        &zero_grain_id,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &zero_bytes },
+    )
+    .unwrap();
+    for mode in [GrainBlendMode::HardMix, GrainBlendMode::Compare] {
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.grain = Some(BrushGrain {
+            depth: 1.0,
+            texture: Some(zero_grain_id.clone()),
+            placement: GrainPlacement::CanvasFixed,
+            mode,
+            scale: 1.0,
+            brightness: 0.5,
+            ..BrushGrain::paper(1.0)
+        });
+        let mut edge_dab = make_dab([128.4975, 128.5], 100.0, [0.9, 0.2, 0.1, 1.0], 1.0, 0.5001);
+        edge_dab.material[0] = 1.0;
+        let mut other_color = make_dab([384.0, 384.0], 20.0, [0.1, 0.8, 0.3, 1.0], 1.0, 0.5);
+        other_color.material[0] = 1.0;
+
+        sid += 1;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[edge_dab],
+                dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, true, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let scalar_px = canonical_pixels(&mut r);
+
+        sid += 1;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[edge_dab, other_color],
+                dab_batches: &[make_batch(tid, sid, DabBatchKind::Persistent, true, true, 0, 2, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let color_px = canonical_pixels(&mut r);
+
+        let mut max_diff = 0.0_f32;
+        for y in 28..229u32 {
+            for x in 28..229u32 {
+                let d = (pixel_at(&scalar_px, extent[0], x, y)[3] - pixel_at(&color_px, extent[0], x, y)[3]).abs();
+                max_diff = max_diff.max(d);
+            }
+        }
+        assert_eq!(
+            max_diff, 0.0,
+            "{mode:?} Scalar vs ColorSdr disagreed at analytic edge boundary: max_diff={max_diff}"
+        );
+    }
+
+    let checker_side = 64u32;
+    let checker_id = AssetId::from("test:m2-recheck-checker64");
+    let checker_bytes: Vec<u8> = (0..checker_side * checker_side)
+        .map(|i| {
+            let cx = (i % checker_side) / 4;
+            let cy = (i / checker_side) / 4;
+            if (cx + cy) % 2 == 0 { 255 } else { 0 }
+        })
+        .collect();
+    r.prepare_asset(
+        &checker_id,
+        HostImage {
+            width: checker_side,
+            height: checker_side,
+            stride: checker_side,
+            format: PixelFormat::R8Unorm,
+            bytes: &checker_bytes,
+        },
+    )
+    .unwrap();
+    let mut prev_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    prev_style.grain = Some(BrushGrain {
+        depth: 1.0,
+        texture: Some(checker_id),
+        placement: GrainPlacement::Moving,
+        mode: GrainBlendMode::Multiply,
+        scale: 1.0,
+        scale_with_size: 1.0,
+        ..BrushGrain::paper(1.0)
+    });
+    let mut prev_dab = make_dab([128.0, 128.0], 64.0, [1.0, 1.0, 1.0, 1.0], 1.0, 1.0);
+    prev_dab.material[0] = 1.0;
+    prev_dab.previous_contact = [0.0, 0.0, 0.0, 512.0];
+    let req = BrushStampRequest {
+        style: prev_style,
+        dabs: vec![prev_dab],
+        bounds: layer_core::Rect {
+            min: layer_core::Point { x: 0.0, y: 0.0 },
+            max: layer_core::Point { x: 256.0, y: 256.0 },
+        },
+        shape_strength: None,
+        size: [64, 64],
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !r.request_brush_stamp(777, &req).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "preview stamp request timeout");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let img = loop {
+        if let Some(res) = r.take_brush_stamp() {
+            break res.unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline, "preview stamp readback timeout");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    let mut p_min = 255u8;
+    let mut p_max = 0u8;
+    for y in 24..40u32 {
+        for x in 24..40u32 {
+            let v = img.bytes[(y * 64 + x) as usize];
+            p_min = p_min.min(v);
+            p_max = p_max.max(v);
+        }
+    }
+    assert!(
+        p_max - p_min <= 16 && (112..=144).contains(&p_min) && (112..=144).contains(&p_max),
+        "moving-grain preview mip LOD must scale by output pixel step: min={p_min} max={p_max}"
+    );
+}
+
+#[test]
+fn m3_two_deep_gpu_queue_live_composition_undo_cancel_and_zero_leaked_slots() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [2560u32, 1280];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let zoom = 0.45f32;
+    let inv_zoom = 1.0 / zoom;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+    };
+
+    let make_engine = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine)
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x: x * zoom, y: y * zoom },
+        pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let mut brush1 = default_brush(DefaultBrushPreset::Paintbrush);
+    brush1.diameter = 512.0;
+    brush1.stabilization.strength = 0.0;
+    brush1.taper.mode = layer_core::TaperMode::Off;
+    brush1.color_rgba_linear = [0.85, 0.1, 0.1, 1.0];
+
+    let mut brush2 = brush1.clone();
+    brush2.diameter = 256.0;
+    brush2.color_rgba_linear = [0.1, 0.85, 0.1, 1.0];
+
+    let stroke1: Vec<PenEvent> = (0..=8)
+        .map(|i| {
+            let phase = match i { 0 => PenPhase::Down, 8 => PenPhase::Up, _ => PenPhase::Move };
+            let x = 260.0 + (i as f32 / 8.0) * 2040.0;
+            let y = if i % 2 == 0 { 260.0 } else { 1020.0 };
+            pen((i + 1) as u64, (i as u64 + 1) * 10_000_000, phase, x, y)
+        })
+        .collect();
+    let stroke2: Vec<PenEvent> = vec![
+        pen(20, 110_000_000, PenPhase::Down, 900.0, 640.0),
+        pen(21, 120_000_000, PenPhase::Move, 1600.0, 640.0),
+        pen(22, 130_000_000, PenPhase::Up, 1600.0, 640.0),
+    ];
+
+    let (mut ref_in, mut ref_engine) = make_engine();
+    ref_engine.set_brush(brush1.clone()).unwrap();
+    settle(&mut ref_engine);
+    for &ev in &stroke1 {
+        ref_in.push(ev).unwrap();
+        while ref_engine.has_pending_input() {
+            ref_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            ref_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut ref_engine);
+    ref_engine.set_brush(brush2.clone()).unwrap();
+    for &ev in &stroke2 {
+        ref_in.push(ev).unwrap();
+        while ref_engine.has_pending_input() {
+            ref_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            ref_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut ref_engine);
+    let expected_both = canonical_pixels(ref_engine.backend_mut());
+
+    let (mut input, mut engine) = make_engine();
+    engine.set_brush(brush1.clone()).unwrap();
+    settle(&mut engine);
+    for &ev in &stroke1 {
+        input.push(ev).unwrap();
+        while engine.has_pending_input() {
+            engine.render_frame_at(ev.timestamp_ns).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(engine.backend().stamp.merge_pending());
+
+    engine.set_brush(brush2.clone()).unwrap();
+    for &ev in &stroke2 {
+        input.push(ev).unwrap();
+    }
+    engine.render_frame_at(130_000_000).unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    assert!(engine.has_pending_input());
+    assert!(!engine.backend().stamp.merge_pending());
+    assert!(engine.has_pending_document_edits());
+
+    settle(&mut engine);
+    let actual_both = canonical_pixels(engine.backend_mut());
+    assert_eq!(crate::test_support::max_error(&actual_both, &expected_both), 0.0);
+    engine.backend_mut().stamp.reclaim_completed();
+    for m in 0..StorageMode::COUNT {
+        if let Some(pool) = &engine.backend().stamp.pools[m] {
+            assert_eq!(pool.active_slots(), 0, "leaked slots in pool {m}");
+        }
+    }
+
+    use layer_ui::{CommandId, Platform, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiSession};
+    let make_session = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut s = UiSession::new(r, doc, [fit_view.width_px, fit_view.height_px], Platform::Gtk).unwrap();
+        s.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::Feedback,
+                value: PreferenceValue::Bool(false),
+            },
+        })
+        .unwrap();
+        s
+    };
+    let settle_session = |s: &mut UiSession<WgpuRasterizer>, clock: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            *clock += 16_000_000;
+            s.frame(*clock, *clock).unwrap();
+            s.renderer_mut().wait_idle().unwrap();
+            let eng = s.engine();
+            if eng.backend().artwork_frame.is_some()
+                && !s.holding_input()
+                && !eng.has_pending_input()
+                && !eng.has_pending_document_edits()
+                && !eng.raster_backing_pending()
+                && !eng.backend().has_pending_submission()
+                && !eng.backend().stamp.merge_pending()
+                && !s.defers(&UiAction::Invoke { command: CommandId::Undo })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    };
+    let send_doc_stroke = |s: &mut UiSession<WgpuRasterizer>, brush: &layer_core::BrushSnapshot, pts: &[(f32, f32)], clock: &mut u64, seq: &mut u64, step_each: bool| {
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: brush.diameter }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: brush.opacity }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: brush.color_rgba_linear }).unwrap();
+        let [a, b, c, d, x0, y0] = s.camera().document_to_surface();
+        let rev = s.camera().revision;
+        for (i, &(px, py)) in pts.iter().enumerate() {
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i + 1 == pts.len() {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            *seq += 1;
+            *clock += 10_000_000;
+            s.pen(PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *clock,
+                view_revision: rev,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: a * px + c * py + x0, y: b * px + d * py + y0 },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            });
+            if step_each {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while s.engine().has_pending_input() {
+                    s.frame(*clock, *clock).unwrap();
+                    s.renderer_mut().wait_idle().unwrap();
+                    assert!(Instant::now() < deadline);
+                }
+            }
+        }
+        if !step_each {
+            s.frame(*clock, *clock).unwrap();
+            s.renderer_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut brush0 = brush1.clone();
+    brush0.diameter = 180.0;
+    brush0.color_rgba_linear = [0.95, 0.85, 0.05, 1.0];
+    let mut brush_s2_half = brush2.clone();
+    brush_s2_half.opacity = 0.5;
+    brush_s2_half.color_rgba_linear = [0.05, 0.15, 0.95, 1.0];
+
+    let pts_s0 = [(2000.0f32, 950.0f32), (2180.0, 950.0)];
+    let pts_s1: Vec<(f32, f32)> = (0..=8)
+        .map(|i| (180.0 + (i as f32 / 8.0) * 1400.0, if i % 2 == 0 { 220.0 } else { 960.0 }))
+        .collect();
+    let pts_s2 = [(1980.0f32, 950.0f32), (2200.0, 950.0)];
+
+    let mut r_clock = 10_000_000u64;
+    let mut r_seq = 0u64;
+    let mut serial = make_session();
+    settle_session(&mut serial, &mut r_clock);
+    let serial_blank = canonical_pixels(serial.renderer_mut());
+    send_doc_stroke(&mut serial, &brush0, &pts_s0, &mut r_clock, &mut r_seq, true);
+    settle_session(&mut serial, &mut r_clock);
+    let serial_s0 = canonical_pixels(serial.renderer_mut());
+    let serial_s0_display = serial.renderer_mut().readback_srgb_rgba8().unwrap();
+    send_doc_stroke(&mut serial, &brush1, &pts_s1, &mut r_clock, &mut r_seq, true);
+    settle_session(&mut serial, &mut r_clock);
+    let serial_s1 = canonical_pixels(serial.renderer_mut());
+    let serial_s1_display = serial.renderer_mut().readback_srgb_rgba8().unwrap();
+    send_doc_stroke(&mut serial, &brush_s2_half, &pts_s2, &mut r_clock, &mut r_seq, true);
+    settle_session(&mut serial, &mut r_clock);
+    let serial_s2 = canonical_pixels(serial.renderer_mut());
+
+    let mut o_clock = 10_000_000u64;
+    let mut o_seq = 0u64;
+    let mut overlap = make_session();
+    settle_session(&mut overlap, &mut o_clock);
+    send_doc_stroke(&mut overlap, &brush0, &pts_s0, &mut o_clock, &mut o_seq, true);
+    settle_session(&mut overlap, &mut o_clock);
+    send_doc_stroke(&mut overlap, &brush1, &pts_s1, &mut o_clock, &mut o_seq, true);
+    assert!(overlap.renderer_mut().stamp.merge_pending());
+
+    overlap.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!(overlap.command(CommandId::Redo).enabled);
+    while overlap.renderer_mut().stamp.merge_pending() {
+        o_clock += 16_000_000;
+        overlap.frame(o_clock, o_clock).unwrap();
+        overlap.renderer_mut().wait_idle().unwrap();
+        assert_eq!(overlap.renderer_mut().readback_srgb_rgba8().unwrap(), serial_s0_display);
+    }
+
+    overlap.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    settle_session(&mut overlap, &mut o_clock);
+    assert_eq!(overlap.engine().undo_len(), 0);
+    assert_eq!(overlap.engine().redo_len(), 2);
+    assert_eq!(crate::test_support::max_error(&canonical_pixels(overlap.renderer_mut()), &serial_blank), 0.0);
+
+    let store_path = std::env::temp_dir().join(format!("capy-m3-dbl-undo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store_path);
+    let mut store = pollster::block_on(
+        layer_core::package::session_store::SessionStore::open_with_cache(
+            &store_path,
+            crate::test_support::tile_read_cache(),
+        ),
+    )
+    .unwrap();
+    let cap = overlap.engine().capture_session(1).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    pollster::block_on(store.make_durable(&cap.retained_tiles(), &cancel)).unwrap();
+    pollster::block_on(store.checkpoint(
+        &cap,
+        layer_core::package::session::SessionMetadata { value: Default::default(), profiles: Vec::new() },
+        &cancel,
+    ))
+    .unwrap();
+    let restored = pollster::block_on(store.load(Default::default(), &cancel))
+        .unwrap()
+        .unwrap()
+        .editor;
+    let (_r_in, r_consumer) = input_queue(256);
+    let r_backend = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r_engine = CanvasEngine::new(r_backend, restored.document().clone(), r_consumer, fit_view, view_xform).unwrap();
+    r_engine.restore_editor(restored).unwrap();
+    settle(&mut r_engine);
+    assert_eq!(crate::test_support::max_error(&canonical_pixels(r_engine.backend_mut()), &serial_blank), 0.0);
+    assert!(r_engine.redo().unwrap());
+    settle(&mut r_engine);
+    assert_eq!(crate::test_support::max_error(&canonical_pixels(r_engine.backend_mut()), &serial_s0), 0.0);
+    assert!(r_engine.redo().unwrap());
+    settle(&mut r_engine);
+    assert_eq!(crate::test_support::max_error(&canonical_pixels(r_engine.backend_mut()), &serial_s1), 0.0);
+    let _ = (serial_s1_display, serial_s2);
+
+    overlap.renderer_mut().stamp.reclaim_completed();
+    for m in 0..StorageMode::COUNT {
+        if let Some(pool) = &overlap.renderer_mut().stamp.pools[m] {
+            assert_eq!(pool.active_slots(), 0, "leaked slots after triple undo in pool {m}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&store_path);
+}
+
+#[test]
+fn m3_settle_pending_chains_native_capture_on_final_merge_chunk() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [2048u32, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let view = crate::test_support::view(extent);
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let owner = doc.scene().order()[0];
+    let tid = target(&doc);
+    doc.working.occurrence = Some(owner);
+    doc.working.target = Some(tid);
+    let (mut input, consumer) = input_queue(64);
+    let r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 320.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    engine.set_brush(brush).unwrap();
+    engine.render_frame().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+
+    for i in 0..=8usize {
+        let phase = match i { 0 => PenPhase::Down, 8 => PenPhase::Up, _ => PenPhase::Move };
+        input
+            .push(PenEvent {
+                device_id: 1,
+                sequence: (i + 1) as u64,
+                timestamp_ns: (i as u64 + 1) * 10_000_000,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point {
+                    x: 160.0 + (i as f32 / 8.0) * 1720.0,
+                    y: if i % 2 == 0 { 260.0 } else { 760.0 },
+                },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        while engine.has_pending_input() {
+            engine.render_frame_at((i as u64 + 1) * 10_000_000).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(engine.backend().stamp.merge_pending());
+
+    let mut chained_capture = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while engine.backend().stamp.merge_pending() {
+        assert!(Instant::now() < deadline);
+        engine.backend_mut().poll_pending(view).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        if !engine.backend().stamp.merge_pending() {
+            chained_capture = engine
+                .backend()
+                .settling
+                .as_ref()
+                .is_none_or(|pending| pending.capture.is_some());
+        }
+    }
+    assert!(chained_capture, "final stamp merge tick must chain native capture without an extra idle tick");
+}
+
+#[test]
+fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
+    let extent = [1024u32, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let tid_ref = target(&doc_ref);
+
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut r_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+    style.diameter = 512.0;
+
+    let red = [make_dab([280.0, 280.0], 140.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+    let blue = [make_dab([360.0, 280.0], 140.0, [0.1, 0.1, 0.9, 1.0], 1.0, 1.0)];
+
+    let zoom = 0.45f32;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let full_view = crate::test_support::view(extent);
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            view: fit_view,
+            dabs: &red,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert!(!r.stamp.active.as_ref().unwrap().committed_slots.is_empty());
+
+    let off_canvas_tiny = make_dab([2000.0, 2000.0], 64.0, [0.9, 0.1, 0.1, 1.0], 1.0 / 65536.0, 1.0);
+    let combined_dabs = [off_canvas_tiny, blue[0]];
+    let combined_batches = [
+        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent),
+        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 1, 1, style.clone(), extent),
+    ];
+    let combined_packet = FramePacket {
+        view: fit_view,
+        dabs: &combined_dabs,
+        dab_batches: &combined_batches,
+        ..packet(doc.scene(), extent)
+    };
+    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, false);
+    assert!(reqs.modes[StorageMode::ColorSdr.index()]);
+    assert!(!reqs.modes[StorageMode::ColorF32.index()]);
+    assert!(reqs.promote);
+
+    submit_ready(&mut r, combined_packet).unwrap();
+    assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::ColorSdr);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            view: fit_view,
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+
+    submit_ready(
+        &mut r_ref,
+        FramePacket {
+            view: full_view,
+            dabs: &red,
+            dab_batches: &[make_batch(tid_ref, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc_ref.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r_ref,
+        FramePacket {
+            view: full_view,
+            dabs: &blue,
+            dab_batches: &[make_batch(tid_ref, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc_ref.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_settled(
+        &mut r_ref,
+        FramePacket {
+            view: full_view,
+            dabs: &[],
+            dab_batches: &[make_batch(tid_ref, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc_ref.scene(), extent)
+        },
+    );
+    assert_eq!(crate::test_support::max_error(&canonical_pixels(&mut r), &canonical_pixels(&mut r_ref)), 0.0);
+}
+
+#[test]
+fn serialized_undo_undo_redo_layer_switch_and_clipped_s2_match_serial() {
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+    use layer_ui::{CommandId, Platform, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiSession};
+
+    let extent = [2560u32, 1280];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let zoom = 0.45f32;
+    let vp = [
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ];
+
+    let make_session = || {
+        use layer_core::authored::{Occurrence, OccurrenceContent, PaintSource, RecordChange};
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let paint2 = doc
+            .artwork
+            .paint
+            .insert(
+                layer_core::PortableId::random(),
+                PaintSource {
+                    color_mode: LayerColorMode::FullColor,
+                    domain: extent,
+                    raster: Default::default(),
+                    base: None,
+                    operations: Arc::default(),
+                },
+            )
+            .unwrap();
+        let owner2 = doc
+            .artwork
+            .occurrences
+            .insert(
+                layer_core::PortableId::random(),
+                Occurrence::new(OccurrenceContent::Paint(paint2), "Layer 2"),
+            )
+            .unwrap();
+        let stack = doc.composition().result;
+        doc.artwork.stacks.get_mut(stack).unwrap().entries.insert(0, owner2);
+        let edit = layer_core::Edit::Stack(RecordChange {
+            handle: stack,
+            id: doc.artwork.stacks.id(stack).unwrap(),
+            value: doc.artwork.stacks.get(stack).cloned(),
+        });
+        doc.apply(edit).unwrap();
+        let owner1 = doc.scene().order()[1];
+        doc.working.occurrence = Some(owner1);
+        doc.working.target = doc.scene().source_target(owner1);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut s = Box::new(UiSession::new(r, doc, vp, Platform::Gtk).unwrap());
+        s.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::Feedback,
+                value: PreferenceValue::Bool(false),
+            },
+        })
+        .unwrap();
+        (s, owner1, owner2)
+    };
+    let settle_session = |s: &mut UiSession<WgpuRasterizer>, clock: &mut u64| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            *clock += 16_000_000;
+            s.frame(*clock, *clock).unwrap();
+            s.renderer_mut().wait_idle().unwrap();
+            let eng = s.engine();
+            if eng.backend().artwork_frame.is_some()
+                && !s.holding_input()
+                && !eng.has_pending_input()
+                && !eng.has_pending_document_edits()
+                && !eng.raster_backing_pending()
+                && !eng.backend().has_pending_submission()
+                && !eng.backend().stamp.merge_pending()
+                && !s.defers(&UiAction::Invoke { command: CommandId::Undo })
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    };
+    let send_stroke = |s: &mut UiSession<WgpuRasterizer>, brush: &layer_core::BrushSnapshot, pts: &[(f32, f32)], clock: &mut u64, seq: &mut u64, step_each: bool| {
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        s.dispatch(UiAction::SetBrushSize { value: brush.diameter }).unwrap();
+        s.dispatch(UiAction::SetBrushOpacity { value: brush.opacity }).unwrap();
+        s.dispatch(UiAction::SetColor { rgba: brush.color_rgba_linear }).unwrap();
+        let [a, b, c, d, x0, y0] = s.camera().document_to_surface();
+        let rev = s.camera().revision;
+        for (i, &(px, py)) in pts.iter().enumerate() {
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i + 1 == pts.len() {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            *seq += 1;
+            *clock += 10_000_000;
+            s.pen(PenEvent {
+                device_id: 1,
+                sequence: *seq,
+                timestamp_ns: *clock,
+                view_revision: rev,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: a * px + c * py + x0, y: b * px + d * py + y0 },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            });
+            if step_each {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while s.engine().has_pending_input() {
+                    s.frame(*clock, *clock).unwrap();
+                    s.renderer_mut().wait_idle().unwrap();
+                    assert!(Instant::now() < deadline);
+                }
+            }
+        }
+        if !step_each {
+            s.frame(*clock, *clock).unwrap();
+            s.renderer_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut brush1 = default_brush(DefaultBrushPreset::Paintbrush);
+    brush1.diameter = 512.0;
+    brush1.stabilization.strength = 0.0;
+    brush1.taper.mode = layer_core::TaperMode::Off;
+    brush1.color_rgba_linear = [0.85, 0.1, 0.1, 1.0];
+    let mut brush2 = brush1.clone();
+    brush2.diameter = 256.0;
+    brush2.color_rgba_linear = [0.1, 0.85, 0.1, 1.0];
+    let mut brush3 = brush2.clone();
+    brush3.color_rgba_linear = [0.1, 0.1, 0.85, 1.0];
+
+    let pts1: Vec<(f32, f32)> = (0..=8)
+        .map(|i| (260.0 + (i as f32 / 8.0) * 2040.0, if i % 2 == 0 { 260.0 } else { 1020.0 }))
+        .collect();
+    let pts2 = [(900.0f32, 640.0f32), (1600.0, 640.0)];
+    let pts3 = [(500.0f32, 500.0f32), (800.0, 500.0)];
+    let pts_off_canvas = [(-600.0f32, -600.0f32), (-520.0, -520.0)];
+
+    let mut r_clock = 10_000_000u64;
+    let mut r_seq = 0u64;
+    let (mut ref_s, _, ref_l2) = make_session();
+    settle_session(&mut ref_s, &mut r_clock);
+    send_stroke(&mut ref_s, &brush1, &pts1, &mut r_clock, &mut r_seq, true);
+    settle_session(&mut ref_s, &mut r_clock);
+    let expected_s1 = canonical_pixels(ref_s.renderer_mut());
+    let expected_s1_display = ref_s.renderer_mut().readback_srgb_rgba8().unwrap();
+
+    {
+        let mut a_clock = 10_000_000u64;
+        let mut a_seq = 0u64;
+        let (mut a_s, _, _) = make_session();
+        settle_session(&mut a_s, &mut a_clock);
+        send_stroke(&mut a_s, &brush1, &pts1, &mut a_clock, &mut a_seq, true);
+        assert!(a_s.renderer_mut().stamp.merge_pending());
+
+        a_s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        assert!(a_s.command(CommandId::Redo).enabled);
+        a_s.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+        a_clock += 16_000_000;
+        a_s.frame(a_clock, a_clock).unwrap();
+        a_s.renderer_mut().wait_idle().unwrap();
+        assert_eq!(a_s.renderer_mut().readback_srgb_rgba8().unwrap(), expected_s1_display);
+
+        settle_session(&mut a_s, &mut a_clock);
+        assert_eq!(a_s.engine().undo_len(), 1);
+        assert_eq!(a_s.engine().redo_len(), 0);
+        assert_eq!(crate::test_support::max_error(&canonical_pixels(a_s.renderer_mut()), &expected_s1), 0.0);
+        let _ = pts2;
+    }
+
+    ref_s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    ref_s.dispatch(UiAction::SelectLayer { id: layer_ui::occurrence_token(ref_l2) }).unwrap();
+    send_stroke(&mut ref_s, &brush3, &pts3, &mut r_clock, &mut r_seq, true);
+    settle_session(&mut ref_s, &mut r_clock);
+    let expected_layer_switch = canonical_pixels(ref_s.renderer_mut());
+    let expected_ls_undo = ref_s.engine().undo_len();
+    let expected_ls_redo = ref_s.engine().redo_len();
+    drop(ref_s);
+
+    {
+        let mut b_clock = 10_000_000u64;
+        let mut b_seq = 0u64;
+        let (mut b_s, _, b_l2) = make_session();
+        settle_session(&mut b_s, &mut b_clock);
+        send_stroke(&mut b_s, &brush1, &pts1, &mut b_clock, &mut b_seq, true);
+        assert!(b_s.renderer_mut().stamp.merge_pending());
+        b_s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        b_s.dispatch(UiAction::SelectLayer { id: layer_ui::occurrence_token(b_l2) }).unwrap();
+        send_stroke(&mut b_s, &brush3, &pts3, &mut b_clock, &mut b_seq, false);
+        assert!(b_s.holding_input());
+        assert!(!b_s.recovery_document().busy);
+        assert!(b_s.capture_session().is_ok());
+        settle_session(&mut b_s, &mut b_clock);
+        assert_eq!(b_s.engine().undo_len(), expected_ls_undo);
+        assert_eq!(b_s.engine().redo_len(), expected_ls_redo);
+        assert_eq!(b_s.engine().document().working.occurrence, Some(b_l2));
+        assert_eq!(crate::test_support::max_error(&canonical_pixels(b_s.renderer_mut()), &expected_layer_switch), 0.0);
+    }
+
+    {
+        let mut c_clock = 10_000_000u64;
+        let mut c_seq = 0u64;
+        let (mut c_s, _, _) = make_session();
+        settle_session(&mut c_s, &mut c_clock);
+        send_stroke(&mut c_s, &brush1, &pts1, &mut c_clock, &mut c_seq, true);
+        assert!(c_s.renderer_mut().stamp.merge_pending());
+        send_stroke(&mut c_s, &brush2, &pts_off_canvas, &mut c_clock, &mut c_seq, false);
+        settle_session(&mut c_s, &mut c_clock);
+        assert_eq!(c_s.engine().undo_len(), 2);
+        assert_eq!(crate::test_support::max_error(&canonical_pixels(c_s.renderer_mut()), &expected_s1), 0.0);
+        c_s.renderer_mut().stamp.reclaim_completed();
+        for m in 0..StorageMode::COUNT {
+            if let Some(pool) = &c_s.renderer_mut().stamp.pools[m] {
+                assert_eq!(pool.active_slots(), 0, "leaked slots after off-canvas S2 in pool {m}");
+            }
+        }
+    }
+}
+
+#[test]
+fn m3_blocker7_continuous_painting_checkpoints_succeed_and_restore_last_settled_state() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [2560u32, 1280];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let zoom = 0.45f32;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+    };
+
+    let make_engine = || {
+        let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let owner = doc.scene().order()[0];
+        let tid = target(&doc);
+        doc.working.occurrence = Some(owner);
+        doc.working.target = Some(tid);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine)
+    };
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_input()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x: x * zoom, y: y * zoom },
+        pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let make_stroke = |base_seq: u64, base_ts: u64, y_off: f32| -> Vec<PenEvent> {
+        (0..=8)
+            .map(|i| {
+                let phase = match i { 0 => PenPhase::Down, 8 => PenPhase::Up, _ => PenPhase::Move };
+                let x = 260.0 + (i as f32 / 8.0) * 2040.0;
+                let y = if i % 2 == 0 { 260.0 + y_off } else { 980.0 - y_off };
+                pen(base_seq + i, base_ts + i * 10_000_000, phase, x, y)
+            })
+            .collect()
+    };
+
+    let mut base_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    base_brush.diameter = 512.0;
+    base_brush.stabilization.strength = 0.0;
+    base_brush.taper.mode = layer_core::TaperMode::Off;
+    let colors = [
+        [0.85, 0.1, 0.1, 1.0],
+        [0.1, 0.85, 0.1, 1.0],
+        [0.1, 0.2, 0.9, 1.0],
+        [0.85, 0.7, 0.1, 1.0],
+    ];
+    let strokes: Vec<(layer_core::BrushSnapshot, Vec<PenEvent>)> = colors
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rgba)| {
+            let mut b = base_brush.clone();
+            b.color_rgba_linear = rgba;
+            (
+                b,
+                make_stroke((idx as u64) * 20 + 1, (idx as u64 + 1) * 100_000_000, idx as f32 * 40.0),
+            )
+        })
+        .collect();
+
+    let (mut ref_in, mut ref_engine) = make_engine();
+    settle(&mut ref_engine);
+    let mut expected_snapshots = vec![canonical_pixels(ref_engine.backend_mut())];
+    for (brush, events) in &strokes {
+        ref_engine.set_brush(brush.clone()).unwrap();
+        for &ev in events {
+            ref_in.push(ev).unwrap();
+            while ref_engine.has_pending_input() {
+                ref_engine.render_frame_at(ev.timestamp_ns).unwrap();
+                ref_engine.backend_mut().wait_idle().unwrap();
+            }
+        }
+        settle(&mut ref_engine);
+        expected_snapshots.push(canonical_pixels(ref_engine.backend_mut()));
+    }
+
+    let store_path = std::env::temp_dir().join(format!("capy-m3-blocker7-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&store_path);
+    let mut store = pollster::block_on(
+        layer_core::package::session_store::SessionStore::open_with_cache(
+            &store_path,
+            crate::test_support::tile_read_cache(),
+        ),
+    )
+    .unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    let verify_restore = |store: &mut layer_core::package::session_store::SessionStore, expected: &[[f32; 4]]| {
+        let restored = pollster::block_on(store.load(Default::default(), &cancel))
+            .unwrap()
+            .unwrap()
+            .editor;
+        let (_r_in, r_consumer) = input_queue(256);
+        let r_backend = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut r_engine = CanvasEngine::new(r_backend, restored.document().clone(), r_consumer, fit_view, view_xform).unwrap();
+        r_engine.restore_editor(restored).unwrap();
+        assert!(!r_engine.raster_edit_pending());
+        settle(&mut r_engine);
+        assert_eq!(crate::test_support::max_error(&canonical_pixels(r_engine.backend_mut()), expected), 0.0);
+    };
+
+    let (mut live_in, mut live_engine) = make_engine();
+    settle(&mut live_engine);
+    let (mut last_rev, mut last_ckpt) = (live_engine.document().revision, live_engine.checkpoint());
+
+    live_engine.set_brush(strokes[0].0.clone()).unwrap();
+    for &ev in &strokes[0].1 {
+        live_in.push(ev).unwrap();
+        while live_engine.has_pending_input() {
+            live_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            live_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(live_engine.backend().stamp.merge_pending());
+
+    for next_idx in 1..strokes.len() {
+        live_engine.set_brush(strokes[next_idx].0.clone()).unwrap();
+        for &ev in &strokes[next_idx].1 {
+            live_in.push(ev).unwrap();
+        }
+        let ts = strokes[next_idx].1.last().unwrap().timestamp_ns;
+        live_engine.render_frame_at(ts).unwrap();
+        live_engine.backend_mut().wait_idle().unwrap();
+        assert!(!live_engine.backend().stamp.merge_pending());
+        assert!(live_engine.has_pending_input());
+        assert!(live_engine.raster_edit_pending());
+        assert!(live_engine.capture_artwork(next_idx as u64).is_err());
+        assert!(!live_engine.session_capture_pending());
+
+        let (rev, ckpt) = (live_engine.document().revision, live_engine.checkpoint());
+        assert_eq!(rev, last_rev);
+        assert_eq!(ckpt, last_ckpt);
+
+        let cap = live_engine.capture_session(next_idx as u64).unwrap();
+        pollster::block_on(store.make_durable(&cap.retained_tiles(), &cancel)).unwrap();
+        pollster::block_on(store.checkpoint(
+            &cap,
+            layer_core::package::session::SessionMetadata { value: Default::default(), profiles: Vec::new() },
+            &cancel,
+        ))
+        .unwrap();
+        verify_restore(&mut store, &expected_snapshots[next_idx - 1]);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while live_engine.has_pending_input() {
+            assert!(Instant::now() < deadline);
+            live_engine.render_frame().unwrap();
+            live_engine.backend_mut().wait_idle().unwrap();
+        }
+        let (next_rev, next_ckpt) = (live_engine.document().revision, live_engine.checkpoint());
+        assert!(next_rev > last_rev && next_ckpt > last_ckpt);
+        last_rev = next_rev;
+        last_ckpt = next_ckpt;
+    }
+
+    assert!(live_engine.backend().stamp.merge_pending());
+    let cap_mid = live_engine.capture_session(10).unwrap();
+    pollster::block_on(store.make_durable(&cap_mid.retained_tiles(), &cancel)).unwrap();
+    pollster::block_on(store.checkpoint(
+        &cap_mid,
+        layer_core::package::session::SessionMetadata { value: Default::default(), profiles: Vec::new() },
+        &cancel,
+    ))
+    .unwrap();
+    verify_restore(&mut store, &expected_snapshots[strokes.len() - 1]);
+
+    settle(&mut live_engine);
+    let cap_final = live_engine.capture_session(11).unwrap();
+    pollster::block_on(store.make_durable(&cap_final.retained_tiles(), &cancel)).unwrap();
+    pollster::block_on(store.checkpoint(
+        &cap_final,
+        layer_core::package::session::SessionMetadata { value: Default::default(), profiles: Vec::new() },
+        &cancel,
+    ))
+    .unwrap();
+    verify_restore(&mut store, &expected_snapshots[strokes.len()]);
+
+    let _ = std::fs::remove_dir_all(&store_path);
+}
+
+#[test]
+fn device_loss_cancels_merging_and_pending_publications_and_reclaims_all_slots() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [2560u32, 1280];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let zoom = 0.45f32;
+    let mut fit_view = crate::test_support::view([
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ]);
+    fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+    };
+
+    let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let owner = doc.scene().order()[0];
+    let tid = target(&doc);
+    doc.working.occurrence = Some(owner);
+    doc.working.target = Some(tid);
+    let (mut input, consumer) = input_queue(256);
+    let r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, fit_view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 512.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    engine.set_brush(brush).unwrap();
+    engine.render_frame().unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+
+    for i in 0..=8usize {
+        let phase = match i { 0 => PenPhase::Down, 8 => PenPhase::Up, _ => PenPhase::Move };
+        let x = 260.0 + (i as f32 / 8.0) * 2040.0;
+        let y = if i % 2 == 0 { 260.0 } else { 1020.0 };
+        input
+            .push(PenEvent {
+                device_id: 1,
+                sequence: (i + 1) as u64,
+                timestamp_ns: (i as u64 + 1) * 10_000_000,
+                view_revision: 0,
+                phase,
+                tool: ToolKind::Pen,
+                surface_position: Point { x: x * zoom, y: y * zoom },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        while engine.has_pending_input() {
+            engine.render_frame_at((i as u64 + 1) * 10_000_000).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(engine.backend().stamp.merge_pending());
+    let cp_before = engine.checkpoint();
+
+    engine.backend().device.loss().report("Canvas GPU stopped (Unknown): blocker10".into());
+    engine.backend_mut().poll_pending(fit_view).unwrap();
+    assert!(engine.backend().device_lost);
+    assert!(engine.poll_stamp_publication().unwrap());
+    assert_eq!(engine.checkpoint(), cp_before);
+    assert_eq!(engine.undo_len(), 0);
+    assert_eq!(engine.redo_len(), 0);
+    assert_eq!(engine.take_stamp_failures().len(), 1);
+    for m in 0..StorageMode::COUNT {
+        if let Some(pool) = &engine.backend().stamp.pools[m] {
+            assert_eq!(pool.active_slots(), 0, "device loss left active slots in pool {m}");
+        }
+        if let Some(pool) = &engine.backend().stamp.preview_pools[m] {
+            assert_eq!(pool.active_slots(), 0, "device loss left preview slots in pool {m}");
+        }
+    }
+}
+
+#[test]
+fn m3_recheck_a_shared_tip_local_matches_rim_across_scalar_and_color_kernels() {
+    let extent = [256u32, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let full_view = crate::test_support::view(extent);
+    let dab = make_dab([101.5, 100.5], 50.0, [0.8, 0.3, 0.2, 1.0], 1.0, 1.0);
+    let second_color = make_dab([12.0, 12.0], 8.0, [0.1, 0.7, 0.4, 1.0], 1.0, 1.0);
+
+    let run = |blend_mode: BrushBlendMode, dabs: &[Dab]| -> [f32; 4] {
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, blend_mode);
+        style.rendering.anti_aliasing = false;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                view: full_view,
+                dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        pixel_at(&canonical_pixels(&mut r), extent[0], 151, 100)
+    };
+
+    let px_scalar = run(BrushBlendMode::Normal, &[dab]);
+    let px_color_fast = run(BrushBlendMode::Normal, &[dab, second_color]);
+    let px_color_general = run(BrushBlendMode::Add, &[dab]);
+    assert_eq!(px_scalar[3], 0.0);
+    assert_eq!(px_color_fast[3], 0.0);
+    assert_eq!(px_color_general[3], 0.0);
+}
+
+#[test]
+fn addendum4_zero_copy_display_preview_combines_with_native_and_preserves_settled_names() {
+    let extent = [2048u32, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let full_view = crate::test_support::view(extent);
+
+    for (zoom, expected_shift) in [(0.45f32, 1u32), (0.20f32, 2u32)] {
+        let surf_w = (extent[0] as f32 * zoom).round() as u32;
+        let surf_h = (extent[1] as f32 * zoom).round() as u32;
+        let mut fit_view = crate::test_support::view([surf_w, surf_h]);
+        fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+
+        for (rule, with_base) in [
+            (BrushAccumulation::Max, false),
+            (BrushAccumulation::Max, true),
+            (BrushAccumulation::Flow, false),
+            (BrushAccumulation::Flow, true),
+        ] {
+            let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let tid = target(&doc);
+            let tid_ref = target(&doc_ref);
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let mut r_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+
+            let mut style = stamp_style(rule, 0.85, BlendSpace::Perceptual, BrushBlendMode::Normal);
+            style.diameter = 512.0;
+
+            if with_base {
+                let base_dab = [make_dab([1024.0, 512.0], 900.0, [0.2, 0.55, 0.25, 1.0], 0.8, 0.8)];
+                let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+                submit_settled(
+                    &mut r,
+                    FramePacket {
+                        view: fit_view,
+                        dabs: &base_dab,
+                        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, base_style.clone(), extent)],
+                        ..packet(doc.scene(), extent)
+                    },
+                );
+                submit_settled(
+                    &mut r_ref,
+                    FramePacket {
+                        view: full_view,
+                        dabs: &base_dab,
+                        dab_batches: &[make_batch(tid_ref, 1, DabBatchKind::Persistent, true, true, 0, 1, base_style, extent)],
+                        ..packet(doc_ref.scene(), extent)
+                    },
+                );
+            }
+
+            let committed = [make_dab([380.0, 380.0], 180.0, [0.9, 0.15, 0.15, 1.0], 0.7, 0.7)];
+            let preview_dabs = [
+                make_dab([520.0, 380.0], 180.0, [0.9, 0.15, 0.15, 1.0], 0.7, 0.7),
+                make_dab([1500.0, 700.0], 180.0, [0.9, 0.15, 0.15, 1.0], 0.7, 0.7),
+            ];
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view: fit_view,
+                    dabs: &committed,
+                    dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            assert_eq!(r.stamp.active_display_preview_shift(), 0);
+            let before_preview = r.readback_srgb_rgba8().unwrap();
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view: fit_view,
+                    dabs: &preview_dabs,
+                    dab_batches: &[make_batch(tid, 2, DabBatchKind::Preview, false, false, 0, 2, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            assert_eq!(r.stamp.active_display_preview_shift(), expected_shift);
+            {
+                let active = r.stamp.active.as_ref().unwrap();
+                assert!(active.preview_slots.is_empty());
+                assert!(!active.display_preview_slots.is_empty());
+            }
+            let with_preview = r.readback_srgb_rgba8().unwrap();
+            let px_overlap = rgba8_at(&with_preview, extent[0], 520, 380);
+            let px_only = rgba8_at(&with_preview, extent[0], 1500, 700);
+            assert!(px_overlap[0] > 120 && px_overlap[3] > 100, "missing overlap preview: {px_overlap:?}");
+            assert!(px_only[0] > 120 && px_only[3] > 100, "missing preview-only page: {px_only:?}");
+
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view: fit_view,
+                    dabs: &[],
+                    dab_batches: &[],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            assert_eq!(r.stamp.active_display_preview_shift(), 0);
+            assert!(r.stamp.active.as_ref().unwrap().display_preview_slots.is_empty());
+            let after_clear = r.readback_srgb_rgba8().unwrap();
+            assert_eq!(after_clear, before_preview);
+
+            let pre_merge_names = r.stamp.active.as_ref().unwrap().committed_page_names.clone();
+            assert!(!pre_merge_names.is_empty());
+
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    view: fit_view,
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            submit_settled(
+                &mut r_ref,
+                FramePacket {
+                    view: full_view,
+                    dabs: &committed,
+                    dab_batches: &[make_batch(tid_ref, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                    ..packet(doc_ref.scene(), extent)
+                },
+            );
+            assert_eq!(crate::test_support::max_error(&canonical_pixels(&mut r), &canonical_pixels(&mut r_ref)), 0.0);
+
+            let layer = r.paint_layers.iter().find(|l| l.id == tid).unwrap();
+            for (&coord, &expected_name) in &pre_merge_names {
+                let page = layer.pages.iter().find(|p| p.coordinate == coord).unwrap();
+                let actual = if page.active_secondary {
+                    page.secondary.as_ref().unwrap().name()
+                } else {
+                    page.primary.name()
+                };
+                assert_eq!(actual, Some(expected_name.stamp()));
+            }
+            r.stamp.reclaim_completed();
+            for m in 0..StorageMode::COUNT {
+                if let Some(pool) = &r.stamp.pools[m] {
+                    assert_eq!(pool.active_slots(), 0, "leaked slots in pool {m}");
+                }
+            }
+        }
+
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let doc_ref = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+        let tid_ref = target(&doc_ref);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut r_ref = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Perceptual, BrushBlendMode::Normal);
+        style.diameter = 512.0;
+
+        let committed_rgb = [
+            make_dab([400.0, 400.0], 180.0, [0.95, 0.1, 0.1, 1.0], 0.9, 1.0),
+            make_dab([400.0, 760.0], 180.0, [0.1, 0.9, 0.1, 1.0], 0.9, 1.0),
+        ];
+        let preview_blue = [make_dab([400.0, 400.0], 180.0, [0.1, 0.15, 0.95, 1.0], 0.9, 1.0)];
+
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &committed_rgb,
+                dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, false, 0, 2, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::ColorSdr);
+
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &preview_blue,
+                dab_batches: &[make_batch(tid, 3, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        assert_eq!(r.stamp.active_display_preview_shift(), expected_shift);
+        assert!(r.stamp.active.as_ref().unwrap().preview_slots.is_empty());
+        assert!(!r.stamp.active.as_ref().unwrap().display_preview_slots.is_empty());
+
+        let live = r.readback_srgb_rgba8().unwrap();
+        let center_px = rgba8_at(&live, extent[0], 400, 400);
+        assert!(
+            center_px[2] > center_px[0].saturating_add(40) && center_px[3] > 200,
+            "ColorSdr display preview must composite preview OVER committed: {center_px:?}"
+        );
+
+        submit_settled(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, false, true, 0, 0, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        submit_settled(
+            &mut r_ref,
+            FramePacket {
+                view: full_view,
+                dabs: &committed_rgb,
+                dab_batches: &[make_batch(tid_ref, 3, DabBatchKind::Persistent, true, true, 0, 2, style, extent)],
+                ..packet(doc_ref.scene(), extent)
+            },
+        );
+        assert_eq!(crate::test_support::max_error(&canonical_pixels(&mut r), &canonical_pixels(&mut r_ref)), 0.0);
+    }
+}
+
+#[test]
+fn addendum5_prediction_never_mutates_committed_grain_binding() {
+        let extent = [256, 256];
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let grain_id = AssetId::from("test:addendum5-per-stroke-grain");
+        let white = vec![255u8; 32 * 32];
+        let black = vec![0u8; 32 * 32];
+        r.prepare_asset(
+            &grain_id,
+            HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &white },
+        )
+        .unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.grain = Some(BrushGrain {
+            depth: 1.0,
+            texture: Some(grain_id.clone()),
+            scale: 1.0,
+            rotation_radians: 0.0,
+            placement: GrainPlacement::PerStroke,
+            invert: false,
+            ..Default::default()
+        });
+        let committed = [make_dab([80.0, 80.0], 24.0, [0.9, 0.2, 0.2, 1.0], 1.0, 1.0)];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &committed,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        complete(&r);
+        assert_eq!(r.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+
+        r.prepare_asset(
+            &grain_id,
+            HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &black },
+        )
+        .unwrap();
+        let predicted = [make_dab([160.0, 80.0], 24.0, [0.9, 0.2, 0.2, 1.0], 1.0, 1.0)];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                dabs: &predicted,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        complete(&r);
+
+        submit_settled(
+            &mut r,
+            FramePacket {
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let settled = canonical_pixels(&mut r);
+        let center = pixel_at(&settled, extent[0], 80, 80);
+        assert!(center[3] > 0.99 && center[0] > 0.85, "committed dab must keep white grain: {center:?}");
+        r.stamp.reclaim_completed();
+        for m in 0..StorageMode::COUNT {
+            if let Some(pool) = &r.stamp.pools[m] {
+                assert_eq!(pool.active_slots(), 0, "leaked slots in pool {m}");
+            }
+        }
+    }
+
+    #[test]
+    fn prediction_uses_independent_pool_and_two_inflight_frames_keep_last_real_slot() {
+        let extent = [1024, 1024];
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let zoom = 0.45f32;
+        let mut fit_view = crate::test_support::view([
+            (extent[0] as f32 * zoom).round() as u32,
+            (extent[1] as f32 * zoom).round() as u32,
+        ]);
+        fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let full_view = crate::test_support::view(extent);
+
+        for view in [fit_view, full_view] {
+            let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let tid = target(&doc);
+            let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            style.diameter = 512.0;
+
+            let first = [make_dab([200.0, 200.0], 20.0, [0.85, 0.15, 0.15, 1.0], 0.5, 1.0)];
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &first,
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            complete(&r);
+            let occupied = r.stamp.active.as_ref().unwrap().committed_slots.len() as u32;
+            assert!(occupied > 0);
+            r.stamp.pools[StorageMode::Scalar.index()]
+                .as_mut()
+                .unwrap()
+                .set_max_slots(occupied + 1);
+
+            let frame_a_dabs = [
+                make_dab([200.0, 200.0], 20.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0),
+                make_dab([820.0, 820.0], 140.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0),
+            ];
+            let frame_a_batches = [
+                make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent),
+                make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, style.clone(), extent),
+            ];
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &frame_a_dabs,
+                    dab_batches: &frame_a_batches,
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().active_slots(),
+                occupied,
+            );
+
+            let frame_b_dabs = [make_dab([672.0, 224.0], 20.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0)];
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &frame_b_dabs,
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            complete(&r);
+            assert!(r.take_refused_stroke().is_none());
+
+            r.stamp.preview_pools[StorageMode::Scalar.index()]
+                .as_mut()
+                .unwrap()
+                .set_max_slots(0);
+            let frame_c_dabs = [
+                make_dab([200.0, 200.0], 20.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0),
+                make_dab([820.0, 820.0], 140.0, [0.85, 0.15, 0.15, 1.0], 1.0, 1.0),
+            ];
+            submit_ready(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &frame_c_dabs,
+                    dab_batches: &[
+                        make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent),
+                        make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, style.clone(), extent),
+                    ],
+                    ..packet(doc.scene(), extent)
+                },
+            )
+            .unwrap();
+            complete(&r);
+            assert!(r.take_refused_stroke().is_none());
+            assert!(r.stamp.active.as_ref().unwrap().display_preview_slots.is_empty());
+            assert!(r.stamp.active.as_ref().unwrap().preview_slots.is_empty());
+
+            submit_settled(
+                &mut r,
+                FramePacket {
+                    view,
+                    dabs: &[],
+                    dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                    ..packet(doc.scene(), extent)
+                },
+            );
+            let settled = canonical_pixels(&mut r);
+            assert!(pixel_at(&settled, extent[0], 200, 200)[3] > 0.99);
+            assert!(pixel_at(&settled, extent[0], 672, 224)[3] > 0.99);
+            assert_eq!(pixel_at(&settled, extent[0], 820, 820)[3], 0.0);
+            r.stamp.reclaim_completed();
+            for m in 0..StorageMode::COUNT {
+                if let Some(pool) = &r.stamp.pools[m] {
+                    assert_eq!(pool.active_slots(), 0, "leaked real slots in pool {m}");
+                }
+                if let Some(pool) = &r.stamp.preview_pools[m] {
+                    assert_eq!(pool.active_slots(), 0, "leaked preview slots in pool {m}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prediction_isolation_rejects_promotion_and_mismatched_selection_and_protects_selection_buffer() {
+        let extent = [1024, 1024];
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let zoom = 0.45f32;
+        let mut fit_view = crate::test_support::view([
+            (extent[0] as f32 * zoom).round() as u32,
+            (extent[1] as f32 * zoom).round() as u32,
+        ]);
+        fit_view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let selection_a = Arc::new(
+            Selection::polygon(vec![
+                Point { x: 64.0, y: 64.0 },
+                Point { x: 960.0, y: 64.0 },
+                Point { x: 960.0, y: 500.0 },
+                Point { x: 64.0, y: 500.0 },
+            ])
+            .unwrap(),
+        );
+        let selection_b = Arc::new(
+            Selection::polygon(vec![
+                Point { x: 64.0, y: 520.0 },
+                Point { x: 960.0, y: 520.0 },
+                Point { x: 960.0, y: 960.0 },
+                Point { x: 64.0, y: 960.0 },
+            ])
+            .unwrap(),
+        );
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.diameter = 512.0;
+        style.selection = Some(selection_a.clone());
+
+        let dabs = [
+            make_dab([200.0, 260.0], 140.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+            make_dab([760.0, 260.0], 140.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+        ];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &dabs,
+                dab_batches: &[
+                    make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent),
+                    make_batch(tid, 1, DabBatchKind::Preview, false, false, 1, 1, style.clone(), extent),
+                ],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        complete(&r);
+        assert_eq!(r.stamp.active_display_preview_shift(), 0);
+        assert!(r.stamp.active.as_ref().unwrap().display_preview_slots.is_empty());
+        let live = r.readback_srgb_rgba8().unwrap();
+        let tip_px = rgba8_at(&live, extent[0], 760, 260);
+        assert!(tip_px[0] > 180 && tip_px[3] > 200);
+        assert_eq!(rgba8_at(&live, extent[0], 760, 620)[3], 0);
+
+        let before_sel_buf = r.selection_clip.buffer.clone().unwrap();
+        let mut bad_sel_style = style.clone();
+        bad_sel_style.selection = Some(selection_b.clone());
+        let bad_preview_dabs = [make_dab([760.0, 720.0], 120.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+        submit_ready(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &bad_preview_dabs,
+                dab_batches: &[
+                    make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, bad_sel_style.clone(), extent),
+                    make_batch(tid, 99, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent),
+                ],
+                ..packet(doc.scene(), extent)
+            },
+        )
+        .unwrap();
+        complete(&r);
+        assert_eq!(r.selection_clip.buffer.as_ref().unwrap(), &before_sel_buf);
+        assert!(r.stamp.active.as_ref().unwrap().preview_slots.is_empty());
+
+        let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
+        r.selection_clip.prepare(&r.device, &mut encoder, extent, &selection_b).unwrap();
+        drop(encoder);
+        assert_ne!(r.selection_clip.buffer.as_ref().unwrap(), &before_sel_buf);
+
+        submit_settled(
+            &mut r,
+            FramePacket {
+                view: fit_view,
+                dabs: &[],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let settled = canonical_pixels(&mut r);
+        assert!(pixel_at(&settled, extent[0], 200, 260)[3] > 0.9);
+        assert_eq!(pixel_at(&settled, extent[0], 200, 720)[3], 0.0);
+
+        let doc2 = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid2 = target(&doc2);
+        let mut r2 = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut style2 = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style2.diameter = 512.0;
+        let dabs2 = [
+            make_dab([180.0, 200.0], 120.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+            make_dab([480.0, 200.0], 120.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0),
+            make_dab([800.0, 200.0], 120.0, [0.1, 0.2, 0.95, 1.0], 1.0, 1.0),
+        ];
+        submit_ready(
+            &mut r2,
+            FramePacket {
+                view: fit_view,
+                dabs: &dabs2,
+                dab_batches: &[
+                    make_batch(tid2, 2, DabBatchKind::Persistent, true, false, 0, 1, style2.clone(), extent),
+                    make_batch(tid2, 2, DabBatchKind::Preview, false, false, 1, 1, style2.clone(), extent),
+                    make_batch(tid2, 2, DabBatchKind::Preview, false, false, 2, 1, style2.clone(), extent),
+                ],
+                ..packet(doc2.scene(), extent)
+            },
+        )
+        .unwrap();
+        complete(&r2);
+        assert_eq!(r2.stamp.active.as_ref().unwrap().storage, StorageMode::Scalar);
+        assert!(r2.stamp.pools[StorageMode::ColorSdr.index()].is_none());
+        let live2 = r2.readback_srgb_rgba8().unwrap();
+        let first_prev = rgba8_at(&live2, extent[0], 480, 200);
+        let second_prev = rgba8_at(&live2, extent[0], 800, 200);
+        assert!(first_prev[0] > 180 && first_prev[3] > 200);
+        assert_eq!(second_prev[3], 0);
+    }
+
+    #[test]
+    fn serialized_early_undo_redo_grain_backing_failure_and_discarded_submission() {
+        use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+        use layer_ui::{CommandId, Platform, PreferenceAction, PreferenceId, PreferenceValue, UiAction, UiSession};
+
+        let extent = [2048u32, 2048];
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+
+        let make_session = || {
+            let mut doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+            let owner = doc.scene().order()[0];
+            let tid = target(&doc);
+            doc.working.occurrence = Some(owner);
+            doc.working.target = Some(tid);
+            let r = WgpuRasterizer::new_native_headless(color).unwrap();
+            let mut s = UiSession::new(r, doc, extent, Platform::Gtk).unwrap();
+            s.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit {
+                    id: PreferenceId::Feedback,
+                    value: PreferenceValue::Bool(false),
+                },
+            })
+            .unwrap();
+            s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::DualTexture as u32 })
+                .unwrap();
+            s.dispatch(UiAction::SetBrushSize { value: 420.0 }).unwrap();
+            s.dispatch(UiAction::SetBrushOpacity { value: 1.0 }).unwrap();
+            s.dispatch(UiAction::SetColor { rgba: [0.85, 0.15, 0.15, 1.0] })
+                .unwrap();
+            s
+        };
+        let settle_session = |s: &mut UiSession<WgpuRasterizer>, clock: &mut u64| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                *clock += 16_000_000;
+                s.frame(*clock, *clock).unwrap();
+                s.renderer_mut().wait_idle().unwrap();
+                let eng = s.engine();
+                if eng.backend().artwork_frame.is_some()
+                    && !s.holding_input()
+                    && !eng.has_pending_input()
+                    && !eng.has_pending_document_edits()
+                    && !eng.raster_backing_pending()
+                    && !eng.backend().has_pending_submission()
+                    && !eng.backend().stamp.merge_pending()
+                    && !s.defers(&UiAction::Invoke { command: CommandId::Undo })
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+            }
+        };
+        let send_events = |s: &mut UiSession<WgpuRasterizer>, events: &[PenEvent]| {
+            for &ev in events {
+                s.pen(ev);
+                while s.engine().has_pending_input() {
+                    s.frame(ev.timestamp_ns, ev.timestamp_ns).unwrap();
+                    s.renderer_mut().wait_idle().unwrap();
+                }
+            }
+        };
+        let build_events = |s: &UiSession<WgpuRasterizer>| -> Vec<PenEvent> {
+            let [a, b, c, d, x0, y0] = s.camera().document_to_surface();
+            let rev = s.camera().revision;
+            (0..=14usize)
+                .map(|i| {
+                    let t = i as f32 / 14.0;
+                    let phase = if i == 0 {
+                        PenPhase::Down
+                    } else if i == 14 {
+                        PenPhase::Up
+                    } else {
+                        PenPhase::Move
+                    };
+                    let px = 180.0 + 1680.0 * t;
+                    let py = 180.0 + 1680.0 * t;
+                    PenEvent {
+                        device_id: 1,
+                        sequence: i as u64 + 1,
+                        timestamp_ns: (i as u64 + 1) * 8_000_000,
+                        view_revision: rev,
+                        phase,
+                        tool: ToolKind::Pen,
+                        surface_position: Point { x: a * px + c * py + x0, y: b * px + d * py + y0 },
+                        pressure: if phase == PenPhase::Up { 0.0 } else { 0.9 },
+                        tilt_radians: [0.0; 2],
+                        twist_radians: 0.0,
+                        distance: 0.0,
+                        flags: SampleFlags::PRIMARY,
+                    }
+                })
+                .collect()
+        };
+
+        let mut r_clock = 200_000_000u64;
+        let mut ref_s = make_session();
+        settle_session(&mut ref_s, &mut r_clock);
+        let ref_events = build_events(&ref_s);
+        send_events(&mut ref_s, &ref_events);
+        settle_session(&mut ref_s, &mut r_clock);
+        let expected = canonical_pixels(ref_s.renderer_mut());
+
+        let mut t_clock = 200_000_000u64;
+        let mut test_s = make_session();
+        settle_session(&mut test_s, &mut t_clock);
+        let test_events = build_events(&test_s);
+        send_events(&mut test_s, &test_events);
+        assert!(test_s.renderer_mut().stamp.merge_pending());
+        test_s
+            .dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.0 })
+            .unwrap();
+        test_s
+            .dispatch(UiAction::SetToolSetting { id: "grain_invert".into(), value: 1.0 })
+            .unwrap();
+        test_s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        test_s.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+        settle_session(&mut test_s, &mut t_clock);
+        let actual = canonical_pixels(test_s.renderer_mut());
+        assert_eq!(crate::test_support::max_error(&actual, &expected), 0.0);
+        assert_eq!(test_s.engine().undo_len(), 1);
+        assert_eq!(test_s.engine().redo_len(), 0);
+
+        let cp_before = test_s.engine().checkpoint();
+        test_s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        test_s.dispatch(UiAction::SetBrushSize { value: 96.0 }).unwrap();
+        test_s.dispatch(UiAction::SetColor { rgba: [0.1, 0.9, 0.2, 1.0] }).unwrap();
+        let [a, b, c, d, x0, y0] = test_s.camera().document_to_surface();
+        let rev = test_s.camera().revision;
+        test_s.pen(PenEvent {
+            device_id: 1,
+            sequence: 50,
+            timestamp_ns: t_clock + 10_000_000,
+            view_revision: rev,
+            phase: PenPhase::Down,
+            tool: ToolKind::Pen,
+            surface_position: Point { x: a * 300.0 + c * 300.0 + x0, y: b * 300.0 + d * 300.0 + y0 },
+            pressure: 0.9,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            flags: SampleFlags::PRIMARY,
+        });
+        test_s.pen(PenEvent {
+            device_id: 1,
+            sequence: 51,
+            timestamp_ns: t_clock + 20_000_000,
+            view_revision: rev,
+            phase: PenPhase::Up,
+            tool: ToolKind::Pen,
+            surface_position: Point { x: a * 340.0 + c * 300.0 + x0, y: b * 340.0 + d * 300.0 + y0 },
+            pressure: 0.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            flags: SampleFlags::PRIMARY,
+        });
+        test_s
+            .renderer_mut()
+            .raster
+            .as_ref()
+            .unwrap()
+            .set_backing_error(Some("forced backing failure".into()));
+        t_clock += 30_000_000;
+        let _ = test_s.frame(t_clock, t_clock);
+        test_s.renderer_mut().raster.as_ref().unwrap().set_backing_error(None);
+        assert_eq!(test_s.engine().checkpoint(), cp_before);
+        assert_eq!(test_s.engine().undo_len(), 1);
+        assert_eq!(test_s.engine().redo_len(), 0);
+        assert!(test_s.capture_session().is_ok());
+
+        let discard_doc = doc_with_color([256, 256], color, LayerColorMode::FullColor);
+        let discard_tid = target(&discard_doc);
+        let mut r_discard = WgpuRasterizer::new_native_headless(color).unwrap();
+        submit_settled(&mut r_discard, packet(discard_doc.scene(), [256, 256]));
+        let pub_discard = layer_core::raster::RasterRevision::pending();
+        let d_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        let d_dab = [make_dab([128.0, 128.0], 24.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+        r_discard.test.discard_frame = true;
+        submit_ready(
+            &mut r_discard,
+            FramePacket {
+                dabs: &d_dab,
+                dab_batches: &[make_batch(discard_tid, 1, DabBatchKind::Persistent, true, true, 0, 1, d_style, [256, 256])],
+                stamp_publication: Some((discard_tid, &pub_discard)),
+                ..packet(discard_doc.scene(), [256, 256])
+            },
+        )
+        .unwrap();
+        assert!(pub_discard.failed());
+        r_discard.reconcile_stamp_frame();
+        assert!(r_discard.stamp.predecessor.is_none());
+        submit_settled(&mut r_discard, packet(discard_doc.scene(), [256, 256]));
+        assert_eq!(pixel_at(&canonical_pixels(&mut r_discard), 256, 128, 128)[3], 0.0);
+    }
+
+#[test]
+fn prediction_scratch_charges_renderer_budget_and_drops_under_tight_headroom() {
+    let extent = [256u32, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let real_dab = [make_dab([64.0, 64.0], 24.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+    let preview_dab = [make_dab([180.0, 180.0], 24.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &real_dab,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let display_used_before = r.scene_tiers.display.used();
+    r.stamp.preview_tier.set_limit(1024, 0);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &preview_dab,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    assert_eq!(r.stamp.preview_tier.used(), 0);
+    assert_eq!(r.scene_tiers.display.used(), display_used_before);
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_none());
+
+    r.stamp.preview_tier.set_limit(u64::MAX, 0);
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &preview_dab,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    let charged = r.stamp.preview_tier.used();
+    assert!(charged > 0);
+    assert_eq!(r.scene_tiers.display.used() - display_used_before, charged);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64)[3] > 0.9);
+    assert_eq!(pixel_at(&canonical_pixels(&mut r), extent[0], 180, 180)[3], 0.0);
+    r.stamp.reclaim_completed();
+    assert_eq!(r.stamp.preview_tier.used(), 0);
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_none());
+}
+
+#[test]
+fn prediction_scratch_keeps_retired_growth_charge_until_gpu_completion_and_yields_when_idle() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let slot_bytes = StorageMode::Scalar.slot_bytes();
+    r.stamp.preview_tier.set_limit(384 * slot_bytes, 0);
+
+    let mut enc1 = submission::CommandEncoder::new(&r.device, &Default::default());
+    let first = r
+        .stamp
+        .try_alloc_preview_slots(&r.device, &mut enc1, StorageMode::Scalar, 64)
+        .expect("initial 64 slots fit");
+    assert_eq!(r.stamp.preview_tier.used(), 64 * slot_bytes);
+    enc1.submit(&r.queue);
+    r.device.wait_queue().unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    r.stamp.reconcile_pools();
+
+    let mut discarded = submission::CommandEncoder::new(&r.device, &Default::default());
+    let rolled = r
+        .stamp
+        .try_alloc_preview_slots(&r.device, &mut discarded, StorageMode::Scalar, 64)
+        .expect("64 -> 128 fits in 384 slots");
+    assert_eq!(rolled.len(), 64);
+    assert_eq!(r.stamp.preview_tier.used(), 192 * slot_bytes);
+    drop(discarded);
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.preview_tier.used(), 64 * slot_bytes);
+    assert_eq!(
+        r.stamp.preview_pools[StorageMode::Scalar.index()]
+            .as_ref()
+            .unwrap()
+            .capacity,
+        64
+    );
+
+    let mut grow_to_128 = submission::CommandEncoder::new(&r.device, &Default::default());
+    let second = r
+        .stamp
+        .try_alloc_preview_slots(&r.device, &mut grow_to_128, StorageMode::Scalar, 64)
+        .expect("64 -> 128 growth fits");
+    assert_eq!(r.stamp.preview_tier.used(), 192 * slot_bytes);
+
+    let mut blocked_256 = submission::CommandEncoder::new(&r.device, &Default::default());
+    assert!(
+        r.stamp
+            .try_alloc_preview_slots(&r.device, &mut blocked_256, StorageMode::Scalar, 64)
+            .is_none(),
+        "128 -> 256 must be refused while 64 + 128 are both still live"
+    );
+    drop(blocked_256);
+
+    let grow_sub = grow_to_128.submission();
+    grow_to_128.submit(&r.queue);
+    r.device.wait_queue().unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.preview_tier.used(), 128 * slot_bytes);
+
+    let mut grow_to_256 = submission::CommandEncoder::new(&r.device, &Default::default());
+    let third = r
+        .stamp
+        .try_alloc_preview_slots(&r.device, &mut grow_to_256, StorageMode::Scalar, 64)
+        .expect("128 -> 256 fits after 64-slot buffer completes");
+    assert_eq!(r.stamp.preview_tier.used(), 384 * slot_bytes);
+    let sub_256 = grow_to_256.submission();
+    grow_to_256.submit(&r.queue);
+    r.device.wait_queue().unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.preview_tier.used(), 256 * slot_bytes);
+
+    let pool = r.stamp.preview_pools[StorageMode::Scalar.index()].as_mut().unwrap();
+    pool.retire(None, first);
+    pool.retire(Some(grow_sub), second);
+    pool.retire(Some(sub_256), third);
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.preview_tier.used(), 0);
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_none());
+}
+
+#[test]
+fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
+    let extent = [640u32, 512];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    submit_settled(&mut r, packet(doc.scene(), extent));
+
+    let slot_bytes = StorageMode::Scalar.slot_bytes();
+    let paint_base = r.raster_tiers.paint.used();
+    let style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut real_64 = Vec::with_capacity(64);
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            real_64.push(make_dab(
+                [(tx * 64 + 32) as f32, (ty * 64 + 32) as f32],
+                8.0,
+                [0.9, 0.1, 0.1, 1.0],
+                1.0,
+                1.0,
+            ));
+        }
+    }
+    let preview_dab = [make_dab([544.0, 96.0], 8.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &real_64,
+            dab_batches: &[make_batch(
+                tid,
+                1,
+                DabBatchKind::Persistent,
+                true,
+                false,
+                0,
+                real_64.len() as u32,
+                style.clone(),
+                extent,
+            )],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r,
+        FramePacket {
+            dabs: &preview_dab,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Preview, false, false, 0, 1, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    r.device.wait_queue().unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    r.stamp.clear_preview();
+    r.stamp.reconcile_pools();
+
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().active_slots(), 64);
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 64);
+    assert_eq!(r.stamp.preview_tier.used(), 64 * slot_bytes);
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_some());
+
+    let headroom = 96 * slot_bytes;
+    let combined_budget = (64 + 64) * slot_bytes + headroom;
+    r.stamp.preview_tier.set_limit(64 * slot_bytes + headroom, 0);
+    assert_eq!(r.stamp.preview_tier.headroom(residency::Class::Refinement), headroom);
+    assert_eq!(
+        (r.raster_tiers.paint.used() - paint_base) + r.stamp.preview_tier.used(),
+        128 * slot_bytes
+    );
+
+    let extra_real = [make_dab([544.0, 32.0], 8.0, [0.9, 0.1, 0.1, 1.0], 1.0, 1.0)];
+    let grow_batch = make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent);
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    r.encode_stamp_batch(
+        &mut enc,
+        &grow_batch,
+        &extra_real,
+        false,
+        LayerColorMode::FullColor,
+        crate::test_support::view(extent),
+        false,
+    )
+    .unwrap();
+    assert_eq!(r.stamp.preview_tier.used(), 0);
+    assert!(r.stamp.preview_pools[StorageMode::Scalar.index()].is_none());
+    let peak_combined = (r.raster_tiers.paint.used() - paint_base) + r.stamp.preview_tier.used();
+    assert_eq!(peak_combined, 192 * slot_bytes);
+    assert!(peak_combined <= combined_budget);
+    enc.submit(&r.queue);
+    r.device.wait_queue().unwrap();
+    r.device.retirement_handle().flush().unwrap();
+    r.stamp.reconcile_pools();
+    assert_eq!(r.stamp.pools[StorageMode::Scalar.index()].as_ref().unwrap().capacity, 128);
+    assert_eq!(r.raster_tiers.paint.used() - paint_base, 128 * slot_bytes);
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    assert!(pixel_at(&canonical_pixels(&mut r), extent[0], 544, 32)[3] > 0.9);
+}
+
+#[test]
+fn pack2x16float_matches_core_f16_subnormal_rounding() {
+    let subnormal_mid = 2.0_f32.powi(-25) * 1.5;
+    let subnormal_half = 2.0_f32.powi(-25);
+    let packed = binning::pack2x16float(subnormal_mid, subnormal_half);
+    assert_eq!(packed & 0xffff, u32::from(layer_core::color::f16::from_f32(subnormal_mid).to_bits()));
+    assert_eq!(packed >> 16, u32::from(layer_core::color::f16::from_f32(subnormal_half).to_bits()));
+    assert_eq!(packed & 0xffff, 1);
+    assert_eq!(packed >> 16, 0);
+}
+
+#[test]
+fn live_stamp_stroke_is_visible_on_tiled_canvas_at_native_zoom() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [4248u32, 2832];
+    let viewport = [1972u32, 1314];
+    let tx = (viewport[0] as f32 - extent[0] as f32) * 0.5;
+    let ty = (viewport[1] as f32 - extent[1] as f32) * 0.5;
+    let view = layer_render::ViewState {
+        width_px: viewport[0],
+        height_px: viewport[1],
+        document_to_surface: [1.0, 0.0, 0.0, 1.0, tx, ty],
+    };
+    let inv = ViewTransform {
+        revision: 0,
+        surface_to_document: [1.0, 0.0, 0.0, 1.0, -tx, -ty],
+    };
+    let mut doc = paint_document(extent, "Paint");
+    let working = doc.scene().order()[0];
+    doc.working.occurrence = Some(working);
+    doc.working.target = doc.scene().source_target(working);
+    let (mut input, consumer) = input_queue(64);
+    let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 48.0;
+    brush.color_rgba_linear = [0.95, 0.05, 0.05, 1.0];
+    engine.set_brush(brush).unwrap();
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+    settle(&mut engine);
+
+    let cx = viewport[0] as f32 * 0.5;
+    let cy = viewport[1] as f32 * 0.5;
+    let mut seq = 1u64;
+    let mut ts = 10_000_000u64;
+    for step in 0..12 {
+        let phase = if step == 0 { PenPhase::Down } else { PenPhase::Move };
+        let dx = -120.0 + step as f32 * 24.0;
+        input
+            .push(PenEvent {
+                device_id: 1,
+                sequence: seq,
+                timestamp_ns: ts,
+                view_revision: 0,
+                surface_position: Point { x: cx + dx, y: cy },
+                pressure: 1.0,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        seq += 1;
+        ts += 5_000_000;
+        while engine.has_pending_input() {
+            engine.render_frame_at(ts).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    let live_deadline = Instant::now() + Duration::from_secs(2);
+    while engine.backend().stamp.active.is_none()
+        || engine.backend().has_pending_submission()
+    {
+        assert!(
+            Instant::now() < live_deadline,
+            "timed out waiting for live stamp: active={} pending_sub={} next={:?} dabs={} has_active={} pending_edits={}",
+            engine.backend().stamp.active.is_some(),
+            engine.backend().has_pending_submission(),
+            engine.backend().next_frame(),
+            engine.backend().metrics.dabs,
+            engine.has_active_stroke(),
+            engine.has_pending_document_edits(),
+        );
+        ts += 5_000_000;
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    assert!(engine.has_active_stroke());
+    assert!(engine.backend().stamp.active.is_some());
+    let plan = engine.backend().scale_display.as_ref().unwrap().plan;
+    assert_eq!(plan.level, 0);
+    let sample = |pixels: &[[f32; 4]], plan: crate::display_mips::Plan, x: u32, y: u32| -> [f32; 4] {
+        let sx = (x - plan.bounds.min_x()) >> plan.level;
+        let sy = (y - plan.bounds.min_y()) >> plan.level;
+        pixels[(sy * plan.size[0] + sx) as usize]
+    };
+    let live_display = crate::scene::scale::tests::display_pixels(engine.backend());
+    let doc_cx = (cx - tx) as u32;
+    let doc_cy = (cy - ty) as u32;
+    let live_px = sample(&live_display, plan, doc_cx, doc_cy);
+    assert!(
+        live_px[3] > 0.8 && live_px[0] > 0.7 && live_px[1] < 0.2 && live_px[2] < 0.2,
+        "live stamp ink at 100% zoom on tiled canvas must be visible before pen-up, got {live_px:?}"
+    );
+
+    input
+        .push(PenEvent {
+            device_id: 1,
+            sequence: seq,
+            timestamp_ns: ts,
+            view_revision: 0,
+            surface_position: Point { x: cx + 144.0, y: cy },
+            pressure: 0.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase: PenPhase::Up,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        })
+        .unwrap();
+    ts += 5_000_000;
+    while engine.has_pending_input() {
+        engine.render_frame_at(ts).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    settle(&mut engine);
+    let settled_display = crate::scene::scale::tests::display_pixels(engine.backend());
+    let settled_px = sample(&settled_display, plan, doc_cx, doc_cy);
+    for ch in 0..4 {
+        assert!(
+            (live_px[ch] - settled_px[ch]).abs() < 0.05,
+            "live vs settled mismatch at channel {ch}: live={live_px:?} settled={settled_px:?}"
+        );
+    }
+}
+
+#[test]
+fn pen_down_drains_pending_stamp_merge_and_idle_uses_larger_chunks() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [3584u32, 2304];
+    let make_engine = || {
+        let mut doc = paint_document(extent, "Paint");
+        let working = doc.scene().order()[0];
+        doc.working.occurrence = Some(working);
+        doc.working.target = doc.scene().source_target(working);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let zoom = 0.4f32;
+        let mut view = crate::test_support::view([
+            (extent[0] as f32 * zoom).round() as u32,
+            (extent[1] as f32 * zoom).round() as u32,
+        ]);
+        view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let inv = ViewTransform {
+            revision: 0,
+            surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+        };
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine, zoom)
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 320.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.75, 0.12, 0.08, 1.0];
+
+    let mut brush2 = brush.clone();
+    brush2.diameter = 64.0;
+    brush2.color_rgba_linear = [0.08, 0.22, 0.85, 1.0];
+
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x, y },
+        pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let (mut idle_in, mut idle_engine, zoom) = make_engine();
+    let stroke1: Vec<PenEvent> = {
+        let mut pts = Vec::new();
+        for row in 0..4usize {
+            let y = (256.0 + row as f32 * 560.0) * zoom;
+            let xs: [f32; 4] = if row % 2 == 0 {
+                [220.0, 1200.0, 2300.0, 3320.0]
+            } else {
+                [3320.0, 2300.0, 1200.0, 220.0]
+            };
+            for x in xs {
+                pts.push((x * zoom, y));
+            }
+        }
+        let n = pts.len();
+        pts.into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                let phase = if i == 0 {
+                    PenPhase::Down
+                } else if i + 1 == n {
+                    PenPhase::Up
+                } else {
+                    PenPhase::Move
+                };
+                pen((i + 1) as u64, (i as u64 + 1) * 10_000_000, phase, x, y)
+            })
+            .collect()
+    };
+    let stroke2 = vec![
+        pen(40, 300_000_000, PenPhase::Down, 600.0 * zoom, 1000.0 * zoom),
+        pen(41, 310_000_000, PenPhase::Move, 1400.0 * zoom, 1000.0 * zoom),
+        pen(42, 320_000_000, PenPhase::Up, 1400.0 * zoom, 1000.0 * zoom),
+    ];
+
+    idle_engine.set_brush(brush.clone()).unwrap();
+    settle(&mut idle_engine);
+    for &ev in &stroke1 {
+        idle_in.push(ev).unwrap();
+        while idle_engine.has_pending_input() {
+            idle_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            idle_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(idle_engine.backend().stamp.merge_pending());
+    let total_pages = idle_engine.backend().stamp.merging.as_ref().unwrap().pages.len();
+    assert!(
+        total_pages > MERGE_CHUNK_PAGES + IDLE_MERGE_CHUNK_PAGES,
+        "expected > {} pages to verify idle chunking, got {total_pages}",
+        MERGE_CHUNK_PAGES + IDLE_MERGE_CHUNK_PAGES
+    );
+    let after_pen_up = idle_engine.backend().stamp.merging.as_ref().unwrap().next_page;
+    assert_eq!(after_pen_up, MERGE_CHUNK_PAGES);
+    idle_engine.render_frame_at(250_000_000).unwrap();
+    idle_engine.backend_mut().wait_idle().unwrap();
+    let after_idle_tick = idle_engine.backend().stamp.merging.as_ref().unwrap().next_page;
+    assert_eq!(
+        after_idle_tick - after_pen_up,
+        IDLE_MERGE_CHUNK_PAGES,
+        "idle settle should merge IDLE_MERGE_CHUNK_PAGES per tick"
+    );
+    settle(&mut idle_engine);
+    idle_engine.set_brush(brush2.clone()).unwrap();
+    for &ev in &stroke2 {
+        idle_in.push(ev).unwrap();
+        while idle_engine.has_pending_input() {
+            idle_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            idle_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut idle_engine);
+    let expected = canonical_pixels(idle_engine.backend_mut());
+
+    let (mut urgent_in, mut urgent_engine, _) = make_engine();
+    urgent_engine.set_brush(brush).unwrap();
+    settle(&mut urgent_engine);
+    for &ev in &stroke1 {
+        urgent_in.push(ev).unwrap();
+        while urgent_engine.has_pending_input() {
+            urgent_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            urgent_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(urgent_engine.backend().stamp.merge_pending());
+    assert_eq!(
+        urgent_engine.backend().stamp.merging.as_ref().unwrap().next_page,
+        MERGE_CHUNK_PAGES
+    );
+
+    urgent_engine.set_brush(brush2).unwrap();
+    for &ev in &stroke2 {
+        urgent_in.push(ev).unwrap();
+    }
+    urgent_engine.render_frame_at(320_000_000).unwrap();
+    urgent_engine.backend_mut().wait_idle().unwrap();
+    assert!(
+        !urgent_engine.backend().stamp.merge_pending(),
+        "new pen-down must drain pending stamp merge on the next tick"
+    );
+    while urgent_engine.has_pending_input() {
+        urgent_engine.render_frame_at(330_000_000).unwrap();
+        urgent_engine.backend_mut().wait_idle().unwrap();
+    }
+    settle(&mut urgent_engine);
+    let actual = canonical_pixels(urgent_engine.backend_mut());
+    let diff = crate::test_support::max_error(&actual, &expected);
+    assert!(diff < 1e-4, "expedited merge differed from settled reference by {diff}");
+}
+

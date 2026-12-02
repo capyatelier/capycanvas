@@ -94,6 +94,8 @@ pub use session::pressure_calibration::{PressureCalibrationAction, PressureCalib
 pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCalibrationView};
 mod color;
 mod tool_settings;
+mod brush_settings;
+pub use brush_settings::{BrushSettingRow, BrushSettingsAction, BrushSettingsChoice, BrushSettingsGroup, BrushSettingsSection, BrushSettingsView, BrushSettingDynamic, PenInput};
 mod toolbar_components;
 pub use toolbar_components::*;
 mod toolbar_transport;
@@ -114,7 +116,7 @@ pub use color::{
 pub use tool_settings::{ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView, ToolSetting, ToolSettingAction};
 pub use tools::{
     Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
-    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset,
+    brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST,
 };
 mod cursor;
 mod customization;
@@ -606,6 +608,7 @@ command_ids! {
     FlipVertical,
     ToggleTheme,
     Settings,
+    EditBrush,
     AddLayer,
     NewVectorLayer,
     DeleteLayer,
@@ -768,6 +771,7 @@ impl CommandId {
         match self {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
             Self::NewWindow => platform.native_windows(),
+            Self::EditBrush => platform == Platform::Gtk,
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,
         }
@@ -943,6 +947,7 @@ impl CommandId {
             Self::OneFingerDrag => "finger-draw",
             Self::Fullscreen => "fullscreen-enter",
             Self::Settings => "settings",
+            Self::EditBrush => "settings",
             Self::ToggleTheme => "appearance",
             Self::AddLayer => "add-layer",
             Self::NewVectorLayer => "add-vector-layer",
@@ -1249,6 +1254,7 @@ impl CommandId {
             Self::FlipHorizontal => MessageId::COMMAND_FLIP_HORIZONTAL,
             Self::FlipVertical => MessageId::COMMAND_FLIP_VERTICAL,
             Self::Settings => MessageId::COMMAND_SETTINGS,
+            Self::EditBrush => MessageId::COMMAND_EDIT_BRUSH,
             Self::ToggleTheme => MessageId::COMMAND_TOGGLE_THEME,
             Self::AddLayer => MessageId::COMMAND_ADD_LAYER,
             Self::NewVectorLayer => MessageId::COMMAND_NEW_VECTOR_LAYER,
@@ -1424,6 +1430,7 @@ pub struct CommandState {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BrushState {
     pub preset: u32,
+    pub base: u32,
     pub tool: Tool,
     pub diameter: f32,
     pub opacity: f32,
@@ -1541,6 +1548,8 @@ pub struct UiState {
     pub color_library: ColorLibrary,
     pub color_picker: ColorPickerState,
     pub tool_settings: Vec<ToolSetting>,
+    pub key_settings: Option<Vec<&'static str>>,
+    pub brush_settings: Option<BrushSettingsView>,
     pub tool_extra: Vec<ToolOption>,
     pub toolbar_context_generation: u64,
     pub tool_actions: Vec<ToolSettingAction>,
@@ -1719,6 +1728,9 @@ pub enum UiAction {
     },
     SelectBrush {
         id: u32,
+    },
+    BrushSettings {
+        action: BrushSettingsAction,
     },
     Bubble {
         action: BubbleAction,

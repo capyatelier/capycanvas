@@ -16,10 +16,10 @@ fn material_kernel_spirv() {
     let (operation, entries, entry) = if transported {
         let operation = BrushPassPlan::for_style(&style).material;
         let entry = if BrushPassPlan::for_style(&style).coverage { destination_material::Entry::Coverage } else { destination_material::Entry::Color };
-        (operation, destination_material::module(operation, 0, destination_material::blender(&style), destination_material::Taps::Near), entry.name())
+        (operation, destination_material::module(operation, false, destination_material::blender(&style), destination_material::Taps::Near), entry.name())
     } else {
         let start = if r.pipelines.dry_material.in_place() { dry_material::Start::Stored } else { dry_material::Start::Sampled };
-        (if uniform { MaterialOperation::Coverage } else { MaterialOperation::Deposit }, dry_material::Entries::Kernel(start, 0),
+        (if uniform { MaterialOperation::Coverage } else { MaterialOperation::Deposit }, dry_material::Entries::Kernel(start, false),
             if uniform { "compute_coverage" } else { "compute_color" })
     };
     let source = dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), entries, flags, operation);

@@ -111,6 +111,7 @@ command-rotate-right = Повернуть вид на 90° вправо
 command-flip-horizontal = Отразить вид по горизонтали
 command-flip-vertical = Отразить вид по вертикали
 command-settings = Настройки
+command-edit-brush = Изменить кисть…
 command-toggle-theme = Тёмная тема
 command-add-layer = Новый слой
 command-delete-layer = Удалить слой

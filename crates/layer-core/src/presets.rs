@@ -124,7 +124,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk => crate::contact_presets::contact_brush(preset),
         DefaultBrushPreset::Eraser => BrushSnapshot {
-            contact: Some(crate::contact_presets::dry_material(preset)),
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
             opacity: 1.0,
@@ -135,17 +134,23 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::Paintbrush => BrushSnapshot {
-            contact: Some(crate::contact_presets::dry_material(preset)),
             color_rgba_linear: [0.12, 0.025, 0.012, 1.0],
             diameter: 92.0,
             opacity: 0.95,
-            hardness: 0.9,
+            hardness: 0.85,
             flow: 1.0,
             spacing: 0.20,
             aspect: 0.68,
-            grain: Some(paper_grain(1.)),
+            grain: Some(BrushGrain {
+                depth: 0.28,
+                mode: crate::GrainBlendMode::Subtract,
+                scale: 1.0,
+                brightness: 0.08,
+                contrast: 0.48,
+                ..paper_grain(0.28)
+            }),
             rendering: BrushRendering {
-                accumulation: BrushAccumulation::Uniform,
+                accumulation: BrushAccumulation::Max,
                 ..Default::default()
             },
             seed: 0x5041_494e,
@@ -157,12 +162,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::Airbrush => BrushSnapshot {
-            contact: Some(crate::contact_presets::dry_material(preset)),
             color_rgba_linear: [0.04, 0.12, 0.42, 1.0],
             diameter: 320.0,
             hardness: 0.05,
-            flow: 0.18,
-            spacing: 0.055,
+            flow: 0.095,
+            spacing: 0.06,
             seed: 0x4149_5242,
             path: BrushPath {
                 continuous_rate_hz: 60.0,
@@ -172,7 +176,6 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::Marker => BrushSnapshot {
-            contact: Some(crate::contact_presets::dry_material(preset)),
             color_rgba_linear: [0.72, 0.06, 0.16, 0.82],
             diameter: 180.0,
             hardness: 1.0,
@@ -181,7 +184,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             aspect: 0.42,
             angle_radians: -0.45,
             rendering: BrushRendering {
-                accumulation: BrushAccumulation::Uniform,
+                accumulation: BrushAccumulation::Max,
                 ..Default::default()
             },
             ..BrushSnapshot::default()
@@ -209,13 +212,19 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::DualTexture => BrushSnapshot {
-            contact: Some(crate::contact_presets::dry_material(preset)),
             color_rgba_linear: [0.08, 0.025, 0.42, 1.0],
             diameter: 80.0,
             flow: 0.7,
             spacing: 0.16,
             aspect: 0.72,
-            grain: Some(paper_grain(1.)),
+            grain: Some(BrushGrain {
+                depth: 0.78,
+                mode: crate::GrainBlendMode::Subtract,
+                scale: 1.0,
+                brightness: -0.02,
+                contrast: 0.28,
+                ..paper_grain(0.78)
+            }),
             mappings: Arc::from([BrushMapping::pressure_size(), direction_rotation()]),
             ..BrushSnapshot::default()
         },
@@ -684,7 +693,7 @@ fn painter_brush(spec: PainterBrushSpec) -> BrushSnapshot {
 }
 
 pub(crate) fn paper_grain(depth: f32) -> BrushGrain {
-    BrushGrain { depth }
+    BrushGrain::paper(depth)
 }
 
 fn wet_mix(

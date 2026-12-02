@@ -302,6 +302,10 @@ pub struct DabStyle {
     pub blend_space: layer_core::BlendSpace,
 }
 impl DabStyle {
+    pub fn is_stamp(&self) -> bool {
+        layer_core::is_stamp_config(self.execution, self.contact)
+    }
+
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
         Self {
             diameter: brush.diameter,
@@ -318,7 +322,7 @@ impl DabStyle {
                 (BrushExecution::Watercolor, layer_core::StrokeTool::Eraser) => BrushExecution::Dry,
                 (execution, _) => execution,
             },
-            grain: brush.grain,
+            grain: brush.grain.clone(),
             paper: None,
             rendering: brush.rendering,
             wet_mix: brush.wet_mix,
@@ -420,6 +424,19 @@ pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke:
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampDisplay {
+    pub hidden: Option<StrokeId>,
+}
+impl StampDisplay {
+    pub fn is_empty(&self) -> bool {
+        self.hidden.is_none()
+    }
+    pub fn hides(&self, stroke_id: StrokeId) -> bool {
+        self.hidden == Some(stroke_id)
+    }
+}
+
 /// Borrowed for one synchronous renderer call. A deferred renderer must copy
 /// the small records it needs after return; canvas pixels remain GPU-owned.
 #[derive(Clone, Copy, Debug)]
@@ -427,6 +444,7 @@ pub struct FramePacket<'a> {
     /// Bounded rollback for cancellation or late correction of the latest
     /// contact. Committed undo/redo uses the revisions on the layer metadata.
     pub restore_rasters: &'a [(SourceTarget, layer_core::raster::RasterRevision)],
+    pub stamp_publication: Option<(SourceTarget, &'a layer_core::raster::RasterRevision)>,
     /// Monotonic seconds since this editor session started; never wall time.
     pub time_seconds: f32,
     pub view: ViewState,
@@ -455,7 +473,7 @@ impl FramePacket<'_> {
     fn identity(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::hash::DefaultHasher::new();
-        (self.operation(), self.scene.owner(), self.scene.revision(), self.dabs.len(), self.restore_rasters.len(), self.commit_rasters, self.reset_layers, self.composite_all).hash(&mut hasher);
+        (self.operation(), self.scene.owner(), self.scene.revision(), self.dabs.len(), self.restore_rasters.len(), self.stamp_publication.map(|(t, r)| (t, r.identity())), self.commit_rasters, self.reset_layers, self.composite_all).hash(&mut hasher);
         for batch in self.dab_batches {
             let kind = match batch.kind { DabBatchKind::Persistent => 0, DabBatchKind::Preview => 1, DabBatchKind::RasterOperation(index) => 2 + u64::from(index) };
             (batch.stroke_id, batch.target, kind, batch.first_dab, batch.dab_count, batch.stroke_start, batch.stroke_end).hash(&mut hasher);
@@ -493,6 +511,7 @@ pub struct ReadbackImage {
 }
 
 pub const MAX_BRUSH_STAMP_CONTACTS: usize = 192;
+pub const MAX_BRUSH_PAD_DABS: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct BrushStampRequest {
@@ -1055,6 +1074,8 @@ pub trait CanvasRenderer {
     fn seed_evaluation_context(&mut self,_context:EvaluationContext) {}
     fn poll_pending(&mut self, _view: ViewState) -> Result<(), Self::Error> { Ok(()) }
     fn has_pending_submission(&self) -> bool { false }
+    fn set_stamp_display(&mut self, _display: StampDisplay) {}
+    fn expedite_pending_merge(&mut self) {}
     fn next_frame(&self) -> FrameDemand { FrameDemand::Wait }
     fn waits_for_frame_slot(&self) -> bool { false }
     fn skipped_filter_previews(&self) -> u64 { 0 }
@@ -1410,7 +1431,7 @@ mod tests {
                 layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
         }
         fn packet(document: &layer_core::Document) -> FramePacket<'_> {
-            FramePacket { restore_rasters: &[], time_seconds: 0.,
+            FramePacket { restore_rasters: &[], stamp_publication: None, time_seconds: 0.,
                 view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
                 document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
                 dabs: &[], dab_batches: &[], reset_layers: false, commit_rasters: true, composite_all: false,

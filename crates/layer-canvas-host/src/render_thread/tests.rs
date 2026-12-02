@@ -226,7 +226,7 @@ fn overlay_packet(renderer: &mut RenderWorker, document: &layer_core::Document) 
     renderer.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
-        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
         composite_all: true, blend_space: Default::default(),
     })
 }
@@ -1067,6 +1067,7 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
         let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let (mut input, consumer) = input_queue(64);
         let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
+        engine.set_brush(layer_core::default_brush(layer_core::DefaultBrushPreset::GPen)).unwrap();
         let pen = |sequence: u64, phase: PenPhase, x: f32| PenEvent { device_id: 1, sequence, timestamp_ns: sequence * 1_000_000, view_revision: 0,
             surface_position: layer_core::Point { x, y: 12. }, pressure: 1., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY };
         let (mut renderer, mut pending) = (Refusing::default(), VecDeque::new());
@@ -1140,7 +1141,7 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
-        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
         composite_all: true, blend_space: Default::default(),
     }).unwrap();
     let carrier = queued_frame(&commands);
@@ -1175,7 +1176,7 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
-        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        dabs: &[], dab_batches: std::slice::from_ref(&end), restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
         composite_all: true, blend_space: Default::default(),
     }).unwrap();
     let carrier = queued_frame(&commands);
@@ -1192,11 +1193,11 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
-        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
         composite_all: true, blend_space: Default::default(),
     }).unwrap();
     let mut later = queued_frame(&commands);
-    later.pending_rasters.take(&mut carrier_roots, later.scene.view());
+    later.pending_rasters.take(&mut carrier_roots, later.scene.view(), later.stamp_publication.as_ref());
     assert!(later.pending_rasters.0.iter().any(|(raster, _)| *raster == refresh), "the next frame that captures the refresh carries it");
     drop(later);
     assert!(refresh.failed(), "the refresh fails with the frame that last carried it");
@@ -1234,6 +1235,7 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
     let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let (mut input, consumer) = input_queue(64);
     let mut engine = CanvasEngine::new(worker, document, consumer, view, ViewTransform { revision: 0, surface_to_document: [1., 0., 0., 1., 0., 0.] }).unwrap();
+    engine.set_brush(layer_core::default_brush(layer_core::DefaultBrushPreset::GPen)).unwrap();
     let pen = |sequence: u64, phase: PenPhase, x: f32| PenEvent { device_id: 1, sequence, timestamp_ns: sequence * 1_000_000, view_revision: 0,
         surface_position: layer_core::Point { x, y: 12. }, pressure: 1., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY };
     let (mut renderer, mut pending) = (Refusing::default(), VecDeque::new());
@@ -1303,7 +1305,7 @@ fn timed_packet(document: &layer_core::Document) -> FramePacket<'_> {
     FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
-        dabs: &[], dab_batches: &[], restore_rasters: &[], reset_layers: false, commit_rasters: true,
+        dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: false, commit_rasters: true,
         composite_all: false, blend_space: Default::default(),
     }
 }
@@ -1540,4 +1542,220 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
         }]
     );
     assert!(!nav_queued.iter().any(|command| matches!(command, Command::CanvasTransition(..))));
+}
+
+#[test]
+fn render_worker_forwards_stamp_publication_and_display_and_tracks_settling() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        1536,
+        1536,
+        layer_core::DocumentNames {
+            paint: "Paint".into(),
+            paper: "Paper".into(),
+        },
+    );
+    let target = document.working.target.unwrap();
+    let unpublished = layer_core::raster::RasterRevision::pending();
+    let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    let style = layer_render::DabStyle::for_brush(
+        &layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush),
+        layer_core::StrokeTool::Brush,
+    );
+    assert!(style.is_stamp());
+    let dabs: Vec<Dab> = (0..6)
+        .flat_map(|row| {
+            (0..6).map(move |col| Dab {
+                center: layer_core::Point {
+                    x: 128. + col as f32 * 256.,
+                    y: 128. + row as f32 * 256.,
+                },
+                radii: [24.; 2],
+                rotation: [1., 0.],
+                motion: [0.; 2],
+                color_rgba_linear: [0.8, 0.2, 0.1, 1.0],
+                flow: 1.0,
+                hardness: 0.8,
+                texture_sign: [1.; 2],
+                material: [0., 0., 1., 0.],
+                previous: [0.; 4],
+                contact: [0.; 4],
+                previous_contact: [0.; 4],
+            })
+        })
+        .collect();
+    let batch = DabBatch {
+        preview_end: None,
+        stroke_id: layer_core::StrokeId(1),
+        target,
+        kind: layer_render::DabBatchKind::Persistent,
+        stroke_start: true,
+        stroke_end: true,
+        first_dab: 0,
+        dab_count: dabs.len() as u32,
+        first_stroke_dab: 0,
+        style,
+        damage: layer_core::Rect {
+            min: layer_core::Point { x: 0., y: 0. },
+            max: layer_core::Point { x: 1536., y: 1536. },
+        },
+    };
+    let packet = FramePacket {
+        document_extent: [1536, 1536],
+        view: ViewState {
+            width_px: 1536,
+            height_px: 1536,
+            document_to_surface: [1., 0., 0., 1., 0., 0.],
+        },
+        dabs: &dabs,
+        dab_batches: &[batch],
+        stamp_publication: Some((target, &unpublished)),
+        ..timed_packet(&document)
+    };
+    assert_eq!(
+        worker.submit_when_ready(packet, None),
+        std::task::Poll::Ready(Ok(()))
+    );
+    assert!(worker.has_pending_submission());
+    let display = layer_render::StampDisplay {
+        hidden: Some(layer_core::StrokeId(1)),
+    };
+    worker.set_stamp_display(display);
+    worker.set_stamp_display(display);
+    unpublished.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+    assert!(!worker.has_pending_submission());
+    let drained: Vec<_> = commands.try_iter().collect();
+    assert!(drained.iter().any(|c| matches!(c, Command::Frame(frame, _) if frame.stamp_publication.as_ref().is_some_and(|(t, r)| *t == target && r.identity() == unpublished.identity()))));
+    assert_eq!(drained.iter().filter(|c| matches!(c, Command::StampDisplay(d) if *d == display)).count(), 1);
+}
+
+#[test]
+fn gtk_one_page_stroke_early_undo_keeps_settled_prefix_capturable_until_worker_publishes() {
+    let document = layer_core::Document::new(
+        layer_core::authored::PortableId::random(),
+        256,
+        256,
+        layer_core::DocumentNames {
+            paint: "Paint".into(),
+            paper: "Paper".into(),
+        },
+    );
+    let target = document.working.target.unwrap();
+    let s0_id = document.target_raster(target).unwrap().identity();
+    let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
+    let report = worker.report.clone();
+    let in_flight = worker.in_flight.clone();
+    worker.geometry = Some(Geometry { position: [0; 2], scale: 1, corner_radius: 0. });
+    let mut session = layer_ui::UiSession::new(worker, document, [256, 256], layer_ui::Platform::Gtk).unwrap();
+    session
+        .dispatch(layer_ui::UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::Feedback,
+                value: layer_ui::PreferenceValue::Bool(false),
+            },
+        })
+        .unwrap();
+    session
+        .dispatch(layer_ui::UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 })
+        .unwrap();
+    session.dispatch(layer_ui::UiAction::SetBrushSize { value: 24.0 }).unwrap();
+    let doc_snap = session.engine().document().clone();
+    let brush_snap = session.engine().brush().clone();
+    session.renderer_mut().prepare_startup(doc_snap, brush_snap, false).unwrap();
+    session.renderer_mut().startup.brush_ready = true;
+    session.frame(10_000_000, 10_000_000).unwrap();
+    for _ in commands.try_iter() {}
+    in_flight.store(0, Ordering::Release);
+    report.settled.store(true, Ordering::Release);
+
+    let [a, b, c, d, x0, y0] = session.camera().document_to_surface();
+    let rev = session.camera().revision;
+    session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 1,
+        timestamp_ns: 20_000_000,
+        view_revision: rev,
+        phase: layer_engine::PenPhase::Down,
+        tool: layer_engine::ToolKind::Pen,
+        surface_position: layer_core::Point { x: a * 64.0 + c * 64.0 + x0, y: b * 64.0 + d * 64.0 + y0 },
+        pressure: 1.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    session.pen(layer_engine::PenEvent {
+        device_id: 1,
+        sequence: 2,
+        timestamp_ns: 30_000_000,
+        view_revision: rev,
+        phase: layer_engine::PenPhase::Up,
+        tool: layer_engine::ToolKind::Pen,
+        surface_position: layer_core::Point { x: a * 128.0 + c * 64.0 + x0, y: b * 128.0 + d * 64.0 + y0 },
+        pressure: 0.0,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: layer_engine::SampleFlags::PRIMARY,
+    });
+    session.frame(30_000_000, 30_000_000).unwrap();
+
+    let (held_frame, pub_rev) = commands
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            Command::Frame(frame, _) => {
+                let rev = frame.stamp_publication.as_ref()?.1.clone();
+                Some((frame, rev))
+            }
+            _ => None,
+        })
+        .expect("one-page terminal stroke frame carries stamp publication");
+    assert!(pub_rev.try_data().is_none());
+    assert_eq!(session.engine().document().target_raster(target).unwrap().identity(), s0_id);
+
+    session
+        .dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Undo })
+        .unwrap();
+    assert!(!session.recovery_document().busy);
+    assert!(session.capture_session().is_ok());
+    assert!(session.command(layer_ui::CommandId::Redo).enabled);
+
+    pub_rev.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+    drop(held_frame);
+    in_flight.store(0, Ordering::Release);
+    session.frame(46_000_000, 46_000_000).unwrap();
+    assert_eq!(session.engine().document().target_raster(target).unwrap().identity(), s0_id);
+    assert_eq!(session.engine().undo_len(), 0);
+    assert_eq!(session.engine().redo_len(), 1);
+    assert!(session.capture_session().is_ok());
+}
+
+#[test]
+fn frames_idle_waits_for_worker_settled_pending_work_and_settling_submission() {
+    let (mut worker, _commands, _chrome, _reply) = channels(Default::default());
+    assert!(!worker.frames_idle(), "unsettled worker is not idle before reporting settled");
+
+    worker.report.settled.store(true, Ordering::Release);
+    assert!(worker.frames_idle());
+
+    worker.report.pending_work.store(true, Ordering::Release);
+    assert!(!worker.frames_idle(), "worker with pending display work is not idle");
+    worker.report.pending_work.store(false, Ordering::Release);
+    assert!(worker.frames_idle());
+
+    worker.report.settled.store(false, Ordering::Release);
+    assert!(!worker.frames_idle(), "worker with unsettled display or presentation is not idle");
+    worker.report.settled.store(true, Ordering::Release);
+    assert!(worker.frames_idle());
+
+    worker.settling_roots.push(layer_core::raster::RasterRevision::pending());
+    assert!(!worker.frames_idle(), "worker with a pending cooperative merge is not idle");
+    worker.settling_roots.clear();
+    assert!(worker.frames_idle());
+
+    worker.in_flight.store(1, Ordering::Release);
+    assert!(!worker.frames_idle(), "worker with an in-flight frame is not idle");
+    worker.in_flight.store(0, Ordering::Release);
+    assert!(worker.frames_idle());
 }

@@ -71,6 +71,19 @@ impl Editor {
             }
             Ok(history)
         };
+        let mut doc_roots = crate::RootInventory::default();
+        doc_roots.document(document);
+        let has_unpublished = doc_roots.rasters.iter().any(|root| root.try_data().is_none())
+            || undo.iter().chain(redo.iter()).any(|entry| {
+                let mut roots = Vec::new();
+                entry.edit.raster_roots(&mut roots);
+                roots.iter().any(|root| root.try_data().is_none())
+            });
+        if has_unpublished {
+            return Err(crate::DocumentError::InvalidLayerOperation(
+                "Wait for the preceding raster edit",
+            ));
+        }
         let undo=history(undo)?;let redo=history(redo)?;
         Ok(EditorCapture {artwork:capture,document:document.clone(),undo,redo,next_checkpoint:*next_checkpoint,captured_checkpoint:checkpoint})
     }

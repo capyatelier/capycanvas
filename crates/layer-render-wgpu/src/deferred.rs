@@ -223,6 +223,16 @@ impl Deferred<wgpu::ComputePipeline> {
     ) -> Self {
         Self::specialized(device, label, layout, module, entry, Vec::new())
     }
+    pub fn compute_with_constants(
+        device: &super::PipelineDevice,
+        label: impl Into<std::borrow::Cow<'static, str>>,
+        layout: &wgpu::PipelineLayout,
+        module: &Deferred<wgpu::ShaderModule>,
+        entry: &'static str,
+        constants: &'static [(&'static str, f64)],
+    ) -> Self {
+        Self::specialized(device, label, layout, module, entry, constants.to_vec())
+    }
     pub fn specialized(device: &super::PipelineDevice, label: impl Into<std::borrow::Cow<'static, str>>, layout: &wgpu::PipelineLayout,
         module: &Deferred<wgpu::ShaderModule>, entry: &'static str, constants: Vec<(&'static str, f64)>) -> Self {
         let (device, layout, module, label) = (device.for_recipe(), layout.clone(), module.clone(), label.into());

@@ -538,7 +538,7 @@ impl ColorLibrary {
     }
 }
 
-fn numbered_name(localizer: &crate::Localizer, stem: &str, number: u32) -> String {
+pub(crate) fn numbered_name(localizer: &crate::Localizer, stem: &str, number: u32) -> String {
     let mut args = crate::FluentArgs::new();
     args.set("name", stem); args.set("number", number);
     localizer.format(crate::MessageId::CREATION_NUMBERED_NAME, &args)

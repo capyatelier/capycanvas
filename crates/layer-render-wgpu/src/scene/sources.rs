@@ -406,9 +406,19 @@ impl Inputs {
         let persistent=r.paint_layers.iter().find(|layer|layer.id==id).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate));
         let preview=(!declaration.authored && r.preview_layer_id==Some(id)).then(||r.preview_page(coordinate)).flatten();
         let page=preview.filter(|_|r.preview_requires_base).or(persistent);
-        let resident=page.map(|page|r.read_scene_color_input(scene,id,page,preview.is_some_and(|p|std::ptr::eq(p,page)),wanted,consumer))
-            .transpose()?.flatten().map(Selected::resident);
-        let base=match resident {Some(read)=>Some(read),None=>self.fallback(r,scene,id,RasterPlane::Color,coordinate,use_)?};
+        let base=if !declaration.authored
+            && preview.is_none_or(|_| !r.preview_requires_base)
+            && let Some(override_read)=r.read_stamp_display_color_input(scene,id,coordinate,wanted,consumer)?
+        {
+            match override_read {
+                Some(read)=>Some(Selected::resident(read)),
+                None=>self.fallback(r,scene,id,RasterPlane::Color,coordinate,use_)?,
+            }
+        } else {
+            let resident=page.map(|page|r.read_scene_color_input(scene,id,page,preview.is_some_and(|p|std::ptr::eq(p,page)),wanted,consumer))
+                .transpose()?.flatten().map(Selected::resident);
+            match resident {Some(read)=>Some(read),None=>self.fallback(r,scene,id,RasterPlane::Color,coordinate,use_)?}
+        };
         let overlay=preview.filter(|_|!r.preview_requires_base).map(|page|r.read_scene_color_input(scene,id,page,true,wanted,consumer))
             .transpose()?.flatten().map(Selected::resident);
         self.decisions.insert((id,RasterPlane::Color,coordinate),false,[base,overlay])

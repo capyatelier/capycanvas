@@ -44,13 +44,16 @@ impl Chunk {
     }
 }
 
-struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2] }
+struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2], in_flight_frames: usize, last_gpu_ms: Option<f64> }
 impl Default for Chunks {
     fn default() -> Self { Self::new([MOVING_TAPS, IDLE_TAPS]) }
 }
 impl Chunks {
-    fn new([moving, idle]: [u64; 2]) -> Self { Self { kinds: [Chunk::new(moving, true), Chunk::new(idle, false)], in_flight: [0; 2] } }
+    fn new([moving, idle]: [u64; 2]) -> Self { Self { kinds: [Chunk::new(moving, true), Chunk::new(idle, false)], in_flight: [0; 2], in_flight_frames: 0, last_gpu_ms: None } }
     fn outstanding_ms(&self) -> f64 { self.kinds.iter().zip(self.in_flight).filter(|(_, frames)| *frames > 0).map(|(chunk, frames)| chunk.work_ms() * frames as f64).sum() }
+    fn in_flight_gpu_ms(&self) -> f64 {
+        if self.in_flight_frames == 0 { 0.0 } else { self.in_flight_frames as f64 * self.last_gpu_ms.unwrap_or(f64::INFINITY) }
+    }
     fn grant(&self, motion: bool, interval_ms: f64) -> Grant {
         let kind = usize::from(!motion);
         let chunk = self.kinds[kind];
@@ -58,10 +61,13 @@ impl Chunks {
     }
     fn submit(&mut self, grant: Grant) -> Grant {
         self.in_flight[grant.kind] += usize::from(grant.full());
+        self.in_flight_frames += 1;
         grant
     }
     fn complete(&mut self, grant: Grant, ms: [f64; 2], interval_ms: f64) {
         self.in_flight[grant.kind] -= usize::from(grant.full());
+        self.in_flight_frames = self.in_flight_frames.saturating_sub(1);
+        self.last_gpu_ms = Some(ms[1]);
         self.kinds[grant.kind].observe(grant, ms, interval_ms);
     }
 }
@@ -96,6 +102,11 @@ impl FramePace {
             let gpu_ms = busy_ms(earlier.get().copied(), submitted, Instant::now());
             chunks.lock().unwrap().complete(grant, [cpu_ms, gpu_ms], interval_ms);
         });
+    }
+    pub fn allow_stamp_preview(&self) -> bool {
+        let chunks = self.chunks.lock().unwrap();
+        let interval = self.interval_ms(0);
+        chunks.in_flight_frames == 0 || chunks.in_flight_gpu_ms() <= interval
     }
     #[cfg(test)]
     pub(crate) fn pin(&mut self, interval_ms: f64, taps: [u64; 2]) {
@@ -322,5 +333,51 @@ mod tests {
         frames(&mut chunks, false, 1, |_| 1.);
         let behind_presentations = [0; 8].map(|_| chunks.submit(chunks.grant(false, FASTEST_INTERVAL_MS)).taps);
         assert_eq!(behind_presentations, [IDLE_TAPS; 8], "frames queued behind presentations with 1 ms of their own work each");
+    }
+
+    #[test]
+    fn allow_stamp_preview_drops_when_in_flight_exceeds_interval() {
+        let mut pace = FramePace::default();
+        assert!(pace.allow_stamp_preview());
+
+        let grant = {
+            let mut c = pace.chunks.lock().unwrap();
+            let g0 = c.grant(true, FASTEST_INTERVAL_MS);
+            let g = c.submit(g0);
+            c.complete(g, [0.5, 10.0], FASTEST_INTERVAL_MS);
+            let g1 = c.grant(true, FASTEST_INTERVAL_MS);
+            c.submit(g1)
+        };
+        assert!(!pace.allow_stamp_preview());
+        pace.chunks
+            .lock()
+            .unwrap()
+            .complete(grant, [0.5, 10.0], FASTEST_INTERVAL_MS);
+        assert!(pace.allow_stamp_preview());
+
+        for _ in 0..SPACINGS {
+            pace.space(0, SLOWEST_INTERVAL_MS);
+        }
+        let g1 = {
+            let mut c = pace.chunks.lock().unwrap();
+            let g = c.grant(true, SLOWEST_INTERVAL_MS);
+            c.submit(g)
+        };
+        assert!(pace.allow_stamp_preview());
+        let g2 = {
+            let mut c = pace.chunks.lock().unwrap();
+            let g = c.grant(true, SLOWEST_INTERVAL_MS);
+            c.submit(g)
+        };
+        assert!(!pace.allow_stamp_preview());
+        pace.chunks
+            .lock()
+            .unwrap()
+            .complete(g1, [0.5, 10.0], SLOWEST_INTERVAL_MS);
+        assert!(pace.allow_stamp_preview());
+        pace.chunks
+            .lock()
+            .unwrap()
+            .complete(g2, [0.5, 10.0], SLOWEST_INTERVAL_MS);
     }
 }

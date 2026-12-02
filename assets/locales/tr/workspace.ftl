@@ -319,6 +319,7 @@ workspace-tool-description-manage-toolbars = Araç çubuklarını seçin ve sili
 workspace-tool-description-fit-canvas = Çizimin tamamını kullanılabilir alana sığdırın
 workspace-tool-description-actual-pixels = Her ekran pikselinde bir görüntü pikseli gösterin
 workspace-tool-description-settings = Uygulama tercihlerini açın
+workspace-tool-description-edit-brush = Seçili fırçanın tüm ayarlarını değiştir
 workspace-tool-description-toggle-theme = Açık ve koyu görünüm arasında geçiş yapın
 workspace-tool-description-add-layer = Yeni bir boya katmanı oluşturun
 workspace-tool-description-delete-layer = Etkin katmanı silin

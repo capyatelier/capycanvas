@@ -6,6 +6,7 @@ mod canvas;
 mod launch;
 mod canvas_bar;
 mod canvas_size;
+mod brush_settings;
 mod image_size;
 mod documents;
 mod display_color;

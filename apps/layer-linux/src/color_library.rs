@@ -943,20 +943,12 @@ impl PalettePanel {
             return;
         };
         let copy = layer_ui::NativeCopy::new(&w.localization()).palettes;
-        let dialog = adw::AlertDialog::builder().heading(if id.is_some() { &*copy.rename_title } else { &*copy.new_title }).build();
-        let common = layer_ui::CommonCopy::new(&w.localization());
-        dialog.add_responses(&[("cancel", common.cancel.as_ref()), ("save", common.save.as_ref())]);
-        dialog.set_close_response("cancel");
-        dialog.set_default_response(Some("save"));
-        dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-        let entry = gtk::Entry::builder()
-            .text(initial)
-            .max_length(64)
-            .activates_default(true)
-            .build();
-        entry.set_widget_name("palette-library-name");
         let library = self.library.borrow().clone().unwrap();
         let callback_library = library.clone();
+        let named = move |name: &str| if let Some(id) = id { Action::RenamePalette { id, name: name.into() } } else { Action::CreatePalette { name: name.into() } };
+        let (dialog, entry) = crate::alert::name_prompt(&w.localization(), if id.is_some() { &copy.rename_title } else { &copy.new_title }, initial, "palette-library-name",
+            glib::clone!(#[weak] w, #[strong] library, #[upgrade_or] Ok(()), move |name| library.check(named(name), &w.localization())));
+        entry.set_max_length(64);
         w.on_localization(glib::clone!(#[weak] dialog, #[weak] entry, #[upgrade_or] false, move |localization| {
             let common = layer_ui::CommonCopy::new(localization);
             let copy = layer_ui::NativeCopy::new(localization).palettes;
@@ -964,50 +956,17 @@ impl PalettePanel {
             crate::page_dialog::set_response_label(&dialog, "cancel", &common.cancel);
             crate::page_dialog::set_response_label(&dialog, "save", &common.save);
             entry.set_placeholder_text(Some(&copy.palette_name));
-            let action = if let Some(id) = id { Action::RenamePalette { id, name: entry.text().into() } } else { Action::CreatePalette { name: entry.text().into() } };
-            let result = callback_library.check(action, localization);
+            let result = callback_library.check(named(&entry.text()), localization);
             crate::page_dialog::set_response_enabled(&dialog, "save", result.is_ok());
             entry.set_tooltip_text(result.err().as_deref());
             true
         }));
-        entry.connect_changed(glib::clone!(
-            #[weak]
-            dialog,
-            #[weak]
-            w,
-            move |entry| {
-                let action = if let Some(id) = id {
-                    Action::RenamePalette {
-                        id,
-                        name: entry.text().into(),
-                    }
-                } else {
-                    Action::CreatePalette {
-                        name: entry.text().into(),
-                    }
-                };
-                let result = library.check(action, &w.localization());
-                crate::page_dialog::set_response_enabled(&dialog, "save", result.is_ok());
-                entry.set_tooltip_text(result.err().as_deref());
-            }
-        ));
-        dialog.set_extra_child(Some(&entry));
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak(rename_to=panel)]
             self,
             async move {
                 if crate::alert::choose_intent(dialog, &w.window, layer_ui::PalettePanelView::EDIT_DIALOG, Some("save"), &[]).await == "save" {
-                    let action = if let Some(id) = id {
-                        Action::RenamePalette {
-                            id,
-                            name: entry.text().into(),
-                        }
-                    } else {
-                        Action::CreatePalette {
-                            name: entry.text().into(),
-                        }
-                    };
-                    if panel.apply(action) {
+                    if panel.apply(named(&entry.text())) {
                         panel.browse(false);
                     }
                 }

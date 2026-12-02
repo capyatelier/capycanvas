@@ -82,6 +82,7 @@ pub(crate) trait TextureStorage:Storage {
     fn view(&self)->&wgpu::TextureView;
 }
 impl<T:TextureStorage> Resident<T> {
+    pub(crate) fn value_texture(&self)->&wgpu::Texture {self.value.texture()}
     pub(crate) fn value_view(&self)->&wgpu::TextureView {self.value.view()}
     pub(crate) fn texture_reference(&self)->Resident<crate::source_access::RawTile> {
         Resident {value:crate::source_access::RawTile {texture:self.value.texture().clone().into(),view:self.value.view().clone()},names:self.names.clone()}
@@ -153,6 +154,10 @@ impl Written {
     pub fn version(&self) -> &ContentVersion { &self.version.name }
     pub fn submission(&self) -> &Submission { &self.submission }
     pub fn intent(&self) -> Option<&Intent> { self.intent.as_ref() }
+    pub fn with_submission(mut self, submission: Submission) -> Self {
+        self.submission = submission;
+        self
+    }
 }
 
 impl<T> Resident<T> {
@@ -190,9 +195,20 @@ impl<T> Resident<T> {
         unwritten.then_some(RasterWrite { resident: self, submission, intent: None, complete: true })
     }
 
+    pub fn initialize_for<'a>(&'a mut self, intent: &Intent, submission: &'a Submission) -> Option<RasterWrite<'a, T>> {
+        let unwritten = self.names.lock().unwrap().held().is_none();
+        unwritten.then_some(RasterWrite { resident: self, submission, intent: Some(intent.clone()), complete: true })
+    }
+
     pub fn overwrite<'a>(&'a mut self,submission:&'a Submission)->Option<RasterWrite<'a,T>> {
         let ordered=self.names.lock().unwrap().held().is_none_or(|version|version.submission.submitted() || version.submission.same(submission));
         ordered.then_some(RasterWrite {resident:self,submission,intent:None,complete:true})
+    }
+
+    pub fn overwrite_for<'a>(&'a mut self,intent:&Intent,submission:&'a Submission)->Option<RasterWrite<'a,T>> {
+        let mut write=self.overwrite(submission)?;
+        write.intent=Some(intent.clone());
+        Some(write)
     }
 
     pub fn overwrite_from<'a>(&'a mut self,intent:&Intent,input:&Input,submission:&'a Submission)->Option<RasterWrite<'a,T>> {

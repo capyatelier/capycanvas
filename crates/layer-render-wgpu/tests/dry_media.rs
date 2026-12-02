@@ -1291,6 +1291,7 @@ impl RecordedFrame {
             dabs: &self.dabs,
             dab_batches: &self.batches,
             restore_rasters: &self.restore,
+            stamp_publication: None,
             time_seconds: self.time,
             view: self.view,
             document_extent: self.extent,

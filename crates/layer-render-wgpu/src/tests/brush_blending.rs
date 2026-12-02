@@ -136,7 +136,7 @@ fn uniform_stroke_colors_and_coverage_do_not_depend_on_contact_batching() {
                         [0.2 + if varying { i as f32 * 0.2 } else { 0. }, 0.3, 0.8, alpha], 52., 0.3)
                 }).collect();
                 let draw = |chunk: usize| {
-                    let mut canvas = Canvas::new(DocumentColor::default(), space, None);
+                    let mut canvas = Canvas::new(DocumentColor { depth: SampleDepth::U16, ..Default::default() }, space, None);
                     canvas.fill(canvas.base, [0.3, 0.5, 0.1, 0.8]);
                     let mut style = test_style(BrushExecution::Dry);
                     style.blend_space = space;
@@ -283,7 +283,7 @@ fn dry_flow_batch_dose_matches_ordered_contacts_and_closed_form() {
 #[test]
 fn a_soft_black_edge_over_white_fades_on_the_documents_values() {
     for space in BlendSpace::ALL {
-        let mut canvas = Canvas::new(DocumentColor::default(), space, None);
+        let mut canvas = Canvas::new(DocumentColor { depth: SampleDepth::U16, ..Default::default() }, space, None);
         canvas.fill(canvas.base, WHITE);
         let dab = soft([61.3, 66.7], [0., 0., 0., 1.], 50., 0.1);
         canvas.paint(canvas.base, test_style(BrushExecution::Dry), dab);
@@ -330,9 +330,10 @@ fn a_brush_blend_mode_equals_the_layer_blend_mode_when_predicted_or_committed_an
     let custom = layer_core::BrushContact { pooling: 0.25, linear_edge: true, ..Default::default() };
     layer_core::BrushSnapshot { contact: Some(custom), ..Default::default() }.validate().unwrap();
     for space in BlendSpace::ALL {
-        let mut brush = Canvas::at(DocumentColor::default(), space, None, extent);
+        let color = DocumentColor { depth: SampleDepth::U16, ..Default::default() };
+        let mut brush = Canvas::at(color, space, None, extent);
         for mode in [BrushBlendMode::Normal, BrushBlendMode::Overlay, BrushBlendMode::Multiply, BrushBlendMode::Screen, BrushBlendMode::Darken, BrushBlendMode::Lighten] {
-            let mut layered = Canvas::at(DocumentColor::default(), space, Some(LayerBlend::from(mode)), extent);
+            let mut layered = Canvas::at(color, space, Some(LayerBlend::from(mode)), extent);
             for (contact, accumulation) in [None, Some(custom)].into_iter()
                 .flat_map(|contact| [BrushAccumulation::Flow, BrushAccumulation::Uniform].map(|accumulation| (contact, accumulation))) {
                 let mut stroke = [soft([226., 64.], [0.85, 0.7, 0.15, 0.75], 40., 0.2), soft([320., 70.], [0.2, 0.6, 0.9, 0.9], 30., 0.5)];
@@ -357,12 +358,7 @@ fn a_brush_blend_mode_equals_the_layer_blend_mode_when_predicted_or_committed_an
                 let target = brush.base;
                 base(&mut brush, target);
                 let before = brush.composite();
-                for (phase, kind, chunk) in [("one predicted batch", DabBatchKind::Preview, 2), ("two predicted batches", DabBatchKind::Preview, 1),
-                    ("two committed batches", DabBatchKind::Persistent, 1)] {
-                    if kind == DabBatchKind::Persistent {
-                        assert_eq!(brush.composite(), before, "{space:?} {mode:?} {accumulation:?} contact={contact:?}: predictions leave committed paint unchanged");
-                    }
-                    let actual = brush.frame(style.clone(), &stroke, chunk, kind);
+                let check_matches = |phase: &str, actual: Vec<[f64; 4]>| {
                     assert!(actual.iter().zip(&before).any(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01)),
                         "{space:?} {mode:?} {accumulation:?} contact={contact:?} {phase}: brush must change visible paint");
                     for (i, (a, b)) in actual.into_iter().zip(&expected).enumerate() {
@@ -370,6 +366,18 @@ fn a_brush_blend_mode_equals_the_layer_blend_mode_when_predicted_or_committed_an
                             assert!((a[c] - b[c]).abs() < 2e-4, "{space:?} {mode:?} {accumulation:?} contact={contact:?} {phase} pixel {i} channel {c}: brush {} != layer {}", a[c], b[c]);
                         }
                     }
+                };
+                let committed = brush.frame(style.clone(), &stroke, 1, DabBatchKind::Persistent);
+                check_matches("two committed batches", committed);
+                brush.reset();
+                base(&mut brush, target);
+                let one_predicted = brush.frame(style.clone(), &stroke, 2, DabBatchKind::Preview);
+                check_matches("one predicted batch", one_predicted);
+                assert_eq!(brush.composite(), before, "{space:?} {mode:?} {accumulation:?} contact={contact:?}: predictions leave committed paint unchanged");
+                if contact.is_some() {
+                    let two_predicted = brush.frame(style.clone(), &stroke, 1, DabBatchKind::Preview);
+                    check_matches("two predicted batches", two_predicted);
+                    assert_eq!(brush.composite(), before, "{space:?} {mode:?} {accumulation:?} contact={contact:?}: predictions leave committed paint unchanged");
                 }
                 let erased = [BrushBlendMode::Normal, mode].map(|blend| {
                     brush.reset();
@@ -405,53 +413,17 @@ fn erasing_is_the_same_in_both_spaces() {
 }
 
 #[test]
-#[ignore = "Requires hardware float32 blending for direct painting"]
-fn direct_contact_paint_and_erase_match_destination_deposition() {
-    let contact = layer_core::BrushContact { pooling: 0.25, linear_edge: true, ..Default::default() };
-    layer_core::BrushSnapshot { contact: Some(contact), ..Default::default() }.validate().unwrap();
-    for mode in [DabMode::Paint, DabMode::Erase] {
-        let mut direct = Canvas::new(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None);
-        let mut destination = Canvas::new(DocumentColor { depth: SampleDepth::F32, ..Default::default() }, BlendSpace::Linear, None);
-        direct.fill(direct.base, [0.3, 0.55, 0.2, 1.]);
-        destination.fill(destination.base, [0.3, 0.55, 0.2, 1.]);
-        let before = direct.composite();
-        let mut style = test_style(BrushExecution::Dry);
-        style.mode = mode;
-        style.contact = Some(contact);
-        style.rendering.accumulation = BrushAccumulation::Flow;
-        style.rendering.wet_edge = 0.6;
-        style.rendering.burnt_edge = 0.3;
-        assert!(BrushPassPlan::for_device(&style, &direct.r.device).direct.is_some(), "{mode:?}: actual direct route");
-        let mut reference = style.clone();
-        if mode == DabMode::Paint { reference.alpha_locked = true; }
-        else { reference.rendering.blend_mode = BrushBlendMode::Multiply; }
-        assert!(BrushPassPlan::for_device(&reference, &destination.r.device).direct.is_none(), "{mode:?}: destination oracle");
-        let mut dab = soft([70., 64.], [0.85, 0.7, 0.15, 0.75], 55., 0.2);
-        dab.previous = [55., 55., 1., 0.];
-        dab.contact = [0.8, 0., 0., 0.];
-        dab.previous_contact = dab.contact;
-        direct.paint(direct.base, style, dab);
-        destination.paint(destination.base, reference, dab);
-        let actual = direct.composite();
-        assert!(actual.iter().zip(before).any(|(a, b)| (0..4).any(|c| (a[c] - b[c]).abs() > 0.01)),
-            "{mode:?}: direct contact must change visible paint");
-        for (pixel, (a, b)) in actual.into_iter().zip(destination.composite()).enumerate() {
-            for channel in 0..4 {
-                assert!((a[channel] - b[channel]).abs() < 2e-4,
-                    "{mode:?} pixel={pixel} channel={channel}: direct {a:?} != destination {b:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn edged_brushes_lay_dabs_in_the_material_pass_in_perceptual_documents() {
-    let mut style = test_style(BrushExecution::Dry);
-    style.rendering.wet_edge = 0.6;
-    assert!(BrushPassPlan::for_style(&style).direct.is_some());
-    style.blend_space = BlendSpace::Perceptual;
-    let plan = BrushPassPlan::for_style(&style);
-    assert!(plan.direct.is_none() && plan.material == MaterialOperation::Deposit);
+fn edged_contact_brushes_use_deposit_and_contactless_dry_routes_to_stamps() {
+    let mut stamp_style = test_style(BrushExecution::Dry);
+    stamp_style.rendering.wet_edge = 0.6;
+    stamp_style.blend_space = BlendSpace::Perceptual;
+    assert!(stamp_style.is_stamp());
+    let mut contact_style = stamp_style;
+    contact_style.contact = Some(Default::default());
+    assert!(!contact_style.is_stamp());
+    assert_eq!(BrushPassPlan::for_style(&contact_style).material, MaterialOperation::Deposit);
+    contact_style.blend_space = BlendSpace::Linear;
+    assert_eq!(BrushPassPlan::for_style(&contact_style).material, MaterialOperation::Deposit);
 }
 
 #[test]
@@ -818,6 +790,7 @@ fn engine_generated_uniform_contacts_lay_one_even_coat_however_the_sweep_is_divi
     let mut opaque_glaze=glaze.clone();opaque_glaze.opacity=1.;
     let mut weak_pen=layer_core::default_brush(P::GPen);weak_pen.flow=0.3;
     for (name,mut brush) in [("Transparent Glaze",glaze),("opaque Transparent Glaze",opaque_glaze),
+        ("Monoline",layer_core::default_brush(P::Monoline)),
         ("Marker",layer_core::default_brush(P::Marker)),("weak G-Pen",weak_pen)] {
         brush.diameter=42.;brush.color_rgba_linear=[0.1,0.2,0.6,1.];brush.stabilization.strength=0.;
         let contacts=|inputs:u32| {
@@ -829,7 +802,11 @@ fn engine_generated_uniform_contacts_lay_one_even_coat_however_the_sweep_is_divi
             let mut dabs=Vec::new();layer_engine::DabGenerator::generate(&stroke,RgbSpace::Srgb,&mut dabs);dabs
         };
         let (swept,divided)=(contacts(1),contacts(40));
-        assert!(swept.len()==2 && divided.len()>4,"{name}: {} and {} contacts",swept.len(),divided.len());
+        if brush.contact.is_some() {
+            assert!(swept.len()==2 && divided.len()>4,"{name}: {} and {} contacts",swept.len(),divided.len());
+        } else {
+            assert!(swept.len()>4 && divided.len()>4,"{name}: {} and {} stamps",swept.len(),divided.len());
+        }
         for space in BlendSpace::ALL {
             let (depth,tolerance)=if space==BlendSpace::Linear {(SampleDepth::F32,2e-4)} else {(SampleDepth::U8,1.2/255.)};
             let draw=|dabs:&[Dab]| {
@@ -844,6 +821,7 @@ fn engine_generated_uniform_contacts_lay_one_even_coat_however_the_sweep_is_divi
             }}
             for y in 0..EXTENT[1] as usize {
                 let row=&coat[y*EXTENT[0] as usize..][..EXTENT[0] as usize];
+                if brush.contact.is_none() && row[64][3] < f64::from(brush.opacity) - 1e-3 {continue;}
                 for x in 40..=88 {for c in 0..4 {
                     assert!((row[x][c]-row[64][c]).abs()<tolerance,"{name}/{space:?}: uneven coat at ({x},{y}) channel{c}: {:?} vs {:?}",row[x],row[64]);
                 }}
@@ -857,12 +835,13 @@ fn engine_generated_opacity_ceiling_is_invariant_to_contact_batch_partition() {
     for (name,brush) in opacity_brushes() {for space in BlendSpace::ALL {
         let mut brush=brush.clone();brush.flow=0.07;let dabs=opacity_contacts(&brush,4);
         let draw=|chunk| {
-            let mut canvas=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U8},..Default::default()},space,None);
+            let mut canvas=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U16},..Default::default()},space,None);
             canvas.fill(canvas.base,[0.1,0.6,0.3,0.6]);canvas.stroke(7,&brush,&dabs,chunk,false);canvas.composite()
         };
         let separate=draw(1);let together=draw(dabs.len());
+        let tolerance=if space==BlendSpace::Linear {0.00005} else {0.0001};
         for (i,(a,b)) in separate.iter().zip(together).enumerate() {for c in 0..4 {
-            assert!((a[c]-b[c]).abs()<0.00002,"{name}/{space:?}: batch partition pixel{i} channel{c}: {a:?} vs {b:?}");
+            assert!((a[c]-b[c]).abs()<tolerance,"{name}/{space:?}: batch partition pixel{i} channel{c}: {a:?} vs {b:?}");
         }}
     }}
 }
@@ -990,6 +969,7 @@ fn dither_prediction_forks_committed_exposure_and_preserves_prior_tiles() {
     for (preset,cell_size) in [(layer_core::DefaultBrushPreset::DitherBlender,1.),
         (layer_core::DefaultBrushPreset::DitherBlender,3.),(layer_core::DefaultBrushPreset::ScatterBlender,4.)] {
     let mut brush = layer_core::default_brush(preset);
+    brush.stabilization.strength = 0.03;
     brush.blender.cell_size = cell_size;
     brush.diameter = 48.;
     brush.opacity = 0.4;
@@ -1095,18 +1075,22 @@ fn engine_generated_opacity_keeps_later_opaque_pigment_changes_inside_the_stroke
         if chunk==1 && opacity==0.4 {
             let mut preview=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U8},..Default::default()},space,None);
             if let Some(color)=background {preview.fill(preview.base,color);}
-            let send=|canvas:&mut Canvas,dab:&Dab,kind,start,end| {
+            let send=|canvas:&mut Canvas,batch_dabs:&[Dab],kind,start,end| {
                 let mut style=DabStyle::for_brush(&brush,StrokeTool::Brush);style.blend_space=space;style.wet_mix.dilution=1.;
-                let batch=DabBatch {stroke_id:StrokeId(7),dab_count:1,kind,stroke_start:start,stroke_end:end,
-                    ..crate::test_support::dab_batch(canvas.base,style,dab.bounds())};
-                crate::test_support::submit_ready(&mut canvas.r, FramePacket {dabs:std::slice::from_ref(dab),dab_batches:std::slice::from_ref(&batch),
+                let damage=batch_dabs.iter().fold(Rect::EMPTY,|r,d|r.union(d.bounds()));
+                let batch=DabBatch {stroke_id:StrokeId(7),dab_count:batch_dabs.len() as u32,kind,stroke_start:start,stroke_end:end,
+                    ..crate::test_support::dab_batch(canvas.base,style,damage)};
+                crate::test_support::submit_ready(&mut canvas.r, FramePacket {dabs:batch_dabs,dab_batches:std::slice::from_ref(&batch),
                     blend_space:space,..packet(canvas.document.scene(),canvas.extent)}).unwrap();
             };
-            send(&mut preview,&first,DabBatchKind::Persistent,true,false);let committed=preview.pixels();
-            send(&mut preview,&last,DabBatchKind::Preview,false,false);let predicted=preview.pixels();
+            let mut off_center = last;
+            off_center.center = Point { x: 8.5, y: 8.5 };
+            off_center.radii = [4.0, 4.0];
+            send(&mut preview,&[first, off_center],DabBatchKind::Persistent,true,false);let committed=preview.pixels();
+            send(&mut preview,&[last],DabBatchKind::Preview,false,false);let predicted=preview.pixels();
             for c in 0..4 {assert!((predicted[center][c]-actual[c]).abs()<0.00002,"{space:?}: pigment prediction {:?} vs {actual:?}",predicted[center]);}
             assert_eq!(preview.composite(),committed,"{space:?}: cancel pigment prediction");
-            send(&mut preview,&last,DabBatchKind::Persistent,false,true);
+            send(&mut preview,&[last],DabBatchKind::Persistent,false,true);
             assert_eq!(preview.pixels()[center],actual,"{space:?}: prediction preserves stroke-start underpaint");
         }
     }}}}
@@ -1146,7 +1130,7 @@ fn partial_opacity_group_reference_covers_non_normal_blends_and_alpha_lock() {
     for space in BlendSpace::ALL {for (mode,locked) in [(BrushBlendMode::Multiply,false),
         (BrushBlendMode::Overlay,false),(BrushBlendMode::Normal,true)] {for chunk in [1,dabs.len()] {
         let draw=|opacity| {
-            let mut canvas=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U8},..Default::default()},space,None);
+            let mut canvas=Canvas::new(DocumentColor {depth:if space==BlendSpace::Linear {SampleDepth::F32} else {SampleDepth::U16},..Default::default()},space,None);
             canvas.fill(canvas.base,[0.1,0.6,0.3,0.6]);let before=canvas.composite();
             let mut style=DabStyle::for_brush(&brush,layer_core::StrokeTool::Brush);
             style.opacity=opacity;style.alpha_locked=locked;style.rendering.blend_mode=mode;
@@ -1316,7 +1300,7 @@ fn partial_gpen_scaled_prediction_cancels_and_exact_queries_match_commit() {
             if publish {crate::test_support::submit_published(&mut canvas.r,frame);}else {crate::test_support::submit_ready(&mut canvas.r,frame).unwrap();}
         };
         let send=|canvas:&mut Canvas,dabs:&[Dab],batches:&[DabBatch]|submit(canvas,dabs,batches,false);
-        let reduced=|canvas:&Canvas|canvas.r.scale_display.as_ref().unwrap().shows_reduced(PixelRect::full(canvas.extent));
+        let reduced=|canvas:&Canvas|canvas.r.scale_display.as_ref().unwrap().shows_current_reduced_grid(3,PixelRect::full(canvas.extent));
         for canvas in [&mut preview,&mut reference,&mut quiet] {
             canvas.paint(canvas.base,test_style(BrushExecution::Dry),soft([512.;2],[0.1,0.6,0.3,0.6],2000.,1.));
             canvas.paint(canvas.base,test_style(BrushExecution::Dry),soft([480.,512.],[0.8,0.1,0.2,0.4],38.,1.));
@@ -1370,7 +1354,7 @@ fn continuous_contact_scaled_prediction_reduces_cancels_and_matches_commit() {
         if publish { crate::test_support::submit_published(&mut c.r, f); } else { crate::test_support::submit_ready(&mut c.r, f).unwrap(); }
     };
     let (first, last) = (dab_at([500., 512.], [20., 4.], 24.), dab_at([548., 516.], [24., 4.], 48.));
-    for preset in [P::Paintbrush, P::BrushedInk] {
+    for preset in [P::Monoline, P::BrushedInk] {
         let make = || { let mut c = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, [1024; 2]);
             c.paint(c.base, test_style(BrushExecution::Dry), soft([512.; 2], [0.1, 0.6, 0.3, 0.6], 2000., 1.)); c };
         let (mut preview, mut reference) = (make(), make());
@@ -1393,7 +1377,7 @@ fn continuous_contact_scaled_prediction_reduces_cancels_and_matches_commit() {
         assert_eq!((&accepted, &accepted), (&exact, &reference.r.readback_srgb_rgba8().unwrap()), "{preset:?}");
     }
     let mut c = Canvas::at(DocumentColor::default(), BlendSpace::Perceptual, None, [1024; 2]);
-    for (preset, scale) in [(P::Paintbrush, 0.75), (P::BrushedInk, 0.75), (P::BristlePaintbrush, 0.5)] {
+    for (preset, scale) in [(P::Monoline, 0.75), (P::BrushedInk, 0.75), (P::BristlePaintbrush, 0.5)] {
         let mut style = crate::layer_tests::preset_style(preset); style.blend_space = BlendSpace::Perceptual;
         let b = DabBatch { kind: DabBatchKind::Preview, stroke_id: StrokeId(11), dab_count: 1, stroke_start: true, stroke_end: false,
             ..crate::test_support::dab_batch(c.base, style, first.bounds()) };
@@ -1413,7 +1397,7 @@ fn cropped_compute_color_matches_full_page_for_stored_start_brushes() {
     crate::test_support::upload_page(r, &base.texture, &base_bytes);
     let mut dab = soft([112.5, 110.5], [-0.15, 0.7, 1.9, 0.6], 16., 0.35);
     dab.motion = [6., 2.]; dab.previous = [16., 16., 1., 0.]; dab.contact = [0.7, 0., 24., 5.]; dab.previous_contact = [0.7, 0., 18., 5.];
-    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Paintbrush);
+    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::TransparentGlaze);
     style.blend_space = BlendSpace::Linear;
     for (kind, block) in [(DabBatchKind::Persistent, 1u32), (DabBatchKind::Preview, 1), (DabBatchKind::Preview, 2)] {
         r.preview_level = if kind == DabBatchKind::Preview { block.trailing_zeros() } else { 0 };

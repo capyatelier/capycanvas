@@ -376,7 +376,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleSource::Medium { group } => (
                 group.localized_label(self.localization()).to_string(),
                 group.icon(),
-                state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.preset) == group,
+                state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.base) == group,
                 true,
             ),
             BubbleSource::Control { control } => control_face(state, control),
@@ -484,7 +484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn saved_ring(&self, brush: u32) -> Option<Vec<String>> {
-        self.state.workspace.layout.bubbles.ring(brush).map(|saved| {
+        self.state.workspace.layout.bubbles.ring(self.tools.base_id(brush)).map(|saved| {
             saved.iter().map(|id| tool_settings::row(id)).fold(Vec::new(), |mut ring, id| {
                 if !ring.iter().any(|kept: &String| kept == id) {
                     ring.push(id.to_owned());
@@ -497,7 +497,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn ring_settings(&self, brush: u32, snapshot: &BrushSnapshot, controls: &[ToolSetting], applicable: impl Fn(&str) -> Option<ToolSetting>) -> Vec<ToolSetting> {
         match self.saved_ring(brush) {
             Some(saved) => saved.iter().filter_map(|id| applicable(id)).collect(),
-            None => tool_settings::ring_defaults(brush, snapshot, controls).into_iter().filter_map(|id| tool_settings::shown(controls, id).cloned()).collect(),
+            None => tool_settings::ring_defaults(self.tools.base_id(brush), snapshot, controls).into_iter().filter_map(|id| tool_settings::shown(controls, id).cloned()).collect(),
         }
     }
 
@@ -848,9 +848,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 })
             }
             BubbleAction::ToggleRingSetting { brush, setting } => {
-                let preset = tools::preset(brush)?;
-                let snapshot = self.tools.brush(preset);
-                let controls = tool_settings::controls(brush, &snapshot, self.localization());
+                let snapshot = self.tools.brush(brush)?;
+                let controls = tool_settings::controls(self.tools.base_id(brush), &snapshot, self.localization());
                 let mut shown = self.saved_ring(brush)
                     .unwrap_or_else(|| tool_settings::ring_defaults(brush, &snapshot, &controls).into_iter().map(str::to_owned).collect());
                 let applicable = tool_settings::applicable(brush, &snapshot, self.localization());
@@ -862,9 +861,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     return Err(self.localization().text(MessageId::WORKSPACE_BUBBLE_RING_FULL).to_string());
                 }
-                let source = BubbleSource::Control { control: ToolbarControl::Brush { id: brush } };
+                let base = self.tools.base_id(brush);
+                let source = BubbleSource::Control { control: ToolbarControl::Brush { id: base } };
                 self.edit_bubbles(LayoutChange::Bubble { action: LayoutPanelAction::Customized, source }, |layout| {
-                    layout.bubbles.set_ring(brush, shown);
+                    layout.bubbles.set_ring(base, shown);
                     Ok(())
                 })
             }
@@ -1469,7 +1469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn tool_name(&self, bubble: &ToolBubble, view: &BubbleView) -> Option<String> {
-        let brush = |id: u32| tools::brush_label_localized(id, self.localization()).map(|label| label.to_string());
+        let brush = |id: u32| self.tools.label(id, self.localization()).map(|label| label.to_string());
         match (view.kind, bubble.source) {
             (BubbleKind::Medium, BubbleSource::Medium { group }) => brush(self.tools.group(group)),
             (BubbleKind::Dial, BubbleSource::Control { control }) => match self.group_variant(control.tool_group()?) {
@@ -1482,9 +1482,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn ring_menu(&self, brush: u32) -> Option<Vec<ContextMenuItem>> {
-        let snapshot = self.tools.brush(tools::preset(brush).ok()?);
-        let controls = tool_settings::controls(brush, &snapshot, self.localization());
-        let applicable = tool_settings::applicable(brush, &snapshot, self.localization());
+        let snapshot = self.tools.brush(brush).ok()?;
+        let base = self.tools.base_id(brush);
+        let controls = tool_settings::controls(base, &snapshot, self.localization());
+        let applicable = tool_settings::applicable(base, &snapshot, self.localization());
         let shown: Vec<_> = self.ring_settings(brush, &snapshot, &controls, |id| tool_settings::shown(&applicable, id).cloned()).into_iter().map(|c| c.id).collect();
         let count = self.saved_ring(brush).map_or(shown.len(), |saved| saved.len());
         let rows = applicable

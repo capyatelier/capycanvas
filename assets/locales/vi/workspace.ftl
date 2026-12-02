@@ -318,6 +318,7 @@ workspace-tool-description-manage-toolbars = Chọn và xóa thanh công cụ
 workspace-tool-description-fit-canvas = Hiện toàn bộ bản vẽ vừa trong không gian có sẵn
 workspace-tool-description-actual-pixels = Hiện mỗi pixel ảnh trên một pixel màn hình
 workspace-tool-description-settings = Mở tùy chọn ứng dụng
+workspace-tool-description-edit-brush = Thay đổi mọi cài đặt của cọ đang chọn
 workspace-tool-description-toggle-theme = Chuyển giữa giao diện sáng và tối
 workspace-tool-description-add-layer = Tạo lớp vẽ mới
 workspace-tool-description-delete-layer = Xóa lớp hiện tại

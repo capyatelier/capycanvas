@@ -315,7 +315,7 @@ fn published_tool_set_metrics_match_typed_panel_presentations() {
     for panel in [Panel::Brushes, Panel::BrushSets, Panel::SculptSets, Panel::Tools] {
         for sets_column in [false, true] {
             for actions in [vec![], vec![UiAction::Invoke { command: CommandId::TonalSelect }]] {
-                let view = ToolSetView { groups: vec![item(&UiAction::Invoke { command: CommandId::Undo })], subtools: actions.iter().map(item).collect() };
+                let view = ToolSetView { edit: None, groups: vec![item(&UiAction::Invoke { command: CommandId::Undo })], subtools: actions.iter().map(item).collect() };
                 let projected = toolbar_ui(ToolbarUiRequest::ToolSetPresentation { panel, sets_column, actions }, &localizer).unwrap();
                 let typed = serde_json::to_value(view.presentation(panel, sets_column)).unwrap();
                 for (key, value) in projected.as_object().unwrap() { assert_eq!(&typed[key], value, "{panel:?}/{sets_column}: {key}"); }

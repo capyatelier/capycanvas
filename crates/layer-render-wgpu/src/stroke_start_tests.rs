@@ -94,7 +94,8 @@ fn assert_matches_copied_starts(shared: &mut Canvas, copied: &mut Canvas, expect
 
 #[test]
 fn a_paintbrush_stroke_over_empty_pages_starts_from_the_shared_zero_page() {
-    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
+    style.opacity = 0.5;
     assert!(style.opacity < 1.);
     let dabs = line([60., 380.], [700., 400.], 70., [0.7, 0.2, 0.1, 1.]);
     let [mut shared, mut copied] = [false, true].map(Canvas::new);
@@ -119,7 +120,8 @@ fn a_blender_stroke_from_paint_into_empty_pages_starts_them_from_the_shared_zero
 
 #[test]
 fn a_page_painted_earlier_in_the_stroke_keeps_reading_its_zero_start() {
-    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
+    style.opacity = 0.5;
     let out = line([60., 380.], [400., 390.], 70., [0.2, 0.6, 0.3, 1.]);
     let back = line([450., 400.], [330., 370.], 60., [0.2, 0.6, 0.3, 1.]);
     let onward = line([330., 370.], [700., 380.], 60., [0.2, 0.6, 0.3, 1.]);
@@ -159,7 +161,8 @@ fn a_frame_held_on_its_brush_compile_sleeps_on_the_compile_instead_of_asking_for
 
 #[test]
 fn from_persistent_preview_allocates_no_stroke_start_and_matches_commit() {
-    let style = crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
+    style.opacity = 0.5;
     let base_style = crate::tests::test_style(BrushExecution::Dry);
     let base_dabs = line([50., 360.], [710., 410.], 90., [0.2, 0.5, 0.7, 0.85]);
     let make = || { let mut c = Canvas::new(false); c.stroke(&base_dabs, &base_style, 1, [true, true]); c };

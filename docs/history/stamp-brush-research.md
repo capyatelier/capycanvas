@@ -29,8 +29,9 @@ Adreno 735 GPUs; the measurements replace the model where they disagree.
 
   Two paths sit beside it: a **stamp mixing path** (a pickup pass and then the
   normal deposit) for colour-mixing brushes, and a **ribbon** path for tips drawn
-  along the stroke as a strip. When zoomed out, the live stroke evaluates at
-  display resolution and full resolution catches up from a dab journal.
+  along the stroke as a strip. When zoomed out, the live preview evaluates at
+  display resolution while accepted ink stays at full resolution every frame; a
+  dab-journal catch-up was measured and dropped.
 
   A swept-integral path and an order-free super-dab were dropped after device
   measurements: tip-resolution tiles are faster than the super-dab and stay

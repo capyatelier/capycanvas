@@ -29,6 +29,10 @@ mod color_editor;
 mod proof;
 #[path = "effect_color_tests.rs"]
 mod effect_color;
+#[path = "brush_settings_tests.rs"]
+mod brush_settings_editor;
+#[path = "stamp_brush_tests.rs"]
+mod stamp_brushes;
 #[path = "paper_tests.rs"]
 mod paper;
 #[path = "export_resize_tests.rs"]

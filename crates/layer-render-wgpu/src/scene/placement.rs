@@ -241,6 +241,12 @@ impl Scene {
         self.placed_plane_jobs(r, placement, tile, background, plane != RasterPlane::Color, |this, c| {
             if plane == RasterPlane::Color {
                 let inputs = this.color_inputs(r,scene,target,c,accepted)?;
+                if r.stamp_overlay_touches(target, c) {
+                    let base = inputs[0].as_ref().map(|i| &i.view);
+                    let page = this.reserve(r)?;
+                    this.resolve_stamp_into(r, target, scene.color_mode(target), c, base, page, 0)?;
+                    return Ok((Some(ColorInput { view: this.pool[page].view.clone(), lease: None }), Some(page)));
+                }
                 return match inputs {
                     [Some(base), Some(flow)] => {
                         let page = this.alloc(r, wgpu::Color::TRANSPARENT)?;
@@ -253,18 +259,30 @@ impl Scene {
                     [None, None] => Ok((None, None)),
                 };
             }
-            let view=if plane==RasterPlane::Mask {this.mask_input(r,source,mask.unwrap().1,c,accepted)?}else {this.scalar_input(r,scene,source,plane,c,accepted)?};
+            if plane == RasterPlane::Mask {
+                let resolved = this.mask_page(r, source, mask.unwrap().1, c, accepted)?;
+                return Ok(match resolved {
+                    Some((view, scratch)) => (Some(ColorInput { view, lease: None }), scratch),
+                    None => (None, None),
+                });
+            }
+            let view = this.scalar_input(r, scene, source, plane, c, accepted)?;
             Ok((view.map(|view|ColorInput {view,lease:None}),None))
         })
     }
 
-    pub(super) fn mask_page(&mut self,r:&WgpuRasterizer,id:SourceTarget,source:&CoverageSource,tile:[u32;2],accepted:&mut sources::AcceptedInputs)->Result<Option<wgpu::TextureView>,GpuRasterError> {
-        self.mask_input(r,id,source,tile,accepted)
+    pub(super) fn mask_page(&mut self,r:&WgpuRasterizer,id:SourceTarget,source:&CoverageSource,tile:[u32;2],accepted:&mut sources::AcceptedInputs)->Result<Option<(wgpu::TextureView, Option<usize>)>,GpuRasterError> {
+        let base = self.mask_input(r,id,source,tile,accepted)?;
+        if r.stamp_overlay_touches(id, tile) {
+            let page = self.reserve(r)?;
+            if self.resolve_stamp_into(r, id, layer_core::color::LayerColorMode::FullColor, tile, base.as_ref(), page, 0)? {
+                return Ok(Some((self.pool[page].view.clone(), Some(page))));
+            }
+            self.free(page);
+        }
+        Ok(base.map(|view| (view, None)))
     }
 
-    /// Document page `tile` of a paint layer whose pixel (0, 0) lies `offset`
-    /// pixels further on, as its color and, while a stroke previews a flow
-    /// over that color, the flow.
     pub(super) fn placed_color(
         &mut self, r: &WgpuRasterizer, scene: SceneView<'_>, target: SourceTarget, placement:&Placement, tile: [u32; 2],
      accepted:&mut sources::AcceptedInputs) -> Result<(usize, Option<usize>), GpuRasterError> {
@@ -272,6 +290,12 @@ impl Scene {
             .try_fold(false,|present,&c|Ok::<_,GpuRasterError>(present|accepted.color(r,scene,target,c)?[1].is_some()))?;
         let mut plane = |this: &mut Self, flow: bool| this.placed_plane_jobs(r, placement, tile, 0., false, |this, c| {
             let [color, overlay] = this.color_inputs(r,scene,target,c,accepted)?;
+            if !flow && r.stamp_overlay_touches(target, c) {
+                let base = color.as_ref().map(|i| &i.view);
+                let page = this.reserve(r)?;
+                this.resolve_stamp_into(r, target, scene.color_mode(target), c, base, page, 0)?;
+                return Ok((Some(ColorInput { view: this.pool[page].view.clone(), lease: None }), Some(page)));
+            }
             Ok((if flow { overlay } else { color }, None))
         });
         let color = plane(self, false)?;

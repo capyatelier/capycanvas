@@ -81,6 +81,16 @@ impl CanvasRenderer for AttachedRenderer {
         Ok(())
     }
     fn has_pending_submission(&self) -> bool { self.0.as_ref().is_some_and(|gpu| gpu.has_pending_submission()) }
+    fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+        if let Some(gpu) = self.0.as_mut() {
+            gpu.set_stamp_display(display);
+        }
+    }
+    fn expedite_pending_merge(&mut self) {
+        if let Some(gpu) = self.0.as_mut() {
+            gpu.expedite_pending_merge();
+        }
+    }
     fn can_submit(&self) -> bool {
         self.0.as_ref().is_none_or(|gpu| gpu.can_submit())
     }

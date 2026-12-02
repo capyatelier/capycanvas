@@ -279,7 +279,7 @@ pub(crate) struct Cache {
     output: Vec<Image>,
     output_charge: crate::residency::Charge,
     used: Vec<scratch::Usage>,
-    pixels: pages::Pixels,
+    pub(crate) pixels: pages::Pixels,
     cells: std::sync::Mutex<pages::Cells>,
     above: pages::Pixels,
     above_revision: Option<(graph::Node,u64)>,
@@ -638,12 +638,33 @@ fn source_coarse_level(plan: display_mips::Plan) -> u32 {
     display_mips::Plan::new(plan.extent).map_or(8, |p| p.level).max(plan.level + 2)
 }
 
-fn dab_reach(packet:FramePacket<'_>)->impl Iterator<Item=DocRect>+'_ {
-    packet.dab_batches.iter().map(move|batch| {
-        let offset=packet.scene.target_offset(batch.target).map(|value|value as f64);
-        let at=|value:f32,axis:usize,round:fn(f64)->f64|round(f64::from(value)+offset[axis]) as i64;
-        DocRect {min:[at(batch.damage.min.x,0,f64::floor),at(batch.damage.min.y,1,f64::floor)],max:[at(batch.damage.max.x,0,f64::ceil),at(batch.damage.max.y,1,f64::ceil)]}
-    }).filter(|reach|!reach.is_empty())
+fn dab_reach(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Vec<DocRect> {
+    let mut out = Vec::new();
+    let mut stamp_targets = BTreeSet::new();
+    for batch in packet.dab_batches {
+        if is_stamp_batch(batch) {
+            if stamp_targets.insert(batch.target) {
+                let offset = packet.scene.target_offset(batch.target);
+                for rect in r.stamp_frame_damage_regions(batch.target) {
+                    let translated = DocRect::from(rect).translated(offset);
+                    if !translated.is_empty() {
+                        out.push(translated);
+                    }
+                }
+            }
+            continue;
+        }
+        let offset = packet.scene.target_offset(batch.target).map(|value| value as f64);
+        let at = |value: f32, axis: usize, round: fn(f64) -> f64| round(f64::from(value) + offset[axis]) as i64;
+        let reach = DocRect {
+            min: [at(batch.damage.min.x, 0, f64::floor), at(batch.damage.min.y, 1, f64::floor)],
+            max: [at(batch.damage.max.x, 0, f64::ceil), at(batch.damage.max.y, 1, f64::ceil)],
+        };
+        if !reach.is_empty() {
+            out.push(reach);
+        }
+    }
+    out
 }
 
 fn samples_next(view:layer_render::ViewState,level:u32)->bool {
@@ -1143,7 +1164,7 @@ impl Cache {
         }
         if view && !holding && stroking {self.begin_contact(scene,r,packet,encoder,*retained,budget)?;}
         let live=self.gesture.is_some();
-        let lane=if view && stroking && !live {self.lane_cells(packet)}else {Vec::new()};
+        let lane=if view && stroking && !live {self.lane_cells(r,packet)}else {Vec::new()};
         if !lane.is_empty() {
             let exact=self.build_halves(scene,r,packet,encoder,budget,*retained,lane,Class::Authored,true,Some(crate::frame_demand::Allowance::Fresh))?;
             for (key,wait) in exact.blocks {self.block(key.plan().bounds,wait);}
@@ -1163,7 +1184,7 @@ impl Cache {
         let pages::Selection {mut copies,mut composes,..}=selection;
         let halves=if view && !live {self.edit_cells(packet,budget)}else {Vec::new()};
         let pivot=if halves.is_empty() {None}else {self.pivot_allowance(r)};
-        let own=if view && stroking && !packet.dab_batches.iter().any(|batch|batch.target.is_coverage()) {self.dab_cells(packet)}else {Vec::new()};
+        let own=if view && stroking && !packet.dab_batches.iter().any(|batch|batch.target.is_coverage()) {self.dab_cells(r,packet)}else {Vec::new()};
         let target=if transition && !direct {Root::Store}else {Root::Window};
         let mut blocks=Vec::new();let mut refusals=Vec::new();
         let class=|region:PixelRect|if region.intersect(visible).is_empty() {deferred}else if transition || own.contains(&region) {Class::Authored}else {Class::Visible};
@@ -1846,7 +1867,7 @@ impl Evaluator<'_> {
         let placement=placement.material_view(region.min);
         let local_plan = display_mips::Plan::window(size, self.cache.plan.level, local);
         self.scene.reduce_color_pages(self.r, packet,
-            handle, local_plan, &view, &pages, Some(&placement), [0; 2], &BTreeMap::new(), self.accepted)?;
+            handle, local_plan, &view, &pages, Some(&placement), [0; 2], &BTreeMap::new(), None, self.accepted)?;
         self.unit.updates.push((id, pages.len()));
         let material = Target { view, slot: Some(Slot::Cache(slot)), plan }.value();
         self.draw(material, value, layer_core::LayerBlend::Normal, 128, None)
@@ -2021,6 +2042,15 @@ impl Evaluator<'_> {
                 let handle = self.packet.scene.source_owner(id).unwrap();
                 if origin == [0; 2] && self.r.watercolor_style(id).is_none() {
                     let inputs = self.scene.color_inputs(self.r,self.packet.scene,id,tile,self.accepted)?;
+                    if self.r.stamp_overlay_touches(id, tile) {
+                        let page = self.scene.reserve(self.r)?;
+                        let page = self.scene.own(page);
+                        if self.scene.resolve_stamp_into(self.r, id, self.packet.scene.color_mode(id), tile, inputs[0].as_ref().map(|b| &b.view), page.index, 0)? {
+                            let view = self.scene.pool[page.index].view.clone();
+                            let preview = inputs[1].as_ref().map(|preview| preview.view.clone());
+                            return Ok(Value::Image { view, slot: Some(Slot::Scene(page)), opacity: 1., plan: self.working_plan(), preview, encode });
+                        }
+                    }
                     let (base, preview) = match inputs {
                         [Some(base), preview] => (base, preview.map(|preview| preview.view)),
                         [None, Some(preview)] => (preview, None),

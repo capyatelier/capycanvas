@@ -16,7 +16,10 @@ pub(super) fn plan_packet(packet:FramePacket<'_>,extent:impl Fn(SourceTarget)->[
                     return Err(GpuRasterError::InvalidDabRange);
                 }
             }
-        Ok(if crate::watercolor::simulated(batch) {Vec::new()} else {plan(batch,dabs,extent(batch.target),packet.scene.color_mode(batch.target))})
+        if crate::watercolor::simulated(batch) || is_stamp_batch(batch) {
+            return Ok(Vec::new());
+        }
+        Ok(plan(batch,dabs,extent(batch.target),packet.scene.color_mode(batch.target)))
     }).collect()
 }
 
@@ -787,7 +790,7 @@ mod tests {
             material: [0., 0., 1., 0.], motion: [0.; 2], previous: [20., 20., 1., 0.],
             contact: [1., 0., 2., 7.], previous_contact: [1., 0., 1., 7.],
         });
-        for contact in [None, Some(layer_core::BrushContact::default()), Some(layer_core::BrushContact {
+        for contact in [Some(layer_core::BrushContact::default()), Some(layer_core::BrushContact {
             bristles: Some(Default::default()), ..Default::default()
         })] {
             let mut style = crate::tests::test_style(BrushExecution::Dry);
@@ -802,6 +805,24 @@ mod tests {
             assert!(tiles[1].indices.is_empty());
             assert_eq!(tiles[1].dabs, 8..9);
         }
+        let stamp_style = crate::tests::test_style(BrushExecution::Dry);
+        assert!(stamp_style.is_stamp());
+        let binned = crate::stamp::binning::bin_dabs(
+            &stamp_style,
+            &dabs,
+            [1024, 256],
+            1,
+            Default::default(),
+            crate::stamp::pool::StorageMode::Scalar,
+            0.0,
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+            None,
+        );
+        let left = binned.touched_slots.iter().filter(|s| s[0] < 4).count();
+        let right = binned.touched_slots.iter().filter(|s| s[0] >= 12).count();
+        assert!(left > 0 && right > 0);
+        assert!(binned.touched_slots.iter().all(|s| s[0] < 4 || s[0] >= 12));
     }
 
     #[test]
@@ -819,11 +840,12 @@ mod tests {
         let pages = |batch: &DabBatch, dabs: &[Dab], color| plan(batch, dabs, [1024, 256], color).iter().map(|tile| tile.coordinate).collect::<Vec<_>>();
         let unfed = [at(64., 0., 1.), at(64., 1., 0.), at(64., -0., 1.)];
         let fed = at(832., 1., 1.);
-        let dry = crate::tests::test_style(BrushExecution::Dry);
+        let mut dry = crate::tests::test_style(BrushExecution::Dry);
+        dry.contact = Some(Default::default());
         let selected = layer_core::Selection::polygon([[0., 0.], [512., 0.], [512., 256.], [0., 256.]].map(|[x, y]| layer_core::Point { x, y }).to_vec()).unwrap();
-        for style in [Preset::GPen, Preset::Pencil, Preset::PastelBlock, Preset::Airbrush, Preset::Marker].map(crate::layer_tests::preset_style)
+        for style in [Preset::GPen, Preset::Pencil, Preset::PastelBlock].map(crate::layer_tests::preset_style)
             .into_iter().chain([dry.clone(), layer_render::DabStyle { opacity: 0.4, ..dry.clone() },
-                layer_render::DabStyle { selection: Some(Arc::new(selected)), ..dry.clone() }]) {
+                layer_render::DabStyle { selection: Some(Arc::new(selected.clone())), ..dry.clone() }]) {
             for dab in unfed {
                 assert!(pages(&batch(&style, 1), &[dab], LayerColorMode::FullColor).is_empty(), "{style:?} {dab:?}");
             }
@@ -831,12 +853,31 @@ mod tests {
             let tiles = plan(&batch(&style, 4), &[unfed[0], fed, Dab { center: fed.center, ..unfed[1] }, fed], [1024, 256], LayerColorMode::FullColor);
             assert_eq!(tiles.iter().map(|tile| (tile.coordinate, tile.dabs.clone(), tile.indices.clone())).collect::<Vec<_>>(), [([3, 0], 8..11, vec![8, 10])], "{style:?}");
         }
+        let stamp_dry = crate::tests::test_style(BrushExecution::Dry);
+        let doc = layer_core::Document::new(layer_core::PortableId::random(), 1024, 256, layer_core::DocumentNames { paint: "P".into(), paper: "Paper".into() });
+        for style in [Preset::Airbrush, Preset::Marker, Preset::Eraser].map(crate::layer_tests::preset_style)
+            .into_iter().chain([stamp_dry.clone(), layer_render::DabStyle { opacity: 0.4, ..stamp_dry.clone() },
+                layer_render::DabStyle { selection: Some(Arc::new(selected)), ..stamp_dry.clone() }]) {
+            assert!(style.is_stamp());
+            let mut b = batch(&style, 1);
+            b.first_dab = 0;
+            let packet_tiles = plan_packet(FramePacket {
+                dabs: std::slice::from_ref(&fed),
+                dab_batches: std::slice::from_ref(&b),
+                ..crate::test_support::packet(doc.scene(), [1024, 256])
+            }, |_| [1024, 256]).unwrap();
+            assert!(packet_tiles[0].is_empty(), "stamp packet bypasses legacy tile planner: {style:?}");
+            for dab in unfed {
+                assert!(crate::stamp::batch_touched_pages(&style, &[dab], [1024, 256]).is_empty(), "{style:?} {dab:?}");
+            }
+            assert_eq!(crate::stamp::batch_touched_pages(&style, &[fed], [1024, 256]).into_iter().collect::<Vec<_>>(), [[3, 0]], "{style:?}");
+        }
         let planned = |batch: DabBatch, color| unfed.iter().all(|dab| pages(&batch, std::slice::from_ref(dab), color) == [[0, 0]]);
         assert!(planned(DabBatch { kind: DabBatchKind::Preview, ..batch(&dry, 1) }, LayerColorMode::FullColor));
         assert!(planned(DabBatch { target: SourceTarget::Coverage(layer_core::CoverageHandle::from_index(1)), ..batch(&dry, 1) }, LayerColorMode::FullColor));
         for color in [LayerColorMode::Grayscale, LayerColorMode::TwoTone] { assert!(planned(batch(&dry, 1), color), "{color:?}"); }
         for style in [layer_render::DabStyle { mode: DabMode::Erase, ..dry.clone() }, layer_render::DabStyle { alpha_locked: true, ..dry.clone() },
-            crate::layer_tests::preset_style(Preset::Eraser), crate::layer_tests::preset_style(Preset::BristlePaintbrush),
+            crate::layer_tests::preset_style(Preset::BristlePaintbrush),
             crate::layer_tests::preset_style(Preset::CloneStamp), crate::layer_tests::preset_style(Preset::DitherBlender)] {
             assert!(planned(batch(&style, 1), LayerColorMode::FullColor), "{style:?}");
         }

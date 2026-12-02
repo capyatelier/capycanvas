@@ -319,6 +319,7 @@ workspace-tool-description-manage-toolbars = Werkzeugleisten auswählen und lös
 workspace-tool-description-fit-canvas = Die gesamte Zeichnung in den verfügbaren Platz einpassen
 workspace-tool-description-actual-pixels = Ein Bildpixel pro Bildschirmpixel anzeigen
 workspace-tool-description-settings = Anwendungseinstellungen öffnen
+workspace-tool-description-edit-brush = Alle Einstellungen des gewählten Pinsels ändern
 workspace-tool-description-toggle-theme = Zwischen heller und dunkler Darstellung wechseln
 workspace-tool-description-add-layer = Eine neue Malebene erstellen
 workspace-tool-description-delete-layer = Die aktive Ebene löschen

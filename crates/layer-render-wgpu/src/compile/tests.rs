@@ -70,9 +70,10 @@ fn startup_declares_stroke_kernels_before_eraser_helpers_and_document_work() {
         style.blend_space = document.composition().blend;
         style.paper = style
             .grain
+            .as_ref()
             .and(document.drawing_target())
             .map(|target| document.paper_binding(target));
-        let plan = crate::BrushPassPlan::for_device(&style, &renderer.device);
+        let plan = crate::BrushPassPlan::for_style(&style);
         for extra in crate::dry_material::Reach::of(&brush).required_variants(&style) {
             for coverage in [
                 Some(plan.coverage),

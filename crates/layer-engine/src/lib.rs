@@ -9,6 +9,7 @@ mod canvas;
 mod feedback;
 mod input;
 mod selection_stroke;
+mod stamp_journal;
 mod vector_stroke;
 #[cfg(test)]
 mod test_support;

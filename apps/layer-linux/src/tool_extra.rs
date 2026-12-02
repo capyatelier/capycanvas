@@ -27,7 +27,7 @@ impl ExtraField {
         }
         if let ToolOption::Checklist { id, label, items } = option {
             let root = gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::CONTROL_SPACING);
-            let caption = gtk::Label::new(Some(label)); caption.set_xalign(0.); root.append(&caption);
+            let caption = gtk::Label::new(Some(label)); caption.set_xalign(0.); caption.set_visible(!label.is_empty()); root.append(&caption);
             let updating = Rc::new(Cell::new(false));
             let checks = items.iter().enumerate().map(|(index, item)| {
                 let check = gtk::CheckButton::with_label(&item.label);

@@ -51,14 +51,16 @@ fn assert_family(w: &Rc<Workspace>, panel: &gtk::Widget, context: &str) {
     let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
     assert_eq!(unique.len(), ids.len(), "{context}: each shared field occurs once");
     assert_eq!(settings.iter().filter(|field| field.group_id.is_empty()).map(|field| field.id).collect::<Vec<_>>(), primary_fields(context).unwrap(), "{context}: primary family order");
+    let shown: Vec<_> = state(w).tool_panel_settings().map(|field| field.id).collect();
     let rendered: Vec<_> = widgets(panel).filter(|widget| widget.widget_name().starts_with("tool-setting-") && widget.is::<crate::number_control::NumberControl>()).map(|widget| widget.widget_name().trim_start_matches("tool-setting-").to_owned()).collect();
-    assert_eq!(rendered, ids, "{context}: scoped native fields match the current family exactly once");
+    assert_eq!(rendered, shown, "{context}: the Tool panel shows the brush's key fields exactly once");
     assert!(!ids.contains(&"contact_softness"), "Contact softness is hidden");
     if context.starts_with("dry-") {
         assert_eq!(ids, ["size", "flow", "grain_depth", "material_hardness", "smoothing_strength", "angle", "opacity"], "{context}: dry fields");
         for (id, group) in [("angle", "tool-setting-group-tip"), ("opacity", "tool-setting-group-blending")] {
             let field = settings.iter().find(|field| field.id == id).unwrap();
             assert_eq!(field.group_id, group, "{context}: stable secondary category");
+            if !shown.contains(&id) { continue; }
             let heading = named::<gtk::Widget>(panel, &format!("tool-setting-{id}")).prev_sibling().and_downcast::<gtk::Label>().unwrap();
             assert!(heading.has_css_class("heading"));
             assert_eq!(heading.text().as_str(), field.group.as_ref(), "{context}: published category heading");
@@ -94,7 +96,8 @@ fn assert_spacing(panel: &gtk::Widget, context: &str) {
     }
     match context {
         name if primary_fields(name).is_some() => {
-            for pair in primary_fields(name).unwrap().windows(2) {
+            let shown: Vec<_> = primary_fields(name).unwrap().iter().filter(|id| find_named(panel, &format!("tool-setting-{id}")).is_some()).collect();
+            for pair in shown.windows(2) {
                 assert_gap(panel, &format!("tool-setting-{}", pair[0]), &format!("tool-setting-{}", pair[1]), 4., false);
             }
         }
@@ -343,7 +346,7 @@ fn family_overflow(w: &Rc<Workspace>, input: &mut RemoteInput, output: &std::pat
     let drawer = named::<gtk::Widget>(&w.window.clone().upcast(), "drawer-panel-ToolSettings");
     until(|| drawer.is_mapped(), "family options drawer opens");
     assert_family(w, &drawer, "dry-pencil");
-    family_edit(w, input, &drawer, "dry-pencil", "opacity", "63", 0.63);
+    family_edit(w, input, &drawer, "dry-pencil", "flow", "63", 0.63);
     capture_reference(w, output.join(format!("dry-overflow-{theme:?}.png")).to_str().unwrap(), 1.);
     w.dispatch(UiAction::Customize { action: CustomizationAction::CloseExpanded });
     w.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(original) });
@@ -409,16 +412,17 @@ fn native_tool_controls_compact() {
                 if context == "wet-mixing" { select_group(&w, "color-mixing", 1); select_group(&w, "color-mixing", 0); }
                 if width == 242 {
                     let panel = w.panel_widget(Panel::ToolSettings);
+                    let shown: Vec<_> = state(&w).tool_panel_settings().map(|field| field.id).collect();
                     if context == "dry-pencil" {
                         for (id, text, value) in [("size", "73", 73.), ("flow", "37", 0.37), ("grain_depth", "200", 2.), ("material_hardness", "40", 0.4), ("angle", "45", std::f32::consts::FRAC_PI_4), ("opacity", "63", 0.63)] {
-                            family_edit(&w, &mut input, &panel, context, id, text, value);
+                            if shown.contains(&id) { family_edit(&w, &mut input, &panel, context, id, text, value); }
                         }
-                        family_edit(&w, &mut input, &panel, context, "grain_depth", "0", 0.);
+                        if shown.contains(&"grain_depth") { family_edit(&w, &mut input, &panel, context, "grain_depth", "0", 0.); }
                     }
                     let zero = match context { "wet-mixing" => Some("paint"), "watercolor" => Some("water_load"), "smudge" => Some("pull"), "bristles" => Some("bristle_load"), "liquify-push" => Some("strength"), _ => None };
-                    if let Some(id) = zero { family_edit(&w, &mut input, &panel, context, id, "0", 0.); }
+                    if let Some(id) = zero.filter(|id| shown.contains(id)) { family_edit(&w, &mut input, &panel, context, id, "0", 0.); }
                     let extra = match context { "painting" => Some(("hardness", "37", 0.37)), "wet-mixing" => Some(("pull", "63", 0.63)), "watercolor" => Some(("wet_edge", "37", 0.37)), "bristles" => Some(("bristle_scale", "125", 1.25)), _ => None };
-                    if let Some((id, text, value)) = extra { family_edit(&w, &mut input, &panel, context, id, text, value); }
+                    if let Some((id, text, value)) = extra.filter(|(id, ..)| shown.contains(id)) { family_edit(&w, &mut input, &panel, context, id, text, value); }
                 }
             }
             w.dispatch(UiAction::SelectBrush { id: WetRound as u32 });

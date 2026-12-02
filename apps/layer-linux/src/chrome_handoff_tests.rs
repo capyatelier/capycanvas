@@ -193,7 +193,7 @@ fn native_chrome_progress_during_pending_canvas() {
         w.gpu.borrow_mut().as_mut().unwrap().session.renderer_mut().submit(layer_render::FramePacket {
             time_seconds: 0., view, document_extent: document.composition().size,
             scene: document.scene(), inspect_mask: None, selection_overlays: None,
-            dabs: &[], dab_batches: &[], restore_rasters: &restore, reset_layers: false,
+            dabs: &[], dab_batches: &[], restore_rasters: &restore, stamp_publication: None, reset_layers: false,
             commit_rasters: true, composite_all: true, blend_space: document.composition().blend,
         }).unwrap();
         let before = pending_dependency(&w);

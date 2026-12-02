@@ -111,6 +111,7 @@ command-rotate-right = Girar vista 90° a la derecha
 command-flip-horizontal = Voltear vista horizontalmente
 command-flip-vertical = Voltear vista verticalmente
 command-settings = Preferencias
+command-edit-brush = Editar pincel…
 command-toggle-theme = Modo oscuro
 command-add-layer = Capa nueva
 command-delete-layer = Eliminar capa

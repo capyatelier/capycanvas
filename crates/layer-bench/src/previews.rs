@@ -21,7 +21,7 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
             let preset = layer_ui::preset(choice.id)?;
             let subtractive = choice.group == layer_ui::ToolGroup::Watercolor;
             let tones = if subtractive { Tones::INK } else { Tones::of(theme) };
-            let mut canvas = Canvas::configured([400, 80], [0.0; 4])?;
+            let mut canvas = Canvas::configured(layer_ui::SWATCH_FRAME, [0.0; 4])?;
             match choice.group {
                 _ if choice.group.tool() == layer_ui::Tool::Blend => blender(&mut canvas, preset, &tones)?,
                 layer_ui::ToolGroup::Liquify => liquify(&mut canvas, preset, &tones)?,
@@ -29,8 +29,8 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                 _ if preset == Preset::Eraser => eraser(&mut canvas, &tones)?,
                 _ if preset == Preset::ClearWater => clear_water(&mut canvas, &tones)?,
                 _ => {
-                    canvas.set_brush(brush(preset, 42.0, 1.0, tones.strong))?;
-                    stroke(&mut canvas, -3.0)?;
+                    canvas.set_brush(brush(preset, layer_ui::SWATCH_DIAMETER, 1.0, tones.strong))?;
+                    stroke(&mut canvas)?;
                 }
             }
             let ([width, height], mut rgba) = canvas.settled_rgba()?;
@@ -347,15 +347,9 @@ fn retouch(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
     }
 }
 
-fn stroke(canvas: &mut Canvas, offset: f32) -> Result<(), String> {
-    for i in 0..=120 {
-        let t = i as f32 / 120.0;
-        let sample = Sample {
-            x: 26.0 + t * 348.0,
-            y: 40.0 + (t * std::f32::consts::TAU).sin() * 13.0 + offset,
-            pressure: 0.16 + 0.84 * (t * std::f32::consts::PI).sin().max(0.0).powf(0.65),
-        };
-        let mut event = canvas.next_event(sample, phase(i, 121));
+fn stroke(canvas: &mut Canvas) -> Result<(), String> {
+    for (i, [x, y, pressure]) in layer_ui::swatch_stroke().enumerate() {
+        let mut event = canvas.next_event(Sample { x, y, pressure }, phase(i, 121));
         if canvas.engine.brush().contact.is_some_and(|c| c.dry.is_some()) {
             event.tilt_radians = [std::f32::consts::FRAC_PI_4, 0.];
         }

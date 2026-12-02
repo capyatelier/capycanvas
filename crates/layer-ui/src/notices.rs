@@ -29,7 +29,7 @@ pub struct Notice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge }
+pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoticeAction {
@@ -47,13 +47,14 @@ enum NoticeCopy {
     Object { layer: OccurrenceHandle, name: std::sync::Arc<str> }, Flatten { hidden: usize, names: Vec<std::sync::Arc<str>> },
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { command: CommandId, names: Vec<std::sync::Arc<str>> },
+    DeletedBrush { name: std::sync::Arc<str> },
 }
 
 #[derive(Clone)]
 enum VectorRefusal { Brush { brush: u32, pen: Option<u32> }, Setting { id: &'static str, label: MessageId, pen: u32 }, Tool { below: bool, tool: Option<CommandId> } }
 
 impl NoticeCopy {
-    fn text(&self, localization: &Localizer) -> String {
+    fn text(&self, localization: &Localizer, tools: &ToolMemory) -> String {
         match self {
             Self::Drawing(reason) => drawing_refusal_text(*reason, localization),
             Self::Stroke(reason) => stroke_refusal_text(*reason, localization),
@@ -66,12 +67,12 @@ impl NoticeCopy {
                 let mut args = FluentArgs::new(); args.set("layer", name.as_ref());
                 let message = match reason {
                     VectorRefusal::Brush { brush, .. } => {
-                        args.set("brush", tools::brush_label_localized(*brush, localization).unwrap_or_default().to_string());
+                        args.set("brush", tools.label(*brush, localization).unwrap_or_default().to_string());
                         MessageId::OBJECTS_VECTOR_REFUSAL_BRUSH
                     }
                     VectorRefusal::Setting { label, pen, .. } => {
                         args.set("setting", localization.text(*label).to_string());
-                        args.set("brush", tools::brush_label_localized(*pen, localization).unwrap_or_default().to_string());
+                        args.set("brush", tools.label(*pen, localization).unwrap_or_default().to_string());
                         MessageId::OBJECTS_VECTOR_REFUSAL_SETTING
                     }
                     VectorRefusal::Tool { tool: Some(tool), .. } => {
@@ -94,9 +95,13 @@ impl NoticeCopy {
                 args.set("count", names.len());
                 return localization.format(MessageId::OBJECTS_MERGE_TURNS_PATHS_INTO_PIXELS, &args);
             }
+            Self::DeletedBrush { name } => {
+                let mut args = FluentArgs::new(); args.set("name", name.as_ref());
+                return localization.format(MessageId::BRUSH_SETTINGS_DELETED, &args);
+            }
         }.to_string()
     }
-    fn action_label(&self, id: NoticeActionId, localization: &Localizer) -> String {
+    fn action_label(&self, id: NoticeActionId, localization: &Localizer, tools: &ToolMemory) -> String {
         match (self, id) {
             (Self::Reference { name, .. }, _) => {
                 let mut args = FluentArgs::new(); args.set("name", name.as_ref());
@@ -117,16 +122,17 @@ impl NoticeCopy {
                 localization.format(MessageId::OBJECTS_ACTION_RESET_SETTING, &args)
             }
             (Self::Vector { reason: VectorRefusal::Brush { pen: Some(pen), .. }, .. }, NoticeActionId::UseVectorPen) => {
-                let mut args = FluentArgs::new(); args.set("brush", tools::brush_label_localized(*pen, localization).unwrap_or_default().to_string());
+                let mut args = FluentArgs::new(); args.set("brush", tools.label(*pen, localization).unwrap_or_default().to_string());
                 localization.format(MessageId::OBJECTS_ACTION_USE_BRUSH, &args)
             }
             (_, NoticeActionId::UseVectorPen | NoticeActionId::ResetSetting) => String::new(),
+            (_, NoticeActionId::Undo) => CommandId::Undo.localized_label(localization).to_string(),
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) enum NoticeRun { Dispatch(Box<UiAction>), RevealMask(OccurrenceHandle), Bake(layer_core::MergeKind), PaintLayerUnder }
+pub(super) enum NoticeRun { Dispatch(Box<UiAction>), RevealMask(OccurrenceHandle), Bake(layer_core::MergeKind), PaintLayerUnder, RestoreBrush(u32, Box<ToolMemory>, Option<crate::toolbar_preview::SliderBookmarks>) }
 
 #[derive(Default)]
 pub(super) struct Notices {
@@ -195,8 +201,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.notices.changed = true;
         }
         if let (Some(copy), Some(notice)) = (self.notices.copy.clone(), self.state.notice.as_mut().or(self.notices.held.as_mut())) {
-            notice.text = copy.text(&self.state.localization);
-            for action in &mut notice.actions { action.label = copy.action_label(action.id, &self.state.localization); }
+            notice.text = copy.text(&self.state.localization, &self.tools);
+            for action in &mut notice.actions { action.label = copy.action_label(action.id, &self.state.localization, &self.tools); }
             self.notices.changed = true;
         }
         if let Some(copy @ (NoticeCopy::Object { .. } | NoticeCopy::Vector { .. })) = self.notices.copy.clone() {
@@ -260,7 +266,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn notice_choice(&self, copy: &NoticeCopy, id: NoticeActionId, run: NoticeRun, reason: Option<std::sync::Arc<str>>) -> (NoticeAction, NoticeRun) {
-        (NoticeAction { id, label: copy.action_label(id, self.localization()), enabled: reason.is_none(), accent: false, reason: reason.map(|r| r.to_string()) }, run)
+        (NoticeAction { id, label: copy.action_label(id, self.localization(), &self.tools), enabled: reason.is_none(), accent: false, reason: reason.map(|r| r.to_string()) }, run)
     }
 
     fn object_refusal_actions(&self, copy: &NoticeCopy) -> Vec<(NoticeAction, NoticeRun)> {
@@ -299,7 +305,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             NoticeCopy::Vector { layer, name, reason: if brush { self.vector_brush_refusal() } else { VectorRefusal::Tool { below, tool: ToolVariant::active(&self.state).map(ToolVariant::command) } } }
         };
         let actions = self.object_refusal_actions(&copy);
-        self.raise_notice(copy.text(self.localization()), actions);
+        self.raise_notice(copy.text(self.localization(), &self.tools), actions);
         self.notices.copy = Some(copy);
     }
 
@@ -324,7 +330,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn vector_brush_refusal(&self) -> VectorRefusal {
         let preset = self.state.brush.preset;
-        let blocker = tools::preset(preset).ok().and_then(|p| self.tools.path_blocker(p))
+        let blocker = self.tools.path_blocker(preset)
             .and_then(|id| self.state.tool_settings.iter().find(|setting| setting.id == id));
         match blocker {
             Some(setting) => VectorRefusal::Setting { id: setting.id, label: setting.label_id, pen: preset },
@@ -353,6 +359,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.tool = LayerCanvasTool::Paint;
         self.refresh_tools();
         Ok(())
+    }
+
+    pub(super) fn notify_deleted_brush(&mut self, id: u32, name: std::sync::Arc<str>, before: ToolMemory, bookmarks: Option<crate::toolbar_preview::SliderBookmarks>) {
+        let copy = NoticeCopy::DeletedBrush { name };
+        let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::RestoreBrush(id, Box::new(before), bookmarks), None);
+        self.raise_notice(copy.text(self.localization(), &self.tools), vec![undo]);
+        self.notices.copy = Some(copy);
     }
 
     pub(super) fn dismiss_other_brush_refusal(&mut self, brush: u32) {
@@ -435,6 +448,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_document();
                 self.changed(regions::DOCUMENT | regions::BRUSH | regions::COMMANDS, true)
             }),
+            NoticeRun::RestoreBrush(id, before, bookmarks) => self.restore_brush(id, &before, bookmarks).map(|()| self.changed(regions::BRUSH, false)),
         };
         result.or_else(|reason| {
             self.notify(reason);
@@ -544,7 +558,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let copy = NoticeCopy::Reference { message: MessageId::RESOURCES_REFERENCE_TOOL_UNMARKED, name };
             let action = self.notice_choice(&copy, NoticeActionId::UseReference, NoticeRun::Dispatch(Box::new(UiAction::Layer {
                 action: LayerAction::Reference { id: occurrence_token(id) } })), None);
-            self.raise_notice(copy.text(self.localization()), vec![action]);
+            self.raise_notice(copy.text(self.localization(), &self.tools), vec![action]);
             self.notices.copy = Some(copy);
         } else {
             self.raise_message_notice(MessageId::RESOURCES_REFERENCE_TOOL_MARK_FIRST);
@@ -561,13 +575,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let copy = NoticeCopy::Rasterizing { command, names };
         let action = self.notice_choice(&copy, NoticeActionId::Merge, NoticeRun::Bake(kind), None);
-        self.raise_notice(copy.text(self.localization()), vec![action]);
+        self.raise_notice(copy.text(self.localization(), &self.tools), vec![action]);
         self.notices.copy = Some(copy);
     }
     pub(super) fn offer_flatten(&mut self, hidden: usize, names: Vec<std::sync::Arc<str>>) {
         let copy = NoticeCopy::Flatten { hidden, names };
         let action = self.notice_choice(&copy, NoticeActionId::Flatten, NoticeRun::Dispatch(Box::new(UiAction::Layer { action: LayerAction::Flatten })), None);
-        self.raise_notice(copy.text(self.localization()), vec![action]);
+        self.raise_notice(copy.text(self.localization(), &self.tools), vec![action]);
         self.notices.copy = Some(copy);
     }
 
@@ -575,7 +589,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((_, layer)) = self.reference_below() {
             let copy = NoticeCopy::Reference { message, name: layer.name.clone() };
             let action = self.notice_choice(&copy, NoticeActionId::UseReference, NoticeRun::Dispatch(Box::new(UiAction::Invoke { command: CommandId::UseReferenceBelow })), None);
-            self.raise_notice(copy.text(self.localization()), vec![action]);
+            self.raise_notice(copy.text(self.localization(), &self.tools), vec![action]);
             self.notices.copy = Some(copy);
         }
     }

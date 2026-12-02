@@ -1,0 +1,957 @@
+use super::pool::{SLOT_SIDE, StorageMode};
+use crate::{IdMap, paper};
+use layer_core::{
+    BlendSpace, BrushAccumulation, BrushBlendMode, BrushTip, GrainBlendMode, GrainPlacement,
+    color::RgbSpace,
+};
+use layer_render::{Dab, DabMode, DabStyle};
+
+pub(crate) const FLAG_HAS_GRAIN: u32 = 1;
+pub(crate) const FLAG_INVERT_GRAIN: u32 = 2;
+pub(crate) const FLAG_HAS_EXTRA: u32 = 4;
+pub(crate) const FLAG_NO_AA: u32 = 8;
+pub(crate) const FLAG_MOVING_GRAIN: u32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompactDab {
+    pub c_ax: [f32; 4],
+    pub ay_packed: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DabExtra {
+    pub color: [f32; 4],
+    pub params: [f32; 4],
+    pub grain_xform: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileJob {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub slot_idx: u32,
+    pub sub_origin: u32,
+    pub dab_start: u32,
+    pub dab_count: u32,
+    pub tile_size: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AccumUniform {
+    pub extent_rule_flags: [u32; 4],
+    pub grain_tile: [f32; 4],
+    pub grain_axes: [f32; 4],
+    pub grain_params: [f32; 4],
+    pub blend_params: [u32; 4],
+}
+
+pub(crate) const RESOLVE_ERASE: u32 = 1;
+pub(crate) const RESOLVE_BEHIND: u32 = 2;
+pub(crate) const RESOLVE_ALPHA_LOCKED: u32 = 4;
+pub(crate) const RESOLVE_PERCEPTUAL: u32 = 8;
+pub(crate) const RESOLVE_PER_STROKE_GRAIN: u32 = 16;
+pub(crate) const RESOLVE_INVERT_GRAIN: u32 = 32;
+pub(crate) const RESOLVE_APPLY_EDGES: u32 = 64;
+pub(crate) const RESOLVE_NO_AA: u32 = 128;
+pub(crate) const RESOLVE_HAS_BASE: u32 = 256;
+pub(crate) const RESOLVE_MASK: u32 = 512;
+pub(crate) const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024;
+pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolveParams {
+    pub page_origin_extent: [u32; 4],
+    pub constant_color: [f32; 4],
+    pub grain_tile: [f32; 4],
+    pub grain_axes: [f32; 4],
+    pub grain_edge: [f32; 4],
+    pub grain_tone: [f32; 4],
+    pub threshold_color_mode: [f32; 4],
+    pub flags: [u32; 4],
+    pub native_quant: [u32; 4],
+    pub dirty_origin_size: [u32; 4],
+    pub out_origin_reduce: [u32; 4],
+    pub slots: [[i32; 4]; 9],
+    pub preview_slots: [i32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CopyParams {
+    pub stride_words: u32,
+    pub pair_count: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromoteParams {
+    pub constant_rgb: [f32; 4],
+    pub modes_count: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromoteReducedParams {
+    pub constant_rgb: [f32; 4],
+    pub grain_tile: [f32; 4],
+    pub grain_axes: [f32; 4],
+    pub grain_params: [f32; 4],
+    pub modes_count: [u32; 4],
+    pub flags: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromoteReducedSlot {
+    pub origin_dst: [u32; 4],
+    pub neighbors: [[i32; 4]; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewParams {
+    pub bounds: [f32; 4],
+    pub grain_tile: [f32; 4],
+    pub grain_axes: [f32; 4],
+    pub grain_tone: [f32; 4],
+    pub params_f: [f32; 4],
+    pub params_u: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreviewDab {
+    pub c_ax: [f32; 4],
+    pub ay_packed: [u32; 4],
+    pub extra: [f32; 4],
+    pub grain_xform: [f32; 4],
+}
+
+pub(crate) fn native_quant_params(
+    enabled: bool,
+    is_mask: bool,
+    color: layer_core::color::DocumentColor,
+    color_mode: layer_core::color::LayerColorMode,
+    curve: u32,
+) -> [u32; 4] {
+    if !enabled {
+        return [0, 32, curve, 0];
+    }
+    if is_mask {
+        let depth = color.depth.coverage();
+        return [depth.maximum(), 1, curve, 2];
+    }
+    let desc = layer_core::raster::RasterPlane::Color.descriptor_for(color, color_mode);
+    let straight = u32::from(desc.alpha == layer_core::color::AlphaAssociation::Straight);
+    let [max, scale_or_bits] = crate::native_tiles::depth_quant_words(color.depth);
+    [max, scale_or_bits, curve, straight | 2]
+}
+
+pub(crate) unsafe trait PodBytes: Copy {}
+unsafe impl PodBytes for u32 {}
+unsafe impl PodBytes for [u32; 2] {}
+unsafe impl PodBytes for [u32; 4] {}
+unsafe impl PodBytes for [f32; 4] {}
+unsafe impl PodBytes for TileJob {}
+unsafe impl PodBytes for CompactDab {}
+unsafe impl PodBytes for DabExtra {}
+unsafe impl PodBytes for AccumUniform {}
+unsafe impl PodBytes for ResolveParams {}
+unsafe impl PodBytes for PromoteParams {}
+unsafe impl PodBytes for PromoteReducedParams {}
+unsafe impl PodBytes for PromoteReducedSlot {}
+unsafe impl PodBytes for CopyParams {}
+unsafe impl PodBytes for PreviewParams {}
+unsafe impl PodBytes for PreviewDab {}
+
+pub(crate) fn as_bytes<T: PodBytes>(slice: &[T]) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    }
+}
+
+pub(crate) fn rule_code(acc: BrushAccumulation) -> u32 {
+    match acc {
+        BrushAccumulation::Flow => 0,
+        BrushAccumulation::Uniform => 1,
+        BrushAccumulation::Max => 2,
+        BrushAccumulation::Gradual => 3,
+    }
+}
+
+pub(crate) fn grain_mode_code(mode: GrainBlendMode) -> u32 {
+    match mode {
+        GrainBlendMode::Multiply => 0,
+        GrainBlendMode::Subtract => 1,
+        GrainBlendMode::Height => 2,
+        GrainBlendMode::LinearHeight => 3,
+        GrainBlendMode::Outline => 4,
+        GrainBlendMode::Burn => 5,
+        GrainBlendMode::Dodge => 6,
+        GrainBlendMode::Overlay => 7,
+        GrainBlendMode::Darken => 8,
+        GrainBlendMode::HardMix => 9,
+        GrainBlendMode::Compare => 10,
+    }
+}
+
+pub(crate) fn dab_flow_cap(rule: BrushAccumulation, dab: &Dab) -> (f32, f32) {
+    let pa = dab.color_rgba_linear[3].clamp(0.0, 1.0);
+    let flow = dab.flow.clamp(0.0, 1.0);
+    match rule {
+        BrushAccumulation::Uniform => (flow, pa),
+        BrushAccumulation::Flow | BrushAccumulation::Max | BrushAccumulation::Gradual => {
+            (flow * pa, 1.0)
+        }
+    }
+}
+
+pub(crate) fn dab_is_fed(rule: BrushAccumulation, dab: &Dab) -> bool {
+    let (eff_flow, cap) = dab_flow_cap(rule, dab);
+    eff_flow > 0.0 && cap > 0.0
+}
+
+pub(crate) fn encode_dab_geom(
+    dab: &Dab,
+    tip_side: u32,
+    analytic: bool,
+    no_aa: bool,
+) -> ([f32; 2], [f32; 2], f32, f32) {
+    encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, 0, false)
+}
+
+pub(crate) fn encode_dab_geom_shifted(
+    dab: &Dab,
+    tip_side: u32,
+    analytic: bool,
+    no_aa: bool,
+    display_shift: u32,
+    disk_clip: bool,
+) -> ([f32; 2], [f32; 2], f32, f32) {
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let rx = (dab.radii[0] * inv_scale).max(0.005);
+    let ry = (dab.radii[1] * inv_scale).max(0.005);
+    let [cos, sin] = dab.rotation;
+    let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
+    let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
+    let ax = [cos * fx / rx, sin * fx / rx];
+    let ay = [-sin * fy / ry, cos * fy / ry];
+    let min_r = rx.min(ry);
+    let (lod, edge) = if analytic {
+        let e = if no_aa {
+            1.0 - dab.hardness.clamp(0.0, 1.0)
+        } else {
+            (1.0 - dab.hardness.clamp(0.0, 1.0)).max(1.0 / min_r)
+        };
+        (-1.0_f32, e)
+    } else if disk_clip {
+        (0.0, 1.0)
+    } else {
+        let ratio = tip_side.max(1) as f32 / (min_r * 2.0).max(0.5);
+        (if ratio > 1.0 { ratio.log2() } else { 0.0 }, 0.0)
+    };
+    (ax, ay, lod, edge)
+}
+
+pub(crate) fn dab_moving_grain_xform(
+    style: &DabStyle,
+    dab: &Dab,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+) -> [f32; 4] {
+    let Some(grain) = style.grain.as_ref() else {
+        return [0.0; 4];
+    };
+    let dab_diam = (dab.radii[0].max(dab.radii[1]) * 2.0).max(0.01);
+    let base_diam = if dab.previous_contact[3] > 0.0 {
+        dab.previous_contact[3]
+    } else {
+        dab_diam
+    };
+    let size_ratio = (dab_diam / base_diam).clamp(0.05, 16.0);
+    let size_scale = (1.0 + (size_ratio - 1.0) * grain.scale_with_size.clamp(0.0, 1.0)).max(0.05);
+    let tilt = dab.contact[1].clamp(0.0, 1.0);
+    let tilt_compress = if grain.tilt_size_compression {
+        (1.0 - 0.65 * tilt).max(0.2)
+    } else {
+        1.0
+    };
+    let tile_x = (grain_tile[0] * size_scale).max(1e-4);
+    let tile_y = (grain_tile[1] * size_scale * tilt_compress).max(1e-4);
+    let angle = dab.previous_contact[2] * grain.rotate_with_stroke.clamp(-1.0, 1.0);
+    let (s, c) = angle.sin_cos();
+    let [a0, a1, a2, a3] = grain_axes;
+    [
+        (a0 * c - a2 * s) / tile_x,
+        (a0 * s + a2 * c) / tile_x,
+        (a1 * c - a3 * s) / tile_y,
+        (a1 * s + a3 * c) / tile_y,
+    ]
+}
+
+pub(crate) fn pack2x16unorm(a: f32, b: f32) -> u32 {
+    let lo = (a.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    let hi = (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+    (lo & 0xffff) | ((hi & 0xffff) << 16)
+}
+
+pub(crate) fn pack2x16float(a: f32, b: f32) -> u32 {
+    let lo = u32::from(layer_core::color::f16::from_f32(a).to_bits());
+    let hi = u32::from(layer_core::color::f16::from_f32(b).to_bits());
+    lo | (hi << 16)
+}
+
+pub(crate) fn encode_dab_rgb(rgb: [f32; 3], space: RgbSpace, blend_space: BlendSpace, mode: DabMode) -> [f32; 3] {
+    if mode == DabMode::Erase || blend_space != BlendSpace::Perceptual {
+        return rgb;
+    }
+    crate::dry_material::encode_perceptual_rgb(rgb, space)
+}
+
+fn hash_unit_pair(seed: u64) -> [f32; 2] {
+    let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let u = (x & 0x00ff_ffff) as f32 / 16_777_216.0;
+    let v = ((x >> 24) & 0x00ff_ffff) as f32 / 16_777_216.0;
+    [u, v]
+}
+
+pub(crate) fn stroke_grain_transform(
+    style: &DabStyle,
+    paper: paper::Grain,
+    grain_extent: [u32; 2],
+    jitter_seed: Option<u64>,
+) -> ([f32; 4], [f32; 4], f32) {
+    let Some(grain) = style.grain.as_ref() else {
+        return (paper.tile, paper.axes, 0.0);
+    };
+    let (base_tile, base_axes) = if grain.texture.is_some() {
+        (
+            [grain_extent[0].max(1) as f32, grain_extent[1].max(1) as f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+        )
+    } else {
+        (paper.tile, paper.axes)
+    };
+    let scale = grain.scale.clamp(0.05, 16.0);
+    let (sin, cos) = grain.rotation_radians.sin_cos();
+    let [a0, a1, a2, a3] = base_axes;
+    let rot_axes = [
+        cos * a0 - sin * a1,
+        sin * a0 + cos * a1,
+        cos * a2 - sin * a3,
+        sin * a2 + cos * a3,
+    ];
+    let tile_x = (base_tile[0] * scale).max(1e-4);
+    let tile_y = (base_tile[1] * scale).max(1e-4);
+    let jitter_doc = if grain.offset_jitter
+        && let Some(seed) = jitter_seed
+    {
+        let [u, v] = hash_unit_pair(seed);
+        let du = u * tile_x;
+        let dv = v * tile_y;
+        let det = rot_axes[0] * rot_axes[3] - rot_axes[2] * rot_axes[1];
+        if det.abs() > 1e-12 {
+            [
+                (rot_axes[3] * du - rot_axes[2] * dv) / det,
+                (-rot_axes[1] * du + rot_axes[0] * dv) / det,
+            ]
+        } else {
+            [du, dv]
+        }
+    } else {
+        [0.0, 0.0]
+    };
+    let tile = [
+        tile_x,
+        tile_y,
+        base_tile[2] + jitter_doc[0],
+        base_tile[3] + jitter_doc[1],
+    ];
+    let rate_x = (rot_axes[0].hypot(rot_axes[2]) / tile_x) * grain_extent[0].max(1) as f32;
+    let rate_y = (rot_axes[1].hypot(rot_axes[3]) / tile_y) * grain_extent[1].max(1) as f32;
+    let texels_per_px = rate_x.max(rate_y);
+    let lod = if texels_per_px > 1.0 { texels_per_px.log2() } else { 0.0 };
+    (tile, rot_axes, lod)
+}
+
+pub(crate) struct BinnedBatch {
+    pub tile_size: u32,
+    pub jobs: Vec<TileJob>,
+    pub dabs: Vec<CompactDab>,
+    pub extras: Vec<DabExtra>,
+    pub touched_slots: Vec<[u32; 2]>,
+    pub sub_tiles: Vec<([u32; 2], [u32; 2], std::ops::Range<u32>)>,
+    pub has_extra: bool,
+    pub has_grain: bool,
+    pub moving_grain: bool,
+}
+
+pub(crate) fn dab_needs_f32_coverage(rule: BrushAccumulation, dab: &Dab) -> bool {
+    let (eff_flow, cap) = dab_flow_cap(rule, dab);
+    if eff_flow <= 0.0 || cap <= 0.0 {
+        return false;
+    }
+    let eps = 1.0 / 32768.0;
+    eff_flow < eps || cap < eps
+}
+
+pub(crate) fn stroke_grain_transform_shifted(
+    style: &DabStyle,
+    paper: paper::Grain,
+    grain_extent: [u32; 2],
+    jitter_seed: Option<u64>,
+    display_shift: u32,
+) -> ([f32; 4], [f32; 4], f32) {
+    let (tile, rot_axes, _) = stroke_grain_transform(style, paper, grain_extent, jitter_seed);
+    if display_shift == 0 || style.grain.is_none() {
+        let rate_x = (rot_axes[0].hypot(rot_axes[2]) / tile[0].max(1e-4)) * grain_extent[0].max(1) as f32;
+        let rate_y = (rot_axes[1].hypot(rot_axes[3]) / tile[1].max(1e-4)) * grain_extent[1].max(1) as f32;
+        let texels_per_px = rate_x.max(rate_y);
+        let lod = if style.grain.is_some() && texels_per_px > 1.0 {
+            texels_per_px.log2()
+        } else {
+            0.0
+        };
+        return (tile, rot_axes, lod);
+    }
+    let inv = 1.0 / (1u32 << display_shift) as f32;
+    let disp_tile = [tile[0] * inv, tile[1] * inv, tile[2] * inv, tile[3] * inv];
+    let rate_x = (rot_axes[0].hypot(rot_axes[2]) / disp_tile[0].max(1e-4)) * grain_extent[0].max(1) as f32;
+    let rate_y = (rot_axes[1].hypot(rot_axes[3]) / disp_tile[1].max(1e-4)) * grain_extent[1].max(1) as f32;
+    let texels_per_px = rate_x.max(rate_y);
+    let lod = if texels_per_px > 1.0 { texels_per_px.log2() } else { 0.0 };
+    (disp_tile, rot_axes, lod)
+}
+
+pub(crate) fn choose_tile_size(
+    rule: BrushAccumulation,
+    dabs: &[Dab],
+    analytic: bool,
+    extent: [u32; 2],
+    display_shift: u32,
+) -> u32 {
+    let mut costs = [0u64; 3];
+    let sizes = [16u32, 32, 64];
+    for dab in dabs {
+        if !dab_is_fed(rule, dab) {
+            continue;
+        }
+        let Some((min_x, min_y, max_x, max_y)) =
+            dab_pixel_bounds_shifted(dab, analytic, extent, display_shift)
+        else {
+            continue;
+        };
+        for (slot, &s) in sizes.iter().enumerate() {
+            let nx = u64::from(max_x.div_ceil(s) - min_x / s);
+            let ny = u64::from(max_y.div_ceil(s) - min_y / s);
+            costs[slot] += nx * ny * (u64::from(s) * u64::from(s) + 512);
+        }
+    }
+    if costs[0] == 0 {
+        return 16;
+    }
+    let mut best = 0usize;
+    for i in 1..3 {
+        if costs[i] < costs[best] {
+            best = i;
+        }
+    }
+    sizes[best]
+}
+
+pub(crate) fn dab_pixel_bounds(
+    dab: &Dab,
+    analytic: bool,
+    extent: [u32; 2],
+) -> Option<(u32, u32, u32, u32)> {
+    dab_pixel_bounds_shifted(dab, analytic, extent, 0)
+}
+
+pub(crate) fn dab_pixel_bounds_shifted(
+    dab: &Dab,
+    analytic: bool,
+    extent: [u32; 2],
+    display_shift: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let cx = dab.center.x * inv_scale;
+    let cy = dab.center.y * inv_scale;
+    let rx = (dab.radii[0] * inv_scale).max(0.005);
+    let ry = (dab.radii[1] * inv_scale).max(0.005);
+    let [cos, sin] = dab.rotation;
+    let (hx, hy) = if analytic {
+        ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
+    } else {
+        (
+            (rx * cos).abs() + (ry * sin).abs() + 1.0,
+            (rx * sin).abs() + (ry * cos).abs() + 1.0,
+        )
+    };
+    let min_x = (cx - hx).floor().max(0.0) as u32;
+    let min_y = (cy - hy).floor().max(0.0) as u32;
+    let max_x = ((cx + hx).ceil().max(0.0) as u32).min(extent[0]);
+    let max_y = ((cy + hy).ceil().max(0.0) as u32).min(extent[1]);
+    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+pub(crate) fn classify_color_range(
+    style: &DabStyle,
+    dabs: &[Dab],
+    space: RgbSpace,
+    extra_rgb: Option<[f32; 3]>,
+) -> StorageMode {
+    let mut max_abs = 0.0_f32;
+    let mut outside_unit = false;
+    let mut check = |rgb: [f32; 3]| {
+        for c in rgb {
+            if !c.is_finite() {
+                max_abs = f32::INFINITY;
+            } else {
+                max_abs = max_abs.max(c.abs());
+                if !(0.0..=1.0).contains(&c) {
+                    outside_unit = true;
+                }
+            }
+        }
+    };
+    if let Some(rgb) = extra_rgb {
+        check(rgb);
+    }
+    let rule = style.rendering.accumulation;
+    for dab in dabs {
+        if !dab_is_fed(rule, dab) {
+            continue;
+        }
+        if dab_needs_f32_coverage(rule, dab) {
+            return StorageMode::ColorF32;
+        }
+        let rgb = encode_dab_rgb(
+            [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
+            space,
+            style.blend_space,
+            style.mode,
+        );
+        check(rgb);
+    }
+    if max_abs > 65000.0 {
+        StorageMode::ColorF32
+    } else if outside_unit {
+        StorageMode::ColorHdr16
+    } else {
+        StorageMode::ColorSdr
+    }
+}
+
+pub(crate) fn needs_per_dab_blend(style: &DabStyle, is_mask: bool) -> bool {
+    !is_mask
+        && style.mode == DabMode::Paint
+        && style.rendering.accumulation == BrushAccumulation::Flow
+        && !matches!(
+            style.rendering.blend_mode,
+            BrushBlendMode::Normal | BrushBlendMode::Behind
+        )
+}
+
+pub(crate) fn blend_mode_may_exceed_unit(mode: BrushBlendMode) -> bool {
+    matches!(
+        mode,
+        BrushBlendMode::Add
+            | BrushBlendMode::Screen
+            | BrushBlendMode::ColorDodge
+            | BrushBlendMode::Divide
+            | BrushBlendMode::LinearLight
+            | BrushBlendMode::VividLight
+            | BrushBlendMode::PinLight
+            | BrushBlendMode::Luminosity
+            | BrushBlendMode::Hue
+            | BrushBlendMode::Saturation
+            | BrushBlendMode::Color
+    )
+}
+
+pub(crate) fn classify_storage_for(
+    style: &DabStyle,
+    dabs: &[Dab],
+    is_mask: bool,
+    space: RgbSpace,
+    is_float: bool,
+    existing: Option<(StorageMode, [f32; 3])>,
+) -> StorageMode {
+    if dabs.is_empty() {
+        return existing.map_or(StorageMode::Scalar, |(m, _)| m);
+    }
+    let rule = style.rendering.accumulation;
+    let Some(first_fed) = dabs.iter().find(|d| dab_is_fed(rule, d)) else {
+        return existing.map_or(StorageMode::Scalar, |(m, _)| m);
+    };
+    if dabs.iter().any(|d| dab_needs_f32_coverage(rule, d)) {
+        return StorageMode::ColorF32;
+    }
+    if is_mask || style.mode == DabMode::Erase {
+        return match existing {
+            Some((StorageMode::ColorF32, _)) => StorageMode::ColorF32,
+            _ => StorageMode::Scalar,
+        };
+    }
+    if needs_per_dab_blend(style, is_mask) {
+        let mut needed = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
+        if is_float && blend_mode_may_exceed_unit(style.rendering.blend_mode) && needed.rank() < StorageMode::ColorF32.rank() {
+            needed = StorageMode::ColorF32;
+        }
+        return match existing {
+            Some((current, _)) if current.rank() > needed.rank() => current,
+            _ => needed,
+        };
+    }
+    let first = encode_dab_rgb(
+        [first_fed.color_rgba_linear[0], first_fed.color_rgba_linear[1], first_fed.color_rgba_linear[2]],
+        space,
+        style.blend_space,
+        style.mode,
+    );
+    match existing {
+        None | Some((StorageMode::Scalar | StorageMode::ReducedSingle | StorageMode::ReducedAnchor4, _)) => {
+            let base = existing.map_or(first, |(_, rgb)| rgb);
+            let varying = dabs.iter().filter(|d| dab_is_fed(rule, d)).any(|d| {
+                encode_dab_rgb(
+                    [d.color_rgba_linear[0], d.color_rgba_linear[1], d.color_rgba_linear[2]],
+                    space,
+                    style.blend_space,
+                    style.mode,
+                ) != base
+            });
+            if !varying {
+                StorageMode::Scalar
+            } else {
+                classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb))
+            }
+        }
+        Some((current, _)) => {
+            let needed = classify_color_range(style, dabs, space, None);
+            if needed.rank() > current.rank() {
+                needed
+            } else {
+                current
+            }
+        }
+    }
+}
+
+pub(crate) fn classify_storage(
+    style: &DabStyle,
+    dabs: &[Dab],
+    is_mask: bool,
+    space: RgbSpace,
+    is_float: bool,
+) -> StorageMode {
+    classify_storage_for(style, dabs, is_mask, space, is_float, None)
+}
+
+pub(crate) struct BatchDecision {
+    pub storage: StorageMode,
+    pub first_rgb: Option<[f32; 3]>,
+}
+
+pub(crate) fn filter_active_dabs<'a>(
+    style: &DabStyle,
+    dabs: &'a [Dab],
+    extent: [u32; 2],
+) -> std::borrow::Cow<'a, [Dab]> {
+    let rule = style.rendering.accumulation;
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    if dabs
+        .iter()
+        .all(|d| dab_is_fed(rule, d) && dab_pixel_bounds(d, analytic, extent).is_some())
+    {
+        std::borrow::Cow::Borrowed(dabs)
+    } else {
+        std::borrow::Cow::Owned(
+            dabs.iter()
+                .filter(|d| dab_is_fed(rule, d) && dab_pixel_bounds(d, analytic, extent).is_some())
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_batch_dabs(
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    is_mask: bool,
+    space: RgbSpace,
+    is_float: bool,
+    existing: Option<(StorageMode, [f32; 3])>,
+) -> BatchDecision {
+    let active_dabs = filter_active_dabs(style, dabs, extent);
+    if active_dabs.is_empty() {
+        return BatchDecision {
+            storage: existing.map_or(StorageMode::Scalar, |(m, _)| m),
+            first_rgb: None,
+        };
+    }
+    let storage = classify_storage_for(style, &active_dabs, is_mask, space, is_float, existing);
+    let first_rgb = Some(encode_dab_rgb(
+        [
+            active_dabs[0].color_rgba_linear[0],
+            active_dabs[0].color_rgba_linear[1],
+            active_dabs[0].color_rgba_linear[2],
+        ],
+        space,
+        style.blend_space,
+        style.mode,
+    ));
+    BatchDecision { storage, first_rgb }
+}
+
+pub(crate) fn classify_packing_for(
+    style: &DabStyle,
+    active_dabs: &[Dab],
+    storage: StorageMode,
+    relief: f32,
+    reduced_pitch: Option<u32>,
+) -> (bool, bool, bool) {
+    let has_grain_source = style
+        .grain
+        .as_ref()
+        .is_some_and(|g| g.texture.is_some() || style.paper.is_some());
+    let moving_grain = reduced_pitch.is_none()
+        && has_grain_source
+        && style
+            .grain
+            .as_ref()
+            .is_some_and(|g| g.placement == GrainPlacement::Moving);
+    let per_dab_grain = reduced_pitch.is_none()
+        && has_grain_source
+        && style.grain.as_ref().is_some_and(|g| {
+            matches!(g.placement, GrainPlacement::CanvasFixed | GrainPlacement::Moving)
+        });
+    let base_grain_depth = style
+        .grain
+        .as_ref()
+        .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+    let has_grain = per_dab_grain
+        && (base_grain_depth > 0.0
+            || active_dabs
+                .iter()
+                .any(|d| (d.material[0] * relief).clamp(0.0, 1.0) > 0.0));
+    let moving_grain = moving_grain && has_grain;
+    let grain_varies = has_grain
+        && active_dabs
+            .iter()
+            .any(|d| (d.material[0] * relief).clamp(0.0, 1.0) != base_grain_depth);
+    let discontinuous_grain = has_grain
+        && style.grain.as_ref().is_some_and(|g| {
+            matches!(g.mode, GrainBlendMode::HardMix | GrainBlendMode::Compare)
+        });
+    let has_extra = reduced_pitch.is_none()
+        && (storage != StorageMode::Scalar || grain_varies || moving_grain || discontinuous_grain);
+    (has_grain, moving_grain, has_extra)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bin_dabs(
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    tip_side: u32,
+    space: RgbSpace,
+    storage: StorageMode,
+    relief: f32,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    reduced_pitch: Option<u32>,
+) -> BinnedBatch {
+    bin_dabs_shifted(
+        style,
+        dabs,
+        extent,
+        tip_side,
+        space,
+        storage,
+        relief,
+        grain_tile,
+        grain_axes,
+        reduced_pitch,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bin_dabs_shifted(
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    tip_side: u32,
+    space: RgbSpace,
+    storage: StorageMode,
+    relief: f32,
+    grain_tile: [f32; 4],
+    grain_axes: [f32; 4],
+    reduced_pitch: Option<u32>,
+    display_shift: u32,
+) -> BinnedBatch {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let no_aa = !style.rendering.anti_aliasing;
+    let rule = style.rendering.accumulation;
+    let tile_size = if reduced_pitch.is_some() {
+        SLOT_SIDE
+    } else {
+        choose_tile_size(rule, dabs, analytic, extent, display_shift)
+    };
+    let mut active_with_bounds = Vec::with_capacity(dabs.len());
+    for dab in dabs {
+        if !dab_is_fed(rule, dab) {
+            continue;
+        }
+        if let Some(b) = dab_pixel_bounds_shifted(dab, analytic, extent, display_shift) {
+            active_with_bounds.push((*dab, b));
+        }
+    }
+    let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _)| *d).collect();
+    let (has_grain, moving_grain, has_extra) =
+        classify_packing_for(style, &active_only, storage, relief, reduced_pitch);
+
+    let mut encoded = Vec::with_capacity(active_with_bounds.len());
+    let mut extras = Vec::with_capacity(if has_extra { active_with_bounds.len() } else { 1 });
+    let mut bounds = Vec::with_capacity(active_with_bounds.len());
+    let tx_max = extent[0].div_ceil(tile_size);
+    let ty_max = extent[1].div_ceil(tile_size);
+    let pad = reduced_pitch.unwrap_or(0);
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+
+    let disk_clip = !analytic && !style.is_stamp();
+    for (dab, (min_x, min_y, max_x, max_y)) in &active_with_bounds {
+        let min_x = min_x.saturating_sub(pad);
+        let min_y = min_y.saturating_sub(pad);
+        let max_x = max_x.saturating_add(pad).min(extent[0]);
+        let max_y = max_y.saturating_add(pad).min(extent[1]);
+        let (ax, ay, lod, edge) =
+            encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, display_shift, disk_clip);
+        let (eff_flow, cap) = dab_flow_cap(rule, dab);
+        let word7 = if has_extra {
+            let rgb = encode_dab_rgb(
+                [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
+                space,
+                style.blend_space,
+                style.mode,
+            );
+            let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
+            let grain_xform = if moving_grain {
+                dab_moving_grain_xform(style, dab, grain_tile, grain_axes)
+            } else {
+                [0.0; 4]
+            };
+            let extra_idx = extras.len() as u32;
+            extras.push(DabExtra {
+                color: [rgb[0], rgb[1], rgb[2], cap],
+                params: [lod, edge, gd, eff_flow],
+                grain_xform,
+            });
+            extra_idx
+        } else {
+            pack2x16float(lod, edge)
+        };
+        encoded.push(CompactDab {
+            c_ax: [dab.center.x * inv_scale, dab.center.y * inv_scale, ax[0], ax[1]],
+            ay_packed: [
+                ay[0].to_bits(),
+                ay[1].to_bits(),
+                pack2x16unorm(eff_flow, cap),
+                word7,
+            ],
+        });
+        bounds.push((
+            min_x / tile_size,
+            min_y / tile_size,
+            max_x.div_ceil(tile_size).min(tx_max),
+            max_y.div_ceil(tile_size).min(ty_max),
+        ));
+    }
+
+    if extras.is_empty() {
+        extras.push(DabExtra {
+            color: [0.0; 4],
+            params: [0.0; 4],
+            grain_xform: [0.0; 4],
+        });
+    }
+
+    let mut tile_counts: IdMap<[u32; 2], u32> = IdMap::default();
+    let mut total_intersections = 0usize;
+    for &(x0, y0, x1, y1) in &bounds {
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                *tile_counts.entry([tx, ty]).or_insert(0) += 1;
+                total_intersections += 1;
+            }
+        }
+    }
+
+    let mut keys: Vec<[u32; 2]> = tile_counts.keys().copied().collect();
+    keys.sort_unstable_by_key(|&[tx, ty]| {
+        let sx = (tx * tile_size) / SLOT_SIDE;
+        let sy = (ty * tile_size) / SLOT_SIDE;
+        (sy, sx, ty, tx)
+    });
+
+    let mut tile_cursors: IdMap<[u32; 2], u32> = IdMap::with_capacity_and_hasher(keys.len(), Default::default());
+    let mut sub_tiles = Vec::with_capacity(keys.len());
+    let mut touched_slots = Vec::new();
+    let mut cursor = 0u32;
+    for tile in keys {
+        let count = tile_counts[&tile];
+        let start = cursor;
+        cursor += count;
+        tile_cursors.insert(tile, start);
+        let px_x = tile[0] * tile_size;
+        let px_y = tile[1] * tile_size;
+        let slot_coord = [px_x / SLOT_SIDE, px_y / SLOT_SIDE];
+        if touched_slots.last() != Some(&slot_coord) {
+            touched_slots.push(slot_coord);
+        }
+        sub_tiles.push((slot_coord, [px_x, px_y], start..cursor));
+    }
+
+    let mut compact_stream = vec![
+        CompactDab {
+            c_ax: [0.0; 4],
+            ay_packed: [0; 4],
+        };
+        total_intersections
+    ];
+    for (idx, &(x0, y0, x1, y1)) in bounds.iter().enumerate() {
+        let dab = encoded[idx];
+        for ty in y0..y1 {
+            for tx in x0..x1 {
+                let pos = tile_cursors.get_mut(&[tx, ty]).unwrap();
+                compact_stream[*pos as usize] = dab;
+                *pos += 1;
+            }
+        }
+    }
+
+    BinnedBatch {
+        tile_size,
+        jobs: Vec::with_capacity(sub_tiles.len()),
+        dabs: compact_stream,
+        extras,
+        touched_slots,
+        sub_tiles,
+        has_extra,
+        has_grain,
+        moving_grain,
+    }
+}

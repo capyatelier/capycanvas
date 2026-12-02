@@ -88,7 +88,8 @@ impl Sources {
                 let watercolor = r.watercolor_style(id);
                 source.watercolor = watercolor;
                 source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id).flat_map(|(batch,tiles)|tiles.iter()
-                    .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region)))
+                    .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region))
+                    .chain(r.stamp_frame_damage_regions(id)))
                     .expand(watercolor.map_or(0,|style|style.radius()),source.extent).intersect(PixelRect::full(source.extent)).map(|region|region.translated(source.phase));
             }
             if let Some((mask, _)) = packet.scene.mask(handle).filter(|(mask, _)| mask.enabled && (visible || packet.inspect_mask == Some(handle)))
@@ -730,7 +731,7 @@ impl Scene {
         accepted:&mut crate::scene::sources::AcceptedInputs,
     )->Result<(),GpuRasterError> {
         let handle=packet.scene.source_owner(id).unwrap();
-        if matches!(id,SourceTarget::Paint(_)) {self.reduce_color_pages(r,packet,handle,plan,output,&[coordinate],None,[0;2],&BTreeMap::new(),accepted)?;}
+        if matches!(id,SourceTarget::Paint(_)) {self.reduce_color_pages(r,packet,handle,plan,output,&[coordinate],None,[0;2],&BTreeMap::new(),None,accepted)?;}
         else {let (mask,coverage)=packet.scene.mask(handle).unwrap();self.reduce_mask_pages(r,mask,coverage,plan,output,&[coordinate],[0;2],accepted)?;}
         Ok(())
     }
@@ -768,7 +769,7 @@ impl Scene {
     pub(super) fn reduce_color_pages(
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, handle: OccurrenceHandle, plan: display_mips::Plan,
         output: &wgpu::TextureView, missing: &[[u32; 2]], placement: Option<&super::super::placement::Placement>, shift: [i64; 2],
-        stale: &BTreeMap<[u32; 2], PixelRect>,
+        stale: &BTreeMap<[u32; 2], PixelRect>, slot_masks: Option<&BTreeMap<[u32; 2], u16>>,
      accepted:&mut crate::scene::sources::AcceptedInputs) -> Result<PixelRect, GpuRasterError> {
         let level = plan.level;
         let id = packet.scene.source_target(handle).unwrap();
@@ -781,6 +782,7 @@ impl Scene {
         let mut changed = PixelRect::EMPTY;
         for &tile in missing {
             if placement.is_none() && phase != [0; 2] && r.watercolor_style(id).is_none()
+                && !r.has_stamp_overlay(id)
                 && let Some((region, reads)) = self.reduce_shifted_page(r, packet.scene, id, plan, output, tile, phase, shift, extent, blend_space, stale.get(&tile).copied(), accepted)? {
                 changed = changed.union(region);
                 r.metrics.display_reduction_reads += reads;
@@ -790,8 +792,92 @@ impl Scene {
             let mut scratch = [None; 2];
             let wet_nearby = entry.watercolor.is_some() && !entry.raw_material
                 && Self::watercolor_nearby(r, packet, id, r.paint_layers.iter().find(|layer| layer.id == id), tile);
+            let stamp_touches = r.stamp_overlay_touches(id, tile);
+            let valid = page_rect(tile).intersect(PixelRect::full(extent));
+            let side = 1u32 << level;
+            let part = if placement.is_none() && phase == [0; 2] {
+                stale.get(&tile).copied().map_or(valid, |part| part.intersect(valid))
+            } else {
+                valid
+            };
+            if part.is_empty() { continue; }
+            let low = [(part.min_x() - valid.min_x()) / side, (part.min_y() - valid.min_y()) / side];
+            let high = [(part.max_x() - valid.min_x()).div_ceil(side), (part.max_y() - valid.min_y()).div_ceil(side)];
+            let size = [high[0] - low[0], high[1] - low[1]];
+            let origin = output_origin(tile, shift, plan);
+            if placement.is_none()
+                && phase == [0; 2]
+                && !wet_nearby
+                && stamp_touches
+                && level <= 2
+                && matches!(
+                    output.texture().format(),
+                    wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba16Float
+                )
+                && !(r.preview_contribution && r.preview_layer_id == Some(id))
+            {
+                let [base, _] = self.color_inputs(r, packet.scene, id, tile, accepted)?;
+                let perceptual = blend_space == layer_core::BlendSpace::Perceptual;
+                let slot_mask = if level > 0 {
+                    slot_masks.and_then(|masks| masks.get(&tile).copied()).unwrap_or(0xffff)
+                } else {
+                    0xffff
+                };
+                let region = crate::stamp::ResolveRegion {
+                    src_origin: low,
+                    out_origin: [origin[0] + low[0], origin[1] + low[1]],
+                    size,
+                    valid_size: [valid.width(), valid.height()],
+                    reduce_shift: level,
+                    reduce_perceptual: level > 0 && perceptual,
+                    slot_mask,
+                };
+                if self.resolve_stamp_region_into(
+                    r,
+                    id,
+                    packet.scene.color_mode(id),
+                    tile,
+                    base.as_ref().map(|b| &b.view),
+                    output,
+                    u32::from(level == 0 && perceptual),
+                    region,
+                )? {
+                    changed = changed.union(PixelRect::new(
+                        valid.min_x() + low[0] * side,
+                        valid.min_y() + low[1] * side,
+                        (valid.min_x() + high[0] * side).min(valid.max_x()),
+                        (valid.min_y() + high[1] * side).min(valid.max_y()),
+                    ));
+                    let reads = if slot_mask == 0xffff {
+                        u64::from(size[0] * size[1] * side * side)
+                    } else {
+                        let x0 = low[0] * side;
+                        let y0 = low[1] * side;
+                        let x1 = high[0] * side;
+                        let y1 = high[1] * side;
+                        let mut active = 0u64;
+                        for bit in 0..16u32 {
+                            if (slot_mask & (1u16 << bit)) == 0 {
+                                continue;
+                            }
+                            let sx0 = (bit & 3) * 64;
+                            let sy0 = (bit >> 2) * 64;
+                            let ix0 = x0.max(sx0);
+                            let iy0 = y0.max(sy0);
+                            let ix1 = x1.min(sx0 + 64);
+                            let iy1 = y1.min(sy0 + 64);
+                            if ix1 > ix0 && iy1 > iy0 {
+                                active += u64::from((ix1 - ix0) * (iy1 - iy0));
+                            }
+                        }
+                        active
+                    };
+                    r.metrics.display_reduction_reads += reads;
+                    continue;
+                }
+            }
             let (source, base, input_level, over, empty) = if placement.is_some() || phase != [0; 2] || wet_nearby
-                || (r.preview_contribution && r.preview_layer_id==Some(id)) {
+                || stamp_touches || (r.preview_contribution && r.preview_layer_id==Some(id)) {
                 let (color, flow, pigment) = match &placement {
                     Some(_) => { let (page, pigment) = self.placed_material_inputs(r, packet, handle, geometry, tile, accepted)?; (page, None, pigment) }
                     None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
@@ -808,16 +894,8 @@ impl Scene {
                 let inputs = self.page_inputs(r, packet.scene, id, tile, accepted)?;
                 (inputs.source, inputs.base, inputs.level, inputs.over, inputs.empty)
             };
-            let valid = page_rect(tile).intersect(PixelRect::full(extent));
-            let side=1u32<<level;
-            let part=if placement.is_none() && phase==[0;2] {stale.get(&tile).copied().map_or(valid,|part|part.intersect(valid))} else {valid};
-            if part.is_empty() {for slot in scratch.into_iter().flatten() {self.free(slot);} continue;}
-            let low=[(part.min_x()-valid.min_x())/side,(part.min_y()-valid.min_y())/side];
-            let high=[(part.max_x()-valid.min_x()).div_ceil(side),(part.max_y()-valid.min_y()).div_ceil(side)];
             changed=changed.union(PixelRect::new(valid.min_x()+low[0]*side,valid.min_y()+low[1]*side,
                 (valid.min_x()+high[0]*side).min(valid.max_x()),(valid.min_y()+high[1]*side).min(valid.max_y())));
-            let size=[high[0]-low[0],high[1]-low[1]];
-            let origin = output_origin(tile, shift, plan);
             let mut values = [0; 20];
             values[..8].copy_from_slice(&[
                 origin[0]+low[0],
@@ -933,10 +1011,14 @@ impl Scene {
         let default = if mask.inverted { 1. - coverage.default_coverage } else { coverage.default_coverage };
         let mut changed = PixelRect::EMPTY;
         for &tile in missing {
-            let scratch = (phase != [0; 2]).then(|| self.mask_at(r, mask, coverage, phase.map(i64::from), tile, accepted)).transpose()?;
+            let mut scratch = (phase != [0; 2]).then(|| self.mask_at(r, mask, coverage, phase.map(i64::from), tile, accepted)).transpose()?;
+            let mut mask_scratch = None;
             let source = match scratch {
                 Some(slot) => Some(self.pool[slot].view.clone()),
-                None => self.mask_page(r,id,coverage,tile, accepted)?,
+                None => self.mask_page(r,id,coverage,tile, accepted)?.map(|(view, slot)| {
+                    mask_scratch = slot;
+                    view
+                }),
             };
             let valid = page_rect(tile).intersect(PixelRect::full(extent));
             changed = changed.union(valid);
@@ -950,7 +1032,8 @@ impl Scene {
             values[8..12].fill(default.to_bits());
             let sources = [source.unwrap_or_else(|| r.empty_view.clone()), r.empty_view.clone(), r.empty_view.clone(), r.empty_view.clone()];
             self.jobs.push(Job::Reduce { output: output.clone(), sources, values, size, kernel: Reduction::Pages, format:output.texture().format() });
-            if let Some(slot) = scratch { self.free(slot); }
+            if let Some(slot) = scratch.take() { self.free(slot); }
+            if let Some(slot) = mask_scratch { self.free(slot); }
         }
         Ok(changed)
     }
@@ -1189,13 +1272,13 @@ mod replacement_tests {
                 let declaration=super::super::super::sources::Declaration::scene(expected.clone(),Some(encoder.submission()));
                 let inputs=scene.declare(&mut renderer,Default::default(),declaration,|scene,r,accepted| {
                     let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-                    scene.reduce_color_pages(r,frame,handle,parent.plan(),&output,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),accepted).map(drop)
+                    scene.reduce_color_pages(r,frame,handle,parent.plan(),&output,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,accepted).map(drop)
                 }).unwrap();
                 assert!(cache.accept_working(&mut scene,&mut renderer,interest,vec![(parent.clone(),area)],inputs,[16,0],plan,true,crate::residency::Class::Visible,crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh,None,Default::default(),&mut encoder).unwrap().is_ok(),"{name}: real native parent must be accepted");
                 let image=cache.pages.lock().unwrap().claim(&renderer,parent.clone(),u64::MAX,crate::scene::scale::pages::WindowId::default(),crate::residency::Class::Visible).unwrap();
                 let mut inputs=cache.pages.lock().unwrap().take_fixture_inputs(&parent,area,input_level);
                 let _record=crate::scene::sources::record_reads(&inputs);
-                scene.reduce_color_pages(&mut renderer,frame,handle,image.plan,&image.view,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),&mut inputs).map(drop)
+                scene.reduce_color_pages(&mut renderer,frame,handle,image.plan,&image.view,&[[1,1]],Some(&placement),[0;2],&BTreeMap::new(),None,&mut inputs).map(drop)
             }else {
                 crate::test_support::prepare_raster(&mut renderer,|r| {
                     {let mut work=crate::test_support::work(false);cache.prepare_source(&mut scene,r,frame,&mut encoder,id,SourceRequest {

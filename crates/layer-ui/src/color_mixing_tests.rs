@@ -112,6 +112,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         DefaultBrushPreset::Pencil,
         DefaultBrushPreset::PastelBlock,
         DefaultBrushPreset::Paintbrush,
+        DefaultBrushPreset::Airbrush,
         DefaultBrushPreset::TexturedFlat,
         DefaultBrushPreset::DryScumble,
         DefaultBrushPreset::TransparentGlaze,
@@ -123,7 +124,7 @@ fn taper_section_follows_smoothing_with_its_choice_then_the_current_mode_sliders
         assert_eq!(section(&s).unwrap(), ["taper_start", "taper_end", "taper_pointiness"], "{preset:?}");
     }
 
-    s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+    s.select_brush(DefaultBrushPreset::MultiplyGlaze as u32).unwrap();
     assert!(!layer_engine::can_taper(s.engine.configured_brush()));
     assert!(section(&s).is_none() && !s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
     for command in crate::tool_settings::TAPER_COMMANDS {
@@ -227,14 +228,14 @@ fn pens_default_to_auto_taper_that_saves_nothing() {
         let expected = if layer_engine::can_taper(s.engine.configured_brush()) { TaperMode::Auto } else { TaperMode::Off };
         assert_eq!(mode(&s), expected, "{}", choice.label);
     }
-    s.select_brush(DefaultBrushPreset::Airbrush as u32).unwrap();
+    s.select_brush(DefaultBrushPreset::MultiplyGlaze as u32).unwrap();
     assert!(!s.state.tool_settings.iter().any(|f| f.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()));
 }
 
 #[test]
 fn only_tapering_brushes_take_taper_values_from_settings_or_saved_overrides() {
     use layer_core::TaperMode;
-    let brush = DefaultBrushPreset::Airbrush;
+    let brush = DefaultBrushPreset::MultiplyGlaze;
     let mut s = session(Platform::Gtk);
     s.select_brush(brush as u32).unwrap();
     assert!(!layer_engine::can_taper(s.engine.configured_brush()));

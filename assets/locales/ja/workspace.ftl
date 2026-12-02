@@ -319,6 +319,7 @@ workspace-tool-description-manage-toolbars = ツールバーを選んで削除�
 workspace-tool-description-fit-canvas = 使用できる表示範囲に作品全体を収めます。
 workspace-tool-description-actual-pixels = 画像の1ピクセルを、画面の1ピクセルで表示します。
 workspace-tool-description-settings = アプリの環境設定を開きます。
+workspace-tool-description-edit-brush = 選択中のブラシのすべての設定を変更します
 workspace-tool-description-toggle-theme = ライトとダークの外観を切り替えます。
 workspace-tool-description-add-layer = 新規描画レイヤーを作成します。
 workspace-tool-description-delete-layer = 編集中のレイヤーを削除します。

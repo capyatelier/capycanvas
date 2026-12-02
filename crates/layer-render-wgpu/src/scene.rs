@@ -220,6 +220,7 @@ enum Job {
         views: Vec<wgpu::TextureView>,
         record: u32,
     },
+    StampResolve(Box<crate::stamp::StampResolveJob>),
     Copy {
         source: wgpu::Texture,
         source_origin: [u32; 2],
@@ -241,6 +242,7 @@ impl Job {
             Self::VectorResample { target, .. } | Self::Effect { target, .. } | Self::Draw { target, .. }
             | Self::Clear(target, _) | Self::Watercolor { target, .. } => target.texture() == texture,
             Self::Fold(fold) => fold.target.texture() == texture,
+            Self::StampResolve(job) => job.output.texture() == texture,
             Self::Copy { destination, .. } => destination == texture,
             Self::Publish { .. } | Self::Sampling(_) | Self::PaintBase(_) | Self::Positions(..) | Self::DecodedTile(_) => false,
         }
@@ -265,7 +267,7 @@ fn bound_fragment(device: &PipelineDevice, jobs: &[Job], index: usize, unit_ends
 }
 fn material_compute(jobs:&[Job],index:usize,unit_ends:&[usize])->bool {
     match &jobs[index] {
-        Job::Placement(_) | Job::Reduce {..} | Job::Compose {..} | Job::Resample {..}=>true,
+        Job::Placement(_) | Job::Reduce {..} | Job::Compose {..} | Job::Resample {..} | Job::StampResolve(_)=>true,
         Job::Watercolor {target,..}=>index>0 && same_unit(unit_ends,index-1,index) && matches!(&jobs[index-1],Job::Clear(previous,color) if previous==target && *color==wgpu::Color::TRANSPARENT),
         _=>false,
     }
@@ -283,14 +285,20 @@ fn material_conflicts(jobs:&[Job],start:usize,end:usize,next:usize,unit_ends:&[u
     })
 }
 fn material_run_end(jobs:&[Job],start:usize,unit_ends:&[usize])->usize {
+    let stamp_hazard = |index: usize| {
+        jobs[start..index].iter().any(|prev| matches!(prev, Job::StampResolve(sr) if jobs[index].material_reads(sr.output.texture())))
+    };
     (start+1..jobs.len()).find(|&index|match &jobs[index] {
         Job::Publish {..}=>!unit_ends.is_empty(),
         Job::DecodedTile(pending)=>jobs[start..index].iter().any(|job|job.material_reads(pending.texture.raw())),
-        Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..}))
+        Job::Clear(..)=>!matches!(jobs.get(index+1),Some(Job::Placement(_) | Job::Watercolor {..} | Job::StampResolve(_)))
             || !same_unit(unit_ends,index,index+1)
             || !material_compute(jobs,index+1,unit_ends)
-            || material_conflicts(jobs,start,index,index+1,unit_ends),
-        _=>!material_compute(jobs,index,unit_ends) || material_conflicts(jobs,start,index,index,unit_ends),
+            || material_conflicts(jobs,start,index,index+1,unit_ends)
+            || stamp_hazard(index+1),
+        _=>!material_compute(jobs,index,unit_ends)
+            || material_conflicts(jobs,start,index,index,unit_ends)
+            || stamp_hazard(index),
     }).unwrap_or(jobs.len())
 }
 impl Job {
@@ -308,6 +316,7 @@ impl Job {
             Self::Resample {views,..}=>full(views[1].texture()),
             Self::Watercolor {target,..}=>full(target.texture()),
             Self::Placement(job)=>full(job.target()),
+            Self::StampResolve(job)=>Some((job.output.texture(),job.write_rect())),
             _=>None,
         }
     }
@@ -317,6 +326,7 @@ impl Job {
             Self::Reduce {sources,..}|Self::Compose {sources,..}=>sources.iter().any(|source|source.texture()==texture),
             Self::Resample {views,..}=>views[0].texture()==texture,
             Self::Watercolor {views,..}=>views.iter().any(|view|view.texture()==texture),
+            Self::StampResolve(job)=>job.base.texture()==texture,
             _=>false,
         }
     }
@@ -330,6 +340,7 @@ impl Job {
             Self::Resample {size,..}|Self::VectorResample {size,..}|Self::Reduce {size,..}=>area(*size),
             Self::Draw {target,clip,..}=>clip.map_or_else(||texture(target),PixelRect::area),
             Self::Effect {target,..}|Self::Clear(target,_)|Self::Watercolor {target,..}=>texture(target),
+            Self::StampResolve(sr)=>u64::from(sr.work_pixels),
             Self::Fold(fold)=>u64::from(PAGE_SIZE).pow(2)*fold.layers,
             Self::Vector(job)=>texture(&job.output),
             Self::Copy {width,height,..}=>area([*width,*height]),
@@ -376,7 +387,7 @@ impl Job {
                 settings(&data,[0;4],[0.;4])
             }
             Self::Publish {..}|Self::Collection(_)|Self::Sampling(_)|Self::Vector(_)|Self::PaintBase(_)|Self::Positions(..)|Self::Placement(_)
-                |Self::VectorResample {..}|Self::DecodedTile(_)|Self::Watercolor {..}|Self::Copy {..}=>[0;RECORD_BYTES],
+                |Self::VectorResample {..}|Self::DecodedTile(_)|Self::Watercolor {..}|Self::StampResolve(_)|Self::Copy {..}=>[0;RECORD_BYTES],
         }
     }
 }
@@ -1163,9 +1174,7 @@ impl Scene {
      accepted:&mut sources::AcceptedInputs) -> Result<(), GpuRasterError> {
         let target = packet.scene.source_target(handle).unwrap();
         if Self::watercolor_nearby(r, packet, target, stored, c) {
-            let (views, _composed) = self.watercolor_views(r,packet,target,c,accepted)?;
-            // Aligned pages already cover the layer tile. Only a translated
-            // or converted page needs an intermediate and placement.
+            let (views, _composed) = self.watercolor_views(r, packet, target, c, accepted)?;
             let page = if rect == [0., 0., 256., 256.] && convert == Convert::None {
                 out
             } else {
@@ -1189,6 +1198,22 @@ impl Scene {
                     true,
                     convert,
                 );
+                self.free(page);
+            }
+        } else if r.stamp_overlay_touches(target, c) {
+            let [base, _] = self.color_inputs(r, packet.scene, target, c, accepted)?.map(|input| input.map(|i| i.view));
+            let direct = rect == [0., 0., 256., 256.]
+                && matches!(convert, Convert::None | Convert::Encode)
+                && matches!(self.jobs.last(), Some(Job::Clear(v, col)) if *v == self.pool[out].view && *col == wgpu::Color::TRANSPARENT);
+            if direct && !self.declaring {
+                self.jobs.pop();
+            }
+            let page = if direct { out } else { self.reserve(r)? };
+            let _page = (page != out).then(|| self.own(page));
+            let convert_mode = u32::from(page == out && convert == Convert::Encode);
+            self.resolve_stamp_into(r, target, packet.scene.color_mode(target), c, base.as_ref(), page, convert_mode)?;
+            if page != out {
+                self.draw(r, out, self.pool[page].view.clone(), None, rect, [1., 1., 0., 0.], true, convert);
                 self.free(page);
             }
         } else {
@@ -1216,6 +1241,65 @@ impl Scene {
             }
         }
     }
+    pub(super) fn resolve_stamp_into(
+        &mut self,
+        r: &WgpuRasterizer,
+        target: SourceTarget,
+        color_mode: layer_core::color::LayerColorMode,
+        c: [u32; 2],
+        base: Option<&wgpu::TextureView>,
+        page: usize,
+        convert_mode: u32,
+    ) -> Result<bool, GpuRasterError> {
+        let output = self.pool[page].view.clone();
+        self.resolve_stamp_region_into(
+            r,
+            target,
+            color_mode,
+            c,
+            base,
+            &output,
+            convert_mode,
+            crate::stamp::ResolveRegion::full_page(),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "Stamp resolve maps source target, base page, output view and reduced region")]
+    pub(super) fn resolve_stamp_region_into(
+        &mut self,
+        r: &WgpuRasterizer,
+        target: SourceTarget,
+        color_mode: layer_core::color::LayerColorMode,
+        c: [u32; 2],
+        base: Option<&wgpu::TextureView>,
+        output: &wgpu::TextureView,
+        convert_mode: u32,
+        region: crate::stamp::ResolveRegion,
+    ) -> Result<bool, GpuRasterError> {
+        if self.declaring {
+            return Ok(true);
+        }
+        let transfer = r.source_tiles.borrow_mut().prepare_transfer(&r.device, r.document_color().space)?;
+        let Some(job) = r.stamp.prepare_resolve_job(
+            &r.empty_view,
+            &transfer,
+            r.native_edit.is_some(),
+            r.document_color(),
+            color_mode,
+            target,
+            c,
+            base,
+            output,
+            convert_mode,
+            false,
+            region,
+        ) else {
+            return Ok(false);
+        };
+        self.jobs.push(Job::StampResolve(Box::new(job)));
+        Ok(true)
+    }
+
     fn color_inputs(&mut self,r:&WgpuRasterizer,scene:SceneView<'_>,target:SourceTarget,c:[u32;2],accepted:&mut sources::AcceptedInputs)->Result<[Option<ColorInput>;2],GpuRasterError> {
         Ok(accepted.color(r,scene,target,c)?.map(|read|read.map(|read|ColorInput {view:self.read_input(read).take(&mut self.complete),lease:None})))
     }
@@ -1231,6 +1315,15 @@ impl Scene {
         ->Result<(Vec<wgpu::TextureView>,Vec<scratch::Lease>),GpuRasterError> {
         let (mut views,mut composed)=(Vec::with_capacity(10),Vec::new());
         for c in watercolor_stencil(coordinate) {
+            if let Some(c) = c && r.stamp_overlay_touches(target, c) {
+                let [base, _] = accepted.color(r, packet.scene, target, c)?;
+                let base = base.map(|read| self.read_input(read).take(&mut self.complete));
+                let page = self.reserve(r)?;
+                composed.push(self.own(page));
+                self.resolve_stamp_into(r, target, packet.scene.color_mode(target), c, base.as_ref(), page, 0)?;
+                views.push(self.pool[page].view.clone());
+                continue;
+            }
             let inputs=c.map(|c|self.color_inputs(r,packet.scene,target,c,accepted)).transpose()?.map(|inputs|inputs.map(|input|input.map(|i|i.view)));
             views.push(match (c,inputs) {
                 (Some(c),Some(inputs @ [_,Some(_)]))=> {
@@ -1285,6 +1378,7 @@ impl Scene {
         };
         let _mask = mask.map(|mask| self.own(mask));
         let mut masks = Box::new(std::array::from_fn(|_| r.empty_view.clone()));
+        let mut mask_scratch = Vec::new();
         let mut present = 0u32;
         let mut inverted = 0u32;
         if !indirect_mask {
@@ -1295,8 +1389,9 @@ impl Scene {
                         Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)=>{waiting=true;None},
                         Err(error)=>return Err(error),
                     };
-                    if let Some(view)=view {
+                    if let Some((view, scratch))=view {
                         masks[i] = view;
+                        if let Some(slot) = scratch { mask_scratch.push(self.own(slot)); }
                         present |= 1 << i;
                         if m.inverted { inverted |= 1 << i; }
                     }
@@ -1366,6 +1461,10 @@ impl Scene {
         self.free(input);
         if let Some(m) = mask {
             self.free(m);
+        }
+        for slot in mask_scratch {
+            let index = self.keep(slot);
+            self.free(index);
         }
         Ok(self.keep(held_out))
     }
@@ -1609,7 +1708,8 @@ impl Scene {
             let region=DocRect {min:origin,max:origin.map(|v|v+i64::from(PAGE_SIZE))}.in_frame(source.domain);
             for coordinate in page_coordinates(region) {
                 if ready.contains(&coordinate) {continue;}
-                if let Some(view)=self.mask_input(r,id,source,coordinate,accepted)? {
+                if let Some((view, scratch))=self.mask_page(r,id,source,coordinate,accepted)? {
+                    let _scratch=scratch.map(|slot|self.own(slot));
                     self.draw(r,out,view,None,local_rect(coordinate,offset,tile),[2.,1.,f32::from(mask.inverted),0.],false,Convert::None);
                 }
             }
@@ -1706,7 +1806,10 @@ impl Scene {
         let held = self.own(out);
         let offset = placement.offset;
         let stored = r.paint_layers.iter().find(|l| l.id == target);
-        if stored.is_some() || packet.scene.paint_source(index).is_some_and(|paint| paint.base.is_some()) {
+        if stored.is_some()
+            || r.has_stamp_overlay(target)
+            || packet.scene.paint_source(index).is_some_and(|paint| paint.base.is_some())
+        {
             // A translated output tile intersects at most four native
             // source tiles. Watercolor samples its halo from their bindings;
             // never scan/expand every page in the layer for every output tile.
@@ -1764,14 +1867,20 @@ impl Scene {
             return Ok(true);
         }
         let target = packet.scene.source_target(index).unwrap_or_default();
-        if !normal_paint(packet.scene, index) || r.watercolor_style(target).is_some() { return Ok(false); }
         let mask = packet.scene.mask(index).filter(|(mask, _)| mask.enabled);
+        if !normal_paint(packet.scene, index)
+            || r.watercolor_style(target).is_some()
+            || r.has_stamp_overlay(target)
+            || mask.is_some_and(|(m, _)| r.has_stamp_overlay(SourceTarget::Coverage(m.source)))
+        {
+            return Ok(false);
+        }
         let [base,overlay]=accepted.native_color(r,packet.scene,target,tile)?.map(|read|read.map(|read|self.read_input(read).take(&mut self.complete)));
         if overlay.is_some() && mask.is_some() || accepted.level(target,RasterPlane::Color,tile)!=0 {return Ok(false);}
         if base.is_none() && overlay.is_none() {return Ok(true);}
         let coverage = mask.map_or(1., |(m, source)| if m.inverted { 1. - source.default_coverage } else { source.default_coverage });
         let mask = match mask {
-            Some((mask, source)) => self.mask_page(r, SourceTarget::Coverage(mask.source), source, tile, accepted)?.map(|view| (view, mask.inverted)),
+            Some((mask, source)) => self.mask_page(r, SourceTarget::Coverage(mask.source), source, tile, accepted)?.map(|(view, _)| (view, mask.inverted)),
             None => None,
         };
         let contribution = r.preview_contribution && packet.blend_space == layer_core::BlendSpace::Perceptual;
@@ -2708,6 +2817,7 @@ impl Scene {
                 Job::DecodedTile(source)=>if let Some(pipeline)=source.pipeline(&r.scene_pipelines.source) {render(pipeline);},
                 Job::Transform(region)=>region.pipelines(r).into_iter().flatten().for_each(&mut render),
                 Job::Watercolor {..}=>if material_compute(&self.jobs,i,&[start]) {compute(&r.pipelines.watercolor_compute.1);}else {render(&r.pipelines.watercolor_composite);},
+                Job::StampResolve(job)=>compute(job.pipeline(&r.pipelines.stamp)),
                 _=>{},
             }
         }
@@ -2878,16 +2988,17 @@ impl Scene {
             if !same_unit(unit_ends, i, i + 1) { return false; }
             if matches!(jobs.get(i + 1), Some(Job::Fold(fold)) if fold.absorbs(target)) { return true; }
             jobs.get(i + 1).is_some_and(|next|
-                matches!(next, Job::Draw { target: next, .. } | Job::Effect { target: next, .. }
+                matches!(next, Job::StampResolve(job) if job.output == *target)
+                || (matches!(next, Job::Draw { target: next, .. } | Job::Effect { target: next, .. }
                     | Job::Watercolor { target: next, .. } if next == target)
                 && (!is_compute(next) || matches!(next, Job::Draw { data, .. } | Job::Effect {data,..}
-                    if data[..2] == [0., 0.] && data[2..4] == data[4..6])))
+                    if data[..2] == [0., 0.] && data[2..4] == data[4..6]))))
         };
         #[cfg(test)]
         crate::test_support::PassCounts {scene_dispatches:jobs.iter().enumerate().map(|(i,job)|match job {
             Job::Clear(..)=>u64::from(!overwritten_clear(i)),
             Job::Draw {..}|Job::Watercolor {..}=>1+u64::from(portable_draw(&r.device,jobs,i,unit_ends)),
-            Job::Effect {..}|Job::Reduce {..}|Job::Compose {..}|Job::Resample {..}|Job::Placement(_)|Job::Fold(_)=>1,
+            Job::Effect {..}|Job::Reduce {..}|Job::Compose {..}|Job::Resample {..}|Job::Placement(_)|Job::Fold(_)|Job::StampResolve(_)=>1,
             _=>0,
         }).sum(),fold_inputs:jobs.iter().map(|job|if let Job::Fold(fold)=job {fold.layers}else {0}).sum(),..Default::default()}.record();
         let compute_clear = |i: usize| matches!(&jobs[i], Job::Clear(target, _) if !overwritten_clear(i) && {
@@ -2910,6 +3021,7 @@ impl Scene {
                 let end=material_run_end(jobs,i,unit_ends);
                 let mut draws = Vec::new();
                 let mut resamples = Vec::new();
+                let mut stamp_jobs = Vec::new();
                 for (j,job) in jobs.iter().enumerate().take(end).skip(i) {
                     match job {
                         Job::DecodedTile(pending) => Self::recorded_upload(pending)?,
@@ -2919,11 +3031,14 @@ impl Scene {
                         },
                         Job::Resample { views, .. } => resamples.push(r.scene_pipelines.resample.binding(&r.device, &self.buffer,
                             ((base+j)*self.stride) as u64, [&views[0], &views[1], &views[0]])),
+                        Job::StampResolve(job) => stamp_jobs.push(job.as_ref()),
                         _ => {},
                     }
                 }
+                let stamp_resolves = r.stage_stamp_resolve_jobs(encoder, &stamp_jobs)?;
                 let mut draws = draws.iter();
                 let mut resamples = resamples.iter();
+                let mut stamp_resolves = stamp_resolves.iter();
                 #[cfg(test)]
                 if jobs[i..end].iter().any(|job|matches!(job,Job::Placement(_) | Job::Reduce {..} | Job::Watercolor {..})) {
                     crate::test_support::PassCounts {material_batches:1,..Default::default()}.record();
@@ -2960,6 +3075,9 @@ impl Scene {
                             pass.set_bind_group(3, output, &[]);
                             pass.dispatch_workgroups(PAGE_SIZE.div_ceil(8), PAGE_SIZE.div_ceil(8), 1);
                         }
+                        Job::StampResolve(job) => {
+                            job.encode(&mut pass, &r.pipelines.stamp, stamp_resolves.next().unwrap());
+                        }
                         Job::Reduce { output, sources, size, kernel, format,.. } => {
                             let binding=self.region_bindings.get(&(sources.clone(),output.clone()),||scale::RegionRecords::inputs(r,sources.each_ref(),output));
                             let kernels=r.scene_pipelines.scale.output(*format);
@@ -2991,6 +3109,11 @@ impl Scene {
                 }
                 drop(pass);
                 let receipt=encoder.submission();
+                for job in &jobs[i..end] {
+                    if let Job::StampResolve(sr) = job {
+                        r.stamp.note_resolve_submission(sr.target, receipt.clone());
+                    }
+                }
                 for job in &jobs[i..end] {Self::publish_job(r,&receipt,job)?;}
                 encoded_through = end;
                 continue;
@@ -3253,6 +3376,7 @@ impl Scene {
                     }
                     encoded_through = end;
                 }
+                Job::StampResolve(_) => unreachable!(),
             }
         }
         if let Some(transforms) = &mut r.transforms {
@@ -3530,7 +3654,7 @@ pub(super) fn effect_chains(scene: SceneView<'_>, preparation:EffectPreparation)
 /// frame uses them: a drag redraws the same pages every frame. A scene that
 /// never begins frames keeps at most BINDINGS entries.
 const BINDINGS: usize = 4096;
-pub(super) struct RecentBindings<K> {
+pub(crate) struct RecentBindings<K> {
     frame: u64,
     entries: std::collections::HashMap<K, (u64, wgpu::BindGroup), layer_core::authored::vector::IdBuild>,
 }
@@ -3539,17 +3663,20 @@ impl<K> Default for RecentBindings<K> {
         Self { frame: 0, entries: Default::default() }
     }
 }
-#[allow(clippy::mutable_key_type)] // Texture views hash by stable resource identity.
+#[allow(clippy::mutable_key_type)]
 impl<K: std::hash::Hash + Eq + Clone> RecentBindings<K> {
-    fn forget(&mut self, matches: impl Fn(&K) -> bool) {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub(crate) fn forget(&mut self, matches: impl Fn(&K) -> bool) {
         self.entries.retain(|key, _| !matches(key));
     }
-    pub(super) fn begin_frame(&mut self) {
+    pub(crate) fn begin_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
         self.entries.retain(|_, (used, _)| frame - *used <= 1);
     }
-    pub(super) fn get(&mut self, key: &K, create: impl FnOnce() -> wgpu::BindGroup) -> wgpu::BindGroup {
+    pub(crate) fn get(&mut self, key: &K, create: impl FnOnce() -> wgpu::BindGroup) -> wgpu::BindGroup {
         self.get_by(key, || key.clone(), |_| create())
     }
     pub(super) fn get_by<Q: std::hash::Hash + Eq + ?Sized>(&mut self, query: &Q, key: impl FnOnce() -> K,

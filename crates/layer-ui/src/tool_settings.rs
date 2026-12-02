@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{BlenderKind, BrushExecution, BrushSnapshot, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode};
 use layer_engine::can_taper;
 use serde::Serialize;
 
@@ -255,8 +255,223 @@ fn blender_cell_size() -> NumericControl {
     }
 }
 
+const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = &[
+    ("size@pressure", "size", BrushTarget::Diameter, BrushSensor::Pressure),
+    ("size@tilt", "size", BrushTarget::Diameter, BrushSensor::TiltMagnitude),
+    ("size@speed", "size", BrushTarget::Diameter, BrushSensor::Speed),
+    ("size@random", "size", BrushTarget::Diameter, BrushSensor::Random),
+    ("flow@pressure", "flow", BrushTarget::Flow, BrushSensor::Pressure),
+    ("flow@tilt", "flow", BrushTarget::Flow, BrushSensor::TiltMagnitude),
+    ("flow@speed", "flow", BrushTarget::Flow, BrushSensor::Speed),
+    ("flow@random", "flow", BrushTarget::Flow, BrushSensor::Random),
+    ("opacity@pressure", "opacity", BrushTarget::Opacity, BrushSensor::Pressure),
+    ("opacity@tilt", "opacity", BrushTarget::Opacity, BrushSensor::TiltMagnitude),
+    ("opacity@speed", "opacity", BrushTarget::Opacity, BrushSensor::Speed),
+    ("opacity@random", "opacity", BrushTarget::Opacity, BrushSensor::Random),
+    ("hardness@pressure", "hardness", BrushTarget::Hardness, BrushSensor::Pressure),
+    ("hardness@tilt", "hardness", BrushTarget::Hardness, BrushSensor::TiltMagnitude),
+    ("hardness@speed", "hardness", BrushTarget::Hardness, BrushSensor::Speed),
+    ("hardness@random", "hardness", BrushTarget::Hardness, BrushSensor::Random),
+    ("spacing@pressure", "spacing", BrushTarget::Spacing, BrushSensor::Pressure),
+    ("spacing@tilt", "spacing", BrushTarget::Spacing, BrushSensor::TiltMagnitude),
+    ("spacing@speed", "spacing", BrushTarget::Spacing, BrushSensor::Speed),
+    ("spacing@random", "spacing", BrushTarget::Spacing, BrushSensor::Random),
+    ("grain_depth@pressure", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Pressure),
+    ("grain_depth@tilt", "grain_depth", BrushTarget::GrainDepth, BrushSensor::TiltMagnitude),
+    ("grain_depth@speed", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Speed),
+    ("grain_depth@random", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Random),
+];
+
+pub(crate) fn dynamic(id: &str) -> Option<(&'static str, &'static str, BrushTarget, BrushSensor)> {
+    DYNAMICS.iter().find(|entry| entry.0 == id).copied()
+}
+
+pub(crate) fn dynamics_of(setting: &str) -> impl Iterator<Item = (&'static str, BrushSensor)> + '_ {
+    DYNAMICS.iter().filter(move |entry| entry.1 == setting).map(|entry| (entry.0, entry.3))
+}
+
+pub(crate) fn base_setting(id: &str) -> &str {
+    dynamic(id).map_or(id, |entry| entry.1)
+}
+
+fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
+    brush.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0., |m| {
+        let peak = m.output_bias + m.output_scale;
+        if m.combine == BrushCombine::Multiply && peak > 0. { (m.output_scale / peak).clamp(0., 1.) } else { m.output_scale.abs().min(1.) }
+    })
+}
+
+fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
+    let mut mappings = brush.mappings.to_vec();
+    let peak = mappings.iter().find(|m| m.target == target && m.sensor == sensor && m.combine == BrushCombine::Multiply)
+        .map_or(1., |m| m.output_bias + m.output_scale).max(f32::EPSILON);
+    mappings.retain(|m| !(m.target == target && m.sensor == sensor));
+    if amount > 0. {
+        mappings.push(BrushMapping {
+            sensor, target, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.,
+            output_scale: peak * amount, output_bias: peak * (1. - amount), curve: BrushCurve::LINEAR,
+        });
+    }
+    brush.mappings = mappings.into();
+}
+
+pub(crate) struct ChoiceSetting {
+    pub id: &'static str,
+    pub label: MessageId,
+    pub group: MessageId,
+    pub toggle: bool,
+    applicable: fn(&BrushSnapshot) -> bool,
+    pub options: fn() -> Vec<(u8, MessageId)>,
+    get: fn(&BrushSnapshot) -> u8,
+    set: fn(&mut BrushSnapshot, u8) -> bool,
+}
+
+impl ChoiceSetting {
+    pub fn applies(&self, brush: &BrushSnapshot) -> bool { (self.applicable)(brush) }
+    pub fn value(&self, brush: &BrushSnapshot) -> u8 { (self.get)(brush) }
+}
+
+fn textured(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && brush.grain.is_some()
+}
+
+const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBlendMode::Multiply, BrushBlendMode::Screen,
+    BrushBlendMode::Add, BrushBlendMode::Subtract, BrushBlendMode::Darken, BrushBlendMode::Lighten, BrushBlendMode::Overlay,
+    BrushBlendMode::Behind, BrushBlendMode::SoftLight, BrushBlendMode::Color, BrushBlendMode::ColorBurn, BrushBlendMode::LinearBurn,
+    BrushBlendMode::ColorDodge, BrushBlendMode::HardLight, BrushBlendMode::VividLight, BrushBlendMode::LinearLight,
+    BrushBlendMode::PinLight, BrushBlendMode::HardMix, BrushBlendMode::Difference, BrushBlendMode::Exclusion,
+    BrushBlendMode::Divide, BrushBlendMode::Hue, BrushBlendMode::Saturation, BrushBlendMode::Luminosity];
+const OVERLAPS: [(BrushAccumulation, MessageId); 4] = [(BrushAccumulation::Flow, MessageId::BRUSH_SETTINGS_OVERLAP_BUILD_UP),
+    (BrushAccumulation::Uniform, MessageId::BRUSH_SETTINGS_OVERLAP_GLAZE), (BrushAccumulation::Max, MessageId::BRUSH_SETTINGS_OVERLAP_MAXIMUM),
+    (BrushAccumulation::Gradual, MessageId::BRUSH_SETTINGS_OVERLAP_GRADUAL)];
+const GRAIN_PLACEMENTS: [(GrainPlacement, MessageId); 3] = [(GrainPlacement::PerStroke, MessageId::BRUSH_SETTINGS_TEXTURE_WHOLE_STROKE),
+    (GrainPlacement::CanvasFixed, MessageId::BRUSH_SETTINGS_TEXTURE_EACH_DAB), (GrainPlacement::Moving, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING)];
+const GRAIN_MODES: [(GrainBlendMode, MessageId); 11] = [(GrainBlendMode::Multiply, MessageId::RESOURCES_BLEND_MULTIPLY),
+    (GrainBlendMode::Subtract, MessageId::RESOURCES_BLEND_SUBTRACT), (GrainBlendMode::Height, MessageId::BRUSH_SETTINGS_TEXTURE_HEIGHT),
+    (GrainBlendMode::LinearHeight, MessageId::BRUSH_SETTINGS_TEXTURE_LINEAR_HEIGHT), (GrainBlendMode::Outline, MessageId::BRUSH_SETTINGS_TEXTURE_OUTLINE),
+    (GrainBlendMode::Burn, MessageId::BRUSH_SETTINGS_TEXTURE_BURN), (GrainBlendMode::Dodge, MessageId::BRUSH_SETTINGS_TEXTURE_DODGE),
+    (GrainBlendMode::Overlay, MessageId::RESOURCES_BLEND_OVERLAY), (GrainBlendMode::Darken, MessageId::RESOURCES_BLEND_DARKEN),
+    (GrainBlendMode::HardMix, MessageId::RESOURCES_BLEND_HARD_MIX), (GrainBlendMode::Compare, MessageId::BRUSH_SETTINGS_TEXTURE_COMPARE)];
+
+fn blend_options() -> Vec<(u8, MessageId)> {
+    layer_core::LayerBlend::MENU.into_iter().flatten().filter_map(|&blend| BRUSH_BLEND_MODES.into_iter().find(|mode| mode.layer_blend() == Some(blend)))
+        .flat_map(|mode| std::iter::once(mode).chain((mode == BrushBlendMode::Normal).then_some(BrushBlendMode::Behind)))
+        .map(|mode| (mode as u8, mode.layer_blend().map_or(MessageId::BRUSH_SETTINGS_BLEND_BEHIND, crate::session::effects::blend_message)))
+        .collect()
+}
+
+fn grain<T>(brush: &mut BrushSnapshot, field: fn(&mut layer_core::BrushGrain) -> &mut T) -> Option<&mut T> {
+    if !textured(brush) { return None; }
+    brush.grain.as_mut().map(field)
+}
+
+pub(crate) const CHOICES: &[ChoiceSetting] = &[
+    ChoiceSetting {
+        id: "blend_mode",
+        label: MessageId::RESOURCES_BLEND_MODE,
+        group: MessageId::TOOL_SETTING_GROUP_BLENDING,
+        toggle: false,
+        applicable: BrushSnapshot::is_stamp,
+        options: blend_options,
+        get: |b| b.rendering.blend_mode as u8,
+        set: |b, v| BRUSH_BLEND_MODES.into_iter().find(|mode| *mode as u8 == v).map(|mode| b.rendering.blend_mode = mode).is_some(),
+    },
+    ChoiceSetting {
+        id: "overlap",
+        label: MessageId::BRUSH_SETTINGS_OVERLAP,
+        group: MessageId::TOOL_SETTING_GROUP_BLENDING,
+        toggle: false,
+        applicable: BrushSnapshot::is_stamp,
+        options: || OVERLAPS.iter().map(|(rule, label)| (*rule as u8, *label)).collect(),
+        get: |b| b.rendering.accumulation as u8,
+        set: |b, v| OVERLAPS.iter().find(|(rule, _)| *rule as u8 == v).map(|(rule, _)| b.rendering.accumulation = *rule).is_some(),
+    },
+    ChoiceSetting {
+        id: "anti_aliasing",
+        label: MessageId::BRUSH_SETTINGS_ANTI_ALIASING,
+        group: MessageId::TOOL_SETTING_GROUP_BLENDING,
+        toggle: true,
+        applicable: BrushSnapshot::is_stamp,
+        options: Vec::new,
+        get: |b| u8::from(b.rendering.anti_aliasing),
+        set: |b, v| { b.rendering.anti_aliasing = v == 1; true },
+    },
+    ChoiceSetting {
+        id: "initial_direction",
+        label: MessageId::BRUSH_SETTINGS_INITIAL_DIRECTION,
+        group: MessageId::TOOL_SETTING_GROUP_TIP,
+        toggle: true,
+        applicable: BrushSnapshot::is_stamp,
+        options: Vec::new,
+        get: |b| u8::from(b.shape.initial_direction),
+        set: |b, v| { b.shape.initial_direction = v == 1; true },
+    },
+    ChoiceSetting {
+        id: "grain_placement",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_APPLY,
+        group: MessageId::TOOL_SETTING_GROUP_TEXTURE,
+        toggle: false,
+        applicable: textured,
+        options: || GRAIN_PLACEMENTS.iter().map(|(placement, label)| (*placement as u8, *label)).collect(),
+        get: |b| b.grain.as_ref().map_or(0, |g| g.placement as u8),
+        set: |b, v| GRAIN_PLACEMENTS.iter().find(|(p, _)| *p as u8 == v).zip(b.grain.as_mut()).map(|((p, _), g)| g.placement = *p).is_some(),
+    },
+    ChoiceSetting {
+        id: "grain_mode",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_MODE,
+        group: MessageId::TOOL_SETTING_GROUP_TEXTURE,
+        toggle: false,
+        applicable: textured,
+        options: || GRAIN_MODES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
+        get: |b| b.grain.as_ref().map_or(0, |g| g.mode as u8),
+        set: |b, v| GRAIN_MODES.iter().find(|(m, _)| *m as u8 == v).zip(b.grain.as_mut()).map(|((m, _), g)| g.mode = *m).is_some(),
+    },
+    ChoiceSetting {
+        id: "grain_invert",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_INVERT,
+        group: MessageId::TOOL_SETTING_GROUP_TEXTURE,
+        toggle: true,
+        applicable: textured,
+        options: Vec::new,
+        get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.invert)),
+        set: |b, v| b.grain.as_mut().map(|g| g.invert = v == 1).is_some(),
+    },
+    ChoiceSetting {
+        id: "grain_new_position",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_NEW_POSITION,
+        group: MessageId::TOOL_SETTING_GROUP_TEXTURE,
+        toggle: true,
+        applicable: textured,
+        options: Vec::new,
+        get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.offset_jitter)),
+        set: |b, v| b.grain.as_mut().map(|g| g.offset_jitter = v == 1).is_some(),
+    },
+    ChoiceSetting {
+        id: "grain_keep_size",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_KEEP_SIZE,
+        group: MessageId::TOOL_SETTING_GROUP_TEXTURE,
+        toggle: true,
+        applicable: textured,
+        options: Vec::new,
+        get: |b| b.grain.as_ref().map_or(0, |g| u8::from(g.tilt_size_compression)),
+        set: |b, v| b.grain.as_mut().map(|g| g.tilt_size_compression = v == 1).is_some(),
+    },
+];
+
+pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
+    CHOICES.iter().find(|choice| choice.id == id)
+}
+
+pub(crate) fn home_group(id: &str) -> Option<MessageId> {
+    choice(id).map(|choice| choice.group).or_else(|| DEFINITIONS.iter().find(|d| d.id == id || row(d.id) == id).and_then(|d| d.group))
+}
+
 pub(crate) fn defined(id: &str) -> bool {
     DEFINITIONS.iter().any(|d| d.id == id || row(d.id) == id)
+}
+
+pub(crate) fn readable(id: &str) -> bool {
+    defined(id) || dynamic(id).is_some() || choice(id).is_some() || id == TAPER || id == COLOR_MIXING
 }
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
@@ -337,6 +552,21 @@ pub(crate) fn row(id: &str) -> &str {
     }
 }
 
+const ALWAYS_IN_PANEL: [&str; 3] = ["size", "flow", "strength"];
+
+pub(crate) fn always_in_panel(id: &str) -> bool {
+    ALWAYS_IN_PANEL.contains(&id)
+}
+
+pub(crate) fn chosen(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
+    saved.map_or_else(|| ring_defaults(preset, brush, controls), |saved| saved.iter().filter_map(|id| shown(controls, id)).map(|setting| setting.id).collect())
+}
+
+pub(crate) fn panel_ids(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
+    let chosen = chosen(saved, preset, brush, controls);
+    controls.iter().map(|setting| setting.id).filter(|id| always_in_panel(id) || chosen.contains(id)).collect()
+}
+
 pub(crate) fn shown<'a>(settings: &'a [ToolSetting], id: &str) -> Option<&'a ToolSetting> {
     settings.iter().find(|setting| setting.id == row(id))
 }
@@ -377,6 +607,12 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
     }
     if id == TAPER {
         return can_taper(brush).then_some(f32::from(brush.taper.mode as u8));
+    }
+    if let Some((_, base, target, sensor)) = dynamic(id) {
+        return value(brush, base).map(|_| dynamic_amount(brush, target, sensor));
+    }
+    if let Some(choice) = choice(id) {
+        return choice.applies(brush).then(|| f32::from(choice.value(brush)));
     }
     let id = stored(id, brush);
     let mut brush = brush.clone();
@@ -508,6 +744,68 @@ const DEFINITIONS: &[Definition] = &[
         group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
         numeric: NumericControl::percent,
         field: |b| b.grain.as_mut().map(|g| &mut g.depth),
+    },
+    Definition {
+        id: "grain_scale",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_SCALE,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: || NumericControl { min: 0.05, soft_min: 0.05, max: 16., soft_max: 4., ..NumericControl::percent() },
+        field: |b| grain(b, |g| &mut g.scale),
+    },
+    Definition {
+        id: "grain_rotation",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_ROTATION,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: || NumericControl {
+            scale: 180.0 / std::f64::consts::PI,
+            step: std::f64::consts::PI / 180.0,
+            resolution: 0.0001,
+            digits: 0,
+            ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
+        },
+        field: |b| grain(b, |g| &mut g.rotation_radians),
+    },
+    Definition {
+        id: "grain_brightness",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_BRIGHTNESS,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
+        field: |b| grain(b, |g| &mut g.brightness),
+    },
+    Definition {
+        id: "grain_contrast",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_CONTRAST,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
+        field: |b| grain(b, |g| &mut g.contrast),
+    },
+    Definition {
+        id: "grain_grows",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_GROWS,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: NumericControl::percent,
+        field: |b| grain(b, |g| &mut g.scale_with_size),
+    },
+    Definition {
+        id: "grain_turns",
+        label: MessageId::BRUSH_SETTINGS_TEXTURE_TURNS,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
+        field: |b| grain(b, |g| &mut g.rotate_with_stroke),
+    },
+    Definition {
+        id: "tilt_gradation",
+        label: MessageId::BRUSH_SETTINGS_TILT_GRADATION,
+        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        numeric: NumericControl::percent,
+        field: |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation),
+    },
+    Definition {
+        id: "alpha_threshold",
+        label: MessageId::BRUSH_SETTINGS_THRESHOLD,
+        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDING),
+        numeric: NumericControl::percent,
+        field: |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold),
     },
     Definition {
         id: "bristle_scale",
@@ -853,6 +1151,25 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         next.taper.mode = mode;
         return Ok(next);
     }
+    if let Some(choice) = choice(id) {
+        if !choice.applies(brush) { return Err("This setting is not used by the selected tool".into()); }
+        let mut next = brush.clone();
+        let option = (value.fract() == 0. && (0. ..=255.).contains(&value)).then_some(value as u8);
+        let offered = |option: u8| if choice.toggle { option <= 1 } else { (choice.options)().iter().any(|(v, _)| *v == option) };
+        if !option.is_some_and(|option| offered(option) && (choice.set)(&mut next, option)) {
+            return Err("Unknown choice".into());
+        }
+        next.validate().map_err(|e| e.to_string())?;
+        return Ok(next);
+    }
+    if let Some((_, base, target, sensor)) = dynamic(id) {
+        self::value(brush, base).ok_or("This setting is not used by the selected tool")?;
+        NumericControl::percent().validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
+        let mut next = brush.clone();
+        set_dynamic(&mut next, target, sensor, value);
+        next.validate().map_err(|e| e.to_string())?;
+        return Ok(next);
+    }
     let id = stored(id, brush);
     let d = DEFINITIONS
         .iter()
@@ -956,7 +1273,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 21);
+        assert_eq!(tapering, 25);
     }
 
     #[test]

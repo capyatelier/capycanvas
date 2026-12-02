@@ -13,13 +13,13 @@ fn stopped_copy(cause: &layer_engine::WetCaptureError) -> Option<DocumentHostErr
     })
 }
 
-enum EditInput {
+pub(super) enum EditInput {
     Action(UiAction),
     Pen { event: PenEvent, camera: Camera, pressure:layer_engine::PressureCurve, tilt:layer_engine::TiltCurve },
 }
 pub(super) struct DeferredEdit {
     drawing: (u64, u64),
-    input: EditInput,
+    pub(super) input: EditInput,
     capture: Option<(layer_engine::WetCapture, Option<LayerCanvasTool>)>,
 }
 
@@ -427,7 +427,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if starts_contact(event) { return None; }
         let start = match self.held_contact(event.device_id) {
             Some(index) => index + 1,
-            None if self.pen_contact => 0,
+            None if self.pen_contact || event.flags.contains(layer_engine::SampleFlags::CORRECTION) => 0,
             None => return None,
         };
         Some(start + self.deferred_edits.iter().skip(start)
@@ -468,14 +468,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => None,
         })
     }
-    pub(super) fn history_pending(&self) -> bool {
-        !self.deferred_edits.is_empty() || self.painted_selections.busy()
-            || self.region_tools.publishing_edit() || self.engine.has_pending_input()
-    }
-    pub(super) fn undo_deferred(&self) -> bool {
-        self.deferred_edits.iter().any(|edit| matches!(edit.input,
-            EditInput::Action(UiAction::Invoke { command: CommandId::Undo })))
-    }
     pub fn file_drop_pending(&self, id: u32) -> bool {
         self.state.requests.iter().any(|request| request.id == id)
             || self.deferred_edits.iter().any(|edit| matches!(&edit.input, EditInput::Action(UiAction::FileDrop { id: pending, .. }) if *pending == id))
@@ -492,7 +484,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         !(self.rendering_suspended || self.workspace_read_only || self.workspace_transition
             || (self.deferred_contact().unwrap_or(self.pen_contact) && !configures_brush
                 && !(self.deferred_contact() == Some(true) && held_actions::selects_tool(action))
-                && !(self.deferred_contact().is_none() && edits_layers(action)))
+                && !edits_layers(action))
             || self.state.document_file.close_ready
             || matches!(action, UiAction::Invoke { command } if Self::command_without_document(*command) || NAVIGATOR_COMMANDS.contains(command) || matches!(command, CommandId::FitCanvas | CommandId::ActualPixels))
             || !(configures_brush || held_actions::selects_tool(action) || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
@@ -505,6 +497,95 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::CanvasBarEdit { .. })))
             && !(self.deferred_edits.is_empty() && configures_brush && !self.fill_waits_for_commit())
     }
+    pub(super) fn provisional_history_state(&self) -> (bool, bool, layer_render::StampDisplay) {
+        let (recent, pending) = self.engine.stamp_display_chain();
+        let tracked = pending.or(recent);
+        let pending_count = usize::from(pending.is_some());
+        let extra_undo = usize::from(
+            self.painted_selections.busy()
+                || self.region_tools.publishing_edit()
+                || self.engine.has_pending_input(),
+        );
+        let base_undo = self
+            .engine
+            .undo_len()
+            .saturating_add(pending_count)
+            .saturating_add(extra_undo);
+        let base_redo = if pending_count > 0 || extra_undo > 0 {
+            0
+        } else {
+            self.engine.redo_len()
+        };
+        let mut undo_depth = base_undo;
+        let mut redo_depth = base_redo;
+        let chain_len = usize::from(tracked.is_some());
+        let mut chain_visible = chain_len;
+        let mut below_chain_undos = 0usize;
+        let mut predictable = extra_undo == 0;
+        let mut has_deferred = false;
+
+        for edit in &self.deferred_edits {
+            if self.deferred_edit_retired(edit) {
+                continue;
+            }
+            has_deferred = true;
+            match &edit.input {
+                EditInput::Action(UiAction::Invoke { command: CommandId::Undo }) if predictable => {
+                    if undo_depth > 0 {
+                        undo_depth -= 1;
+                        redo_depth += 1;
+                        if below_chain_undos > 0 {
+                            below_chain_undos += 1;
+                        } else if chain_visible > 0 {
+                            chain_visible -= 1;
+                        } else {
+                            below_chain_undos = 1;
+                        }
+                    }
+                }
+                EditInput::Action(UiAction::Invoke { command: CommandId::Redo }) if predictable => {
+                    if redo_depth > 0 {
+                        undo_depth += 1;
+                        redo_depth -= 1;
+                        if below_chain_undos > 0 {
+                            below_chain_undos -= 1;
+                        } else if chain_visible < chain_len {
+                            chain_visible += 1;
+                        }
+                    }
+                }
+                _ => {
+                    predictable = false;
+                }
+            }
+        }
+
+        if !predictable {
+            return (
+                base_undo > 0,
+                base_redo > 0,
+                layer_render::StampDisplay {
+                    hidden: has_deferred.then_some(pending).flatten(),
+                },
+            );
+        }
+        let hidden = if chain_visible < chain_len {
+            tracked
+        } else {
+            None
+        };
+        (
+            undo_depth > 0,
+            redo_depth > 0,
+            layer_render::StampDisplay { hidden },
+        )
+    }
+
+    pub(super) fn sync_stamp_display(&mut self) {
+        let (_, _, display) = self.provisional_history_state();
+        self.engine.set_stamp_display(display);
+    }
+
     fn edits_pending(&self, action: &UiAction) -> bool {
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
         let applying = self.applying_mode() && self.applies_open_mode(action);
@@ -531,6 +612,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if !pending && capture.is_none() { return false; }
         self.defer_captured(EditInput::Action(action.clone()), capture.map(|capture| (capture, None)));
+        self.sync_stamp_display();
         self.refresh_commands();
         true
     }
@@ -638,6 +720,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.deferred_edits.is_empty() { self.deferred_edits = deferred; }
         else { self.deferred_edits.append(&mut deferred); }
+        self.sync_stamp_display();
         changed
     }
 }

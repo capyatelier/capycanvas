@@ -665,7 +665,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let tool = if same { current } else { representative };
             let command = crate::shortcuts::tool_command(&UiAction::Layer { action: LayerAction::Tool { tool } });
             let family = command.map_or_else(String::new, |command| self.command(command).label.to_string());
-            let view = tools::view(&self.state.brush, tool, l);
+            let view = tools::view(&self.state.brush, tool, &self.tools, l);
             let choices = command.and_then(|command| (ToolbarControl::Command { command }).tool_group())
                 .into_iter().flat_map(|group| self.group_choices(group, None).into_iter().map(|(_, item)| item));
             for item in choices.chain(view.subtools) {

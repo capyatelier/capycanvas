@@ -1,0 +1,130 @@
+struct PreviewParams {
+    bounds: vec4<f32>,
+    grain_tile: vec4<f32>,
+    grain_axes: vec4<f32>,
+    grain_tone: vec4<f32>,
+    params_f: vec4<f32>,
+    params_u: vec4<u32>,
+}
+
+struct PreviewDab {
+    c_ax: vec4<f32>,
+    ay_packed: vec4<u32>,
+    extra: vec4<f32>,
+    grain_xform: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> params: PreviewParams;
+@group(0) @binding(1) var<storage, read> dabs: array<PreviewDab>;
+@group(0) @binding(2) var<storage, read> extents: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> output: array<u32>;
+@group(1) @binding(0) var tip_tex: texture_2d<f32>;
+@group(1) @binding(1) var grain_tex: texture_2d<f32>;
+@group(1) @binding(2) var tip_sampler: sampler;
+@group(1) @binding(3) var grain_sampler: sampler;
+
+const PREVIEW_HAS_GRAIN: u32 = 1u;
+const PREVIEW_PER_STROKE_GRAIN: u32 = 2u;
+const PREVIEW_INVERT_GRAIN: u32 = 4u;
+const PREVIEW_NO_AA: u32 = 8u;
+const PREVIEW_SHAPE_ONLY: u32 = 16u;
+const PREVIEW_MOVING_GRAIN: u32 = 32u;
+
+fn eval_preview_grain(world: vec2<f32>, invert: bool) -> f32 {
+    let p = world + params.grain_tile.zw;
+    let uv = vec2<f32>(dot(params.grain_axes.xz, p), dot(params.grain_axes.yw, p)) / params.grain_tile.xy;
+    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, params.params_f.y).r;
+    return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
+}
+
+fn eval_preview_moving_grain(dp: vec2<f32>, xform: vec4<f32>, doc_step: vec2<f32>, invert: bool) -> f32 {
+    let off = vec2<f32>(
+        dot(params.grain_axes.xz, params.grain_tile.zw),
+        dot(params.grain_axes.yw, params.grain_tile.zw),
+    ) / params.grain_tile.xy;
+    let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off;
+    let dims = vec2<f32>(textureDimensions(grain_tex, 0));
+    let rate = max(
+        length(xform.xy * doc_step) * dims.x,
+        length(xform.zw * doc_step) * dims.y,
+    );
+    let lod = max(log2(max(rate, 1.0)), 0.0);
+    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, lod).r;
+    return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
+}
+
+@compute @workgroup_size(64)
+fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
+    let width = params.params_u.x;
+    let height = params.params_u.y;
+    let columns = width / 4u;
+    if id.x >= columns || id.y >= height {
+        return;
+    }
+    let count = params.params_u.z;
+    let rule = params.params_u.w & 7u;
+    let flags = (params.params_u.w >> 3u) & 63u;
+    let grain_mode = params.params_u.w >> 9u;
+    let has_grain = (flags & PREVIEW_HAS_GRAIN) != 0u;
+    let per_stroke_grain = (flags & PREVIEW_PER_STROKE_GRAIN) != 0u;
+    let invert_grain = (flags & PREVIEW_INVERT_GRAIN) != 0u;
+    let no_aa = (flags & PREVIEW_NO_AA) != 0u;
+    let shape_only = (flags & PREVIEW_SHAPE_ONLY) != 0u;
+    let moving_grain = (flags & PREVIEW_MOVING_GRAIN) != 0u;
+    let strength = params.params_f.x;
+    let stroke_opacity = params.params_f.z;
+    let stroke_grain_depth = params.params_f.w;
+    let doc_step = abs(params.bounds.zw - params.bounds.xy) / vec2<f32>(f32(width), f32(height));
+
+    var packed = 0u;
+    for (var sample = 0u; sample < 4u; sample += 1u) {
+        let pixel = vec2<u32>(id.x * 4u + sample, id.y);
+        let world = mix(
+            params.bounds.xy,
+            params.bounds.zw,
+            (vec2<f32>(pixel) + 0.5) / vec2<f32>(f32(width), f32(height)),
+        );
+        var grain_canvas = 1.0;
+        if (has_grain && !moving_grain) || per_stroke_grain {
+            grain_canvas = eval_preview_grain(world, invert_grain);
+        }
+        var alpha = 0.0;
+        for (var i = 0u; i < count; i += 1u) {
+            let ext = extents[i];
+            if any(world < ext.xy) || any(world > ext.zw) {
+                continue;
+            }
+            let dab = dabs[i];
+            let ax = dab.c_ax.zw;
+            let ay = vec2<f32>(bitcast<f32>(dab.ay_packed.x), bitcast<f32>(dab.ay_packed.y));
+            let d = world - dab.c_ax.xy;
+            let loc = vec2<f32>(dot(d, ax), dot(d, ay));
+            let tip = eval_tip(loc, dab.extra.x, dab.extra.y, no_aa);
+            if tip <= 0.0 {
+                continue;
+            }
+            if shape_only {
+                let w = tip * strength;
+                if rule == 1u || rule == 2u {
+                    alpha = max(alpha, w);
+                } else {
+                    alpha = alpha + (1.0 - alpha) * w;
+                }
+            } else {
+                var m = tip;
+                if has_grain {
+                    let g = select(grain_canvas, eval_preview_moving_grain(d, dab.grain_xform, doc_step, invert_grain), moving_grain);
+                    m = apply_grain_mode(tip, g, dab.extra.z, grain_mode);
+                }
+                let fc = unpack2x16unorm(dab.ay_packed.z);
+                alpha = step_rule(rule, alpha, fc.x * m, fc.y);
+            }
+        }
+        if !shape_only && per_stroke_grain && alpha > 0.0 {
+            alpha = apply_grain_mode(alpha, grain_canvas, stroke_grain_depth, grain_mode);
+        }
+        let final_a = select(alpha * stroke_opacity, alpha, shape_only);
+        packed |= u32(round(clamp(final_a, 0.0, 1.0) * 255.0)) << (sample * 8u);
+    }
+    output[id.y * columns + id.x] = packed;
+}

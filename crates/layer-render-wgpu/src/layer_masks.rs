@@ -65,6 +65,7 @@ impl MaskPage {
         ->Result<crate::resident::RasterWrite<'a,MaskPixels>,GpuRasterError> {
         self.pixels.revise(name,submission).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))
     }
+    pub fn pixels_mut(&mut self) -> &mut crate::resident::Resident<MaskPixels> { &mut self.pixels }
     pub fn clear(&mut self,encoder:&mut submission::CommandEncoder,value:f64,name:impl Into<layer_core::raster::ContentVersion>)->Result<(),GpuRasterError> {
         let receipt=encoder.submission();let write=self.pixels.overwrite(&receipt).ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
         drop(encoder.color_pass("mask materialization",&write.value().view,wgpu::LoadOp::Clear(wgpu::Color {r:value,g:value,b:value,a:value})));
@@ -127,16 +128,15 @@ pub(super) struct MaskRenderer {
     tier: Arc<crate::residency::Tier>,
 }
 pub(super) struct Pipelines {
-    pub(super) brush: [Deferred<wgpu::RenderPipeline>; 6],
+    pub(super) brush: [Deferred<wgpu::RenderPipeline>; 4],
     pub(super) initialize: Deferred<wgpu::RenderPipeline>,
     init_layout: wgpu::BindGroupLayout,
     empty_selection: wgpu::Buffer,
 }
 impl MaskRenderer {
     pub(super) fn brush_index(style: &layer_render::DabStyle) -> usize {
-        let shape = if style.contact.is_some_and(|c| c.dry.is_some()) { 4 }
-            else { usize::from(matches!(style.tip, BrushTip::Mask(_)))*2 };
-        shape+usize::from(style.mode == DabMode::Erase)
+        usize::from(style.contact.is_some_and(|c| c.dry.is_some())) * 2
+            + usize::from(style.mode == DabMode::Erase)
     }
     pub fn from_pipelines(pipelines: Arc<Pipelines>, tier: &Arc<crate::residency::Tier>) -> Self {
         Self { definitions: BTreeMap::new(), pages: BTreeMap::new(), command_pages: BTreeMap::new(),
@@ -149,7 +149,7 @@ impl std::ops::Deref for MaskRenderer {
 }
 impl Pipelines {
     pub fn new(device: &PipelineDevice, style: &wgpu::BindGroupLayout, target: &wgpu::BindGroupLayout,
-        texture: &wgpu::BindGroupLayout, advanced_texture: &wgpu::BindGroupLayout) -> Self {
+        advanced_texture: &wgpu::BindGroupLayout) -> Self {
         let shader = {
             let device = device.for_recipe();
             Deferred::new(move || {
@@ -157,7 +157,7 @@ impl Pipelines {
                     label: Some("mask coverage brush"),
                     source: wgpu::ShaderSource::Wgsl(compose_wgsl(&[
                         include_str!("analytic_coverage.wgsl"),
-                    include_str!("brush.wgsl"),
+                        include_str!("brush.wgsl"),
                         include_str!("selection_clip.wgsl"),
                     ])),
                 })
@@ -166,11 +166,6 @@ impl Pipelines {
         let analytic = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mask analytic layout"),
             bind_group_layouts: &[Some(style), Some(target)],
-            immediate_size: 0,
-        });
-        let tip = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mask tip layout"),
-            bind_group_layouts: &[Some(style), Some(target), Some(texture)],
             immediate_size: 0,
         });
         let contact_shader = advanced_brush_shader(device);
@@ -189,26 +184,19 @@ impl Pipelines {
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             };
-            let (device, analytic, tip, shader) = (
+            let (device, analytic, contact, shader) = (
                 device.for_recipe(),
                 analytic.clone(),
-                tip.clone(),
-                if i < 4 { shader.clone() } else { contact_shader.clone() },
+                contact.clone(),
+                if i < 2 { shader.clone() } else { contact_shader.clone() },
             );
-            let contact = contact.clone();
             Deferred::pipeline(move |mode| {
                 brush_pipeline_format_recipe(
                     mode,
                     &device,
-                    if i < 2 { &analytic } else if i < 4 { &tip } else { &contact },
+                    if i < 2 { &analytic } else { &contact },
                     &shader,
-                    if i < 2 {
-                        "analytic_fragment"
-                    } else if i < 4 {
-                        "mask_fragment"
-                    } else {
-                        "coverage_fragment"
-                    },
+                    if i < 2 { "analytic_fragment" } else { "coverage_fragment" },
                     wgpu::BlendState {
                         color: blend,
                         alpha: blend,
@@ -396,7 +384,11 @@ impl MaskRenderer {
                     if mask.operations.get(index as usize)
                         .is_some_and(|op| matches!(op.kind, layer_core::RasterOperationKind::Transform(_))))
             };
-            for batch in batches.iter().filter(|b| b.target == target && !transforms(b)) {
+            for batch in batches.iter().filter(|b| {
+                b.target == target
+                    && !transforms(b)
+                    && !(is_stamp_batch(b) && b.style.is_stamp() && !b.stroke_end)
+            }) {
                 needed.extend(page_coordinates(batch_pixel_rect(batch, extent)));
             }
             initialize_pages(&mut self.pages, target, mask, None, needed, regions.is_some(),
@@ -683,6 +675,18 @@ impl WgpuRasterizer {
                 }
                 continue;
             }
+            if is_stamp_batch(batch) {
+                if batch.dab_count > 0 && (!prediction || self.frame_pace.allow_stamp_preview()) {
+                    let color_mode = scene.color_mode(batch.target);
+                    self.encode_stamp_batch(encoder, batch, packet.dabs, prediction, color_mode, packet.view, false)?;
+                }
+                if !prediction && batch.stroke_end {
+                    let cooperative = packet.commit_rasters
+                        && batches[index + 1..].iter().all(|b| b.kind == DabBatchKind::Preview);
+                    self.begin_stamp_merge(encoder, scene, batch.target, batch.stroke_id, cooperative)?;
+                }
+                continue;
+            }
             if batch.dab_count == 0 {
                 continue;
             }
@@ -742,8 +746,6 @@ impl WgpuRasterizer {
                     let key = Self::texture_set_key(&batch.style);
                     pass.set_bind_group(2, &self.texture_sets.iter().find(|s| s.key == key)
                         .expect("mask contact textures are prepared before encoding").bind_group, &[]);
-                } else if let BrushTip::Mask(id) = &batch.style.tip {
-                    pass.set_bind_group(2, &self.mask(id)?.bind_group, &[]);
                 }
                 let start = batch.first_dab as u64 * mem::size_of::<DabGpu>() as u64;
                 pass.set_vertex_buffer(

@@ -15,29 +15,8 @@ fn store_outputs(tile:u32,pixel:vec2<u32>,result:vec4<u32>,linear:vec4<f32>) {
 fn store_result(tile:u32,pixel:vec2<u32>, result:vec4<u32>) {
     store_outputs(tile,pixel,result,native_associated(native_color(result,settings.maximum,settings.scale),(settings.flags&1u)!=0u));
 }
-fn boundary(code:u32)->f32 {
-    return transfer[code*settings.scale+(settings.scale-1u)/2u].y;
-}
-fn bracket(value:f32,code:u32)->bool {
-    if code>0u && value<boundary(code-1u) {return false;}
-    if code>=settings.maximum {return true;}
-    return value<boundary(code);
-}
 fn quantize(value:f32)->u32 {
-    if value==0. {return 0u;}
-    if value==1. {return settings.maximum;}
-    var code=u32(floor(clamp(sdr_encode_component(value,settings.curve),0.,1.)*f32(settings.maximum)+0.5));
-    for(var step=0u;step<2u;step++) {
-        if bracket(value,code) {return code;}
-        if code>0u && value<boundary(code-1u) {code--;} else {code++;}
-    }
-    if bracket(value,code) {return code;}
-    var low=0u;var high=settings.maximum;
-    for(var step=0u;step<16u && low<high;step++) {
-        let mid=(low+high)/2u;
-        if value>=boundary(mid) {low=mid+1u;} else {high=mid;}
-    }
-    return low;
+    return quantize_sdr(value,settings.maximum,settings.scale,settings.curve);
 }
 fn encode_pixel(invocation:vec3<u32>) {
     if any(invocation.xy>=settings.region.zw) {return;}

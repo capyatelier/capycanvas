@@ -21,6 +21,9 @@ pub(crate) struct Recorder {
     pub(crate) clipping_previews: Vec<(bool,bool)>,
     pub(crate) settling: bool,
     pub(crate) pending_root_publishes_on_scan: std::cell::Cell<bool>,
+    pub(crate) stamp_display: layer_render::StampDisplay,
+    pub(crate) hold_captures: bool,
+    pub(crate) held_publications: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     pub(crate) refining: bool,
     pub(crate) shader_inputs: usize,
     pub(crate) shader_idle: (bool, bool),
@@ -138,6 +141,9 @@ impl CanvasRenderer for Recorder {
         self.vector_motion_paths = paths;
     }
     fn has_pending_submission(&self) -> bool { self.settling || self.pending_root_publishes_on_scan.get() }
+    fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+        self.stamp_display = display;
+    }
     fn paint_ready(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { !self.painting_unready }
     fn next_frame(&self) -> layer_render::FrameDemand {
         self.pending_root_publishes_on_scan.set(false);
@@ -335,9 +341,23 @@ impl CanvasRenderer for Recorder {
             self.last_style = Some(batch.style.clone());
         }
         self.recorded_dabs.extend_from_slice(packet.dabs);
-        for target in packet.scene.targets().filter(|_| packet.commit_rasters) {
-            if let Some(revision) = packet.scene.raster(target)
-                && revision.try_data().is_none() {
+        if packet.commit_rasters && self.hold_captures {
+            if let Some((target, revision)) = packet.stamp_publication {
+                self.held_publications.push((target, revision.clone()));
+            }
+        }
+        let held = if packet.commit_rasters && !self.hold_captures {
+            std::mem::take(&mut self.held_publications)
+        } else {
+            Vec::new()
+        };
+        for (target, revision) in packet.scene.targets()
+            .filter_map(|target| packet.scene.raster(target).map(|revision| (target, revision)))
+            .chain(packet.stamp_publication)
+            .chain(held.iter().map(|(target, revision)| (*target, revision)))
+            .filter(|_| packet.commit_rasters && !self.hold_captures)
+        {
+            if revision.try_data().is_none() {
                 use layer_core::raster::*;
                 let plane = if target.is_coverage() { RasterPlane::Mask } else { RasterPlane::Color };
                 let descriptor = plane.descriptor_for(self.document_color(), packet.scene.color_mode(target));

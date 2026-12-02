@@ -325,7 +325,7 @@ fn before_endpoint_encoder(r: &WgpuRasterizer, in_place: bool) -> NativeTileEnco
             for count in 1..=if format.is_some() {encoder.tiles_per_dispatch} else {encoder.gray_tiles_per_dispatch} {
                 let (_, source) = NativeTileEncoder::pipeline_source(in_place, tracked, count, format, name);
                 let source = source.replace("\r\n", "\n");
-                let endpoints = "    if value==0. {return 0u;}\n    if value==1. {return settings.maximum;}\n";
+                let endpoints = "    if value == 0.0 {\n        return 0u;\n    }\n    if value == 1.0 {\n        return maximum;\n    }\n";
                 assert!(source.contains(endpoints), "in_place={in_place} {name} tracked={tracked} count={count}");
                 let source = source.replace(endpoints, "");
                 let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

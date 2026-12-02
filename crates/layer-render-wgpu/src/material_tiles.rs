@@ -52,7 +52,7 @@ impl WgpuRasterizer {
             == (BrushEncodingTarget::Preview {
                 from_persistent: true,
             });
-        let plan = BrushPassPlan::for_device(&batch.style, &self.device);
+        let plan = BrushPassPlan::for_style(&batch.style);
         let transported = destination_material::transported(&batch.style);
         let layer_index = self
             .paint_layers

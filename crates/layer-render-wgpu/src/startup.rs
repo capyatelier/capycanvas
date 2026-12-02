@@ -174,18 +174,25 @@ impl Needs {
     pub(super) fn brush(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot, selection: Option<Arc<layer_core::Selection>>) {
         let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
         let selection = selection.or_else(|| document.working.selection.clone().map(Arc::new));
+        let mut reach = None;
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
-            self.style(r, &layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)}, dry_material::Reach::of(brush), mask, true);
+            let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
+            let brush_reach = if mask || style.is_stamp() {
+                dry_material::Reach::NONE
+            } else {
+                *reach.get_or_insert_with(|| dry_material::Reach::of(brush))
+            };
+            self.style(r, &style, brush_reach, mask, true);
         }
     }
     pub(super) fn sizes(&mut self, r: &WgpuRasterizer, document: &Document, brush: &BrushSnapshot, selection: Option<Arc<layer_core::Selection>>) {
-        if document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage) { return; }
+        if document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage) || brush.is_stamp() { return; }
         let selection = selection.or_else(|| document.working.selection.clone().map(Arc::new));
         let reach = dry_material::Reach::of(brush);
         for tool in [StrokeTool::Brush, StrokeTool::Eraser] {
             let style = layer_render::DabStyle {selection: selection.clone(), ..brush_style(document, brush, tool)};
-            let plan = BrushPassPlan::for_device(&style, &r.device);
-            if pointwise(&style) && plan.direct.is_none() {
+            let plan = BrushPassPlan::for_style(&style);
+            if pointwise(&style) {
                 for extra in reach.any_size().batch_variants(&style).filter(|&extra| !reach.required_variants(&style).any(|required| required == extra)) {
                     for coverage in [Some(plan.coverage), plan.coverage.then_some(false)].into_iter().flatten() {
                         self.compute.push(r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra).clone());
@@ -283,6 +290,29 @@ impl Needs {
         &mut self, r: &WgpuRasterizer, style: &layer_render::DabStyle,
         reach: dry_material::Reach, mask: bool, preview: bool,
     ) {
+        if style.is_stamp() {
+            let mode = if crate::stamp::binning::needs_per_dab_blend(style, mask) {
+                if r.document_color.depth.is_float()
+                    && crate::stamp::binning::blend_mode_may_exceed_unit(style.rendering.blend_mode)
+                {
+                    crate::stamp::pool::StorageMode::ColorF32
+                } else {
+                    crate::stamp::pool::StorageMode::ColorSdr
+                }
+            } else {
+                crate::stamp::pool::StorageMode::Scalar
+            };
+            let include_half = !mask && !r.document_color.depth.is_float();
+            self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, mask).cloned());
+            if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
+                self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, include_half, mask).cloned());
+                self.compute.push(r.pipelines.stamp.promote_reduced.clone());
+            }
+            if preview {
+                self.compute.push(r.pipelines.stamp.copy_slots.clone());
+            }
+            return;
+        }
         if mask {
             self.render.push(r.layer_masks.brush[layer_masks::MaskRenderer::brush_index(style)].clone());
             return;
@@ -296,8 +326,8 @@ impl Needs {
             self.compute.push(pipelines.update(style).clone());
             return;
         }
-        let plan = BrushPassPlan::for_device(style, &r.device);
-        if pointwise(style) && plan.direct.is_none() {
+        let plan = BrushPassPlan::for_style(style);
+        if pointwise(style) {
             let pipelines = &r.pipelines.dry_material;
             for extra in reach.required_variants(style) {
                 self.compute.push(pipelines.selected_kernel(style, plan.material, plan.coverage, extra).clone());
@@ -306,9 +336,7 @@ impl Needs {
                 }
             }
         }
-        if let Some(kind) = plan.direct {
-            self.render.push(r.pipelines.direct[kind as usize].clone());
-        } else if destination_material::transported(style) {
+        if destination_material::transported(style) {
             self.compute.extend(destination_material::selected(plan, preview, destination_material::Taps::Near)
                 .map(|entry| r.pipelines.destination_material.kernel(style, destination_material::Taps::Near, entry).clone()));
         }
@@ -325,15 +353,15 @@ impl Needs {
         if style.selection.is_some() {
             self.compute.extend(r.selection_clip.pipelines().map(Clone::clone));
         }
-        if mask || watercolor::simulates(style) { return; }
+        if style.is_stamp() || mask || watercolor::simulates(style) { return; }
         if style.execution == BrushExecution::Liquify {
             let pipelines = r.recipes.liquify.get().unwrap();
             let reconstruct = style.liquify.as_ref().map_or(&pipelines.reconstruct[..], |context| std::slice::from_ref(pipelines.reconstruct_for(context.current.domain)));
             self.compute.extend(reconstruct.iter().cloned().chain([pipelines.mips.reduce.clone(), pipelines.mips.fused_reduce.clone()]));
             return;
         }
-        let plan = BrushPassPlan::for_device(style, &r.device);
-        if pointwise(style) && plan.direct.is_none() {
+        let plan = BrushPassPlan::for_style(style);
+        if pointwise(style) {
             let pipelines = &r.pipelines.dry_material;
             if preview && pipelines.in_place() {
                 self.compute.push(pipelines.copy_kernel(false).clone());
@@ -379,9 +407,10 @@ pub struct ShaderBrushKey {
     reach: dry_material::Reach,
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
-    let mut style = layer_render::DabStyle::for_brush(brush, tool);
     let target = document.drawing_target().or(document.working.target);
     let mask = target.is_some_and(SourceTarget::is_coverage);
+    let normalized = mask.then(|| brush.normalized_for_mask());
+    let mut style = layer_render::DabStyle::for_brush(normalized.as_ref().unwrap_or(brush), tool);
     style.alpha_locked = !mask && target.and_then(|t| document.target_owner(t)).and_then(|h| document.scene().occurrence(h)).is_some_and(|o| o.alpha_locked);
     style.blend_space = if mask { layer_core::BlendSpace::Linear } else { document.composition().blend };
     style.paper = target.filter(|_| style.grain.is_some() || style.execution == BrushExecution::Watercolor).map(|target| document.paper_binding(target));
@@ -403,7 +432,7 @@ impl ShaderBrushKey {
             blend: style.rendering.blend_mode,
             dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 },
             blender: if style.execution == BrushExecution::Smudge { destination_material::blender(&style) } else { destination_material::PLAIN },
-            reach: dry_material::Reach::of(brush),
+            reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
         }
     }
 }
@@ -554,20 +583,22 @@ impl WgpuRasterizer {
         startup.finished = false;
         startup.brush_ready = false;
         let generation = startup.compiler.advance();
+        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
         let styles = [StrokeTool::Brush, StrokeTool::Eraser].map(|tool| layer_render::DabStyle {
             selection: document.working.selection.clone().map(Arc::new),
             ..brush_style(document, brush, tool)
         });
-        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
-        let reach = dry_material::Reach::of(brush);
+        let reach = if mask || styles.iter().all(|s| s.is_stamp()) {
+            dry_material::Reach::NONE
+        } else {
+            dry_material::Reach::of(brush)
+        };
         let mut strokes = Needs::default();
         for style in &styles {
             strokes.stroke(self, style, reach, mask, true);
             strokes.require(&startup.compiler, BRUSH);
         }
         let mut current = Needs::default();
-        // Native publication must be ready before accepting a brush contact,
-        // but blank paper does not depend on writeback/promotion/validation.
         if let Some(native) = &self.native_edit {
             let gray = document.scene().targets().any(|target|
                 document.scene().color_mode(target) != layer_core::color::LayerColorMode::FullColor);
@@ -575,7 +606,7 @@ impl WgpuRasterizer {
         }
         for style in &styles {
             strokes.style_helpers(self, style, mask, true);
-            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_device(style, &self.device)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, ANTICIPATED, generation); }
+            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, ANTICIPATED, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
         startup.papers.clear();
@@ -1516,7 +1547,8 @@ mod gpu_tests {
                 .pipelines()
                 .all(|p| !p.ready())
         );
-        assert!(renderer.pipelines.dry_material.kernels.iter().all(|p| !p.ready()));
+        let dry = &renderer.pipelines.dry_material.kernels;
+        assert!(!dry.deposit.ready() && dry.coverage.iter().all(|p| !p.ready()) && dry.clone.iter().flatten().all(|p| !p.ready()));
         let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
         renderer.shader_idle(false, false);
@@ -1833,10 +1865,10 @@ mod gpu_tests {
         let mut renderer = crate::test_support::staged_renderer(&reference, color);
         let mut document = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         document.artwork.compositions.get_mut(document.artwork.root).unwrap().blend=layer_core::BlendSpace::Perceptual;
-        for preset in [layer_core::DefaultBrushPreset::Airbrush,layer_core::DefaultBrushPreset::Pencil,
+        for preset in [layer_core::DefaultBrushPreset::TransparentGlaze,layer_core::DefaultBrushPreset::Pencil,
             layer_core::DefaultBrushPreset::Charcoal,layer_core::DefaultBrushPreset::PastelBlock] {
             let mut brush=layer_core::default_brush(preset);
-            if preset==layer_core::DefaultBrushPreset::Airbrush {
+            if preset==layer_core::DefaultBrushPreset::TransparentGlaze {
                 brush.rendering.accumulation=BrushAccumulation::Flow;
                 brush.rendering.wet_edge=0.5;
             }
@@ -1844,8 +1876,8 @@ mod gpu_tests {
             let deadline=std::time::Instant::now()+Duration::from_secs(30);
             crate::test_support::wait_startup(&mut renderer,deadline,|progress|progress.brush_ready,format_args!("{preset:?} compilation timed out"));
             let style=layer_render::DabStyle {blend_space:document.composition().blend,..layer_render::DabStyle::for_brush(&brush,StrokeTool::Brush)};
-            let plan=BrushPassPlan::for_device(&style,&renderer.device);
-            assert!(plan.direct.is_none() && plan.material==MaterialOperation::Deposit);
+            let plan=BrushPassPlan::for_style(&style);
+            assert_eq!(plan.material, MaterialOperation::Deposit);
             let p=&renderer.pipelines.dry_material;
             for extra in dry_material::Reach::of(&brush).required_variants(&style) {
                 assert!(p.selected_kernel(&style,plan.material,plan.coverage,extra).ready(),"{preset:?} commit variant {extra:#x} is ready");
@@ -1946,8 +1978,7 @@ mod gpu_tests {
                     assert_eq!(reach.required_variants(&style).collect::<Vec<_>>(),classes,"{preset:?} {accumulation:?} {diameter}");
                     let mut required=Needs::default();
                     required.style(&r,&style,reach,false,true);
-                    let plan=BrushPassPlan::for_device(&style,&r.device);
-                    assert!(plan.direct.is_none());
+                    let plan=BrushPassPlan::for_style(&style);
                     let copies=if r.pipelines.dry_material.in_place() {1+usize::from(plan.coverage)} else {usize::from(flow && plan.material==MaterialOperation::Deposit)};
                     let auxiliary=1+copies;
                     assert_eq!(required.compute.len(),auxiliary+classes.len()*(1+usize::from(plan.coverage)),"{preset:?} {accumulation:?} {diameter}: one kernel per tip class and entry");
@@ -2005,7 +2036,7 @@ mod gpu_tests {
         let doc=crate::layer_tests::paper_shade::rough_gray_paper();
         let brush=layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
         let style=brush_style(&doc,&brush,StrokeTool::Brush);
-        let binding=style.grain.and(style.paper.clone()).expect("Pencil samples the paper");
+        let binding=style.grain.as_ref().and(style.paper.clone()).expect("Pencil samples the paper");
         let deadline=std::time::Instant::now()+Duration::from_secs(60);
         r.prepare_startup(&doc,&brush,false).unwrap();
         crate::test_support::wait_startup(&mut r,deadline,|p|p.brush_ready,format_args!("Pencil on paper"));
@@ -2184,7 +2215,7 @@ mod gpu_tests {
                 format_args!("{mode:?} brush preparation timed out"));
             let style = layer_render::DabStyle { blend_space: document.composition().blend,
                 ..layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush) };
-            let plan = BrushPassPlan::for_device(&style, &renderer.device);
+            let plan = BrushPassPlan::for_style(&style);
             assert!(renderer.pipelines.dry_material.selected_kernel(&style, plan.material, true, 0).ready(),
                 "{mode:?} destination kernel must be compiled before painting");
             let mut frame = crate::test_support::packet(document.scene(), [128; 2]);

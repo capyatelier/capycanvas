@@ -27,9 +27,9 @@ pub(crate) mod contents;
 pub(crate) use deferred::NativeCapture;
 use deferred::NativeOutput;
 
-struct Target {
-    revision: RasterRevision,
-    contents: contents::Contents,
+pub(crate) struct Target {
+    pub(crate) revision: RasterRevision,
+    pub(crate) contents: contents::Contents,
 }
 
 
@@ -50,7 +50,7 @@ impl std::task::Wake for PreparationWake {
 
 #[derive(Default)]
 pub(super) struct RasterRuntime {
-    targets: BTreeMap<SourceTarget, Target>,
+    pub(crate) targets: BTreeMap<SourceTarget, Target>,
     generation: u64,
     worker: Option<CaptureWorker>,
     preparation_wake: Arc<PreparationWake>,
@@ -67,6 +67,12 @@ impl RasterRuntime {
             )?);
         }
         Ok(())
+    }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_backing_error(&self, error: Option<String>) {
+        if let Some(worker) = self.worker.as_ref() {
+            *worker.error.lock().unwrap() = error.map(RasterFailure::Failed);
+        }
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -467,6 +473,19 @@ impl Drop for RasterCapture {
 }
 
 impl WgpuRasterizer {
+    pub(crate) fn matches_target_revision(
+        &self,
+        target: SourceTarget,
+        revision: &RasterRevision,
+        current: &Target,
+    ) -> bool {
+        current.revision == *revision
+            || (!current.revision.failed()
+                && self
+                    .stamp
+                    .matches_pending_predecessor(target, revision, &current.revision))
+    }
+
     pub(super) fn raster_restore_backing_ready(&self, packet: FramePacket<'_>) -> bool {
         let runtime = self.raster.as_ref();
         let ready = |current: Option<&Target>, data: &RasterData| {
@@ -504,7 +523,8 @@ impl WgpuRasterizer {
                 let current = runtime.and_then(|r| r.targets.get(&id));
                 match root.try_data() {
                     Some(Ok(data))
-                        if packet.reset_layers || current.is_none_or(|t| t.revision != *root) =>
+                        if packet.reset_layers
+                            || current.is_none_or(|t| !self.matches_target_revision(id, root, t)) =>
                     {
                         if !ready(current, &data) {
                             return false;
@@ -638,11 +658,25 @@ impl WgpuRasterizer {
                         Some(restored.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?)
                     } else { wanted };
                     if let Some(current) = runtime.targets.get_mut(&id) {
-                        if wanted.is_none() && current.revision!=*revision {current.revision=revision.clone();runtime.generation+=1;}
-                        if reset || (wanted.is_some() && (current.revision != *revision || packet.restore_rasters.iter().any(|(target,_)|*target==id))) {
+                        let explicit = packet.restore_rasters.iter().any(|(target, _)| *target == id);
+                        let pending_pub = !reset
+                            && !explicit
+                            && !current.revision.failed()
+                            && self
+                                .stamp
+                                .matches_pending_predecessor(id, revision, &current.revision);
+                        if wanted.is_none() && current.revision != *revision {
+                            current.revision = revision.clone();
+                            runtime.generation += 1;
+                        }
+                        if reset || (wanted.is_some() && ((current.revision != *revision && !pending_pub) || explicit)) {
                             let data = wanted.unwrap_or_else(|| current.contents.data().clone());
                             self.restore_target(id, current, data, reset, &mut damage)?;
-                            current.revision = revision.clone();runtime.generation+=1;
+                            current.revision = revision.clone();
+                            self.stamp.clear_unadopted_publications(id);
+                            runtime.generation += 1;
+                        } else if current.revision == *revision {
+                            self.stamp.mark_publication_adopted(id, revision);
                         }
                     } else {
                         // A target inserted with pending pixels, such as a
@@ -668,7 +702,10 @@ impl WgpuRasterizer {
             Ok(damage)
         })();
         self.raster = Some(runtime);
-        if result.is_ok() {self.consume_restore_preflight();}
+        if result.is_ok() {
+            self.stamp.prune_predecessors(self.settling.is_some());
+            self.consume_restore_preflight();
+        }
         result
     }
 

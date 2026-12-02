@@ -157,7 +157,7 @@ impl WgpuRasterizer {
         let restore = self.restore_preparation();
         let display_selection = || self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self));
         let settling = || self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
-            else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
+            else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || self.stamp.merge_pending() || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
             else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), restore).unwrap_or(Runnable) });
         let display_retention = || if self.retention_above_grant() || self.reclaim_due() || self.victims_marked() { Some(Runnable) }
             else { self.memory.reclaim_unanswered().then_some(Blocked(Input::Residency)) };
@@ -212,7 +212,9 @@ impl WgpuRasterizer {
             emit("regions", self.regions_outstanding())?;
             emit("pen-down tiles", self.pen_down_warm_due().then_some(Runnable))?;
             emit("liquify sources", self.liquify_sources_due().then_some(Runnable))?;
-            emit("watercolor", self.wet.demand())
+            emit("watercolor", self.wet.demand())?;
+            emit("stamp display", self.stamp.display_dirty().then_some(Runnable))?;
+            emit("stamp backing", self.stamp.backing_pending().then_some(Blocked(Input::Name)))
         })().is_break()
     }
     pub(crate) fn moving_images_outstanding(&self) -> Option<Outstanding> {
@@ -252,7 +254,7 @@ impl WgpuRasterizer {
     pub(crate) fn frame_slot_blocked(&self) -> bool { !self.can_submit() && self.wakes(Input::FrameSlot) }
     fn term_unwoken(&self, slot: bool, term: &'static str, state: Outstanding) -> bool {
         match state {
-            Outstanding::Runnable => !slot || term == "settling",
+            Outstanding::Runnable => !slot || term == "settling" || term == "stamp display",
             Outstanding::Blocked(input) => !self.wakes(input),
         }
     }

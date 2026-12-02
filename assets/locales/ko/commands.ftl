@@ -111,6 +111,7 @@ command-rotate-right = 화면 오른쪽으로 90° 회전
 command-flip-horizontal = 화면 좌우 반전
 command-flip-vertical = 화면 상하 반전
 command-settings = 환경 설정
+command-edit-brush = 브러시 편집…
 command-toggle-theme = 어두운 모드
 command-add-layer = 새 레이어
 command-delete-layer = 레이어 삭제

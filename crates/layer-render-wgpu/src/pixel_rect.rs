@@ -4,7 +4,7 @@
 //! that becomes an overflowing GPU scissor after page-local conversion.
 use super::PAGE_SIZE;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub(super) struct PixelRect {
     min_x: u32,
     min_y: u32,

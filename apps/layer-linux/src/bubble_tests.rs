@@ -1981,7 +1981,7 @@ fn native_blender_control_profiles() {
             assert_eq!(primary, expected, "{theme:?}/{preset:?}");
             let panel = d.w.panel_widget(Panel::ToolSettings);
             let rendered: Vec<_> = widgets(&panel).filter(|widget| widget.widget_name().starts_with("tool-setting-") && widget.is::<crate::number_control::NumberControl>()).map(|widget| widget.widget_name().trim_start_matches("tool-setting-").to_owned()).collect();
-            assert_eq!(rendered, settings.iter().map(|c| c.id).collect::<Vec<_>>(), "{theme:?}/{preset:?}: native panel order");
+            assert_eq!(rendered, state(&d.w).tool_panel_settings().map(|c| c.id).collect::<Vec<_>>(), "{theme:?}/{preset:?}: native panel order");
             let spot = canvas_spot(&d, 0.4, 0.5);
             let id = take(&mut d, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: preset as u32 } }, spot);
             let bubble = find_id(&d, id).unwrap();

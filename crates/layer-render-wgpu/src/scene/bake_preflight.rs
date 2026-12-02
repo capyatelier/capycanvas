@@ -43,7 +43,7 @@ impl BakePreflight {
             self.source=Some(Arc::new(source));
         }
         let scene=self.source.as_ref().unwrap().view().with_scope(&input.key.scope).with_offset(input.key.offset);
-        let source=FramePacket {scene,document_extent:input.key.extent,dabs:&[],dab_batches:&[],restore_rasters:&[],
+        let source=FramePacket {scene,document_extent:input.key.extent,dabs:&[],dab_batches:&[],restore_rasters:&[],stamp_publication:None,
             inspect_mask:None,selection_overlays:None,reset_layers:!self.initialized,commit_rasters:true,composite_all:true,
             view:packet.view,blend_space:scene.composition().blend,time_seconds:input.snapshot.context.elapsed};
         if self.renderer.is_none() {

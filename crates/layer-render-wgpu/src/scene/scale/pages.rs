@@ -8,7 +8,7 @@ pub(super) struct Inherited {
 }
 
 #[derive(Default)]
-pub(super) struct Pixels {
+pub(crate) struct Pixels {
     root: Option<Box<Window>>,
     next: Option<Box<Window>>,
     unreduced: Backlog,
@@ -30,7 +30,7 @@ impl Backlog {
 }
 struct Window {image:Image,_charge:crate::residency::Charge,newest:Option<CommittedImage>,good:Option<CommittedImage>,changed:PixelRect,taken:u64}
 fn new_take()->u64 {static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed)}
-pub(super) struct CommittedImage {
+pub(crate) struct CommittedImage {
     image: Image,
     submission: submission::Submission,
     pages: Vec<Held>,
@@ -869,10 +869,21 @@ impl Store {
     pub(super) fn forget(&mut self,key:&Key,region:PixelRect) {
         if let Some(page)=self.pages.get_mut(key) {for coordinate in coordinates(region,page.coverage.written.level) {page.versions.remove(&coordinate);}}
     }
-    pub(super) fn materialize_source(&mut self,key:&Key,region:PixelRect,input_level:u32,frame:&SignatureFrame) {
-        let Some(page)=self.pages.get_mut(key).filter(|page|page.coverage.written.covers(region)) else {return;};
+    pub(super) fn materialize_source(&mut self,key:&Key,region:PixelRect,input_level:u32,frame:&SignatureFrame,submission:&submission::Submission) {
+        let Some(page)=self.pages.get_mut(key) else {return;};
         let Some(coordinate)=coordinates(region,page.coverage.written.level).next() else {return;};
-        if let Ok(recorded)=materialize(frame,key,region,input_level) {page.versions.insert(coordinate,recorded);}
+        let Ok(recorded)=materialize(frame,key,region,input_level) else {return;};
+        if !page.coverage.written.covers(region) {
+            let submissions=page.coverage.submissions.capacity();
+            page.coverage.commit(region,Accuracy::Display,submission);
+            self.submission_slots+=(page.coverage.submissions.capacity()-submissions) as u64;
+            self.clock+=1;
+            page.written_at=self.clock;
+            self.changes.push(Change::Page(key.clone()));
+        }
+        let before=page.versions.capacity();
+        page.versions.insert(coordinate,recorded);
+        self.version_slots+=(page.versions.capacity()-before) as u64;
     }
     #[cfg(test)]
     pub(super) fn coverage(&self,key:&Key,area:PixelRect,required_input_level:u32)->Coverage {

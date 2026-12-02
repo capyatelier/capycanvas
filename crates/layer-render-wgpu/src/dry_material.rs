@@ -34,40 +34,9 @@ pub(super) fn display_set(coordinate: [u32; 2], sets: usize) -> usize {
 pub(super) const AGGREGATE: u32 = 8192;
 pub(super) const FINE_TIP: u32 = 16384;
 pub(super) const COMPLETION: u32 = 65536;
-/// Contact flags that destination-material modules are specialized for; any
-/// other contact evaluates the flags each dab carries.
-pub(super) const MATERIAL_CONTACTS: [u32; 3] = [0, 128, u32::MAX];
-/// Brush blend modes that destination modules compile only the formula of.
-pub(super) const MATERIAL_BLENDS: [BrushBlendMode; 8] = [BrushBlendMode::Normal, BrushBlendMode::Multiply, BrushBlendMode::Screen,
-    BrushBlendMode::Add, BrushBlendMode::Subtract, BrushBlendMode::Darken, BrushBlendMode::Lighten, BrushBlendMode::Overlay];
-pub(super) const MATERIAL_SLOTS: usize = MATERIAL_CONTACTS.len() * MATERIAL_BLENDS.len();
 
-pub(super) fn material_contact_slot(style: &layer_render::DabStyle) -> usize {
-    let flags = contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 };
-    MATERIAL_CONTACTS.iter().position(|&key| key == flags).unwrap_or(MATERIAL_CONTACTS.len() - 1)
-}
-
-/// The contact and blend specialization of a style's destination modules.
-pub(super) fn material_slot(style: &layer_render::DabStyle) -> usize {
-    material_contact_slot(style) * MATERIAL_BLENDS.len()
-        + MATERIAL_BLENDS.iter().position(|&blend| blend == style.rendering.blend_mode).unwrap()
-}
-
-/// The contact flags and blend code of a material slot.
-pub(super) fn material_entries(slot: usize) -> (u32, u32) {
-    let blend = layer_core::LayerBlend::from(MATERIAL_BLENDS[slot % MATERIAL_BLENDS.len()]);
-    (MATERIAL_CONTACTS[slot / MATERIAL_BLENDS.len()], blend.code())
-}
-
-/// `blend` as `blend_modes.wgsl` defines it for one mode's code alone.
-fn blend_source(mode: u32) -> Cow<'static, str> {
-    blend_source_from(include_str!("blend_modes.wgsl"), mode)
-}
-fn blend_source_from(source: &str, mode: u32) -> Cow<'_, str> {
-    if mode == 0 {return include_str!("blend_normal.wgsl").into();}
-    let (head, cases) = source.split_once("    switch blend_mode(code) {").unwrap();
-    let case = cases.split("        case ").find_map(|case| case.strip_prefix(&format!("{mode}u: "))).expect("a blend mode formula");
-    format!("{head}    {}\n}}\n", case.split("        default").next().unwrap().trim()).into()
+fn blend_source(blended: bool) -> &'static str {
+    if blended { include_str!("blend_modes.wgsl") } else { include_str!("blend_normal.wgsl") }
 }
 
 /// A destination-material module for one operation and contact specialization.
@@ -99,15 +68,10 @@ fn destination(start: Start) -> Cow<'static, str> {
     }
 }
 
-/// The entry points a destination-material module provides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Entries {
-    /// Dry compute kernels for one blend code.
-    Kernel(Start, u32),
-    /// Page kernels of a transported material for one blend code, and Wet's
-    /// reservoir exchange, for taps near or far from the pages they write.
-    Transport(u32, crate::destination_material::Taps),
-    /// Smudge page kernels for one blender kernel.
+    Kernel(Start, bool),
+    Transport(bool, crate::destination_material::Taps),
     Blend(crate::destination_material::Blender),
 }
 
@@ -120,13 +84,17 @@ pub(super) fn relief_source(flags:u32)->Cow<'static,str> {
     compose_wgsl(&[include_str!("relief_transfer.wgsl"),include_str!("relief.wgsl"),if completed {completion.as_str()} else {contact}])
 }
 
-pub(super) fn coverage_source(flags:u32)->Cow<'static,str> {
-    let has=|bit:u32| flags==u32::MAX || flags&bit!=0;
-    if flags!=u32::MAX && flags&64!=0 {
+pub(super) fn coverage_source(flags: u32) -> Cow<'static, str> {
+    coverage_source_with_relief(flags, true)
+}
+
+fn coverage_source_with_relief(flags: u32, allow_relief: bool) -> Cow<'static, str> {
+    let has = |bit: u32| flags == u32::MAX || flags & bit != 0;
+    if allow_relief && flags != u32::MAX && flags & 64 != 0 {
         compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("contact_field.wgsl"),
             &relief_source(flags),include_str!("bristle_absent.wgsl"),include_str!("dry_footprint.wgsl"),include_str!("brush_alpha.wgsl")])
     } else {
-        let relief=if has(64) {relief_source(flags)} else {include_str!("relief_absent.wgsl").into()};
+        let relief = if allow_relief && has(64) { relief_source(flags) } else { include_str!("relief_absent.wgsl").into() };
         compose_wgsl(&[include_str!("brush_math.wgsl"),include_str!("paper_sample.wgsl"),include_str!("analytic_coverage.wgsl"),
             include_str!("brush_coverage.wgsl"),include_str!("contact_field.wgsl"),
             if has(1) {include_str!("contact.wgsl")} else {include_str!("contact_absent.wgsl")},&relief,
@@ -192,17 +160,17 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
         Entries::Blend(blender) if blender.cells => include_str!("material_dither_cells.wgsl"),
         Entries::Transport(..) | Entries::Blend(..) => include_str!("material_destination.wgsl"),
     };
-    let blend_code=match entries {Entries::Kernel(_, mode) | Entries::Transport(mode, _) => mode, Entries::Blend(..) => 0};
-    let blend=blend_source(blend_code);
-    let source=compose_wgsl(&[&working_color::source(space),include_str!("blend_codes.wgsl"),&blend,float_sampling,
+    let blended = match entries { Entries::Kernel(_, blended) | Entries::Transport(blended, _) => blended, Entries::Blend(..) => false };
+    let blend = blend_source(blended);
+    let source=compose_wgsl(&[&working_color::source(space),include_str!("blend_codes.wgsl"),blend,float_sampling,
         &destination(start),include_str!("brush_types.wgsl"),include_str!("brush_textures.wgsl"),&clone,
-        include_str!("material_common.wgsl"),&operation_source,leaf,entry,&coverage_source(flags),
+        include_str!("material_common.wgsl"),&operation_source,leaf,entry,&coverage_source_with_relief(flags, kernel),
         if flags!=u32::MAX && flags&AGGREGATE!=0 {include_str!("selection_absent.wgsl")} else {include_str!("selection_clip.wgsl")}]);
     let state=matches!(entries,Entries::Blend(blender) if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter));
     let source=if state {source.replace("var material_coverage_output: texture_storage_2d<r32float, write>",
         "var material_coverage_output: texture_storage_2d<rgba32float, write>").into()} else {source};
     let absent=if kernel {0} else {64};
-    let normal=blend_code==0;
+    let normal = !blended;
     specialize_contact(source,flags)
         .replace("override MATERIAL_OPERATION: u32;",&format!("const MATERIAL_OPERATION: u32 = {}u;",operation as u32))
         .replace("override CONTACT_ABSENT: u32 = 0u;",&format!("const CONTACT_ABSENT: u32 = {absent}u;"))
@@ -259,6 +227,10 @@ impl DisplayInputs {
     }
 }
 
+pub(super) fn encode_perceptual_rgb(rgb: [f32; 3], space: layer_core::color::RgbSpace) -> [f32; 3] {
+    rgb.map(|channel| space.encode(f64::from(channel)) as f32)
+}
+
 /// Dry dabs carry their color in the space they lay over paint in: the
 /// document's encoded values in a Perceptual document, so the shader does not
 /// convert it for every pixel.
@@ -270,9 +242,8 @@ pub(super) fn prepare_colors(style: &layer_render::DabStyle, space: layer_core::
         return;
     }
     for dab in dabs {
-        for channel in &mut dab.dab.color_rgba_linear[..3] {
-            *channel = space.encode(f64::from(*channel)) as f32;
-        }
+        let encoded = encode_perceptual_rgb([dab.dab.color_rgba_linear[0], dab.dab.color_rgba_linear[1], dab.dab.color_rgba_linear[2]], space);
+        dab.dab.color_rgba_linear[..3].copy_from_slice(&encoded);
     }
 }
 
@@ -319,10 +290,24 @@ pub(super) fn prepare_geometry(style: &layer_render::DabStyle, dabs: &mut [DabGp
     }
 }
 
-/// The pointwise operations with page kernels, each with and without a
-/// coverage output.
-const OPERATIONS: [MaterialOperation; 3] = [MaterialOperation::Deposit, MaterialOperation::Coverage, MaterialOperation::Clone];
-type Kernels = [Deferred<wgpu::ComputePipeline>; 2 * OPERATIONS.len()];
+#[derive(Clone)]
+pub(super) struct Kernels {
+    pub(super) deposit: Deferred<wgpu::ComputePipeline>,
+    pub(super) coverage: [Deferred<wgpu::ComputePipeline>; 2],
+    pub(super) clone: Option<[Deferred<wgpu::ComputePipeline>; 2]>,
+}
+
+impl Kernels {
+    pub(super) fn get(&self, operation: MaterialOperation, coverage: bool) -> &Deferred<wgpu::ComputePipeline> {
+        match (operation, coverage) {
+            (MaterialOperation::Deposit, false) => &self.deposit,
+            (MaterialOperation::Coverage, c) => &self.coverage[usize::from(c)],
+            (MaterialOperation::Clone, c) => &self.clone.as_ref().expect("clone kernel")[usize::from(c)],
+            (MaterialOperation::Deposit, true) => unreachable!("deposit never writes stroke coverage"),
+            _ => unreachable!("non-pointwise operation"),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
@@ -333,7 +318,7 @@ pub(super) struct Pipelines {
     copy: [Deferred<wgpu::ComputePipeline>; 2],
     gather: Deferred<wgpu::ComputePipeline>,
     variants: std::collections::BTreeMap<u32, Kernels>,
-    blended: std::collections::BTreeMap<usize, Kernels>,
+    blended: Kernels,
 }
 
 pub(super) fn contact_flags(contact: Option<layer_core::BrushContact>) -> u32 {
@@ -416,25 +401,34 @@ impl Pipelines {
         });
         let pipeline_layouts: [_; 2] = std::array::from_fn(|coverage| pipeline_layout(&layouts[coverage]));
         let start = if in_place { Start::Stored } else { Start::Sampled };
-        let make_kernels = |flags: u32, blend: u32| -> Kernels {
-            let shaders=OPERATIONS.map(|operation| {
-                let device=device.for_recipe();
-                Deferred::new(move||device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label:Some("layer specialized contact shader"),
-                    source:wgpu::ShaderSource::Wgsl(material_source(device.working_space(),device.float_sampling_wgsl(),Entries::Kernel(start,blend),flags,operation)),
-                }))
-            });
-            std::array::from_fn(|index| {
-                let entry = if index % 2 == 0 { "compute_color" } else { "compute_coverage" };
-                Deferred::compute(device, format!("dry material {entry} operation={} contact={flags:#x} blend={blend}", OPERATIONS[index / 2] as u32),
-                    &pipeline_layouts[index % 2], &shaders[index / 2], entry)
+        let make_shader = |flags: u32, blended: bool, operation: MaterialOperation| {
+            let device = device.for_recipe();
+            Deferred::new(move || device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("layer specialized contact shader"),
+                source: wgpu::ShaderSource::Wgsl(material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, blended), flags, operation)),
+            }))
+        };
+        let make_pair = |flags: u32, blended: bool, operation: MaterialOperation| -> [Deferred<wgpu::ComputePipeline>; 2] {
+            let shader = make_shader(flags, blended, operation);
+            std::array::from_fn(|coverage| {
+                let entry = if coverage == 0 { "compute_color" } else { "compute_coverage" };
+                Deferred::compute(device, format!("dry material {entry} operation={} contact={flags:#x} blended={blended}", operation as u32),
+                    &pipeline_layouts[coverage], &shader, entry)
             })
         };
+        let make_kernels = |flags: u32, blended: bool| -> Kernels {
+            let deposit_shader = make_shader(flags, blended, MaterialOperation::Deposit);
+            let deposit = Deferred::compute(device, format!("dry material compute_color operation={} contact={flags:#x} blended={blended}", MaterialOperation::Deposit as u32),
+                &pipeline_layouts[0], &deposit_shader, "compute_color");
+            let coverage = make_pair(flags, blended, MaterialOperation::Coverage);
+            let clone = (flags == u32::MAX || flags & 64 == 0).then(|| make_pair(flags, blended, MaterialOperation::Clone));
+            Kernels { deposit, coverage, clone }
+        };
         let pages = Deferred::wgsl(device, "dry material pages",
-            material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, 0), u32::MAX, MaterialOperation::Deposit));
+            material_source(device.working_space(), device.float_sampling_wgsl(), Entries::Kernel(start, false), u32::MAX, MaterialOperation::Deposit));
         let copy = std::array::from_fn(|coverage| Deferred::compute(device, "dry unchanged pixels", &pipeline_layouts[coverage], &pages, "copy_color"));
         let gather = Deferred::compute(device, "dry display inputs", &pipeline_layout(&gather_layout), &pages, "gather_display");
-        let kernels = make_kernels(u32::MAX, 0);
+        let kernels = make_kernels(u32::MAX, false);
         let retouching = [
             layer_core::DefaultBrushPreset::CloneStamp,
             layer_core::DefaultBrushPreset::HealingBrush,
@@ -449,16 +443,12 @@ impl Pipelines {
             flags.insert(1|64|paper|quartic|corner);
         }}}
         flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&4096==0).map(|f|f|32768));
-        flags.insert(0);
         flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
         flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&128==0).map(|f|f|AGGREGATE));
         flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&128==0).map(|f|f|COMPLETION));
         flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && (f&4096==0 || f&COMPLETION!=0)).map(|f|f|FINE_TIP));
-        let variants = flags.into_iter().map(|f| (f, make_kernels(f, 0))).collect();
-        let blended = (0..MATERIAL_SLOTS).filter(|slot| slot % MATERIAL_BLENDS.len() != 0).map(|slot| {
-            let (flags, blend) = material_entries(slot);
-            (slot, make_kernels(flags, blend))
-        }).collect();
+        let variants = flags.into_iter().map(|f| (f, make_kernels(f, false))).collect();
+        let blended = make_kernels(u32::MAX, true);
         Self { in_place, layouts, gather_layout, kernels, copy, gather, variants, blended }
     }
 
@@ -475,15 +465,11 @@ impl Pipelines {
     }
 
     pub(super) fn selected_kernel(&self,style:&layer_render::DabStyle,operation:MaterialOperation,coverage:bool,extra:u32)->&Deferred<wgpu::ComputePipeline> {
-        // Flow integration and maximum-film deposition have different kernels.
-        // Resolve that uniform branch at compilation, including its register
-        // requirements, rather than carrying both models through every pixel.
         let flags = extra | contact_flags(style.contact)
             | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 };
         let kernels = if style.rendering.blend_mode == BrushBlendMode::Normal { self.variants.get(&flags).unwrap_or(&self.kernels) }
-            else { &self.blended[&material_slot(style)] };
-        let slot = OPERATIONS.iter().position(|o| *o == operation).expect("a pointwise operation");
-        &kernels[slot * 2 + usize::from(coverage)]
+            else { &self.blended };
+        kernels.get(operation, coverage)
     }
 
     pub(super) fn dispatch_kernel(&self, style: &layer_render::DabStyle, operation: MaterialOperation, coverage: bool, extra: u32) -> &Deferred<wgpu::ComputePipeline> {
@@ -510,8 +496,7 @@ impl WgpuRasterizer {
     }
 
     pub(super) fn in_place_dry_material(&self, batch: &DabBatch) -> bool {
-        batch.kind == DabBatchKind::Persistent && pointwise(&batch.style)
-            && BrushPassPlan::for_device(&batch.style, &self.device).requires_destination()
+        batch.kind == DabBatchKind::Persistent && pointwise(&batch.style) && !batch.style.is_stamp()
             && self.pipelines.dry_material.in_place()
     }
 
@@ -519,7 +504,7 @@ impl WgpuRasterizer {
     /// with no stroke coverage has only zero inputs and skips it.
     pub(super) fn dry_display_gathers(&self, batch: &DabBatch) -> bool {
         self.dry_display(batch) && self.dry_material_block(batch) > 1
-            && (!self.compact_preview_contribution(batch) || BrushPassPlan::for_device(&batch.style, &self.device).coverage)
+            && (!self.compact_preview_contribution(batch) || BrushPassPlan::for_style(&batch.style).coverage)
     }
 
     pub(super) fn dry_material_block(&self, batch: &DabBatch) -> u32 {
@@ -544,7 +529,7 @@ impl WgpuRasterizer {
         if jobs.is_empty() {
             return;
         }
-        let operation = BrushPassPlan::for_device(&batch.style, &self.device).material;
+        let operation = BrushPassPlan::for_style(&batch.style).material;
         let pipelines = &self.pipelines.dry_material;
         let in_place = self.in_place_dry_material(batch);
         crate::performance_trace::counter(c"Capy dry material in place", u64::from(in_place));
@@ -626,7 +611,7 @@ impl WgpuRasterizer {
 }
 
 pub(super) fn single_pigment_marked(style: &layer_render::DabStyle) -> bool {
-    style.execution == BrushExecution::Dry && !style.contact.is_some_and(|c| c.bristles.is_some())
+    style.execution == BrushExecution::Dry && style.contact.is_some_and(|c| c.bristles.is_none())
         && style.rendering.blend_mode == BrushBlendMode::Normal && !style.alpha_locked && style.selection.is_none()
 }
 
@@ -672,6 +657,11 @@ pub(super) struct Reach {
 }
 
 impl Reach {
+    pub const NONE: Self = Self {
+        coarse_tip: false,
+        varying_color: false,
+    };
+
     pub fn of(brush: &layer_core::BrushSnapshot) -> Self {
         Self {
             coarse_tip: brush.contact.and_then(|c| c.dry).is_none_or(|d| d.corner > 0.)
@@ -717,10 +707,7 @@ impl Reach {
 pub(super) fn display_preview_eligible(style: &layer_render::DabStyle) -> bool {
     style.execution == BrushExecution::Dry && style.rendering.blend_mode == BrushBlendMode::Normal && !style.rendering.edge_after_stroke
         && !style.alpha_locked && style.selection.is_none() && matches!(style.tip, BrushTip::AnalyticEllipse)
-        && match style.contact {
-            None => style.grain.is_none(),
-            Some(contact) => contact.dry.is_none() && contact.bristles.is_none(),
-        }
+        && style.contact.is_some_and(|contact| contact.dry.is_none() && contact.bristles.is_none())
 }
 
 pub(super) fn native_dry_preview_eligible(style: &layer_render::DabStyle) -> bool {
@@ -872,10 +859,8 @@ mod tests {
                 let render = |route: fn(&layer_render::DabStyle, u32) -> u32| {
                     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
                     if write_only { crate::test_support::write_only_dry_material(&mut r); }
-                    let plan = BrushPassPlan::for_device(&style, &r.device);
-                    assert!(plan.direct.is_none(), "{case:?}");
+                    let plan = BrushPassPlan::for_style(&style);
                     assert_eq!(plan.coverage, case.coverage || case.accumulation == Uniform && case.opacity == 1., "{case:?}");
-                    let slot = OPERATIONS.iter().position(|&operation| operation == plan.material).unwrap() * 2;
                     let base_flags = contact_flags(style.contact) | if case.accumulation == Uniform { 128 } else { 0 };
                     let mut identities = Vec::new();
                     for &extra in &extras {
@@ -884,8 +869,14 @@ mod tests {
                             let selected_extra = route(&style, extra);
                             let expected = p.selected_kernel(&style, plan.material, coverage, selected_extra).clone();
                             if selected_extra != extra {
-                                Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra))
-                                    .expect("a specialized exact recipe")[slot + usize::from(coverage)] = expected.clone();
+                                let entry = Arc::make_mut(&mut r.pipelines).dry_material.variants.get_mut(&(base_flags | extra))
+                                    .expect("a specialized exact recipe");
+                                match (plan.material, coverage) {
+                                    (MaterialOperation::Deposit, false) => entry.deposit = expected.clone(),
+                                    (MaterialOperation::Coverage, c) => entry.coverage[usize::from(c)] = expected.clone(),
+                                    (MaterialOperation::Clone, c) => entry.clone.as_mut().unwrap()[usize::from(c)] = expected.clone(),
+                                    _ => unreachable!(),
+                                }
                             }
                             let selected = r.pipelines.dry_material.selected_kernel(&style, plan.material, coverage, extra);
                             pollster::block_on(r.compilation.prepare_all([selected,&expected])).unwrap();
@@ -1038,41 +1029,38 @@ mod tests {
         let info = renderer.adapter.get_info();
         assert_ne!(info.device_type, wgpu::DeviceType::Cpu, "{info:?}");
         let material = &renderer.pipelines.dry_material;
-        assert_eq!(OPERATIONS[0], MaterialOperation::Deposit);
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
         brush.rendering.blend_mode = BrushBlendMode::Multiply;
         let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
-        let (flags, blend) = material_entries(material_slot(&style));
-        assert_eq!((flags, blend), (u32::MAX, 1));
         let cases = [
-            (0x6843, MaterialOperation::Deposit, false, 0,
-                &material.variants.get(&0x6843).expect("fine aggregate Pencil recipe")[0]),
-            (0x6843 | COMPLETION, MaterialOperation::Deposit, false, 0,
-                &material.variants.get(&(0x6843 | COMPLETION)).expect("fine aggregate Pencil completion recipe")[0]),
-            (0x7043 | COMPLETION, MaterialOperation::Deposit, false, 0,
-                &material.variants.get(&(0x7043 | COMPLETION)).expect("fine aggregate rounded completion recipe")[0]),
-            (flags, MaterialOperation::Coverage, false, blend,
+            (0x6843, MaterialOperation::Deposit, false, false,
+                material.variants.get(&0x6843).expect("fine aggregate Pencil recipe").get(MaterialOperation::Deposit, false)),
+            (0x6843 | COMPLETION, MaterialOperation::Deposit, false, false,
+                material.variants.get(&(0x6843 | COMPLETION)).expect("fine aggregate Pencil completion recipe").get(MaterialOperation::Deposit, false)),
+            (0x7043 | COMPLETION, MaterialOperation::Deposit, false, false,
+                material.variants.get(&(0x7043 | COMPLETION)).expect("fine aggregate rounded completion recipe").get(MaterialOperation::Deposit, false)),
+            (u32::MAX, MaterialOperation::Coverage, false, true,
                 material.selected_kernel(&style, MaterialOperation::Coverage, false, 0)),
-            (flags, MaterialOperation::Coverage, true, blend,
+            (u32::MAX, MaterialOperation::Coverage, true, true,
                 material.selected_kernel(&style, MaterialOperation::Coverage, true, 0)),
         ];
         eprintln!("adapter={info:?} features={:?} in_place={} filterable={} cache=none",
             renderer.device.features(), material.in_place(), renderer.device.features().contains(wgpu::Features::FLOAT32_FILTERABLE));
         let mut failures = Vec::new();
-        for (contact, operation, coverage, blend, pipeline) in cases {
+        for (contact, operation, coverage, blended, pipeline) in cases {
             let entry = if coverage { "compute_coverage" } else { "compute_color" };
-            assert!(!pipeline.ready(), "contact={contact:#x} operation={operation:?} entry={entry} blend={blend}");
-            eprintln!("BEGIN contact={contact:#x} operation={operation:?} entry={entry} blend={blend}");
+            assert!(!pipeline.ready(), "contact={contact:#x} operation={operation:?} entry={entry} blended={blended}");
+            eprintln!("BEGIN contact={contact:#x} operation={operation:?} entry={entry} blended={blended}");
             let internal_scope = renderer.device.push_error_scope(wgpu::ErrorFilter::Internal);
             let validation_scope = renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
             pollster::block_on(renderer.compilation.prepare_all([pipeline])).unwrap();
             let validation = pollster::block_on(validation_scope.pop());
             let internal = pollster::block_on(internal_scope.pop());
-            eprintln!("END contact={contact:#x} operation={operation:?} entry={entry} blend={blend} validation={validation:?}; internal={internal:?}");
+            eprintln!("END contact={contact:#x} operation={operation:?} entry={entry} blended={blended} validation={validation:?}; internal={internal:?}");
             if validation.is_some() || internal.is_some() {
-                failures.push(format!("contact={contact:#x} operation={operation:?} entry={entry} blend={blend} validation={validation:?}; internal={internal:?}"));
+                failures.push(format!("contact={contact:#x} operation={operation:?} entry={entry} blended={blended} validation={validation:?}; internal={internal:?}"));
             }
-            assert!(pipeline.ready(), "contact={contact:#x} operation={operation:?} entry={entry} blend={blend}");
+            assert!(pipeline.ready(), "contact={contact:#x} operation={operation:?} entry={entry} blended={blended}");
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -1095,9 +1083,26 @@ mod tests {
                 crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.brush_ready, format_args!("{preset:?} preparation timed out"));
                 let p = &renderer.pipelines.dry_material;
                 let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
-                let plan = BrushPassPlan::for_device(&style, &renderer.device);
-                let ready = |kernels: &Kernels| kernels.iter().filter(|k| k.ready()).count();
-                let blended = p.blended.values().map(ready).sum::<usize>();
+                let plan = BrushPassPlan::for_style(&style);
+                let ready = |kernels: &Kernels| {
+                    usize::from(kernels.deposit.ready())
+                        + kernels.coverage.iter().filter(|k| k.ready()).count()
+                        + kernels.clone.as_ref().map_or(0, |c| c.iter().filter(|k| k.ready()).count())
+                };
+                let blended = ready(&p.blended);
+                if style.is_stamp() {
+                    assert_eq!(blended, 0, "{preset:?} {blend:?} uses stamp engine, not dry_material blend kernels");
+                    assert_eq!(ready(&p.kernels) + p.variants.values().map(ready).sum::<usize>() + usize::from(p.gather.ready()), 0,
+                        "{preset:?} {blend:?} compiles no dry_material normal kernel");
+                    let mode = if crate::stamp::binning::needs_per_dab_blend(&style, false) {
+                        crate::stamp::pool::StorageMode::ColorSdr
+                    } else {
+                        crate::stamp::pool::StorageMode::Scalar
+                    };
+                    assert!(renderer.pipelines.stamp.accum_pipeline(mode).ready());
+                    assert!(renderer.pipelines.stamp.resolve_pipeline(mode).ready());
+                    continue;
+                }
                 let copied = if p.in_place() {1+usize::from(plan.coverage)}
                     else {usize::from(plan.material == MaterialOperation::Deposit && dry_flow(&style))};
                 println!("{preset:?} {blend:?}: {blended} blend kernels, copy {}", p.copy_kernel(false).ready());
@@ -1111,14 +1116,11 @@ mod tests {
     }
 
     #[test]
-    fn blend_specialization_accepts_lf_and_crlf_sources() {
-        let lf = include_str!("blend_modes.wgsl").replace("\r\n", "\n");
-        let crlf = lf.replace('\n', "\r\n");
-        for mode in MATERIAL_BLENDS.map(|blend| layer_core::LayerBlend::from(blend).code()) {
-            let expected = blend_source_from(&lf, mode);
-            for source in [&lf, &crlf] {
-                let blend = blend_source_from(source, mode);
-                assert_eq!(blend.replace("\r\n", "\n"), expected.replace("\r\n", "\n"));
+    fn blend_modes_validate_for_lf_and_crlf_sources() {
+        for blended in [false, true] {
+            let lf = blend_source(blended).replace("\r\n", "\n");
+            let crlf = lf.replace('\n', "\r\n");
+            for blend in [&lf, &crlf] {
                 let source = format!("{}\n{}\n{}", working_color::source(Default::default()), include_str!("blend_codes.wgsl"), blend);
                 let module = naga::front::wgsl::parse_str(&source).unwrap();
                 naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
@@ -1198,58 +1200,82 @@ mod tests {
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(module).unwrap();
         };
-        let mut families=std::collections::BTreeSet::from([0,u32::MAX]);
+        let mut families = std::collections::BTreeSet::from([u32::MAX]);
         for preset in layer_core::CONTACT_BRUSH_PRESETS {
-            let flags=contact_flags(layer_core::default_brush(preset).contact);
-            families.extend([flags,flags|128,flags|8192,flags|16384,flags|8192|16384]);
-            if flags&64!=0 {families.extend([flags|COMPLETION,flags|COMPLETION|AGGREGATE,
-                flags|COMPLETION|FINE_TIP,flags|COMPLETION|FINE_TIP|AGGREGATE]);}
+            let flags = contact_flags(layer_core::default_brush(preset).contact);
+            families.extend([flags, flags | 128, flags | 8192, flags | 16384, flags | 8192 | 16384]);
+            if flags & 64 != 0 {
+                families.extend([
+                    flags | COMPLETION,
+                    flags | COMPLETION | AGGREGATE,
+                    flags | COMPLETION | FINE_TIP,
+                    flags | COMPLETION | FINE_TIP | AGGREGATE,
+                ]);
+            }
         }
-        for &flags in &families {for operation in OPERATIONS {for filterable in [true, false] {
-            for start in [Start::Stored, Start::Sampled] {
-            let source = material_source(Default::default(),crate::pipeline_device::float_sampling_wgsl(filterable),Entries::Kernel(start, 0),flags,operation);
-            assert_logical_operators_grouped(&source);
-            let module = naga::front::wgsl::parse_str(&source).unwrap();
-            assert_no_member_after_a_bool(&module);
-            assert_no_bool_struct_results_in_loops(&module);
-            assert_eq!(module.overrides.iter().any(|(_,v)|v.name.as_deref()==Some("CONTACT_FLAGS")),flags==u32::MAX);
-            if flags!=u32::MAX {assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {flags}u;")));}
-            assert!(!module.overrides.iter().any(|(_,v)|v.name.as_deref()==Some("MATERIAL_OPERATION")));
-            assert!(source.contains(&format!("const MATERIAL_OPERATION: u32 = {}u;",operation as u32)));
-            validate(&module);
-            for entry in ["compute_color", "compute_coverage", "copy_color", "gather_display"] {
-                let mut used = module.clone();
-                used.entry_points.retain(|e| e.name == entry);
-                assert_eq!(used.entry_points.len(), 1);
-                naga::compact::compact(&mut used, naga::compact::KeepUnused::No);
-                assert!(used.overrides.iter().all(|(_, value)| value.init.is_some()),
-                    "{entry}/{operation:?}/{flags:#x} needs an override no pipeline supplies");
+        let pointwise_ops = [MaterialOperation::Deposit, MaterialOperation::Coverage, MaterialOperation::Clone];
+        for &flags in &families {
+            for operation in pointwise_ops {
+                if flags != u32::MAX && flags & 64 != 0 && operation == MaterialOperation::Clone {
+                    continue;
+                }
+                for filterable in [true, false] {
+                    for start in [Start::Stored, Start::Sampled] {
+                        let source = material_source(Default::default(), crate::pipeline_device::float_sampling_wgsl(filterable), Entries::Kernel(start, false), flags, operation);
+                        assert_logical_operators_grouped(&source);
+                        let module = naga::front::wgsl::parse_str(&source).unwrap();
+                        assert_no_member_after_a_bool(&module);
+                        assert_no_bool_struct_results_in_loops(&module);
+                        assert_eq!(module.overrides.iter().any(|(_, v)| v.name.as_deref() == Some("CONTACT_FLAGS")), flags == u32::MAX);
+                        if flags != u32::MAX { assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {flags}u;"))); }
+                        assert!(!module.overrides.iter().any(|(_, v)| v.name.as_deref() == Some("MATERIAL_OPERATION")));
+                        assert!(source.contains(&format!("const MATERIAL_OPERATION: u32 = {}u;", operation as u32)));
+                        validate(&module);
+                        let entries: &[&str] = match operation {
+                            MaterialOperation::Deposit if flags == u32::MAX => &["compute_color", "copy_color", "gather_display"],
+                            MaterialOperation::Deposit => &["compute_color"],
+                            _ => &["compute_color", "compute_coverage"],
+                        };
+                        for &entry in entries {
+                            let mut used = module.clone();
+                            used.entry_points.retain(|e| e.name == entry);
+                            assert_eq!(used.entry_points.len(), 1);
+                            naga::compact::compact(&mut used, naga::compact::KeepUnused::No);
+                            assert!(used.overrides.iter().all(|(_, value)| value.init.is_some()),
+                                "{entry}/{operation:?}/{flags:#x} needs an override no pipeline supplies");
+                        }
+                    }
+                }
             }
-        }}}}
+        }
         use crate::destination_material as destination;
-        for slot in 0..MATERIAL_SLOTS {for filterable in [true, false] {
-            let sampling = crate::pipeline_device::float_sampling_wgsl(filterable);
-            let (flags, blend) = material_entries(slot);
-            let pointwise = [Start::Stored, Start::Sampled].into_iter().flat_map(|start| OPERATIONS.into_iter()
-                .flat_map(move |operation| ["compute_color", "compute_coverage"].map(|entry| (Entries::Kernel(start, blend), operation, entry))));
-            let kernels = destination::OPERATIONS.into_iter()
-                .filter(|&operation| destination::blended(operation) || slot % MATERIAL_BLENDS.len() == 0)
-                .flat_map(|operation| [destination::Taps::Near, destination::Taps::Far].into_iter().flat_map(move |taps| destination::entries(operation, taps).iter()
-                    .flat_map(move |&entry| destination::blenders(operation).into_iter().map(move |blender| (destination::module(operation, blend, blender, taps), operation, entry.name())))));
-            for (entries, operation, entry) in pointwise.chain(kernels) {
-                let source = material_source(Default::default(), sampling, entries, flags, operation);
-                assert_logical_operators_grouped(&source);
-                let mut used = naga::front::wgsl::parse_str(&source).unwrap();
-                assert_no_member_after_a_bool(&used);
-                assert_no_bool_struct_results_in_loops(&used);
-                validate(&used);
-                used.entry_points.retain(|e| e.name == entry);
-                assert_eq!(used.entry_points.len(), 1, "{entry}/{operation:?}");
-                naga::compact::compact(&mut used, naga::compact::KeepUnused::No);
-                assert!(used.overrides.iter().all(|(_, value)| value.init.is_some()),
-                    "{entry}/{operation:?}/{flags:#x} needs an override no pipeline supplies");
+        for is_blended in [false, true] {
+            for filterable in [true, false] {
+                let sampling = crate::pipeline_device::float_sampling_wgsl(filterable);
+                let pointwise = [Start::Stored, Start::Sampled].into_iter().flat_map(|start| pointwise_ops.into_iter()
+                    .flat_map(move |operation| {
+                        let entries: &[&str] = if operation == MaterialOperation::Deposit { &["compute_color"] } else { &["compute_color", "compute_coverage"] };
+                        entries.iter().map(move |&entry| (Entries::Kernel(start, is_blended), operation, entry))
+                    }));
+                let kernels = destination::OPERATIONS.into_iter()
+                    .filter(|&operation| destination::blended(operation) || !is_blended)
+                    .flat_map(|operation| [destination::Taps::Near, destination::Taps::Far].into_iter().flat_map(move |taps| destination::entries(operation, taps).iter()
+                        .flat_map(move |&entry| destination::blenders(operation).into_iter().map(move |blender| (destination::module(operation, is_blended, blender, taps), operation, entry.name())))));
+                for (entries, operation, entry) in pointwise.chain(kernels) {
+                    let source = material_source(Default::default(), sampling, entries, u32::MAX, operation);
+                    assert_logical_operators_grouped(&source);
+                    let mut used = naga::front::wgsl::parse_str(&source).unwrap();
+                    assert_no_member_after_a_bool(&used);
+                    assert_no_bool_struct_results_in_loops(&used);
+                    validate(&used);
+                    used.entry_points.retain(|e| e.name == entry);
+                    assert_eq!(used.entry_points.len(), 1, "{entry}/{operation:?}");
+                    naga::compact::compact(&mut used, naga::compact::KeepUnused::No);
+                    assert!(used.overrides.iter().all(|(_, value)| value.init.is_some()),
+                        "{entry}/{operation:?}/blended={is_blended} needs an override no pipeline supplies");
+                }
             }
-        }}
+        }
     }
 
     #[test]
@@ -1286,7 +1312,7 @@ mod tests {
             let flags = contact_flags(brush.contact) | if uniform { 128 } else { 0 };
             let operation = if retouching.contains(&preset) { MaterialOperation::Clone } else if uniform { MaterialOperation::Coverage } else { MaterialOperation::Deposit };
             for extra in [0, AGGREGATE, FINE_TIP] {
-                let present = compiled(Entries::Kernel(Start::Stored, 0), flags | extra, operation, "compute_color");
+                let present = compiled(Entries::Kernel(Start::Stored, false), flags | extra, operation, "compute_color");
                 let what = format!("{preset:?} kernel {:#x}", flags | extra);
                 if flags & 64 == 0 { absent(&present, &relief, &what); }
                 absent(&present, &completion, &what);
@@ -1296,27 +1322,33 @@ mod tests {
                 if extra == AGGREGATE { absent(&present, &BTreeSet::from(["brush_selection".to_string()]), &what); }
                 absent(&present, &blend, &what);
             }
-            if flags&64!=0 && !uniform {
-                let present=compiled(Entries::Kernel(Start::Stored,0),flags|COMPLETION,operation,"compute_color");
-                absent(&present,&fine_completion,&format!("{preset:?} broad completion"));
+            if flags & 64 != 0 && !uniform {
+                let present = compiled(Entries::Kernel(Start::Stored, false), flags | COMPLETION, operation, "compute_color");
+                absent(&present, &fine_completion, &format!("{preset:?} broad completion"));
             }
         }
         use crate::destination_material::{self as destination, Entry, Taps};
         let gathered = names(&[include_str!("material_gather.wgsl"), include_str!("reservoir_gather.wgsl")], &["pulled_pickup", "exchange_pickup", "footprint_tap"]);
-        for flags in [0, 128] {for operation in destination::OPERATIONS {for taps in [Taps::Near, Taps::Far] {for &entry in destination::entries(operation, taps) {
-            let what = format!("{operation:?} {taps:?} {entry:?} {flags:#x}");
-            let present = compiled(destination::module(operation, 0, destination::PLAIN, taps), flags, operation, entry.name());
-            for feature in [&relief, &bristle, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
-            assert_eq!(present.is_disjoint(&gathered), taps == Taps::Near, "{what} reads gathered taps only in a far kernel: {:?}", present.intersection(&gathered).collect::<Vec<_>>());
-            let operations: Vec<_> = fragments.iter().filter(|f| present.contains(**f)).collect();
-            assert_eq!(operations.len(), usize::from(!matches!(entry, Entry::Reservoir | Entry::Gather | Entry::ReservoirGather)), "{what} reaches {operations:?}");
-        }}}}
-        let multiply = layer_core::LayerBlend::from(BrushBlendMode::Multiply).code();
-        let formulas = blend.iter().filter(|f| *f != "blend_luma").cloned().collect();
+        for flags in [0, 128, u32::MAX] {
+            for operation in destination::OPERATIONS {
+                for taps in [Taps::Near, Taps::Far] {
+                    for &entry in destination::entries(operation, taps) {
+                        let what = format!("{operation:?} {taps:?} {entry:?} {flags:#x}");
+                        let present = compiled(destination::module(operation, false, destination::PLAIN, taps), flags, operation, entry.name());
+                        for feature in [&relief, &clone, &pointwise, &blend] { absent(&present, feature, &what); }
+                        if flags != u32::MAX { absent(&present, &bristle, &what); }
+                        assert_eq!(present.is_disjoint(&gathered), taps == Taps::Near, "{what} reads gathered taps only in a far kernel: {:?}", present.intersection(&gathered).collect::<Vec<_>>());
+                        let operations: Vec<_> = fragments.iter().filter(|f| present.contains(**f)).collect();
+                        assert_eq!(operations.len(), usize::from(!matches!(entry, Entry::Reservoir | Entry::Gather | Entry::ReservoirGather)), "{what} reaches {operations:?}");
+                    }
+                }
+            }
+        }
         for start in [Start::Stored, Start::Sampled] {
-            let present = compiled(Entries::Kernel(start, multiply), 0, MaterialOperation::Deposit, "compute_color");
-            assert!(present.contains("blend"), "{start:?} Multiply kernel blends");
-            absent(&present, &formulas, "Multiply kernel");
+            let normal = compiled(Entries::Kernel(start, false), u32::MAX, MaterialOperation::Deposit, "compute_color");
+            absent(&normal, &blend, &format!("{start:?} normal dynamic kernel"));
+            let blended = compiled(Entries::Kernel(start, true), u32::MAX, MaterialOperation::Deposit, "compute_color");
+            assert!(blended.contains("blend"), "{start:?} blended dynamic kernel blends");
         }
     }
 
@@ -1372,7 +1404,7 @@ mod tests {
         let source = material_source(
             Default::default(),
             crate::pipeline_device::float_sampling_wgsl(false),
-            Entries::Kernel(Start::Stored, 0),
+            Entries::Kernel(Start::Stored, false),
             flags,
             MaterialOperation::Deposit,
         );

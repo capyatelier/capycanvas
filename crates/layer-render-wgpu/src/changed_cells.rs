@@ -70,7 +70,8 @@ impl ChangedCells {
         if unchanged && self.admission==Some(admission) && !packet.reset_layers && !packet.composite_all
             && packet.restore_rasters.is_empty() && packet.dabs.is_empty() && packet.dab_batches.is_empty()
             && r.transform_damage.is_empty() && r.document_damage.is_empty() && r.transform_preview.is_none() && r.moving_layer.is_none() && r.moving_pixels.is_none()
-            && r.preview_layer_id.is_none() {return;}
+            && r.preview_layer_id.is_none()
+            && !r.stamp.has_any_overlay() {return;}
         self.admission=None;
         self.forced.clear();
         let side=(1<<cache.plan.level).min(PAGE_SIZE);
@@ -110,9 +111,16 @@ impl ChangedCells {
         }
         self.recharge(r);drop(reservation);
         for batch in packet.dab_batches {
-            if batch.kind!=DabBatchKind::Preview && (!r.in_place_dry_material(batch) || revisits_stroke(&batch.style)) {
+            if is_stamp_batch(batch) {
+                if crate::stamp::batch_has_fed_dabs(batch, packet.dabs) {
+                    self.force_source(batch.target);
+                }
+            } else if batch.kind!=DabBatchKind::Preview && (!r.in_place_dry_material(batch) || revisits_stroke(&batch.style)) {
                 self.force_source(batch.target);
             }
+        }
+        for target in r.stamp.overlay_targets() {
+            self.force_source(target);
         }
         for &(id,region) in &r.transform_damage {self.force(id,region);}
         if packet.dab_batches.iter().any(|b|!matches!(b.target,SourceTarget::Paint(_)))

@@ -133,12 +133,8 @@ pub fn can_taper(brush: &BrushSnapshot) -> bool {
 }
 
 fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
-    let contact = brush.contact?;
     let rendering = brush.rendering;
-    let expected = if contact.dry.is_some() { BrushAccumulation::Flow } else { BrushAccumulation::Uniform };
     if brush.execution != BrushExecution::Dry
-        || contact.bristles.is_some()
-        || rendering.accumulation != expected
         || rendering.blend_mode != BrushBlendMode::Normal
         || rendering.edge_width != 0.
         || rendering.wet_edge != 0.
@@ -147,6 +143,12 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
         || !(brush.diameter > 0.)
     {
         return None;
+    }
+    if let Some(contact) = brush.contact {
+        let expected = if contact.dry.is_some() { BrushAccumulation::Flow } else { BrushAccumulation::Uniform };
+        if contact.bristles.is_some() || rendering.accumulation != expected {
+            return None;
+        }
     }
     let mut sizes = brush.mappings.iter().take(MAX_BRUSH_MAPPINGS).enumerate()
         .filter(|(_, mapping)| mapping.target == BrushTarget::Diameter);
@@ -341,6 +343,7 @@ fn between(from: DynamicPoint, to: DynamicPoint, t: f32) -> DynamicPoint {
         },
         speed: mix(from.speed, to.speed),
         direction_turns: turn(from.direction_turns, to.direction_turns, 1.),
+        direction_unwrapped: mix(from.direction_unwrapped, to.direction_unwrapped),
         stroke_distance: mix(from.stroke_distance, to.stroke_distance),
     }
 }
@@ -946,7 +949,7 @@ fn selection_by(dabs: &[Dab], scale: f32, bucket: impl Fn(usize) -> f32, share: 
 }
 
 pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -> Vec<Dab> {
-    if !tapers(brush) || varies(brush) {
+    if !tapers(brush) || varies(brush) || brush.contact.is_none() {
         return dabs.to_vec();
     }
     let mut linked: Option<Dab> = None;
@@ -1034,11 +1037,15 @@ impl DabGenerator {
             return false;
         }
         let dry = brush.contact.is_some_and(|c| c.dry.is_some());
+        let stamp = brush.is_stamp();
+        let connected = brush.contact.is_some();
         let shaped_dab = |evaluated: &EvaluatedDab, seed| if dry { evaluated.dab } else { self.copy_contact(evaluated, brush, seed) };
         let thinning = resolution.preview.zip(size_mapping(brush).map(|(_, mapping)| mapping));
         let mut linked = previous.map(|(_, dab)| dab);
         let mut push = |mut dab: Dab, output: &mut Vec<Dab>| {
-            connect_contact(linked, &mut dab);
+            if connected {
+                connect_contact(linked, &mut dab);
+            }
             linked = Some(dab);
             output.push(dab);
             dab
@@ -1050,12 +1057,25 @@ impl DabGenerator {
             });
             let mut seed = record.copy_seed;
             for (copy, original) in input.by_ref().take(record.copies.into()).enumerate() {
-                seed = random_variant(seed);
-                let mut dab = evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, seed));
+                let copy_seed = if stamp {
+                    super::stamp_dab_seed(self.stroke_seed, record.index, copy as u32 + 1)
+                } else {
+                    seed = random_variant(seed);
+                    seed
+                };
+                let mut dab = evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, copy_seed));
+                if stamp {
+                    dab.previous_contact = super::pack_stamp_dab_metadata(
+                        record.index,
+                        copy as u32,
+                        evaluated.as_ref().map_or(original.previous_contact[2], |e| e.grain_direction_radians),
+                        brush.diameter,
+                    );
+                }
                 if anchored {
                     dab.center = original.center;
                 }
-                if copy == 0 && let Some((before, last)) = previous {
+                if connected && copy == 0 && let Some((before, last)) = previous {
                     let (from, to) = (before.pose.stroke_distance, record.pose.stroke_distance);
                     let transfer_at = |pose: DynamicPoint| {
                         let pressure = pose.point.pressure;

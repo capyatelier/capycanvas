@@ -27,9 +27,12 @@
    Note 10 (Adreno 640, the low tier's phone reference). The TCL (Mali-G52), the
    low tier's tablet reference, needs one sustained run of the same build before
    the 1024 px guarantee is claimed for tablets.
-3. **Display-resolution live stroke and dab journal.** Catch-up, undo during
-   catch-up, a second stroke queued behind the first and zooming in mid-stroke
-   are modelled, not prototyped. The live resolve in composition is unmeasured.
+3. **Display-resolution live stroke and dab journal.** Prototyped and dropped.
+   On the Huion at 12 MP Fit, deferring accepted ink to a full-resolution
+   catch-up cost a 1024 px Marker 3.0 s of GPU time per stroke against 1.9 s on
+   the per-frame path, and pen-up settle grew from 0.3 s to 3.1 s; no pacing rule
+   bounds the work left when the pen lifts. Accepted ink stays on the per-frame
+   path; display resolution is used only for the disposable live preview.
 4. **Behaviour only the apps can show.**
    - Clip Studio: the Outline texture maths and texture mode numbering, Auto gap
      values, thickness above 100% with the vertical flag, millimetre sizes at

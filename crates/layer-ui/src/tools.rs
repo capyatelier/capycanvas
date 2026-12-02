@@ -357,6 +357,8 @@ pub fn brush_catalog() -> impl Iterator<Item = BrushChoice> {
 pub fn brush_catalog_localized(localizer: &Localizer) -> impl Iterator<Item = BrushChoice> + '_ {
     PRESETS.iter().map(move |&(preset, label, group)| brush_choice(preset, label, group, localizer))
 }
+pub const OWN_BRUSH_FIRST: u32 = 1 << 24;
+const BRUSH_NAME_LIMIT: usize = 60;
 pub fn brush_label_localized(id: u32, localizer: &Localizer) -> Option<Arc<str>> {
     PRESETS.iter().find(|preset| preset.0 as u32 == id).map(|preset| localizer.text(preset.1))
 }
@@ -461,6 +463,8 @@ pub struct ToolSetItem {
 pub struct ToolSetView {
     pub groups: Vec<ToolSetItem>,
     pub subtools: Vec<ToolSetItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit: Option<UiAction>,
 }
 
 pub fn tool_set_columns(width: f32, natural: &[f32], rows: bool) -> Vec<f32> {
@@ -579,9 +583,9 @@ pub(crate) fn is_retouching(tool: Tool) -> bool {
     matches!(tool, Tool::Clone | Tool::Heal | Tool::SpotHeal)
 }
 
-pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, localizer: &Localizer) -> ToolSetView {
+pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &ToolMemory, localizer: &Localizer) -> ToolSetView {
     if let LayerCanvasTool::Figure { shape, paint } = canvas_tool {
-        return ToolSetView { groups: Vec::new(), subtools: crate::session::figures::modes(shape, paint, localizer) };
+        return ToolSetView { edit: None, groups: Vec::new(), subtools: crate::session::figures::modes(shape, paint, localizer) };
     }
     if canvas_tool.picks_color() {
         return ToolSetView::default();
@@ -603,13 +607,13 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, localizer: 
                 action: LayerAction::Tool { tool: canvas_tool },
             },
         };
-        return ToolSetView {
+        return ToolSetView { edit: None,
             groups: vec![item.clone()],
             subtools: vec![item],
         };
     }
-    let active = group(brush.preset);
-    ToolSetView {
+    let active = group(brush.base);
+    ToolSetView { edit: None,
         groups: ToolGroup::ALL
             .into_iter()
             .filter(|g| g.holds(brush.tool))
@@ -624,15 +628,24 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, localizer: 
         subtools: PRESETS
             .iter()
             .filter(|p| p.2 == active)
-            .map(|&(preset, label, _)| ToolSetItem { enabled: true, disabled_reason: None,
-                label: localizer.text(label),
-                icon: icon(preset as u32),
-                action: UiAction::SelectBrush { id: preset as u32 },
-                selected: preset as u32 == brush.preset,
-                preview: Some(preset as u32),
+            .map(|&(preset, label, _)| (preset as u32, localizer.text(label)))
+            .chain(memory.own_in(active).map(|(id, own)| (id, Arc::from(own.name.as_str()))))
+            .map(|(id, label)| ToolSetItem { enabled: true, disabled_reason: None,
+                label,
+                icon: icon(memory.base_id(id)),
+                action: UiAction::SelectBrush { id },
+                selected: id == brush.preset,
+                preview: Some(id),
             })
             .collect(),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OwnBrush {
+    pub base: u32,
+    pub name: String,
+    pub settings: BTreeMap<String, f32>,
 }
 
 /// Latest semantic overrides. Built-in defaults are resolved by this installation;
@@ -649,6 +662,12 @@ pub struct ToolMemory {
     sculpt: Option<u32>,
     #[serde(deserialize_with = "crate::lenient::map")]
     pub overrides: BTreeMap<u32, BTreeMap<String, f32>>,
+    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub panel: BTreeMap<u32, Vec<String>>,
+    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) brushes: BTreeMap<u32, OwnBrush>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    next_brush: Option<u32>,
 }
 impl ToolMemory {
     pub(crate) fn command_preset(&self, command: CommandId) -> Option<u32> {
@@ -670,19 +689,20 @@ impl ToolMemory {
     pub(crate) fn tooltip_label(&self, command: CommandId, label: &str, brush: &BrushState, canvas_tool: LayerCanvasTool, localizer: &Localizer) -> String {
         if command == CommandId::CenterZoomClicks { return localizer.text(MessageId::ZOOM_TOOL_CENTER_ON_CLICK_TOOLTIP).to_string(); }
         let Some(preset) = self.command_preset_in(command, brush, canvas_tool) else { return label.to_string(); };
-        let medium = group(preset).localized_label(localizer);
+        let medium = group(self.base_id(preset)).localized_label(localizer);
         if medium.as_ref() == label { label.to_string() } else { format!("{medium} · {label}") }
     }
     pub fn remember(&mut self, id: u32) -> bool {
-        let tool = tool(id);
+        let base = self.base_id(id);
+        let tool = tool(base);
         let mut changed = self.tools.insert(tool, id) != Some(id);
-        changed |= self.groups.insert(group(id), id) != Some(id);
+        changed |= self.groups.insert(group(base), id) != Some(id);
         if is_drawing(tool) { changed |= self.drawing != Some(id); self.drawing = Some(id); }
         if is_sculpt(tool) { changed |= self.sculpt != Some(id); self.sculpt = Some(id); }
         changed
     }
     pub fn set_override(&mut self, id: u32, setting: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
-        let defaults = defaults(preset(id)?);
+        let defaults = self.defaults(id)?;
         crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
         if value == default {
@@ -701,27 +721,111 @@ impl ToolMemory {
         Ok(())
     }
     pub fn validate(&self) -> Result<(), crate::WorkspaceValidationError> {
+        for &id in self.brushes.keys() {
+            if id < OWN_BRUSH_FIRST { return Err("Invalid own brush".into()); }
+            self.defaults(id)?;
+        }
         for (id, includes) in [(self.drawing, is_drawing as fn(Tool) -> bool), (self.sculpt, is_sculpt)] {
-            if let Some(id) = id {
-                preset(id)?;
-                if !includes(tool(id)) { return Err("Invalid remembered tool class".into()); }
-            }
+            if let Some(id) = id
+                && !includes(tool(self.base(id)? as u32)) { return Err("Invalid remembered tool class".into()); }
         }
         for (&tool, &id) in &self.tools {
-            preset(id)?;
-            if self::tool(id) != tool {
+            if self::tool(self.base(id)? as u32) != tool {
                 return Err("Invalid remembered tool".into());
             }
         }
         for (&saved_group, &id) in &self.groups {
-            preset(id)?;
-            if group(id) != saved_group {
+            if group(self.base(id)? as u32) != saved_group {
                 return Err("Invalid remembered tool group".into());
             }
         }
-        for (&id, values) in &self.overrides {
-            Self::configured(id, values)?;
+        for &id in self.overrides.keys() {
+            self.brush(id)?;
         }
+        Ok(())
+    }
+    pub(crate) fn drop_unreadable(&mut self) {
+        self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.base).is_ok_and(|base| Self::configured(defaults(base), &own.settings).is_ok()));
+        let brushes = &self.brushes;
+        let known = |id: &u32| *id < OWN_BRUSH_FIRST || brushes.contains_key(id);
+        self.overrides.retain(|id, _| known(id));
+        self.panel.retain(|id, _| known(id));
+        self.tools.retain(|_, id| known(id));
+        self.groups.retain(|_, id| known(id));
+        self.drawing = self.drawing.filter(known);
+        self.sculpt = self.sculpt.filter(known);
+    }
+    pub(crate) fn base_id(&self, id: u32) -> u32 {
+        self.brushes.get(&id).map_or(id, |own| own.base)
+    }
+    pub(crate) fn base(&self, id: u32) -> Result<DefaultBrushPreset, String> {
+        preset(self.base_id(id))
+    }
+    pub(crate) fn tool_of(&self, id: u32) -> Option<Tool> {
+        self.base(id).ok().map(|base| tool(base as u32))
+    }
+    pub(crate) fn label(&self, id: u32, localizer: &Localizer) -> Option<Arc<str>> {
+        self.brushes.get(&id).map_or_else(|| brush_label_localized(id, localizer), |own| Some(own.name.as_str().into()))
+    }
+    pub(crate) fn own_in(&self, group: ToolGroup) -> impl Iterator<Item = (u32, &OwnBrush)> {
+        self.brushes.iter().filter(move |(_, own)| preset(own.base).is_ok() && self::group(own.base) == group).map(|(&id, own)| (id, own))
+    }
+    fn name_refusal(&self, id: Option<u32>, group: ToolGroup, name: &str, localizer: &Localizer) -> Option<String> {
+        if name.is_empty() { return Some(localizer.text(MessageId::BRUSH_SETTINGS_NAME_MISSING).to_string()); }
+        if name.chars().count() > BRUSH_NAME_LIMIT { return Some(localizer.text(MessageId::BRUSH_SETTINGS_NAME_LONG).to_string()); }
+        let name = name.to_lowercase();
+        let taken = group_presets(group).filter_map(|preset| brush_label_localized(preset, localizer))
+            .chain(self.own_in(group).filter(|(other, _)| Some(*other) != id).map(|(_, own)| Arc::from(own.name.as_str())))
+            .any(|label| label.to_lowercase() == name);
+        taken.then(|| {
+            let mut args = fluent_bundle::FluentArgs::new();
+            args.set("group", group.localized_label(localizer).to_string());
+            localizer.format(MessageId::BRUSH_SETTINGS_NAME_TAKEN, &args)
+        })
+    }
+    pub(crate) fn duplicate(&mut self, id: u32, localizer: &Localizer) -> Result<u32, String> {
+        let base = self.base(id)? as u32;
+        let mut settings = self.brushes.get(&id).map(|own| own.settings.clone()).unwrap_or_default();
+        settings.extend(self.overrides.get(&id).into_iter().flatten().map(|(setting, &value)| (setting.clone(), value)));
+        let mut args = fluent_bundle::FluentArgs::new();
+        args.set("name", self.label(id, localizer).unwrap_or_default().chars().take(BRUSH_NAME_LIMIT - 5).collect::<String>());
+        let stem = localizer.format(MessageId::WORKSPACE_COPY_NAME, &args).chars().take(BRUSH_NAME_LIMIT).collect::<String>();
+        let name = crate::customization::unused_name(&stem, |number| crate::color::numbered_name(localizer, &stem.chars().take(BRUSH_NAME_LIMIT - 8).collect::<String>(), number),
+            |name| self.name_refusal(None, group(base), name, localizer).is_none());
+        let after_last = self.brushes.keys().next_back().map_or(Some(OWN_BRUSH_FIRST), |last| last.checked_add(1));
+        let copy = after_last.zip(self.next_brush).map_or(after_last, |(after, next)| Some(after.max(next))).ok_or("There is no room for another brush")?;
+        self.next_brush = copy.checked_add(1);
+        self.brushes.insert(copy, OwnBrush { base, name, settings });
+        if let Some(panel) = self.panel.get(&id).cloned() { self.panel.insert(copy, panel); }
+        Ok(copy)
+    }
+    pub(crate) fn check_name(&self, id: u32, name: &str, localizer: &Localizer) -> Result<(), String> {
+        let set = group(self.brushes.get(&id).ok_or("Only your own brushes can be renamed")?.base);
+        self.name_refusal(Some(id), set, name.trim(), localizer).map_or(Ok(()), Err)
+    }
+    pub(crate) fn rename(&mut self, id: u32, name: &str, localizer: &Localizer) -> Result<(), String> {
+        self.check_name(id, name, localizer)?;
+        self.brushes.entry(id).and_modify(|own| own.name = name.trim().into());
+        Ok(())
+    }
+    pub(crate) fn delete(&mut self, id: u32) -> Option<u32> {
+        let base = self.brushes.remove(&id)?.base;
+        self.overrides.remove(&id);
+        self.panel.remove(&id);
+        for remembered in self.tools.values_mut().chain(self.groups.values_mut()).chain(self.drawing.iter_mut()).chain(self.sculpt.iter_mut()) {
+            if *remembered == id { *remembered = base; }
+        }
+        Some(base)
+    }
+    pub(crate) fn restore(&mut self, id: u32, before: &Self) -> Result<(), String> {
+        let own = before.brushes.get(&id).filter(|_| !self.brushes.contains_key(&id)).ok_or("This brush can't be restored")?;
+        self.brushes.insert(id, own.clone());
+        if let Some(values) = before.overrides.get(&id) { self.overrides.insert(id, values.clone()); }
+        if let Some(panel) = before.panel.get(&id) { self.panel.insert(id, panel.clone()); }
+        for (&tool, _) in before.tools.iter().filter(|(_, remembered)| **remembered == id) { self.tools.insert(tool, id); }
+        for (&group, _) in before.groups.iter().filter(|(_, remembered)| **remembered == id) { self.groups.insert(group, id); }
+        if before.drawing == Some(id) { self.drawing = Some(id); }
+        if before.sculpt == Some(id) { self.sculpt = Some(id); }
         Ok(())
     }
     pub fn tool(&self, tool: Tool) -> u32 {
@@ -744,32 +848,40 @@ impl ToolMemory {
     }
     /// Built-in pigment definitions use linear sRGB. Resolve them once into
     /// the destination document before exposing the configured brush to edits.
-    pub(crate) fn brush_in(&self, preset: DefaultBrushPreset, space: layer_core::color::RgbSpace) -> BrushSnapshot {
-        let mut brush = self.brush(preset);
+    pub(crate) fn brush_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
+        let mut brush = self.brush(id)?;
         let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
         for color in [&mut brush.color_rgba_linear, &mut brush.color_dynamics.secondary_color_rgba_linear] {
             let rgb = layer_core::color::rgb::apply(transform, [color[0] as f64, color[1] as f64, color[2] as f64]);
             color[..3].copy_from_slice(&rgb.map(|v| v as f32));
         }
-        brush
+        Ok(brush)
     }
-    pub(crate) fn path_blocker(&self, preset: DefaultBrushPreset) -> Option<&str> {
-        let defaults = layer_core::default_brush(preset);
+    pub(crate) fn path_blocker(&self, id: u32) -> Option<&str> {
+        let defaults = self.defaults(id).ok()?;
         if !defaults.draws_vector_lines() { return None; }
-        self.overrides.get(&(preset as u32))?.iter()
+        self.overrides.get(&id)?.iter()
             .find(|(setting, value)| crate::tool_settings::edit_value(&defaults, setting, **value).is_ok_and(|brush| !brush.draws_vector_lines()))
             .map(|(setting, _)| setting.as_str())
     }
-    pub fn brush(&self, preset: DefaultBrushPreset) -> BrushSnapshot {
-        self.overrides.get(&(preset as u32)).map_or_else(
-            || defaults(preset),
-            |values| Self::configured(preset as u32, values).expect("validated workspace brush override"),
-        )
+    pub(crate) fn defaults(&self, id: u32) -> Result<BrushSnapshot, String> {
+        let base = defaults(self.base(id)?);
+        match self.brushes.get(&id) {
+            Some(own) => Self::configured(base, &own.settings),
+            None => Ok(base),
+        }
     }
-    fn configured(id: u32, values: &BTreeMap<String, f32>) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
-        values.iter().try_fold(defaults(preset(id)?), |brush, (setting, &value)| {
+    pub fn brush(&self, id: u32) -> Result<BrushSnapshot, String> {
+        let defaults = self.defaults(id)?;
+        match self.overrides.get(&id) {
+            Some(values) => Self::configured(defaults, values),
+            None => Ok(defaults),
+        }
+    }
+    fn configured(brush: BrushSnapshot, values: &BTreeMap<String, f32>) -> Result<BrushSnapshot, String> {
+        values.iter().try_fold(brush, |brush, (setting, &value)| {
             if crate::tool_settings::reads(&brush, setting) {
-                crate::tool_settings::edit_value(&brush, setting, value)
+                crate::tool_settings::edit_value(&brush, setting, value).map_err(crate::WorkspaceValidationError::diagnostic)
             } else {
                 Ok(brush)
             }
@@ -827,8 +939,8 @@ mod tests {
         for category in &catalog.brush_categories {
             assert!(crate::icon_ships(category.icon));
             for choice in &category.brushes {
-                let brush = BrushState { preset: choice.id, tool: tool(choice.id), diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
-                let view = view(&brush, LayerCanvasTool::Paint, &Localizer::shared(UiLanguage::English));
+                let brush = BrushState { preset: choice.id, base: choice.id, tool: tool(choice.id), diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
+                let view = view(&brush, LayerCanvasTool::Paint, &ToolMemory::default(), &Localizer::shared(UiLanguage::English));
                 let selected = view.groups.iter().find(|g| g.selected).unwrap();
                 assert_eq!((&selected.label, selected.icon), (&category.label, category.icon));
                 assert_eq!(view.subtools.iter().find(|b| b.selected).unwrap().icon, choice.icon);
@@ -839,7 +951,7 @@ mod tests {
 
     #[test]
     fn non_painting_modes_have_distinct_packaged_icons() {
-        let brush = BrushState { preset: Tool::Pen.default_preset(), tool: Tool::Pen, diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
+        let brush = BrushState { preset: Tool::Pen.default_preset(), base: Tool::Pen.default_preset(), tool: Tool::Pen, diameter: 10., opacity: 1., color: [0., 0., 0., 1.] };
         for tool in [
             LayerCanvasTool::Gradient {shape:layer_core::GradientShape::Linear},
             LayerCanvasTool::Region { fill: true, source: RegionSource::Visible },
@@ -850,7 +962,7 @@ mod tests {
             LayerCanvasTool::Ruler { kind: RulerKind::Straight },
             LayerCanvasTool::Move,
         ] {
-            let view = view(&brush, tool, &Localizer::shared(UiLanguage::English));
+            let view = view(&brush, tool, &ToolMemory::default(), &Localizer::shared(UiLanguage::English));
             for items in [&view.groups, &view.subtools] {
                 let unique: std::collections::BTreeSet<_> = items.iter().map(|i| i.icon).collect();
                 assert_eq!(unique.len(), items.len(), "{tool:?}: each mode needs its own meaning");

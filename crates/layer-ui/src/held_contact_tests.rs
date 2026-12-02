@@ -788,3 +788,138 @@ fn a_deferred_edit_wakes_on_the_first_poll_when_the_backend_scan_publishes_its_r
     assert_eq!(s.frame_demand(), FrameDemand::Animate, "UI animation keeps its shortcut");
     assert!(s.renderer_mut().pending_root_publishes_on_scan.get(), "UI animation skips scanning the engine");
 }
+
+#[test]
+fn layer_selection_behind_held_pen_down_queues_after_contact_instead_of_rejecting() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let layer_a = s.engine.document().working.occurrence.unwrap();
+    let layer_a_id = crate::occurrence_token(layer_a);
+    layer(&mut s, LayerAction::New { group: false, clipped: false });
+    let layer_b = s.engine.document().working.occurrence.unwrap();
+    let layer_b_id = crate::occurrence_token(layer_b);
+    let target_b = s.engine.document().working.target.unwrap();
+    layer(&mut s, LayerAction::Select { id: layer_a_id, mask: false });
+    settle(&mut s);
+    let target_a = s.engine.document().working.target.unwrap();
+    let before_a = s.engine.document().target_raster(target_a).unwrap().identity();
+    let before_b = s.engine.document().target_raster(target_b).unwrap().identity();
+
+    s.renderer_mut().painting_unready = true;
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    assert_eq!(s.deferred_contact(), Some(true));
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::Select { id: layer_b_id, mask: false },
+    })
+    .unwrap();
+    assert_eq!(notice_text(&s), None);
+    s.pen(event(&s, 2, PenPhase::Move, 0.5));
+    s.pen(event(&s, 3, PenPhase::Up, 0.5));
+
+    s.renderer_mut().painting_unready = false;
+    land(&mut s);
+    assert_eq!(s.engine.document().working.occurrence, Some(layer_b));
+    assert_ne!(s.engine.document().target_raster(target_a).unwrap().identity(), before_a);
+    assert_eq!(s.engine.document().target_raster(target_b).unwrap().identity(), before_b);
+    assert!(s.deferred_edits.is_empty());
+}
+
+#[test]
+fn provisional_history_hides_stale_redo_while_pending_stamp_will_clear_it() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.frame(1, 1).unwrap();
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Up, 0.5));
+    settle(&mut s);
+    assert_eq!(s.engine.undo_len(), 1);
+
+    invoke(&mut s, CommandId::Undo);
+    settle(&mut s);
+    assert_eq!(s.engine.undo_len(), 0);
+    assert_eq!(s.engine.redo_len(), 1);
+    assert!(s.command(CommandId::Redo).enabled);
+
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 3, PenPhase::Down, 0.5));
+    s.pen(event(&s, 4, PenPhase::Up, 0.5));
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(s.engine.raster_edit_pending());
+    assert!(s.command(CommandId::Undo).enabled);
+    assert!(!s.command(CommandId::Redo).enabled);
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert!(!s.engine.raster_edit_pending());
+    assert_eq!(s.engine.undo_len(), 1);
+    assert_eq!(s.engine.redo_len(), 0);
+    assert!(s.command(CommandId::Undo).enabled);
+    assert!(!s.command(CommandId::Redo).enabled);
+}
+
+#[test]
+fn provisional_display_predicts_pure_undo_redo_and_hides_pending_on_mixed_queue() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.frame(1, 1).unwrap();
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Up, 0.5));
+    s.frame(20_000_000, 20_000_000).unwrap();
+    assert!(s.engine.raster_edit_pending());
+    let s1_id = s.engine.stamp_display_chain().1;
+    assert!(s1_id.is_some());
+    assert!(s.renderer_mut().stamp_display.is_empty());
+
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.renderer_mut().stamp_display.hidden, s1_id);
+    assert!(!s.command(CommandId::Undo).enabled);
+    assert!(s.command(CommandId::Redo).enabled);
+
+    s.dispatch_user_action(UiAction::Layer {
+        action: LayerAction::SelectAllLayers { selected: true },
+    })
+    .unwrap();
+    assert_eq!(s.renderer_mut().stamp_display.hidden, s1_id);
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert!(!s.engine.raster_edit_pending());
+    assert_eq!(s.engine.undo_len(), 0);
+    assert_eq!(s.engine.redo_len(), 1);
+    assert!(s.renderer_mut().stamp_display.is_empty());
+
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 3, PenPhase::Down, 0.5));
+    s.pen(event(&s, 4, PenPhase::Up, 0.5));
+    s.frame(40_000_000, 40_000_000).unwrap();
+    assert!(s.engine.raster_edit_pending());
+    let s2_id = s.engine.stamp_display_chain().1;
+    assert!(s2_id.is_some());
+    invoke(&mut s, CommandId::DiscardPaintEdits);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.renderer_mut().stamp_display.hidden, s2_id);
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert!(s.renderer_mut().stamp_display.is_empty());
+
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 5, PenPhase::Down, 0.5));
+    s.pen(event(&s, 6, PenPhase::Up, 0.5));
+    s.frame(60_000_000, 60_000_000).unwrap();
+    assert!(s.engine.raster_edit_pending());
+    let s3_id = s.engine.stamp_display_chain().1;
+    assert!(s3_id.is_some());
+    s.pen(event(&s, 7, PenPhase::Down, 0.5));
+    s.pen(event(&s, 8, PenPhase::Up, 0.5));
+    invoke(&mut s, CommandId::Undo);
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.renderer_mut().stamp_display.hidden, s3_id);
+
+    s.renderer_mut().hold_captures = false;
+    settle(&mut s);
+    assert!(!s.engine.raster_edit_pending());
+    assert!(s.deferred_edits.is_empty());
+    assert!(s.renderer_mut().stamp_display.is_empty());
+}

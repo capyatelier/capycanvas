@@ -14,6 +14,11 @@ pub(super) struct Contact {
     composed:crate::raster::contents::Versions,
     predicted:BTreeSet<[u32;2]>,
     previewed:BTreeSet<[u32;2]>,
+    stamp_stroke:Option<layer_core::StrokeId>,
+    stamp_committed:IdMap<[u32;2],u64>,
+    stamp_preview:BTreeSet<[u32;2]>,
+    stamp_signature:Option<crate::stamp::StampOverlaySignature>,
+    stamp_next:Option<(IdMap<[u32;2],u64>,BTreeSet<[u32;2]>,Option<crate::stamp::StampOverlaySignature>)>,
     ahead:BTreeSet<[u32;2]>,
     next:Option<(crate::raster::contents::Versions,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>)>,
     footprints:Vec<(PixelRect,Vec<usize>)>,
@@ -27,6 +32,7 @@ pub(super) struct Contact {
     pub(super) pages:IdMap<pages::Key,pages::Held>,
     level:Option<u32>,
     stale:BTreeMap<[u32;2],PixelRect>,
+    stamp_stale_slots:BTreeMap<[u32;2],u16>,
     written:IdMap<[u32;2],(pages::Key,PixelRect,submission::Submission)>,
     submissions:Vec<submission::Submission>,
     stamps:Arc<PreviewStamps>,
@@ -41,7 +47,7 @@ pub(super) struct Contact {
     refill:BTreeSet<[u32;2]>,
 }
 #[derive(Clone)]
-pub(super) struct Witness {contact:u64,reads:Arc<[PixelRect]>,versions:crate::raster::contents::Versions,predicted:bool,tip:Option<PixelRect>}
+pub(super) struct Witness {contact:u64,reads:Arc<[PixelRect]>,versions:crate::raster::contents::Versions,stamp:IdMap<[u32;2],u64>,predicted:bool,tip:Option<PixelRect>}
 
 type Description=(crate::resident::Input,PixelRect);
 enum Stroked {Tile(Vec<Description>),Level(PixelRect)}
@@ -61,7 +67,7 @@ impl Patch {
     fn of(contact:&Contact,tiled:bool,frame:SourceFrame)->Option<Self> {
         if !tiled || contact.guard.watercolor.is_some() || !contact.drawn_directly {return None;}
         match contact.level {
-            None=>(contact.plan.level==0).then_some(Self::Tile),
+            None=>(contact.plan.level==0 && contact.stamp_stroke.is_none()).then_some(Self::Tile),
             Some(level)=>(level==contact.plan.level && frame.origin()==[0;2]).then_some(Self::Level),
         }
     }
@@ -161,9 +167,27 @@ fn request_ahead(r:&mut WgpuRasterizer,scene:SceneView<'_>,frame:&Arc<SignatureF
     });
     if let Ok(stored)=declared {drop(stored.request(r,Class::Prefetch));}
 }
-fn local_reach(packet:FramePacket<'_>,target:SourceTarget,phase:[u32;2])->Vec<PixelRect> {
-    let extent=packet.scene.target_extent(target);
-    packet.dab_batches.iter().map(|batch|crate::pixel_rect::pixel_rect(batch.damage,extent)).filter(|reach|!reach.is_empty()).map(|reach|reach.translated(phase)).collect()
+fn local_reach(r: &WgpuRasterizer, packet: FramePacket<'_>, target: SourceTarget, phase: [u32; 2]) -> Vec<PixelRect> {
+    let extent = packet.scene.target_extent(target);
+    let mut out = Vec::new();
+    let mut stamp_added = false;
+    for batch in packet.dab_batches {
+        if batch.target != target {
+            continue;
+        }
+        if batch.style.is_stamp() {
+            if !stamp_added {
+                stamp_added = true;
+                out.extend(r.stamp_frame_damage_regions(target).map(|rect| rect.translated(phase)));
+            }
+            continue;
+        }
+        let reach = crate::pixel_rect::pixel_rect(batch.damage, extent);
+        if !reach.is_empty() {
+            out.push(reach.translated(phase));
+        }
+    }
+    out
 }
 fn painted(packet:FramePacket<'_>,extent:[u32;2],kinds:&[DabBatchKind])->PixelRect {
     packet.dab_batches.iter().filter(|batch|kinds.contains(&batch.kind)).map(|batch|DocRect::from(crate::batch_pixel_rect(batch,packet.scene.target_extent(batch.target)))
@@ -171,7 +195,9 @@ fn painted(packet:FramePacket<'_>,extent:[u32;2],kinds:&[DabBatchKind])->PixelRe
 }
 fn pointwise_reach(packet:FramePacket<'_>,plan:display_mips::Plan,frame:&SignatureFrame,target:SourceTarget,drawn_directly:bool,kinds:&[DabBatchKind])->Option<PixelRect> {
     (plan.level==0 && drawn_directly && !frame.watercolor(target) && frame.preview_for(target).is_none_or(|preview|preview.level()==0)
-        && packet.dab_batches.iter().all(|batch|crate::pointwise(&batch.style) && !crate::revisits_stroke(&batch.style))).then(||painted(packet,plan.extent,kinds))
+        && packet.dab_batches.iter().all(|batch|crate::pointwise(&batch.style) && !crate::revisits_stroke(&batch.style)
+            && (!batch.style.is_stamp() || (batch.style.rendering.wet_edge <= 0.0 && batch.style.rendering.burnt_edge <= 0.0))))
+        .then(||painted(packet,plan.extent,kinds))
 }
 fn draws_directly(root:&graph::Node,target:SourceTarget)->bool {let mut tainted=crate::IdSet::default();reads(root,target,&mut tainted);drawn_directly(root,&tainted)}
 fn stroke(packet:FramePacket<'_>)->Option<(layer_core::StrokeId,SourceTarget)> {
@@ -194,7 +220,9 @@ impl Contact {
         use layer_core::raster::RasterPlane::{Color,WatercolorWetness};
         let witness=witness.filter(|witness|witness.contact==self.id).ok_or(None)?;
         let planes:&[layer_core::raster::RasterPlane]=if self.frame.watercolor(self.target) {&[Color,WatercolorWetness]}else {&[Color]};
-        let unchanged=witness.reads.iter().all(|read|planes.iter().all(|plane|witness.versions.region(*plane,*read).matches(&self.composed.region(*plane,*read))==Some(true)));
+        let rasters_unchanged=witness.reads.iter().all(|read|planes.iter().all(|plane|witness.versions.region(*plane,*read).matches(&self.composed.region(*plane,*read))==Some(true)));
+        let stamp_unchanged=self.stamp_stroke.is_none() || witness.reads.iter().all(|read|page_coordinates(*read).all(|tile|witness.stamp.get(&tile)==self.stamp_committed.get(&tile)));
+        let unchanged=rasters_unchanged && stamp_unchanged;
         if unchanged && !witness.predicted {Ok(())}else {Err(witness.tip.filter(|_|unchanged))}
     }
 }
@@ -203,7 +231,7 @@ impl Cache {
     fn tiled(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,root:&graph::Node)->bool {
         use_tiles(r,self.plan,packet,Some(scene)) && !(self.plan.level>0 && root.fused_transform(r))
     }
-    pub(super) fn contact_id(&self)->Option<u64> {self.gesture.as_ref().map(|contact|contact.id)}
+    pub(crate) fn contact_id(&self)->Option<u64> {self.gesture.as_ref().map(|contact|contact.id)}
     #[cfg(test)]
     pub(super) fn contact_reader_edges(&self,region:PixelRect)->usize {
         let reached=self.reached_cells(region.into());
@@ -216,20 +244,24 @@ impl Cache {
     #[cfg(test)]
     pub(super) fn contact_proves(&self,witness:Option<&Witness>)->bool {self.gesture.as_ref().is_some_and(|contact|contact.proves(witness).is_ok())}
     pub(super) fn holds_advanced_frame(&self)->bool {self.gesture.as_ref().is_some_and(|contact|contact.exit.get().is_none() && contact.diverged)}
-    pub(super) fn stroke_scope(&self,packet:FramePacket<'_>,touched:&[PixelRect],from:Option<[f32;2]>)->Vec<PixelRect> {
+    pub(super) fn stroke_scope(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,touched:&[PixelRect],from:Option<[f32;2]>)->Vec<PixelRect> {
         let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);let span=PAGE_SIZE<<level;
         let near=|reach:DocRect|reach.expand(span).in_frame(extent).intersect(bounds);
         let back=|reach:DocRect|{
             let centre=[0,1].map(|axis|(reach.min[axis] as f32+reach.max[axis] as f32)*0.5);
             swept(reach,from.map_or([0.;2],|[x,y]|[x-centre[0],y-centre[1]]),span)
         };
-        let coordinates:BTreeSet<[u32;2]>=dab_reach(packet).flat_map(back).map(near).chain(touched.iter().map(|cell|cell.intersect(bounds)))
+        let coordinates:BTreeSet<[u32;2]>=dab_reach(r,packet).into_iter().flat_map(back).map(near).chain(touched.iter().map(|cell|cell.intersect(bounds)))
             .flat_map(|reach|pages::coordinates(reach,level)).collect();
         coordinates.into_iter().map(|coordinate|pages::bounds(coordinate,level,extent)).collect()
     }
-    fn stroke_lead(&self,scene:&Scene,view:SceneView<'_>,target:SourceTarget,wet:bool,scope:&[PixelRect],from:Option<[f32;2]>)->BTreeSet<[u32;2]> {
+    fn stroke_lead(&self,scene:&Scene,view:SceneView<'_>,target:SourceTarget,wet:bool,stamp:bool,scope:&[PixelRect],from:Option<[f32;2]>)->BTreeSet<[u32;2]> {
         let Some(source)=scene.scale_sources.entries.get(&target) else {return BTreeSet::new();};
-        let heading=self.pointer.zip(from).map_or([0.;2],|(now,from)|[now[0]-from[0],now[1]-from[1]]);
+        let mut heading=self.pointer.zip(from).map_or([0.;2],|(now,from)|[now[0]-from[0],now[1]-from[1]]);
+        if stamp && !wet {
+            let speed=heading[0].hypot(heading[1]);
+            if speed>0. {let scale=(speed+PAGE_SIZE as f32)/speed;heading=[heading[0]*scale,heading[1]*scale];}
+        }
         let placed=source_frame(Some(&scene.scale_sources),view,target);
         let tiles=source.damage.regions.iter().flat_map(|damage|swept((*damage).into(),heading,PAGE_SIZE))
             .flat_map(|damage|native_tiles(damage,source.phase,source.extent)).flat_map(|tile|phased_tiles(tile,source.phase));
@@ -240,16 +272,16 @@ impl Cache {
         });
         lead
     }
-    pub(super) fn dab_cells(&self,packet:FramePacket<'_>)->Vec<PixelRect> {
+    pub(super) fn dab_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Vec<PixelRect> {
         if stroke(packet).is_none() {return Vec::new();}
         let (level,extent,bounds)=(self.plan.level,self.plan.extent,self.plan.bounds);
-        dab_reach(packet).flat_map(|reach|pages::coordinates(reach.in_frame(extent).intersect(bounds),level)).collect::<BTreeSet<_>>()
+        dab_reach(r,packet).into_iter().flat_map(|reach|pages::coordinates(reach.in_frame(extent).intersect(bounds),level)).collect::<BTreeSet<_>>()
             .into_iter().map(|coordinate|pages::bounds(coordinate,level,extent)).collect()
     }
-    fn stroked_cells(&self,packet:FramePacket<'_>,target:SourceTarget,scope:&[PixelRect])->Vec<PixelRect> {
-        let tiles=local_reach(packet,target,[0;2]).into_iter().flat_map(page_coordinates).map(page_rect).collect::<Vec<_>>();
+    fn stroked_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,scope:&[PixelRect])->Vec<PixelRect> {
+        let tiles=local_reach(r,packet,target,[0;2]).into_iter().flat_map(page_coordinates).map(page_rect).collect::<Vec<_>>();
         let (reads,span)=(self.cell_reads(target,scope),PAGE_SIZE<<self.plan.level);
-        let mut cells=self.dab_cells(packet);
+        let mut cells=self.dab_cells(r,packet);
         let read=scope.iter().filter(|cell|!cells.contains(cell) && reads.get(&[cell.min_x()/span,cell.min_y()/span])
             .is_some_and(|reads|reads.iter().any(|read|tiles.iter().any(|tile|!tile.intersect(*read).is_empty())))).copied().collect::<Vec<_>>();
         cells.extend(read);
@@ -265,7 +297,8 @@ impl Cache {
     pub(in crate::scene) fn holds_contact_frame(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->bool {
         let Some(contact)=self.gesture.as_ref().filter(|contact|contact.exit.get().is_none()) else {return false;};
         if self.ends_contact(packet) || !self.contact_holds(r,packet) || !contact.frame.holds_scene(packet.scene)
-            || Guard::capture(r,packet,contact.target,&contact.preview_level).as_ref()!=Some(&contact.guard) {return false;}
+            || Guard::capture(r,packet,contact.target,&contact.preview_level).as_ref()!=Some(&contact.guard)
+            || r.stamp_active_stroke(contact.target)!=contact.stamp_stroke {return false;}
         let Some(now)=r.raster_generation(contact.target) else {return false;};
         let mut base=contact.generation.lock().unwrap();
         let delta=|index:usize|now[index].checked_sub(base[index]);
@@ -281,7 +314,7 @@ impl Cache {
     pub(in crate::scene) fn exit_contact(&self) {
         let Some(contact)=self.gesture.as_ref().filter(|contact|contact.exit.get().is_none()) else {return;};
         let kept=!contact.submissions.iter().chain(contact.written.values().map(|(_,_,submission)|submission)).any(submission::Submission::discarded);
-        let frame=kept.then(||Arc::new(contact.frame.composed(contact.target,contact.composed.clone())));
+        let frame=kept.then(||Arc::new(contact.frame.composed(contact.target,contact.composed.clone(),contact.stamp_signature.clone())));
         if let Some(frame)=&frame {
             self.pages.lock().unwrap().set_expected(frame.clone());
             self.key_contact_cells(frame,&|witness|contact.proves(witness));
@@ -340,22 +373,39 @@ impl Cache {
         let Some((stroke,target))=stroke(packet).filter(|(stroke,target)|holdable(packet,*stroke,*target) && !target.is_coverage() && !packet.dab_batches.iter().any(|batch|batch.stroke_end)) else {return Ok(());};
         let Some(root)=self.graph.root.clone() else {return Ok(());};
         let tier=self.pages.lock().unwrap().tier();
-        let scope=self.stroke_scope(packet,&[],None);
+        let scope=self.stroke_scope(r,packet,&[],None);
         if scope.is_empty() || tier.used()>tier.limit() || r.transform_preview.is_some() || r.moving_layer.is_some() || refinement::objects_or_vectors(packet.scene)
             || super::cell_plan::Footprint::captures(&root,packet.scene,self.plan.level,false)
             || packet.scene.order().iter().any(|handle|packet.scene.effect(*handle).is_some_and(|effect|effect.animated())) {return Ok(());}
         let (Some(window),Some(frame))=(self.pixels.root().map(|image|image.texture.clone()),self.pages.lock().unwrap().expected().cloned()) else {return Ok(());};
         let preview_level=std::sync::OnceLock::new();
         let (Some(guard),Some(composed),Some(generation))=(Guard::capture(r,packet,target,&preview_level),frame.target_versions(target),r.raster_generation(target)) else {return Ok(());};
+        let stamp_stroke=r.stamp_active_stroke(target).filter(|&id|id==stroke);
+        if packet.dab_batches.iter().any(|batch|batch.style.is_stamp()) && stamp_stroke.is_none() {return Ok(());}
+        let stamp_committed=stamp_stroke.and_then(|_|r.stamp_committed_page_generations(target).cloned()).unwrap_or_default();
+        let stamp_preview=if stamp_stroke.is_some() {r.stamp_preview_pages(target)}else {BTreeSet::new()};
+        let stamp_signature=stamp_stroke.and_then(|_|r.stamp_committed_overlay_signature(target));
         let tiled=self.tiled(r,packet,scene,&root);
         let plan=self.plan;
-        let required=self.stroked_cells(packet,target,&scope);
-        let ahead=self.stroke_lead(scene,packet.scene,target,frame.watercolor(target),&scope,None);
+        let required=self.stroked_cells(r,packet,target,&scope);
+        let ahead=self.stroke_lead(scene,packet.scene,target,frame.watercolor(target),stamp_stroke.is_some(),&scope,None);
         let ready=scope.into_iter().filter(|cell|required.contains(cell) || !self.holes(*cell)).collect::<Vec<_>>();
         let source=source_frame(Some(&scene.scale_sources),packet.scene,target);
         let previewed=r.preview_input_tiles(target);
-        let stale=previewed.iter().flat_map(|tile|phased_tiles(*tile,source.phase)).map(|tile|(tile,page_rect(tile))).collect::<BTreeMap<_,_>>();
-        let mut reduced=members(frame.watercolor(target),local_reach(packet,target,source.phase).into_iter().flat_map(page_coordinates).chain(stale.keys().copied()));
+        let mut stale=previewed.iter().flat_map(|tile|phased_tiles(*tile,source.phase)).map(|tile|(tile,page_rect(tile))).collect::<BTreeMap<_,_>>();
+        if stamp_stroke.is_some() {
+            for region in scene.scale_sources.entries.get(&target).into_iter().flat_map(|source|&source.damage.regions) {
+                for tile in page_coordinates(*region) {
+                    let rect=stale.entry(tile).or_insert(PixelRect::EMPTY);
+                    *rect=rect.union(region.intersect(page_rect(tile)));
+                }
+            }
+            for tile in stamp_preview.iter().flat_map(|tile|phased_tiles(*tile,source.phase)) {
+                stale.entry(tile).or_insert_with(||page_rect(tile));
+            }
+        }
+        let stamp_stale_slots=stale.keys().map(|&tile|(tile,0xffffu16)).collect::<BTreeMap<_,_>>();
+        let mut reduced=members(frame.watercolor(target),local_reach(r,packet,target,source.phase).into_iter().flat_map(page_coordinates).chain(stale.keys().copied()));
         let Some(Declared {cells,inputs,pages,level,cell_reads,waits,refill})=self.declare_contact(scene,r,packet,encoder,retained,budget,&frame,&root,target,tiled,None,ready,&|cell|required.contains(&cell).then_some(Class::Authored),&reduced)? else {return Ok(());};
         reduced.extend(&refill);
         let owed=required.into_iter().filter(|region|!cells.iter().any(|(cell,..)|cell==region)).collect::<Vec<_>>();
@@ -370,10 +420,10 @@ impl Cache {
         self.hold_current(&frame);
         let tip=pointwise_reach(packet,plan,&frame,target,drawn_directly,&[DabBatchKind::Preview]);
         self.gesture=Some(Contact {id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),stroke,target,plan:self.plan,source,window,root,tiled,frame,composed,predicted,
-            previewed,next:None,
+            previewed,stamp_stroke,stamp_committed,stamp_preview,stamp_signature,stamp_next:None,next:None,
             ahead,
             footprints,tainted,guard,generation:std::sync::Mutex::new(generation),exit:std::sync::OnceLock::new(),preview_level,cells,inputs,pages,level,
-            stale,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
+            stale,stamp_stale_slots,written:IdMap::default(),submissions:Vec::new(),stamps:Arc::default(),reduced:if level.is_some() {reduced}else {BTreeSet::new()},
             baselines:BTreeMap::new(),drawn_directly,reduced_from:BTreeMap::new(),tip,cell_reads,diverged:false,owed,refill});
         Ok(())
     }
@@ -384,14 +434,14 @@ impl Cache {
         let Some(contact)=self.gesture.as_ref() else {return Ok(false);};
         let (root,target,tiled,level)=(contact.root.clone(),contact.target,contact.tiled,contact.level);
         let Some(current)=contact.next.as_ref().map(|(current,..)|current.clone()) else {return Ok(true);};
-        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration.clone()));
+        let frame=Arc::new(contact.frame.advanced(target,current,r.preview_declaration.clone(),r.stamp_overlay_signature(target)));
         let known=contact.cells.iter().map(|(cell,..)|*cell).collect::<Vec<_>>();
         let mut owed=contact.owed.clone();
-        for cell in reached {if !owed.contains(cell) {owed.push(*cell);}}
-        let tiles=contact.reduced_tiles(local_reach(packet,target,contact.source.phase).into_iter().flat_map(page_coordinates))
+        for cell in reached.iter().copied().chain(self.dab_cells(r,packet)) {if !known.contains(&cell) && !owed.contains(&cell) {owed.push(cell);}}
+        let tiles=contact.reduced_tiles(local_reach(r,packet,target,contact.source.phase).into_iter().flat_map(page_coordinates))
             .into_iter().filter(|tile|!contact.reduced.contains(tile)).collect::<BTreeSet<_>>();
-        let scope=self.stroke_scope(packet,reached,from);
-        let mut ahead=self.stroke_lead(scene,packet.scene,target,frame.watercolor(target),&scope,from);
+        let scope=self.stroke_scope(r,packet,reached,from);
+        let mut ahead=self.stroke_lead(scene,packet.scene,target,frame.watercolor(target),contact.stamp_stroke.is_some(),&scope,from);
         ahead.extend(&tiles);
         ahead.retain(|tile|!contact.ahead.contains(tile));
         request_ahead(r,packet.scene,&frame,encoder,target,contact.source.phase,ahead.iter().copied());
@@ -410,6 +460,12 @@ impl Cache {
             reads.iter().map(move|read|(*read,reached.clone()))
         }).collect::<Vec<_>>();
         let contact=self.gesture.as_mut().expect("live contact");
+        let newly_stale:Vec<usize>=if contact.stamp_stroke.is_some() {
+            contact.next.as_ref().map_or_else(Vec::new,|(_,changed,..)| {
+                readers.iter().filter(|(local,_)|changed.iter().any(|tile|!page_rect(*tile).intersect(*local).is_empty()))
+                    .flat_map(|(_,indices)|indices.iter().copied()).collect()
+            })
+        }else {Vec::new()};
         contact.cells.extend(cells);contact.cell_reads.extend(cell_reads);contact.footprints.extend(readers);
         if level.is_some() {contact.level=level;contact.reduced.extend(tiles);}
         contact.reduced.extend(&refill);contact.refill.extend(refill);
@@ -417,6 +473,7 @@ impl Cache {
         for (key,page) in held {contact.pages.entry(key).or_insert(page);}
         owed.retain(|cell|!contact.cells.iter().any(|(declared,..)|declared==cell));
         contact.owed=owed;
+        if !newly_stale.is_empty() {self.invalidate_cells(newly_stale,None);}
         Ok(true)
     }
     fn await_cells(&self,scene:&Scene,r:&WgpuRasterizer,waits:Vec<(PixelRect,Option<crate::residency::Blocked>)>,owed:&dyn Fn(PixelRect)->bool) {
@@ -425,8 +482,8 @@ impl Cache {
             match refusal {Some(refusal)=>self.refuse(cell,&refusal,crate::frame_demand::Allowance::Fresh),None=>self.block(cell,waiting_on(scene,r,declarations,&GpuRasterError::NotReady))}
         }
     }
-    pub(super) fn lane_cells(&self,packet:FramePacket<'_>)->Vec<PixelRect> {
-        self.dab_cells(packet).into_iter().filter(|cell|self.pivot_missing(*cell)).collect()
+    pub(super) fn lane_cells(&self,r:&WgpuRasterizer,packet:FramePacket<'_>)->Vec<PixelRect> {
+        self.dab_cells(r,packet).into_iter().filter(|cell|self.pivot_missing(*cell)).collect()
     }
     #[expect(clippy::too_many_arguments,reason="A contact declares its cells with the frame's scene, encoding and budget, around the pages it already holds")]
     fn declare_contact(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,retained:u64,budget:&mut WorkBudget,
@@ -552,7 +609,7 @@ impl Cache {
         let placements=scene.source_placements(packet,scene::Output::Display)?;
         scene.declare(r,placements,crate::scene::sources::Declaration::scene(frame.clone(),Some(encoder.submission())),|scene,r,accepted| {
             let output=scene.reserve(r)?;let output=scene.pool[output].view.clone();
-            for (plan,tile) in &pages {scene.reduce_color_pages(r,packet,handle,*plan,&output,&[*tile],None,[0;2],&BTreeMap::new(),accepted)?;}
+            for (plan,tile) in &pages {scene.reduce_color_pages(r,packet,handle,*plan,&output,&[*tile],None,[0;2],&BTreeMap::new(),None,accepted)?;}
             if wet {accepted.declare_watercolor_stencils(r,packet.scene,target)?;}
             Ok(())
         })
@@ -563,6 +620,7 @@ impl Cache {
         if contact.exit.get().is_some() || !self.contact_holds(r,packet) || self.graph.root.as_ref()!=self.gesture.as_ref().map(|contact|&contact.root) {return None;}
         let contact=self.gesture.as_mut()?;
         let target=contact.target;let wet=contact.frame.watercolor(target);
+        if r.stamp.has_hidden_display() || r.stamp_active_stroke(target)!=contact.stamp_stroke {return None;}
         let current=r.current_raster_versions(target).ok()?;
         let mut changed=BTreeSet::new();
         if !contact.composed.changes(&current,|coordinate|{changed.insert(coordinate);}) {return None;}
@@ -574,24 +632,66 @@ impl Cache {
         let persistent=changed.clone();
         let kept=|tile:&[u32;2]|contact.predicted.contains(tile) && predicted.contains(tile) && r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(target,*tile));
         changed.extend(contact.predicted.iter().chain(&predicted).filter(|tile|!kept(tile)).copied());
-        contact.diverged|=!changed.is_empty();
         let previewed=r.preview_input_tiles(target);
+        let refreshed:BTreeSet<_>=changed.iter().chain(&contact.predicted).chain(&predicted).chain(&contact.previewed).chain(&previewed).copied().collect();
+        let mut stamp_preview_dirty=BTreeSet::new();
+        let mut stamp_committed_dirty=BTreeSet::new();
+        let stamp_next=if contact.stamp_stroke.is_some() {
+            let now_committed=r.stamp_committed_page_generations(target).cloned().unwrap_or_default();
+            let now_preview=r.stamp_preview_pages(target);
+            for (&tile,&page_gen) in &now_committed {
+                if contact.stamp_committed.get(&tile)!=Some(&page_gen) {stamp_committed_dirty.insert(tile);}
+            }
+            for &tile in contact.stamp_committed.keys() {
+                if !now_committed.contains_key(&tile) {stamp_committed_dirty.insert(tile);}
+            }
+            stamp_preview_dirty.extend(contact.stamp_preview.iter().chain(&now_preview).copied());
+            changed.extend(stamp_committed_dirty.iter().copied());
+            changed.extend(stamp_preview_dirty.iter().copied());
+            let sig=r.stamp_committed_overlay_signature(target);
+            Some((now_committed,now_preview,sig))
+        }else {None};
+        contact.diverged|=!changed.is_empty();
         let stale=contact.footprints.iter().filter(|(local,_)|changed.iter().any(|tile|!page_rect(*tile).intersect(*local).is_empty()))
             .flat_map(|(_,cells)|cells.iter().copied()).collect::<Vec<_>>();
         let (level,extent)=(contact.plan.level,contact.plan.extent);
         let all=pages::coordinates(contact.plan.bounds,level).collect::<Vec<_>>();
         let reached=stale.iter().map(|index|pages::bounds(all[*index],level,extent)).collect();
-        let refreshed:BTreeSet<_>=changed.iter().chain(&contact.predicted).chain(&predicted).chain(&contact.previewed).chain(&previewed).copied().collect();
         let planes:&[layer_core::raster::RasterPlane]=if wet {&[layer_core::raster::RasterPlane::Color,layer_core::raster::RasterPlane::WatercolorWetness]}else {&[layer_core::raster::RasterPlane::Color]};
-        if !contact.inputs.refresh_contact(r,packet.scene,target,planes,refreshed,&persistent,encoder) {return None;}
+        if !refreshed.is_empty() && !contact.inputs.refresh_contact(r,packet.scene,target,planes,refreshed,&persistent,encoder) {return None;}
+        let non_stamp:BTreeSet<[u32;2]>=persistent.iter().chain(&contact.predicted).chain(&predicted).copied().collect();
+        let slot_mask_for=|tile:[u32;2]|->u16 {
+            if contact.source.phase==[0;2] && contact.stamp_stroke.is_some() && !non_stamp.contains(&tile) {
+                r.stamp_frame_slot_mask(target,tile).filter(|&m|m!=0).unwrap_or(0xffff)
+            } else {
+                0xffff
+            }
+        };
         for region in scene.scale_sources.entries.get(&target).into_iter().flat_map(|source|&source.damage.regions) {for tile in page_coordinates(*region) {
             let rect=contact.stale.entry(tile).or_insert(PixelRect::EMPTY);*rect=rect.union(region.intersect(page_rect(tile)));
+            *contact.stamp_stale_slots.entry(tile).or_insert(0)|=slot_mask_for(tile);
         }}
         if contact.source.phase!=[0;2] {
             let tipped=contact.phased(&contact.previewed).chain(contact.phased(&previewed)).map(|tile|(tile,page_rect(tile))).collect::<Vec<_>>();
+            for &(tile,_) in &tipped {contact.stamp_stale_slots.insert(tile,0xffff);}
             contact.stale.extend(tipped);
         }
+        if !stamp_preview_dirty.is_empty() {
+            let tipped:Vec<_>=contact.phased(&stamp_preview_dirty).collect();
+            for tile in tipped {
+                contact.stale.entry(tile).or_insert_with(||page_rect(tile));
+                *contact.stamp_stale_slots.entry(tile).or_insert(0)|=slot_mask_for(tile);
+            }
+        }
+        if !stamp_committed_dirty.is_empty() {
+            let dirty_tiles:Vec<_>=contact.phased(&stamp_committed_dirty).collect();
+            for tile in dirty_tiles {
+                contact.stale.entry(tile).or_insert_with(||page_rect(tile));
+                *contact.stamp_stale_slots.entry(tile).or_insert(0)|=slot_mask_for(tile);
+            }
+        }
         contact.next=Some((current,changed,predicted,previewed));
+        contact.stamp_next=stamp_next;
         let bound=pointwise_reach(packet,contact.plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Persistent,DabBatchKind::Preview]).zip(contact.tip).map(|(reach,tip)|reach.union(tip));
         self.invalidate_cells(stale,bound);
         Some(reached)
@@ -623,17 +723,30 @@ impl Cache {
         let mut inputs=std::mem::take(&mut contact.inputs);
         let cells=std::mem::take(&mut contact.cells);
         let stale=std::mem::take(&mut contact.stale);
+        let stamp_stale_slots=std::mem::take(&mut contact.stamp_stale_slots);
         let mut baselines=std::mem::take(&mut contact.baselines);
         let cell_reads=std::mem::take(&mut contact.cell_reads);
         let tip=pointwise_reach(packet,plan,&contact.frame,target,contact.drawn_directly,&[DabBatchKind::Preview]);
         let (versions,predicted)=contact.next.as_ref().map_or_else(||(contact.composed.clone(),contact.predicted.iter().chain(&contact.previewed).copied().collect::<Vec<_>>()),
             |(versions,_,predicted,previewed)|(versions.clone(),predicted.iter().chain(previewed).copied().collect()));
+        let (stamp_committed_now,stamp_preview_now)=contact.stamp_next.as_ref().map_or_else(
+            ||(contact.stamp_committed.clone(),contact.stamp_preview.clone()),
+            |(committed,preview,_)|(committed.clone(),preview.clone()),
+        );
         let id=contact.id;
-        let witness=|cell:[u32;2]|cell_reads.get(&cell).map(|reads|Witness {contact:id,reads:reads.clone(),versions:versions.clone(),
-            predicted:reads.iter().any(|read|predicted.iter().any(|tile|!page_rect(*tile).intersect(*read).is_empty())),tip});
+        let witness=|cell:[u32;2]|cell_reads.get(&cell).map(|reads| {
+            let mut stamp=IdMap::default();
+            for read in reads.iter() {
+                for tile in page_coordinates(*read) {
+                    if let Some(&page_gen)=stamp_committed_now.get(&tile) {stamp.insert(tile,page_gen);}
+                }
+            }
+            Witness {contact:id,reads:reads.clone(),versions:versions.clone(),stamp,
+                predicted:reads.iter().any(|read|predicted.iter().chain(stamp_preview_now.iter()).any(|tile|!page_rect(*tile).intersect(*read).is_empty())),tip}
+        });
         let reductions=contact.level.into_iter().flat_map(|level|reductions(&scene.scale_sources.entries[&target],r,target,level,&reduced))
             .filter_map(|(key,region,tile)|contact.pages.get(&key).map(|page|(key,region,tile,page.clone()))).collect::<Vec<_>>();
-        let recorded=contact.guard.watercolor.is_none() && frame.phase==[0;2] && !(r.preview_contribution && r.preview_layer_id==Some(target));
+        let recorded=contact.guard.watercolor.is_none() && frame.phase==[0;2] && !r.has_stamp_overlay(target) && !(r.preview_contribution && r.preview_layer_id==Some(target));
         let mut parts=stale.clone();
         let witnessed=reductions.iter().map(|(_,_,tile,_)| {
             let now=inputs.sole_color(target,*tile).filter(|witness|recorded && witness.live() && inputs.level(target,layer_core::raster::RasterPlane::Color,*tile)==0).map(descriptions);
@@ -644,13 +757,23 @@ impl Cache {
             (*tile,now)
         }).collect::<Vec<_>>();
         parts.extend(contact.refill.iter().map(|tile|(*tile,page_rect(*tile))));
+        let mut slot_masks=stamp_stale_slots.clone();
+        for &tile in &contact.refill {slot_masks.insert(tile,0xffff);}
         let start=scene.jobs.len();
         let result=(|| {
             let handle=packet.scene.source_owner(target).ok_or(GpuRasterError::NotReady)?;
             let mut reads=Unit::default();
-            for (_,_,tile,page) in &reductions {
-                let rewritten=frame.document(scene.reduce_color_pages(r,packet,handle,page.plan,&page.view,&[*tile],None,[0;2],&parts,&mut inputs)?).in_frame(plan.extent);
-                reads.reads.push(page.clone());
+            let mut grouped: Vec<(&pages::Key, &pages::Held, Vec<[u32; 2]>)> = Vec::new();
+            for (key, _, tile, page) in &reductions {
+                if let Some((_, _, tiles)) = grouped.iter_mut().find(|(k, ..)| *k == key) {
+                    tiles.push(*tile);
+                } else {
+                    grouped.push((key, page, vec![*tile]));
+                }
+            }
+            for (_, page, tiles) in &grouped {
+                let rewritten=frame.document(scene.reduce_color_pages(r,packet,handle,page.plan,&page.view,tiles,None,[0;2],&parts,Some(&slot_masks),&mut inputs)?).in_frame(plan.extent);
+                reads.reads.push((*page).clone());
                 for cell in pages::coordinates(rewritten,plan.level) {
                     if let Some(Baseline {stroked:Stroked::Level(area),..})=baselines.get_mut(&cell) {*area=area.union(rewritten);}
                 }
@@ -699,18 +822,19 @@ impl Cache {
             Ok((composed,blocked,fresh))
         })();
         let contact=self.gesture.as_mut().expect("live contact");
-        contact.inputs=inputs;contact.cells=cells;contact.stale=stale;contact.baselines=baselines;contact.cell_reads=cell_reads;
+        contact.inputs=inputs;contact.cells=cells;contact.stale=stale;contact.stamp_stale_slots=stamp_stale_slots;contact.baselines=baselines;contact.cell_reads=cell_reads;
         let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start);return Err(error);}};
         let submission=encoder.submission();
         contact.baselines.extend(fresh.into_iter().map(|(cell,stroked,reads)|(cell,Baseline {submission:submission.clone(),stroked,reads})));
         for (tile,now) in witnessed {match now {Some(now)=>{contact.reduced_from.insert(tile,now);},None=>{contact.reduced_from.remove(&tile);}}}
         if let Some((versions,_,predicted,previewed))=contact.next.take() {contact.composed=versions;contact.predicted=predicted;contact.previewed=previewed;}
+        if let Some((committed,preview,sig))=contact.stamp_next.take() {contact.stamp_committed=committed;contact.stamp_preview=preview;contact.stamp_signature=sig;}
         contact.tip=tip;
         {
-            let tipped:BTreeSet<_>=contact.phased(&contact.previewed).collect();
+            let tipped:BTreeSet<_>=if contact.stamp_stroke.is_some() {BTreeSet::new()}else {contact.phased(&contact.previewed).collect()};
             let mut store=self.pages.lock().unwrap();
             for (key,region,tile,_) in reductions {
-                if !tipped.contains(&tile) {contact.stale.remove(&tile);}
+                if !tipped.contains(&tile) {contact.stale.remove(&tile);contact.stamp_stale_slots.remove(&tile);}
                 contact.refill.remove(&tile);store.forget(&key,region);contact.written.insert(tile,(key,region,submission.clone()));
             }
         }
@@ -720,9 +844,9 @@ impl Cache {
     pub(super) fn end_contact(&mut self,encoder:&mut submission::CommandEncoder) {
         let Some(contact)=self.gesture.take() else {return;};
         if let Some(Some(frame))=contact.exit.get() && !contact.written.values().any(|(_,_,submission)|submission.discarded()) {
-            let tipped:BTreeSet<_>=contact.phased(&contact.predicted).collect();
+            let tipped:BTreeSet<_>=contact.phased(&contact.predicted).chain(contact.phased(&contact.stamp_preview)).collect();
             let mut store=self.pages.lock().unwrap();
-            for (_,(key,region,_)) in contact.written.iter().filter(|(tile,_)|!tipped.contains(*tile)) {store.materialize_source(key,*region,key.level,frame);}
+            for (_,(key,region,submission)) in contact.written.iter().filter(|(tile,_)|!tipped.contains(*tile)) {store.materialize_source(key,*region,key.level,frame,submission);}
         }
         if !matches!(contact.exit.get(),Some(Some(_))) {self.requeue_keyless_cells();}
         let Contact {inputs,pages,..}=contact;

@@ -513,6 +513,7 @@ pub(crate) fn packet(scene: SceneView<'_>, extent: [u32; 2]) -> FramePacket<'_> 
     FramePacket {
         commit_rasters: true,
         restore_rasters: &[],
+        stamp_publication: None,
         time_seconds: 0.,
         view: view(extent),
         document_extent: extent,

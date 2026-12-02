@@ -111,6 +111,7 @@ command-rotate-right = Ansicht 90° nach rechts drehen
 command-flip-horizontal = Ansicht horizontal spiegeln
 command-flip-vertical = Ansicht vertikal spiegeln
 command-settings = Einstellungen
+command-edit-brush = Pinsel bearbeiten…
 command-toggle-theme = Dunkler Modus
 command-add-layer = Neue Ebene
 command-delete-layer = Ebene löschen

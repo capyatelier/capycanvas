@@ -248,7 +248,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn refresh_flowing_wet(&mut self, interval: std::time::Duration) -> Result<(), DocumentError> {
-        if self.wet.held || self.wet_refresh_pending() || self.wet.changed_at.is_some_and(|at| at.elapsed() < interval) { return Ok(()); }
+        if self.wet.held || self.wet_refresh_pending() || self.stamp_journal.has_unpublished() || self.wet.changed_at.is_some_and(|at| at.elapsed() < interval) { return Ok(()); }
         let targets: Vec<_> = self.wet.reported.iter().copied().filter(|target| !self.wet.ended.contains(target) && self.wet_ready(*target)).map(|target| (target, false)).collect();
         self.issue_wet_refresh(targets, Vec::new())
     }
@@ -497,7 +497,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn advance_wet(&mut self) -> Result<(), DocumentError> {
-        if self.wet.refresh.is_some() { return Ok(()); }
+        if self.wet.refresh.is_some() || self.stamp_journal.has_unpublished() { return Ok(()); }
         let wet = self.wet.targets();
         self.wet.handoffs.retain(|target| wet.contains(target));
         let mut ready = Vec::new();

@@ -335,7 +335,7 @@ fn watercolor_input_queued_before_a_capture_is_part_of_it() {
 #[test]
 fn a_later_dry_stroke_on_another_layer_stays_out_of_a_capture() {
     let (mut input, mut engine) = engine("Later Dry stroke", 64, 64);
-    let dry = engine.brush().clone();
+    let dry = default_brush(DefaultBrushPreset::GPen);
     engine.set_brush(default_brush(DefaultBrushPreset::WatercolorWash)).unwrap();
     engine.render_frame().unwrap();
     let wet = engine.document().working.target.unwrap();
@@ -411,7 +411,7 @@ fn a_cancelled_capture_leaves_no_record() {
 #[test]
 fn a_capture_during_a_wet_stroke_holds_the_whole_stroke_and_its_checkpoint() {
     let (mut input, mut engine) = engine("Save during a wet stroke", 64, 64);
-    let dry = engine.brush().clone();
+    let dry = default_brush(DefaultBrushPreset::GPen);
     let (other_occurrence, other, edits) = paint_insert(engine.document(), empty_paint(engine.document()), "Dry", 1);
     engine.apply_edit(Edit::Batch(edits)).unwrap();
     engine.set_brush(default_brush(DefaultBrushPreset::WatercolorWash)).unwrap();

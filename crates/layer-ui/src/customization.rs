@@ -1175,17 +1175,12 @@ impl DockLayout {
         Ok(())
     }
     pub(crate) fn unused_toolbar_name(&self, stem: &str) -> String {
-        if self.validate_toolbar_name(stem).is_ok() {
-            return stem.into();
-        }
-        for suffix in 2u32.. {
-            let name = format!("{} {suffix}", stem.chars().take(52).collect::<String>());
-            if self.validate_toolbar_name(&name).is_ok() {
-                return name;
-            }
-        }
-        unreachable!("finite registry cannot exhaust names")
+        unused_name(stem, |suffix| format!("{} {suffix}", stem.chars().take(52).collect::<String>()), |name| self.validate_toolbar_name(name).is_ok())
     }
+}
+
+pub(crate) fn unused_name(stem: &str, numbered: impl Fn(u32) -> String, free: impl Fn(&str) -> bool) -> String {
+    std::iter::once(stem.to_owned()).chain((2u32..).map(numbered)).find(|name| free(name)).expect("numbered names are unbounded")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1381,6 +1376,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::FitCanvas => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FIT_CANVAS).to_string(),
                 CommandId::ActualPixels => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ACTUAL_PIXELS).to_string(),
                 CommandId::Settings => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SETTINGS).to_string(),
+                CommandId::EditBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EDIT_BRUSH).to_string(),
                 CommandId::ToggleTheme => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TOGGLE_THEME).to_string(),
                 CommandId::AddLayer => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ADD_LAYER).to_string(),
                 CommandId::NewVectorLayer => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_NEW_VECTOR_LAYER).to_string(),

@@ -448,13 +448,15 @@ impl Scene {
             && packet.dab_batches.is_empty()
             && r.transform_damage.is_empty()
             && self.images.preview_layer.is_none()
-            && r.preview_layer_id.is_none();
+            && r.preview_layer_id.is_none()
+            && !r.stamp.has_any_overlay();
         let sparse = self.image_damage.clone().unwrap_or_else(||dirty.into()).intersect(bounds);
         let mut changes: std::collections::HashMap<_,scale::Damage> = order.iter().copied().map(|h|{
             let target=scene.source_target(h);let mask=scene.mask(h).map(|(m,_)|SourceTarget::Coverage(m.source));
             let changed_target=|t:SourceTarget|Some(t)==target||Some(t)==mask;
             let damage = if reset||changed.contains(&h){bounds.into()}else if painting&&(unidentified_paint
                 ||self.images.preview_layer.is_some_and(changed_target)||r.preview_layer_id.is_some_and(changed_target)
+                ||r.stamp.overlay_targets().any(changed_target)
                 ||r.transform_damage.iter().any(|(t,_)|changed_target(*t))||packet.dab_batches.iter().any(|b|changed_target(b.target))) {
                 sparse.clone()
             }else{scale::Damage::default()};
@@ -637,6 +639,7 @@ impl Scene {
                     } else if unidentified_paint
                         || self.images.preview_layer == Some(SourceTarget::Coverage(mask.source))
                         || r.preview_layer_id == Some(SourceTarget::Coverage(mask.source))
+                        || r.has_stamp_overlay(SourceTarget::Coverage(mask.source))
                         || r.transform_damage.iter().any(|(id, _)| *id == SourceTarget::Coverage(mask.source))
                         || packet.dab_batches.iter().any(|b| b.target == SourceTarget::Coverage(mask.source))
                     {

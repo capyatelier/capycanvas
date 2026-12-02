@@ -21,7 +21,7 @@ fn stored_source_smudge_stroke_promotes_neighbors_once_for_the_slot_lifetime() {
         let sample_misses = r.device.source_samples.stats().misses;
         let mut style = crate::tests::test_style(BrushExecution::Smudge);
         style.blender = layer_core::BrushBlender { reach: 0., rate: 1., ..Default::default() };
-        let pass_plan = BrushPassPlan::for_device(&style, &r.device);
+        let pass_plan = BrushPassPlan::for_style(&style);
         let mut promoted_views = Vec::new();
         for step in 0..4 {
             let center = [384. + step as f32 * 8., 128.];
@@ -33,7 +33,7 @@ fn stored_source_smudge_stroke_promotes_neighbors_once_for_the_slot_lifetime() {
             let mut batch = crate::test_support::dab_batch(target, style.clone(), damage);
             batch.stroke_start = step == 0;
             batch.stroke_end = step == 3;
-            assert_eq!(BrushPassPlan::for_device(&batch.style, &r.device), pass_plan);
+            assert_eq!(BrushPassPlan::for_style(&batch.style), pass_plan);
             crate::test_support::submit_published(&mut r, FramePacket {
                 dabs: &[dab], dab_batches: &[batch], composite_all: false,
                 ..crate::test_support::packet(doc.scene(), extent)

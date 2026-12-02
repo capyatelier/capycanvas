@@ -142,7 +142,7 @@ fn native_color_fields_keep_completed_pixels_during_edits() {
     }
 }
 
-fn thumbnail_freshness_center(texture: &gtk::gdk::Texture) -> [u8; 4] {
+pub(crate) fn thumbnail_freshness_center(texture: &gtk::gdk::Texture) -> [u8; 4] {
     let mut download = gtk::gdk::TextureDownloader::new(texture);
     download.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = download.download_bytes();

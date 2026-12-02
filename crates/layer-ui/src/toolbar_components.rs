@@ -244,6 +244,9 @@ impl CommandState {
 }
 
 impl UiState {
+    pub fn tool_panel_settings(&self) -> impl Iterator<Item = &ToolSetting> {
+        self.tool_settings.iter().filter(|setting| self.key_settings.as_ref().is_none_or(|ids| ids.contains(&setting.id)))
+    }
     pub fn toolbar_component(&self, control: ToolbarControl) -> Option<ToolbarComponentView> {
         control.is_component().then(|| ToolbarComponentView {
             context: self.toolbar_context(),
@@ -299,6 +302,7 @@ impl UiState {
             UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(self).is_some(),
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
                 crate::tool_settings::shown(&self.tool_settings, id).is_some()
+                    || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))
             }
             UiAction::Invoke { command }
                 if self.tool_actions.iter().any(|a| a.command == *command) =>
@@ -694,6 +698,14 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "angle" | "transform_angle" => "angle",
         "rotation_jitter" => "rotation-variation",
         "grain_depth" => "grain",
+        "grain_scale" => "size",
+        "grain_rotation" => "rotate-right",
+        "grain_brightness" => "exposure",
+        "grain_contrast" => "brightness_contrast",
+        "grain_grows" => "brush-size",
+        "grain_turns" => "rotation-variation",
+        "alpha_threshold" => "threshold",
+        "tilt_gradation" => "pen-tilt",
         "bristle_scale" => "bristle-scale",
         "paint" | "bristle_load" => "paint-load",
         "water_load" => "water",

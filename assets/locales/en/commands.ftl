@@ -111,6 +111,7 @@ command-rotate-right = Rotate view 90° right
 command-flip-horizontal = Flip view horizontally
 command-flip-vertical = Flip view vertically
 command-settings = Preferences
+command-edit-brush = Edit Brush…
 command-toggle-theme = Dark Mode
 command-add-layer = New layer
 command-delete-layer = Delete layer

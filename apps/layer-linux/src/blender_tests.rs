@@ -100,6 +100,10 @@ fn tune(d: &mut Driver, preset: P) {
         _ => &[],
     };
     for &(id, text) in edits {
+        if !state(&d.w).tool_panel_settings().any(|shown| shown.id == id) {
+            d.w.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::ShowInToolPanel { setting: id.into() } });
+            pump(150);
+        }
         let control = setting(d, id);
         super::super::histogram::scroll_to(&control);
         pump(100);

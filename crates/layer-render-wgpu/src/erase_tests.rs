@@ -44,7 +44,13 @@ fn painted(r: &mut WgpuRasterizer) -> Document {
     let mut stroke = batch(target(&layer));
     stroke.damage = Rect { min: Point::default(), max: Point { x: 600., y: 300. } };
     paint_mut(&mut layer).raster = RasterRevision::pending();
-    frame(r, layer.scene(), &[ink], &[stroke], &[]);
+    crate::test_support::submit_settled(r, FramePacket {
+        dabs: &[ink],
+        dab_batches: &[stroke],
+        restore_rasters: &[],
+        reset_layers: false,
+        ..packet(layer.scene(), EXTENT)
+    });
     paint_mut(&mut layer).raster.wait_data().unwrap();
     layer
 }

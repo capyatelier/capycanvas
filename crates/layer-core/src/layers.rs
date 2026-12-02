@@ -333,18 +333,41 @@ impl LayerBlend {
         }
     }
 }
+impl BrushBlendMode {
+    pub fn layer_blend(self) -> Option<LayerBlend> {
+        Some(match self {
+            Self::Normal => LayerBlend::Normal,
+            Self::Multiply => LayerBlend::Multiply,
+            Self::Screen => LayerBlend::Screen,
+            Self::Add => LayerBlend::Add,
+            Self::Subtract => LayerBlend::Subtract,
+            Self::Darken => LayerBlend::Darken,
+            Self::Lighten => LayerBlend::Lighten,
+            Self::Overlay => LayerBlend::Overlay,
+            Self::Behind => return None,
+            Self::SoftLight => LayerBlend::SoftLight,
+            Self::Color => LayerBlend::Color,
+            Self::ColorBurn => LayerBlend::ColorBurn,
+            Self::LinearBurn => LayerBlend::LinearBurn,
+            Self::ColorDodge => LayerBlend::ColorDodge,
+            Self::HardLight => LayerBlend::HardLight,
+            Self::VividLight => LayerBlend::VividLight,
+            Self::LinearLight => LayerBlend::LinearLight,
+            Self::PinLight => LayerBlend::PinLight,
+            Self::HardMix => LayerBlend::HardMix,
+            Self::Difference => LayerBlend::Difference,
+            Self::Exclusion => LayerBlend::Exclusion,
+            Self::Divide => LayerBlend::Divide,
+            Self::Hue => LayerBlend::Hue,
+            Self::Saturation => LayerBlend::Saturation,
+            Self::Luminosity => LayerBlend::Luminosity,
+        })
+    }
+}
+
 impl From<BrushBlendMode> for LayerBlend {
     fn from(mode: BrushBlendMode) -> Self {
-        match mode {
-            BrushBlendMode::Normal => Self::Normal,
-            BrushBlendMode::Multiply => Self::Multiply,
-            BrushBlendMode::Screen => Self::Screen,
-            BrushBlendMode::Add => Self::Add,
-            BrushBlendMode::Subtract => Self::Subtract,
-            BrushBlendMode::Darken => Self::Darken,
-            BrushBlendMode::Lighten => Self::Lighten,
-            BrushBlendMode::Overlay => Self::Overlay,
-        }
+        mode.layer_blend().unwrap_or(Self::Normal)
     }
 }
 

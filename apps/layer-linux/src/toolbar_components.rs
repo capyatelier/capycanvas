@@ -563,6 +563,11 @@ impl Field {
     }
 }
 
+pub(crate) fn stamp_image(stamp: layer_ui::BrushStamp) -> Option<(u64, f32, gtk::cairo::ImageSurface)> {
+    let (width, height) = (stamp.width as i32, stamp.height as i32);
+    let image = (!stamp.alpha.is_empty()).then(|| gtk::cairo::ImageSurface::create_for_data(stamp.alpha, gtk::cairo::Format::A8, width, height, width).ok());
+    image.flatten().map(|image| (stamp.request_id, stamp.extent, image))
+}
 /// Sensitivity, and the disabled reason or the command's tooltip.
 fn show_availability(widget: &gtk::Widget, state: &CommandState) {
     widget.set_sensitive(state.enabled);
@@ -1064,13 +1069,9 @@ impl Component {
             gpu.session.toolbar_stamp(context, preview.request.get()).ok()).flatten());
         let Some(stamp) = result else { return; };
         preview.view_scale.set(stamp.view_scale);
-        if stamp.alpha.is_empty() { return; }
-        let Ok(image) = gtk::cairo::ImageSurface::create_for_data(stamp.alpha,
-            gtk::cairo::Format::A8, stamp.width as i32, stamp.height as i32, stamp.width as i32) else {
-            return;
-        };
-        preview.request.set(Some(stamp.request_id));
-        preview.extent.set(stamp.extent);
+        let Some((request, extent, image)) = stamp_image(stamp) else { return; };
+        preview.request.set(Some(request));
+        preview.extent.set(extent);
         preview.image.replace(Some(image));
     }
     fn preview_layout(&self, preview: &BrushPreview, localization: &layer_ui::Localizer) -> Result<SliderPreviewLayout, String> {

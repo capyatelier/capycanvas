@@ -7,7 +7,7 @@ use std::{sync::Arc,time::{Duration,Instant}};
 
 const SIZE:[u32;2]=[192;2];
 fn packet(doc:&Document)->FramePacket<'_> {
-    FramePacket {commit_rasters:true,restore_rasters:&[],time_seconds:0.,
+    FramePacket {commit_rasters:true,restore_rasters:&[],stamp_publication:None,time_seconds:0.,
         view:ViewState {width_px:192,height_px:192,document_to_surface:[1.,0.,0.,1.,0.,0.]},
         document_extent:SIZE,scene:doc.scene(),selection_overlays:None,inspect_mask:None,
         dabs:&[],dab_batches:&[],reset_layers:false,composite_all:true,blend_space:BlendSpace::Perceptual}

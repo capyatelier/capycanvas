@@ -1,5 +1,5 @@
 //! Bundled real-engine swatches, shared byte-for-byte with the browser host.
-use gtk::{gdk, gio, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use layer_ui::Theme;
 use std::{cell::{Cell, RefCell}, collections::HashMap};
 
@@ -63,6 +63,14 @@ fn swatch(bytes: &'static [u8]) -> gdk::Paintable {
         swatch.upcast()
     })
 }
+pub fn mask_swatch(width: u32, height: u32, alpha: Vec<u8>, ink: gdk::RGBA) -> gdk::Paintable {
+    let swatch: Swatch = glib::Object::new();
+    swatch.imp().size.set([width as i32, height as i32]);
+    let mask = gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::A8, &glib::Bytes::from_owned(alpha), width as usize);
+    swatch.imp().texture.replace(Some(mask.upcast()));
+    swatch.imp().ink.set(Some(ink));
+    swatch.upcast()
+}
 glib::wrapper! {
     pub struct Swatch(ObjectSubclass<imp::Swatch>) @implements gdk::Paintable;
 }
@@ -92,6 +100,7 @@ mod imp {
     pub struct Swatch {
         pub(super) size: Cell<[i32; 2]>,
         pub(super) texture: RefCell<Option<gdk::Texture>>,
+        pub(super) ink: Cell<Option<gdk::RGBA>>,
         pub(super) waiting: RefCell<Vec<glib::WeakRef<gtk::Widget>>>,
     }
     #[glib::object_subclass]
@@ -106,7 +115,16 @@ mod imp {
         fn intrinsic_height(&self) -> i32 { self.size.get()[1] }
         fn flags(&self) -> gdk::PaintableFlags { gdk::PaintableFlags::STATIC_SIZE }
         fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
-            if let Some(texture) = self.texture.borrow().as_ref() { texture.snapshot(snapshot, width, height); }
+            let Some(texture) = self.texture.borrow().clone() else { return };
+            let (Some(ink), Some(snapshot)) = (self.ink.get(), snapshot.downcast_ref::<gtk::Snapshot>()) else {
+                return texture.snapshot(snapshot, width, height);
+            };
+            let bounds = graphene::Rect::new(0., 0., width as f32, height as f32);
+            snapshot.push_mask(gsk::MaskMode::Alpha);
+            snapshot.append_texture(&texture, &bounds);
+            snapshot.pop();
+            snapshot.append_color(&ink, &bounds);
+            snapshot.pop();
         }
     }
 }

@@ -292,7 +292,8 @@ mod clipboard_checks {
             s.frame(2, 2).unwrap();
             s.renderer_mut().settling = true;
             shortcut(&mut s, "z");
-            assert!(s.undo_deferred());
+            assert!(s.deferred_edits.iter().any(|edit| matches!(edit.input,
+                crate::session::deferred_edits::EditInput::Action(UiAction::Invoke { command: CommandId::Undo }))));
         }
         let context = s.state().toolbar_context();
         pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);

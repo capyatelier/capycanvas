@@ -1341,4 +1341,43 @@ mod tests {
         );
         assert_eq!(s.engine.document(), &document);
     }
+
+    #[test]
+    fn serialized_suspend_fails_unpublished_stamp_and_keeps_session_capture_unblocked() {
+        let mut s = UiSession::new(
+            Recorder::default(),
+            Document::new(
+                layer_core::PortableId::random(),
+                256,
+                256,
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            ),
+            [256, 256],
+            Platform::Gtk,
+        )
+        .unwrap();
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.diameter = 24.0;
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        s.engine.set_brush(brush).unwrap();
+        s.frame(1_000_000, 1_000_000).unwrap();
+
+        s.renderer_mut().hold_captures = true;
+        pen_at(&mut s, 1, PenPhase::Down, [40.0, 120.0]);
+        pen_at(&mut s, 2, PenPhase::Up, [120.0, 120.0]);
+        s.frame(30_000_000, 30_000_000).unwrap();
+        assert_eq!(s.engine.metrics().committed_strokes, 1);
+
+        invoke(&mut s, CommandId::Undo);
+        assert!(s.command(CommandId::Redo).enabled);
+        assert!(!s.renderer_mut().stamp_display.is_empty());
+        assert!(!s.recovery_document().busy);
+        assert!(s.capture_session().is_ok());
+
+        s.suspend_renderer().unwrap();
+        assert!(!s.engine.can_redo());
+        assert!(!s.engine.session_capture_pending());
+        assert!(s.capture_session().is_ok());
+    }
 }

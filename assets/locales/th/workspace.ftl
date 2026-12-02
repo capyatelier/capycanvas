@@ -316,6 +316,7 @@ workspace-tool-description-manage-toolbars = เลือกและลบแ�
 workspace-tool-description-fit-canvas = ปรับทั้งภาพวาดให้พอดีพื้นที่ที่มี
 workspace-tool-description-actual-pixels = แสดงหนึ่งพิกเซลภาพต่อหนึ่งพิกเซลจอ
 workspace-tool-description-settings = เปิดการตั้งค่าแอป
+workspace-tool-description-edit-brush = เปลี่ยนการตั้งค่าทั้งหมดของพู่กันที่เลือก
 workspace-tool-description-toggle-theme = สลับรูปลักษณ์สว่างและมืด
 workspace-tool-description-add-layer = สร้างเลเยอร์ระบายสีใหม่
 workspace-tool-description-delete-layer = ลบเลเยอร์ปัจจุบัน

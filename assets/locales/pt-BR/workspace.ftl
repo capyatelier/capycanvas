@@ -320,6 +320,7 @@ workspace-tool-description-manage-toolbars = Selecionar e excluir barras de ferr
 workspace-tool-description-fit-canvas = Ajustar todo o desenho ao espaço disponível
 workspace-tool-description-actual-pixels = Mostrar um pixel de imagem por pixel de tela
 workspace-tool-description-settings = Abrir preferências do aplicativo
+workspace-tool-description-edit-brush = Alterar todas as configurações do pincel selecionado
 workspace-tool-description-toggle-theme = Alternar entre aparência clara e escura
 workspace-tool-description-add-layer = Criar uma nova camada de pintura
 workspace-tool-description-delete-layer = Excluir a camada ativa

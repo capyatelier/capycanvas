@@ -312,7 +312,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
             DabMode::Paint
         },
         execution: brush.execution,
-        grain: brush.grain,
+        grain: brush.grain.clone(),
         paper: None,
         rendering: brush.rendering,
         wet_mix: brush.wet_mix,
@@ -620,7 +620,7 @@ fn reduced_color_contact_previews_match_committed_pixels() {
 #[test]
 fn reduced_color_live_strokes_constrain_pixels_before_publication() {
     for mode in [layer_core::color::LayerColorMode::Grayscale, layer_core::color::LayerColorMode::TwoTone] {
-        for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Airbrush] {
+        for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::TransparentGlaze] {
             let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
             let mut document = paint_document([256; 2], "live reduced color stroke");
             paint_mut(&mut document).color_mode = mode;
@@ -793,7 +793,7 @@ fn a_grayscale_preview_stroke_start_over_paint_seeds_what_its_declaration_record
 
 #[test]
 fn a_persistent_stroke_start_preview_redrawn_under_its_held_declaration_accepts_its_recorded_inputs() {
-    for preset in [layer_core::DefaultBrushPreset::Paintbrush, layer_core::DefaultBrushPreset::ScatterBlender] { redrawn_persistent_stroke_start_preview(preset); }
+    for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::ScatterBlender] { redrawn_persistent_stroke_start_preview(preset); }
 }
 
 fn redrawn_persistent_stroke_start_preview(preset: layer_core::DefaultBrushPreset) {
@@ -801,10 +801,11 @@ fn redrawn_persistent_stroke_start_preview(preset: layer_core::DefaultBrushPrese
     let document = paint_document([1024; 2], "redrawn persistent stroke start preview");
     let mut base = dab([0.6, 0.3, 0.2, 0.8]); base.center = Point { x: 512., y: 512. }; base.radii = [600.; 2];
     let mut background = batch(target(&document)); background.damage = base.bounds();
-    crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[base], dab_batches: &[background], ..packet(document.scene(), [1024; 2]) }).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket { dabs: &[base], dab_batches: &[background], ..packet(document.scene(), [1024; 2]) });
     let mut ink = dab([0.2, 0.3, 0.4, 0.9]); ink.center = Point { x: 256., y: 256. }; ink.radii = [120.; 2];
     let mut preview = batch(target(&document));
     preview.style = preset_style(preset);
+    if preset == layer_core::DefaultBrushPreset::GPen { preview.style.opacity = 0.5; }
     preview.stroke_id = StrokeId(7); preview.kind = DabBatchKind::Preview; preview.stroke_end = false; preview.damage = ink.bounds();
     assert!(WgpuRasterizer::tracks_stroke_start(&preview) && r.preview_from_persistent(std::slice::from_ref(&preview)), "{preset:?}");
     let frame = FramePacket { dabs: &[ink], dab_batches: std::slice::from_ref(&preview), ..packet(document.scene(), [1024; 2]) };
@@ -832,7 +833,8 @@ fn a_color_png_preview_declaration_is_not_reused_after_its_batch_index_changes()
     let mut ink = dab([0., 0., 0., 1.]);
     ink.center = Point { x: 200., y: 200. }; ink.radii = [24.; 2];
     let mut preview = batch(target(&document));
-    preview.style = preset_style(layer_core::DefaultBrushPreset::Paintbrush);
+    preview.style = preset_style(layer_core::DefaultBrushPreset::GPen);
+    preview.style.opacity = 0.5;
     preview.stroke_id = StrokeId(7); preview.kind = DabBatchKind::Preview; preview.stroke_end = false;
     preview.damage = ink.bounds();
     let prefix = DabBatch { kind: DabBatchKind::Persistent, dab_count: 0, damage: Rect::EMPTY, stroke_start: false, stroke_end: false, ..preview.clone() };

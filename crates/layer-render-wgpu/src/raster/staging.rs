@@ -217,7 +217,8 @@ impl TargetRestore {
             if let Output::StrokeStart(_,id,true)=output && self.pending.iter().any(|source|
                 matches!(source,SourcePage::Output(Output::StrokeStart(at,old,false)) if *at==c && old==id)) {continue;}
             let layer=(!reset).then(||r.paint_layers.iter().find(|layer|layer.id==self.target)).flatten();
-            let page=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==c)).filter(|page|!rewritten && page.active().has_name(&name));
+            let page=layer.and_then(|layer|layer.pages.iter().find(|page|page.coordinate==c))
+                .filter(|page|!rewritten && (!self.replace || self.selected.tiles.contains_key(&key)) && page.active().has_name(&name));
             if matches!(output,Output::Companion(_)|Output::StrokeStart(_,_,false)) && page.is_none() && !rewritten {continue;}
             let present=match output {
                 Output::Color(_)=>page.is_some(),Output::Companion(_)=>page.is_some_and(|page|page.secondary.is_some()),
@@ -532,7 +533,7 @@ impl WgpuRasterizer {
         let from_persistent=self.preview_from_persistent(packet.dab_batches);
         let rectangular=from_persistent && !Self::sparse_preview(packet.dab_batches);
         let previews:Vec<_>=packet.dab_batches.iter().zip(plans).map(|(batch,tiles)|Self::preview_pages(packet.dab_batches,batch,tiles,packet.scene.target_extent(batch.target))).collect();
-        for ((batch,tiles),coordinates) in packet.dab_batches.iter().zip(plans).zip(&previews) {
+        for (batch_index, ((batch,tiles),coordinates)) in packet.dab_batches.iter().zip(plans).zip(&previews).enumerate() {
             let target=batch.target;
             let coverage=target.is_coverage().then(||packet.scene.mask(packet.scene.source_owner(target).unwrap()).unwrap().1);
             if let DabBatchKind::RasterOperation(index)=batch.kind && let Some(operation)=packet.scene.operations(target).and_then(|operations|operations.get(index as usize))
@@ -545,11 +546,49 @@ impl WgpuRasterizer {
                 outputs.extend(wetness.into_iter().map(|c|(target,Output::Wetness(c))));
                 transforms.push(((target,index),plan));continue;
             }
+            if is_stamp_batch(batch) {
+                if batch.kind == DabBatchKind::Persistent && (batch.stroke_end || !batch.style.is_stamp()) {
+                    let extent = packet.scene.target_extent(target);
+                    let pages = self.stamp.stroke_pages_for_batches(
+                        target,
+                        batch.stroke_id,
+                        &packet.dab_batches[..=batch_index],
+                        packet.dabs,
+                        extent,
+                    );
+                    if let Some(source) = coverage {
+                        for c in pages {
+                            outputs.insert((target, Output::Mask(c, source.default_coverage.to_bits())));
+                        }
+                    } else {
+                        let existing = self.content_pages(packet, target, RasterPlane::Color, &outputs);
+                        let base = packet.scene.paint_base(target);
+                        for c in pages {
+                            let planned_earlier = outputs.contains(&(target, Output::Color(c)));
+                            outputs.insert((target, Output::Color(c)));
+                            let non_empty_existing = planned_earlier
+                                || (existing.contains(&c)
+                                    && !self
+                                        .raster_intent(target, RasterPlane::Color, c)
+                                        .ok()
+                                        .is_some_and(|intent| {
+                                            self.empty_page(target, RasterPlane::Color, c, intent.version())
+                                        }));
+                            if non_empty_existing
+                                || base.is_some_and(|b| source_access::paint_base_contains(b, c))
+                            {
+                                outputs.insert((target, Output::Companion(c)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if let Some(source)=coverage {
                 for c in page_coordinates(batch_pixel_rect(batch,source.domain)) {outputs.insert((target,Output::Mask(c,source.default_coverage.to_bits())));}
                 continue;
             }
-            let pass=BrushPassPlan::for_device(&batch.style,&self.device);
+            let pass=BrushPassPlan::for_style(&batch.style);
             let destinations=brush_tiles::destinations(tiles,batch_pixel_rect(batch,packet.scene.target_extent(target)),
                 batch.kind==DabBatchKind::Preview && rectangular,batch.first_dab);
             let unwritten:BTreeSet<_>=destinations.iter().map(|tile|tile.coordinate).filter(|c|!outputs.contains(&(target,Output::Color(*c)))).collect();
@@ -565,7 +604,7 @@ impl WgpuRasterizer {
             if !from_persistent {
                 for coordinate in page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(target))).filter(|coordinate|coordinates.contains(coordinate)) {
                     if pass.coverage {outputs.insert((target,Output::PreviewCoverage(coordinate,stroke_coverage_slabs(&batch.style),stable_blender(&batch.style))));}
-                    if batch.style.execution!=BrushExecution::Liquify && pass.requires_destination() {outputs.insert((target,Output::PreviewCompanion(coordinate)));}
+                    if batch.style.execution!=BrushExecution::Liquify {outputs.insert((target,Output::PreviewCompanion(coordinate)));}
                 }
             }
             let planned=match batch.kind {
@@ -667,6 +706,7 @@ impl WgpuRasterizer {
         if let Some(commit)=self.restore_preflight.as_ref().and_then(|restore|restore.commit.as_ref()) {
             bytes=bytes.checked_add(commit.preparation_bytes(&mut textures)).ok_or(GpuRasterError::SizeOverflow)?;
         }
+        bytes=bytes.checked_add(self.stamp.merging_page_bytes(&mut textures)).ok_or(GpuRasterError::SizeOverflow)?;
         let mut masks=std::collections::BTreeSet::new();
         for page in self.layer_masks.pages.values() {if masks.insert(page.allocation_identity()) {bytes=bytes.checked_add(page.storage_bytes()).ok_or(GpuRasterError::SizeOverflow)?;}}
         bytes=bytes.checked_add(self.scale_display.as_ref().map_or(0,|cache|cache.resident_bytes()))
@@ -746,9 +786,9 @@ impl WgpuRasterizer {
             _=>false,
         })
     }
-    fn closing_footprint(&self,scene:SceneView<'_>,finishes:bool)->u64 {
+    fn closing_footprint(&self,scene:SceneView<'_>,private_publication:Option<(SourceTarget,&RasterRevision)>,finishes:bool)->u64 {
         let Some(restore)=&self.restore_preflight else {return 0;};
-        let capture=if self.native_edit.is_some() && restore.native.is_none() && restore.awaits_capture {self.closing_capture(scene,restore.outputs())}else {0};
+        let capture=if self.native_edit.is_some() && restore.native.is_none() && restore.awaits_capture {self.closing_capture(scene,restore.outputs(),private_publication)}else {0};
         if !finishes {return capture;}
         let projected=self.projected_restore_bytes();
         if projected==u64::MAX {return capture;}
@@ -1155,7 +1195,11 @@ impl WgpuRasterizer {
             }
         }
         let roots=retained.iter().filter_map(|(target,scene)| {
-            let root=scene.raster(*target)?;
+            let root = packet
+                .stamp_publication
+                .filter(|(t, pub_rev)| *t == *target && pub_rev.try_data().is_none())
+                .map(|(_, pub_rev)| pub_rev)
+                .or_else(|| scene.raster(*target))?;
             Some(FrameRoot {target:*target,revision:root.identity(),published:root.try_data().and_then(Result::ok).map(|data|Arc::as_ptr(&data) as usize),
                 restore:packet.restore_rasters.iter().find(|(id,_)|id==target).map(|(_,root)|root.identity()),extent:scene.target_extent(*target)})
         }).collect();
@@ -1174,7 +1218,7 @@ impl WgpuRasterizer {
             required:required.iter().map(|(target,coordinates)|(*target,coordinates.iter().copied().collect())).collect(),outputs,fresh_starts,
             restored:if self.cancels_transform_preview(packet) {self.transforms.as_ref().unwrap().cancel_restores(self)}else {Vec::new()},atlases:originals.atlases};
         if self.restore_preflight.as_ref().is_some_and(|restore|restore.key==key && !restore.consumed && restore.commit.as_ref().is_none_or(|commit|commit.matches(self,packet))) {
-            self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,finishes));
+            self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,packet.stamp_publication,finishes));
             if !self.prepare_native_admission_for_frame(packet) {return false;}
             self.refresh_memory_limits();return self.restore_ready();}
         self.retire_restore();
@@ -1187,25 +1231,34 @@ impl WgpuRasterizer {
             let current=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target));
             let explicit=packet.restore_rasters.iter().find(|(id,_)|*id==target).map(|(_,root)|root);
             let required=required.remove(&target).unwrap_or_default();
-            let replace=reset || explicit.is_some() || current.is_none_or(|current|current.revision!=*root);
+            let pending_pub = !reset
+                && explicit.is_none()
+                && current.is_some_and(|current| {
+                    !current.revision.failed()
+                        && self.stamp.matches_pending_predecessor(target, root, &current.revision)
+                });
+            let replace=reset || explicit.is_some() || (!pending_pub && current.is_none_or(|current|current.revision!=*root));
             let wanted=match root.try_data() {
                 Some(Ok(data))=>Some(data),Some(Err(_))=>return true,None=>None,
             };
             let resolved=wanted.is_some();
-            let data=if let Some(data)=wanted {
+            let data=if pending_pub {
+                if required.is_empty() {continue;}
+                current.unwrap().contents.data().clone()
+            } else if let Some(data)=wanted {
                 if !replace && required.is_empty() {continue;}
                 data
             } else if let Some(root)=explicit {
                 match root.try_data() {Some(Ok(data))=>data,Some(Err(_))=>return true,None=>return false,}
             } else if reset && let Some(current)=current {current.contents.data().clone()
             } else if !required.is_empty() {current.map_or_else(||Arc::new(RasterData::default()),|current|current.contents.data().clone())}else {continue;};
-            let replace=if let Some(current)=current {reset || explicit.is_some() || resolved && current.revision!=*root}else {!data.tiles.is_empty()};
+            let replace=if let Some(current)=current {reset || explicit.is_some() || (!pending_pub && resolved && current.revision!=*root)}else {!data.tiles.is_empty()};
             if !replace && required.is_empty() {continue;}
             let before=if reset || !replace {RasterData::default()}else {current.map_or_else(RasterData::default,|current|current.contents.restorable_data())};
             requests.push(Request {target,extent:scene.target_extent(target),before,data,required,base:scene.paint_base(target).cloned(),replace});
         }
         self.replace_restore(key,requests,Vec::new(),commit,transforms);
-        self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,finishes));
+        self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,packet.stamp_publication,finishes));
         if !self.prepare_native_admission_for_frame(packet) {return false;}
         self.refresh_memory_limits();self.restore_ready()
     }
@@ -1221,7 +1274,7 @@ impl WgpuRasterizer {
             }
             self.replace_restore(Key::Originals {originals,atlases:demand.atlases},Vec::new(),staged,None,Vec::new());
         }
-        self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,finishes));
+        self.fund_close(packet,|finishes|self.closing_footprint(packet.scene,packet.stamp_publication,finishes));
         self.refresh_memory_limits();self.restore_ready();
         self.restore_preflight.as_ref().is_some_and(|restore|restore.failure.is_some())
     }
@@ -1230,7 +1283,7 @@ impl WgpuRasterizer {
         let outputs=match self.restore_preflight.as_ref().map(|restore|&restore.key) {
             Some(Key::Frame {outputs,..})=>outputs.clone(),_=>return true,
         };
-        match self.prepare_native_admission(packet.scene,&outputs) {
+        match self.prepare_native_admission(packet.scene,&outputs,packet.stamp_publication) {
             Ok(admission)=>{self.restore_preflight.as_mut().unwrap().native=Some(admission);true},
             Err(error) if error.is_preparation_pending()=>false,
             Err(error)=>{self.restore_preflight.as_mut().unwrap().failure=Some(error);true},

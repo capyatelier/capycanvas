@@ -167,7 +167,7 @@ fn preset_history(masked: bool) {
     let mut before = image(&mut live, 0);
     use DefaultBrushPreset::*;
     let presets = CONTACT_BRUSH_PRESETS.into_iter().chain([
-        Spray, WetRound, MultiplyGlaze, OpaqueGouache, WatercolorWash, WetWatercolor,
+        Paintbrush, Eraser, Airbrush, Marker, Spray, DualTexture, WetRound, MultiplyGlaze, OpaqueGouache, WatercolorWash, WetWatercolor,
         LoadedOil, PaletteKnife, Smudge, NaturalBlender, LiquifyPush, LiquifyTwirl,
         LiquifyTwirlClockwise, LiquifyPinch, LiquifyExpand, LiquifyCrystals,
     ]);

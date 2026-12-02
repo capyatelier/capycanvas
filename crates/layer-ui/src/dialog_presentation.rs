@@ -208,6 +208,9 @@ impl UiState {
     pub fn dialog_presentation(&self, role: DialogRole, viewport: [f32; 2]) -> DialogPresentation {
         self.dialog_presentation_in(role, viewport, Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] })
     }
+    pub fn editor_single_pane(&self, viewport: [f32; 2], width: f32, minimum: [f32; 2]) -> bool {
+        self.dialog_presentation(DialogRole::Editor, viewport).single_pane() || !dialog_panes_fit(width, minimum, 0.)
+    }
     pub fn dialog_presentation_in(&self, role: DialogRole, viewport: [f32; 2], visible: Bounds) -> DialogPresentation {
         dialog_presentation_in(role, viewport, self.phone.insets, self.phone.safe_area, self.phone_presentation(viewport).map(|phone| phone.work_area), visible)
     }

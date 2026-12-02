@@ -718,6 +718,12 @@ fn pan_event(workspace: &Rc<Workspace>, button: u32, phase: ContactPhase, positi
     });
 }
 
+pub fn editing_focus(window: &impl IsA<gtk::Window>) -> bool {
+    gtk::prelude::GtkWindowExt::focus(window.as_ref()).is_some_and(|w| {
+        w.is::<gtk::Text>() || w.is::<gtk::Entry>() || w.is::<gtk::TextView>() || w.is::<gtk::Range>() || w.is::<gtk::DropDown>()
+    })
+}
+
 pub fn key_input(
     key: gdk::Key,
     keycode: u32,

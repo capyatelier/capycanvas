@@ -206,6 +206,7 @@ impl Worker {
             dabs: &[],
             dab_batches: &[],
             restore_rasters: &restored,
+            stamp_publication: None,
             reset_layers: true,
             composite_all: true,
             blend_space: document.composition().blend,

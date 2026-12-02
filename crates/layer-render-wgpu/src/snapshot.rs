@@ -713,6 +713,7 @@ impl SnapshotRenderer {
             dabs: &[],
             dab_batches: &[],
             restore_rasters: &[],
+            stamp_publication: None,
             reset_layers: false,
             composite_all: true,
             blend_space: self.blend_space,

@@ -413,9 +413,7 @@ fn wet_edge_full_coverage_stays_finite_at_clamped_edge_width() {
         stroke.style.rendering.burnt_edge = 1.;
         stroke.style.rendering.edge_width = edge_width;
         stroke.damage = ink.bounds();
-        let plan = crate::BrushPassPlan::for_device(&stroke.style, &r.device);
-        assert!(matches!(plan.direct, Some(crate::DirectPipelineKind::TexturedPaint)));
-        assert!(!plan.requires_destination());
+        assert!(stroke.style.is_stamp());
         assert!(stroke.style.contact.is_none() && stroke.style.grain.is_none());
         assert!(matches!(stroke.style.tip, BrushTip::AnalyticEllipse));
         let mut preview = stroke.clone(); preview.kind = DabBatchKind::Preview;
@@ -502,7 +500,7 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
     let mut stroke = batch(target(&layer));
     stroke.style = DabStyle { execution: layer_core::BrushExecution::Dry, ..DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush) };
     stroke.damage = ink.bounds();
-    assert!(crate::BrushPassPlan::for_device(&stroke.style, &r.device).direct.is_some(), "the prediction paints only its contribution");
+    assert!(stroke.style.is_stamp(), "the prediction paints only its contribution");
     let mut preview = stroke.clone();
     preview.kind = DabBatchKind::Preview;
     preview.stroke_end = false;

@@ -49,6 +49,8 @@ mod imp {
         pub width_reserve: OnceCell<gtk::Widget>,
         pub popover: OnceCell<gtk::Popover>,
         pub popover_control: OnceCell<super::NumberControl>,
+        pub band: Cell<Option<[f64; 2]>>,
+        pub band_area: OnceCell<gtk::DrawingArea>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for NumberControl {
@@ -330,6 +332,56 @@ impl NumberControl {
         if let Some(spin) = self.imp().spin.get() {
             spin.set_width_chars(self.spec().width_samples(false).iter().map(|text| text.chars().count() as i32).max().unwrap_or(1));
         }
+    }
+    pub fn set_band(&self, values: Option<[f64; 2]>) {
+        let Some(slider) = self.imp().slider.get() else { return };
+        let positions = values.and_then(|[low, high]| {
+            let spec = self.spec();
+            let low = spec.resolve(low, NumericOperation::Format).ok()?.fill;
+            let high = spec.resolve(high, NumericOperation::Format).ok()?.fill;
+            (high - low > 0.002).then_some([low.min(high), low.max(high)])
+        });
+        if self.imp().band.replace(positions) == positions { return; }
+        let area = self.imp().band_area.get_or_init(|| {
+            let parent = slider.parent().and_downcast::<gtk::Box>().unwrap();
+            let overlay = gtk::Overlay::new();
+            overlay.set_hexpand(true);
+            parent.insert_child_after(&overlay, Some(slider));
+            parent.remove(slider);
+            let area = gtk::DrawingArea::new();
+            area.set_can_target(false);
+            overlay.set_child(Some(&area));
+            overlay.add_overlay(slider);
+            overlay.set_measure_overlay(slider, true);
+            let control = self.downgrade();
+            let scale = slider.clone();
+            area.set_draw_func(move |area, cr, _, _| {
+                let Some(control) = control.upgrade() else { return };
+                let Some([low, high]) = control.imp().band.get() else { return };
+                let Some(trough) = scale.first_child() else { return };
+                let Some(bounds) = trough.compute_bounds(area) else { return };
+                let (x, width) = (f64::from(bounds.x()), f64::from(bounds.width()));
+                let center = f64::from(bounds.y()) + f64::from(bounds.height()) * 0.5;
+                let color = area.color();
+                cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), 0.22);
+                let band = 6.;
+                cr.rectangle(x + low * width, center - band * 0.5, (high - low) * width, band);
+                cr.fill().ok();
+            });
+            area
+        });
+        area.queue_draw();
+    }
+    pub fn caption_suffix(&self, suffix: &impl IsA<gtk::Widget>) {
+        let label = self.imp().caption.get().unwrap();
+        let Some(parent) = label.parent().and_downcast::<gtk::Box>() else { return };
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, crate::panel_controls::COMPOUND_SPACING);
+        line.set_hexpand(true);
+        parent.insert_child_after(&line, Some(label));
+        parent.remove(label);
+        label.set_hexpand(false);
+        line.append(label);
+        line.append(suffix);
     }
     pub fn connect_reset_requested(&self, callback: impl Fn() + 'static) {
         self.connect_closure("reset-requested", false, glib::closure_local!(move |_: Self| callback()));

@@ -36,11 +36,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             && self.selection_masks.target().is_none()).then_some(layer)
     }
     fn draws_paths(&self, id: u32) -> bool {
-        tools::tool(id) == Tool::Eraser || tools::preset(id).is_ok_and(|preset| self.tools.brush(preset).draws_vector_lines())
+        self.tools.tool_of(id) == Some(Tool::Eraser) || self.tools.brush(id).is_ok_and(|brush| brush.draws_vector_lines())
     }
     pub(super) fn vector_pen(&self) -> Option<u32> {
         self.vector_lines.pen.into_iter().chain(tools::group_presets(ToolGroup::Pen)).chain(tools::brush_ids())
-            .find(|id| tools::tool(*id) != Tool::Eraser && self.draws_paths(*id))
+            .find(|id| self.tools.tool_of(*id).is_some_and(|tool| tool != Tool::Eraser) && self.draws_paths(*id))
     }
     pub(super) fn path_brush_refusal(&self, action: &UiAction) -> Option<Arc<str>> {
         self.editing_vector_layer()?;
@@ -52,9 +52,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if usable { return None; }
         let l = self.localization();
         let blocker = match *action {
-            UiAction::SelectBrush { id } => tools::preset(id).ok().and_then(|preset| {
-                let setting = self.tools.path_blocker(preset)?;
-                crate::tool_settings::controls(preset as u32, &self.tools.brush(preset), l).into_iter().find(|control| control.id == setting).map(|control| control.label)
+            UiAction::SelectBrush { id } => self.tools.path_blocker(id).and_then(|setting| {
+                crate::tool_settings::controls(self.tools.base_id(id), &self.tools.brush(id).ok()?, l).into_iter().find(|control| control.id == setting).map(|control| control.label)
             }),
             _ => None,
         };
@@ -96,7 +95,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         !self.engine.configured_brush().draws_vector_lines() || !matches!(setting, "spacing" | "angle" | "rotation_jitter")
     }
     pub(super) fn remember_vector_pen(&mut self, id: u32) {
-        if tools::tool(id) != Tool::Eraser && self.engine.configured_brush().draws_vector_lines() { self.vector_lines.pen = Some(id); }
+        if self.state.brush.tool != Tool::Eraser && self.engine.configured_brush().draws_vector_lines() { self.vector_lines.pen = Some(id); }
     }
     pub(super) fn forget_brush_restore(&mut self) {
         self.vector_lines.restore = None;

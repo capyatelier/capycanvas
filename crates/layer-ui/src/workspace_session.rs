@@ -7,6 +7,20 @@ impl Default for EditingState {
 impl EditingState {
     pub fn restore(saved: &str, localization: &Localizer) -> Self {
         let mut value: serde_json::Value = serde_json::from_str(saved).unwrap_or_default();
+        let readable = |settings: &mut serde_json::Value| if let Some(settings) = settings.as_object_mut() {
+            settings.retain(|id, _| crate::tool_settings::readable(id));
+        };
+        if let Some(overrides) = value.pointer_mut("/tools/overrides").and_then(serde_json::Value::as_object_mut) {
+            overrides.values_mut().for_each(readable);
+        }
+        if let Some(brushes) = value.pointer_mut("/tools/brushes").and_then(serde_json::Value::as_object_mut) {
+            brushes.values_mut().filter_map(|brush| brush.get_mut("settings")).for_each(readable);
+        }
+        if let Some(tools) = value.get_mut("tools")
+            && let Ok(mut memory) = serde_json::from_value::<ToolMemory>(tools.clone()) {
+            memory.drop_unreadable();
+            *tools = serde_json::to_value(memory).unwrap();
+        }
         if value["version"].as_u64() == Some(1) {
             if let Some(choices) = value.pointer_mut("/tool_slots/choices").and_then(serde_json::Value::as_object_mut)
                 && let Some(lasso_fill) = choices.remove("lasso_fill") {
@@ -79,7 +93,7 @@ impl EditingState {
         self.colors.validate()?;
         self.mask_colors.validate()?;
         self.color_library.validate()?;
-        let mut brush = self.tools.brush(preset(self.preset)?);
+        let mut brush = self.tools.brush(self.preset)?;
         self.colors.load_paint(&mut brush, layer_core::color::RgbSpace::Srgb)?;
         brush.validate().map_err(error)?;
         if !(layer_render::RegionRefinement { edges:self.region_edges, ..Default::default() }).is_valid() { return Err("Invalid region edges".into()); }
@@ -284,8 +298,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         state.colors.set_rgb_space(space)?;
         state.colors.set_document_depth(self.engine.document().composition().color.depth)?;
         state.mask_colors.set_document_depth(layer_core::color::SampleDepth::U8)?;
-        let mut brush = state.tools.brush_in(preset(state.preset)?, space);
-        let tool = stroke_paint(tools::tool(state.preset), &state.colors, space, &mut brush)?;
+        let mut brush = state.tools.brush_in(state.preset, space)?;
+        let base = state.tools.base_id(state.preset);
+        let tool = stroke_paint(tools::tool(base), &state.colors, space, &mut brush)?;
         let mut region = region_tools::RegionTools::default();
         region.last_fill = self.region_tools.last_fill;
         region.reduced_motion=self.region_tools.reduced_motion;
@@ -300,7 +315,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.refinement.smooth_edges = state.region_smooth_edges;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(state.colors.definition());
-        self.state.brush = BrushState { preset: state.preset, tool: tools::tool(state.preset),
+        self.state.brush = BrushState { preset: state.preset, base, tool: tools::tool(base),
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;
         self.tools = state.tools;
@@ -335,10 +350,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.tools.overrides.is_empty() {
             return Ok(UiChange::default());
         }
-        let mut brush = tools::ToolMemory::default().brush_in(preset(self.state.brush.preset)?, self.engine.document().composition().color.space);
+        let mut tools = self.tools.clone();
+        tools.overrides.clear();
+        let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
-        self.tools.overrides.clear();
+        self.tools = tools;
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         self.cursor.hover.reset();

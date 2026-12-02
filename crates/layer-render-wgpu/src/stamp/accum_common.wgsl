@@ -1,0 +1,49 @@
+struct CompactDab {
+    c_ax: vec4<f32>,
+    ay_packed: vec4<u32>,
+}
+
+struct DabExtra {
+    color: vec4<f32>,
+    params: vec4<f32>,
+    grain_xform: vec4<f32>,
+}
+
+struct TileJob {
+    origin_x: u32,
+    origin_y: u32,
+    slot_idx: u32,
+    sub_origin: u32,
+    dab_start: u32,
+    dab_count: u32,
+    tile_size: u32,
+    flags: u32,
+}
+
+struct AccumUniform {
+    extent_rule_flags: vec4<u32>,
+    grain_tile: vec4<f32>,
+    grain_axes: vec4<f32>,
+    grain_params: vec4<f32>,
+    blend_params: vec4<u32>,
+}
+
+@group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
+@group(0) @binding(2) var<storage, read> compact_dabs: array<CompactDab>;
+@group(0) @binding(3) var<storage, read> dab_extras: array<DabExtra>;
+@group(1) @binding(0) var tip_tex: texture_2d<f32>;
+@group(1) @binding(1) var grain_tex: texture_2d<f32>;
+@group(1) @binding(2) var tip_sampler: sampler;
+@group(1) @binding(3) var grain_sampler: sampler;
+@group(1) @binding(4) var<uniform> frame: AccumUniform;
+
+const FLAG_HAS_GRAIN: u32 = 1u;
+const FLAG_INVERT_GRAIN: u32 = 2u;
+const FLAG_HAS_EXTRA: u32 = 4u;
+const FLAG_NO_AA: u32 = 8u;
+const FLAG_MOVING_GRAIN: u32 = 16u;
+
+fn tip_local(world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>) -> vec2<f32> {
+    let d = world - center;
+    return vec2<f32>(dot(d, ax), dot(d, ay));
+}

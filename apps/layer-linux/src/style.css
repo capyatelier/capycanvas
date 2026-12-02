@@ -684,3 +684,34 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
 .phone-dialog-page .dialog-page { padding: 8px; }
 
 .launch-splash { background-color: var(--capy-launch-surround, var(--capy-view)); color: var(--capy-text); }
+
+.brush-setting-changed {
+  color: @accent_color;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 4px;
+  font-weight: bold;
+}
+
+.brush-setting-eye:not(:checked) {
+  opacity: 0.4;
+}
+
+.brush-settings-pad {
+  border-radius: 0;
+}
+
+.brush-setting-pen {
+  min-width: 0;
+  min-height: 0;
+  padding: 0 3px;
+  margin: -4px 0;
+}
+
+.brush-setting-pen-add {
+  opacity: 0.45;
+}
+
+.brush-setting-dynamics scale trough {
+  background-color: alpha(currentColor, 0.15);
+}

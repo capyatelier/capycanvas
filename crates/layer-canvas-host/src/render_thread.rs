@@ -416,6 +416,7 @@ struct Frame {
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
     restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
+    stamp_publication: Option<(SourceTarget, layer_core::raster::RasterRevision)>,
     reset: bool,
     input_order: u64,
     composite: bool,
@@ -445,9 +446,19 @@ impl PendingRasters {
             let _ = raster.publish(Err(cause.into()));
         }
     }
-    fn take(&mut self, carried: &mut Self, scene: layer_core::SceneView<'_>) {
+    fn take(
+        &mut self,
+        carried: &mut Self,
+        scene: layer_core::SceneView<'_>,
+        stamp_publication: Option<&(SourceTarget, layer_core::raster::RasterRevision)>,
+    ) {
         if carried.0.is_empty() { return; }
-        let pending = frame_rasters(scene);
+        let mut pending = frame_rasters(scene);
+        if let Some((target, rev)) = stamp_publication
+            && rev.try_data().is_none()
+        {
+            pending.push((*target, rev.clone()));
+        }
         self.0.extend(carried.0.extract_if(.., |(raster, _)| pending.iter().any(|(_, held)| held == raster)));
     }
 }
@@ -478,6 +489,7 @@ impl Frame {
     }
     fn waits_for_raster(&self) -> bool {
         self.scene.view().targets().any(|t| self.scene.view().raster(t).is_some_and(|r| r.try_data().is_none()))
+            || self.stamp_publication.as_ref().is_some_and(|(_, r)| r.try_data().is_none())
     }
     fn packet(&self) -> FramePacket<'_> {
         FramePacket {
@@ -491,6 +503,7 @@ impl Frame {
             dabs: &self.dabs,
             dab_batches: &self.batches,
             restore_rasters: &self.restore_rasters,
+            stamp_publication: self.stamp_publication.as_ref().map(|(target, revision)| (*target, revision)),
             reset_layers: self.reset,
             composite_all: self.composite,
             blend_space: self.blend_space,
@@ -660,6 +673,8 @@ enum Command {
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     DisplayRate(u32),
     Regions(Option<layer_render::RegionPreparation>),
+    StampDisplay(layer_render::StampDisplay),
+    ExpeditePendingMerge,
     RetireStrokeSources,
     Startup(
         u64,
@@ -715,6 +730,8 @@ struct FrameReport {
     context: std::sync::RwLock<EvaluationContext>,
     final_context: Arc<ContextSlot>,
     pending_work: AtomicBool,
+    settling: AtomicBool,
+    settled: AtomicBool,
     retouch_miss: std::sync::atomic::AtomicU64,
     memory_refusals: std::sync::atomic::AtomicU64,
     refusals: std::sync::Mutex<Vec<Refusal>>,
@@ -825,6 +842,7 @@ pub struct RenderWorker {
     context_seed: EvaluationContext,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     settling_roots: Vec<layer_core::raster::RasterRevision>,
+    last_stamp_display: layer_render::StampDisplay,
     guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
     settling_view: Option<Presentation>,
     memory_refusals: u64,
@@ -1119,6 +1137,7 @@ impl RenderWorker {
             launch_requested: None,
             launch_presented: Vec::new(),
             settling_roots: Vec::new(),
+            last_stamp_display: layer_render::StampDisplay::default(),
             guarded_rasters: Vec::new(),
             settling_view: None,
             memory_refusals: 0,
@@ -1337,6 +1356,9 @@ impl RenderWorker {
     }
     pub fn frames_idle(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
+            && !self.has_pending_submission()
+            && !self.report.pending_work.load(Ordering::Acquire)
+            && self.report.settled.load(Ordering::Acquire)
     }
     pub fn snapshot_gpu(&self) -> Result<layer_render_wgpu::snapshot::SnapshotGpu, String> {
         if self.thread.as_ref().is_none_or(|thread| thread.is_finished()) {
@@ -1477,7 +1499,20 @@ impl CanvasRenderer for RenderWorker {
         if let Ok(mut value) = self.report.context.try_write() { *value = context.clone(); }
         let _ = self.send(Command::SeedContext(context));
     }
-    fn has_pending_submission(&self) -> bool { self.settling_roots.iter().any(|r| r.try_data().is_none()) }
+    fn has_pending_submission(&self) -> bool {
+        self.settling_roots.iter().any(|r| r.try_data().is_none())
+            || self.report.settling.load(Ordering::Acquire)
+    }
+    fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
+        if self.last_stamp_display != display && self.send(Command::StampDisplay(display)).is_ok() {
+            self.last_stamp_display = display;
+        }
+    }
+    fn expedite_pending_merge(&mut self) {
+        if self.has_pending_submission() {
+            let _ = self.send(Command::ExpeditePendingMerge);
+        }
+    }
     fn can_submit(&self) -> bool {
         !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < FRAMES_IN_FLIGHT
     }
@@ -1808,8 +1843,21 @@ impl CanvasRenderer for RenderWorker {
         self.guarded_rasters.retain(|(raster, _)| raster.try_data().is_none());
         let owner = |target| packet.dab_batches.iter().find(|batch| batch.target == target
             && (batch.stroke_end || matches!(batch.kind, layer_render::DabBatchKind::RasterOperation(_)))).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
+        let stamp_publication = packet.stamp_publication.map(|(target, revision)| (target, revision.clone()));
         let mut pending_rasters = PendingRasters::default();
-        for (target, raster) in packet.commit_rasters.then(|| frame_rasters(packet.scene)).unwrap_or_default() {
+        for (target, raster) in packet
+            .commit_rasters
+            .then(|| frame_rasters(packet.scene))
+            .unwrap_or_default()
+            .into_iter()
+            .chain(
+                packet
+                    .commit_rasters
+                    .then(|| stamp_publication.clone())
+                    .flatten()
+                    .filter(|(_, raster)| raster.try_data().is_none()),
+            )
+        {
             if self.guarded_rasters.iter().any(|(guarded, _)| *guarded == raster) { continue; }
             self.guarded_rasters.push((raster.clone(), owner(target)));
             pending_rasters.0.push((raster, owner(target)));
@@ -1834,6 +1882,7 @@ impl CanvasRenderer for RenderWorker {
             dabs: packet.dabs.to_vec(),
             batches: packet.dab_batches.to_vec(),
             restore_rasters: packet.restore_rasters.to_vec(),
+            stamp_publication,
             reset: packet.reset_layers,
             input_order,
             composite: packet.composite_all,
@@ -1848,7 +1897,18 @@ impl CanvasRenderer for RenderWorker {
         self.in_flight.fetch_add(1, Ordering::Release);
         self.first_frame_sent = true;
         self.settling_view = None;
-        self.settling_roots = if packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals()) { frame.pending_rasters.0.iter().map(|(raster, _)| raster.clone()).collect() } else { Vec::new() };
+        let stamp_end = packet.commit_rasters
+            && packet.dab_batches.iter().any(|b| {
+                b.kind == layer_render::DabBatchKind::Persistent
+                    && b.style.is_stamp()
+                    && b.stroke_end
+            });
+        let healing_end = packet.dab_batches.iter().any(|b| b.stroke_end && b.style.execution.heals());
+        self.settling_roots = if healing_end || stamp_end {
+            frame.pending_rasters.0.iter().map(|(raster, _)| raster.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let presentation = self.present_frames.then(|| Presentation {
             view: packet.view, geometry, cursor: self.cursor.clone(), picker: self.picker,
         });
@@ -1947,6 +2007,7 @@ struct Worker {
     initial_completion: Option<Arc<AtomicBool>>,
     launch_frame: LaunchFrame,
     last_owner: Option<u64>,
+    backing_publications: Vec<layer_core::raster::RasterRevision>,
     hidden: bool,
     carried: PendingRasters,
 }
@@ -2109,15 +2170,18 @@ impl Worker {
                 }
             }
             if self.initial_completion.is_none() && self.renderer.has_pending_submission() && let Some(view) = self.last_view {
+                let was_settling = self.renderer.has_pending_submission();
                 match self.renderer.poll_pending(view) {
                     Err(refused) if WgpuRasterizer::is_memory_refusal(&refused) => while let Some(refusal) = self.renderer.take_refused_stroke() {
                         report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: false });
                     },
                     result => result.map_err(error)?,
                 }
-                if !self.renderer.has_pending_submission() {
-                    self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                if was_settling && !self.renderer.has_pending_submission() && self.renderer.next_frame() == FrameDemand::Work {
+                    wake_canvas(&self.wake, &self.presented_chrome);
                 }
+                self.check_backing_publications();
                 self.report_frame(report);
             }
             let admitted = admit_frame(None, &mut pending_frames,
@@ -2126,6 +2190,7 @@ impl Worker {
                 last_canvas_frame = std::time::Instant::now();
                 document_drawn = true;
                 self.release_frames(count, admitted);
+                self.check_backing_publications();
             }
             if context_capture.is_some() && pending_frames.is_empty() && !self.renderer.has_pending_submission() {
                 let request = context_capture.take().unwrap();
@@ -2233,7 +2298,13 @@ impl Worker {
                         else if self.child.watching_display() || self.screen_check.is_some() { FrameDemand::after(SCREEN_CHECK_DELAY) }
                         else { FrameDemand::Wait };
                     self.publish_demand(report);
-                    let regions = if self.renderer.region_step_runnable() { FrameDemand::Work } else { FrameDemand::Wait };
+                    let regions = if self.renderer.region_step_runnable() {
+                        FrameDemand::Work
+                    } else if self.renderer.has_pending_submission() {
+                        FrameDemand::after(Duration::from_millis(1))
+                    } else {
+                        FrameDemand::Wait
+                    };
                     let demand = [regions, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
                         .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
                     receive(receiver, demand)
@@ -2320,6 +2391,26 @@ impl Worker {
                 #[cfg(any(test, feature = "test-support"))]
                 Command::PendingDependency(_) => unreachable!(),
                 Command::SeedContext(context) => self.renderer.seed_evaluation_context(context),
+                Command::StampDisplay(display) => {
+                    self.renderer.set_stamp_display(display);
+                    if self.renderer.has_pending_submission()
+                        && let Some(view) = self.last_view
+                    {
+                        let _ = self.renderer.poll_pending(view);
+                        self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                    }
+                    self.report_frame(report);
+                }
+                Command::ExpeditePendingMerge => {
+                    self.renderer.expedite_pending_merge();
+                    if self.renderer.has_pending_submission()
+                        && let Some(view) = self.last_view
+                    {
+                        let _ = self.renderer.poll_pending(view);
+                        self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
+                    }
+                    self.report_frame(report);
+                }
                 Command::CaptureContext(request) => context_capture = Some(request),
                 Command::LocalTone(guide, reply) => {
                     let result = self
@@ -2364,6 +2455,7 @@ impl Worker {
                     startup_input = None;
                     startup_progress = layer_render_wgpu::StartupProgress::COMPLETE;
                     document_drawn = true;
+                    self.report_frame(report);
                     reply.send(Reply::ColorAdopted(id, self.renderer.brush_sources(), self.renderer.snapshot_gpu(), self.renderer.shader_activity())).map_err(error)?;
                 }
                 Command::DiscardColor(id, reply) => {
@@ -2481,7 +2573,11 @@ impl Worker {
                     }
                 }
                 Command::Wake => (),
-                Command::PreparationReady => {if let Some(wake)=&self.preparation_wake {wake.take();}if let Some(preparation)=&self.preparation {preparation.queued.store(false,Ordering::Release);}},
+                Command::PreparationReady => {
+                    if let Some(wake) = &self.preparation_wake { wake.take(); }
+                    if let Some(preparation) = &self.preparation { preparation.queued.store(false, Ordering::Release); }
+                    self.check_backing_publications();
+                },
                 Command::ReleaseChrome(revision) => {
                     if self.chrome.release(revision) {
                         self.child.synchronize(false)?;
@@ -2699,9 +2795,24 @@ impl Worker {
             initial_completion: None,
             launch_frame: LaunchFrame::default(),
             last_owner: None,
+            backing_publications: Vec::new(),
             hidden: false,
             carried: PendingRasters::default(),
         })
+    }
+    fn check_backing_publications(&mut self) {
+        let mut completed = false;
+        self.backing_publications.retain(|pub_rev| {
+            if pub_rev.host_backed() || pub_rev.failed() {
+                completed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if completed {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
     }
     /// Publish whether the renderer has work for later frames, and wake an
     /// idle canvas when it newly does. A retouching stroke that missed its
@@ -2735,7 +2846,14 @@ impl Worker {
         self.publish_demand(report);
     }
     fn publish_demand(&self, report: &FrameReport) {
+        let settling = self.renderer.has_pending_submission();
+        report.settling.store(settling, Ordering::Release);
         let pending = self.renderer.next_frame() == FrameDemand::Work;
+        let settled = !pending
+            && !settling
+            && self.renderer.settled()
+            && (!self.pending_present || self.hidden);
+        report.settled.store(settled, Ordering::Release);
         if report.pending_work.swap(pending, Ordering::AcqRel) != pending && pending {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
@@ -2785,7 +2903,7 @@ impl Worker {
             self.carried.0.append(&mut frame.pending_rasters.0);
             return Ok(true);
         }
-        if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view()); }
+        if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view(), frame.stamp_publication.as_ref()); }
         if self.initial_completion.is_some() || !startup.canvas_ready
             || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
             || frame.waits_for_raster() && !self.renderer.raster_ready() {
@@ -2794,6 +2912,10 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))]
         timing.begin(frame.queued_ns);
         if !self.draw(frame, report, #[cfg(any(test, feature = "test-support"))] timing)? { self.report_frame(report); return Ok(false); }
+        if let Some((_, pub_rev)) = &frame.stamp_publication {
+            self.backing_publications.push(pub_rev.clone());
+        }
+        self.check_backing_publications();
         self.report_frame(report);
         Ok(true)
     }

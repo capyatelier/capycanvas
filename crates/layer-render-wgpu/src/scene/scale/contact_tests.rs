@@ -762,7 +762,7 @@ fn a_contact_frame_after_the_first_releases_its_holds_with_one_callback_per_subm
 
 #[test]
 fn a_contact_frame_after_the_first_names_its_preview_from_the_frame_without_hashing_dabs() {
-    let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(DefaultBrushPreset::Paintbrush);
+    let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(DefaultBrushPreset::TexturedFlat);
     let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
     let mut r=renderer(&doc);
     crate::test_support::submit_settled(&mut r,frame);
@@ -864,7 +864,7 @@ fn a_tile_entering_the_footprint_mid_contact_is_accepted_once() {
 
 #[test]
 fn a_predicted_stroke_crossing_tiles_with_an_undo_mid_stroke_matches_a_twin_without_contact() {
-    for preset in [DefaultBrushPreset::Paintbrush] {
+    for preset in [DefaultBrushPreset::TexturedFlat] {
         let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(preset);
         let original=doc.scene().raster(target).unwrap().clone();
         let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
@@ -885,7 +885,7 @@ fn a_predicted_stroke_crossing_tiles_with_an_undo_mid_stroke_matches_a_twin_with
                 let counts=predicted_frame(&mut r,frame,target,&style,*stroke,&dabs,step==0,time);
                 predicted_frame(&mut twin,FramePacket {composite_all:true,..frame},target,&style,*stroke,&dabs,step==0,time);
                 if step==0 {assert!(counts.brush_acceptances>0,"{preset:?} stroke {stroke} starts on the per-frame path");}
-                if in_contact(&counts) {contact+=1;if contact>1 && preset==DefaultBrushPreset::Paintbrush {assert!(counts.preview_computations==0,"{preset:?} stroke {stroke} frame {step} stamps its preview: {counts:?}");}}
+                if in_contact(&counts) {contact+=1;if contact>1 && preset==DefaultBrushPreset::TexturedFlat {assert!(counts.preview_computations==0,"{preset:?} stroke {stroke} frame {step} stamps its preview: {counts:?}");}}
                 let error=max_error(&display_pixels(&r),&display_pixels(&twin));
                 assert!(error<1e-4,"{preset:?} stroke {stroke} frame {step} differs from a twin without contact by {error}");
             }
@@ -1225,7 +1225,7 @@ fn a_carried_liquify_cell_beside_its_moving_tip_composes_no_texels_while_the_tip
 
 #[test]
 fn a_contact_frame_decides_the_tiles_its_brush_wrote_from_its_writes_as_a_declaration_would() {
-    for preset in [DefaultBrushPreset::Paintbrush] {
+    for preset in [DefaultBrushPreset::TexturedFlat] {
         let extent=[2048,1024];let doc=document_at(extent);let target=primary_target(&doc);let style=crate::layer_tests::preset_style(preset);
         let mut frame=packet(doc.scene(),extent);frame.composite_all=false;frame.view=view_at(extent,4);
         let mut r=renderer(&doc);

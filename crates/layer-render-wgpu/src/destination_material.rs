@@ -4,7 +4,7 @@
 //! dirty rectangle and the unchanged texel elsewhere, so no page copy precedes
 //! it.
 use super::*;
-use dry_material::{Entries, MATERIAL_BLENDS, MATERIAL_SLOTS};
+use dry_material::Entries;
 use material_sources::{elapsed, record, rect_words};
 
 pub(super) const OPERATIONS: [MaterialOperation; 2] = [MaterialOperation::Smudge, MaterialOperation::Wet];
@@ -260,7 +260,7 @@ pub(super) fn blender(style: &layer_render::DabStyle) -> Blender {
     let kind = style.blender.kind;
     Blender {
         kind,
-        paper: kind.touches_paper() && style.grain.is_some_and(|grain| grain.depth > 0.0),
+        paper: kind.touches_paper() && style.grain.as_ref().is_some_and(|grain| grain.depth > 0.0),
         lift: kind.lifts() && style.blender.lift > 0.0,
         cells: kind == layer_core::BlenderKind::Scatter || (ordered_dither(style) && style.blender.cell_size > 1.),
     }
@@ -280,11 +280,10 @@ pub(super) fn rewritten(style: &layer_render::DabStyle, coordinate: [u32; 2], lo
     Some(PixelRect::new(low(0, local.min_x()), low(1, local.min_y()), high(0, local.max_x()), high(1, local.max_y())))
 }
 
-/// The module that provides `entry` of `operation` for one blend code, blender and tap reach.
-pub(super) fn module(operation: MaterialOperation, blend: u32, blender: Blender, taps: Taps) -> Entries {
+pub(super) fn module(operation: MaterialOperation, blended: bool, blender: Blender, taps: Taps) -> Entries {
     match operation {
         MaterialOperation::Smudge => Entries::Blend(blender),
-        _ => Entries::Transport(blend, taps),
+        _ => Entries::Transport(blended, taps),
     }
 }
 
@@ -321,7 +320,17 @@ pub(super) fn blended(operation: MaterialOperation) -> bool {
     operation == MaterialOperation::Wet
 }
 
-type KernelKey = (u32, usize, Taps, Entry, u8, bool, bool, bool);
+fn contact_flags(style: &layer_render::DabStyle) -> u32 {
+    if style.contact.is_some() {
+        u32::MAX
+    } else if style.rendering.accumulation == layer_core::BrushAccumulation::Uniform {
+        128
+    } else {
+        0
+    }
+}
+
+type KernelKey = (u32, bool, u32, Taps, Entry, u8, bool, bool, bool);
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
@@ -341,17 +350,20 @@ impl Pipelines {
             immediate_size: 0,
         }));
         let mut kernels = std::collections::BTreeMap::new();
-        for (slot, operation) in (0..MATERIAL_SLOTS).flat_map(|slot| OPERATIONS.map(|operation| (slot, operation))) {
-            if !blended(operation) && slot % MATERIAL_BLENDS.len() != 0 { continue; }
-            let (flags, blend) = dry_material::material_entries(slot);
-            for (blender, taps) in blenders(operation).into_iter().flat_map(|blender| [Taps::Near, Taps::Far].map(|taps| (blender, taps))) {
-                if entries(operation, taps).is_empty() { continue; }
-                let transport = dry_material::material_shader(device, module(operation, blend, blender, taps), flags, operation);
-                for &entry in entries(operation, taps) {
-                    let outputs = if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter) && entry == Entry::Coverage { 2 } else { entry.outputs() };
-                    kernels.insert((operation as u32, slot, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells), Deferred::compute(device,
-                        format!("destination material {} operation={} contact={flags:#x} blend={blend} {blender:?} {taps:?}", entry.name(), operation as u32),
-                        &pipeline_layouts[outputs], &transport, entry.name()));
+        for operation in OPERATIONS {
+            let blend_variants: &[bool] = if blended(operation) { &[false, true] } else { &[false] };
+            for &is_blended in blend_variants {
+                for contact in [0, 128, u32::MAX] {
+                    for (blender, taps) in blenders(operation).into_iter().flat_map(|blender| [Taps::Near, Taps::Far].map(|taps| (blender, taps))) {
+                        if entries(operation, taps).is_empty() { continue; }
+                        let transport = dry_material::material_shader(device, module(operation, is_blended, blender, taps), contact, operation);
+                        for &entry in entries(operation, taps) {
+                            let outputs = if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter) && entry == Entry::Coverage { 2 } else { entry.outputs() };
+                            kernels.insert((operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells), Deferred::compute(device,
+                                format!("destination material {} operation={} blended={is_blended} contact={contact:#x} {blender:?} {taps:?}", entry.name(), operation as u32),
+                                &pipeline_layouts[outputs], &transport, entry.name()));
+                        }
+                    }
                 }
             }
         }
@@ -360,10 +372,11 @@ impl Pipelines {
 
     pub fn kernel(&self, style: &layer_render::DabStyle, taps: Taps, entry: Entry) -> &Deferred<wgpu::ComputePipeline> {
         let operation = BrushPassPlan::for_style(style).material;
-        let slot = if blended(operation) { dry_material::material_slot(style) }
-            else { dry_material::material_contact_slot(style) * MATERIAL_BLENDS.len() };
+        let is_blended = blended(operation)
+            && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind);
+        let contact = contact_flags(style);
         let blender = if operation == MaterialOperation::Smudge { blender(style) } else { PLAIN };
-        &self.kernels[&(operation as u32, slot, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells)]
+        &self.kernels[&(operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells)]
     }
 
     /// The far kernels a brush selection anticipates.
@@ -881,7 +894,7 @@ mod tests {
             assert_eq!(ready, expected, "{preset:?} first ink waits only for its commit, prediction and reservoir kernels");
             let normal = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
             let compiler = &renderer.startup.as_ref().unwrap().compiler;
-            let far: Vec<_> = transport.far(&normal, BrushPassPlan::for_device(&normal, &renderer.device)).collect();
+            let far: Vec<_> = transport.far(&normal, BrushPassPlan::for_style(&normal)).collect();
             assert_eq!(far.is_empty(), !gathered(&normal), "{preset:?} anticipates far kernels only when its taps can reach far");
             for kernel in far {
                 let demanded = |class| compile::tests::demands(compiler, class).contains(&kernel.identity());
@@ -912,7 +925,7 @@ mod tests {
         r.prepare_startup(&document, &brush, false).unwrap();
         crate::test_support::wait_startup(&mut r, std::time::Instant::now() + std::time::Duration::from_secs(60), |progress| progress.brush_ready, format_args!("Wet Round preparation timed out"));
         let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
-        let far: Vec<_> = r.pipelines.destination_material.far(&style, BrushPassPlan::for_device(&style, &r.device)).cloned().collect();
+        let far: Vec<_> = r.pipelines.destination_material.far(&style, BrushPassPlan::for_style(&style)).cloned().collect();
         let started = |r: &WgpuRasterizer| far.iter().filter(|kernel| kernel.ready()
             || compile::tests::demands(&r.compilation, crate::startup::BRUSH).contains(&kernel.identity())).count();
         assert_eq!(started(&r), 0, "selection lets first ink go before any far kernel compiles");
@@ -937,7 +950,7 @@ mod tests {
             let chosen = blender(&style);
             assert!(blenders(MaterialOperation::Smudge).contains(&chosen), "{preset:?} has a kernel");
             assert_eq!(chosen.lift, brush.blender.lift > 0.0, "{preset:?} lifts only when it sets a lift");
-            assert_eq!(chosen.paper, brush.blender.kind.touches_paper() && brush.grain.is_some_and(|grain| grain.depth > 0.0),
+            assert_eq!(chosen.paper, brush.blender.kind.touches_paper() && brush.grain.as_ref().is_some_and(|grain| grain.depth > 0.0),
                 "{preset:?} reads the paper only with Texture strength");
         }
     }
@@ -945,16 +958,90 @@ mod tests {
     #[test]
     fn transport_kernels_declare_the_workgroup_they_are_dispatched_with() {
         for operation in OPERATIONS {
-            for (taps, &entry, blender) in [Taps::Near, Taps::Far].into_iter().flat_map(|taps| entries(operation, taps).iter()
-                .flat_map(move |entry| blenders(operation).into_iter().map(move |blender| (taps, entry, blender)))) {
-                let source = dry_material::material_source(Default::default(), crate::pipeline_device::float_sampling_wgsl(true),
-                    module(operation, 0, blender, taps), 0, operation);
-                let module = naga::front::wgsl::parse_str(&source).unwrap();
-                let kernel = module.entry_points.iter().find(|e| e.name == entry.name()).unwrap();
-                let [width, height] = workgroup(operation);
-                assert_eq!(kernel.workgroup_size, [width, height, 1], "{operation:?} {taps:?} {entry:?} {blender:?}");
-                assert_eq!([PAGE_SIZE % width, PAGE_SIZE % height, RESERVOIR_SIZE % width, RESERVOIR_SIZE % height], [0; 4]);
+            for contact in [0, 128, u32::MAX] {
+                for (taps, &entry, blender) in [Taps::Near, Taps::Far].into_iter().flat_map(|taps| entries(operation, taps).iter()
+                    .flat_map(move |entry| blenders(operation).into_iter().map(move |blender| (taps, entry, blender)))) {
+                    let source = dry_material::material_source(Default::default(), crate::pipeline_device::float_sampling_wgsl(true),
+                        module(operation, false, blender, taps), contact, operation);
+                    let module = naga::front::wgsl::parse_str(&source).unwrap();
+                    let kernel = module.entry_points.iter().find(|e| e.name == entry.name()).unwrap();
+                    let [width, height] = workgroup(operation);
+                    assert_eq!(kernel.workgroup_size, [width, height, 1], "{operation:?} {contact:#x} {taps:?} {entry:?} {blender:?}");
+                    assert_eq!([PAGE_SIZE % width, PAGE_SIZE % height, RESERVOIR_SIZE % width, RESERVOIR_SIZE % height], [0; 4]);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn destination_contact_specialization_selects_zero_uniform_and_dynamic_flags() {
+        let renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let transport = &renderer.pipelines.destination_material;
+        let dither = layer_render::DabStyle::for_brush(
+            &layer_core::default_brush(Preset::DitherBlender),
+            layer_core::StrokeTool::Brush,
+        );
+        let mut uniform_wet = layer_render::DabStyle::for_brush(
+            &layer_core::default_brush(Preset::WetRound),
+            layer_core::StrokeTool::Brush,
+        );
+        uniform_wet.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+        let mut real_contact = layer_render::DabStyle::for_brush(
+            &layer_core::default_brush(Preset::WetRound),
+            layer_core::StrokeTool::Brush,
+        );
+        real_contact.contact = Some(layer_core::BrushContact::default());
+
+        for (style, entry, expected_flags) in [
+            (&dither, Entry::Coverage, 0u32),
+            (&uniform_wet, Entry::Coverage, 128u32),
+            (&real_contact, Entry::Color, u32::MAX),
+        ] {
+            assert_eq!(contact_flags(style), expected_flags);
+            let operation = BrushPassPlan::for_style(style).material;
+            let is_blended = blended(operation)
+                && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind);
+            let b = if operation == MaterialOperation::Smudge { blender(style) } else { PLAIN };
+            let expected_key = (operation as u32, is_blended, expected_flags, Taps::Near, entry, b.kind as u8, b.paper, b.lift, b.cells);
+            assert!(std::ptr::eq(
+                transport.kernel(style, Taps::Near, entry),
+                &transport.kernels[&expected_key],
+            ));
+            let source = dry_material::material_source(
+                Default::default(),
+                crate::pipeline_device::float_sampling_wgsl(true),
+                module(operation, is_blended, b, Taps::Near),
+                expected_flags,
+                operation,
+            );
+            if expected_flags == u32::MAX {
+                assert!(source.contains("override CONTACT_FLAGS: u32 = 4294967295u;"));
+            } else {
+                assert!(source.contains(&format!("const CONTACT_FLAGS: u32 = {expected_flags}u;")));
+                assert!(!source.contains("fn bristle_paint("));
+            }
+        }
+
+        for (preset, entry) in [
+            (Preset::WetRound, Entry::Color),
+            (Preset::WetRound, Entry::Coverage),
+        ] {
+            let normal = layer_render::DabStyle::for_brush(
+                &layer_core::default_brush(preset),
+                layer_core::StrokeTool::Brush,
+            );
+            let mut behind = normal.clone();
+            behind.rendering.blend_mode = BrushBlendMode::Behind;
+            let mut multiply = normal.clone();
+            multiply.rendering.blend_mode = BrushBlendMode::Multiply;
+            assert!(std::ptr::eq(
+                transport.kernel(&behind, Taps::Near, entry),
+                transport.kernel(&normal, Taps::Near, entry),
+            ));
+            assert!(!std::ptr::eq(
+                transport.kernel(&multiply, Taps::Near, entry),
+                transport.kernel(&normal, Taps::Near, entry),
+            ));
         }
     }
 }

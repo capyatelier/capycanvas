@@ -744,15 +744,15 @@ fn native_alpha_reuse_only_read_write_dry_kernels_bind_writable_cells() {
         }).collect::<Vec<_>>()
     };
     for taps in [crate::destination_material::Taps::Near, crate::destination_material::Taps::Far] {
-        let transport = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Transport(0, taps), u32::MAX, MaterialOperation::Wet);
+        let transport = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Transport(false, taps), u32::MAX, MaterialOperation::Wet);
         assert_eq!(writable(&transport), vec![], "{taps:?} transported material writes no cell flags");
     }
     for start in [Start::Stored, Start::Sampled] {
-        let kernel = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Kernel(start, 0), u32::MAX, MaterialOperation::Deposit);
+        let kernel = crate::dry_material::material_source(r.device.working_space(), r.device.float_sampling_wgsl(), crate::dry_material::Entries::Kernel(start, false), u32::MAX, MaterialOperation::Deposit);
         let expected = if start == Start::Stored { vec![(Some("changed_cells".into()), Some((0, 3)))] } else { vec![] };
         assert_eq!(writable(&kernel), expected, "{start:?} dry kernel cell flags");
     }
-    let pipeline = r.compilation.blocking(||r.pipelines.dry_material.kernels[0].compile());
+    let pipeline = r.compilation.blocking(||r.pipelines.dry_material.kernels.get(MaterialOperation::Deposit, false).compile());
     r.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("material cell binding contract"), layout: &pipeline.get_bind_group_layout(0), entries: &[
         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &r.style_buffer, offset: 0, size: NonZeroU64::new(mem::size_of::<StyleGpu>() as u64),
@@ -953,7 +953,7 @@ fn a_stroke_that_feeds_no_paint_is_one_history_step_that_stores_no_page() {
 }
 
 #[test]
-fn native_alpha_reuse_direct_edged_flow_contacts_force_native_alpha_recomposition() {
+fn native_alpha_reuse_stamp_edged_flow_contacts_force_native_alpha_recomposition() {
     let extent = [517, 259];
     for name in ["brightness_to_opacity", "threshold"] { for burnt in [false, true] {
         let mut doc = document_at(extent);
@@ -986,17 +986,16 @@ fn native_alpha_reuse_direct_edged_flow_contacts_force_native_alpha_recompositio
         style.rendering.edge_after_stroke = false;
         style.rendering.wet_edge = if burnt { 0. } else { 0.8 };
         style.rendering.burnt_edge = if burnt { 0.8 } else { 0. };
+        assert!(style.is_stamp());
         dab.color_rgba_linear = [0.8, 0.9, 0.4, 0.9];
         let batch = dab_batch(target, style, dab.bounds());
-        assert!(BrushPassPlan::for_device(&batch.style, &cached.device).direct.is_some());
         let contact = FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame };
         crate::test_support::submit_ready(&mut cached, contact).unwrap(); crate::test_support::submit_ready(&mut native, contact).unwrap();
         let actual = display_pixels(&cached);
-        assert!(actual != before, "{name} burnt={burnt} direct paint must visibly change native alpha output");
+        assert!(actual != before, "{name} burnt={burnt} stamp edged paint must visibly change native alpha output");
         let expected = pixels(&native, crate::test_support::document_texture(&native));
         let error = quality(&actual, &expected, cached.scale_display.as_ref().unwrap().plan, cached.scale_display.as_ref().unwrap().texture().format());
-        assert!(error[2] < 2e-5, "{name} burnt={burnt} direct paint must match native recomposition: {error:?}");
-        assert!(!cached.in_place_dry_material(&batch), "direct fragment stores cannot claim tracked compute output");
+        assert!(error[2] < 2e-5, "{name} burnt={burnt} stamp edged paint must match native recomposition: {error:?}");
         assert!(cached.changed_cells.as_ref().unwrap().reusable(target, [0, 0]).is_none());
         assert_eq!(cached.metrics.native_effect_reuse_candidate_cells, candidates);
         assert!(cached.metrics.native_effect_forced_cells > forced);
@@ -1155,7 +1154,7 @@ fn fused_prediction_one_pixel_compares_signed_zero_and_tiny_alpha_bits() {
         r.queue.write_texture(texture.as_image_copy(),&bytes,wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(16),rows_per_image:Some(1)},texture.size());
         let components=new.map(|v|format!("bitcast<f32>({}u)",v.to_bits())).join(",");
         let source=format!("{}\n@compute @workgroup_size(1) fn comparison_test() {{load_dry_destination(vec2<u32>(0u));store_dry_color(vec2<u32>(0u),vec4<f32>({components}));}}",
-            crate::dry_material::material_source(r.device.working_space(),r.device.float_sampling_wgsl(),crate::dry_material::Entries::Kernel(crate::dry_material::Start::Stored,0),u32::MAX,MaterialOperation::Deposit));
+            crate::dry_material::material_source(r.device.working_space(),r.device.float_sampling_wgsl(),crate::dry_material::Entries::Kernel(crate::dry_material::Start::Stored,false),u32::MAX,MaterialOperation::Deposit));
         let shader=r.device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("actual in-place store compare helper"),
             source:wgpu::ShaderSource::Wgsl(source.into())});
         let pipeline=r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("tracked one-pixel bit compare"),layout:None,module:&shader,entry_point:Some("comparison_test"),compilation_options:Default::default(),cache:None});

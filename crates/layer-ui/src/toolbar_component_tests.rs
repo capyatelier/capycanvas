@@ -1551,6 +1551,7 @@ fn slider_stamp_coalesces_full_brush_keys_and_rejects_stale_owners() {
     assert!(!unchanged.pending && unchanged.alpha.is_empty(),"completed pixels are delivered once");
     assert_eq!(s.renderer_mut().requests.len(),1);
     let mut brush=s.engine.configured_brush().clone();
+    brush.contact=None;
     brush.tip=layer_core::BrushTip::Mask(AssetId::from("preview-test"));
     s.engine.set_brush(brush.clone()).unwrap();
     let pending=s.toolbar_stamp(context,Some(first)).unwrap().unwrap();
@@ -1559,7 +1560,7 @@ fn slider_stamp_coalesces_full_brush_keys_and_rejects_stale_owners() {
     assert_eq!(s.renderer_mut().requests[1].1.style.tip,brush.tip);
     let second=s.renderer_mut().requests[1].0;
     brush.tip=layer_core::BrushTip::AnalyticEllipse;
-    brush.grain=Some(layer_core::BrushGrain{depth:0.5});
+    brush.grain=Some(layer_core::BrushGrain::paper(0.5));
     s.engine.set_brush(brush.clone()).unwrap();
     let pending=s.toolbar_stamp(context,Some(first)).unwrap().unwrap();
     assert!(pending.pending && pending.alpha.is_empty());

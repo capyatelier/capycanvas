@@ -169,7 +169,6 @@ pub(super) struct Recipes {
     pub sampler: wgpu::Sampler,
     pub brush_sampler: wgpu::Sampler,
     pub style_layout: wgpu::BindGroupLayout,
-    pub texture_layout: wgpu::BindGroupLayout,
     pub float_texture_layout: wgpu::BindGroupLayout,
     pub advanced_texture_layout: wgpu::BindGroupLayout,
     pub target_layout: wgpu::BindGroupLayout,
@@ -225,7 +224,6 @@ impl Recipes {
             ..Default::default()
         });
         let style_layout = create_style_layout(device);
-        let texture_layout = create_texture_layout(device, true);
         let float_texture_layout = create_texture_layout(device, device.float32_filterable());
         let advanced_texture_layout = create_advanced_texture_layout(device);
         let target_layout = create_target_layout(device);
@@ -245,7 +243,7 @@ impl Recipes {
                 watercolor: &watercolor_layout,
             },
         );
-        let masks = Arc::new(layer_masks::Pipelines::new(device, &style_layout, &target_layout, &texture_layout, &advanced_texture_layout));
+        let masks = Arc::new(layer_masks::Pipelines::new(device, &style_layout, &target_layout, &advanced_texture_layout));
         let selection = Arc::new(selection_clip::Pipelines::new(device));
         let selection_paint = Arc::new(selection_paint::Pipelines::new(device, &advanced_texture_layout));
         let paper = Arc::new(paper::Recipes::new(device));
@@ -254,7 +252,7 @@ impl Recipes {
         let transforms = paint_transform::PaintTransforms::new(device).recipes();
         let portable = Arc::new(portable_blend::Pipelines::new(&device.for_recipe()));
         *device.blend_pipelines.lock().unwrap() = Arc::downgrade(&portable);
-        Self { sampler, brush_sampler, style_layout, texture_layout, float_texture_layout, advanced_texture_layout, target_layout,
+        Self { sampler, brush_sampler, style_layout, float_texture_layout, advanced_texture_layout, target_layout,
             material_layout, edge_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
     }
 }
@@ -271,10 +269,11 @@ mod tests {
         assert!(Arc::ptr_eq(&factory.0, &first.factory.0));
         let second = factory.rasterizer(DocumentColor::default()).unwrap();
         assert!(Arc::ptr_eq(&first.pipelines, &second.pipelines));
-        pollster::block_on(first.compilation.prepare_all([&first.pipelines.export,&first.pipelines.direct[0],&first.pipelines.direct[1]])).unwrap();
+        pollster::block_on(first.compilation.prepare_all([&first.pipelines.export])).unwrap();
+        pollster::block_on(first.compilation.prepare_all([&first.pipelines.stamp.accum[0], &first.pipelines.stamp.resolve[0]])).unwrap();
         assert_eq!(first.pipelines.export.compile(), second.pipelines.export.compile());
-        assert_eq!(first.pipelines.direct[0].compile(), second.pipelines.direct[0].compile());
-        assert_ne!(first.pipelines.direct[0].compile(), second.pipelines.direct[1].compile());
+        assert_eq!(first.pipelines.stamp.accum[0].compile(), second.pipelines.stamp.accum[0].compile());
+        assert_ne!(first.pipelines.stamp.accum[0].compile(), second.pipelines.stamp.resolve[0].compile());
         assert!(Arc::ptr_eq(&first.recipes.masks, &second.recipes.masks));
         assert!(Arc::ptr_eq(&first.recipes.selection, &second.recipes.selection));
         assert!(Arc::ptr_eq(&first.recipes.transforms, &second.recipes.transforms));

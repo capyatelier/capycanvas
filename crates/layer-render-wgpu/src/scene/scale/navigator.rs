@@ -71,7 +71,7 @@ impl Navigator {
             && (contact.is_none() || earlier.contact==contact);
         matches.then_some(earlier.taken)
     }
-    pub(super) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
+    pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
     pub(in crate::scene) fn follows(&self,display:&Cache)->bool {self.contact.is_some() && self.contact==display.contact_id()}
     pub(super) fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
         if let Some(cache)=&self.cache {cache.append_wanted_work(r,packet,scene,windows);}

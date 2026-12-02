@@ -1,9 +1,16 @@
 use super::*;
 use layer_core::{BrushTaper, DefaultBrushPreset, TaperMode};
 
-const MATERIALS: [DefaultBrushPreset; 5] = [
+const STAMPS: [DefaultBrushPreset; 6] = [
+    DefaultBrushPreset::Eraser,
     DefaultBrushPreset::Paintbrush,
+    DefaultBrushPreset::Airbrush,
     DefaultBrushPreset::Marker,
+    DefaultBrushPreset::Spray,
+    DefaultBrushPreset::DualTexture,
+];
+
+const MATERIALS: [DefaultBrushPreset; 3] = [
     DefaultBrushPreset::TexturedFlat,
     DefaultBrushPreset::DryScumble,
     DefaultBrushPreset::TransparentGlaze,
@@ -81,7 +88,11 @@ fn only_uniform_contact_and_dry_flow_brushes_taper() {
     for preset in layer_core::DefaultBrushPreset::ALL {
         let mut brush = layer_core::default_brush(preset);
         brush.taper = taper(TaperMode::Fixed, [2., 2.]);
-        assert_eq!(tapers(&brush), INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset), "{preset:?}");
+        assert_eq!(
+            tapers(&brush),
+            INK.contains(&preset) || MATERIALS.contains(&preset) || DRY.contains(&preset) || STAMPS.contains(&preset),
+            "{preset:?}"
+        );
         brush.taper.mode = TaperMode::Off;
         assert!(!tapers(&brush), "{preset:?}");
     }
@@ -214,6 +225,7 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
         point: crate::test_support::point(d, 0., pressure, d as u32),
         speed: 0.,
         direction_turns: 0.,
+        direction_unwrapped: 0.,
         stroke_distance: d,
     };
     let records: Vec<_> = [(0., 0.2, 0.2), (1., 0.3, 0.9), (2., 0.5, 0.5), (8., 0.6, 0.6), (9., 0.4, 0.7), (10., 0.1, 0.4)]

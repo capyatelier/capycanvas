@@ -387,7 +387,7 @@ impl ToolVariant {
     }
     fn is_active(self, state: &UiState) -> bool {
         match self {
-            Self::BrushGroup { group } => state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.preset) == group,
+            Self::BrushGroup { group } => state.layer_tools.tool == LayerCanvasTool::Paint && tools::group(state.brush.base) == group,
             Self::BrushPreset { id } => state.layer_tools.tool == LayerCanvasTool::Paint && state.brush.preset == id,
             _ => Self::active(state) == Some(self),
         }
@@ -461,7 +461,7 @@ impl UiState {
     ) -> (ToolChoice, bool, String, ToolbarControl) {
         let variant = self.slot_variant(slot);
         let resolved = if matches!(variant, ToolVariant::BrushGroup { .. }) {
-            let preset = if variant.is_active(self) { Some(ToolVariant::BrushPreset { id: self.brush.preset }) }
+            let preset = if variant.is_active(self) { Some(ToolVariant::BrushPreset { id: self.brush.base }) }
                 else { self.tool_slots.get(slot) };
             preset.filter(|preset| slot.member(*preset) == Some(variant)).map_or(variant.control(), ToolVariant::control)
         } else { variant.control() };
@@ -560,7 +560,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn group_tool_set(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> ToolSetView {
-        let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, self.localization()));
+        let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, self.localization()));
         if view.groups.len() == 1 { view.groups.clear(); }
         if matches!(group, ToolControlGroup::Drawing | ToolControlGroup::Sculpt) { return view; }
         let choices: Vec<_> = self.group_choices(group, anchor).into_iter().map(|(_, item)| item).collect();
@@ -579,7 +579,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolControlGroup::Selection | ToolControlGroup::Navigation => { view.groups.clear(); view.subtools = choices; },
             ToolControlGroup::Brush(tool) => {
                 if ToolGroup::ALL.iter().filter(|g| g.holds(tool)).count() > 1 { view.groups = choices; }
-                else { view.subtools = if choices.len() > 1 { choices } else { Vec::new() }; }
+                else {
+                    let own = std::mem::take(&mut view.subtools).into_iter().filter(|item| matches!(item.action,
+                        UiAction::SelectBrush { id } if self.tools.brushes.contains_key(&id) && self.tools.tool_of(id) == Some(tool)));
+                    let choices: Vec<_> = choices.into_iter().chain(own).collect();
+                    view.subtools = if choices.len() > 1 { choices } else { Vec::new() };
+                }
             },
             ToolControlGroup::Drawing | ToolControlGroup::Sculpt => (),
         }
@@ -588,7 +593,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn current_tool_set(&self) -> ToolSetView {
         let Some((group, anchor)) = self.active_tool_group() else {
-            let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, self.localization()));
+            let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, self.localization()));
             view.subtools.splice(0..0, self.vector_eraser_modes());
             return view;
         };
@@ -662,7 +667,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolControlGroup::Drawing => self.tools.command_preset_in(CommandId::DrawingBrush, &self.state.brush, self.layer_interaction.tool).unwrap(),
             ToolControlGroup::Sculpt => self.tools.command_preset_in(CommandId::Sculpt, &self.state.brush, self.layer_interaction.tool).unwrap(),
         };
-        let variant = ToolVariant::BrushGroup { group: tools::group(id) };
+        let variant = ToolVariant::BrushGroup { group: tools::group(self.tools.base_id(id)) };
         if group.contains(variant) { variant } else { ToolVariant::BrushPreset { id } }
     }
     pub(crate) fn remember_tool_slots(&mut self) {
@@ -674,7 +679,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         for slot in ToolSlotId::ALL {
             if let Some(variant) = slot.active(&self.state) {
                 let variant = if matches!(variant, ToolVariant::BrushGroup { .. }) {
-                    ToolVariant::BrushPreset { id: self.state.brush.preset }
+                    ToolVariant::BrushPreset { id: self.state.brush.base }
                 } else { variant };
                 self.state.tool_slots.remember(slot, variant);
             }
@@ -766,7 +771,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return (columns, tool_set, false);
         };
         let view = match group {
-            Some(group @ (ToolControlGroup::Drawing | ToolControlGroup::Sculpt)) => Some(ToolSetView {
+            Some(group @ (ToolControlGroup::Drawing | ToolControlGroup::Sculpt)) => Some(ToolSetView { edit: None,
                 groups: self.group_choices(group, None).into_iter().map(|(_, item)| item).collect(),
                 subtools: self.current_tool_set().subtools,
             }),
@@ -904,7 +909,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         let variant = self.group_variant(group);
-        if let Some(reason) = self.command_disabled_reason(variant.command()) {
+        let command = match variant { ToolVariant::BrushPreset { id } => self.tools.tool_of(id).map_or(variant.command(), Tool::command), _ => variant.command() };
+        if let Some(reason) = self.command_disabled_reason(command) {
             return Err(reason);
         }
         let selected = variant.is_active(&self.state);

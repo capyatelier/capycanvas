@@ -22,7 +22,10 @@ enum FilterInsertion {
 }
 
 pub(crate) fn blend_label(blend: layer_core::LayerBlend, l: &Localizer) -> Arc<str> {
-    l.text(match blend {
+    l.text(blend_message(blend))
+}
+pub(crate) fn blend_message(blend: layer_core::LayerBlend) -> MessageId {
+    match blend {
         layer_core::LayerBlend::Normal => MessageId::RESOURCES_BLEND_NORMAL,
         layer_core::LayerBlend::Multiply => MessageId::RESOURCES_BLEND_MULTIPLY,
         layer_core::LayerBlend::Screen => MessageId::RESOURCES_BLEND_SCREEN,
@@ -48,7 +51,7 @@ pub(crate) fn blend_label(blend: layer_core::LayerBlend, l: &Localizer) -> Arc<s
         layer_core::LayerBlend::Saturation => MessageId::RESOURCES_BLEND_SATURATION,
         layer_core::LayerBlend::Luminosity => MessageId::RESOURCES_BLEND_LUMINOSITY,
         layer_core::LayerBlend::PassThrough => MessageId::RESOURCES_BLEND_PASS_THROUGH,
-    })
+    }
 }
 pub(crate) fn resource_label(label: &ResourceLabel, l: &Localizer) -> Arc<str> {
     match label {

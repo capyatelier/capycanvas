@@ -54,6 +54,7 @@ impl Scene {
             dabs: &[],
             dab_batches: &[],
             restore_rasters: &[],
+            stamp_publication: None,
             reset_layers: false,
             composite_all: true,
             time_seconds: snapshot.context.elapsed,

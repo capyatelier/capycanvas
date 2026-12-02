@@ -111,6 +111,7 @@ command-rotate-right = Ruota vista di 90° a destra
 command-flip-horizontal = Rifletti vista orizzontalmente
 command-flip-vertical = Rifletti vista verticalmente
 command-settings = Preferenze
+command-edit-brush = Modifica pennello…
 command-toggle-theme = Modalità scura
 command-add-layer = Nuovo livello
 command-delete-layer = Elimina livello

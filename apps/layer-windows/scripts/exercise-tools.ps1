@@ -296,24 +296,24 @@ Wait-Until {[Math]::Abs((Value 'flow')-.42) -lt .0001} 'Flow did not restore aft
 # Native focus can leave the field before an accessibility invocation runs.
 # That may commit to the old brush; the detached draft must never overwrite
 # the newly selected brush, including when focus moves again afterwards.
-Select-Preset 7
-$markerFlow=Value 'flow'
+Select-Preset 44
+$otherFlow=Value 'flow'
 Select-Preset 1
 Draft 'flow' '77'
-Select-Preset 7
+Select-Preset 44
 Check-Projection
 Focus (Field 'opacity')
-Wait-Until {[Math]::Abs((Value 'flow')-$markerFlow) -lt .0001} 'Detached draft overwrote the new brush'
+Wait-Until {[Math]::Abs((Value 'flow')-$otherFlow) -lt .0001} 'Detached draft overwrote the new brush'
 Select-Preset 1
 if(((Field 'flow').GetRuntimeId() -join ':') -ne $original){throw 'Same-schema preset changes replaced the flow editor'}
 Draft 'flow' '63';Focus (Field 'opacity')
 Wait-Until {[Math]::Abs((Value 'flow')-.63) -lt .0001} 'Retained flow editor did not edit G-Pen'
-Select-Preset 7
-Wait-Until {((Field 'flow').GetRuntimeId() -join ':') -eq $original -and [Math]::Abs((Value 'flow')-$markerFlow) -lt .0001} 'Editing G-Pen changed Marker flow or replaced its retained editor'
+Select-Preset 44
+Wait-Until {((Field 'flow').GetRuntimeId() -join ':') -eq $original -and [Math]::Abs((Value 'flow')-$otherFlow) -lt .0001} 'Editing G-Pen changed Monoline flow or replaced its retained editor'
 Draft 'flow' '61';Focus (Field 'opacity')
-Wait-Until {[Math]::Abs((Value 'flow')-.61) -lt .0001} 'Retained flow editor did not edit Marker'
+Wait-Until {[Math]::Abs((Value 'flow')-.61) -lt .0001} 'Retained flow editor did not edit Monoline'
 Select-Preset 1
-Wait-Until {((Field 'flow').GetRuntimeId() -join ':') -eq $original -and [Math]::Abs((Value 'flow')-.63) -lt .0001} 'Editing Marker changed G-Pen flow or replaced its retained editor'
+Wait-Until {((Field 'flow').GetRuntimeId() -join ':') -eq $original -and [Math]::Abs((Value 'flow')-.63) -lt .0001} 'Editing Monoline changed G-Pen flow or replaced its retained editor'
 if(!@((Model).layout.groups|Where-Object active -eq 'layers').Count){
     Invoke-Id 'column-icon-layers'
     Wait-Until {@((Model).layout.groups|Where-Object active -eq 'layers').Count -gt 0} 'Layers column did not open'

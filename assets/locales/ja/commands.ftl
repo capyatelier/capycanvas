@@ -111,6 +111,7 @@ command-rotate-right = 表示を右に90°回転
 command-flip-horizontal = 表示を左右反転
 command-flip-vertical = 表示を上下反転
 command-settings = 環境設定
+command-edit-brush = ブラシを編集…
 command-toggle-theme = ダークモード
 command-add-layer = 新規レイヤー
 command-delete-layer = レイヤーを削除

@@ -374,7 +374,7 @@ fn blend_on_paper(preset: P, depth: f32, pressure: f32, passes: u64) -> (Vec<[f6
     halves(&mut canvas, BLUE, RED);
     let before = canvas.composite();
     let mut brush = brush(preset, 40.);
-    brush.grain = Some(layer_core::BrushGrain { depth });
+    brush.grain = Some(layer_core::BrushGrain::paper(depth));
     let style = on_paper(&brush, "cold_press");
     for pass in 0..passes {
         canvas.styled_stroke(pass + 1, style.clone(), &pressed(&brush, &line([66., 4.], [66., 124.]), pressure), 6);
@@ -537,7 +537,7 @@ fn zero_texture_strength_blends_as_if_there_were_no_paper() {
         blind.stroke(1, &brush, &pressed(&brush, &line([66., 4.], [66., 124.]), 0.6), 6, false);
         let mut flat = canvas();
         halves(&mut flat, BLUE, RED);
-        brush.grain = Some(layer_core::BrushGrain { depth: 0. });
+        brush.grain = Some(layer_core::BrushGrain::paper(0.));
         flat.styled_stroke(1, on_paper(&brush, "cold_press"), &pressed(&brush, &line([66., 4.], [66., 124.]), 0.6), 6);
         assert_eq!(blind.composite(), flat.composite(), "{preset:?} at 0% Texture strength ignores the paper");
     }

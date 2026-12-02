@@ -902,7 +902,7 @@ fn mixed_tracking_marks_only_actual_canonical_changes() {
         for expected in [1u32,0u32] {
             let inputs:Vec<_>=pages.iter().map(|page|(page.clone(),RasterTile::pending(color.paint_descriptor()),LayerColorMode::FullColor)).collect();
             let count=inputs.len();
-            let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count]).unwrap();
+            let mut job=r.native_capture_job(NativeFrame {capture:None,publications:Vec::new(),canonical_pages:Vec::new()},inputs,(0..count).map(|_|None).collect(),vec![None;count],vec![None;count],None).unwrap();
             job.changes=vec![None,Some(flags.clone())];
             submit_encoded(&mut r,|r,commands| {
                 commands.clear_buffer(&flags,16,None);
@@ -967,7 +967,7 @@ fn native_capture_pass_budget_keeps_mixed_plane_jobs_in_one_encoder() {
         rewrite_working(&mut r, &mut layers);
         while !r.raster_ready() { std::thread::yield_now(); }
         reconcile(&mut r, packet(&layers, false), &[]);
-        let mut job = r.prepare_native_rasters(layers.scene(),None).unwrap().unwrap();
+        let mut job = r.prepare_native_rasters(layers.scene(), None, None).unwrap().unwrap();
         assert!(job.inputs.len() > MAX_BATCH_TILES);
         assert!(job.inputs.iter().any(|(t, _, _)| t.format() == wgpu::TextureFormat::Rgba32Float));
         assert!(job.inputs.iter().any(|(t, _, _)| t.format() == wgpu::TextureFormat::R32Float));
@@ -1026,7 +1026,7 @@ fn abandoned_native_frame_fails_roots_and_tile_waiters_without_submitting_edits(
     reconcile(&mut r, packet(&layers, false), &[]);
     let mut encoder = submission::CommandEncoder::new(&r.device, &Default::default());
     let frame = r
-        .encode_native_rasters(layers.scene(), &mut encoder)
+        .encode_native_rasters(layers.scene(), None, &mut encoder)
         .unwrap()
         .unwrap();
     let tickets: Vec<_> = frame
@@ -1079,7 +1079,7 @@ fn settle_completed_capture(preview_fits: bool) {
     let dab = |page: u32| layer_render::Dab { center: layer_core::Point { x: (page * PAGE_SIZE + PAGE_SIZE / 2) as f32, y: (PAGE_SIZE / 2) as f32 },
         ..crate::layer_tests::dab([0.25, 0.5, 0.75, 1.]) };
     let preview = |dab: &layer_render::Dab| DabBatch { kind: DabBatchKind::Preview, stroke_id: layer_core::StrokeId(2), stroke_end: false,
-        ..crate::test_support::dab_batch(id, crate::tests::test_style(BrushExecution::Dry), dab.bounds()) };
+        ..crate::test_support::dab_batch(id, crate::tests::test_style(BrushExecution::Wet), dab.bounds()) };
     let near = [dab(0)];
     let near_preview = [preview(&near[0])];
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &near, dab_batches: &near_preview, ..packet(&layers, false) }).unwrap();
@@ -1098,7 +1098,12 @@ fn settle_completed_capture(preview_fits: bool) {
     r.scene_pipelines.source = crate::scene::Pipelines::new(&r.device).source;
     r.set_preparation_wake(Arc::new(|| {}));
     r.wait_idle().unwrap();
-    r.settling = Some(crate::artwork::PendingFrame::new(Arc::new(crate::artwork::Frame::new(frame, Default::default())), frame.view, layer_core::StrokeId(1)));
+    r.settling = Some(crate::artwork::PendingFrame::new(
+        Arc::new(crate::artwork::Frame::new(frame, Default::default())),
+        frame.view,
+        layer_core::StrokeId(1),
+        None,
+    ));
     let submissions = r.metrics.submissions;
     let captured = |r: &WgpuRasterizer| r.settling.as_ref().and_then(|pending| pending.capture.as_ref()).is_some_and(|capture| capture.complete());
     wait_until("the settlement completes its capture", || {
@@ -1570,7 +1575,7 @@ fn fill_contact_pixels(binding: layer_core::paper::PaperBinding, strength: f32, 
     set_color(&mut doc, color);
     paint_mut(&mut doc).raster = RasterRevision::pending();
     let mut style = crate::tests::test_style(BrushExecution::Dry);
-    style.grain = Some(layer_core::BrushGrain { depth: strength });
+    style.grain = Some(layer_core::BrushGrain::paper(strength));
     style.paper = Some(binding);
     style.rendering.accumulation = layer_core::BrushAccumulation::Flow;
     style.contact = Some(layer_core::BrushContact { paper: 1., pressure_gain: 1., dry: Some(layer_core::BrushDryMedia {
@@ -1900,7 +1905,7 @@ fn native_mask_capture_consumes_preflight_and_preserves_unchanged_working_names(
             let mut commands=submission::CommandEncoder::new(&r.device,&Default::default());
             let receipt=commands.submission();
             r.layer_masks.prepare(&r.device,&mut commands,(document.scene(),&[],None),[256;2],false,&mut r.selection_clip).unwrap();
-            let mut job=r.prepare_native_rasters(document.scene(),Some(&receipt)).unwrap().unwrap();
+            let mut job=r.prepare_native_rasters(document.scene(),None,Some(&receipt)).unwrap().unwrap();
             assert_eq!(job.comparisons.as_ref().unwrap().buffer(),&reserved,"capture must consume the pre-authored admission");
             let tile=job.inputs[0].1.clone();assert_eq!(tile.content_version().resolved(),None);
             while r.step_native_rasters(&mut job,&mut commands).unwrap() {}
