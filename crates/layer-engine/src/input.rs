@@ -342,6 +342,17 @@ impl<T> InputConsumer<T> {
     }
 }
 
+const PREDICTED_POINTS: usize = 32;
+
+pub(crate) fn extend_prediction(predicted: &mut Vec<StrokePoint>, point: StrokePoint) {
+    if predicted.last().is_some_and(|last| point.elapsed_micros <= last.elapsed_micros) {
+        predicted.clear();
+    } else if predicted.len() == PREDICTED_POINTS {
+        predicted.remove(0);
+    }
+    predicted.push(point);
+}
+
 #[derive(Debug, Default)]
 pub struct StrokeBuilder {
     real: Vec<StrokePoint>,
@@ -355,7 +366,7 @@ impl StrokeBuilder {
     pub fn with_capacity(samples: usize) -> Self {
         Self {
             real: Vec::with_capacity(samples),
-            predicted: Vec::with_capacity(32),
+            predicted: Vec::with_capacity(PREDICTED_POINTS),
             start_ns: None,
             last_event: None,
             tilt: TiltCurve::default(),
@@ -380,10 +391,7 @@ impl StrokeBuilder {
         };
         let point = calibrated_stroke_point(event, transform, curve, &self.tilt, start_ns);
         if event.flags.contains(SampleFlags::PREDICTED) {
-            if self.predicted.len() == 32 {
-                self.predicted.remove(0);
-            }
-            self.predicted.push(point);
+            extend_prediction(&mut self.predicted, point);
         } else {
             self.predicted.clear();
             self.last_event = Some(event);
@@ -724,5 +732,23 @@ mod tests {
         assert_eq!(builder.predicted_points()[0].position.x, 70.);
         assert_eq!(builder.real_points().len(), 1);
         assert_eq!(builder.finish().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_prediction_delivered_without_a_new_real_sample_replaces_the_previous_one() {
+        let mut builder = StrokeBuilder::with_capacity(8);
+        builder.begin(PenEvent { phase: PenPhase::Down, ..event(1, false) }, ViewTransform::IDENTITY, PressureCurve::default());
+        let deliver = |builder: &mut StrokeBuilder, turn: f32| for sequence in 2..5 {
+            let mut predicted = event(sequence, true);
+            predicted.surface_position.y += turn * sequence as f32;
+            builder.push(predicted, ViewTransform::IDENTITY, PressureCurve::default());
+        };
+        deliver(&mut builder, 0.);
+        deliver(&mut builder, 2.);
+        let trajectory: Vec<_> = builder.predicted_points().iter().map(|p| (p.elapsed_micros, p.position.y)).collect();
+        assert_eq!(trajectory, [(1000, 20.), (2000, 22.), (3000, 24.)],
+            "the platform tip reads one ascending trajectory from the latest delivery");
+        builder.push(event(5, false), ViewTransform::IDENTITY, PressureCurve::default());
+        assert!(builder.predicted_points().is_empty());
     }
 }

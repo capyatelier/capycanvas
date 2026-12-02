@@ -2,6 +2,7 @@ use super::{Accuracy, Event, Policy, Sample};
 use crate::{
     PenEvent, PenPhase,
     feedback::{PredictionState, TipSource},
+    input::extend_prediction,
     recording::Record,
 };
 use layer_core::{Point, StrokePoint};
@@ -186,12 +187,7 @@ fn replay_contacts(
                     platform.clear();
                     summary.samples += 1;
                 }
-                Event::Predicted(sample) => {
-                    if platform.len() == 32 {
-                        platform.remove(0);
-                    }
-                    platform.push(point(sample)?);
-                }
+                Event::Predicted(sample) => extend_prediction(&mut platform, point(sample)?),
                 Event::Stationary(sample) => real.push(point(sample)?),
                 Event::Replace(index, sample) => {
                     traced_real = traced_real.min(index);
