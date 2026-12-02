@@ -272,8 +272,17 @@ impl WgpuRasterizer {
         terms
     }
     pub(crate) fn frame_work(&self) -> bool {
+        self.frame_work_filtered(|_| true)
+    }
+    fn frame_work_filtered(&self, include: impl Fn(&'static str) -> bool) -> bool {
         let slot = self.frame_slot_blocked();
-        self.visit_outstanding(|term, state| if self.term_unwoken(slot, term, state) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) })
+        self.visit_outstanding(|term, state| {
+            if include(term) && self.term_unwoken(slot, term, state) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
     }
     pub fn completion_edge(&self) -> bool {
         let Some(wake) = self.preparation_wake.as_ref().filter(|_| self.gpu_results_pending()) else { return false; };
@@ -283,13 +292,17 @@ impl WgpuRasterizer {
         self.color_sample_ready() || self.selection_paint_ready() || self.region_results_awaited()
             || self.filter_previews_ready() || self.effect_validation_pending() || self.brush_stamp_ready()
     }
-    pub(crate) fn frame_demand(&self) -> FrameDemand {
-        if self.region_step_runnable() || self.completion_edge() || self.frame_work() { return FrameDemand::Work; }
-        if self.scene_tiers.display.settle() && self.frame_work() { return FrameDemand::Work; }
+    fn demand_with(&self, include_worker_work: bool) -> FrameDemand {
+        let include = |term: &'static str| include_worker_work || !matches!(term, "held decode results" | "decodes");
+        if include_worker_work && (self.region_step_runnable() || self.completion_edge()) { return FrameDemand::Work; }
+        if self.frame_work_filtered(include) { return FrameDemand::Work; }
+        if self.scene_tiers.display.settle() && self.frame_work_filtered(include) { return FrameDemand::Work; }
         #[cfg(debug_assertions)]
         self.assert_blocked_inputs_outstanding();
         self.presentation_due().into_iter().chain(self.wet.quiet_due()).min().map_or(FrameDemand::Wait, FrameDemand::WaitUntil)
     }
+    pub(crate) fn frame_demand(&self) -> FrameDemand { self.demand_with(true) }
+    pub fn host_frame_demand(&self) -> FrameDemand { self.demand_with(false) }
     #[cfg(debug_assertions)]
     fn assert_blocked_inputs_outstanding(&self) {
         let decodes = self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.pending())
@@ -398,5 +411,30 @@ mod tests {
         let (tx, abandoned) = Delivery::<u32>::channel(&loss);
         drop(tx);
         assert_eq!(abandoned.take(), lost, "a producer dropped by the loss reports the loss");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn host_frame_demand_excludes_held_decode_results_and_drains_them_on_worker() {
+        use crate::{object_image_mips::{PreparedImageWork, PreparedMipTile, prepare_image_tile}, scene::sources::SourceUse};
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let source = layer_core::color::source::rgba8_source([64, 64], |_, _| [80, 120, 160, 255]);
+        let space = r.device.working_space();
+        let pixels = prepare_image_tile(&source, [0; 2], space, &r.device.source_samples, None).unwrap();
+        pollster::block_on(r.compilation.prepare_all([&r.scene_pipelines.source.pipeline, &r.scene_pipelines.source.integer])).unwrap();
+        r.source_results.push_back((space, PreparedImageWork::Image(PreparedMipTile {
+            class: crate::residency::Class::Visible,
+            use_: SourceUse::Exact,
+            id: layer_core::PortableId::random(),
+            source,
+            coordinate: [0; 2],
+            pixels: Ok(pixels),
+        }), r.scene_tiers.ram.charge(0)));
+        assert!(r.has_ready_decodes());
+        assert_eq!(r.frame_demand(), FrameDemand::Work);
+        assert_eq!(r.host_frame_demand(), FrameDemand::Wait);
+        assert!(r.drain_ready_decodes().unwrap());
+        assert!(!r.has_ready_decodes());
+        assert_eq!(r.frame_demand(), FrameDemand::Wait);
+        assert_eq!(r.host_frame_demand(), FrameDemand::Wait);
     }
 }

@@ -3274,6 +3274,40 @@ impl WgpuRasterizer {
         }
         Ok(())
     }
+    fn decode_queue_ready(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if !self.browser_image_result.borrow().is_empty() { return true; }
+        self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready())
+    }
+    pub fn has_ready_decodes(&self) -> bool {
+        self.held_result_ready() || self.decode_queue_ready()
+    }
+    pub fn drain_ready_decodes(&mut self) -> Result<bool, GpuRasterError> {
+        let queue_ready = self.decode_queue_ready();
+        if self.source_results.is_empty() && !queue_ready { return Ok(false); }
+        let mut progressed = false;
+        if !self.source_tiles.borrow().uploads_full(residency::Class::Visible)
+            && (queue_ready || self.held_result_ready())
+        {
+            let before = self.preparation_progress;
+            let mut encoder = submission::CommandEncoder::new(
+                &self.device,
+                &wgpu::CommandEncoderDescriptor { label: Some("worker decode drain") },
+            );
+            self.drain_image_decodes(&mut encoder)?;
+            progressed = self.preparation_progress != before || encoder.has_work();
+            if encoder.has_work() {
+                self.uploads.finish(&encoder);
+                encoder.submit(&self.queue);
+            }
+        }
+        let upload_wait = (self.decode_queue_ready() && self.source_tiles.borrow().uploads_full(residency::Class::Visible))
+            || self.source_results.iter().any(|(_, result, _)| !self.decode_result_admitted(result));
+        if upload_wait && let Some(wake) = &self.preparation_wake {
+            self.device.on_next_completion(wake);
+        }
+        Ok(progressed)
+    }
     pub(crate) fn register_image_decode_waker(&self,wake:&std::task::Waker) {
         #[cfg(not(target_arch="wasm32"))]
         if let Some((_,queue))=&self.moving_decode {queue.register_waker(wake);}

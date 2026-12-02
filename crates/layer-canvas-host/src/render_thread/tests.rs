@@ -1791,6 +1791,10 @@ struct QuietWorker {
 
 impl QuietWorker {
     fn start(extent: [u32; 2], prepare_regions: bool) -> Self {
+        Self::start_with_viewport(extent, extent, prepare_regions)
+    }
+
+    fn start_with_viewport(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool) -> Self {
         struct QuietSurface {
             presented: mpsc::Sender<()>,
             pause_before_sleep: Arc<AtomicUsize>,
@@ -1884,7 +1888,7 @@ impl QuietWorker {
             None,
         ).unwrap();
         worker.geometry = Some(Geometry { position: [0, 0], scale: 1, corner_radius: 0. });
-        let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let view = ViewState { width_px: viewport[0], height_px: viewport[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !worker.ready().unwrap() {
             assert!(woke_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok());
@@ -2191,4 +2195,99 @@ fn worker_ignores_stale_region_generation_and_serves_replacement_after_cancel() 
     harness.stop();
     let output = result.expect("replacement region reply arrived").expect("replacement region succeeded");
     assert_eq!(output.request_id(), 2);
+}
+
+#[test]
+fn cold_photo_thumbnail_does_not_demand_host_frames() {
+    let mut harness = QuietWorker::start_with_viewport([4096, 2048], [256, 256], false);
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut quiet_since = None;
+    while std::time::Instant::now() < settle_deadline {
+        let _ = harness.worker.ready().unwrap();
+        let demand = harness.worker.next_frame();
+        if demand == FrameDemand::Work && harness.worker.can_submit() {
+            harness.submit_doc(&[], false);
+            quiet_since = None;
+            continue;
+        }
+        if demand == FrameDemand::Wait && harness.worker.in_flight.load(Ordering::Acquire) == 0 {
+            let since = *quiet_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= Duration::from_millis(200) {
+                break;
+            }
+        } else {
+            quiet_since = None;
+        }
+        let wait = Duration::from_millis(200);
+        if harness.woke_rx.recv_timeout(wait).is_ok() {
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+    }
+    while harness.woke_rx.try_recv().is_ok() {}
+    let target = layer_render::ThumbnailTarget::Source(harness.target);
+    let started = std::time::Instant::now();
+    harness.worker.request_thumbnail(11, target).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut image = None;
+    let mut host_frames = 0usize;
+    while std::time::Instant::now() < deadline {
+        let _ = harness.worker.ready().unwrap();
+        if let Some(result) = harness.worker.take_thumbnail() {
+            image = Some(result.unwrap());
+            break;
+        }
+        if harness.worker.next_frame() == FrameDemand::Work && harness.worker.can_submit() {
+            harness.submit_doc(&[], false);
+            host_frames += 1;
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(50))).is_ok() {
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+    }
+    let elapsed = started.elapsed();
+    let final_demand = harness.worker.next_frame();
+    harness.stop();
+    let image = image.expect("cold photo thumbnail must finish");
+    assert_eq!(image.request_id, 11);
+    assert_eq!([image.width, image.height], [32, 32]);
+    assert_eq!(host_frames, 0, "worker thumbnail preparation demanded {host_frames} host frames in {elapsed:?}");
+    assert_eq!(final_demand, FrameDemand::Wait);
+}
+
+#[test]
+fn worker_drains_cold_display_decode_and_wakes_host_frame() {
+    let mut harness = QuietWorker::start_with_viewport([2048, 1024], [256, 256], false);
+    harness.view.document_to_surface = [1., 0., 0., 1., -1536., -512.];
+    harness.submit_doc(&[], false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut presented = false;
+    let mut follow_up_frames = 0usize;
+    while std::time::Instant::now() < deadline {
+        let _ = harness.worker.ready().unwrap();
+        while harness.presented_rx.try_recv().is_ok() {
+            presented = true;
+        }
+        if harness.worker.next_frame() == FrameDemand::Work && harness.worker.can_submit() {
+            harness.submit_doc(&[], false);
+            follow_up_frames += 1;
+            continue;
+        }
+        if presented
+            && harness.worker.in_flight.load(Ordering::Acquire) == 0
+            && harness.worker.next_frame() == FrameDemand::Wait
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(50))).is_ok() {
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+    }
+    let final_demand = harness.worker.next_frame();
+    harness.stop();
+    assert!(presented, "panned cold photo view must present after its decode finishes");
+    assert!(follow_up_frames >= 1, "display waiting on a cold decode must wake a host follow-up frame");
+    assert_eq!(final_demand, FrameDemand::Wait);
 }

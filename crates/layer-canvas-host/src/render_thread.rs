@@ -2222,7 +2222,7 @@ impl Worker {
                 }
                 if had_pending {
                     self.pending_present |= self.presenter.needs_present(&self.renderer, view, self.surround);
-                    if !self.renderer.has_pending_submission() && self.renderer.next_frame() == FrameDemand::Work {
+                    if !self.renderer.has_pending_submission() && self.renderer.host_frame_demand() == FrameDemand::Work {
                         wake_canvas(&self.wake, &self.presented_chrome);
                     }
                     self.check_backing_publications();
@@ -2343,6 +2343,18 @@ impl Worker {
             let next = match queued {
                 Some(command) => Ok(command),
                 None => {
+                    if thumbnail_ready && thumbnail_waiting && self.renderer.has_ready_decodes() {
+                        thumbnail_progress = true;
+                        thumbnail_waiting = false;
+                    }
+                    if self.initial_completion.is_none()
+                        && !(thumbnail_ready && thumbnail_progress)
+                        && self.renderer.drain_ready_decodes().map_err(error)?
+                        && thumbnail_waiting
+                    {
+                        thumbnail_progress = true;
+                        thumbnail_waiting = false;
+                    }
                     let quiet = last_canvas_frame + Duration::from_millis(50);
                     let display = !self.hidden && (self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                         || self.child.feedback_pending() || self.launch_frame.submitted || self.presenter.screen_check_busy());
@@ -2359,18 +2371,16 @@ impl Worker {
                     let screen = if self.hdr_encoding.is_some() { FrameDemand::after(Duration::from_millis(100)) }
                         else if self.child.watching_display() || self.screen_check.is_some() { FrameDemand::after(SCREEN_CHECK_DELAY) }
                         else { FrameDemand::Wait };
-                    let renderer = self.publish_demand(report);
-                    let worker = match renderer {
+                    let host = self.publish_demand(report);
+                    let worker = if self.renderer.region_step_runnable()
+                        || self.renderer.completion_edge()
+                        || (host == FrameDemand::Work && (self.renderer.has_pending_submission() || frame_admissible))
+                    {
                         FrameDemand::Work
-                            if self.renderer.region_step_runnable()
-                                || self.renderer.has_pending_submission()
-                                || self.renderer.completion_edge()
-                                || frame_admissible =>
-                        {
-                            FrameDemand::Work
-                        }
-                        FrameDemand::WaitUntil(deadline) => FrameDemand::WaitUntil(deadline),
-                        _ => FrameDemand::Wait,
+                    } else if let FrameDemand::WaitUntil(deadline) = host {
+                        FrameDemand::WaitUntil(deadline)
+                    } else {
+                        FrameDemand::Wait
                     };
                     let demand = [worker, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
                         .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
@@ -2937,7 +2947,7 @@ impl Worker {
     fn publish_demand(&self, report: &FrameReport) -> FrameDemand {
         let settling = self.renderer.has_pending_submission();
         report.settling.store(settling, Ordering::Release);
-        let demand = self.renderer.next_frame();
+        let demand = self.renderer.host_frame_demand();
         let pending = demand == FrameDemand::Work;
         let settled = !pending
             && !settling
