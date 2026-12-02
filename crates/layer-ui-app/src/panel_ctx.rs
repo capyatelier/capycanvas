@@ -14,16 +14,15 @@ use ctk_scene::{
 };
 use ctk::{
     NavigatorOverviewSpec, ResolvedColors, ScrollBinding, ScrollKey,
-    SliderController, SliderId, in_scroll_hit_range, paint_axis_slider, paint_compact_slider,
-    paint_labeled_slider, paint_menu_button, paint_separator, slider_thumb_offset,
+    SliderController, SliderId, SubtreeTransform, in_scroll_hit_range, paint_axis_slider,
+    paint_compact_slider, paint_labeled_slider, paint_menu_button, paint_separator,
+    slider_thumb_offset,
 };
 
 use crate::inventory::{ElementKind, PanelInventory};
 use crate::color_shaders::{GradientBarStop, GradientInterpolation, gradient_bar_cmd};
 use crate::hit::{HitRegistry, HitTarget};
-use crate::property_nodes::{
-    PropertyNodeAllocator, PropertyTarget, SliderTransformBinding, SubtreeTransform,
-};
+use crate::property_nodes::{PropertyNodeAllocator, PropertyTarget, SliderTransformBinding};
 use crate::theme::UiTheme;
 
 pub mod scroll_keys {

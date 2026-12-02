@@ -22,14 +22,6 @@ pub struct SliderTransformBinding {
     pub vertical: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SubtreeTransform {
-    pub id: TransformId,
-    pub parent: Option<TransformId>,
-    pub translation: [f32; 2],
-    pub scale: [f32; 2],
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScenePropertyNodes {
     pub groups: HashMap<u32, TransformId>,
@@ -138,22 +130,5 @@ impl PropertyNodeAllocator {
             tree.push(None, [0.0, 0.0], [1.0, 1.0]);
         }
         tree
-    }
-}
-
-pub fn write_transform_node(
-    tree: &mut TransformTree,
-    id: TransformId,
-    parent: Option<TransformId>,
-    translation: [f32; 2],
-    scale: [f32; 2],
-) {
-    while tree.len() <= id.0 as usize {
-        tree.push(None, [0.0, 0.0], [1.0, 1.0]);
-    }
-    if let Some(node) = tree.get_mut(id) {
-        node.parent = parent;
-        node.translation = translation;
-        node.scale = scale;
     }
 }

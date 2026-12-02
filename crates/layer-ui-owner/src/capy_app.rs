@@ -1,9 +1,6 @@
 use crate::owner::OwnerSender;
 use crate::owner_state::{OwnerMsg, dark_theme_override_from_env};
-use ctk::{
-    DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent, KeyPress, MouseButton,
-    PointerPhase, ScrollKey, StillBackdropRect, WindowChromeState,
-};
+use ctk::{ImeCursorState, KeyPress, MouseButton, PointerPhase, StillBackdropRect, WindowChromeState};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
@@ -15,7 +12,10 @@ use ctk_runtime::router::{
 use ctk_runtime::state::{
     ActionSink, PopupSlot, ScaledStillBackdrops, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
-use ctk_runtime::ui::{AppDirty, AppEventOutcome, AppPopupDescriptor, BuiltAppScene, CtkApp};
+use ctk_runtime::ui::{
+    AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
+    InputOutcome, NotifyOutcome,
+};
 use ctk_scene::SceneTransaction;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::render_thread::PublishedBackdrop;
@@ -672,7 +672,7 @@ impl CapyCtkApp {
         &mut self,
         out: UiEventOutcome,
         accepted_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
+    ) -> InputOutcome<CapyAction> {
         let mut actions = Vec::with_capacity(out.actions.len() + out.proof_actions.len() + 2);
         if let Some((id, decision)) = out.close_confirm_response {
             actions.push(CapyAction::RespondDocumentClose { id, decision });
@@ -699,7 +699,7 @@ impl CapyCtkApp {
                 accepted_ns,
             });
         }
-        AppEventOutcome {
+        InputOutcome {
             actions,
             compositor_override: out.compositor_override,
             clear_compositor_override: out.clear_compositor_override,
@@ -707,10 +707,12 @@ impl CapyCtkApp {
             start_scroll_fling: out.start_scroll_fling,
             cancel_scroll_fling: out.cancel_scroll_fling,
             window_command: out.window_command,
-            needs_rebuild: out.needs_rebuild || out.glass_changed,
-            popup_changed: out.popup_changed,
-            ime_changed: out.ime_changed,
-            a11y_changed: out.a11y_changed,
+            dirty: AppDirty {
+                rebuild: out.needs_rebuild || out.glass_changed,
+                popup: out.popup_changed,
+                ime: out.ime_changed,
+                a11y: out.a11y_changed,
+            },
             consumed: out.consumed,
         }
     }
@@ -778,151 +780,162 @@ impl CtkApp for CapyCtkApp {
         (built.scene, built.still_backdrops)
     }
 
-    fn update_snapshot(&mut self, snap: Arc<UiSnapshot>, now_ns: u64) -> AppDirty {
-        let was_renaming = self.host.is_renaming_layer();
-        let rebuild = self.host.update_snapshot(snap, now_ns);
-        let ime = self.host.is_renaming_layer() != was_renaming;
-        AppDirty {
-            rebuild,
-            popup: false,
-            ime,
-            a11y: rebuild || ime,
+    fn handle_input(&mut self, input: AppInput) -> InputOutcome<CapyAction> {
+        match input {
+            AppInput::Pointer { phase, button, pos, viewport, input_ns, now_ns } => {
+                let out = self.host.pointer_event(
+                    to_contact_phase(phase),
+                    to_pointer_button(button),
+                    pos,
+                    viewport,
+                    input_ns,
+                );
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::PointerSecondary { pos, input_ns, now_ns } => {
+                let out = self.host.secondary_click(pos, input_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::PointerHover { pos, input_ns, now_ns } => {
+                let out = self.host.pointer_hover(pos, input_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::Touch { id, phase, pos, viewport, input_ns, now_ns } => {
+                let out = self
+                    .host
+                    .touch_event(id, to_contact_phase(phase), pos, viewport, input_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::Scroll { pos, delta, input_ns, now_ns } => {
+                let out = self.host.scroll_event(pos, delta, input_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::Key { key, input_ns, now_ns } => {
+                let out = self.host.key_event(&key, input_ns);
+                let consumed = out.consumed;
+                let mut outcome = self.convert_outcome(out, now_ns);
+                if !consumed {
+                    outcome.actions.push(CapyAction::Key { key, input_ns });
+                }
+                outcome
+            }
+            AppInput::Ime { ime, input_ns, now_ns } => {
+                let out = self.host.ime_event(&ime, input_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::PopupMotion { slot, pos } => AppDirty {
+                popup: slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos),
+                ..Default::default()
+            }
+            .into(),
+            AppInput::PopupClick { slot, pos, now_ns } => {
+                if slot == PopupSlot::Menu {
+                    let out = self.host.popup_pointer_click(pos);
+                    self.convert_outcome(out, now_ns)
+                } else {
+                    InputOutcome::default()
+                }
+            }
+            AppInput::PopupDismissed { slot } => {
+                let changed = match slot {
+                    PopupSlot::Menu => self.host.close_menu_popup(),
+                    PopupSlot::Tooltip => self.host.close_tooltip_popup(),
+                };
+                AppDirty { popup: changed, a11y: changed, ..Default::default() }.into()
+            }
+            AppInput::WindowFocus(focused) => {
+                let changed = !focused && self.host.dismiss_all_popups();
+                AppDirty { popup: changed, a11y: changed, ..Default::default() }.into()
+            }
+            AppInput::AccessibilityAction { request, now_ns } => {
+                let out = self.host.apply_accessibility_action(request, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
         }
     }
 
-    fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
-        self.host.set_window_chrome(chrome)
-    }
-
-    fn handle_pointer(
-        &mut self,
-        phase: PointerPhase,
-        button: MouseButton,
-        pos: [f32; 2],
-        vp: [f32; 2],
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.pointer_event(
-            to_contact_phase(phase),
-            to_pointer_button(button),
-            pos,
-            vp,
-            input_ns,
-        );
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_pointer_secondary(
-        &mut self,
-        pos: [f32; 2],
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.secondary_click(pos, input_ns);
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_pointer_hover(
-        &mut self,
-        pos: Option<[f32; 2]>,
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.pointer_hover(pos, input_ns);
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_touch(
-        &mut self,
-        id: u64,
-        phase: PointerPhase,
-        pos: [f32; 2],
-        vp: [f32; 2],
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self
-            .host
-            .touch_event(id, to_contact_phase(phase), pos, vp, input_ns);
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_scroll(
-        &mut self,
-        pos: [f32; 2],
-        delta: [f32; 2],
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.scroll_event(pos, delta, input_ns);
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_key(
-        &mut self,
-        key: &KeyPress,
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.key_event(key, input_ns);
-        let consumed = out.consumed;
-        let mut outcome = self.convert_outcome(out, now_ns);
-        if !consumed {
-            outcome.actions.push(CapyAction::Key {
-                key: key.clone(),
-                input_ns,
-            });
+    fn notify(&mut self, event: AppEvent<UiSnapshot, CapyUiEvent>) -> NotifyOutcome {
+        match event {
+            AppEvent::Snapshot { snapshot, now_ns } => {
+                let was_renaming = self.host.is_renaming_layer();
+                let rebuild = self.host.update_snapshot(snapshot, now_ns);
+                let ime = self.host.is_renaming_layer() != was_renaming;
+                AppDirty { rebuild, popup: false, ime, a11y: rebuild || ime }.into()
+            }
+            AppEvent::WindowChrome(chrome) => {
+                let changed = self.host.set_window_chrome(chrome);
+                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+            }
+            AppEvent::TextureReady { key, texture_id } => {
+                let changed = match key.namespace {
+                    BRUSH_STAMP_NAMESPACE => {
+                        self.host.set_stamp_texture(key.id as u32, Some(texture_id))
+                    }
+                    LAYER_THUMB_NAMESPACE => self.host.set_layer_thumbnail(
+                        key.id,
+                        key.sub_id != 0,
+                        key.revision,
+                        texture_id,
+                    ),
+                    PROOF_DIAL_NAMESPACE => self.host.set_proof_texture_ready(true),
+                    _ => false,
+                };
+                NotifyOutcome::rebuild(changed)
+            }
+            AppEvent::ScrollOffsetSync { key, offset_y } => {
+                let changed = self.host.sync_scroll_offset(key, offset_y);
+                NotifyOutcome {
+                    dirty: AppDirty { rebuild: changed, ..Default::default() },
+                    scroll_sync: Some((key, self.host.scroll_offset(key))),
+                    ..Default::default()
+                }
+            }
+            AppEvent::ChromePresented(rev) => {
+                NotifyOutcome::rebuild(self.host.ack_chrome_presented(rev))
+            }
+            AppEvent::ContentMoving(moving) => NotifyOutcome {
+                chrome_hold: self
+                    .host
+                    .set_canvas_camera_moving(moving)
+                    .then(|| self.host.glass().need_subsurface_sync(moving)),
+                ..Default::default()
+            },
+            AppEvent::CompositorSettled { now_ns } => {
+                NotifyOutcome::rebuild(self.host.on_compositor_settled(now_ns))
+            }
+            AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_animating_drawers()),
+            AppEvent::Custom { query, viewport, scale, now_ns } => {
+                #[cfg(not(any(test, feature = "test-support")))]
+                let _ = (viewport, scale, now_ns);
+                let dirty = match query {
+                    CapyUiEvent::WorkspaceCloseRecovery(open) => {
+                        let changed = self.host.set_workspace_close_recovery(open);
+                        AppDirty { rebuild: changed, a11y: changed, ..Default::default() }
+                    }
+                    CapyUiEvent::FocusCanvas => {
+                        AppDirty { a11y: self.host.focus_canvas(), ..Default::default() }
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    CapyUiEvent::QueryInventory(reply) => {
+                        let (_built, inv) = self.host.build_scene_with_inventory(
+                            viewport,
+                            scale,
+                            dark_theme_override_from_env(),
+                            now_ns,
+                        );
+                        let _ = reply.send(inv);
+                        AppDirty::default()
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    CapyUiEvent::QueryRenameText(reply) => {
+                        let _ = reply
+                            .send(self.host.inline_rename_editor().map(|e| e.display_text()));
+                        AppDirty::default()
+                    }
+                };
+                NotifyOutcome::from(dirty)
+            }
         }
-        outcome
-    }
-
-    fn handle_ime(
-        &mut self,
-        ime: &ImeEvent,
-        input_ns: u64,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.ime_event(ime, input_ns);
-        self.convert_outcome(out, now_ns)
-    }
-
-    fn handle_popup_motion(&mut self, slot: PopupSlot, pos: [f32; 2]) -> bool {
-        slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos)
-    }
-
-    fn handle_popup_click(
-        &mut self,
-        slot: PopupSlot,
-        pos: [f32; 2],
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        if slot == PopupSlot::Menu {
-            let out = self.host.popup_pointer_click(pos);
-            self.convert_outcome(out, now_ns)
-        } else {
-            AppEventOutcome::default()
-        }
-    }
-
-    fn handle_popup_dismissed(&mut self, slot: PopupSlot) -> bool {
-        match slot {
-            PopupSlot::Menu => self.host.close_menu_popup(),
-            PopupSlot::Tooltip => self.host.close_tooltip_popup(),
-        }
-    }
-
-    fn handle_window_focus(&mut self, focused: bool) -> bool {
-        !focused && self.host.dismiss_all_popups()
-    }
-
-    fn handle_a11y_action(
-        &mut self,
-        req: accesskit::ActionRequest,
-        now_ns: u64,
-    ) -> AppEventOutcome<CapyAction> {
-        let out = self.host.apply_accessibility_action(req, now_ns);
-        self.convert_outcome(out, now_ns)
     }
 
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate {
@@ -948,20 +961,10 @@ impl CtkApp for CapyCtkApp {
             motion: built.motion,
             navigator_overviews: built.navigator_overviews,
             extra_requests,
+            direct_scroll_targets: self.host.direct_scroll_targets(),
+            animating_drawers: self.host.has_animating_drawers(),
             ime_active: self.host.is_renaming_layer(),
         }
-    }
-
-    fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
-        self.host.direct_scroll_targets()
-    }
-
-    fn has_active_drag(&self) -> bool {
-        self.host.has_active_drag()
-    }
-
-    fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.host.active_direct_gesture()
     }
 
     fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
@@ -994,89 +997,18 @@ impl CtkApp for CapyCtkApp {
         self.host.ime_state()
     }
 
-    fn on_texture_ready(&mut self, key: TextureKey, texture_id: u64) -> bool {
-        match key.namespace {
-            BRUSH_STAMP_NAMESPACE => self.host.set_stamp_texture(key.id as u32, Some(texture_id)),
-            LAYER_THUMB_NAMESPACE => {
-                self.host
-                    .set_layer_thumbnail(key.id, key.sub_id != 0, key.revision, texture_id)
-            }
-            PROOF_DIAL_NAMESPACE => self.host.set_proof_texture_ready(true),
-            _ => false,
+    fn drag_state(&self) -> DragState {
+        if !self.host.has_active_drag() {
+            return DragState::Idle;
         }
-    }
-
-    fn sync_scroll_offset(&mut self, key: ScrollKey, offset_y: f32) -> (bool, f32) {
-        let changed = self.host.sync_scroll_offset(key, offset_y);
-        (changed, self.host.scroll_offset(key))
-    }
-
-    fn ack_chrome_presented(&mut self, rev: u64) -> bool {
-        self.host.ack_chrome_presented(rev)
-    }
-
-    fn set_content_moving(&mut self, moving: bool) -> Option<bool> {
-        self.host
-            .set_canvas_camera_moving(moving)
-            .then(|| self.host.glass().need_subsurface_sync(moving))
-    }
-
-    fn on_compositor_settled(&mut self, now_ns: u64) -> bool {
-        self.host.on_compositor_settled(now_ns)
-    }
-
-    fn has_animating_drawers(&self) -> bool {
-        self.host.has_animating_drawers()
+        match self.host.active_direct_gesture() {
+            Some(binding) => DragState::Bound(binding),
+            None => DragState::Pending,
+        }
     }
 
     fn query_target(&self, name: &str) -> Option<[f32; 4]> {
         self.host.query_target(name)
-    }
-
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
-    fn handle_custom(
-        &mut self,
-        query: CapyUiEvent,
-        vp: [f32; 2],
-        scale: f32,
-        now_ns: u64,
-    ) -> AppDirty {
-        match query {
-            CapyUiEvent::WorkspaceCloseRecovery(open) => {
-                let changed = self.host.set_workspace_close_recovery(open);
-                AppDirty {
-                    rebuild: changed,
-                    popup: false,
-                    ime: false,
-                    a11y: changed,
-                }
-            }
-            CapyUiEvent::FocusCanvas => {
-                let changed = self.host.focus_canvas();
-                AppDirty {
-                    rebuild: false,
-                    popup: false,
-                    ime: false,
-                    a11y: changed,
-                }
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            CapyUiEvent::QueryInventory(reply) => {
-                let (_built, inv) = self.host.build_scene_with_inventory(
-                    vp,
-                    scale,
-                    dark_theme_override_from_env(),
-                    now_ns,
-                );
-                let _ = reply.send(inv);
-                AppDirty::default()
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            CapyUiEvent::QueryRenameText(reply) => {
-                let _ = reply.send(self.host.inline_rename_editor().map(|e| e.display_text()));
-                AppDirty::default()
-            }
-        }
     }
 }
 

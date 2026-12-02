@@ -311,7 +311,7 @@ impl DrawersController {
                 )
             });
 
-            subtree.splice_into([0.0, 0.0], None, None, splice);
+            splice.splice_subtree(subtree, [0.0, 0.0], None, None);
             damage.record_subtree(SubtreeKey::Drawer(key), subtree, [0.0, 0.0], theme);
         }
     }
@@ -395,7 +395,7 @@ fn build_drawer_subtree(
             HitTarget::GroupGrip { group, panel: active_panel, transform_id: tx },
         );
     }
-    builder.stamp_hit_owners(None);
+    builder.stamp_hit_owners(|t| t.default_owner(None));
 
     if let Some(tabs) = &drawer.tabs {
         let tab_h = theme.tab_bar_height;
@@ -466,21 +466,21 @@ fn build_drawer_subtree(
                     scrolls: &mut builder.scrolls,
                     list: &mut builder.list,
                     hits: &mut builder.hits,
-                    scroll_bindings: &mut builder.panel_output.scroll_bindings,
-                    slider_bindings: &mut builder.panel_output.slider_bindings,
-                    requested_thumbnails: &mut builder.panel_output.requested_thumbnails,
-                    layer_row_transforms: &mut builder.panel_output.layer_row_transforms,
-                    navigator_overviews: &mut builder.panel_output.navigator_overviews,
-                    inline_rename_rect: &mut builder.panel_output.inline_rename_rect,
+                    scroll_bindings: &mut builder.extra.panel_output.scroll_bindings,
+                    slider_bindings: &mut builder.extra.panel_output.slider_bindings,
+                    requested_thumbnails: &mut builder.extra.panel_output.requested_thumbnails,
+                    layer_row_transforms: &mut builder.extra.panel_output.layer_row_transforms,
+                    navigator_overviews: &mut builder.extra.panel_output.navigator_overviews,
+                    inline_rename_rect: &mut builder.extra.panel_output.inline_rename_rect,
                     inventory: None,
                     visible_clip: body,
                     active_scroll_y: 0.0,
                 };
                 panels.paint_panel(*panel, &mut panel_ctx, body);
-                builder.stamp_hit_owners(Some(*panel));
+                builder.stamp_hit_owners(|t| t.default_owner(Some(*panel)));
             }
         }
     }
 
-    builder.finish(revision, Some(tx), outer_bounds, true)
+    builder.finish(revision, Some(tx), outer_bounds, true, |t| t.default_owner(None))
 }

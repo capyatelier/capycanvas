@@ -1,4 +1,5 @@
 use accesskit::{Action, ActionRequest, Node, NodeId, Role};
+use ctk::a11y::{Region, TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
 use ctk_scene::Rect;
 use layer_ui::{CommandId, MessageId, UiAction, UiSnapshot};
 
@@ -6,11 +7,29 @@ use crate::hit::HitTarget;
 use crate::host::{UiEventOutcome, WorkspaceHost};
 
 use super::{
-    CANVAS_ACTION_BAR_NODE_ID, CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID,
+    ActionCtx, CANVAS_ACTION_BAR_NODE_ID, CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID,
     CANVAS_NOTICE_NODE_ID, CANVAS_NOTICE_TEXT_NODE_ID, CANVAS_STATUS_NODE_ID,
-    CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID, TreeBuilder, ak_rect, labeled_button,
-    set_click_enabled, toggled, union_non_empty,
+    CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, EmitCtx,
+    WORKSPACE_CONTAINER_NODE_ID, union_non_empty,
 };
+
+pub(super) struct CanvasRegion;
+
+impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for CanvasRegion {
+    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
+        let bootstrap = layer_ui::bootstrap_view(&ctx.loc);
+        let modal_open = ctx.host.pending_close_confirm().is_some()
+            || ctx.host.workspace_close_recovery_open();
+        emit_drawing_canvas(ctx, tree, bootstrap.drawing_canvas.as_ref(), modal_open);
+        emit_view_info(ctx, tree);
+        emit_canvas_bar_and_notice(ctx, tree);
+        emit_host_status(ctx, tree);
+    }
+
+    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
+        apply_action(ctx.host, req)
+    }
+}
 
 fn camera_readout(snap: Option<&UiSnapshot>) -> String {
     let Some(snap) = snap else {
@@ -21,11 +40,11 @@ fn camera_readout(snap: Option<&UiSnapshot>) -> String {
     format!("{zoom_pct}% · {rot_deg}°")
 }
 
-pub(super) fn emit_drawing_canvas(
-    ctx: &mut TreeBuilder<'_>,
+fn emit_drawing_canvas(
+    ctx: &EmitCtx<'_>,
+    tree: &mut TreeBuilder,
     label: &str,
     modal_open: bool,
-    out_children: &mut Vec<NodeId>,
 ) {
     let mut canvas = Node::new(Role::Pane);
     canvas.set_author_id("drawing-canvas");
@@ -36,8 +55,7 @@ pub(super) fn emit_drawing_canvas(
     } else {
         canvas.add_action(Action::Focus);
     }
-    ctx.push_node(DRAWING_CANVAS_NODE_ID, canvas);
-    out_children.push(DRAWING_CANVAS_NODE_ID);
+    tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID, canvas);
 }
 
 fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
@@ -49,28 +67,23 @@ fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
     node
 }
 
-pub(super) fn emit_view_info(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_view_info(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     let view_info_rect = ctx.host.canvas_view_info_rect();
     let readout = camera_readout(ctx.snap);
-    ctx.push_node(
-        CANVAS_CAMERA_NODE_ID,
-        label_node("canvas-camera", &readout, view_info_rect),
-    );
-
-    let mut view_info = labeled_button(
+    let view_info = labeled_button(
         "canvas-view-info",
         ctx.loc.text(MessageId::COMMAND_ZOOM).as_ref(),
         view_info_rect,
     );
-    view_info.set_children(vec![CANVAS_CAMERA_NODE_ID]);
-    ctx.push_node(CANVAS_VIEW_INFO_NODE_ID, view_info);
-    out_children.push(CANVAS_VIEW_INFO_NODE_ID);
+    tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, view_info);
+    tree.push_child(
+        CANVAS_VIEW_INFO_NODE_ID,
+        CANVAS_CAMERA_NODE_ID,
+        label_node("canvas-camera", &readout, view_info_rect),
+    );
 }
 
-pub(super) fn emit_canvas_bar_and_notice(
-    ctx: &mut TreeBuilder<'_>,
-    out_children: &mut Vec<NodeId>,
-) {
+fn emit_canvas_bar_and_notice(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     let host = ctx.host;
     let Some(snap) = ctx.snap else {
         return;
@@ -100,7 +113,8 @@ pub(super) fn emit_canvas_bar_and_notice(
                     btn.set_toggled(toggled(*selected));
                 }
                 set_click_enabled(&mut btn, *enabled);
-                if ctx.push_child(bid, btn, &mut bar_children) {
+                if tree.push_node(bid, btn) {
+                    bar_children.push(bid);
                     bar_bounds = union_non_empty(bar_bounds, *rect);
                 }
             }
@@ -111,43 +125,38 @@ pub(super) fn emit_canvas_bar_and_notice(
             bar.set_label("Canvas actions");
             bar.set_bounds(ak_rect(bar_bounds));
             bar.set_children(bar_children);
-            ctx.push_child(CANVAS_ACTION_BAR_NODE_ID, bar, out_children);
+            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_ACTION_BAR_NODE_ID, bar);
         }
     }
 
     if let Some(notice) = snap.host.notice.as_ref() {
         let banner_rect = host.host_banner_rect();
-        ctx.push_node(
-            CANVAS_NOTICE_TEXT_NODE_ID,
-            label_node("canvas-notice-text", notice.text.as_str(), banner_rect),
-        );
-
         let mut frame = Node::new(Role::Status);
         frame.set_author_id("canvas-notice");
         frame.set_label(notice.text.as_str());
         frame.set_bounds(ak_rect(banner_rect));
-        frame.set_children(vec![CANVAS_NOTICE_TEXT_NODE_ID]);
-        ctx.push_node(CANVAS_NOTICE_NODE_ID, frame);
-        out_children.push(CANVAS_NOTICE_NODE_ID);
+        tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_NOTICE_NODE_ID, frame);
+        tree.push_child(
+            CANVAS_NOTICE_NODE_ID,
+            CANVAS_NOTICE_TEXT_NODE_ID,
+            label_node("canvas-notice-text", notice.text.as_str(), banner_rect),
+        );
     }
 }
 
-pub(super) fn emit_host_status(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_host_status(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     let Some(err) = ctx.snap.and_then(|s| s.host.host_error.as_deref()) else {
         return;
     };
     let banner_rect = ctx.host.host_banner_rect();
-    ctx.push_node(
+    tree.push_child(
+        DRAWING_WORKSPACE_ROOT_NODE_ID,
         CANVAS_STATUS_NODE_ID,
         label_node("canvas-status", err, banner_rect),
     );
-    out_children.push(CANVAS_STATUS_NODE_ID);
 }
 
-pub(super) fn apply_action(
-    host: &mut WorkspaceHost,
-    req: &ActionRequest,
-) -> Option<UiEventOutcome> {
+fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEventOutcome> {
     if req.action != Action::Click {
         return None;
     }

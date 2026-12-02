@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -129,6 +130,7 @@ pub struct WorkspaceHost {
     pending_full_redraw: bool,
     last_overlay_key: u64,
     focused_a11y_node: Option<accesskit::NodeId>,
+    a11y_owners: RefCell<ctk::a11y::NodeOwners>,
     command_search_query: String,
     command_search_param_id: Option<String>,
     command_search_was_open: bool,
@@ -183,6 +185,7 @@ impl WorkspaceHost {
             pending_full_redraw: true,
             last_overlay_key: 0,
             focused_a11y_node: None,
+            a11y_owners: RefCell::new(ctk::a11y::NodeOwners::default()),
             command_search_query: String::new(),
             command_search_param_id: None,
             command_search_was_open: false,
@@ -195,6 +198,14 @@ impl WorkspaceHost {
 
     pub fn set_focused_a11y_node(&mut self, node: Option<accesskit::NodeId>) {
         self.focused_a11y_node = node;
+    }
+
+    pub(crate) fn set_a11y_owners(&self, owners: ctk::a11y::NodeOwners) {
+        *self.a11y_owners.borrow_mut() = owners;
+    }
+
+    pub(crate) fn a11y_owners_mut(&mut self) -> &mut ctk::a11y::NodeOwners {
+        self.a11y_owners.get_mut()
     }
 
     pub fn focus_canvas(&mut self) -> bool {
@@ -1720,12 +1731,14 @@ impl WorkspaceHost {
             let want_inventory = inventory.is_some();
 
             let mut splice = SubtreeSpliceTarget {
-                transforms: &mut transforms,
-                clips: &mut clips,
-                scrolls: &mut scrolls,
-                list: &mut list,
-                hits: &mut hits,
-                still_backdrops: &mut still_backdrops,
+                scene: ctk::SubtreeSpliceTarget {
+                    transforms: &mut transforms,
+                    clips: &mut clips,
+                    scrolls: &mut scrolls,
+                    list: &mut list,
+                    hits: &mut hits.0,
+                    still_backdrops: &mut still_backdrops,
+                },
                 panel_output: &mut panel_output,
                 property_nodes: &mut property_nodes,
                 group_tabs: &mut group_tabs,
@@ -1760,7 +1773,7 @@ impl WorkspaceHost {
                 viewport,
                 scale,
             );
-            header_subtree.splice_into([0.0, 0.0], None, None, &mut splice);
+            splice.splice_subtree(header_subtree, [0.0, 0.0], None, None);
             self.damage
                 .record_subtree(SubtreeKey::Header, header_subtree, [0.0, 0.0], &self.theme);
 
@@ -2094,20 +2107,10 @@ impl WorkspaceHost {
                     })
                 }),
             "popup:menu" => self.active_menu_popup.as_ref().map(|p| {
-                Rect::new(
-                    p.anchor_rect.x,
-                    p.anchor_rect.max_y(),
-                    p.logical_size[0] as f32,
-                    p.logical_size[1] as f32,
-                )
+                p.placed_rect(Rect::new(0.0, 0.0, self.last_viewport[0], self.last_viewport[1]))
             }),
             "popup:tooltip" => self.active_tooltip_popup.as_ref().map(|p| {
-                Rect::new(
-                    p.anchor_rect.x,
-                    p.anchor_rect.max_y(),
-                    p.logical_size[0] as f32,
-                    p.logical_size[1] as f32,
-                )
+                p.placed_rect(Rect::new(0.0, 0.0, self.last_viewport[0], self.last_viewport[1]))
             }),
             "layer-rename-input" => self
                 .hits

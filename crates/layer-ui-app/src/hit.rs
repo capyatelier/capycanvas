@@ -1,10 +1,12 @@
+use std::ops::{Deref, DerefMut};
+
 use layer_ui::{
     ApplicationMenu, Axis, Bounds, CanvasBarContext, CloseDecision, ColorShape, HeaderItem,
     LayerAction, NumericControl, Panel, ResizeEdge, ToolbarControl, UiAction,
 };
 use ctk_scene::{HitTestRegions, NodeId, Rect, ScrollId, TransformId};
 use ctk::{
-    HitEntry, HitRegistry as GenericHitRegistry, ScrollHitOffset, ScrollKey, SliderId,
+    HitRegistry as GenericHitRegistry, OwnedHits, ScrollHitOffset, ScrollKey, SliderId,
     select_scrollable_index,
 };
 pub use ctk::{WindowCommand, WindowControlButton};
@@ -320,70 +322,26 @@ impl HitTarget {
 
 pub type HitRegistry = GenericHitRegistry<HitTarget>;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct RoutedHit {
-    pub owner: ComponentKey,
-    pub target: HitTarget,
+#[derive(Clone, Debug, Default)]
+pub struct SceneHits(pub OwnedHits<HitTarget, ComponentKey>);
+
+impl Deref for SceneHits {
+    type Target = OwnedHits<HitTarget, ComponentKey>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct SceneHits {
-    inner: GenericHitRegistry<RoutedHit>,
+impl DerefMut for SceneHits {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl SceneHits {
     pub fn new() -> Self {
-        Self {
-            inner: GenericHitRegistry::new(),
-        }
-    }
-
-    pub fn push(
-        &mut self,
-        rect: Rect,
-        blocks_canvas: bool,
-        scroll_id: Option<ScrollId>,
-        owner: ComponentKey,
-        target: HitTarget,
-    ) -> NodeId {
-        self.inner
-            .push(rect, blocks_canvas, scroll_id, RoutedHit { owner, target })
-    }
-
-    pub fn splice_entries(
-        &mut self,
-        entries: &[HitEntry<HitTarget>],
-        owners: &[ComponentKey],
-        offset: [f32; 2],
-        scroll_base: u32,
-        fallback_panel: Option<Panel>,
-    ) {
-        let [dx, dy] = offset;
-        for (idx, entry) in entries.iter().enumerate() {
-            let rect = entry.rect.translate(dx, dy);
-            let scroll_id = entry.scroll_id.map(|s| ScrollId(s.0 + scroll_base));
-            let target = entry.target.translated_and_rebased(dx, dy, scroll_base);
-            let owner = owners
-                .get(idx)
-                .copied()
-                .unwrap_or_else(|| target.default_owner(fallback_panel));
-            self.inner.push_shaped(
-                rect,
-                entry.shape,
-                entry.blocks_canvas,
-                scroll_id,
-                RoutedHit { owner, target },
-            );
-        }
-    }
-
-    pub fn hit_test_owned(
-        &self,
-        point: [f32; 2],
-    ) -> Option<(NodeId, ComponentKey, &HitTarget, Rect)> {
-        self.inner
-            .hit_test(point)
-            .map(|(node, routed, rect)| (node, routed.owner, &routed.target, rect))
+        Self(OwnedHits::new())
     }
 
     pub fn hit_test_owned_scrolled(
@@ -391,20 +349,12 @@ impl SceneHits {
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
     ) -> Option<(NodeId, ComponentKey, HitTarget, Rect)> {
-        self.inner.hit_test_scrolled_with(
+        self.0.hit_test_owned_scrolled(
             point,
             scrolls,
-            |routed| matches!(routed.target, HitTarget::ScrollArea { .. }),
-            |node, routed, rect, delta_y| {
-                Some((node, routed.owner, routed.target.translated_y(delta_y), rect))
-            },
+            |target| matches!(target, HitTarget::ScrollArea { .. }),
+            HitTarget::translated_y,
         )
-    }
-
-    pub fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &HitTarget, Rect)> {
-        self.inner
-            .hit_test(point)
-            .map(|(node, routed, rect)| (node, &routed.target, rect))
     }
 
     pub fn hit_test_scrolled(
@@ -421,15 +371,15 @@ impl SceneHits {
         point: [f32; 2],
     ) -> Option<(ComponentKey, ScrollKey, ScrollId, TransformId, f32, Rect)> {
         let areas: Vec<(ComponentKey, ScrollKey, ScrollId, TransformId, f32, Rect)> = self
-            .inner
-            .iter()
-            .filter_map(|(rect, routed)| match &routed.target {
+            .0
+            .iter_owned()
+            .filter_map(|(rect, &owner, target)| match target {
                 HitTarget::ScrollArea {
                     key,
                     scroll_id,
                     transform_id,
                     max_scroll_y,
-                } => Some((routed.owner, *key, *scroll_id, *transform_id, *max_scroll_y, *rect)),
+                } => Some((owner, *key, *scroll_id, *transform_id, *max_scroll_y, *rect)),
                 _ => None,
             })
             .collect();
@@ -438,7 +388,7 @@ impl SceneHits {
     }
 
     pub fn hit_test_slider(&self, point: [f32; 2]) -> Option<(&SliderId, TransformId, Rect, bool)> {
-        self.inner.hit_test_matching(point, |_rect, routed| match &routed.target {
+        self.0.hit_test_matching(point, |_rect, _owner, target| match target {
             HitTarget::Slider {
                 id,
                 transform_id,
@@ -451,7 +401,7 @@ impl SceneHits {
     }
 
     pub fn hit_test_movable_panel(&self, point: [f32; 2]) -> Option<(u32, TransformId, Rect)> {
-        self.inner.hit_test_matching(point, |rect, routed| match &routed.target {
+        self.0.hit_test_matching(point, |rect, _owner, target| match target {
             HitTarget::GroupGrip {
                 group,
                 transform_id,
@@ -480,11 +430,11 @@ impl SceneHits {
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
     ) -> Option<(u64, Rect)> {
-        self.inner.hit_test_scrolled_with(
+        self.0.hit_test_scrolled_with(
             point,
             scrolls,
             |_| false,
-            |_node, routed, _rect, delta_y| match &routed.target {
+            |_node, _owner, target, _rect, delta_y| match target {
                 HitTarget::LayerRow { id, row_rect, .. } => {
                     Some((*id, row_rect.translate(0.0, delta_y)))
                 }
@@ -493,20 +443,8 @@ impl SceneHits {
         )
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Rect, &HitTarget)> {
-        self.inner.iter().map(|(r, routed)| (r, &routed.target))
-    }
-
-    pub fn find_rect(&self, pred: impl Fn(&HitTarget) -> bool) -> Option<Rect> {
-        self.inner.find_rect(|routed| pred(&routed.target))
-    }
-
-    pub fn find_map<R>(&self, f: impl Fn(&HitTarget) -> Option<R>) -> Option<R> {
-        self.inner.find_map(|routed| f(&routed.target))
-    }
-
     pub fn to_hit_test_regions(&self) -> HitTestRegions {
-        self.inner.to_hit_test_regions_clipped(|routed| match &routed.target {
+        self.0.to_hit_test_regions_clipped(|target| match target {
             HitTarget::ScrollArea { scroll_id, .. } => Some(*scroll_id),
             _ => None,
         })

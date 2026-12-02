@@ -1,4 +1,7 @@
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
+use ctk::a11y::{
+    Region, TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled, toggled,
+};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 
@@ -6,11 +9,23 @@ use crate::hit::{HitTarget, WindowCommand, WindowControlButton};
 use crate::host::{UiEventOutcome, WorkspaceHost};
 
 use super::{
-    DRAWING_TAB_BASE, DRAWING_TABS_NODE_ID, HEADER_MENU_BASE, HEADER_NODE_ID, TreeBuilder,
-    WINDOW_CLOSE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID, WINDOW_MINIMIZE_NODE_ID,
-    WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_button, action_outcome, ak_rect, labeled_button,
-    labeled_tab, maybe_action_outcome, rect_from_arr, set_click_enabled, toggled, union_non_empty,
+    ActionCtx, DRAWING_TAB_BASE, DRAWING_TABS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, EmitCtx,
+    HEADER_MENU_BASE, HEADER_NODE_ID, WINDOW_CLOSE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID,
+    WINDOW_MINIMIZE_NODE_ID, WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_outcome, labeled_tab,
+    maybe_action_outcome, rect_from_arr, union_non_empty,
 };
+
+pub(super) struct HeaderRegion;
+
+impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for HeaderRegion {
+    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
+        emit_header(ctx, tree);
+    }
+
+    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
+        apply_action(ctx.host, req, ctx.now_ns)
+    }
+}
 
 fn menu_info(menu: ApplicationMenu) -> (u64, &'static str) {
     match menu {
@@ -65,7 +80,7 @@ pub(super) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
     }
 }
 
-pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_header(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder) {
     let host = ctx.host;
     let snap = ctx.snap;
     let mut header_children: Vec<NodeId> = Vec::new();
@@ -74,7 +89,9 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
         let zen_on = snap.is_some_and(|s| s.layout.workspace.zen_mode);
         let mut zen = labeled_button("zen-capy", "Zen Mode", zen_rect);
         zen.set_toggled(toggled(zen_on));
-        ctx.push_child(ZEN_NODE_ID, zen, &mut header_children);
+        if tree.push_node(ZEN_NODE_ID, zen) {
+            header_children.push(ZEN_NODE_ID);
+        }
     }
 
     for (rect, target) in host.hits().iter() {
@@ -83,7 +100,9 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
             let id = NodeId(HEADER_MENU_BASE + idx);
             let mut btn = labeled_button(author_id, menu.localized_label(&ctx.loc).as_ref(), *rect);
             btn.set_has_popup(HasPopup::Menu);
-            ctx.push_child(id, btn, &mut header_children);
+            if tree.push_node(id, btn) {
+                header_children.push(id);
+            }
         }
     }
 
@@ -104,7 +123,8 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
                 tab.title.clone()
             };
             let tab_node = labeled_tab(format!("drawing-tab-{}", tab.id), name, ak_rect(rect));
-            if ctx.push_child(tid, tab_node, &mut tab_ids) {
+            if tree.push_node(tid, tab_node) {
+                tab_ids.push(tid);
                 tabs_bounds = union_non_empty(tabs_bounds, rect);
             }
         }
@@ -114,7 +134,9 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
             strip.set_label("Drawings");
             strip.set_bounds(ak_rect(tabs_bounds));
             strip.set_children(tab_ids);
-            ctx.push_child(DRAWING_TABS_NODE_ID, strip, &mut header_children);
+            if tree.push_node(DRAWING_TABS_NODE_ID, strip) {
+                header_children.push(DRAWING_TABS_NODE_ID);
+            }
         }
         let active_ws = snap.layout.workspace_id.as_deref();
         for (idx, choice) in snap.layout.workspace_switcher.iter().take(100).enumerate() {
@@ -130,7 +152,9 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
             btn.set_bounds(ak_rect(rect));
             btn.set_toggled(toggled(active_ws == Some(choice.id.as_str())));
             set_click_enabled(&mut btn, snap.layout.workspace_ready);
-            ctx.push_child(wid, btn, &mut header_children);
+            if tree.push_node(wid, btn) {
+                header_children.push(wid);
+            }
         }
     }
 
@@ -143,7 +167,9 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
     ] {
         if let Some(rect) = host.query_target(target_name).map(rect_from_arr) {
             let btn = action_button(control_labels.label_for(button, maximized), rect);
-            ctx.push_child(id, btn, &mut header_children);
+            if tree.push_node(id, btn) {
+                header_children.push(id);
+            }
         }
     }
 
@@ -154,12 +180,11 @@ pub(super) fn emit_header(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<Node
         header.set_label("Application header");
         header.set_bounds(AkRect::new(0.0, 0.0, f64::from(ctx.vp[0]), f64::from(header_h)));
         header.set_children(header_children);
-        ctx.push_node(HEADER_NODE_ID, header);
-        out_children.push(HEADER_NODE_ID);
+        tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, HEADER_NODE_ID, header);
     }
 }
 
-pub(super) fn apply_action(
+fn apply_action(
     host: &mut WorkspaceHost,
     req: &ActionRequest,
     now_ns: u64,

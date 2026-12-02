@@ -1,22 +1,16 @@
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use layer_ui::{Bounds, CommandState, Panel, TabHit, UiSnapshot};
-use ctk_scene::{
-    ClipId, ClipNode, ClipTree, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect, ScrollId,
-    ScrollNode, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId, TransformTree,
-};
-use ctk::{
-    HitEntry, NavigatorOverviewSpec, ResolvedColors, ScrollBinding, ScrollKey,
-    SliderId, StillBackdropRect, };
+use ctk_scene::{Rect, ScrollId};
+pub use ctk::rect_bits;
 
 use crate::inventory::{PanelInventory, WorkspaceInventory};
-use crate::hit::{ComponentKey, HitRegistry, HitTarget, SceneHits};
+use crate::hit::{ComponentKey, HitTarget};
 use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::PanelDeps;
-use crate::property_nodes::{
-    ScenePropertyNodes, SliderTransformBinding, SubtreeTransform, write_transform_node,
-};
+use crate::property_nodes::ScenePropertyNodes;
 use crate::theme::UiTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,380 +299,95 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct RetainedSubtree {
-    pub revision: u64,
-    pub root_transform: Option<TransformId>,
-    pub commands: Vec<DrawCmd>,
-    pub clips: Vec<ClipNode>,
-    pub scrolls: Vec<ScrollNode>,
-    pub transforms: Vec<SubtreeTransform>,
-    pub hits: Vec<HitEntry<HitTarget>>,
-    pub hit_owners: Vec<ComponentKey>,
-    pub still_backdrops: Vec<StillBackdropRect>,
-    pub scroll_bindings: HashMap<ScrollKey, ScrollBinding>,
-    pub slider_bindings: HashMap<(Panel, SliderId), SliderTransformBinding>,
-    pub layer_row_transforms: HashMap<u64, TransformId>,
-    pub requested_thumbnails: Vec<(u64, u64, bool)>,
-    pub navigator_overviews: Vec<NavigatorOverviewSpec>,
-    pub inline_rename_rect: Option<Rect>,
+pub struct CapySubtreeData {
+    pub panel_output: PanelRenderOutput,
     pub group_tabs: Option<(Vec<TabHit>, Bounds)>,
     pub inventory: Option<PanelInventory>,
-    pub base_rect: Rect,
-    pub content_damage_base: Vec<Rect>,
-    pub elevated: bool,
-    pub dirty: bool,
 }
 
-pub fn rect_bits(r: Rect) -> [u32; 4] {
-    [r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()]
-}
+pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey, CapySubtreeData>;
+pub type SubtreeCache<K> = ctk::SubtreeCache<K, HitTarget, ComponentKey, CapySubtreeData>;
+pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey, CapySubtreeData>;
 
 pub fn bounds_bits(b: Bounds) -> [u32; 4] {
     [b.x.to_bits(), b.y.to_bits(), b.width.to_bits(), b.height.to_bits()]
 }
 
-#[derive(Clone, Debug)]
-pub struct SubtreeCache<K> {
-    key: Option<K>,
-    pub subtree: RetainedSubtree,
-}
-
-impl<K> Default for SubtreeCache<K> {
-    fn default() -> Self {
-        Self {
-            key: None,
-            subtree: RetainedSubtree::default(),
-        }
-    }
-}
-
-impl<K: PartialEq> SubtreeCache<K> {
-    pub fn ensure_built(
-        &mut self,
-        key: K,
-        force: bool,
-        build: impl FnOnce(u64) -> RetainedSubtree,
-    ) -> &RetainedSubtree {
-        if self.subtree.dirty || force || self.key.as_ref() != Some(&key) {
-            let next_rev = self.subtree.revision.wrapping_add(1);
-            self.subtree = build(next_rev);
-            self.key = Some(key);
-        }
-        &self.subtree
-    }
-}
-
-pub struct SubtreeBuilder {
-    pub list: DisplayList,
-    pub clips: ClipTree,
-    pub scrolls: ScrollTree,
-    pub hits: HitRegistry,
-    pub hit_owners: Vec<ComponentKey>,
-    pub transforms: Vec<SubtreeTransform>,
-    pub still_backdrops: Vec<StillBackdropRect>,
-    pub panel_output: PanelRenderOutput,
-    pub group_tabs: Option<(Vec<TabHit>, Bounds)>,
-    pub inventory: Option<PanelInventory>,
-    pub content_damage_base: Vec<Rect>,
-}
-
-impl SubtreeBuilder {
-    pub fn new(viewport: [f32; 2], scale: f32) -> Self {
-        Self {
-            list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
-            clips: ClipTree::new(),
-            scrolls: ScrollTree::new(),
-            hits: HitRegistry::new(),
-            hit_owners: Vec::new(),
-            transforms: Vec::new(),
-            still_backdrops: Vec::new(),
-            panel_output: PanelRenderOutput::default(),
-            group_tabs: None,
-            inventory: None,
-            content_damage_base: Vec::new(),
-        }
-    }
-
-    pub fn push_root_transform(&mut self, id: TransformId) {
-        self.transforms.push(SubtreeTransform {
-            id,
-            parent: Some(TransformId(0)),
-            translation: [0.0, 0.0],
-            scale: [1.0, 1.0],
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_glass_surface(
-        &mut self,
-        rect: Rect,
-        radii: Radii,
-        shape: ShapeKind,
-        tint: [f32; 4],
-        border_color: [f32; 4],
-        border_width: f32,
-        elevated: bool,
-        mode: GlassMode,
-        include_in_backdrops: bool,
-        colors: &ResolvedColors,
-        theme: &UiTheme,
-        tx: TransformId,
-        effect: EffectId,
-    ) {
-        if include_in_backdrops {
-            self.still_backdrops.push(StillBackdropRect { rect, radii });
-        }
-        self.list.push(DrawCmd::ShadowSdf {
-            rect,
-            radii,
-            shape,
-            color: if elevated { colors.expanded_shadow } else { colors.shadow },
-            offset: [0.0, if elevated { theme.expanded_shadow_offset } else { theme.panel_shadow_offset }],
-            blur_radius: if elevated { theme.expanded_shadow_blur } else { theme.panel_shadow_blur },
-            transform: tx,
-            clip: None,
-            effect,
-        });
-        self.list.push(DrawCmd::GlassPanel {
-            rect,
-            radii,
-            tint,
-            border_color,
-            border_width,
-            mode,
-            transform: tx,
-            clip: None,
-            effect,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_quad(
-        &mut self,
-        rect: Rect,
-        radii: Radii,
-        shape: ShapeKind,
-        fill: [f32; 4],
-        border_color: [f32; 4],
-        border_width: f32,
-        tx: TransformId,
-        clip: Option<ClipId>,
-        effect: EffectId,
-    ) {
-        self.list.push(DrawCmd::QuadSdf {
-            rect,
-            radii,
-            shape,
-            fill,
-            border_color,
-            border_width,
-            transform: tx,
-            clip,
-            effect,
-        });
-    }
-
-    pub fn push_icon(
-        &mut self,
-        rect: Rect,
-        name: &'static str,
-        tint: [f32; 4],
-        tx: TransformId,
-        clip: Option<ClipId>,
-        effect: EffectId,
-    ) {
-        self.list.push(DrawCmd::Icon { rect, name, tint, transform: tx, clip, effect });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_text(
-        &mut self,
-        text: impl Into<Arc<str>>,
-        rect: Rect,
-        font_size: f32,
-        color: [f32; 4],
-        weight: f32,
-        align: TextAlign,
-        tx: TransformId,
-        clip: Option<ClipId>,
-        effect: EffectId,
-    ) {
-        self.list.push(DrawCmd::TextRun(
-            TextRun::new(text, rect, font_size, color, tx, clip, effect)
-                .with_weight(weight)
-                .with_align(align)
-                .with_max_lines(Some(1)),
-        ));
-    }
-
-    pub fn stamp_hit_owners(&mut self, panel_hint: Option<Panel>) {
-        let current_len = self.hits.len();
-        if current_len <= self.hit_owners.len() {
-            return;
-        }
-        let entries: Vec<ComponentKey> = self
-            .hits
-            .iter()
-            .skip(self.hit_owners.len())
-            .map(|(_, target)| target.default_owner(panel_hint))
-            .collect();
-        self.hit_owners.extend(entries);
-    }
-
-    pub fn finish(
-        mut self,
-        revision: u64,
-        root_transform: Option<TransformId>,
-        base_rect: Rect,
-        elevated: bool,
-    ) -> RetainedSubtree {
-        self.stamp_hit_owners(None);
-        let mut clips = Vec::with_capacity(self.clips.len());
-        for i in 0..self.clips.len() {
-            if let Some(&node) = self.clips.get(ClipId(i as u32)) {
-                clips.push(node);
-            }
-        }
-        let mut scrolls = Vec::with_capacity(self.scrolls.len());
-        for i in 0..self.scrolls.len() {
-            if let Some(&node) = self.scrolls.get(ScrollId(i as u32)) {
-                scrolls.push(node);
-            }
-        }
-        RetainedSubtree {
-            revision,
-            root_transform,
-            commands: self.list.commands,
-            clips,
-            scrolls,
-            transforms: self.transforms,
-            hits: self.hits.drain_entries(),
-            hit_owners: self.hit_owners,
-            still_backdrops: self.still_backdrops,
-            scroll_bindings: self.panel_output.scroll_bindings,
-            slider_bindings: self.panel_output.slider_bindings,
-            layer_row_transforms: self.panel_output.layer_row_transforms,
-            requested_thumbnails: self.panel_output.requested_thumbnails,
-            navigator_overviews: self.panel_output.navigator_overviews,
-            inline_rename_rect: self.panel_output.inline_rename_rect,
-            group_tabs: self.group_tabs,
-            inventory: self.inventory,
-            base_rect,
-            content_damage_base: self.content_damage_base,
-            elevated,
-            dirty: false,
-        }
-    }
-}
-
 pub struct SubtreeSpliceTarget<'a> {
-    pub transforms: &'a mut TransformTree,
-    pub clips: &'a mut ClipTree,
-    pub scrolls: &'a mut ScrollTree,
-    pub list: &'a mut DisplayList,
-    pub hits: &'a mut SceneHits,
-    pub still_backdrops: &'a mut Vec<StillBackdropRect>,
+    pub scene: ctk::SubtreeSpliceTarget<'a, HitTarget, ComponentKey>,
     pub panel_output: &'a mut PanelRenderOutput,
     pub property_nodes: &'a mut ScenePropertyNodes,
     pub group_tabs: &'a mut HashMap<u32, (Vec<TabHit>, Bounds)>,
     pub inventory: Option<&'a mut WorkspaceInventory>,
 }
 
-impl RetainedSubtree {
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
+impl<'a> Deref for SubtreeSpliceTarget<'a> {
+    type Target = ctk::SubtreeSpliceTarget<'a, HitTarget, ComponentKey>;
 
-    pub fn splice_into(
-        &self,
+    fn deref(&self) -> &Self::Target {
+        &self.scene
+    }
+}
+
+impl DerefMut for SubtreeSpliceTarget<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.scene
+    }
+}
+
+impl SubtreeSpliceTarget<'_> {
+    pub fn splice_subtree(
+        &mut self,
+        subtree: &RetainedSubtree,
         live_translation: [f32; 2],
         group_id_for_tabs: Option<u32>,
         fallback_panel: Option<Panel>,
-        target: &mut SubtreeSpliceTarget<'_>,
     ) {
-        for st in &self.transforms {
-            let translation = if Some(st.id) == self.root_transform {
-                live_translation
-            } else {
-                st.translation
-            };
-            write_transform_node(target.transforms, st.id, st.parent, translation, st.scale);
-        }
-
-        let clip_base = target.clips.len() as u32;
-        for clip in &self.clips {
-            target.clips.push(ClipNode {
-                parent: clip.parent.map(|p| ClipId(p.0 + clip_base)),
-                rect: clip.rect,
-                radii: clip.radii,
-                transform: clip.transform,
-            });
-        }
-
-        let scroll_base = target.scrolls.len() as u32;
-        for scroll in &self.scrolls {
-            target.scrolls.push(*scroll);
-        }
-
-        for cmd in &self.commands {
-            target.list.push(rebase_draw_cmd_clip(cmd, clip_base));
-        }
-
-        target.hits.splice_entries(
-            &self.hits,
-            &self.hit_owners,
+        let offsets = subtree.splice_into(
             live_translation,
-            scroll_base,
-            fallback_panel,
+            &mut self.scene,
+            HitTarget::translated_and_rebased,
+            |target| target.default_owner(fallback_panel),
         );
+        let scroll_base = offsets.scroll_base;
+        let extra = &subtree.extra;
 
-        for bd in &self.still_backdrops {
-            target.still_backdrops.push(StillBackdropRect {
-                rect: bd.rect.translate(live_translation[0], live_translation[1]),
-                radii: bd.radii,
-            });
-        }
-
-        for (&key, binding) in &self.scroll_bindings {
+        for (&key, binding) in &extra.panel_output.scroll_bindings {
             let mut rebased = *binding;
             rebased.scroll_id = ScrollId(binding.scroll_id.0 + scroll_base);
             rebased.viewport_rect = binding
                 .viewport_rect
                 .translate(live_translation[0], live_translation[1]);
-            target.panel_output.scroll_bindings.insert(key, rebased);
-            target.property_nodes.scrolls.insert(key, rebased);
+            self.panel_output.scroll_bindings.insert(key, rebased);
+            self.property_nodes.scrolls.insert(key, rebased);
         }
 
-        for ((panel, id), binding) in &self.slider_bindings {
+        for ((panel, id), binding) in &extra.panel_output.slider_bindings {
             let mut rebased = *binding;
             rebased.track = binding
                 .track
                 .translate(live_translation[0], live_translation[1]);
-            target
-                .panel_output
+            self.panel_output
                 .slider_bindings
                 .insert((*panel, id.clone()), rebased);
-            target
-                .property_nodes
+            self.property_nodes
                 .panel_sliders
                 .insert((*panel, id.clone()), rebased);
-            target.property_nodes.sliders.insert(id.clone(), rebased);
+            self.property_nodes.sliders.insert(id.clone(), rebased);
         }
 
-        for (&layer_id, &tx) in &self.layer_row_transforms {
-            target
-                .panel_output
+        for (&layer_id, &tx) in &extra.panel_output.layer_row_transforms {
+            self.panel_output
                 .layer_row_transforms
                 .insert(layer_id, tx);
-            target.property_nodes.layer_rows.insert(layer_id, tx);
+            self.property_nodes.layer_rows.insert(layer_id, tx);
         }
 
-        target
-            .panel_output
+        self.panel_output
             .requested_thumbnails
-            .extend_from_slice(&self.requested_thumbnails);
+            .extend_from_slice(&extra.panel_output.requested_thumbnails);
 
-        for ov in &self.navigator_overviews {
+        for ov in &extra.panel_output.navigator_overviews {
             let mut moved = *ov;
             moved.overview_rect = ov
                 .overview_rect
@@ -686,15 +395,15 @@ impl RetainedSubtree {
             moved.clip_rect = ov
                 .clip_rect
                 .translate(live_translation[0], live_translation[1]);
-            target.panel_output.navigator_overviews.push(moved);
+            self.panel_output.navigator_overviews.push(moved);
         }
 
-        if let Some(rename_rect) = self.inline_rename_rect {
-            target.panel_output.inline_rename_rect =
+        if let Some(rename_rect) = extra.panel_output.inline_rename_rect {
+            self.panel_output.inline_rename_rect =
                 Some(rename_rect.translate(live_translation[0], live_translation[1]));
         }
 
-        if let (Some(gid), Some((tabs, clip_bounds))) = (group_id_for_tabs, &self.group_tabs) {
+        if let (Some(gid), Some((tabs, clip_bounds))) = (group_id_for_tabs, &extra.group_tabs) {
             let moved_tabs: Vec<TabHit> = tabs
                 .iter()
                 .map(|t| TabHit {
@@ -714,41 +423,15 @@ impl RetainedSubtree {
                 width: clip_bounds.width,
                 height: clip_bounds.height,
             };
-            target.group_tabs.insert(gid, (moved_tabs, moved_clip));
+            self.group_tabs.insert(gid, (moved_tabs, moved_clip));
         }
 
         if let (Some(ws_inv), Some(panel_inv)) =
-            (target.inventory.as_deref_mut(), self.inventory.as_ref())
+            (self.inventory.as_deref_mut(), extra.inventory.as_ref())
         {
             ws_inv.insert(panel_inv.translated(live_translation[0], live_translation[1]));
         }
     }
-}
-
-fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_base: u32) -> DrawCmd {
-    if clip_base == 0 {
-        return cmd.clone();
-    }
-    let shift = |clip: Option<ClipId>| clip.map(|c| ClipId(c.0 + clip_base));
-    let mut copy = cmd.clone();
-    match &mut copy {
-        DrawCmd::QuadSdf { clip, .. }
-        | DrawCmd::ShadowSdf { clip, .. }
-        | DrawCmd::GlassPanel { clip, .. }
-        | DrawCmd::GlyphRun { clip, .. }
-        | DrawCmd::Image { clip, .. }
-        | DrawCmd::Icon { clip, .. }
-        | DrawCmd::PunchHole { clip, .. } => {
-            *clip = shift(*clip);
-        }
-        DrawCmd::Custom(draw) => {
-            draw.clip = shift(draw.clip);
-        }
-        DrawCmd::TextRun(run) => {
-            run.clip = shift(run.clip);
-        }
-    }
-    copy
 }
 
 #[derive(Clone, Debug, PartialEq)]

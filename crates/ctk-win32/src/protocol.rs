@@ -1,4 +1,6 @@
 use accesskit::{Affine, NodeId, TreeUpdate};
+use ctk::{PlacementRequest, place_anchored};
+use ctk_scene::{Rect, Size};
 use std::path::PathBuf;
 
 pub const COPYDATA_OPEN_PATHS_TAG: usize = 0x4341_5059;
@@ -70,22 +72,13 @@ pub fn place_popup_logical(
     logical_size: [u32; 2],
     viewport: [u32; 2],
 ) -> [f32; 4] {
-    let pw = logical_size[0].max(1) as f32;
-    let ph = logical_size[1].max(1) as f32;
-    let vw = viewport[0].max(1) as f32;
-    let vh = viewport[1].max(1) as f32;
-    let mut x = anchor_rect[0];
-    let mut y = anchor_rect[1] + anchor_rect[3];
-    if y + ph > vh && anchor_rect[1] >= ph {
-        y = anchor_rect[1] - ph;
-    }
-    if x + pw > vw {
-        x = (vw - pw).max(0.0);
-    }
-    if y + ph > vh {
-        y = (vh - ph).max(0.0);
-    }
-    [x.max(0.0), y.max(0.0), pw, ph]
+    let placed = place_anchored(PlacementRequest::new(
+        Rect::new(anchor_rect[0], anchor_rect[1], anchor_rect[2], anchor_rect[3]),
+        Size::new(logical_size[0].max(1) as f32, logical_size[1].max(1) as f32),
+        Rect::new(0.0, 0.0, viewport[0].max(1) as f32, viewport[1].max(1) as f32),
+    ))
+    .rect;
+    [placed.x, placed.y, placed.width, placed.height]
 }
 
 pub fn apply_dpi_scale_to_tree_update(

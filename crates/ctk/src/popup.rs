@@ -5,6 +5,7 @@ use ctk_scene::{
 };
 
 use crate::palette::{PopupStyle, ResolvedColors};
+use crate::placement::{Placement, PlacementRequest, normalize_anchor, place_anchored};
 
 #[derive(Clone, Debug)]
 pub enum PopupKind<M> {
@@ -105,12 +106,10 @@ impl<M, A> PopupModel<M, A> {
             }
         }
         let height = (y + style.pad_y).max(style.row_height + style.pad_y * 2.0);
-        let anchor_w = anchor_rect.width.max(1.0);
-        let anchor_h = anchor_rect.height.max(1.0);
         Self {
             id,
             kind: PopupKind::Menu { menu, title },
-            anchor_rect: Rect::new(anchor_rect.x, anchor_rect.y, anchor_w, anchor_h),
+            anchor_rect: normalize_anchor(anchor_rect),
             logical_size: [width.ceil() as u32, height.ceil() as u32],
             grab: true,
             hovered_item: None,
@@ -131,12 +130,10 @@ impl<M, A> PopupModel<M, A> {
             + style.tooltip_pad_x * 2.0)
             .clamp(style.tooltip_min_width, style.tooltip_max_width);
         let est_h = (15.0 + style.tooltip_pad_y * 2.0).max(style.tooltip_min_height);
-        let anchor_w = anchor_rect.width.max(1.0);
-        let anchor_h = anchor_rect.height.max(1.0);
         Self {
             id,
             kind: PopupKind::Tooltip { text },
-            anchor_rect: Rect::new(anchor_rect.x, anchor_rect.y, anchor_w, anchor_h),
+            anchor_rect: normalize_anchor(anchor_rect),
             logical_size: [est_w.ceil() as u32, est_h.ceil() as u32],
             grab: false,
             hovered_item: None,
@@ -144,6 +141,18 @@ impl<M, A> PopupModel<M, A> {
             separator_ys: Vec::new(),
             opened_input_ns,
         }
+    }
+
+    pub fn placement(&self, viewport: Rect) -> Placement {
+        let size = Size::new(
+            self.logical_size[0].max(1) as f32,
+            self.logical_size[1].max(1) as f32,
+        );
+        place_anchored(PlacementRequest::new(self.anchor_rect, size, viewport))
+    }
+
+    pub fn placed_rect(&self, viewport: Rect) -> Rect {
+        self.placement(viewport).rect
     }
 
     pub fn is_menu(&self) -> bool {

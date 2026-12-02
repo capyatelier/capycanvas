@@ -719,7 +719,7 @@ impl WorkspaceController {
             let subtree = self.collapsed.entry(column.id).or_default().ensure_built(key, false, |rev| {
                 build_collapsed_column_subtree(snapshot, column, radii, tx, glass_mode, include_in_backdrops, zen_mode, zen_effect, colors, theme, viewport, scale, rev)
             });
-            subtree.splice_into([0.0, 0.0], None, None, splice);
+            splice.splice_subtree(subtree, [0.0, 0.0], None, None);
             damage.record_subtree(SubtreeKey::CollapsedColumn(column.id), subtree, [0.0, 0.0], theme);
         }
 
@@ -802,9 +802,9 @@ impl WorkspaceController {
                         None,
                         EffectId(0),
                     );
-                    builder.finish(rev, None, rect, false)
+                    builder.finish(rev, None, rect, false, |t| t.default_owner(None))
                 });
-                subtree.splice_into([0.0, 0.0], None, None, splice);
+                splice.splice_subtree(subtree, [0.0, 0.0], None, None);
                 damage.record_subtree(SubtreeKey::DropHint, subtree, [0.0, 0.0], theme);
             }
         }
@@ -886,9 +886,9 @@ fn assemble_panel_bridges(
                 effect: zen_effect,
             });
         }
-        builder.finish(rev, None, union_bounds, false)
+        builder.finish(rev, None, union_bounds, false, |t| t.default_owner(None))
     });
-    subtree.splice_into([0.0, 0.0], None, None, splice);
+    splice.splice_subtree(subtree, [0.0, 0.0], None, None);
     damage.record_subtree(SubtreeKey::Bridges, subtree, [0.0, 0.0], theme);
 }
 
@@ -976,7 +976,7 @@ fn build_collapsed_column_subtree(
         }
     }
 
-    builder.finish(revision, Some(tx), rect, false)
+    builder.finish(revision, Some(tx), rect, false, |t| t.default_owner(None))
 }
 
 fn group_tiles_key(layout: &DockLayout, group: &GroupPlacement) -> Option<TilesCacheKey> {
@@ -1118,7 +1118,7 @@ fn assemble_group(
     };
 
     let entry = caches.entry(group.id).or_default();
-    let needs_inventory = want_inventory && entry.subtree.inventory.is_none();
+    let needs_inventory = want_inventory && entry.subtree.extra.inventory.is_none();
     let subtree = entry.ensure_built(key, needs_inventory, |rev| {
         build_group_subtree(
             snapshot,
@@ -1146,7 +1146,7 @@ fn assemble_group(
         )
     });
 
-    subtree.splice_into(translation, Some(group.id), Some(active_panel), splice);
+    splice.splice_subtree(subtree, translation, Some(group.id), Some(active_panel));
     damage.record_subtree(SubtreeKey::Group(group.id), subtree, translation, theme);
 }
 
@@ -1184,9 +1184,9 @@ fn build_group_subtree(
         builder.hits.push(rect, true, None, HitTarget::GroupBody { group: group.id, panel: group.active, transform_id: tx });
     }
     if group.tabs_visible {
-        builder.group_tabs = Some(paint_group_tabs(snapshot, group, rect, translation, radii, colors, theme, drag_pres, tx, group_clip, effect, interactive, &mut builder));
+        builder.extra.group_tabs = Some(paint_group_tabs(snapshot, group, rect, translation, radii, colors, theme, drag_pres, tx, group_clip, effect, interactive, &mut builder));
     }
-    builder.stamp_hit_owners(None);
+    builder.stamp_hit_owners(|t| t.default_owner(None));
 
     let tab_h = if group.tabs_visible { theme.tab_bar_height } else { 0.0 };
     let body_rect = Rect::new(rect.x, rect.y + tab_h, rect.width, (rect.height - tab_h).max(0.0));
@@ -1210,12 +1210,12 @@ fn build_group_subtree(
         scrolls: &mut builder.scrolls,
         list: &mut builder.list,
         hits: &mut builder.hits,
-        scroll_bindings: &mut builder.panel_output.scroll_bindings,
-        slider_bindings: &mut builder.panel_output.slider_bindings,
-        requested_thumbnails: &mut builder.panel_output.requested_thumbnails,
-        layer_row_transforms: &mut builder.panel_output.layer_row_transforms,
-        navigator_overviews: &mut builder.panel_output.navigator_overviews,
-        inline_rename_rect: &mut builder.panel_output.inline_rename_rect,
+        scroll_bindings: &mut builder.extra.panel_output.scroll_bindings,
+        slider_bindings: &mut builder.extra.panel_output.slider_bindings,
+        requested_thumbnails: &mut builder.extra.panel_output.requested_thumbnails,
+        layer_row_transforms: &mut builder.extra.panel_output.layer_row_transforms,
+        navigator_overviews: &mut builder.extra.panel_output.navigator_overviews,
+        inline_rename_rect: &mut builder.extra.panel_output.inline_rename_rect,
         inventory: panel_inv.as_mut(),
         visible_clip: body_rect,
         active_scroll_y: 0.0,
@@ -1224,8 +1224,8 @@ fn build_group_subtree(
     if body_rect.width >= 4.0 && body_rect.height >= 4.0 {
         panels.paint_group_body(layout, group, body_rect, &mut panel_ctx);
     }
-    builder.inventory = panel_inv;
-    builder.stamp_hit_owners(Some(group.active));
+    builder.extra.inventory = panel_inv;
+    builder.stamp_hit_owners(|t| t.default_owner(Some(group.active)));
 
     if let Some(footer_grip) = group.footer_grip {
         let local_grip = Rect::new(body_rect.x + footer_grip.x, body_rect.y + footer_grip.y, footer_grip.width, footer_grip.height);
@@ -1246,7 +1246,7 @@ fn build_group_subtree(
         }
     }
 
-    builder.finish(revision, Some(tx), rect, elevated)
+    builder.finish(revision, Some(tx), rect, elevated, |t| t.default_owner(None))
 }
 
 #[allow(clippy::too_many_arguments)]

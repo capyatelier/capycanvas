@@ -1,17 +1,21 @@
 #![forbid(unsafe_code)]
 
+pub mod a11y;
 pub mod component;
 pub mod dispatch;
 pub mod glass;
 pub mod hit;
 pub mod motion;
 pub mod palette;
+pub mod placement;
 pub mod popup;
+pub mod retained;
 pub mod sliders;
 pub mod text_edit;
 pub mod theme;
 pub mod window_chrome;
 
+pub use a11y::{BuiltTree, FocusPriority, NodeOwners, Region, TreeBuilder};
 pub use component::{
     Component, ScrollController, ScrollView, SliderController, SliderGroup, SliderHit,
     slider_fraction,
@@ -23,8 +27,9 @@ pub use dispatch::{
 };
 pub use glass::{GlassOwnership, GlassSurfaceId, GlassSurfaceState, StillBackdropRect};
 pub use hit::{
-    HitEntry, HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, SCROLL_HIT_OVERSCAN_PX,
-    ScrollHitOffset, circle_contains, in_scroll_hit_range, select_scrollable_index,
+    HitEntry, HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit,
+    SCROLL_HIT_OVERSCAN_PX, ScrollHitOffset, circle_contains, in_scroll_hit_range,
+    select_scrollable_index,
 };
 pub use motion::{
     AnimationStepOutcome, BUBBLE_SPRING_STEP_S, CompositorMotionState, DirectGestureBinding,
@@ -32,7 +37,15 @@ pub use motion::{
     ZEN_FADE_DURATION_NS,
 };
 pub use palette::{PopupStyle, ResolvedColors, SliderStyle, WidgetStyle};
+pub use placement::{
+    Placement, PlacementAlign, PlacementRequest, PlacementSide, clamp_to_viewport,
+    normalize_anchor, place_anchored,
+};
 pub use popup::{PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, paint_popup_scene};
+pub use retained::{
+    RetainedSubtree, SpliceOffsets, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget,
+    SubtreeTransform, rect_bits, write_transform_node,
+};
 pub use sliders::{
     LabeledSliderLayout, MAX_POOLED_VISIBLE_ROWS, MenuButtonLayout, NavigatorOverviewSpec,
     ScrollBinding, ScrollKey, SliderId, VIRTUAL_OVERSCAN_ROWS, paint_axis_slider,

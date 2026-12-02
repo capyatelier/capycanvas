@@ -1,9 +1,15 @@
+use std::collections::HashSet;
+
 use accesskit::{Action, ActionData, ActionRequest, Node, NodeId, Rect as AkRect, Role};
 use ctk::SliderId;
+use ctk::a11y::{
+    FocusPriority, Region, TreeBuilder, ak_rect, labeled_button, rect_from_ak, set_click_enabled,
+    text_run_node,
+};
 use ctk_scene::Rect;
 use layer_ui::{
-    CommandId, ContactPhase, CustomizationAction, LayerAction, MessageId, NativeCaption,
-    NumericOperation, Panel, ToolSetItem, UiAction, UiSnapshot,
+    CommandId, ContactPhase, CustomizationAction, DrawerAnchor, LayerAction, MessageId,
+    NativeCaption, NumericOperation, Panel, ToolSetItem, UiAction, UiSnapshot,
 };
 
 use crate::hit::HitTarget;
@@ -12,25 +18,55 @@ use crate::panel_ctx::{resolve_slider_fill_and_text, resolve_slider_position};
 use crate::theme::bounds_to_rect;
 
 use super::{
-    BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLOR_WHEEL_NODE_ID, COLUMN_ICON_BASE, CURVE_PLOT_BASE,
-    DIVIDER_BASE, GROUP_GRIP_BASE, HDR_ARC_NODE_ID, LAYER_DELETE_NODE_ID, LAYER_NAME_BASE,
-    LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID, LAYER_ROW_BASE,
-    LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE, LAYERS_LIST_NODE_ID, NAVIGATOR_OVERVIEW_NODE_ID,
-    PANEL_GROUP_BASE, PANEL_TAB_BASE, PANEL_TABLIST_OFFSET, SLIDER_BASE, SLIDER_INPUT_BASE,
-    TOOL_GROUP_BASE, TreeBuilder, action_outcome, ak_rect, labeled_button, labeled_tab,
-    maybe_action_outcome, panel_slug, rect_from_arr, set_click_enabled, text_run_node, toolbars,
+    ActionCtx, BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLOR_WHEEL_NODE_ID, COLUMN_DRAWER_BASE,
+    COLUMN_ICON_BASE, CURVE_PLOT_BASE, DIVIDER_BASE, EmitCtx, GROUP_GRIP_BASE, HDR_ARC_NODE_ID,
+    LAYER_DELETE_NODE_ID, LAYER_NAME_BASE, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID,
+    LAYER_RENAME_RUN_NODE_ID, LAYER_ROW_BASE, LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE,
+    LAYERS_LIST_NODE_ID, NAVIGATOR_OVERVIEW_NODE_ID, PANEL_GROUP_BASE, PANEL_TAB_BASE,
+    PANEL_TABLIST_OFFSET, SLIDER_BASE, SLIDER_INPUT_BASE, TOOL_DRAWER_NODE_ID, TOOL_GROUP_BASE,
+    WORKSPACE_CONTAINER_NODE_ID, action_outcome, labeled_tab, maybe_action_outcome, panel_slug,
+    rect_from_arr,
 };
 
-pub(super) struct SliderEntry {
-    pub(super) seq: usize,
-    pub(super) hit_rect: Rect,
-    pub(super) track: Rect,
-    pub(super) id: SliderId,
-    pub(super) numeric: layer_ui::NumericControl,
-    pub(super) value: f32,
+pub(super) struct PanelsRegion;
+
+impl<'e, 'a> Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome> for PanelsRegion {
+    fn emit(&self, ctx: &EmitCtx<'e>, tree: &mut TreeBuilder) {
+        let mut sliders = SliderPool::new(ctx.host);
+        emit_workspace_panels(ctx, tree, &mut sliders);
+        emit_drawer_panels(ctx, tree, &mut sliders);
+        emit_remaining_sliders(ctx, tree, &mut sliders);
+    }
+
+    fn action(&mut self, ctx: &mut ActionCtx<'a>, req: &ActionRequest) -> Option<UiEventOutcome> {
+        apply_action(ctx.host, req)
+    }
 }
 
-pub(super) fn collect_sliders(host: &WorkspaceHost) -> Vec<SliderEntry> {
+struct SliderEntry {
+    seq: usize,
+    hit_rect: Rect,
+    track: Rect,
+    id: SliderId,
+    numeric: layer_ui::NumericControl,
+    value: f32,
+}
+
+struct SliderPool {
+    entries: Vec<SliderEntry>,
+    emitted: HashSet<usize>,
+}
+
+impl SliderPool {
+    fn new(host: &WorkspaceHost) -> Self {
+        Self {
+            entries: collect_sliders(host),
+            emitted: HashSet::new(),
+        }
+    }
+}
+
+fn collect_sliders(host: &WorkspaceHost) -> Vec<SliderEntry> {
     host.hits()
         .iter()
         .filter_map(|(rect, target)| match target {
@@ -101,16 +137,15 @@ fn slider_belongs_to_panel(id: &SliderId, panel: Panel) -> bool {
     }
 }
 
-fn emit_slider_at(ctx: &mut TreeBuilder<'_>, idx: usize, parent_children: &mut Vec<NodeId>) {
+fn emit_slider_at(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, entry: &SliderEntry, parent_id: NodeId) {
     let host = ctx.host;
     let snap = ctx.snap;
-    let entry = &ctx.sliders[idx];
     let live_val = host.optimistic_slider(&entry.id).unwrap_or(entry.value);
     let (slider_id_str, input_id_opt) = slider_author_ids(&entry.id);
     let label = slider_label(&entry.id, snap);
     let seq = entry.seq as u64;
 
-    let input_node = input_id_opt.map(|input_author_id| {
+    if let Some(input_author_id) = input_id_opt {
         let (_, formatted) = resolve_slider_fill_and_text(&entry.numeric, live_val);
         let readout_w = 68.0_f32.min(entry.hit_rect.width);
         let readout_h = (entry.hit_rect.height * 0.5)
@@ -129,8 +164,8 @@ fn emit_slider_at(ctx: &mut TreeBuilder<'_>, idx: usize, parent_children: &mut V
         input.set_bounds(ak_rect(readout_rect));
         input.add_action(Action::SetValue);
         input.add_action(Action::Focus);
-        (NodeId(SLIDER_INPUT_BASE + seq), input)
-    });
+        tree.push_child(parent_id, NodeId(SLIDER_INPUT_BASE + seq), input);
+    }
 
     let track_h = entry.track.height.max(16.0);
     let track_y = entry.track.y + (entry.track.height - track_h) * 0.5;
@@ -151,24 +186,18 @@ fn emit_slider_at(ctx: &mut TreeBuilder<'_>, idx: usize, parent_children: &mut V
     slider.add_action(Action::Increment);
     slider.add_action(Action::Decrement);
     slider.add_action(Action::Focus);
-    let slider_node_id = NodeId(SLIDER_BASE + seq);
-
-    if let Some((input_node_id, input)) = input_node {
-        ctx.push_child(input_node_id, input, parent_children);
-    }
-    ctx.push_child(slider_node_id, slider, parent_children);
+    tree.push_child(parent_id, NodeId(SLIDER_BASE + seq), slider);
 }
 
-pub(super) fn emit_remaining_sliders(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
-    for idx in 0..ctx.sliders.len() {
-        let seq = ctx.sliders[idx].seq;
-        if ctx.emitted_sliders.insert(seq) {
-            emit_slider_at(ctx, idx, out_children);
+fn emit_remaining_sliders(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
+    for entry in &sliders.entries {
+        if sliders.emitted.insert(entry.seq) {
+            emit_slider_at(ctx, tree, entry, WORKSPACE_CONTAINER_NODE_ID);
         }
     }
 }
 
-pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_workspace_panels(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
     let host = ctx.host;
     let snap = ctx.snap;
 
@@ -190,7 +219,15 @@ pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mu
                 f64::from(group.bounds.y + 28.0),
             );
             let active_title = group.active.localized_label(&ctx.loc).to_string();
-            let mut region_children = Vec::new();
+
+            let mut region = Node::new(Role::Group);
+            region.set_author_id(format!("workspace-group-{}", group.id));
+            region.set_label(active_title.clone());
+            region.set_bounds(ak_rect(group_rect));
+            if !tree.push_child(WORKSPACE_CONTAINER_NODE_ID, group_node_id, region) {
+                tab_seq += group.panels.len() as u64;
+                continue;
+            }
 
             if let Some(grip_r) = host.hits().find_rect(
                 |t| matches!(t, HitTarget::GroupGrip { group: g, .. } if *g == group.id),
@@ -201,7 +238,7 @@ pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mu
                 grip.set_label(ctx.loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref());
                 grip.set_bounds(ak_rect(grip_r));
                 grip.add_action(Action::Focus);
-                ctx.push_child(grip_id, grip, &mut region_children);
+                tree.push_child(group_node_id, grip_id, grip);
             }
 
             let mut tab_ids = Vec::new();
@@ -224,26 +261,21 @@ pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mu
                     panel.localized_label(&ctx.loc).as_ref(),
                     bounds,
                 );
-                ctx.push_child(tid, tab, &mut tab_ids);
+                if tree.push_node(tid, tab) {
+                    tab_ids.push(tid);
+                }
             }
             if !tab_ids.is_empty() {
                 let mut tablist = Node::new(Role::TabList);
                 tablist.set_label(format!("{active_title} Tabs"));
                 tablist.set_bounds(tabbar_ak);
                 tablist.set_children(tab_ids);
-                ctx.push_child(tablist_id, tablist, &mut region_children);
+                tree.push_child(group_node_id, tablist_id, tablist);
             }
 
             if let Some(snap) = snap {
-                emit_panel_content(ctx, snap, group.active, group_rect, &mut region_children);
+                emit_panel_content(ctx, tree, sliders, snap, group.active, group_rect, group_node_id);
             }
-
-            let mut region = Node::new(Role::Group);
-            region.set_author_id(format!("workspace-group-{}", group.id));
-            region.set_label(active_title);
-            region.set_bounds(ak_rect(group_rect));
-            region.set_children(region_children);
-            ctx.push_child(group_node_id, region, out_children);
         }
 
         for divider in &resolved.dividers {
@@ -262,7 +294,7 @@ pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mu
             node.set_author_id(format!("divider-{}", divider.id));
             node.set_bounds(ak_rect(div_rect));
             node.add_action(Action::Focus);
-            ctx.push_child(did, node, out_children);
+            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, did, node);
         }
     }
 
@@ -276,159 +308,180 @@ pub(super) fn emit_workspace_panels(ctx: &mut TreeBuilder<'_>, out_children: &mu
                 panel.localized_label(&ctx.loc).as_ref(),
                 *rect,
             );
-            ctx.push_child(cid, btn, out_children);
+            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, cid, btn);
         }
     }
 }
 
-pub(super) fn emit_panel_content(
-    ctx: &mut TreeBuilder<'_>,
+fn emit_drawer_panels(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, sliders: &mut SliderPool) {
+    let Some(snap) = ctx.snap else {
+        return;
+    };
+    let drawers = snap
+        .customization
+        .drawer
+        .iter()
+        .map(|d| (TOOL_DRAWER_NODE_ID, &d.columns))
+        .chain(snap.customization.column_drawers.iter().filter_map(|d| {
+            let DrawerAnchor::Column { group, .. } = d.anchor else {
+                return None;
+            };
+            Some((NodeId(COLUMN_DRAWER_BASE + u64::from(group)), &d.columns))
+        }));
+    for (drawer_id, columns) in drawers {
+        let Some(bounds) = tree.node(drawer_id).and_then(Node::bounds) else {
+            continue;
+        };
+        let rect = rect_from_ak(bounds);
+        for panel in columns.iter().flatten() {
+            emit_panel_content(ctx, tree, sliders, snap, *panel, rect, drawer_id);
+        }
+    }
+}
+
+fn emit_panel_content(
+    ctx: &EmitCtx<'_>,
+    tree: &mut TreeBuilder,
+    sliders: &mut SliderPool,
     snap: &UiSnapshot,
     panel: Panel,
     panel_bounds: Rect,
-    out_children: &mut Vec<NodeId>,
+    parent_id: NodeId,
 ) {
-    for idx in 0..ctx.sliders.len() {
-        let entry = &ctx.sliders[idx];
-        let seq = entry.seq;
-        if !ctx.emitted_sliders.contains(&seq)
+    for entry in &sliders.entries {
+        if !sliders.emitted.contains(&entry.seq)
             && slider_belongs_to_panel(&entry.id, panel)
             && (panel_bounds.is_empty()
                 || !panel_bounds.intersect(entry.hit_rect).is_empty()
                 || panel == Panel::Layers
                 || panel == Panel::ToolSettings)
         {
-            ctx.emitted_sliders.insert(seq);
-            emit_slider_at(ctx, idx, out_children);
+            sliders.emitted.insert(entry.seq);
+            emit_slider_at(ctx, tree, entry, parent_id);
         }
     }
 
     match panel {
-        Panel::Layers => emit_layers_panel(ctx, snap, out_children),
-        Panel::Color => emit_color_panel(ctx, snap, out_children),
+        Panel::Layers => emit_layers_panel(ctx, tree, snap, parent_id),
+        Panel::Color => emit_color_panel(ctx, tree, snap, parent_id),
         Panel::Brushes | Panel::Tools => {
-            emit_brushes_panel(ctx, snap, panel, panel_bounds, out_children);
+            emit_brushes_panel(ctx, tree, snap, panel, panel_bounds, parent_id);
         }
-        Panel::Navigator => emit_navigator_panel(ctx, out_children),
-        Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => {
-            toolbars::emit_toolbar_tiles(ctx, snap, panel, out_children);
-        }
-        Panel::Properties => emit_properties_panel(ctx, out_children),
+        Panel::Navigator => emit_navigator_panel(ctx, tree, parent_id),
+        Panel::Properties => emit_properties_panel(ctx, tree, parent_id),
         _ => {}
     }
 }
 
 fn emit_layers_panel(
-    ctx: &mut TreeBuilder<'_>,
+    ctx: &EmitCtx<'_>,
+    tree: &mut TreeBuilder,
     snap: &UiSnapshot,
-    out_children: &mut Vec<NodeId>,
+    parent_id: NodeId,
 ) {
     let host = ctx.host;
-    let mut row_ids = Vec::new();
-    for (idx, layer) in snap.document.layers.iter().take(512).enumerate() {
-        let rid = NodeId(LAYER_ROW_BASE + idx as u64);
-        let mut row = Node::new(Role::ListItem);
-        row.set_author_id(format!("layer-row-{}", layer.id));
-        row.set_label(
-            NativeCaption::LayerRow {
-                title: layer.label.clone(),
-            }
-            .message(&ctx.loc),
-        );
-        row.add_action(Action::Click);
-        row.add_action(Action::ScrollIntoView);
-        row.add_action(Action::Focus);
-
-        let hit_entry = host.hits().iter().find_map(|(r, t)| match t {
-            HitTarget::LayerRow { id, row_rect, .. } if *id == layer.id => Some((*r, *row_rect)),
-            _ => None,
-        });
-        let mut row_children = Vec::new();
-        if let Some((body_hit, full_row_rect)) = hit_entry {
-            row.set_bounds(ak_rect(full_row_rect));
-
-            if let Some(vis_r) = host.hits().find_rect(|t| {
-                matches!(
-                    t,
-                    HitTarget::ActionButton {
-                        action: UiAction::Layer {
-                            action: LayerAction::Visibility { id, .. }
-                        }
-                    } if *id == layer.id
-                )
-            }) {
-                let vis = labeled_button(
-                    format!("layer-{}-visibility", layer.id),
-                    ctx.loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(),
-                    vis_r,
-                );
-                ctx.push_child(NodeId(LAYER_VISIBILITY_BASE + idx as u64), vis, &mut row_children);
-            }
-
-            if let Some(sel_r) = host.hits().find_rect(|t| {
-                matches!(
-                    t,
-                    HitTarget::ActionButton {
-                        action: UiAction::Layer {
-                            action: LayerAction::ToggleSelection { id }
-                        }
-                    } if *id == layer.id
-                )
-            }) {
-                let selected_label = ctx.loc.text(MessageId::NATIVE_SEARCH_SELECTED);
-                let mut sel = labeled_button(
-                    format!("layer-{}-selection", layer.id),
-                    selected_label.as_ref(),
-                    sel_r,
-                );
-                if layer.selected {
-                    sel.set_state_description(selected_label.as_ref());
-                }
-                ctx.push_child(NodeId(LAYER_SELECTION_BASE + idx as u64), sel, &mut row_children);
-            }
-
-            let name_btn = labeled_button(
-                format!("layer-{}-name", layer.id),
-                layer.label.as_str(),
-                body_hit,
-            );
-            ctx.push_child(NodeId(LAYER_NAME_BASE + idx as u64), name_btn, &mut row_children);
-        }
-
-        if let Some(editor) = host.inline_rename_editor()
-            && editor.layer_id == layer.id
-        {
-            let text = editor.display_text();
-            ctx.push_node(
-                LAYER_RENAME_RUN_NODE_ID,
-                text_run_node(text.clone(), editor.box_rect),
-            );
-            let mut input = Node::new(Role::TextInput);
-            input.set_author_id(format!("layer-{}-rename", layer.id));
-            input.set_label("Rename layer");
-            input.set_value(text);
-            input.set_bounds(ak_rect(editor.box_rect));
-            input.set_children(vec![LAYER_RENAME_RUN_NODE_ID]);
-            input.add_action(Action::Focus);
-            input.add_action(Action::SetValue);
-            ctx.push_node(LAYER_RENAME_NODE_ID, input);
-            row_children.push(LAYER_RENAME_NODE_ID);
-            ctx.rename_focus = Some(LAYER_RENAME_NODE_ID);
-        }
-        if !row_children.is_empty() {
-            row.set_children(row_children);
-        }
-        ctx.push_child(rid, row, &mut row_ids);
-    }
-
     let mut list = Node::new(Role::List);
     list.set_author_id("layer-list");
     list.set_label(ctx.loc.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref());
     if let Some(r) = host.query_target("list:layers").map(rect_from_arr) {
         list.set_bounds(ak_rect(r));
     }
-    list.set_children(row_ids);
-    ctx.push_child(LAYERS_LIST_NODE_ID, list, out_children);
+    if tree.push_child(parent_id, LAYERS_LIST_NODE_ID, list) {
+        for (idx, layer) in snap.document.layers.iter().take(512).enumerate() {
+            let rid = NodeId(LAYER_ROW_BASE + idx as u64);
+            let mut row = Node::new(Role::ListItem);
+            row.set_author_id(format!("layer-row-{}", layer.id));
+            row.set_label(
+                NativeCaption::LayerRow {
+                    title: layer.label.clone(),
+                }
+                .message(&ctx.loc),
+            );
+            row.add_action(Action::Click);
+            row.add_action(Action::ScrollIntoView);
+            row.add_action(Action::Focus);
+
+            let hit_entry = host.hits().iter().find_map(|(r, t)| match t {
+                HitTarget::LayerRow { id, row_rect, .. } if *id == layer.id => Some((*r, *row_rect)),
+                _ => None,
+            });
+            if let Some((_, full_row_rect)) = hit_entry {
+                row.set_bounds(ak_rect(full_row_rect));
+            }
+            if !tree.push_child(LAYERS_LIST_NODE_ID, rid, row) {
+                continue;
+            }
+
+            if let Some((body_hit, _)) = hit_entry {
+                if let Some(vis_r) = host.hits().find_rect(|t| {
+                    matches!(
+                        t,
+                        HitTarget::ActionButton {
+                            action: UiAction::Layer {
+                                action: LayerAction::Visibility { id, .. }
+                            }
+                        } if *id == layer.id
+                    )
+                }) {
+                    let vis = labeled_button(
+                        format!("layer-{}-visibility", layer.id),
+                        ctx.loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY).as_ref(),
+                        vis_r,
+                    );
+                    tree.push_child(rid, NodeId(LAYER_VISIBILITY_BASE + idx as u64), vis);
+                }
+
+                if let Some(sel_r) = host.hits().find_rect(|t| {
+                    matches!(
+                        t,
+                        HitTarget::ActionButton {
+                            action: UiAction::Layer {
+                                action: LayerAction::ToggleSelection { id }
+                            }
+                        } if *id == layer.id
+                    )
+                }) {
+                    let selected_label = ctx.loc.text(MessageId::NATIVE_SEARCH_SELECTED);
+                    let mut sel = labeled_button(
+                        format!("layer-{}-selection", layer.id),
+                        selected_label.as_ref(),
+                        sel_r,
+                    );
+                    if layer.selected {
+                        sel.set_state_description(selected_label.as_ref());
+                    }
+                    tree.push_child(rid, NodeId(LAYER_SELECTION_BASE + idx as u64), sel);
+                }
+
+                let name_btn = labeled_button(
+                    format!("layer-{}-name", layer.id),
+                    layer.label.as_str(),
+                    body_hit,
+                );
+                tree.push_child(rid, NodeId(LAYER_NAME_BASE + idx as u64), name_btn);
+            }
+
+            if let Some(editor) = host.inline_rename_editor()
+                && editor.layer_id == layer.id
+            {
+                let text = editor.display_text();
+                tree.push_node(
+                    LAYER_RENAME_RUN_NODE_ID,
+                    text_run_node(text.clone(), editor.box_rect),
+                );
+                let mut input = Node::new(Role::TextInput);
+                input.set_author_id(format!("layer-{}-rename", layer.id));
+                input.set_label("Rename layer");
+                input.set_value(text);
+                input.set_bounds(ak_rect(editor.box_rect));
+                input.set_children(vec![LAYER_RENAME_RUN_NODE_ID]);
+                input.add_action(Action::Focus);
+                input.add_action(Action::SetValue);
+                tree.push_child(rid, LAYER_RENAME_NODE_ID, input);
+                tree.request_focus(FocusPriority::INLINE_EDIT, LAYER_RENAME_NODE_ID);
+            }
+        }
+    }
 
     if let Some(new_r) = host.hits().find_rect(|t| {
         matches!(
@@ -445,7 +498,7 @@ fn emit_layers_panel(
         )
     }) {
         let btn = labeled_button("layer-new", ctx.loc.text(MessageId::COMMAND_ADD_LAYER).as_ref(), new_r);
-        ctx.push_child(LAYER_NEW_NODE_ID, btn, out_children);
+        tree.push_child(parent_id, LAYER_NEW_NODE_ID, btn);
     }
 
     if let Some(del_r) = host.hits().find_rect(|t| {
@@ -467,14 +520,15 @@ fn emit_layers_panel(
             ctx.loc.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS).as_ref(),
             del_r,
         );
-        ctx.push_child(LAYER_DELETE_NODE_ID, btn, out_children);
+        tree.push_child(parent_id, LAYER_DELETE_NODE_ID, btn);
     }
 }
 
 fn emit_color_panel(
-    ctx: &mut TreeBuilder<'_>,
+    ctx: &EmitCtx<'_>,
+    tree: &mut TreeBuilder,
     snap: &UiSnapshot,
-    out_children: &mut Vec<NodeId>,
+    parent_id: NodeId,
 ) {
     let host = ctx.host;
     if let Some(wheel_r) = host.query_target("color:wheel").map(rect_from_arr) {
@@ -482,7 +536,7 @@ fn emit_color_panel(
         wheel.set_label("Color Wheel");
         wheel.set_bounds(ak_rect(wheel_r));
         wheel.add_action(Action::Focus);
-        ctx.push_child(COLOR_WHEEL_NODE_ID, wheel, out_children);
+        tree.push_child(parent_id, COLOR_WHEEL_NODE_ID, wheel);
     }
     if let Some(arc_r) = host.query_target("color:hdr-arc").map(rect_from_arr) {
         let ev = snap.brush.colors.hdr_intensity();
@@ -494,12 +548,12 @@ fn emit_color_panel(
         hdr.set_max_numeric_value(4.0);
         hdr.set_numeric_value_step(0.1);
         hdr.add_action(Action::SetValue);
-        ctx.push_child(HDR_ARC_NODE_ID, hdr, out_children);
+        tree.push_child(parent_id, HDR_ARC_NODE_ID, hdr);
     }
 }
 
 fn build_tool_set_button(
-    ctx: &TreeBuilder<'_>,
+    ctx: &EmitCtx<'_>,
     item: &ToolSetItem,
     author_id: String,
     fallback_bounds: Option<Rect>,
@@ -523,11 +577,12 @@ fn build_tool_set_button(
 }
 
 fn emit_brushes_panel(
-    ctx: &mut TreeBuilder<'_>,
+    ctx: &EmitCtx<'_>,
+    tree: &mut TreeBuilder,
     snap: &UiSnapshot,
     panel: Panel,
     panel_bounds: Rect,
-    out_children: &mut Vec<NodeId>,
+    parent_id: NodeId,
 ) {
     let host = ctx.host;
     let tool_set = if panel == Panel::Tools {
@@ -538,34 +593,33 @@ fn emit_brushes_panel(
     let group_fallback = (!panel_bounds.is_empty()).then_some(panel_bounds);
     for (idx, group) in tool_set.groups.iter().take(128).enumerate() {
         let btn = build_tool_set_button(ctx, group, format!("tool-group-{idx}"), group_fallback);
-        ctx.push_child(NodeId(TOOL_GROUP_BASE + idx as u64), btn, out_children);
-    }
-    let mut brush_ids = Vec::new();
-    for (idx, preset) in tool_set.subtools.iter().take(512).enumerate() {
-        let btn = build_tool_set_button(ctx, preset, format!("tool-subtool-{idx}"), None);
-        ctx.push_child(NodeId(BRUSH_ROW_BASE + idx as u64), btn, &mut brush_ids);
+        tree.push_child(parent_id, NodeId(TOOL_GROUP_BASE + idx as u64), btn);
     }
     let mut list = Node::new(Role::List);
     list.set_label(ctx.loc.text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref());
     if let Some(r) = host.query_target("list:brushes").map(rect_from_arr) {
         list.set_bounds(ak_rect(r));
     }
-    list.set_children(brush_ids);
-    ctx.push_child(BRUSHES_LIST_NODE_ID, list, out_children);
+    if tree.push_child(parent_id, BRUSHES_LIST_NODE_ID, list) {
+        for (idx, preset) in tool_set.subtools.iter().take(512).enumerate() {
+            let btn = build_tool_set_button(ctx, preset, format!("tool-subtool-{idx}"), None);
+            tree.push_child(BRUSHES_LIST_NODE_ID, NodeId(BRUSH_ROW_BASE + idx as u64), btn);
+        }
+    }
 }
 
-fn emit_navigator_panel(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_navigator_panel(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, parent_id: NodeId) {
     if let Some(nav_r) = ctx.host.query_target("navigator:overview").map(rect_from_arr) {
         let mut nav = Node::new(Role::Canvas);
         nav.set_author_id("navigator-overview");
         nav.set_label(ctx.loc.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref());
         nav.set_bounds(ak_rect(nav_r));
         nav.add_action(Action::Focus);
-        ctx.push_child(NAVIGATOR_OVERVIEW_NODE_ID, nav, out_children);
+        tree.push_child(parent_id, NAVIGATOR_OVERVIEW_NODE_ID, nav);
     }
 }
 
-fn emit_properties_panel(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeId>) {
+fn emit_properties_panel(ctx: &EmitCtx<'_>, tree: &mut TreeBuilder, parent_id: NodeId) {
     let host = ctx.host;
     let mut curve_seq = 0u64;
     for (rect, target) in host.hits().iter() {
@@ -577,15 +631,12 @@ fn emit_properties_panel(ctx: &mut TreeBuilder<'_>, out_children: &mut Vec<NodeI
             curve.set_label(label.as_str());
             curve.set_bounds(ak_rect(*rect));
             curve.add_action(Action::Focus);
-            ctx.push_child(cid, curve, out_children);
+            tree.push_child(parent_id, cid, curve);
         }
     }
 }
 
-pub(super) fn apply_action(
-    host: &mut WorkspaceHost,
-    req: &ActionRequest,
-) -> Option<UiEventOutcome> {
+fn apply_action(host: &mut WorkspaceHost, req: &ActionRequest) -> Option<UiEventOutcome> {
     let raw = req.target_node.0;
 
     if req.action == Action::Click {
@@ -619,23 +670,21 @@ pub(super) fn apply_action(
 
         if (PANEL_TAB_BASE..PANEL_TAB_BASE + 5_000).contains(&raw) {
             let target_seq = (raw - PANEL_TAB_BASE) as usize;
-            let action = host
-                .resolved_layout()
-                .and_then(|resolved| {
-                    let mut seq = 0usize;
-                    for group in &resolved.groups {
-                        for panel in &group.panels {
-                            if seq == target_seq {
-                                return Some(UiAction::SelectPanelTab {
-                                    group: group.id,
-                                    panel: *panel,
-                                });
-                            }
-                            seq += 1;
+            let action = host.resolved_layout().and_then(|resolved| {
+                let mut seq = 0usize;
+                for group in &resolved.groups {
+                    for panel in &group.panels {
+                        if seq == target_seq {
+                            return Some(UiAction::SelectPanelTab {
+                                group: group.id,
+                                panel: *panel,
+                            });
                         }
+                        seq += 1;
                     }
-                    None
-                });
+                }
+                None
+            });
             return Some(maybe_action_outcome(action));
         }
 

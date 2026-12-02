@@ -4,20 +4,16 @@ mod panels;
 mod popups;
 mod toolbars;
 
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use accesskit::{
-    Action, ActionRequest, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId, TreeInfo,
-    TreeUpdate,
-};
+use accesskit::{Action, ActionRequest, Node, NodeId, Rect as AkRect, Role, TreeUpdate};
+use ctk::a11y::{Region, TreeBuilder};
 use ctk_scene::Rect;
 use layer_ui::{CommandId, Localizer, Panel, UiAction, UiLanguage, UiSnapshot};
 use serde::Serialize;
 
 use crate::host::{UiEventOutcome, WorkspaceHost};
-use panels::{SliderEntry, collect_sliders};
 
 pub const ROOT_NODE_ID: NodeId = NodeId(1);
 pub const HEADER_NODE_ID: NodeId = NodeId(2);
@@ -166,15 +162,6 @@ fn panel_slug(panel: Panel) -> String {
     String::from(panel)
 }
 
-fn ak_rect(r: Rect) -> AkRect {
-    AkRect::new(
-        f64::from(r.x),
-        f64::from(r.y),
-        f64::from(r.max_x()),
-        f64::from(r.max_y()),
-    )
-}
-
 fn rect_from_arr(a: [f32; 4]) -> Rect {
     Rect::new(a[0], a[1], a[2], a[3])
 }
@@ -183,39 +170,7 @@ fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
     if acc.is_empty() { rect } else { acc.union(rect) }
 }
 
-fn toggled(on: bool) -> Toggled {
-    if on { Toggled::True } else { Toggled::False }
-}
-
-fn set_click_enabled(node: &mut Node, enabled: bool) {
-    if enabled {
-        node.add_action(Action::Click);
-        node.add_action(Action::Focus);
-    } else {
-        node.set_disabled();
-    }
-}
-
-fn action_button(label: impl Into<String>, bounds: Rect) -> Node {
-    let mut btn = Node::new(Role::Button);
-    btn.set_label(label);
-    btn.set_bounds(ak_rect(bounds));
-    btn.add_action(Action::Click);
-    btn.add_action(Action::Focus);
-    btn
-}
-
-fn labeled_button(
-    author_id: impl Into<String>,
-    label: impl Into<String>,
-    bounds: Rect,
-) -> Node {
-    let mut btn = action_button(label, bounds);
-    btn.set_author_id(author_id);
-    btn
-}
-
-fn labeled_tab(
+pub(super) fn labeled_tab(
     author_id: impl Into<String>,
     label: impl Into<String>,
     bounds: AkRect,
@@ -227,15 +182,6 @@ fn labeled_tab(
     tab.add_action(Action::Click);
     tab.add_action(Action::Focus);
     tab
-}
-
-fn text_run_node(text: String, bounds: Rect) -> Node {
-    let lengths: Vec<u8> = text.chars().map(|c| c.len_utf8() as u8).collect();
-    let mut run = Node::new(Role::TextRun);
-    run.set_value(text);
-    run.set_character_lengths(lengths);
-    run.set_bounds(ak_rect(bounds));
-    run
 }
 
 fn action_outcome(action: UiAction) -> UiEventOutcome {
@@ -252,24 +198,15 @@ fn maybe_action_outcome(action: Option<UiAction>) -> UiEventOutcome {
     action.map(action_outcome).unwrap_or_default()
 }
 
-struct TreeBuilder<'a> {
-    host: &'a WorkspaceHost,
-    vp: [f32; 2],
-    vp_rect: AkRect,
-    snap: Option<&'a UiSnapshot>,
-    loc: Arc<Localizer>,
-    nodes: Vec<(NodeId, Node)>,
-    seen: HashSet<NodeId>,
-    sliders: Vec<SliderEntry>,
-    emitted_sliders: HashSet<usize>,
-    tile_seq: u64,
-    modal_focus: Option<NodeId>,
-    popup_focus: Option<NodeId>,
-    rename_focus: Option<NodeId>,
-    search_focus: Option<NodeId>,
+pub(super) struct EmitCtx<'a> {
+    pub(super) host: &'a WorkspaceHost,
+    pub(super) vp: [f32; 2],
+    pub(super) vp_rect: AkRect,
+    pub(super) snap: Option<&'a UiSnapshot>,
+    pub(super) loc: Arc<Localizer>,
 }
 
-impl<'a> TreeBuilder<'a> {
+impl<'a> EmitCtx<'a> {
     fn new(host: &'a WorkspaceHost) -> Self {
         let vp = host.last_viewport();
         let vp_rect = AkRect::new(0.0, 0.0, f64::from(vp[0]), f64::from(vp[1]));
@@ -277,118 +214,68 @@ impl<'a> TreeBuilder<'a> {
         let loc = snap
             .map(|s| s.settings.localization.clone())
             .unwrap_or_else(|| Localizer::shared(UiLanguage::English));
-        let sliders = collect_sliders(host);
         Self {
             host,
             vp,
             vp_rect,
             snap,
             loc,
-            nodes: Vec::new(),
-            seen: HashSet::new(),
-            sliders,
-            emitted_sliders: HashSet::new(),
-            tile_seq: 0,
-            modal_focus: None,
-            popup_focus: None,
-            rename_focus: None,
-            search_focus: None,
-        }
-    }
-
-    fn push_node(&mut self, id: NodeId, node: Node) -> bool {
-        if self.seen.insert(id) {
-            self.nodes.push((id, node));
-            true
-        } else {
-            false
-        }
-    }
-
-    fn push_child(&mut self, id: NodeId, node: Node, children: &mut Vec<NodeId>) -> bool {
-        if self.push_node(id, node) {
-            children.push(id);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn finish(mut self, root_children: Vec<NodeId>, title: String) -> TreeUpdate {
-        let mut root = Node::new(Role::Window);
-        root.set_label(title);
-        root.set_bounds(self.vp_rect);
-        root.set_children(root_children);
-        self.push_node(ROOT_NODE_ID, root);
-
-        let focus = self
-            .modal_focus
-            .or(self.popup_focus)
-            .or(self.rename_focus)
-            .or(self.search_focus)
-            .or_else(|| {
-                self.host
-                    .focused_a11y_node()
-                    .filter(|id| self.seen.contains(id))
-            })
-            .unwrap_or(DRAWING_CANVAS_NODE_ID);
-
-        let mut tree = TreeInfo::new(ROOT_NODE_ID);
-        tree.toolkit_name = Some("Capy Canvas".to_owned());
-        tree.toolkit_version = Some(env!("CARGO_PKG_VERSION").to_owned());
-
-        TreeUpdate {
-            nodes: self.nodes,
-            tree: Some(tree),
-            tree_id: TreeId::ROOT,
-            focus,
         }
     }
 }
 
+pub(super) struct ActionCtx<'a> {
+    pub(super) host: &'a mut WorkspaceHost,
+    pub(super) now_ns: u64,
+}
+
+fn with_regions<'e, 'a, T>(
+    f: impl FnOnce(&mut [&mut dyn Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome>]) -> T,
+) -> T {
+    let mut canvas = canvas::CanvasRegion;
+    let mut header = header::HeaderRegion;
+    let mut popups = popups::PopupsRegion;
+    let mut panels = panels::PanelsRegion;
+    let mut toolbars = toolbars::ToolbarsRegion;
+    let mut regions: [&mut dyn Region<EmitCtx<'e>, ActionCtx<'a>, UiEventOutcome>; 5] = [
+        &mut canvas,
+        &mut header,
+        &mut popups,
+        &mut panels,
+        &mut toolbars,
+    ];
+    f(&mut regions)
+}
+
 pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate {
-    let mut ctx = TreeBuilder::new(host);
+    let ctx = EmitCtx::new(host);
     let bootstrap = layer_ui::bootstrap_view(&ctx.loc);
-    let modal_open =
-        host.pending_close_confirm().is_some() || host.workspace_close_recovery_open();
-
-    let mut workspace_root_children = Vec::new();
-    canvas::emit_drawing_canvas(
-        &mut ctx,
-        bootstrap.drawing_canvas.as_ref(),
-        modal_open,
-        &mut workspace_root_children,
-    );
-
-    let mut workspace_children = Vec::new();
-    canvas::emit_view_info(&mut ctx, &mut workspace_children);
-    panels::emit_workspace_panels(&mut ctx, &mut workspace_children);
-    popups::emit_drawers(&mut ctx, &mut workspace_children);
-    panels::emit_remaining_sliders(&mut ctx, &mut workspace_children);
-    canvas::emit_canvas_bar_and_notice(&mut ctx, &mut workspace_children);
-
-    let mut workspace_container = Node::new(Role::Group);
-    workspace_container.set_label(bootstrap.drawing_workspace.as_ref());
-    workspace_container.set_bounds(ctx.vp_rect);
-    workspace_container.set_children(workspace_children);
-    ctx.push_node(WORKSPACE_CONTAINER_NODE_ID, workspace_container);
-    workspace_root_children.push(WORKSPACE_CONTAINER_NODE_ID);
-
-    header::emit_header(&mut ctx, &mut workspace_root_children);
-    canvas::emit_host_status(&mut ctx, &mut workspace_root_children);
-    popups::emit_command_search(&mut ctx, &mut workspace_root_children);
+    let mut tree = TreeBuilder::new(ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID)
+        .with_toolkit("Capy Canvas", env!("CARGO_PKG_VERSION"))
+        .with_requested_focus(host.focused_a11y_node());
 
     let mut workspace_root = Node::new(Role::Group);
     workspace_root.set_label(bootstrap.drawing_workspace.as_ref());
     workspace_root.set_bounds(ctx.vp_rect);
-    workspace_root.set_children(workspace_root_children);
-    ctx.push_node(DRAWING_WORKSPACE_ROOT_NODE_ID, workspace_root);
+    tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, workspace_root);
 
-    let mut root_children = vec![DRAWING_WORKSPACE_ROOT_NODE_ID];
-    popups::emit_overlays(&mut ctx, &mut root_children);
+    let mut workspace_container = Node::new(Role::Group);
+    workspace_container.set_label(bootstrap.drawing_workspace.as_ref());
+    workspace_container.set_bounds(ctx.vp_rect);
+    tree.push_child(
+        DRAWING_WORKSPACE_ROOT_NODE_ID,
+        WORKSPACE_CONTAINER_NODE_ID,
+        workspace_container,
+    );
 
-    let title = header::window_title(ctx.snap, &ctx.loc);
-    ctx.finish(root_children, title)
+    with_regions(|regions| tree.emit_regions(regions, &ctx));
+
+    let mut root = Node::new(Role::Window);
+    root.set_label(header::window_title(ctx.snap, &ctx.loc));
+    root.set_bounds(ctx.vp_rect);
+    let built = tree.finish(root);
+    host.set_a11y_owners(built.owners);
+    built.update
 }
 
 pub fn apply_accessibility_action(
@@ -405,10 +292,12 @@ pub fn apply_accessibility_action(
         };
     }
 
-    header::apply_action(host, &req, now_ns)
-        .or_else(|| canvas::apply_action(host, &req))
-        .or_else(|| popups::apply_action(host, &req))
-        .or_else(|| toolbars::apply_action(host, &req))
-        .or_else(|| panels::apply_action(host, &req))
-        .unwrap_or_default()
+    let owners = std::mem::take(host.a11y_owners_mut());
+    let outcome = with_regions(|regions| {
+        let mut ctx = ActionCtx { host, now_ns };
+        owners.route_action(regions, &mut ctx, &req)
+    })
+    .unwrap_or_default();
+    *host.a11y_owners_mut() = owners;
+    outcome
 }

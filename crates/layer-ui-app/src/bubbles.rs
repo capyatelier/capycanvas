@@ -261,7 +261,7 @@ impl BubblesController {
             if let Some(drag) = self.drag.as_mut().filter(|d| d.id == id) {
                 drag.transform_id = Some(tx);
             }
-            subtree.splice_into(center, None, None, splice);
+            splice.splice_subtree(subtree, center, None, None);
             damage.record_subtree(SubtreeKey::Bubble(id), subtree, center, theme);
         }
     }
@@ -396,5 +396,5 @@ fn build_bubble_subtree(
         );
     }
 
-    builder.finish(revision, Some(tx), outer_bounds, lifted)
+    builder.finish(revision, Some(tx), outer_bounds, lifted, |t| t.default_owner(None))
 }

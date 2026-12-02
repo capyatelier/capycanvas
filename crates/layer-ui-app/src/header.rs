@@ -158,7 +158,7 @@ impl HeaderController {
                 zen_effect,
                 &mut builder,
             );
-            builder.finish(next_rev, None, base_rect, false)
+            builder.finish(next_rev, None, base_rect, false, |t| t.default_owner(None))
         })
     }
 }
