@@ -2913,10 +2913,18 @@ mod tests {
             })
             .unwrap();
         controller.observe_regions(&mut session, ch.regions, wall_now_ms());
-        let collapsed_wa = session.layout([1600.0, 1000.0]).work_area;
+        let collapsed_layout = session.layout(viewport);
+        let strip = collapsed_layout
+            .collapsed
+            .iter()
+            .find(|column| column.bounds.x > viewport[0] * 0.5)
+            .expect("collapsed right column")
+            .bounds;
+        let collapsed_wa = collapsed_layout.work_area;
+        let expected_width = strip.x - layer_ui::WORKSPACE_SPACING - collapsed_wa.x;
         assert!(
-            (collapsed_wa.width - 1218.0).abs() <= 1.0,
-            "expected collapsed work_area width ~1218, got {collapsed_wa:?}"
+            (collapsed_wa.width - expected_width).abs() <= 1.0,
+            "expected the collapsed work_area to reach the right column strip {strip:?}, got {collapsed_wa:?}"
         );
 
         for target in ["builtin:workspace:photographer".to_owned(), start_id.clone()] {

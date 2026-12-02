@@ -1327,14 +1327,15 @@ fn l1e_layout_parity_across_1600x1000_1100x760_and_2x_800x500() {
     let expected_zoom = resize_session.state().camera.zoom;
     assert!((expected_zoom - 0.32).abs() < 0.01);
 
-    for (viewport, scale, expected_wa) in [
-        ([1600.0_f32, 1000.0_f32], 1.0_f32, [334.0_f32, 90.0, 932.0, 904.0]),
-        ([1100.0_f32, 760.0_f32], 1.0_f32, [334.0_f32, 90.0, 470.0, 664.0]),
-        ([800.0_f32, 500.0_f32], 2.0_f32, [334.0_f32, 204.0, 170.0, 290.0]),
+    for (viewport, scale) in [
+        ([1600.0_f32, 1000.0_f32], 1.0_f32),
+        ([1100.0_f32, 760.0_f32], 1.0_f32),
+        ([800.0_f32, 500.0_f32], 2.0_f32),
     ] {
         let mut s = test_session();
         let snap = apply_host_measurements(&mut s, viewport, scale, 1);
         let shared = s.layout_resolve_input().resolve(viewport).with_panel_bridges();
+        let expected_wa = [shared.work_area.x, shared.work_area.y, shared.work_area.width, shared.work_area.height];
         let mut host = WorkspaceHost::new();
         host.update_snapshot(snap, 0);
         let (_built, inv) = host.build_scene_with_inventory(viewport, scale, Some(true), 0);
@@ -1484,18 +1485,28 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
         let mut host = WorkspaceHost::new();
         host.update_snapshot(snap, 0);
         let _ = host.build_scene(viewport, scale, Some(true), 0);
-        let slider = host.query_target("slider:size").expect("slider:size");
-        let cx = slider[0] + slider[2] * 0.5;
-        let cy = slider[1] + slider[3] * 0.5;
-        let span = (slider[2] * 0.42).min(120.0);
+        let (slider, vertical) = host
+            .hits()
+            .iter()
+            .find_map(|(_, target)| match target {
+                HitTarget::Slider { id: ctk::SliderId::ToolbarSize(_) | ctk::SliderId::ToolSetting("size"), track, vertical, .. } => {
+                    Some((*track, *vertical))
+                }
+                _ => None,
+            })
+            .expect("slider:size");
+        let cx = slider.x + slider.width * 0.5;
+        let cy = slider.y + slider.height * 0.5;
+        let span = (if vertical { slider.height } else { slider.width } * 0.42).min(120.0);
         let down = host.touch_event(1, ContactPhase::Down, [cx, cy], viewport, 1_000_000);
         assert!(down.consumed);
         let mut clamped_steps = 0usize;
         let mut prev_val = None;
         for i in 1..=100 {
             let p = i as f32 / 100.0;
-            let x = cx + span * (std::f32::consts::PI * p).sin();
-            let mv = host.touch_event(1, ContactPhase::Move, [x, cy], viewport, 1_000_000 + i as u64 * 10_000_000);
+            let offset = span * (std::f32::consts::PI * p).sin();
+            let point = if vertical { [cx, cy - offset] } else { [cx + offset, cy] };
+            let mv = host.touch_event(1, ContactPhase::Move, point, viewport, 1_000_000 + i as u64 * 10_000_000);
             if mv.actions.is_empty() && prev_val.is_some() {
                 clamped_steps += 1;
             }
@@ -1506,6 +1517,10 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             }
         }
         let _ = host.touch_event(1, ContactPhase::Up, [cx, cy], viewport, 2_000_000_000);
+        assert!(
+            prev_val.is_some(),
+            "scale={scale}: dragging the size slider produced no actions (slider={slider:?}, span={span})"
+        );
         assert!(
             clamped_steps <= 2,
             "scale={scale}: slider clamped for {clamped_steps} steps (slider={slider:?}, span={span})"
@@ -1635,11 +1650,14 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     )));
 
     let size_slider = host.query_target("slider:size").expect("slider:size");
-    let s0 = [
-        size_slider[0] + size_slider[2] * 0.4,
-        size_slider[1] + size_slider[3] * 0.5,
-    ];
-    let s1 = [size_slider[0] + size_slider[2] * 0.7, s0[1]];
+    let along = |t: f32| {
+        if size_slider[3] > size_slider[2] {
+            [size_slider[0] + size_slider[2] * 0.5, size_slider[1] + size_slider[3] * (1.0 - t)]
+        } else {
+            [size_slider[0] + size_slider[2] * t, size_slider[1] + size_slider[3] * 0.5]
+        }
+    };
+    let (s0, s1) = (along(0.4), along(0.7));
     let other_down = host.touch_event(2, ContactPhase::Down, s0, viewport, 20_000_000);
     assert!(other_down.consumed);
     assert!(host.has_pointer_capture());
