@@ -22,10 +22,10 @@ import Foundation
     }
     func observeActivity(active: Bool) {}
     var completions: [@Sendable (Int?, UInt64, [UInt64]) -> Void] = []
-    var timings: [[UInt64]] = []
-    func frame(now: UInt64, target: UInt64, presentation: UInt64,
+    var timings: [[UInt64?]] = []
+    func frame(now: UInt64, target: UInt64, refresh: UInt64?,
         completion: @escaping @Sendable (Int?, UInt64, [UInt64]) -> Void) {
-        timings.append([target, presentation])
+        timings.append([target, refresh])
         completions.append(completion)
     }
     func complete(delay: Int? = nil, revision: UInt64 = 1) {
@@ -207,12 +207,12 @@ import Foundation
             let store = EditorStore(), native = store.native!
             let frames = CanvasFrameDriver(store: store)
             frames.activate()
-            frames.tick(target: 30, presentation: 30.5)
+            frames.tick(target: 30, refresh: 0.01)
             native.complete()
             await drainMainQueue()
             frames.tick(target: 31)
-            assert(native.timings == [[30_000_000_000, 30_500_000_000], [31_000_000_000, 31_000_000_000]],
-                "A frame must request the host's expected presentation, or the link target without one, and keep the link target")
+            assert(native.timings == [[30_000_000_000, 10_000_000], [31_000_000_000, nil]],
+                "A frame must pass the link target and its refresh, or no refresh without one, so the owner aims at the glass")
         }
         print("Shared frame-driver checks passed: admission, wake, detach, replacement, visibility, bubble motion, timed deadlines and presentation times")
     }
