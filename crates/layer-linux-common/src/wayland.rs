@@ -11,7 +11,7 @@ pub use layer_canvas_host::{
     },
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
 };
-use layer_canvas_host::pacing::StrokePacer;
+use layer_canvas_host::pacing::StrokeFrame;
 use std::{
     ptr::NonNull,
     sync::Arc,
@@ -111,6 +111,7 @@ pub struct Child {
     dmabuf: Option<device::dmabuf::ZwpLinuxDmabufV1>,
 }
 
+#[derive(Default)]
 struct Events {
     color: color::State,
     hdr: hdr::HdrState,
@@ -119,7 +120,6 @@ struct Events {
     clock: Arc<FrameClock>,
     monotonic: bool,
     feedback_pending: usize,
-    stroke_pacer: StrokePacer,
     initial_applied: bool,
     #[cfg(any(test, feature = "test-support"))]
     camera_feedback: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>,
@@ -127,28 +127,6 @@ struct Events {
     next_camera_feedback: u64,
     #[cfg(any(test, feature = "test-support"))]
     presented: Vec<[u64; 4]>,
-}
-
-impl Events {
-    fn new(clock: Arc<FrameClock>) -> Self {
-        Self {
-            color: Default::default(),
-            hdr: Default::default(),
-            display: Default::default(),
-            compositor_device: None,
-            clock,
-            monotonic: false,
-            feedback_pending: 0,
-            stroke_pacer: Default::default(),
-            initial_applied: false,
-            #[cfg(any(test, feature = "test-support"))]
-            camera_feedback: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
-            next_camera_feedback: 0,
-            #[cfg(any(test, feature = "test-support"))]
-            presented: Vec::new(),
-        }
-    }
 }
 
 impl Child {
@@ -196,7 +174,10 @@ impl Child {
             compositor,
             connection,
             events,
-            state: Events::new(clock),
+            state: Events {
+                clock,
+                ..Default::default()
+            },
             geometry: None,
             logical_extent: None,
             opaque_state: None,
@@ -308,7 +289,7 @@ impl Child {
     pub fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
         self.parent.frame(&self.events.handle(), LaunchFrame(completion));
     }
-    pub fn feedback(&mut self, id: u64, stroke: Option<StrokeTarget>) {
+    pub fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>) {
         if let Some(presentation) = &self.presentation {
             self.state.feedback_pending += 1;
             presentation.feedback(&self.surface, &self.events.handle(), Presentation { id, stroke });
@@ -322,7 +303,7 @@ impl Child {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeTarget>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
+    pub fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeFrame>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
         let id = if id == 0 {
             self.state.next_camera_feedback += 1;
             (1_u64 << 63) | self.state.next_camera_feedback
@@ -364,9 +345,9 @@ impl CanvasSurface for Child {
     fn geometry(&mut self, geometry: Geometry) -> bool { Child::geometry(self, geometry) }
     fn initial_commit(&self) { Child::initial_commit(self) }
     fn launch_frame(&self, completion: Arc<LaunchCompletion>) { Child::launch_frame(self, completion) }
-    fn feedback(&mut self, id: u64, stroke: Option<StrokeTarget>) { Child::feedback(self, id, stroke) }
+    fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>) { Child::feedback(self, id, stroke) }
     #[cfg(any(test, feature = "test-support"))]
-    fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeTarget>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
+    fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeFrame>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
         Child::feedback_camera(self, id, stroke, matrix, revision, chrome_revision, queued_frames_at_chrome_admission)
     }
     fn set_viewport_crop(&mut self, physical: [u32; 2], scale: i32) { Child::set_viewport_crop(self, physical, scale) }
@@ -375,7 +356,7 @@ impl CanvasSurface for Child {
 struct Presentation {
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     id: u64,
-    stroke: Option<StrokeTarget>,
+    stroke: Option<StrokeFrame>,
 }
 struct LaunchFrame(Arc<LaunchCompletion>);
 impl Dispatch<wl_callback::WlCallback, LaunchFrame> for Events {
@@ -473,18 +454,15 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Presentation> fo
             let time = ((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo)) * 1_000_000_000
                 + u64::from(tv_nsec);
             if state.monotonic {
-                state.clock.observe(time, u64::from(refresh));
-                if let Some(sample) = data.stroke {
-                    let initial = state.clock.initial_stroke_lead(u64::from(refresh));
-                    if let Some(lead) = state.stroke_pacer.observe_from(sample, time, u64::from(refresh), initial) {
-                        state.clock.record_stroke_lead(lead, time);
-                    }
-                }
+                state.clock.presented(time, u64::from(refresh), data.stroke.as_ref());
             }
             #[cfg(any(test, feature = "test-support"))]
             state.presented.push([data.id, time, u64::from(refresh), 1]);
         } else if matches!(event, wp_presentation_feedback::Event::Discarded) {
             state.feedback_pending -= 1;
+            if let Some(stroke) = data.stroke.as_ref().filter(|_| state.monotonic) {
+                state.clock.discarded(stroke);
+            }
             #[cfg(any(test, feature = "test-support"))]
             state.presented.push([data.id, 0, 0, 0]);
         }
@@ -514,7 +492,7 @@ mod launch_tests {
         let child_id = surface.id().protocol_id();
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
         let child = Child {surface, parent, subsurface, compositor: None, connection, events,
-            state: Events::new(Arc::new(FrameClock::new(crate::clock::monotonic_ns))), geometry: None, logical_extent: None, opaque_state: None,
+            state: Events::default(), geometry: None, logical_extent: None, opaque_state: None,
             presentation: None, color: None, dmabuf: None,
             viewporter: None, viewport: None, viewport_crop: None};
         child.initial_commit();
@@ -599,7 +577,7 @@ mod launch_tests {
             compositor: None,
             connection,
             events,
-            state: Events::new(Arc::new(FrameClock::new(crate::clock::monotonic_ns))),
+            state: Events::default(),
             geometry: None,
             logical_extent: None,
             opaque_state: None,

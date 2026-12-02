@@ -2760,13 +2760,14 @@ impl Workspace {
                     } else {
                         previous + ((now.saturating_sub(previous) / period) + 1) * period
                     };
+                    let scheduled = (!expedited && previous != 0 && now >= previous).then(|| next - period);
                     this.frame_deadline.set(next);
                     let interaction = this.visible_dialog().is_some();
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                     crate::heap::active();
                     let result = this.gpu.borrow_mut().as_mut().map(|g| {
                         this.update_canvas_chrome(g);
-                        g.render(area, now, !expedited, interaction)
+                        g.render(area, now, scheduled, interaction)
                     });
                     match result {
                         Some(Ok(change)) => this.changed(Ok(change)),

@@ -3,7 +3,7 @@ use ctk_win32::{Win32EmbeddedSurface, qpc_now_ns, qpc_ticks_to_ns};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::pacing::{StrokePacer, StrokeTarget};
+use layer_canvas_host::pacing::StrokeFrame;
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
 use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
 use std::collections::VecDeque;
@@ -119,7 +119,6 @@ impl CanvasParent for Win32CanvasParent {
             commit_dcomp: Arc::clone(&self.commit_dcomp),
             set_canvas_clip: Arc::clone(&self.set_canvas_clip),
             clock,
-            pacer: StrokePacer::default(),
             probe: DisplayProbe::default(),
             display: Display::default(),
             screen_revision: 1,
@@ -140,18 +139,12 @@ impl CanvasParent for Win32CanvasParent {
     }
 }
 
-struct PendingFeedback {
-    stroke: StrokeTarget,
-    submitted_ns: u64,
-}
-
 struct Win32CanvasSurface {
     hwnd: usize,
     canvas_visual: usize,
     commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     set_canvas_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
     clock: Arc<FrameClock>,
-    pacer: StrokePacer,
     probe: DisplayProbe,
     display: Display,
     screen_revision: u64,
@@ -164,7 +157,7 @@ struct Win32CanvasSurface {
     initial_commit_requested: AtomicBool,
     initial_applied: bool,
     pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
-    pending_feedback: VecDeque<PendingFeedback>,
+    pending_feedback: VecDeque<StrokeFrame>,
 }
 
 impl Win32CanvasSurface {
@@ -239,26 +232,20 @@ impl CanvasSurface for Win32CanvasSurface {
                 completion.parent_committed();
             }
         }
-        while let Some(front) = self.pending_feedback.front() {
-            let ready = vblank_ns > front.submitted_ns
-                || now_ns.saturating_sub(front.submitted_ns) >= period_ns;
-            if !ready {
+        while let Some(stroke) = self.pending_feedback.front() {
+            let ready_ns = stroke.ready_ns.load(Ordering::Acquire);
+            if ready_ns == 0
+                || (vblank_ns <= ready_ns && now_ns.saturating_sub(ready_ns) < period_ns)
+            {
                 break;
             }
-            let entry = self.pending_feedback.pop_front().unwrap();
-            let presented_ns = if vblank_ns > entry.submitted_ns {
+            let presented_ns = if vblank_ns > ready_ns {
                 vblank_ns
             } else {
                 now_ns
             };
-            self.clock.observe(presented_ns, period_ns);
-            let initial = self.clock.initial_stroke_lead(period_ns);
-            if let Some(lead) =
-                self.pacer
-                    .observe_from(entry.stroke, presented_ns, period_ns, initial)
-            {
-                self.clock.record_stroke_lead(lead, presented_ns);
-            }
+            self.clock.presented(presented_ns, period_ns, Some(stroke));
+            self.pending_feedback.pop_front();
         }
         Ok(())
     }
@@ -326,13 +313,8 @@ impl CanvasSurface for Win32CanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, _id: u64, stroke: Option<StrokeTarget>) {
-        if let Some(stroke) = stroke {
-            self.pending_feedback.push_back(PendingFeedback {
-                stroke,
-                submitted_ns: qpc_now_ns(),
-            });
-        }
+    fn feedback(&mut self, _id: u64, stroke: Option<StrokeFrame>) {
+        self.pending_feedback.extend(stroke);
     }
 
     fn set_viewport_crop(&mut self, physical: [u32; 2], _scale: i32) {
@@ -347,6 +329,7 @@ impl CanvasSurface for Win32CanvasSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_canvas_host::pacing::StrokeTarget;
 
     #[test]
     fn resolve_timing_period_prefers_secondary_monitor_then_dwm_then_primary() {
@@ -363,14 +346,13 @@ mod tests {
     }
 
     #[test]
-    fn feedback_ignores_non_stroke_frames() {
+    fn only_stroke_frames_wait_for_their_gpu_work_and_presentation() {
         let mut surface = Win32CanvasSurface {
             hwnd: 0,
             canvas_visual: 0,
             commit_dcomp: Arc::new(|| Ok(())),
             set_canvas_clip: Arc::new(|_| Ok(())),
-            clock: Arc::new(FrameClock::new(qpc_now_ns)),
-            pacer: StrokePacer::default(),
+            clock: Arc::default(),
             probe: DisplayProbe::default(),
             display: Display::default(),
             screen_revision: 1,
@@ -387,14 +369,16 @@ mod tests {
         };
         surface.feedback(1, None);
         assert!(!surface.feedback_pending());
-        surface.feedback(
-            2,
-            Some(StrokeTarget {
-                presentation_ns: 100,
-                period_ns: 8_333_333,
-                lead_ns: 4_000_000,
-            }),
-        );
+        let stroke = StrokeFrame::new(StrokeTarget {
+            presentation_ns: 100,
+            period_ns: 8_333_333,
+            start_ns: 0,
+        });
+        surface.feedback(2, Some(stroke.clone()));
+        surface.dispatch().unwrap();
         assert!(surface.feedback_pending());
+        stroke.ready_ns.store(1, Ordering::Release);
+        surface.dispatch().unwrap();
+        assert!(!surface.feedback_pending());
     }
 }

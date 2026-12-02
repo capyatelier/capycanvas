@@ -2,7 +2,7 @@
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
     frame_clock::FrameClock,
-    pacing::StrokeTarget,
+    pacing::{StrokeFrame, StrokeTarget},
     platform::CanvasPlatform,
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
 };
@@ -1189,7 +1189,7 @@ impl RenderWorker {
             selection_ack: None,
             selection_paint: None,
             quick_thumbnail: None,
-            clock: Arc::new(FrameClock::new(platform.monotonic_ns)),
+            clock: Arc::default(),
             stroke_target: None,
             telemetry: Arc::default(),
             telemetry_enabled: false,
@@ -3412,10 +3412,12 @@ impl Worker {
             self.child.launch_frame(completion);
             true
         } else { false };
+        let stroke = stroke_target.map(StrokeFrame::new);
+        let ready = stroke.as_ref().map(|stroke| stroke.ready_ns.clone());
         #[cfg(any(test, feature = "test-support"))]
-        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), stroke_target, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
+        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), stroke, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
-        self.child.feedback(0, stroke_target);
+        self.child.feedback(0, stroke);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(3);
@@ -3428,6 +3430,10 @@ impl Worker {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 self.renderer.queue().present(surface_texture);
                 self.latency_trace.record_present((self.platform.monotonic_ns)());
+                if let Some(ready) = ready {
+                    let now_ns = self.platform.monotonic_ns;
+                    self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
+                }
             }
             AcquiredCanvasTarget::Offscreen(_) => {
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
@@ -3524,7 +3530,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::new(FrameClock::new(platform.monotonic_ns)), status, Arc::default(), color, localization)?))
+            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::default(), status, Arc::default(), color, localization)?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

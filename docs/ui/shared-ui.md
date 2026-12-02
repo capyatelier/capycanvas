@@ -975,8 +975,12 @@ module duplicates brush rules or manipulates canvas pixels.
 wrappers change. Controls and divider handles are reused. A timer handles
 input/frame preparation and native control refresh, then stops when idle.
 Its period and phase come from the child surface's Wayland presentation feedback
-(sampled once per second), with a 120Hz fallback when unavailable. Prepare half a
-refresh interval before presentation, independently of GTK's scene-update rate.
+(sampled once per second), with a 120Hz fallback when unavailable. Stroke frames
+start as late before presentation as the second slowest of the last 128 frames
+(timer to GPU completion) plus the compositor deadline learned from presented and
+replaced frames allow, kept per refresh period for the window's lifetime; other
+frames start three quarters of a refresh early, independently of GTK's
+scene-update rate.
 At most two paint frames are in flight; when busy, pen records remain queued.
 The GPU worker sleeps when idle. No GPU wait, image import or canvas pixel copy
 runs on GTK's drawing/input hot path. The shared cursor geometry is drawn in the

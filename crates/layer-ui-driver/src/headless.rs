@@ -8,7 +8,7 @@ use ctk_headless::{
 };
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::pacing::StrokeTarget;
+use layer_canvas_host::pacing::StrokeFrame;
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
 use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
@@ -275,7 +275,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, id: u64, _stroke: Option<StrokeTarget>) {
+    fn feedback(&mut self, id: u64, _stroke: Option<StrokeFrame>) {
         self.pending_feedback
             .push_back(PendingCanvasFeedback { id, camera: None });
     }
@@ -283,7 +283,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
     fn feedback_camera(
         &mut self,
         id: u64,
-        _stroke: Option<StrokeTarget>,
+        _stroke: Option<StrokeFrame>,
         matrix: [f32; 6],
         revision: u64,
         chrome_revision: u64,

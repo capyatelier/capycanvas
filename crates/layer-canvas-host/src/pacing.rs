@@ -1,6 +1,10 @@
-//! Learn a stroke submission margin from actual presentation, without extra frames.
+//! Learn how late stroke frames can start from their measured work and presentation feedback.
 
 use crate::frame_clock::FrameClock;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::AtomicU64},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasDeadlinePlan {
@@ -98,265 +102,262 @@ pub fn should_expedite_pen_down(
 pub struct StrokeTarget {
     pub presentation_ns: u64,
     pub period_ns: u64,
-    pub lead_ns: u64,
+    pub start_ns: u64,
 }
 
 impl StrokeTarget {
-    pub fn for_frame(
-        clock: &FrameClock,
-        now_ns: u64,
-        presentation_ns: u64,
-        paced: bool,
-        stroke_pacing: bool,
-    ) -> Option<Self> {
-        if clock.immediate() || !paced || !stroke_pacing {
+    pub fn for_frame(clock: &FrameClock, presentation_ns: u64, scheduled_ns: Option<u64>, stroke_pacing: bool) -> Option<Self> {
+        let start_ns = scheduled_ns.filter(|_| stroke_pacing && !clock.immediate())?;
+        Some(Self { presentation_ns, period_ns: clock.period(), start_ns })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StrokeFrame {
+    pub target: StrokeTarget,
+    pub ready_ns: Arc<AtomicU64>,
+}
+
+impl StrokeFrame {
+    pub fn new(target: StrokeTarget) -> Self {
+        Self { target, ready_ns: Arc::default() }
+    }
+}
+
+const WORK_FRAMES: usize = 128;
+const REFRESH_PERIODS: usize = 4;
+
+struct PeriodLead {
+    period: u64,
+    work: VecDeque<u64>,
+    made_slack: u64,
+    missed_slack: u64,
+    last_made_vblank: u64,
+}
+
+impl PeriodLead {
+    fn new(period: u64) -> Self {
+        Self {
+            period,
+            work: VecDeque::with_capacity(WORK_FRAMES),
+            made_slack: u64::MAX,
+            missed_slack: 0,
+            last_made_vblank: 0,
+        }
+    }
+    fn step(&self) -> u64 {
+        (self.period / 32).max(1)
+    }
+    fn observe(&mut self, target: StrokeTarget, ready_ns: u64, made: Option<bool>) {
+        if self.work.len() == WORK_FRAMES {
+            self.work.pop_front();
+        }
+        self.work.push_back(ready_ns - target.start_ns);
+        let slack = target.presentation_ns.saturating_sub(ready_ns);
+        let follows_made_vblank = target.presentation_ns.abs_diff(self.last_made_vblank + self.period) <= self.period / 8;
+        match made {
+            Some(true) => {
+                self.made_slack = self.made_slack.min(slack);
+                self.last_made_vblank = target.presentation_ns;
+            }
+            Some(false) if follows_made_vblank => {
+                self.missed_slack = self.missed_slack.max(slack.min(self.made_slack));
+            }
+            _ => {}
+        }
+        self.made_slack = self.made_slack.max(self.missed_slack + self.step());
+    }
+    fn second_slowest_work(&self) -> Option<u64> {
+        let mut slowest = [0; 2];
+        for &work in &self.work {
+            if work > slowest[0] {
+                slowest = [work, slowest[0]];
+            } else {
+                slowest[1] = slowest[1].max(work);
+            }
+        }
+        match self.work.len() {
+            0 => None,
+            1 => Some(slowest[0]),
+            _ => Some(slowest[1]),
+        }
+    }
+    fn lead(&self) -> Option<u64> {
+        let work = self.second_slowest_work()?;
+        if self.made_slack == u64::MAX {
             return None;
         }
-        let period_ns = clock.period();
-        let lead_ns = clock.stroke_lead(period_ns);
-        (presentation_ns.saturating_sub(now_ns).abs_diff(lead_ns) <= period_ns / 8).then_some(
-            Self {
-                presentation_ns,
-                period_ns,
-                lead_ns,
-            },
-        )
+        let step = self.step();
+        let margin = if self.made_slack > self.missed_slack + step {
+            (self.made_slack + self.missed_slack) / 2
+        } else {
+            self.made_slack
+        };
+        Some(((work + margin + step).div_ceil(step) * step).min(self.period - step))
     }
 }
 
 #[derive(Default)]
 pub struct StrokePacer {
-    period: u64,
-    lead: u64,
-    floor: u64,
-    good: u32,
-    misses: u8,
-    last_target: u64,
+    periods: Vec<PeriodLead>,
+    discarded: Vec<(StrokeTarget, u64)>,
 }
 
 impl StrokePacer {
-    /// Feedback may arrive after the policy changed. Only evaluate frames
-    /// actually submitted with the current margin. Large desktop pauses don't
-    /// teach us the normal compositor latch deadline.
-    #[cfg(test)]
-    pub fn observe(&mut self, sample: StrokeTarget, at: u64, refresh: u64) -> Option<u64> {
-        self.observe_from(sample, at, refresh, refresh * 3 / 4)
+    pub fn discarded(&mut self, target: StrokeTarget, ready_ns: u64) {
+        self.discarded.push((target, ready_ns));
     }
-
-    pub fn observe_from(
-        &mut self,
-        sample: StrokeTarget,
-        at: u64,
-        refresh: u64,
-        initial_lead: u64,
-    ) -> Option<u64> {
-        if refresh == 0 || sample.period_ns != refresh {
-            return None;
+    pub fn presented(&mut self, presented_ns: u64, refresh: u64, stroke: Option<(StrokeTarget, u64)>) {
+        for (target, ready_ns) in std::mem::take(&mut self.discarded) {
+            let missed = presented_ns >= target.presentation_ns + target.period_ns / 2;
+            self.observe(target, ready_ns, missed.then_some(false));
         }
-        if self.period != refresh
-            || sample.presentation_ns.saturating_sub(self.last_target) > 2_000_000_000
-        {
-            self.period = refresh;
-            self.lead = initial_lead.clamp(refresh / 4, refresh * 3 / 4);
-            self.floor = refresh / 4;
-            self.good = 0;
-            self.misses = 0;
-            self.last_target = 0;
+        if let Some((target, ready_ns)) = stroke.filter(|(target, _)| target.period_ns == refresh) {
+            let on_vblank = |vblanks: u64| presented_ns.abs_diff(target.presentation_ns + vblanks * refresh) <= refresh / 8;
+            let made = if on_vblank(0) { Some(true) } else if on_vblank(1) { Some(false) } else { None };
+            self.observe(target, ready_ns, made);
         }
-        if sample.presentation_ns <= self.last_target {
-            return Some(self.lead);
+    }
+    fn observe(&mut self, target: StrokeTarget, ready_ns: u64, made: Option<bool>) {
+        if target.period_ns == 0 || ready_ns < target.start_ns {
+            return;
         }
-        self.last_target = sample.presentation_ns;
-        if sample.lead_ns != self.lead {
-            return Some(self.lead);
-        }
-        let late = at.saturating_sub(sample.presentation_ns);
-        let drift = at.abs_diff(sample.presentation_ns) % refresh;
-        if late > refresh * 2
-            || at.saturating_add(refresh / 2) < sample.presentation_ns
-            || drift.min(refresh - drift) > refresh / 8
-        {
-            self.good = 0;
-            self.misses = 0;
-            return Some(self.lead);
-        }
-        let step = (refresh / 32).max(1);
-        self.misses = (self.misses << 1) | u8::from(late > refresh / 2);
-        if self.misses.count_ones() >= 2 {
-            // A single scheduling outlier does not establish the cutoff. Two
-            // misses in eight frames do. Never grow past the original margin.
-            self.lead = (self.lead + 2 * step).min(refresh * 3 / 4);
-            // Remember the failed probe. Do not keep probing past that limit
-            // and introducing another dropped refresh every few dozen frames.
-            self.floor = self.lead;
-            self.good = 0;
-            self.misses = 0;
-        } else {
-            self.good += u32::from(late <= refresh / 2);
-            if self.good >= 32 {
-                self.lead = self.lead.saturating_sub(step).max(self.floor);
-                self.good = 0;
-                self.misses = 0;
+        let index = match self.periods.iter().position(|lead| lead.period == target.period_ns) {
+            Some(index) => index,
+            None => {
+                if self.periods.len() == REFRESH_PERIODS {
+                    self.periods.remove(0);
+                }
+                self.periods.push(PeriodLead::new(target.period_ns));
+                self.periods.len() - 1
             }
-        }
-        Some(self.lead)
+        };
+        self.periods[index].observe(target, ready_ns, made);
+    }
+    pub fn lead(&self, period: u64) -> Option<u64> {
+        self.periods.iter().find(|lead| lead.period == period)?.lead()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const PERIOD: u64 = 8_000_000;
+    const HZ60: u64 = 16_666_667;
+    const HZ120: u64 = 8_333_333;
 
-    fn feedback(p: &mut StrokePacer, frame: u64, lead: u64, late: u64) -> u64 {
-        let target = frame * PERIOD;
-        p.observe(
-            StrokeTarget {
-                presentation_ns: target,
-                period_ns: PERIOD,
-                lead_ns: lead,
-            },
-            target + late,
-            PERIOD,
-        )
-        .unwrap()
+    fn draw(pacer: &mut StrokePacer, period: u64, deadline: u64, frames: std::ops::Range<u64>, work: impl Fn(u64) -> u64) -> (u64, usize) {
+        let mut in_flight: VecDeque<(StrokeTarget, u64, u64)> = VecDeque::new();
+        let mut misses = 0;
+        let mut lead = 0;
+        let feedback = |pacer: &mut StrokePacer, in_flight: &mut VecDeque<(StrokeTarget, u64, u64)>| {
+            let (target, ready, shown) = in_flight.pop_front().unwrap();
+            if in_flight.front().is_some_and(|next| next.2 <= shown) {
+                pacer.discarded(target, ready);
+            } else {
+                pacer.presented(shown, period, Some((target, ready)));
+            }
+        };
+        for frame in frames {
+            lead = pacer.lead(period).unwrap_or(period * 3 / 4);
+            let vblank = frame * period;
+            let start_ns = vblank - lead;
+            let ready = start_ns + work(frame);
+            let shown = vblank + (ready + deadline).saturating_sub(vblank).div_ceil(period) * period;
+            misses += usize::from(shown > vblank);
+            in_flight.push_back((StrokeTarget { presentation_ns: vblank, period_ns: period, start_ns }, ready, shown));
+            if in_flight.len() > 2 {
+                feedback(pacer, &mut in_flight);
+            }
+        }
+        while !in_flight.is_empty() {
+            feedback(pacer, &mut in_flight);
+        }
+        (lead, misses)
+    }
+
+    fn varied(frame: u64) -> u64 {
+        2_000_000 + frame % 5 * 250_000
     }
 
     #[test]
-    fn learns_later_margin_and_remembers_failed_probe() {
-        let mut p = StrokePacer::default();
-        let mut lead = 6_000_000;
-        for frame in 1..=256 {
-            lead = feedback(&mut p, frame, lead, 0);
-        }
-        assert_eq!(lead, 4_000_000);
-        lead = feedback(&mut p, 257, lead, PERIOD);
-        assert_eq!(lead, 4_000_000);
-        lead = feedback(&mut p, 258, lead, PERIOD);
-        assert_eq!(lead, 4_500_000);
-        for frame in 259..=600 {
-            lead = feedback(&mut p, frame, lead, 0);
-        }
-        assert_eq!(lead, 4_500_000, "do not repeatedly probe a failed deadline");
+    fn a_stroke_reaches_its_measured_work_and_compositor_deadline_within_a_few_frames() {
+        let mut pacer = StrokePacer::default();
+        let (lead, misses) = draw(&mut pacer, HZ60, 3_000_000, 1..25, varied);
+        assert!(misses <= 3, "{misses} missed vblanks while learning");
+        assert!((6_000_000..=6_000_000 + 3 * HZ60 / 32).contains(&lead), "lead {lead} after 24 frames");
+        let (settled, misses) = draw(&mut pacer, HZ60, 3_000_000, 25..1_000, varied);
+        assert_eq!((settled, misses), (lead, 0));
     }
 
     #[test]
-    fn old_feedback_and_long_desktop_stall_do_not_change_margin() {
-        let mut p = StrokePacer::default();
-        let mut lead = 6_000_000;
-        for frame in 1..=32 {
-            lead = feedback(&mut p, frame, lead, 0);
-        }
-        assert_eq!(lead, 5_750_000);
-        assert_eq!(feedback(&mut p, 33, 6_000_000, PERIOD), lead);
-        assert_eq!(feedback(&mut p, 34, lead, 100_000_000), lead);
-        assert_eq!(feedback(&mut p, 32, lead, PERIOD), lead);
+    fn a_later_compositor_deadline_costs_a_few_frames_once() {
+        let mut pacer = StrokePacer::default();
+        draw(&mut pacer, HZ60, 2_000_000, 1..100, varied);
+        let (lead, misses) = draw(&mut pacer, HZ60, 4_000_000, 100..130, varied);
+        assert!(misses <= 5, "{misses} missed vblanks while relearning");
+        assert!(lead >= 7_000_000, "lead {lead} meets the later deadline");
+        assert_eq!(draw(&mut pacer, HZ60, 4_000_000, 130..1_000, varied), (lead, 0));
     }
 
     #[test]
-    fn sustained_load_backs_off_and_idle_resets_training() {
-        let mut p = StrokePacer::default();
-        let mut lead = 6_000_000;
-        for frame in 1..=20 {
-            lead = feedback(&mut p, frame, lead, PERIOD);
-        }
-        assert_eq!(lead, PERIOD * 3 / 4);
-        assert_eq!(feedback(&mut p, 400, lead, 0), PERIOD * 3 / 4);
+    fn the_lead_follows_measured_work_within_one_refresh() {
+        let mut pacer = StrokePacer::default();
+        let (light, _) = draw(&mut pacer, HZ120, 1_000_000, 1..100, |_| 1_000_000);
+        let (heavy, misses) = draw(&mut pacer, HZ120, 1_000_000, 100..200, |_| 5_000_000);
+        assert!(misses <= 4 && heavy >= light + 4_000_000, "{light} -> {heavy} with {misses} missed vblanks");
+        assert_eq!(draw(&mut pacer, HZ120, 1_000_000, 200..400, |_| 1_000_000).0, light);
+        assert_eq!(draw(&mut pacer, HZ120, 1_000_000, 400..500, |_| 20_000_000).0, HZ120 - HZ120 / 32);
     }
 
     #[test]
-    fn monitor_change_ignores_old_period_then_retrains() {
-        let mut p = StrokePacer::default();
-        assert_eq!(
-            p.observe(
-                StrokeTarget {
-                    presentation_ns: 8_000_000,
-                    period_ns: PERIOD,
-                    lead_ns: 6_000_000
-                },
-                8_000_000,
-                PERIOD * 2
-            ),
-            None
-        );
-        assert_eq!(
-            p.observe(
-                StrokeTarget {
-                    presentation_ns: 16_000_000,
-                    period_ns: PERIOD * 2,
-                    lead_ns: 12_000_000
-                },
-                16_000_000,
-                PERIOD * 2
-            ),
-            Some(12_000_000)
-        );
+    fn one_slow_frame_does_not_hold_back_the_frames_after_it() {
+        let mut pacer = StrokePacer::default();
+        let (lead, _) = draw(&mut pacer, HZ60, 3_000_000, 1..100, varied);
+        let (after, misses) = draw(&mut pacer, HZ60, 3_000_000, 100..200, |frame| if frame == 120 { 9_000_000 } else { varied(frame) });
+        assert_eq!((after, misses), (lead, 1));
     }
 
     #[test]
-    fn isolated_misses_do_not_pin_the_policy_to_an_early_deadline() {
-        let mut p = StrokePacer::default();
-        let mut lead = 6_000_000;
-        for frame in 1..=64 {
-            lead = feedback(
-                &mut p,
-                frame,
-                lead,
-                if frame % 16 == 0 { PERIOD } else { 0 },
-            );
-        }
-        assert!(lead < 6_000_000);
-        assert_eq!(p.floor, PERIOD / 4);
+    fn a_frame_replaced_after_its_vblank_is_a_miss_but_one_replaced_before_it_is_not() {
+        let mut pacer = StrokePacer::default();
+        let (lead, _) = draw(&mut pacer, HZ60, 3_000_000, 1..100, varied);
+        let vblank = 100 * HZ60;
+        let target = StrokeTarget { presentation_ns: vblank, period_ns: HZ60, start_ns: vblank - lead };
+        pacer.discarded(target, target.start_ns + 1_000_000);
+        pacer.presented(vblank, HZ60, None);
+        assert_eq!(pacer.lead(HZ60), Some(lead));
+        pacer.discarded(target, target.start_ns + 1_000_000);
+        pacer.presented(vblank + HZ60, HZ60, None);
+        assert_eq!(pacer.lead(HZ60), Some(lead + HZ60 / 32));
     }
 
     #[test]
-    fn a_display_phase_jump_is_not_a_missed_refresh() {
-        let mut p = StrokePacer::default();
-        let mut lead = 6_000_000;
-        for frame in 1..=32 {
-            lead = feedback(&mut p, frame, lead, 0);
+    fn misses_teach_nothing_unless_the_frame_before_made_its_vblank_on_time() {
+        let mut pacer = StrokePacer::default();
+        let (lead, _) = draw(&mut pacer, HZ60, 3_000_000, 1..100, varied);
+        let target = |frame: u64| StrokeTarget { presentation_ns: frame * HZ60, period_ns: HZ60, start_ns: frame * HZ60 - lead };
+        let ready = |frame: u64| target(frame).start_ns + 2_000_000;
+        pacer.presented(201 * HZ60, HZ60, Some((target(200), ready(200))));
+        pacer.presented(300 * HZ60 - HZ60 / 4, HZ60, Some((target(300), ready(300))));
+        pacer.discarded(target(301), ready(301));
+        pacer.presented(302 * HZ60, HZ60, None);
+        for shown in [HZ60 / 2, 2 * HZ60] {
+            pacer.presented(400 * HZ60 + shown, HZ60, Some((target(400), ready(400))));
         }
-        for frame in 33..=40 {
-            assert_eq!(feedback(&mut p, frame, lead, 5_000_000), lead);
-        }
-        assert_eq!(p.floor, PERIOD / 4);
+        pacer.presented(501 * HZ60, HZ120, Some((target(500), ready(500))));
+        pacer.presented(601 * HZ60, HZ60, Some((target(600), 0)));
+        assert_eq!(pacer.lead(HZ60), Some(lead));
+        assert_eq!(pacer.lead(HZ120), None);
     }
 
     #[test]
-    fn dedicated_initial_lead_steps_down_and_backs_off_to_conservative_ceiling() {
-        let mut p = StrokePacer::default();
-        let initial = PERIOD * 11 / 16;
-        let mut lead = initial;
-        for frame in 1..=32 {
-            lead = p
-                .observe_from(
-                    StrokeTarget {
-                        presentation_ns: frame * PERIOD,
-                        period_ns: PERIOD,
-                        lead_ns: lead,
-                    },
-                    frame * PERIOD,
-                    PERIOD,
-                    initial,
-                )
-                .unwrap();
-        }
-        assert_eq!(lead, initial - PERIOD / 32);
-        for frame in 33..=40 {
-            lead = p
-                .observe_from(
-                    StrokeTarget {
-                        presentation_ns: frame * PERIOD,
-                        period_ns: PERIOD,
-                        lead_ns: lead,
-                    },
-                    frame * PERIOD + PERIOD,
-                    PERIOD,
-                    initial,
-                )
-                .unwrap();
-        }
-        assert_eq!(lead, PERIOD * 3 / 4);
+    fn each_refresh_period_keeps_its_own_lead() {
+        let mut pacer = StrokePacer::default();
+        let (slow, _) = draw(&mut pacer, HZ60, 3_000_000, 1..100, varied);
+        let (fast, _) = draw(&mut pacer, HZ120, 1_000_000, 200..300, varied);
+        assert_ne!(slow, fast);
+        assert_eq!((pacer.lead(HZ60), pacer.lead(HZ120)), (Some(slow), Some(fast)));
+        assert_eq!(draw(&mut pacer, HZ60, 3_000_000, 400..401, varied), (slow, 0));
     }
 
     #[test]
@@ -435,24 +436,21 @@ mod tests {
         let phase = 10_000_000_000;
         clock.observe(phase, period);
 
-        let vsync_now = phase - period * 3 / 4;
+        let start = Some(phase - period * 3 / 4);
         assert_eq!(
-            StrokeTarget::for_frame(&clock, vsync_now, phase, true, true),
+            StrokeTarget::for_frame(&clock, phase, start, true),
             Some(StrokeTarget {
                 presentation_ns: phase,
                 period_ns: period,
-                lead_ns: period * 3 / 4,
+                start_ns: phase - period * 3 / 4,
             })
         );
-        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, false, true), None);
-        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, true, false), None);
+        assert_eq!(StrokeTarget::for_frame(&clock, phase, None, true), None);
+        assert_eq!(StrokeTarget::for_frame(&clock, phase, start, false), None);
 
         clock.set_immediate(true);
-        assert_eq!(StrokeTarget::for_frame(&clock, vsync_now, phase, true, true), None);
-        assert_eq!(
-            StrokeTarget::for_frame(&clock, phase, clock.presentation(phase), true, true),
-            None
-        );
+        assert_eq!(StrokeTarget::for_frame(&clock, phase, start, true), None);
+        assert_eq!(StrokeTarget::for_frame(&clock, clock.presentation(phase), Some(phase), true), None);
 
         let now = phase + 1_000_000;
         assert_eq!(

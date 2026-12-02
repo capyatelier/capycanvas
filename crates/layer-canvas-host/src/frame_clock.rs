@@ -1,38 +1,23 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::pacing::{StrokeFrame, StrokePacer};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 /// The compositor's display phase, not the frequency of GTK scene updates.
 /// Presentation feedback corrects startup/monitor phase shifts without input-thread locks.
+#[derive(Default)]
 pub struct FrameClock {
-    now_ns: fn() -> u64,
     presentations: layer_render::PresentationRate,
     phase_ns: AtomicU64,
     period_ns: AtomicU64,
-    stroke_lead_ns: AtomicU64,
-    stroke_feedback_ns: AtomicU64,
+    stroke_pacer: Mutex<StrokePacer>,
+    stroke_lead: AtomicU64,
     draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
     immediate: AtomicBool,
 }
-#[cfg(test)]
-impl Default for FrameClock {
-    fn default() -> Self {
-        Self::new(crate::platform::test_now_ns)
-    }
-}
 impl FrameClock {
-    pub fn new(now_ns: fn() -> u64) -> Self {
-        Self {
-            now_ns,
-            presentations: Default::default(),
-            phase_ns: Default::default(),
-            period_ns: Default::default(),
-            stroke_lead_ns: Default::default(),
-            stroke_feedback_ns: Default::default(),
-            draw_work_ns: Default::default(),
-            dedicated_owner: Default::default(),
-            immediate: Default::default(),
-        }
-    }
     pub fn set_dedicated_owner(&self, dedicated: bool) {
         self.dedicated_owner.store(dedicated, Ordering::Relaxed);
     }
@@ -44,9 +29,6 @@ impl FrameClock {
     }
     pub fn presented_fps(&self, now_ns: u64) -> Option<f32> {
         self.presentations.fps(now_ns)
-    }
-    pub fn stroke_work_fits(&self) -> bool {
-        self.draw_work_ns.load(Ordering::Relaxed) <= self.period() / 8
     }
     pub fn observe_draw_work(&self, elapsed_ns: u64) {
         let previous = self.draw_work_ns.load(Ordering::Relaxed);
@@ -71,7 +53,7 @@ impl FrameClock {
             period * 3 / 4
         }
     }
-    pub fn initial_stroke_lead(&self, period: u64) -> u64 {
+    fn initial_stroke_lead(&self, period: u64) -> u64 {
         let fallback = self.default_lead(period);
         if self.dedicated_owner.load(Ordering::Relaxed) && fallback == period * 3 / 4 {
             period * 11 / 16
@@ -79,17 +61,20 @@ impl FrameClock {
             fallback
         }
     }
-    pub fn record_stroke_lead(&self, lead: u64, time: u64) {
-        self.stroke_lead_ns.store(lead, Ordering::Relaxed);
-        self.stroke_feedback_ns.store(time, Ordering::Release);
+    pub fn presented(&self, time: u64, refresh: u64, stroke: Option<&StrokeFrame>) {
+        self.observe(time, refresh);
+        let mut pacer = self.stroke_pacer.lock().unwrap();
+        pacer.presented(time, refresh, stroke.map(|stroke| (stroke.target, stroke.ready_ns.load(Ordering::Acquire))));
+        let lead = pacer.lead(refresh).map_or(0, |lead| refresh << 32 | lead);
+        self.stroke_lead.store(lead, Ordering::Release);
+    }
+    pub fn discarded(&self, stroke: &StrokeFrame) {
+        self.stroke_pacer.lock().unwrap().discarded(stroke.target, stroke.ready_ns.load(Ordering::Acquire));
     }
     pub fn observe(&self, time: u64, period: u64) {
         self.presentations.observe(time);
         let previous = self.phase_ns.load(Ordering::Relaxed);
         let old_period = self.period_ns.load(Ordering::Relaxed);
-        if old_period != period {
-            self.stroke_lead_ns.store(0, Ordering::Relaxed);
-        }
         let drift = if period > 0 {
             let delta = (time % period).abs_diff(previous % period);
             delta.min(period - delta)
@@ -111,16 +96,11 @@ impl FrameClock {
         self.deadline_for(now, false)
     }
     pub fn stroke_lead(&self, period: u64) -> u64 {
-        self.stroke_lead_at(period, (self.now_ns)())
-    }
-    fn stroke_lead_at(&self, period: u64, now: u64) -> u64 {
-        let initial = self.initial_stroke_lead(period);
-        if now.saturating_sub(self.stroke_feedback_ns.load(Ordering::Acquire)) > 2_000_000_000 {
-            return initial;
-        }
-        match self.stroke_lead_ns.load(Ordering::Relaxed) {
-            0 => initial,
-            lead => lead.clamp(period / 4, period * 3 / 4),
+        let learned = self.stroke_lead.load(Ordering::Acquire);
+        if learned >> 32 == period {
+            learned & u64::from(u32::MAX)
+        } else {
+            self.initial_stroke_lead(period)
         }
     }
     pub fn deadline_for(&self, now: u64, stroke: bool) -> Option<u64> {
@@ -195,12 +175,24 @@ impl FrameClock {
 mod clock_tests {
     use super::*;
     #[test]
-    fn first_stroke_after_idle_starts_with_the_conservative_margin() {
+    fn a_learned_stroke_lead_lasts_through_idle_and_other_refresh_periods() {
         let clock = FrameClock::default();
-        clock.stroke_lead_ns.store(4_500_000, Ordering::Relaxed);
-        clock.stroke_feedback_ns.store(1_000_000_000, Ordering::Release);
-        assert_eq!(clock.stroke_lead_at(8_000_000, 1_500_000_000), 4_500_000);
-        assert_eq!(clock.stroke_lead_at(8_000_000, 3_100_000_000), 6_000_000);
+        let period = 16_666_667;
+        clock.observe(period, period);
+        assert_eq!(clock.stroke_lead(period), period * 3 / 4);
+        for frame in 2..40 {
+            let vblank = frame * period;
+            let lead = clock.stroke_lead(period);
+            let stroke = StrokeFrame::new(crate::pacing::StrokeTarget { presentation_ns: vblank, period_ns: period, start_ns: vblank - lead });
+            stroke.ready_ns.store(vblank - lead + 2_000_000, Ordering::Release);
+            clock.presented(vblank, period, Some(&stroke));
+        }
+        let learned = clock.stroke_lead(period);
+        assert!(learned < period / 4, "learned {learned}");
+        clock.presented(100 * period, 8_333_333, None);
+        assert_eq!(clock.stroke_lead(8_333_333), 8_333_333 * 3 / 4);
+        clock.presented(600 * period, period, None);
+        assert_eq!(clock.stroke_lead(period), learned);
     }
     #[test]
     fn the_display_refresh_is_the_compositor_period_once_it_is_known() {
@@ -210,18 +202,6 @@ mod clock_tests {
         assert_eq!((clock.refresh(), clock.period()), (Some(11_111_111), 11_111_111));
         clock.observe(200_000_000, 0);
         assert_eq!(clock.refresh(), None, "an output with no fixed refresh reports none");
-    }
-    #[test]
-    fn expensive_frames_keep_the_original_margin_until_work_recovers() {
-        let clock = FrameClock::default();
-        clock.observe(100_000_000, 8_000_000);
-        assert!(clock.stroke_work_fits());
-        clock.observe_draw_work(2_000_000);
-        assert!(!clock.stroke_work_fits());
-        for _ in 0..4 { clock.observe_draw_work(200_000); }
-        assert!(!clock.stroke_work_fits());
-        for _ in 0..32 { clock.observe_draw_work(200_000); }
-        assert!(clock.stroke_work_fits());
     }
     #[test]
     fn presentation_phase_shift_realigns_navigation_but_small_jitter_does_not() {
@@ -295,14 +275,13 @@ mod clock_tests {
         let period = 8_000_000;
         let phase = 10_000_000_000;
         clock.observe(phase, period);
-        assert_eq!(clock.stroke_lead_at(period, phase), period * 3 / 4);
+        assert_eq!(clock.stroke_lead(period), period * 3 / 4);
         clock.observe_draw_work(2_000_000);
-        assert!(!clock.stroke_work_fits());
         let gtk_deadline = clock.deadline(phase).unwrap();
         assert_eq!((gtk_deadline + period * 3 / 4 - phase) % period, 0);
 
         clock.set_dedicated_owner(true);
-        assert_eq!(clock.stroke_lead_at(period, phase), period * 11 / 16);
+        assert_eq!(clock.stroke_lead(period), period * 11 / 16);
         let medium = clock.deadline(phase).unwrap();
         assert_eq!((medium + period * 11 / 16 - phase) % period, 0);
         assert!(clock.aligned(medium, period));

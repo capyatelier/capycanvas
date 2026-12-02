@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::StrokeTarget};
+use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::StrokeFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
@@ -77,12 +77,12 @@ pub trait CanvasSurface: Send + 'static {
     fn geometry(&mut self, geometry: Geometry) -> bool;
     fn initial_commit(&self);
     fn launch_frame(&self, completion: Arc<LaunchCompletion>);
-    fn feedback(&mut self, id: u64, stroke: Option<StrokeTarget>);
+    fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>);
     #[cfg(any(test, feature = "test-support"))]
     fn feedback_camera(
         &mut self,
         _id: u64,
-        _stroke: Option<StrokeTarget>,
+        _stroke: Option<StrokeFrame>,
         _matrix: [f32; 6],
         _revision: u64,
         _chrome_revision: u64,

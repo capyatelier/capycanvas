@@ -1831,7 +1831,7 @@ impl QuietWorker {
             fn geometry(&mut self, _: Geometry) -> bool { false }
             fn initial_commit(&self) {}
             fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
-            fn feedback(&mut self, _: u64, _: Option<StrokeTarget>) {}
+            fn feedback(&mut self, _: u64, _: Option<StrokeFrame>) {}
             fn set_viewport_crop(&mut self, _: [u32; 2], _: i32) {}
         }
         struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>);

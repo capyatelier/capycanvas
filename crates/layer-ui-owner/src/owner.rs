@@ -456,7 +456,6 @@ impl OwnerRuntime {
     fn stroke_pacing(&self) -> bool {
         let engine = self.session.engine();
         engine.backend().startup.complete
-            && engine.backend().clock.stroke_work_fits()
             && self.session.state().layer_tools.tool == layer_ui::LayerCanvasTool::Paint
             && (engine.has_active_stroke() || engine.has_pending_input())
             && !engine.has_pending_document_edits()
@@ -1405,7 +1404,7 @@ impl OwnerRuntime {
         }
     }
 
-    fn render_frame(&mut self, now_ns: u64, paced: bool) -> Result<(), String> {
+    fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
         if !self.configured_geometry {
             return Ok(());
         }
@@ -1525,13 +1524,7 @@ impl OwnerRuntime {
         )?;
         let clock = &self.session.engine().backend().clock;
         let presentation_ns = clock.presentation(now_ns);
-        let target = StrokeTarget::for_frame(
-            clock,
-            now_ns,
-            presentation_ns,
-            paced,
-            self.stroke_pacing(),
-        );
+        let target = StrokeTarget::for_frame(clock, presentation_ns, scheduled_ns, self.stroke_pacing());
         self.session.renderer_mut().stroke_target = target;
         if let Some(trace) = self.latency_trace.as_ref()
             && !self.pending_pen_sequences.is_empty()
@@ -2723,10 +2716,10 @@ impl ModelApp for OwnerLoopState {
         let immediate_expedite = self.tick.immediate_expedite;
         let valid_viewport = self.rt.logical_size[0] > 1 && self.rt.logical_size[1] > 1;
         if should_render && valid_viewport {
-            let paced = !immediate_expedite
-                && self.pace.timer_is_frame_pace
-                && self.pace.next_deadline_ns != 0;
-            if let Err(err) = self.rt.render_frame(now_ns, paced) {
+            let deadline_ns = self.pace.next_deadline_ns;
+            let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
+                .then(|| deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns);
+            if let Err(err) = self.rt.render_frame(now_ns, scheduled_ns) {
                 eprintln!("capy-owner render_frame error: {err}");
             }
             self.rt.maybe_emit_launch_probe();
@@ -4024,7 +4017,7 @@ mod tests {
         let ctx = |now_ns, stroke_pacing| PaceContext {
             now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing,
         };
-        let clock = FrameClock::new(|| 0);
+        let clock = FrameClock::default();
         clock.observe(phase, period);
         clock.set_immediate(true);
 
@@ -4056,7 +4049,7 @@ mod tests {
         let ctx = |now_ns| PaceContext {
             now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true,
         };
-        let clock = FrameClock::new(|| 0);
+        let clock = FrameClock::default();
         clock.observe(phase, period);
 
         let mut pace = FramePaceState::default();
@@ -4179,7 +4172,7 @@ mod tests {
         assert!(!post_frame_needs_present(&canvas_wake, FrameDemand::Work, false));
 
         let (period, phase) = (8_000_000, 10_000_000_000);
-        let clock = FrameClock::new(|| 0);
+        let clock = FrameClock::default();
         clock.observe(phase, period);
         clock.set_immediate(true);
         let now = phase + 2_000_000;

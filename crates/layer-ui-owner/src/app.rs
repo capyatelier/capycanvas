@@ -83,7 +83,7 @@ impl GpuApp {
         });
         let owner_waker = platform.create_loop_waker()?;
         let canvas_platform = services.canvas_platform();
-        let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::new(canvas_platform.monotonic_ns))));
+        let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::default())));
         let thread_cpu_ms = Arc::new(canvas_platform.thread_cpu_ms);
         let config = ShellLaunchConfig {
             app_id: app_id.to_owned(),

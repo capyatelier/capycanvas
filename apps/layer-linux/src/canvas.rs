@@ -190,13 +190,12 @@ impl GpuCanvas {
     pub fn stroke_pacing(&self) -> bool {
         let engine = self.session.engine();
         engine.backend().startup.complete
-            && engine.backend().clock.stroke_work_fits()
             && self.session.state().layer_tools.tool == layer_ui::LayerCanvasTool::Paint
             && (engine.has_active_stroke() || engine.has_pending_input())
             && !engine.has_pending_document_edits()
             && engine.transform_preview().is_none()
     }
-    pub fn render(&mut self, area: &gtk::Picture, now_ns: u64, paced: bool, interaction: bool) -> Result<UiChange, String> {
+    pub fn render(&mut self, area: &gtk::Picture, now_ns: u64, scheduled_ns: Option<u64>, interaction: bool) -> Result<UiChange, String> {
         #[cfg(test)]
         let start = std::time::Instant::now();
         self.session.engine().backend().resize_transition(extent(area));
@@ -218,18 +217,9 @@ impl GpuCanvas {
             [area.width().max(1) as f32, area.height().max(1) as f32],
             extent(area),
         )?;
-        let presentation_ns = self.session.engine().backend().clock.presentation(now_ns);
         let clock = &self.session.engine().backend().clock;
-        let period = clock.period();
-        let lead = clock.stroke_lead(period);
-        // Only train on a normal paced stroke frame. Immediate terminal wakes,
-        // startup, resize, and the first frame during a mode change have their
-        // own timing and must not be mistaken for compositor deadline misses.
-        let target = (paced && self.stroke_pacing()
-            && presentation_ns.saturating_sub(now_ns).abs_diff(lead) <= period / 8)
-            .then_some(crate::wayland::StrokeTarget {
-                presentation_ns, period_ns: period, lead_ns: lead,
-            });
+        let presentation_ns = clock.presentation(now_ns);
+        let target = crate::wayland::StrokeTarget::for_frame(clock, presentation_ns, scheduled_ns, self.stroke_pacing());
         self.session.renderer_mut().stroke_target = target;
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
