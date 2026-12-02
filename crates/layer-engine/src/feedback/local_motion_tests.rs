@@ -584,35 +584,23 @@ fn sustained_motion_prior_does_not_delay_a_real_stop() {
 }
 
 #[test]
-fn sustained_motion_releases_corrections_on_a_corner_and_native_takeover() {
+fn sustained_motion_releases_corrections_on_a_corner() {
     let cfg = InstantFeedbackConfig {
         prediction_horizon_micros: 24_000,
-        use_platform_prediction: true,
         ..config()
     };
-    for native in [false, true] {
-        let mut state = PredictionState::default();
-        let mut real = Vec::new();
-        for time in (0u32..=240_000).step_by(4_000) {
-            real.push(point(time as f32 * 0.0024, 0., time));
-            state.estimate_for(&real, &[], time + 16_000, time, IDENTITY, cfg);
-        }
-        assert!(state.correction_field.is_some());
-        if native {
-            let platform = [point(600., 2., 256_000)];
-            let tip = state
-                .estimate_for(&real, &platform, 256_000, 240_000, IDENTITY, cfg)
-                .unwrap();
-            assert_eq!(tip.source, TipSource::Platform);
-            assert!(state.output.is_none());
-        } else {
-            for time in (244_000..=252_000).step_by(4_000) {
-                real.push(point(576., 0.0024 * (time - 240_000) as f32, time));
-                state.estimate_for(&real, &[], time + 16_000, time, IDENTITY, cfg);
-            }
-        }
-        assert!(state.correction_field.is_none());
+    let mut state = PredictionState::default();
+    let mut real = Vec::new();
+    for time in (0u32..=240_000).step_by(4_000) {
+        real.push(point(time as f32 * 0.0024, 0., time));
+        state.estimate_for(&real, &[], time + 16_000, time, IDENTITY, cfg);
     }
+    assert!(state.correction_field.is_some());
+    for time in (244_000..=252_000).step_by(4_000) {
+        real.push(point(576., 0.0024 * (time - 240_000) as f32, time));
+        state.estimate_for(&real, &[], time + 16_000, time, IDENTITY, cfg);
+    }
+    assert!(state.correction_field.is_none());
 }
 
 #[test]

@@ -110,7 +110,6 @@ pub(crate) struct PredictionState {
     continuing: bool,
     transform: Option<[f32; 6]>,
     arrivals: VecDeque<(u32, u32)>,
-    native_contact: bool,
 }
 
 /// Motion and timing components of Smooth Motion. Neither is an independently
@@ -420,12 +419,7 @@ impl PredictionState {
         let limited = horizon.map_or(requested, |h| {
             requested.min(latest.elapsed_micros.saturating_add(h))
         });
-        self.native_contact |= config.use_platform_prediction
-            && platform
-                .iter()
-                .any(|p| p.elapsed_micros > latest.elapsed_micros);
-        let native = config.use_platform_prediction && self.native_contact;
-        if !native {
+        if !config.use_platform_prediction {
             let measured =
                 motion_fit::MotionFit::fit(real, transform, config.timestamp_resolution_micros);
             // Model-window selection can briefly fail on correlated report noise.
@@ -931,6 +925,25 @@ mod tests {
     }
 
     #[test]
+    fn native_prediction_aims_at_the_requested_time_before_the_platform_first_predicts() {
+        let config = InstantFeedbackConfig::default();
+        let real: Vec<_> = (0..8)
+            .map(|i| point(i as f32 * 4., 0., i * 4_000))
+            .collect();
+        let latest = *real.last().unwrap();
+        let tip = PredictionState::default()
+            .estimate(&real, &[], latest.elapsed_micros + 20_000, IDENTITY, config)
+            .unwrap();
+        assert_eq!(tip.source, TipSource::Platform);
+        assert_eq!(tip.point.elapsed_micros, latest.elapsed_micros + 20_000);
+        assert!(
+            (tip.point.position.x - latest.position.x - 20.).abs() < 0.5,
+            "{:?}",
+            tip.point
+        );
+    }
+
+    #[test]
     fn silence_is_two_missed_deliveries_whatever_the_prediction_amount() {
         for horizon in [8_000, 64_000] {
             let config = InstantFeedbackConfig {
@@ -1291,7 +1304,10 @@ mod tests {
             &[],
             9_000,
             [16.0, 0.0, 0.0, 16.0, 0.0, 0.0],
-            InstantFeedbackConfig::default(),
+            InstantFeedbackConfig {
+                use_platform_prediction: false,
+                ..InstantFeedbackConfig::default()
+            },
         )
         .unwrap();
         assert_eq!(estimate.source, TipSource::Engine);

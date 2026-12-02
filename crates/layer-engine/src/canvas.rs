@@ -6674,7 +6674,7 @@ mod tests {
 
     #[test]
     fn sensor_only_corrections_keep_the_platform_tip_and_moved_samples_drop_it() {
-        for (correction, platform_tip) in [(None, true), (Some((0.5, 20.)), true), (Some((0.7, 20.)), true), (Some((0.5, 22.)), false)] {
+        for (correction, kept) in [(None, true), (Some((0.5, 20.)), true), (Some((0.7, 20.)), true), (Some((0.5, 22.)), false)] {
             let (mut input, mut engine) = engine("platform tip", 256, 128);
             engine.set_brush(default_brush(DefaultBrushPreset::Pencil)).unwrap();
             engine.render_frame().unwrap();
@@ -6700,7 +6700,8 @@ mod tests {
             }
             let before = engine.metrics().platform_prediction_frames;
             engine.render_frame_for(last.timestamp_ns + 4_166_667, last.timestamp_ns + 12_500_000).unwrap();
-            assert_eq!(engine.metrics().platform_prediction_frames > before, platform_tip, "correction {correction:?}");
+            assert!(engine.metrics().platform_prediction_frames > before, "correction {correction:?}");
+            assert_eq!(!engine.builder.predicted_points().is_empty(), kept, "correction {correction:?}");
         }
     }
 
@@ -7955,7 +7956,7 @@ mod tests {
             assert_eq!(auto_engine.completed_stroke.as_ref().unwrap().brush.taper.mode == layer_core::TaperMode::Fixed, tapered, "{tool:?}");
         }
 
-        for (correction, platform_tip) in [((0.7, 20.), true), ((0.5, 22.), false)] {
+        for (correction, kept) in [((0.7, 20.), true), ((0.5, 22.), false)] {
             let (mut input, mut tip_engine) = engine("taper-dry-tip", 256, 128);
             let mut brush = default_brush(DefaultBrushPreset::Pencil);
             brush.taper = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [5., 5.], ..Default::default() };
@@ -7982,7 +7983,8 @@ mod tests {
                 flags: SampleFlags::CORRECTION, ..last }).unwrap();
             let before = tip_engine.metrics().platform_prediction_frames;
             tip_engine.render_frame_for(last.timestamp_ns + 4_166_667, last.timestamp_ns + 12_500_000).unwrap();
-            assert_eq!(tip_engine.metrics().platform_prediction_frames > before, platform_tip, "tapered Pencil correction {correction:?}");
+            assert!(tip_engine.metrics().platform_prediction_frames > before, "tapered Pencil correction {correction:?}");
+            assert_eq!(!tip_engine.builder.predicted_points().is_empty(), kept, "tapered Pencil correction {correction:?}");
         }
     }
 

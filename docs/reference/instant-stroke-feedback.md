@@ -185,10 +185,9 @@ is transient and never overwrites the saved choice. When supported native
 prediction is selected, **Prediction amount** and its
 reset action are disabled. Native timing comes from its sample timestamps and presentation time.
 Endpoint tracking is always full strength for both native and shared prediction.
-Until the platform first predicts in a contact,
-the engine uses Smooth Motion with its automatic 8 ms fallback. After that, a frame whose newest
-event brought no native samples continues from the newest real sample with Smooth Motion's
-trajectory fit, as below. Turning native prediction off, or
+A frame whose newest event brought no native samples, including every frame before the
+platform first predicts in a contact, continues from the newest real sample with Smooth
+Motion's trajectory fit, as below. Turning native prediction off, or
 losing support, restores the saved prediction time.
 
 ## Native lead and impending lift
@@ -231,9 +230,9 @@ absent, no placeholder records are synthesized by the adapter.
 | Linux Wayland | every tablet-v2 motion/frame group | none in tablet-v2 | shared confidence-limited predictor |
 | Windows | reverse `GetPointerPenInfoHistory` to chronological order | WinUI `PointerPredictor.GetPredictedPoints()` on canvas moves | shared Smooth Motion predictor when the predictor is unavailable, fails or is disabled |
 | macOS | AppKit tablet/mouse events with pressure, tilt, and rotation | none documented for tablet points | shared predictor |
-| iPadOS | `coalescedTouches(for:)` using precise locations | `predictedTouches(for:)` | shared predictor if UIKit returns none |
-| Android | `MotionEvent` history and nanosecond timestamps | framework `MotionPredictor.predict()` on pen moves (API 34+) | shared predictor when unavailable/disabled or no samples arrive |
-| Web/Wasm | the active pen's coalesced samples from `pointerrawupdate`, falling back to `pointermove` where raw updates don't arrive; frame time from `performance.now()` after admission | `getPredictedEvents()` from the matching `pointermove` | shared predictor when the list is empty |
+| iPadOS | `coalescedTouches(for:)` using precise locations | `predictedTouches(for:)` | shared trajectory fit if UIKit returns none |
+| Android | `MotionEvent` history and nanosecond timestamps | framework `MotionPredictor.predict()` on pen moves (API 34+) | shared predictor when unavailable/disabled; shared trajectory fit when no samples arrive |
+| Web/Wasm | the active pen's coalesced samples from `pointerrawupdate`, falling back to `pointermove` where raw updates don't arrive; frame time from `performance.now()` after admission | `getPredictedEvents()` from the matching `pointermove` | shared trajectory fit when the list is empty |
 
 UIKit estimated force/altitude/azimuth updates are a separate sensor-correction
 concern. Adapters must preserve their stable sample identity. The engine amends
