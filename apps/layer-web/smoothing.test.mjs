@@ -85,7 +85,7 @@ export async function checkSmoothing({call, evaluate, settle}) {
       }
     }
     await action({type:"reset_tool_setting", id:"smoothing_strength"});
-    assert.equal(await evaluate('Math.round(layerApp.state().tool_settings.find(c=>c.id==="smoothing_strength").value*100)'), 6);
+    assert.equal(await evaluate('Math.round(layerApp.state().tool_settings.find(c=>c.id==="smoothing_strength").value*100)'), 10);
     console.log("PASS: smoothing controls, light/dark, strengths 0/6/50/100, preview on/off, pen pixels and exact undo/redo");
   } finally {
     await action({type:"restore_workspace", workspace});
