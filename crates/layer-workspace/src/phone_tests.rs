@@ -126,7 +126,7 @@ fn phone_and_desktop_restore_each_record_one_exact_undo_redo_step() {
         pollster::block_on(async {
             let current = manager.current().unwrap();
             let id = current.id.clone();
-            let starting = current.starting_layout(Platform::Gtk, false).unwrap();
+            let starting = current.starting_layout(Platform::Gtk).unwrap();
             let mut capture = current.capture().unwrap();
             let mut layout = capture.history.layout().clone();
             layout.header.size = layer_ui::HeaderSize::Large;

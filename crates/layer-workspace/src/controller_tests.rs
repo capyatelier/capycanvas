@@ -1059,7 +1059,7 @@ fn starting_layout_dialog_previews_without_saving_and_restore_is_undoable() {
                 "An unchanged old baseline must still offer the latest default");
             preset.layout(Platform::Web)
         } else {
-            f.controller.manager.current().unwrap().starting_layout(Platform::Web, false).unwrap()
+            f.controller.manager.current().unwrap().starting_layout(Platform::Web).unwrap()
         };
         f.action(serde_json::json!({"type":"move_panel","panel":"toolbar","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
         f.action(serde_json::json!({"type":"set_brush_size","value":73}));
@@ -2455,7 +2455,7 @@ fn mobile_browsers_start_in_sketch_and_desktop_browsers_start_in_paint() {
         controller.input(&mut host.session, WorkspaceInput::Switch { id: DEFAULT_WORKSPACES[1].0.into() }, 1100).unwrap();
         for _ in 0..20 { controller.tick(&mut host.session, 1100); }
         assert_eq!(layer_ui::durable_layout(&host.session.state().workspace.layout),
-            layer_ui::WorkspacePreset::Illustrator.layout_for_device(Platform::Web, mobile));
+            layer_ui::WorkspacePreset::Illustrator.layout(Platform::Web));
     }
 }
 
@@ -2649,7 +2649,7 @@ fn sqlite_startup_opens_unreadable_workspaces_without_rewriting_them() {
         assert_eq!(notice(&host), None, "{launch}");
         assert!(!controller.manager.in_memory());
         let id = controller.manager.active_id().unwrap();
-        let included = Entity::included_workspace(&id,Platform::Gtk,false,0).unwrap();
+        let included = Entity::included_workspace(&id,Platform::Gtk,0).unwrap();
         assert_eq!(host.session.capture_workspace().unwrap().history.layout(),EntityHead::from(included).layout().unwrap(),"{launch}");
         assert_eq!(controller.manager.items().iter().filter(|item|item.metadata.kind==ItemKind::Workspace).count(),stale);
         close_native(controller, &mut host);

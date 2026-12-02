@@ -38,7 +38,6 @@ pub struct WorkspaceManager<S: WorkspaceStore> {
     pub owner: Owner,
     pub platform: Platform,
     pub(crate) initial_workspace: Cell<layer_ui::WorkspacePreset>,
-    pub(crate) tablet: Cell<bool>,
     state: RefCell<State>,
     saving: Cell<bool>,
     /// Replaces `store` for the rest of this manager's life once set.
@@ -62,7 +61,6 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             owner: Owner::fresh(),
             platform,
             initial_workspace: Cell::new(layer_ui::WorkspacePreset::initial(platform, false)),
-            tablet: Cell::new(matches!(platform, Platform::Android | Platform::Ios)),
             state: RefCell::new(State::default()),
             saving: Cell::new(false),
             memory: RefCell::new(None),
@@ -111,7 +109,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     }
     fn starting_content(&self, id: &str) -> HeadContent {
         let id = if is_default_item(id) { id } else { self.initial_id() };
-        Entity::included_workspace(id, self.platform, self.tablet.get(), 0).unwrap().content.into()
+        Entity::included_workspace(id, self.platform, 0).unwrap().content.into()
     }
     fn initial_id(&self) -> &'static str {
         DEFAULT_WORKSPACES.iter().find(|(_, preset)| *preset == self.initial_workspace.get()).unwrap().0
@@ -155,7 +153,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     }
     pub fn binding(&self) -> Option<layer_ui::ManagedWorkspace> {
         let current = self.current()?;
-        let baseline = current.starting_layout(self.platform, self.tablet.get()).ok()?;
+        let baseline = current.starting_layout(self.platform).ok()?;
         let mut items = self.items();
         items.retain(|i| i.metadata.kind == ItemKind::Workspace);
         let switcher = self.switcher_display_ids().into_iter()
@@ -571,7 +569,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             return self.create_from_snapshot(source, &name, now).await;
         }
         if occupied { return Err(crate::store_rules::owned_elsewhere()); }
-        let source = Entity::included_workspace(self.initial_id(),self.platform,self.tablet.get(),now).unwrap();
+        let source = Entity::included_workspace(self.initial_id(),self.platform,now).unwrap();
         let name = self.display_name(&source.id,&source.metadata);
         self.create_from_snapshot(source,&name,now).await
     }
@@ -579,7 +577,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     async fn ensure_defaults(&self, now: u64) -> Result<()> {
         for (workspace_id, _) in DEFAULT_WORKSPACES {
             self.ensure_default(
-                Entity::included_workspace(workspace_id, self.platform, self.tablet.get(), now).unwrap(),
+                Entity::included_workspace(workspace_id, self.platform, now).unwrap(),
             )
             .await?;
         }

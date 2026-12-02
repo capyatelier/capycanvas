@@ -46,10 +46,6 @@ impl WorkspacePreset {
     }
 
     pub fn layout(self, platform: crate::Platform) -> DockLayout {
-        self.layout_for_device(platform, matches!(platform, crate::Platform::Android | crate::Platform::Ios))
-    }
-
-    pub fn layout_for_device(self, platform: crate::Platform, tablet: bool) -> DockLayout {
         let mut layout = match self {
             Self::Painter => {
                 let mut layout = Self::painter_layout(platform);
@@ -98,7 +94,7 @@ impl WorkspacePreset {
         }
         self.group_tools(&mut layout);
         if self == Self::Illustrator {
-            Self::paint_sliders(&mut layout, tablet);
+            Self::paint_sliders(&mut layout);
             if crate::CommandId::OneFingerDrag.available_on(platform) {
                 Self::lead_commands(&mut layout, &[ToolbarControl::Command { command: crate::CommandId::OneFingerDrag }, ToolbarControl::Divider]);
             }
@@ -115,16 +111,12 @@ impl WorkspacePreset {
         layout
     }
 
-    fn paint_sliders(layout: &mut DockLayout, tablet: bool) {
+    fn paint_sliders(layout: &mut DockLayout) {
         let sliders = layout.add_toolbar(None, "Brush controls", &[
             ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider,
         ]).expect("Paint brush controls");
         for tile in layout.panel_mut(sliders).unwrap().tiles_mut().unwrap() {
             tile.slider_style = crate::ToolbarSliderStyle { show_value: true, expand: true };
-        }
-        if !tablet {
-            layout.set_panel_visible(sliders, false).unwrap();
-            return;
         }
         let tools = layout.panel_group(Panel::Toolbar).unwrap();
         layout.move_panel([1600., 1000.], sliders, DockTarget::Split { group: tools, edge: Edge::Bottom })
@@ -381,8 +373,7 @@ impl DockLayout {
     /// Ordinary open/close remains transient; Photo uses a fixed outer column.
     pub(crate) fn open_default_columns(&mut self, platform: crate::Platform) {
         if self.collapsed.len() == 1
-            && [false, true].into_iter().any(|tablet| crate::durable_layout(self)
-                == WorkspacePreset::Illustrator.layout_for_device(platform, tablet))
+            && crate::durable_layout(self) == WorkspacePreset::Illustrator.layout(platform)
         {
             for stack in &mut self.column_stacks {
                 if self.collapsed.iter().any(|c| c.root == stack.column) {
@@ -421,34 +412,31 @@ mod tests {
     use crate::{HeaderItem, HeaderZone, Platform};
 
     #[test]
-    fn tablet_paint_stacks_two_small_columns_above_expanded_sliders() {
+    fn paint_stacks_two_small_columns_above_expanded_sliders() {
         for platform in Platform::ALL {
-            for tablet in [false, true] {
-                let layout = WorkspacePreset::Illustrator.layout_for_device(platform, tablet);
-                layout.validate().unwrap();
-                let sliders = layout.panels.iter().find(|panel| panel.tiles().iter()
-                    .any(|tile| tile.control == ToolbarControl::BrushSizeSlider)).unwrap();
-                assert_eq!(sliders.tiles().len(), 2);
-                assert!(sliders.tiles().iter().all(|tile| tile.slider_style.show_value && tile.slider_style.expand));
-                if !tablet { assert!(layout.panel_group(sliders.id).is_none()); continue; }
-                for [width, height] in [[900., 700.], [1400., 1000.], [900., 1300.]] {
-                    let resolved = layout.resolve(width, height);
-                    let tools = resolved.groups.iter().find(|group| group.active == Panel::Toolbar).unwrap();
-                    let controls = resolved.groups.iter().find(|group| group.active == sliders.id).unwrap();
-                    assert_eq!(tools.bounds.width, TILE_SIZE * 2. + TileStyle::Small.gap());
-                    assert_eq!(tools.bounds.height, TILE_SIZE * 10. + TOOLBAR_DIVIDER_SIZE * 2.
-                        + TileStyle::Small.gap() * 12. + TOOLBAR_GRIP_SIZE);
-                    assert_eq!(tools.bounds.x, controls.bounds.x);
-                    assert_eq!(tools.bounds.y + tools.bounds.height + WORKSPACE_SPACING, controls.bounds.y);
-                    let pair = &controls.tiles.as_ref().unwrap().tiles;
-                    assert_eq!(pair.len(), 2);
-                    assert_eq!(pair[0].y, pair[1].y);
-                    assert_eq!(pair[0].height, pair[1].height);
-                    assert_eq!(pair[0].width, TILE_SIZE);
-                    assert_eq!(pair[0].height + TOOLBAR_GRIP_SIZE + TileStyle::Small.gap(), controls.bounds.height);
-                    assert!(pair[0].x + pair[0].width <= pair[1].x);
-                    assert!(pair[0].height > 150.);
-                }
+            let layout = WorkspacePreset::Illustrator.layout(platform);
+            layout.validate().unwrap();
+            let sliders = layout.panels.iter().find(|panel| panel.tiles().iter()
+                .any(|tile| tile.control == ToolbarControl::BrushSizeSlider)).unwrap();
+            assert_eq!(sliders.tiles().len(), 2);
+            assert!(sliders.tiles().iter().all(|tile| tile.slider_style.show_value && tile.slider_style.expand));
+            for [width, height] in [[900., 700.], [1400., 1000.], [900., 1300.]] {
+                let resolved = layout.resolve(width, height);
+                let tools = resolved.groups.iter().find(|group| group.active == Panel::Toolbar).unwrap();
+                let controls = resolved.groups.iter().find(|group| group.active == sliders.id).unwrap();
+                assert_eq!(tools.bounds.width, TILE_SIZE * 2. + TileStyle::Small.gap());
+                assert_eq!(tools.bounds.height, TILE_SIZE * 10. + TOOLBAR_DIVIDER_SIZE * 2.
+                    + TileStyle::Small.gap() * 12. + TOOLBAR_GRIP_SIZE);
+                assert_eq!(tools.bounds.x, controls.bounds.x);
+                assert_eq!(tools.bounds.y + tools.bounds.height + WORKSPACE_SPACING, controls.bounds.y);
+                let pair = &controls.tiles.as_ref().unwrap().tiles;
+                assert_eq!(pair.len(), 2);
+                assert_eq!(pair[0].y, pair[1].y);
+                assert_eq!(pair[0].height, pair[1].height);
+                assert_eq!(pair[0].width, TILE_SIZE);
+                assert_eq!(pair[0].height + TOOLBAR_GRIP_SIZE + TileStyle::Small.gap(), controls.bounds.height);
+                assert!(pair[0].x + pair[0].width <= pair[1].x);
+                assert!(pair[0].height > 150.);
             }
         }
     }

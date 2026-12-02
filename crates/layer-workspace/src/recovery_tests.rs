@@ -109,7 +109,7 @@ fn opens<S: WorkspaceStore + 'static>(controller: &WorkspaceController<S>, id: &
     pollster::block_on(controller.manager.load(id)).is_ok_and(|stored| !stored.fallback)
 }
 fn starting_layout(id: &str, platform: Platform) -> layer_ui::DockLayout {
-    EntityHead::from(Entity::included_workspace(id, platform, false, 0).unwrap()).layout().unwrap().clone()
+    EntityHead::from(Entity::included_workspace(id, platform, 0).unwrap()).layout().unwrap().clone()
 }
 fn opened_layout(name: &str, layout: layer_ui::DockLayout) -> layer_ui::DockLayout {
     let mut entity = Entity::workspace(name, layer_ui::LayoutHistory::new(&layout), Default::default(), layout, 0);
@@ -388,7 +388,7 @@ fn with_unreadable_entries(editing: &str) -> String {
 }
 const INTERRUPTED: &str = "interrupted-change";
 fn interrupted() -> CommitBatch {
-    let metadata = Entity::included_workspace(SKETCH, Platform::Gtk, false, 0).unwrap().metadata;
+    let metadata = Entity::included_workspace(SKETCH,Platform::Gtk, 0).unwrap().metadata;
     let mut batch = CommitBatch::prepare(Owner { id: "closed-window".into(), epoch: "1".into() }, vec![Mutation::Update {
         id: "deleted-workspace".into(), generations: Default::default(), fence: 0, metadata: Some(metadata), content: None, layout: None, working: None, name_policy: NamePolicy::Unique,
     }]).unwrap();

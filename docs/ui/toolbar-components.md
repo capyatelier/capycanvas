@@ -16,9 +16,8 @@ ellipsizes, with the full name available in the tooltip.
 
 Sketch centers Size and Strength in a compact toolbar on the left edge. Photo appends
 Tool Options to its top commands toolbar, where it takes the remaining lane width.
-Paint registers a separate Brush controls toolbar. Tablets show it below their
-two-column tool grid, with values visible and both sliders expanded; desktop
-Paint keeps it hidden. See [default workspaces](default-workspaces.md#arrangements).
+Paint shows a separate Brush controls toolbar below its two-column tool grid,
+with values visible and both sliders expanded. See [default workspaces](default-workspaces.md#arrangements).
 
 ## Numeric controls
 

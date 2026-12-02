@@ -2087,7 +2087,7 @@ fn column_edges_act_on_the_column_on_their_screen_side() {
     let center = |d: &Divider| [d.bounds.x + d.bounds.width * 0.5, 400.];
     for panel in [Panel::Navigator, Panel::Layers] {
         let mut s = session(Platform::Gtk);
-        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(crate::WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..Default::default() }) }).unwrap();
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(crate::WorkspaceState { layout: WorkspacePreset::Photographer.layout(Platform::Gtk), ..Default::default() }) }).unwrap();
         let toolbar = s.state.workspace.layout.panel_group(Panel::Toolbar).unwrap();
         let band = s.state.workspace.layout.bands.iter().find(|b| b.root.group_for(Panel::Toolbar).is_some()).unwrap().id;
         s.dispatch(UiAction::MovePanel { panel, target: DockTarget::Split { group: toolbar, edge: Edge::Right }, viewport: STACK_VIEW }).unwrap();
@@ -2128,7 +2128,7 @@ fn column_edges_act_on_the_column_on_their_screen_side() {
 #[test]
 fn a_column_of_toolbars_shrinks_to_one_tile_without_collapsing() {
     let mut s = session(Platform::Gtk);
-    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(crate::WorkspaceState { layout: WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, true), ..Default::default() }) }).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(crate::WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..Default::default() }) }).unwrap();
     let band = s.state.workspace.layout.bands.iter().find(|b| b.root.group_for(Panel::Toolbar).is_some()).unwrap().clone();
     assert!(matches!(band.root, DockNode::Split { axis: Axis::Vertical, .. }), "the tablet layout stacks two toolbars");
     let d = s.layout(STACK_VIEW).dividers.into_iter().find(|d| d.id == band.id).unwrap();

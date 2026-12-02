@@ -47,7 +47,7 @@ struct Strip {
 }
 
 fn photo_strip() -> Strip {
-    let resolved = WorkspacePreset::Photographer.layout_for_device(Platform::Gtk, false).resolved(VIEW);
+    let resolved = WorkspacePreset::Photographer.layout(Platform::Gtk).resolved(VIEW);
     let strip = resolved.collapsed.iter().find(|c| c.open.is_none()).unwrap().clone();
     let toward_canvas = if center(strip.bounds)[0] < center(resolved.work_area)[0] { 1. } else { -1. };
     let adjacent = |inner: bool| resolved.dividers.iter().find(|d| {
@@ -101,20 +101,20 @@ fn open_paint_stack(layout: &mut DockLayout) -> (ResolvedLayout, OpenColumn) {
 
 #[test]
 fn an_edge_reaches_into_the_column_it_resizes_but_not_its_neighbour() {
-    let r = WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false).resolved(VIEW);
+    let r = WorkspacePreset::Illustrator.layout(Platform::Gtk).resolved(VIEW);
     let toolbar = r.groups.iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
     let edge = r.dividers.iter().find(|d| d.axis == Axis::Horizontal && (d.bounds.x - toolbar.x - toolbar.width).abs() < 0.5).unwrap();
     assert_eq!(edge.owner_side, Some(Edge::Left));
     let y = center(toolbar)[1];
     for kind in KINDS {
-        assert_eq!(grab(&r, [toolbar.x + 4., y], kind), Some(edge.id), "{kind:?} inside the toolbar it resizes");
+        assert_eq!(grab(&r, [edge.bounds.x - TILE_SIZE + 4., y], kind), Some(edge.id), "{kind:?} inside the toolbar it resizes");
         assert_ne!(grab(&r, [edge.bounds.x + edge.bounds.width + 2., y], kind), Some(edge.id), "{kind:?} inside the Tool Set column");
     }
 }
 
 #[test]
 fn open_columns_reach_one_tile_inside_their_edge() {
-    let (r, open) = open_paint_stack(&mut WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false));
+    let (r, open) = open_paint_stack(&mut WorkspacePreset::Illustrator.layout(Platform::Gtk));
     let edge = r.dividers.iter().find(|d| r.open_column_at_divider(d.id) == Some(open.column)).unwrap();
     let inward = if open.direction == Edge::Left { 1. } else { -1. };
     let line = center(edge.bounds)[0] + inward * edge.bounds.width * 0.5;
@@ -124,7 +124,7 @@ fn open_columns_reach_one_tile_inside_their_edge() {
 
 #[test]
 fn group_gaps_take_the_foot_of_the_panel_above_the_gap_and_a_sliver_of_the_tabs_below() {
-    let mut layout = WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false);
+    let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
     let (r, open) = open_paint_stack(&mut layout);
     let gap = r.dividers.iter().find(|d| d.axis == Axis::Vertical && open.bounds.contains(center(d.bounds)[0], center(d.bounds)[1])).unwrap().clone();
     let [x, _] = center(gap.bounds);
@@ -156,14 +156,14 @@ fn group_gaps_take_the_foot_of_the_panel_above_the_gap_and_a_sliver_of_the_tabs_
 
 #[test]
 fn toolbar_grips_keep_their_drag() {
-    let r = WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false).resolved(VIEW);
+    let r = WorkspacePreset::Illustrator.layout(Platform::Gtk).resolved(VIEW);
     let (group, grip) = r.groups.iter()
         .filter(|g| !g.floating)
         .find_map(|g| Some((g.clone(), g.tiles.as_ref()?.grip?)))
-        .filter(|(g, grip)| grab(&r, [g.body().x + grip.x + grip.width * 0.5, g.body().y + grip.y - 4.], PointerKind::Pen).is_some())
+        .filter(|(g, grip)| grab(&r, [g.body().x + grip.x + grip.width - 4., g.body().y + grip.y - 4.], PointerKind::Pen).is_some())
         .expect("a docked toolbar grip beside a column edge");
     let body = group.body();
-    let on_grip = [body.x + grip.x + grip.width * 0.5, body.y + grip.y + grip.height * 0.5];
+    let on_grip = [body.x + grip.x + grip.width - 4., body.y + grip.y + grip.height * 0.5];
     for kind in KINDS {
         assert!(r.edge_grab_at(on_grip, kind, EdgeContact::Free).is_none(), "{kind:?}");
     }
@@ -176,7 +176,7 @@ fn floating_target(r: &ResolvedLayout, point: [f32; 2], kind: PointerKind, conta
 
 #[test]
 fn floating_panels_resize_from_their_sides_and_bottom_but_move_from_their_tabs() {
-    let mut layout = WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false);
+    let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
     layout.move_panel(VIEW, Panel::Navigator, DockTarget::Float { position: [700., 300.] }).unwrap();
     let r = layout.resolved(VIEW);
     let g = r.groups.iter().find(|g| g.floating).unwrap().clone();
@@ -204,7 +204,7 @@ fn floating_panels_resize_from_their_sides_and_bottom_but_move_from_their_tabs()
 
 #[test]
 fn toolbar_bands_reach_a_tile_into_the_toolbar_and_touch_reaches_the_canvas() {
-    let r = WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false).resolved(VIEW);
+    let r = WorkspacePreset::Illustrator.layout(Platform::Gtk).resolved(VIEW);
     let band = r.dividers.iter().find(|d| d.band && d.axis == Axis::Vertical).unwrap();
     let x = center(band.bounds)[0];
     let [top, bottom] = [band.bounds.y, band.bounds.y + band.bounds.height];
@@ -218,7 +218,7 @@ fn toolbar_bands_reach_a_tile_into_the_toolbar_and_touch_reaches_the_canvas() {
 
 #[test]
 fn double_presses_reset_column_widths_from_the_whole_column_edge_reach() {
-    let (r, open) = open_paint_stack(&mut WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, false));
+    let (r, open) = open_paint_stack(&mut WorkspacePreset::Illustrator.layout(Platform::Gtk));
     let column = r.dividers.iter().find(|d| d.band && d.axis == Axis::Horizontal && r.open_column_at_divider(d.id).is_none() && d.bounds.x > 100.).unwrap();
     let line = column.bounds.x;
     let inside = body_point(&r, line - TILE_SIZE + 2.);

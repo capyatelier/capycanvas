@@ -3842,7 +3842,7 @@ fn native_toolbar_slider_design_gallery() {
     for theme in [Theme::Light, Theme::Dark] {
         d.w.dispatch(UiAction::SetTheme { theme: Some(theme) });
         d.w.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState {
-            layout: WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, true), ..WorkspaceState::default()
+            layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..WorkspaceState::default()
         }) });
         d.w.dispatch(UiAction::SetBrushSize { value: 430. });
         pump(350);

@@ -524,7 +524,7 @@ fn column_edge_scroll(w: &Rc<Workspace>, input: &mut RemoteInput, device: &str) 
 fn toolbar_beside_column(w: &Rc<Workspace>, input: &mut RemoteInput, device: &str) {
     let viewport = [w.surface.width() as f32, w.surface.height() as f32];
     for shared in [false, true] {
-        restore(w, WorkspacePreset::Illustrator.layout(Platform::Gtk));
+        restore(w, if shared { WorkspacePreset::Photographer } else { WorkspacePreset::Illustrator }.layout(Platform::Gtk));
         if shared {
             let toolbar = state(w).workspace.layout.panel_group(Panel::Toolbar).unwrap();
             w.dispatch(UiAction::MovePanel { panel: Panel::Navigator, target: DockTarget::Split { group: toolbar, edge: Edge::Right }, viewport });
@@ -558,7 +558,7 @@ fn toolbar_beside_column(w: &Rc<Workspace>, input: &mut RemoteInput, device: &st
         undo(w);
         assert_eq!(durable(w), before);
     }
-    restore(w, WorkspacePreset::Illustrator.layout_for_device(Platform::Gtk, true));
+    restore(w, WorkspacePreset::Illustrator.layout(Platform::Gtk));
     let toolbar = w.resolved().groups.iter().find(|g| g.panels.contains(&Panel::Toolbar)).unwrap().bounds;
     let gap = w.resolved().dividers.into_iter().find(|d| d.axis == Axis::Horizontal && (d.bounds.x - toolbar.x - toolbar.width).abs() < 0.5).unwrap();
     let handle = middle(gap.bounds);

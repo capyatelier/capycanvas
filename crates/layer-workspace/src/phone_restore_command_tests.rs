@@ -10,7 +10,7 @@ fn phone_restore_is_undone_by_the_command_named_in_its_confirmation() {
     f.save();
     let before = f.host.session.capture_workspace().unwrap();
     let current = f.controller.manager.current().unwrap();
-    let starting = current.starting_layout(Platform::Gtk, false).unwrap();
+    let starting = current.starting_layout(Platform::Gtk).unwrap();
     let restored = before.history.layout().starting_layout_candidate(&starting, true).unwrap();
     f.input(serde_json::json!({ "type": "form", "action": { "type": "reset", "value": current.id } }));
     assert_eq!(&layer_ui::durable_layout(&f.host.session.state().workspace.layout), before.history.layout(), "the phone confirmation does not preview a different layout");
@@ -68,7 +68,7 @@ fn restore_prompt_keeps_its_opening_scope_across_resize_and_language_change() {
         f.host.session.set_viewport(opening.map(|value| value as f32), opening).unwrap();
         let before = f.host.session.capture_workspace().unwrap();
         let current = f.controller.manager.current().unwrap();
-        let starting = current.starting_layout(Platform::Gtk, false).unwrap();
+        let starting = current.starting_layout(Platform::Gtk).unwrap();
         let expected = before.history.layout().starting_layout_candidate(&starting, phone).unwrap();
         assert_ne!(expected, before.history.layout().starting_layout_candidate(&starting, !phone).unwrap());
         let action = ManagerAction::Reset(current.id);

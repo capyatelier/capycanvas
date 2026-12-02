@@ -86,7 +86,7 @@ fn confirm(d: &mut Driver) {
 fn restore(d: &mut Driver, phone: bool) {
     let before = layout(d);
     let prior = history(d);
-    let starting = d.w.workspaces.manager().unwrap().current().unwrap().starting_layout(Platform::Gtk, false).unwrap();
+    let starting = d.w.workspaces.manager().unwrap().current().unwrap().starting_layout(Platform::Gtk).unwrap();
     let expected = before.starting_layout_candidate(&starting, phone).unwrap();
     assert_ne!(expected, before);
     assert!(ui_session(&d.w).command(CommandId::ResetLayout).enabled);

@@ -510,8 +510,6 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     }
     pub fn with_mobile_browser(self, mobile: bool) -> Self {
         self.manager.initial_workspace.set(layer_ui::WorkspacePreset::initial(self.manager.platform, mobile));
-        self.manager.tablet.set(matches!(self.manager.platform, Platform::Android | Platform::Ios)
-            || (self.manager.platform == Platform::Web && mobile));
         self
     }
     /// After `stop` returns, no storage reply calls the wake callback.
@@ -1261,7 +1259,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             merge(
                 &mut change,
                 session
-                    .preview_workspace_layout(&session.state().workspace.layout.starting_layout_candidate(&entity.starting_layout(self.manager.platform, self.manager.tablet.get())?, scope.phone()).map_err(StoreError::invalid)?)
+                    .preview_workspace_layout(&session.state().workspace.layout.starting_layout_candidate(&entity.starting_layout(self.manager.platform)?, scope.phone()).map_err(StoreError::invalid)?)
                     .map_err(StoreError::invalid)?,
             );
         }
@@ -1349,7 +1347,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     m.flush().await?;
                     let current = m.current().filter(|current| current.id == id)
                         .ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::SwitchToThisWorkspaceBeforeRestoringItsLayout))?;
-                    let starting = current.starting_layout(m.platform, m.tablet.get())?;
+                    let starting = current.starting_layout(m.platform)?;
                     let layout = current.layout()?.starting_layout_candidate(&starting, phone).map_err(StoreError::invalid)?;
                     Outcome::Restore(Box::new(layout), LayoutChange::Restored)
                 }

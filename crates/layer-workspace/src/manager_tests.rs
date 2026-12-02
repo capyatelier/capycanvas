@@ -197,7 +197,7 @@ fn startup_opens_an_unreadable_preference_with_the_initial_layout() {
         let fourth = WorkspaceManager::new(worker.clone(),Platform::Gtk);
         let incoming = fourth.initialize(3000).await.unwrap();
         assert_eq!(incoming.entity.id,id);
-        let initial = Entity::included_workspace(DEFAULT_WORKSPACES[1].0,Platform::Gtk,false,0).unwrap();
+        let initial = Entity::included_workspace(DEFAULT_WORKSPACES[1].0,Platform::Gtk,0).unwrap();
         assert_eq!(incoming.entity.layout().unwrap(),EntityHead::from(initial).layout().unwrap());
         incoming.entity.validate().unwrap();
         fourth.release(&incoming).await;
@@ -774,7 +774,7 @@ fn manager_recovery_library_and_backup_round_trip() {
                 .collect::<Vec<_>>(),
             vec!["Current workspace", "Rename…", "Delete…"]
         );
-        let starting = m.current().unwrap().starting_layout(Platform::Gtk, false).unwrap();
+        let starting = m.current().unwrap().starting_layout(Platform::Gtk).unwrap();
         capture.history.append(&starting, layer_ui::LayoutChange::Restored);
         m.observe(capture.clone(), 8_000);
         m.flush().await.unwrap();

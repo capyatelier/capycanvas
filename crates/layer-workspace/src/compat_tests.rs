@@ -86,13 +86,12 @@ fn generate(output: &Path, release: bool) {
     let mut entities = vec![custom, toolbar];
     for (id,_) in DEFAULT_WORKSPACES {
         for platform in Platform::ALL {
-            for tablet in [false,true] {
-                let entity = Entity::included_workspace(id,platform,tablet,1000).unwrap();
-                if id == DEFAULT_WORKSPACES[1].0 && tablet == matches!(platform,Platform::Android | Platform::Ios) {
-                    write_json(&directory, &format!("{}-{platform:?}-{tablet}.json",id.rsplit(':').next().unwrap()), &entity);
-                }
-                if platform == Platform::Gtk && !tablet { entities.push(entity); }
+            let entity = Entity::included_workspace(id,platform,1000).unwrap();
+            if id == DEFAULT_WORKSPACES[1].0 {
+                let tablet = matches!(platform,Platform::Android | Platform::Ios);
+                write_json(&directory, &format!("{}-{platform:?}-{tablet}.json",id.rsplit(':').next().unwrap()), &entity);
             }
+            if platform == Platform::Gtk { entities.push(entity); }
         }
     }
     if let ItemContent::Workspace {history,..} = &mut entities[2].content {
