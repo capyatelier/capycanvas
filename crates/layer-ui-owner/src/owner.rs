@@ -5,6 +5,9 @@ use crate::capy_app::{
     to_backdrop_regions,
 };
 use crate::owner_state::{GesturePhase, OwnerMsg, OwnerQuery, dark_theme_from_env};
+use ctk_runtime::model::{
+    self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
+};
 use ctk_runtime::platform::{LoopWaker, ShellHandle};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, ShellCmd};
 use layer_canvas_host::clock::FRAME_NS;
@@ -18,7 +21,7 @@ use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost}
 use layer_canvas_host::surface::{CanvasParent, Geometry};
 use layer_core::Point;
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
-use layer_render::{CanvasRenderer, FrameDemand};
+use layer_render::CanvasRenderer;
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     BubbleAction, CanvasCursor, ColorAction, ColorWheelPart, ContactPhase, DocumentLocation,
@@ -26,7 +29,8 @@ use layer_ui::{
     TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset,
 };
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -80,7 +84,7 @@ fn classify_snapshot_delivery(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum ContinuousKey {
+pub enum ContinuousKey {
     LayerOpacity(Option<u64>),
     BrushSize,
     BrushOpacity,
@@ -100,6 +104,13 @@ enum ContinuousKey {
     EffectLayerOpacity(u64),
     EffectNumber(u64, String),
     ProofDial,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub enum CoalesceKey {
+    Continuous(ContinuousKey),
+    PointerHover,
+    Thumbnails,
 }
 
 fn effect_action_continuous_key(action: &EffectAction) -> Option<ContinuousKey> {
@@ -197,121 +208,58 @@ fn is_continuous_document_edit(action: &UiAction) -> bool {
     }
 }
 
-fn coalesce_owner_batch(batch: Vec<OwnerMsg>) -> Vec<OwnerMsg> {
-    if batch.len() <= 1 {
-        return batch;
-    }
-    let mut out: Vec<OwnerMsg> = Vec::with_capacity(batch.len());
-    let mut active_slots: HashMap<ContinuousKey, usize> = HashMap::new();
-    let mut hover_slot: Option<usize> = None;
-    let mut thumb_slot: Option<usize> = None;
+impl ModelMsg for OwnerMsg {
+    type Key = CoalesceKey;
 
-    for msg in batch {
-        match msg {
-            OwnerMsg::DispatchAsync {
-                action,
-                seq,
-                accepted_ns,
-            } => {
-                if let Some(key) = continuous_action_key(&action) {
-                    if let Some(&idx) = active_slots.get(&key) {
-                        if let OwnerMsg::DispatchAsync {
-                            action: prev_action,
-                            seq: prev_seq,
-                            accepted_ns: prev_acc,
-                        } = &mut out[idx]
-                        {
-                            *prev_action = action;
-                            *prev_seq = (*prev_seq).max(seq);
-                            *prev_acc = (*prev_acc).max(accepted_ns);
-                        }
-                    } else {
-                        let idx = out.len();
-                        active_slots.insert(key, idx);
-                        out.push(OwnerMsg::DispatchAsync {
-                            action,
-                            seq,
-                            accepted_ns,
-                        });
-                    }
-                } else {
-                    active_slots.clear();
-                    out.push(OwnerMsg::DispatchAsync {
-                        action,
-                        seq,
-                        accepted_ns,
-                    });
-                }
-            }
-            OwnerMsg::DispatchProofAsync {
-                action,
-                seq,
-                accepted_ns,
-            } => {
-                let coalescable = matches!(
-                    action,
-                    ProofAction::Dial {
-                        phase: ContactPhase::Move,
-                        ..
-                    }
-                );
-                if coalescable {
-                    if let Some(&idx) = active_slots.get(&ContinuousKey::ProofDial) {
-                        if let OwnerMsg::DispatchProofAsync {
-                            action: prev_action,
-                            seq: prev_seq,
-                            accepted_ns: prev_acc,
-                        } = &mut out[idx]
-                        {
-                            *prev_action = action;
-                            *prev_seq = (*prev_seq).max(seq);
-                            *prev_acc = (*prev_acc).max(accepted_ns);
-                        }
-                    } else {
-                        let idx = out.len();
-                        active_slots.insert(ContinuousKey::ProofDial, idx);
-                        out.push(OwnerMsg::DispatchProofAsync {
-                            action,
-                            seq,
-                            accepted_ns,
-                        });
-                    }
-                } else {
-                    active_slots.clear();
-                    out.push(OwnerMsg::DispatchProofAsync {
-                        action,
-                        seq,
-                        accepted_ns,
-                    });
-                }
-            }
-            OwnerMsg::PointerHover(event) => {
-                if let Some(idx) = hover_slot {
-                    out[idx] = OwnerMsg::PointerHover(event);
-                } else {
-                    hover_slot = Some(out.len());
-                    out.push(OwnerMsg::PointerHover(event));
-                }
-            }
-            OwnerMsg::RequestThumbnails(reqs) => {
-                if let Some(idx) = thumb_slot {
-                    if let OwnerMsg::RequestThumbnails(existing) = &mut out[idx] {
-                        existing.extend(reqs);
-                    }
-                } else {
-                    thumb_slot = Some(out.len());
-                    out.push(OwnerMsg::RequestThumbnails(reqs));
-                }
-            }
-            other => {
-                active_slots.clear();
-                hover_slot = None;
-                thumb_slot = None;
-                out.push(other);
-            }
+    fn route(&self) -> Route {
+        match self {
+            OwnerMsg::Pen { .. } | OwnerMsg::Touch { .. } => Route::Input,
+            OwnerMsg::Shutdown => Route::Shutdown,
+            _ => Route::Queued,
         }
     }
-    out
+
+    fn coalesce(&self) -> Coalesce<CoalesceKey> {
+        match self {
+            OwnerMsg::DispatchAsync { action, .. } => continuous_action_key(action)
+                .map_or(Coalesce::Ordered, |key| {
+                    Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(key))
+                }),
+            OwnerMsg::DispatchProofAsync {
+                action: ProofAction::Dial { phase: ContactPhase::Move, .. },
+                ..
+            } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial)),
+            OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
+            OwnerMsg::PointerHover(_) => Coalesce::MergeUntilBarrier(CoalesceKey::PointerHover),
+            OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
+            _ => Coalesce::Barrier,
+        }
+    }
+
+    fn merge(&mut self, later: Self) {
+        match (self, later) {
+            (
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns },
+                OwnerMsg::DispatchAsync { action: next, seq: next_seq, accepted_ns: next_ns },
+            ) => {
+                *action = next;
+                *seq = (*seq).max(next_seq);
+                *accepted_ns = (*accepted_ns).max(next_ns);
+            }
+            (
+                OwnerMsg::DispatchProofAsync { action, seq, accepted_ns },
+                OwnerMsg::DispatchProofAsync { action: next, seq: next_seq, accepted_ns: next_ns },
+            ) => {
+                *action = next;
+                *seq = (*seq).max(next_seq);
+                *accepted_ns = (*accepted_ns).max(next_ns);
+            }
+            (OwnerMsg::RequestThumbnails(requests), OwnerMsg::RequestThumbnails(more)) => {
+                requests.extend(more);
+            }
+            (slot, later) => *slot = later,
+        }
+    }
 }
 
 struct OwnerWakeHost {
@@ -523,11 +471,23 @@ impl OwnerRuntime {
         }
     }
 
-    fn frame_demand(&self) -> FrameDemand {
+    fn navigating(&self, now_ns: u64, period_ns: u64) -> bool {
+        self.navigation_input_ns != 0
+            && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2
+    }
+
+    fn loop_demand(&self, navigating: bool) -> Demand {
+        let has_fresh_input = self.needs_present
+            || self.session.engine().has_pending_input()
+            || self.session.input_ui_pending();
+        owner_frame_demand(self.waiting_for_worker, navigating, has_fresh_input, self.frame_demand())
+    }
+
+    fn frame_demand(&self) -> Demand {
         if self.waiting_for_worker {
-            return FrameDemand::Wait;
+            return Demand::Wait;
         }
-        let demand = self.session.frame_demand();
+        let demand = model_demand(self.session.frame_demand());
         if self.needs_present
             || self.session.holding_input()
             || self
@@ -536,7 +496,7 @@ impl OwnerRuntime {
             || (self.close_state == WindowCloseState::AwaitingSessionCapture
                 && self.session.capture_waiting())
         {
-            demand.sooner(FrameDemand::Work)
+            demand.sooner(Demand::Work)
         } else {
             demand
         }
@@ -985,8 +945,7 @@ impl OwnerRuntime {
         action: layer_ui::UiAction,
         seq: u64,
         accepted_ns: u64,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) {
         self.action_seq = self.action_seq.max(seq);
         let now_ns = self.now_ns();
@@ -1034,7 +993,7 @@ impl OwnerRuntime {
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 if self.session.state().document_file.close_ready || self.window_close_queued {
                     self.flush_batch_snapshot();
-                    self.service_document_close(rx, carried_msgs);
+                    self.service_document_close(inbox);
                     self.drain_queued_window_close();
                 }
             }
@@ -1142,8 +1101,7 @@ impl OwnerRuntime {
 
     fn service_document_close(
         &mut self,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) {
         if self.close_state != WindowCloseState::Open
             || !self.session.state().document_file.close_ready
@@ -1151,7 +1109,7 @@ impl OwnerRuntime {
             return;
         }
         if self.tabs.len() > 1 {
-            if let Err(error) = self.close_active_tab(rx, carried_msgs) {
+            if let Err(error) = self.close_active_tab(inbox) {
                 self.session.reset_document_close();
                 self.surface_host_error(error);
             }
@@ -1163,7 +1121,7 @@ impl OwnerRuntime {
         }
         match layer_ui::startup_drawing(self.screen, &self.localization) {
             Ok(doc) => {
-                if let Err(error) = self.adopt_project(doc, None, true, rx, carried_msgs) {
+                if let Err(error) = self.adopt_project(doc, None, true, inbox) {
                     self.session.reset_document_close();
                     self.surface_host_error(error);
                 }
@@ -1272,8 +1230,7 @@ impl OwnerRuntime {
         &mut self,
         id: u32,
         decision: layer_ui::CloseDecision,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         let change = self.session.respond_document_close(id, decision)?;
         self.action_seq += 1;
@@ -1281,7 +1238,7 @@ impl OwnerRuntime {
         if matches!(decision, layer_ui::CloseDecision::Save) {
             self.service_pending_closing_save();
         }
-        self.service_document_close(rx, carried_msgs);
+        self.service_document_close(inbox);
         self.drain_queued_window_close();
         Ok(())
     }
@@ -1626,8 +1583,7 @@ impl OwnerRuntime {
     fn open_path(
         &mut self,
         path: &Path,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<[u32; 2], String> {
         let policy = self.session.state().settings.photo_open;
         let (project, location, fingerprint) = if is_capy_package(path) {
@@ -1637,7 +1593,7 @@ impl OwnerRuntime {
                 self.services.import_photo(path, policy, &self.localization)?;
             (project, location, None)
         };
-        let size = self.adopt_project(project, location.clone(), false, rx, carried_msgs)?;
+        let size = self.adopt_project(project, location.clone(), false, inbox)?;
         if let (Some(loc), Some(fp)) = (&location, fingerprint) {
             let _ = self.session.record_destination_fingerprint(loc, fp);
         }
@@ -1647,8 +1603,7 @@ impl OwnerRuntime {
     fn handle_key(
         &mut self,
         key: &ctk::KeyPress,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> bool {
         let modifiers = key_modifiers_for_platform(key.modifiers, self.services.platform());
         let Some(press) = key_press_to_ui_input(key, true, modifiers) else {
@@ -1691,7 +1646,7 @@ impl OwnerRuntime {
         self.observe_workspace_regions(change.regions);
         self.publish_snapshot(change, true);
         if self.session.state().document_file.close_ready || self.window_close_queued {
-            self.service_document_close(rx, carried_msgs);
+            self.service_document_close(inbox);
             self.drain_queued_window_close();
         }
         change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0
@@ -1699,8 +1654,7 @@ impl OwnerRuntime {
 
     fn retire_for_switch(
         &mut self,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Option<CanvasTransition> {
         let transition = self
             .session
@@ -1719,10 +1673,10 @@ impl OwnerRuntime {
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !retirement.is_complete() {
-            while let Ok(msg) = rx.try_recv() {
+            while let Some(msg) = inbox.try_recv() {
                 match msg {
                     OwnerMsg::LocalWork(work) => work(),
-                    other => carried_msgs.push_back(other),
+                    other => inbox.carry(other),
                 }
             }
             if std::time::Instant::now() >= deadline {
@@ -1811,12 +1765,11 @@ impl OwnerRuntime {
         project: layer_core::Document,
         location: Option<DocumentLocation>,
         startup_drawing: bool,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<[u32; 2], String> {
         let canvas_size = project.composition().size;
         let color = project.composition().color;
-        let transition = self.retire_for_switch(rx, carried_msgs);
+        let transition = self.retire_for_switch(inbox);
         let renderer = self.spawn_worker_for_color(color, transition)?;
 
         let mut session = UiSession::from_project_localized(
@@ -1886,8 +1839,7 @@ impl OwnerRuntime {
     fn select_drawing_tab(
         &mut self,
         target_id: &str,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         let Some(target_idx) = self.tabs.iter().position(|tab| tab.id == target_id) else {
             return Ok(());
@@ -1899,7 +1851,7 @@ impl OwnerRuntime {
             return Ok(());
         };
         let color = incoming.engine().document().composition().color;
-        let transition = self.retire_for_switch(rx, carried_msgs);
+        let transition = self.retire_for_switch(inbox);
         let renderer = match self.spawn_worker_for_color(color, transition) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -1933,8 +1885,7 @@ impl OwnerRuntime {
 
     fn close_active_tab(
         &mut self,
-        rx: &mpsc::Receiver<OwnerMsg>,
-        carried_msgs: &mut VecDeque<OwnerMsg>,
+        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         if self.tabs.len() <= 1 {
             return Ok(());
@@ -1949,7 +1900,7 @@ impl OwnerRuntime {
             return Err("Next drawing tab is unavailable".into());
         };
         let color = incoming.engine().document().composition().color;
-        let transition = self.retire_for_switch(rx, carried_msgs);
+        let transition = self.retire_for_switch(inbox);
         let renderer = match self.spawn_worker_for_color(color, transition) {
             Ok(renderer) => renderer,
             Err(err) => {
@@ -2339,86 +2290,20 @@ impl OwnerRuntime {
     }
 }
 
-struct MessageBatch {
-    pen: Vec<OwnerMsg>,
-    touch: Vec<OwnerMsg>,
-    other: Vec<OwnerMsg>,
-}
-
+#[derive(Default)]
 struct TickFlags {
     immediate_expedite: bool,
     idle_pen_down: bool,
 }
 
-struct RenderDecision {
-    now_ns: u64,
-    period_ns: u64,
-    demand: FrameDemand,
-    pace_ctx: PaceContext,
-    should_render: bool,
-}
-
 struct OwnerLoopState {
     rt: OwnerRuntime,
-    rx: mpsc::Receiver<OwnerMsg>,
-    waker: Arc<dyn LoopWaker>,
     pace: FramePaceState,
     last_workspace_tick: Instant,
-    carried_msgs: VecDeque<OwnerMsg>,
+    tick: TickFlags,
 }
 
 impl OwnerLoopState {
-    fn drain_and_coalesce_messages(&mut self) -> Option<MessageBatch> {
-        let mut pen = Vec::new();
-        let mut touch = Vec::new();
-        let mut other = Vec::new();
-        let mut shutdown = false;
-        let mut enqueue = |msg: OwnerMsg| match msg {
-            OwnerMsg::Pen { .. } => pen.push(msg),
-            OwnerMsg::Touch { .. } => touch.push(msg),
-            OwnerMsg::Shutdown => shutdown = true,
-            msg => other.push(msg),
-        };
-        while let Some(msg) = self.carried_msgs.pop_front() {
-            enqueue(msg);
-        }
-        while let Ok(msg) = self.rx.try_recv() {
-            enqueue(msg);
-        }
-        if shutdown {
-            return None;
-        }
-        Some(MessageBatch {
-            pen,
-            touch,
-            other: coalesce_owner_batch(other),
-        })
-    }
-
-    fn handle_messages(&mut self, batch: MessageBatch) -> TickFlags {
-        let mut immediate_expedite = false;
-        let was_active_stroke = self.rt.session.engine().has_active_stroke();
-        let mut pen_down_arrived = false;
-        for msg in batch.pen {
-            self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite);
-        }
-        for msg in batch.touch {
-            if let OwnerMsg::Touch { id, phase, position_physical, time_ns } = msg {
-                if phase == ContactPhase::Down {
-                    self.rt.focus_canvas_if_needed();
-                }
-                self.rt.handle_touch(id, phase, position_physical, time_ns);
-            }
-        }
-        for msg in batch.other {
-            self.handle_other_msg(msg, &mut immediate_expedite);
-        }
-        TickFlags {
-            immediate_expedite,
-            idle_pen_down: pen_down_arrived && !was_active_stroke,
-        }
-    }
-
     fn handle_pen_msg(
         &mut self,
         msg: OwnerMsg,
@@ -2489,7 +2374,12 @@ impl OwnerLoopState {
         self.rt.update_cursor();
     }
 
-    fn handle_other_msg(&mut self, msg: OwnerMsg, immediate_expedite: &mut bool) {
+    fn handle_other_msg(
+        &mut self,
+        msg: OwnerMsg,
+        inbox: &mut Inbox<OwnerMsg>,
+        immediate_expedite: &mut bool,
+    ) {
         match msg {
             OwnerMsg::PointerHover(event) => {
                 self.rt.session.cursor_input(event);
@@ -2609,7 +2499,7 @@ impl OwnerLoopState {
                             self.rt.tick_workspaces();
                         }
                         self.rt.publish_snapshot(change, true);
-                        self.rt.service_document_close(&self.rx, &mut self.carried_msgs);
+                        self.rt.service_document_close(inbox);
                         self.rt.drain_queued_window_close();
                         Ok(())
                     }
@@ -2621,7 +2511,7 @@ impl OwnerLoopState {
                 let _ = reply.send(res);
             }
             OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                self.rt.handle_dispatch_async(action, seq, accepted_ns, &self.rx, &mut self.carried_msgs);
+                self.rt.handle_dispatch_async(action, seq, accepted_ns, inbox);
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -2646,7 +2536,7 @@ impl OwnerLoopState {
                 self.last_workspace_tick = Instant::now();
             }
             OwnerMsg::OpenPath(path, reply) => {
-                let res = self.rt.open_path(&path, &self.rx, &mut self.carried_msgs);
+                let res = self.rt.open_path(&path, inbox);
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
@@ -2657,7 +2547,7 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::RespondDocumentClose { id, decision, reply } => {
-                let res = self.rt.respond_document_close(id, decision, &self.rx, &mut self.carried_msgs);
+                let res = self.rt.respond_document_close(id, decision, inbox);
                 if let Some(reply) = reply {
                     let _ = reply.send(res);
                 }
@@ -2668,12 +2558,12 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::Key { key, input_ns: _ } => {
-                if self.rt.handle_key(&key, &self.rx, &mut self.carried_msgs) {
+                if self.rt.handle_key(&key, inbox) {
                     *immediate_expedite = true;
                 }
             }
             OwnerMsg::SelectDrawingTab(tab_id) => {
-                if let Err(err) = self.rt.select_drawing_tab(&tab_id, &self.rx, &mut self.carried_msgs) {
+                if let Err(err) = self.rt.select_drawing_tab(&tab_id, inbox) {
                     eprintln!("capy-owner select tab error: {err}");
                 } else {
                     *immediate_expedite = true;
@@ -2687,7 +2577,7 @@ impl OwnerLoopState {
             }
             #[cfg(any(test, feature = "test-support"))]
             OwnerMsg::OpenProject(project, reply) => {
-                let res = self.rt.adopt_project(*project, None, false, &self.rx, &mut self.carried_msgs);
+                let res = self.rt.adopt_project(*project, None, false, inbox);
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
@@ -2695,7 +2585,68 @@ impl OwnerLoopState {
         }
     }
 
-    fn sync_post_message_state(&mut self, immediate_expedite: &mut bool) {
+    fn drain_post_render_batch(&mut self, inbox: &mut Inbox<OwnerMsg>) {
+        let mut post_batch = Vec::new();
+        while let Some(msg) = inbox.try_recv() {
+            match msg {
+                OwnerMsg::DispatchAsync { .. }
+                | OwnerMsg::DispatchProofAsync { .. }
+                | OwnerMsg::Query(_)
+                | OwnerMsg::LocalWork(_) => post_batch.push(msg),
+                other => inbox.carry(other),
+            }
+        }
+        for msg in coalesce(post_batch) {
+            match msg {
+                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns, inbox);
+                }
+                OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
+                    self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
+                }
+                OwnerMsg::Query(reply) => self.rt.reply_query(reply),
+                OwnerMsg::LocalWork(work) => work(),
+                _ => {}
+            }
+        }
+        self.rt.flush_batch_snapshot();
+        if inbox.has_carried() {
+            inbox.wake();
+        }
+    }
+}
+
+impl ModelApp for OwnerLoopState {
+    type Msg = OwnerMsg;
+
+    fn handle(&mut self, batch: Batch<OwnerMsg>, inbox: &mut Inbox<OwnerMsg>) -> ControlFlow<()> {
+        let mut immediate_expedite = false;
+        let was_active_stroke = self.rt.session.engine().has_active_stroke();
+        let mut pen_down_arrived = false;
+        let (pen, touch): (Vec<_>, Vec<_>) =
+            batch.input.into_iter().partition(|msg| matches!(msg, OwnerMsg::Pen { .. }));
+        for msg in pen {
+            self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite);
+        }
+        for msg in touch {
+            if let OwnerMsg::Touch { id, phase, position_physical, time_ns } = msg {
+                if phase == ContactPhase::Down {
+                    self.rt.focus_canvas_if_needed();
+                }
+                self.rt.handle_touch(id, phase, position_physical, time_ns);
+            }
+        }
+        for msg in batch.queued {
+            self.handle_other_msg(msg, inbox, &mut immediate_expedite);
+        }
+        self.tick = TickFlags {
+            immediate_expedite,
+            idle_pen_down: pen_down_arrived && !was_active_stroke,
+        };
+        ControlFlow::Continue(())
+    }
+
+    fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         let _ = self.rt.session.renderer_mut().ready();
         self.rt.maybe_emit_launch_probe();
@@ -2727,7 +2678,7 @@ impl OwnerLoopState {
             renderer.chrome_hold = hold;
             let _ = renderer.start_chrome(renderer.chrome);
             self.rt.needs_present = true;
-            *immediate_expedite = true;
+            self.tick.immediate_expedite = true;
         }
         if self.rt.waiting_for_worker && self.rt.session.renderer_mut().ready().unwrap_or(false) {
             self.rt.waiting_for_worker = false;
@@ -2735,99 +2686,63 @@ impl OwnerLoopState {
         }
     }
 
-    fn decide_render(&mut self, tick: &mut TickFlags) -> RenderDecision {
-        let now_ns = self.rt.now_ns();
-        let period_ns = self.rt.session.engine().backend().clock.period().max(1_000_000);
-        let navigating = self.rt.navigation_input_ns != 0
-            && now_ns.saturating_sub(self.rt.navigation_input_ns) < period_ns * 2;
+    fn now_ns(&self) -> u64 {
+        self.rt.now_ns()
+    }
+
+    fn period_ns(&self) -> u64 {
+        self.rt.session.engine().backend().clock.period().max(1_000_000)
+    }
+
+    fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand {
+        let navigating = self.rt.navigating(now_ns, period_ns);
         if navigating != self.rt.last_camera_moving {
             self.rt.last_camera_moving = navigating;
             let _ = self.rt.ui_tx.send(UiMsg::ContentMoving(navigating));
         }
-        let has_fresh_input = self.rt.needs_present
-            || self.rt.session.engine().has_pending_input()
-            || self.rt.session.input_ui_pending();
-        let demand = owner_frame_demand(
-            self.rt.waiting_for_worker, navigating, has_fresh_input, self.rt.frame_demand(),
-        );
-        let pace_ctx = self.rt.pace_context(now_ns, period_ns, navigating);
+        self.rt.loop_demand(navigating)
+    }
+
+    fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<OwnerMsg>) {
+        let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
         let should_render = self.pace.should_render(
             &self.rt.session.engine().backend().clock,
             demand,
             pace_ctx,
-            tick.idle_pen_down,
-            &mut tick.immediate_expedite,
+            self.tick.idle_pen_down,
+            &mut self.tick.immediate_expedite,
         );
-        RenderDecision { now_ns, period_ns, demand, pace_ctx, should_render }
-    }
-
-    fn drain_post_render_batch(&mut self) {
-        let mut post_batch = Vec::new();
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                OwnerMsg::DispatchAsync { .. }
-                | OwnerMsg::DispatchProofAsync { .. }
-                | OwnerMsg::Query(_)
-                | OwnerMsg::LocalWork(_) => post_batch.push(msg),
-                other => self.carried_msgs.push_back(other),
-            }
-        }
-        for msg in coalesce_owner_batch(post_batch) {
-            match msg {
-                OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                    self.rt.handle_dispatch_async(action, seq, accepted_ns, &self.rx, &mut self.carried_msgs);
-                }
-                OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
-                    self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
-                }
-                OwnerMsg::Query(reply) => self.rt.reply_query(reply),
-                OwnerMsg::LocalWork(work) => work(),
-                _ => {}
-            }
-        }
-        self.rt.flush_batch_snapshot();
-        if !self.carried_msgs.is_empty() {
-            self.waker.wake();
-        }
-    }
-
-    fn render_and_arm_pace(&mut self, decision: &RenderDecision, immediate_expedite: bool) {
+        let immediate_expedite = self.tick.immediate_expedite;
         let valid_viewport = self.rt.logical_size[0] > 1 && self.rt.logical_size[1] > 1;
-        if decision.should_render && valid_viewport {
+        if should_render && valid_viewport {
             let paced = !immediate_expedite
                 && self.pace.timer_is_frame_pace
                 && self.pace.next_deadline_ns != 0;
-            if let Err(err) = self.rt.render_frame(decision.now_ns, paced) {
+            if let Err(err) = self.rt.render_frame(now_ns, paced) {
                 eprintln!("capy-owner render_frame error: {err}");
             }
             self.rt.maybe_emit_launch_probe();
             self.rt.maybe_complete_document_frame();
-            self.drain_post_render_batch();
+            self.drain_post_render_batch(inbox);
             let after = self.rt.now_ns();
-            let post_period = self.rt.session.engine().backend().clock.period().max(1_000_000);
-            let post_navigating = self.rt.navigation_input_ns != 0
-                && after.saturating_sub(self.rt.navigation_input_ns) < post_period * 2;
+            let post_period = self.period_ns();
+            let post_navigating = self.rt.navigating(after, post_period);
             if !post_navigating {
                 self.rt.navigation_input_ns = 0;
             }
-            let post_fresh_input = self.rt.needs_present
-                || self.rt.session.engine().has_pending_input()
-                || self.rt.session.input_ui_pending();
-            let post_demand = owner_frame_demand(
-                self.rt.waiting_for_worker, post_navigating, post_fresh_input, self.rt.frame_demand(),
-            );
+            let post_demand = self.rt.loop_demand(post_navigating);
             let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
             if self.pace.arm_after_render(
                 &self.rt.session.engine().backend().clock,
                 post_demand,
                 post_ctx,
-                decision.now_ns,
+                now_ns,
                 immediate_expedite,
             ) {
                 if !self.rt.session.renderer_mut().ready().unwrap_or(false) {
                     self.rt.waiting_for_worker = true;
                 } else {
-                    self.waker.wake();
+                    inbox.wake();
                 }
             }
         } else if !valid_viewport {
@@ -2835,13 +2750,13 @@ impl OwnerLoopState {
         } else {
             self.pace.arm_without_render(
                 &self.rt.session.engine().backend().clock,
-                decision.demand,
-                decision.pace_ctx,
+                demand,
+                pace_ctx,
             );
         }
     }
 
-    fn wait_for_next(&mut self, period_ns: u64) {
+    fn next_wake(&mut self, period_ns: u64) -> NextWake {
         if self.rt.workspaces.is_some()
             && self.last_workspace_tick.elapsed() >= Duration::from_millis(250)
         {
@@ -2855,7 +2770,7 @@ impl OwnerLoopState {
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);
         self.rt.flush_deferred_ui_snapshot();
-        let wait_deadline = compute_owner_wait_deadline(&OwnerWaitInput {
+        compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
             timer_armed: self.pace.timer_armed,
@@ -2874,18 +2789,17 @@ impl OwnerLoopState {
             awaiting_launch_probe: self.rt.configured_geometry
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
-        });
-        self.waker.wait_until(wait_deadline);
+        })
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self, inbox: &mut Inbox<OwnerMsg>) {
         if let Some(ws) = self.rt.workspaces.as_mut() {
             ws.stop();
         }
         let retirement = self.rt.session.renderer_mut().stop();
         let deadline = Instant::now() + Duration::from_secs(10);
         while !retirement.is_complete() {
-            while let Ok(msg) = self.rx.try_recv() {
+            while let Some(msg) = inbox.try_recv() {
                 if let OwnerMsg::LocalWork(work) = msg {
                     work();
                 }
@@ -2910,24 +2824,15 @@ fn run_owner(
     ui_tx: mpsc::Sender<UiMsg>,
     comp_tx: CompSender,
 ) -> Result<(), String> {
-    let waker = init.waker.clone();
+    let inbox = Inbox::new(rx, init.waker.clone());
     let rt = OwnerRuntime::start(init, shared, owner_tx, wake, ui_tx, comp_tx)?;
     let mut state = OwnerLoopState {
         rt,
-        rx,
-        waker,
         pace: FramePaceState::default(),
         last_workspace_tick: Instant::now(),
-        carried_msgs: VecDeque::new(),
+        tick: TickFlags::default(),
     };
-    while let Some(batch) = state.drain_and_coalesce_messages() {
-        let mut tick = state.handle_messages(batch);
-        state.sync_post_message_state(&mut tick.immediate_expedite);
-        let decision = state.decide_render(&mut tick);
-        state.render_and_arm_pace(&decision, tick.immediate_expedite);
-        state.wait_for_next(decision.period_ns);
-    }
-    state.shutdown();
+    model::run(&mut state, inbox);
     Ok(())
 }
 
@@ -2973,32 +2878,23 @@ struct OwnerWaitInput {
     awaiting_launch_probe: bool,
 }
 
-fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> Option<u64> {
+fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> NextWake {
     let period = input.period_ns.max(1_000_000);
-    let mut deadline = if input.timer_armed && input.next_deadline_ns > input.now_ns {
-        Some(input.next_deadline_ns)
+    let mut next = NextWake::after(input.now_ns);
+    if input.timer_armed && input.next_deadline_ns > input.now_ns {
+        next.at(input.next_deadline_ns);
     } else if input.has_workspaces {
-        Some(input.now_ns.saturating_add(250_000_000))
-    } else {
-        None
-    };
-    let mut take_min = |candidate: u64| {
-        if candidate > input.now_ns {
-            deadline = Some(match deadline {
-                Some(existing) => existing.min(candidate),
-                None => candidate,
-            });
-        }
-    };
+        next.at(input.now_ns.saturating_add(250_000_000));
+    }
     if input.awaiting_launch_probe {
-        take_min(input.now_ns.saturating_add(period));
+        next.at(input.now_ns.saturating_add(period));
     }
     if input.deferred_ui_snapshot && !input.active_stroke {
         if input.last_ui_notify_slot > input.now_ns && input.current_slot == input.last_ui_notify_slot
         {
-            take_min(input.last_ui_notify_slot);
+            next.at(input.last_ui_notify_slot);
         } else {
-            take_min(input.now_ns.saturating_add(period));
+            next.at(input.now_ns.saturating_add(period));
         }
     }
     if input.has_deferred_thumbnails
@@ -3011,17 +2907,17 @@ fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> Option<u64> {
             .last_continuous_edit_ns
             .saturating_add(period * 2 + 500_000);
         if input.last_continuous_edit_ns != 0 && edit_settle > input.now_ns {
-            take_min(edit_settle);
+            next.at(edit_settle);
         } else {
             let thumb_due = input.last_thumbnail_submit_ns.saturating_add(period);
             if input.last_thumbnail_submit_ns != 0 && thumb_due > input.now_ns {
-                take_min(thumb_due);
+                next.at(thumb_due);
             } else {
-                take_min(input.now_ns.saturating_add(period));
+                next.at(input.now_ns.saturating_add(period));
             }
         }
     }
-    deadline
+    next
 }
 
 pub fn logical_work_area(camera_work_area: [f32; 4], scale: f64) -> [f64; 4] {
@@ -3036,30 +2932,42 @@ pub fn logical_work_area(camera_work_area: [f32; 4], scale: f64) -> [f64; 4] {
 
 fn post_frame_needs_present(
     changed: &UiChange,
-    session_demand: FrameDemand,
+    session_demand: layer_render::FrameDemand,
     launch_wake: bool,
 ) -> bool {
     launch_wake
         || (changed.needs_present()
-            && !matches!(session_demand, FrameDemand::Animate | FrameDemand::Work))
+            && !matches!(
+                session_demand,
+                layer_render::FrameDemand::Animate | layer_render::FrameDemand::Work
+            ))
+}
+
+fn model_demand(demand: layer_render::FrameDemand) -> Demand {
+    match demand {
+        layer_render::FrameDemand::Animate => Demand::Animate,
+        layer_render::FrameDemand::Work => Demand::Work,
+        layer_render::FrameDemand::WaitUntil(deadline) => Demand::WaitUntil(deadline),
+        layer_render::FrameDemand::Wait => Demand::Wait,
+    }
 }
 
 fn owner_frame_demand(
     waiting_for_worker: bool,
     navigating: bool,
     has_fresh_input: bool,
-    base: FrameDemand,
-) -> FrameDemand {
+    base: Demand,
+) -> Demand {
     if waiting_for_worker {
-        FrameDemand::Wait
+        Demand::Wait
     } else if navigating {
         if has_fresh_input {
-            FrameDemand::Work
+            Demand::Work
         } else {
-            FrameDemand::Animate
+            Demand::Animate
         }
-    } else if base == FrameDemand::Work && !has_fresh_input {
-        FrameDemand::Animate
+    } else if base == Demand::Work && !has_fresh_input {
+        Demand::Animate
     } else {
         base
     }
@@ -3099,18 +3007,18 @@ impl FramePaceState {
     fn should_render(
         &mut self,
         clock: &FrameClock,
-        demand: FrameDemand,
+        demand: Demand,
         ctx: PaceContext,
         idle_pen_down: bool,
         immediate_expedite: &mut bool,
     ) -> bool {
-        if matches!(demand, FrameDemand::Animate | FrameDemand::Work) && !self.timer_is_frame_pace {
+        if matches!(demand, Demand::Animate | Demand::Work) && !self.timer_is_frame_pace {
             self.next_deadline_ns = 0;
             self.timer_armed = false;
         }
         match demand {
-            FrameDemand::Animate | FrameDemand::Work => {
-                if *immediate_expedite || (clock.immediate() && demand == FrameDemand::Work) {
+            Demand::Animate | Demand::Work => {
+                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) {
                     return true;
                 }
                 if self.next_deadline_ns == 0 {
@@ -3138,25 +3046,25 @@ impl FramePaceState {
                     ctx.now_ns >= self.next_deadline_ns
                 }
             }
-            FrameDemand::WaitUntil(deadline) => Instant::now() >= deadline,
-            FrameDemand::Wait => false,
+            Demand::WaitUntil(deadline) => Instant::now() >= deadline,
+            Demand::Wait => false,
         }
     }
 
     fn arm_after_render(
         &mut self,
         clock: &FrameClock,
-        demand: FrameDemand,
+        demand: Demand,
         ctx: PaceContext,
         render_now_ns: u64,
         immediate_expedite: bool,
     ) -> bool {
         match demand {
-            FrameDemand::Work if clock.immediate() => {
+            Demand::Work if clock.immediate() => {
                 self.clear();
                 true
             }
-            FrameDemand::Animate | FrameDemand::Work => {
+            Demand::Animate | Demand::Work => {
                 let stroke = !ctx.navigating && ctx.stroke_pacing;
                 let next_grid = if self.next_deadline_ns == 0 || !self.timer_is_frame_pace || immediate_expedite {
                     0
@@ -3187,20 +3095,20 @@ impl FramePaceState {
                 self.timer_is_frame_pace = true;
                 false
             }
-            FrameDemand::WaitUntil(deadline) => {
+            Demand::WaitUntil(deadline) => {
                 self.arm_wait_until(deadline, ctx.now_ns);
                 false
             }
-            FrameDemand::Wait => {
+            Demand::Wait => {
                 self.clear();
                 false
             }
         }
     }
 
-    fn arm_without_render(&mut self, clock: &FrameClock, demand: FrameDemand, ctx: PaceContext) {
+    fn arm_without_render(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext) {
         match demand {
-            FrameDemand::Animate | FrameDemand::Work => {
+            Demand::Animate | Demand::Work => {
                 if !self.timer_armed || !self.timer_is_frame_pace || self.next_deadline_ns <= ctx.now_ns {
                     let not_before = if clock.immediate() { ctx.now_ns.saturating_add(ctx.period_ns) } else { 0 };
                     let plan = plan_canvas_deadline(
@@ -3213,8 +3121,8 @@ impl FramePaceState {
                     self.timer_is_frame_pace = true;
                 }
             }
-            FrameDemand::WaitUntil(deadline) => self.arm_wait_until(deadline, ctx.now_ns),
-            FrameDemand::Wait => self.clear(),
+            Demand::WaitUntil(deadline) => self.arm_wait_until(deadline, ctx.now_ns),
+            Demand::Wait => self.clear(),
         }
     }
 }
@@ -3428,7 +3336,7 @@ mod tests {
                 accepted_ns: 500,
             },
         ];
-        let out = coalesce_owner_batch(batch);
+        let out = coalesce(batch);
         assert_eq!(out.len(), 4);
         assert!(matches!(
             out[0],
@@ -3678,7 +3586,7 @@ mod tests {
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: false,
         });
-        assert_eq!(held_past, None);
+        assert_eq!(held_past.deadline_ns(), None);
 
         let blocked_viewport = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: t0 + period * 2,
@@ -3698,7 +3606,7 @@ mod tests {
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: false,
         });
-        assert_eq!(blocked_viewport, None);
+        assert_eq!(blocked_viewport.deadline_ns(), None);
 
         let mut now = t0;
         let mut deferred = 3usize;
@@ -3739,7 +3647,7 @@ mod tests {
                 last_thumbnail_submit_ns: last_submit,
                 awaiting_launch_probe: false,
             });
-            if let Some(d) = deadline {
+            if let Some(d) = deadline.deadline_ns() {
                 assert!(d > now, "deadline {d} must be strictly after {now}");
                 now = d;
             } else if pending {
@@ -3770,7 +3678,7 @@ mod tests {
             last_thumbnail_submit_ns: last_submit,
             awaiting_launch_probe: false,
         });
-        assert_eq!(idle, None);
+        assert_eq!(idle.deadline_ns(), None);
     }
 
     #[test]
@@ -3845,7 +3753,7 @@ mod tests {
             seq: 6,
             accepted_ns: 60,
         };
-        let out = coalesce_owner_batch(vec![step1, step2, curve1, curve2, abs1, abs2]);
+        let out = coalesce(vec![step1, step2, curve1, curve2, abs1, abs2]);
         assert_eq!(out.len(), 5);
     }
 
@@ -3891,7 +3799,7 @@ mod tests {
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: true,
         });
-        assert_eq!(waiting, Some(now + period));
+        assert_eq!(waiting.deadline_ns(), Some(now + period));
     }
 
     #[test]
@@ -4098,11 +4006,11 @@ mod tests {
 
     #[test]
     fn immediate_presentation_renders_work_immediately_and_paces_idle_animation() {
-        assert_eq!(owner_frame_demand(true, true, true, FrameDemand::Work), FrameDemand::Wait);
-        assert_eq!(owner_frame_demand(false, true, true, FrameDemand::Wait), FrameDemand::Work);
-        assert_eq!(owner_frame_demand(false, true, false, FrameDemand::Wait), FrameDemand::Animate);
-        assert_eq!(owner_frame_demand(false, false, false, FrameDemand::Work), FrameDemand::Animate);
-        assert_eq!(owner_frame_demand(false, false, true, FrameDemand::Work), FrameDemand::Work);
+        assert_eq!(owner_frame_demand(true, true, true, Demand::Work), Demand::Wait);
+        assert_eq!(owner_frame_demand(false, true, true, Demand::Wait), Demand::Work);
+        assert_eq!(owner_frame_demand(false, true, false, Demand::Wait), Demand::Animate);
+        assert_eq!(owner_frame_demand(false, false, false, Demand::Work), Demand::Animate);
+        assert_eq!(owner_frame_demand(false, false, true, Demand::Work), Demand::Work);
 
         let (period, phase) = (8_000_000, 10_000_000_000);
         let ctx = |now_ns, stroke_pacing| PaceContext {
@@ -4116,22 +4024,22 @@ mod tests {
         let after = now + 500_000;
         let mut pace = FramePaceState::default();
         let mut expedite = false;
-        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(now, true), false, &mut expedite));
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite));
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead), (now, None));
-        assert!(!pace.arm_after_render(&clock, FrameDemand::Animate, ctx(after, true), now, false));
+        assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(after, true), now, false));
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (after + period, None, true));
-        assert!(!pace.should_render(&clock, FrameDemand::Animate, ctx(after + period / 2, true), false, &mut expedite));
-        assert!(pace.should_render(&clock, FrameDemand::Work, ctx(after + period / 2, false), false, &mut expedite));
-        assert!(pace.arm_after_render(&clock, FrameDemand::Work, ctx(after + period / 2 + 200_000, false), after + period / 2, false));
+        assert!(!pace.should_render(&clock, Demand::Animate, ctx(after + period / 2, true), false, &mut expedite));
+        assert!(pace.should_render(&clock, Demand::Work, ctx(after + period / 2, false), false, &mut expedite));
+        assert!(pace.arm_after_render(&clock, Demand::Work, ctx(after + period / 2 + 200_000, false), after + period / 2, false));
         assert_eq!((pace.next_deadline_ns, pace.timer_armed), (0, false));
 
         pace.next_deadline_ns = after + period;
         pace.timer_armed = true;
         pace.timer_is_frame_pace = true;
-        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(after + period, false), false, &mut expedite));
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(after + period, false), false, &mut expedite));
         let mut forced = true;
-        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(after + 100_000, false), false, &mut forced));
-        assert!(!pace.should_render(&clock, FrameDemand::Wait, ctx(after + 100_000, false), false, &mut forced));
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(after + 100_000, false), false, &mut forced));
+        assert!(!pace.should_render(&clock, Demand::Wait, ctx(after + 100_000, false), false, &mut forced));
     }
 
     #[test]
@@ -4146,12 +4054,12 @@ mod tests {
         let mut pace = FramePaceState::default();
         let mut expedite = false;
         let expected = phase + period - period * 3 / 4;
-        assert!(!pace.should_render(&clock, FrameDemand::Work, ctx(phase + 500_000), false, &mut expedite));
+        assert!(!pace.should_render(&clock, Demand::Work, ctx(phase + 500_000), false, &mut expedite));
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected, Some(period * 3 / 4), true));
-        assert!(pace.should_render(&clock, FrameDemand::Work, ctx(expected), false, &mut expedite));
-        assert!(!pace.arm_after_render(&clock, FrameDemand::Work, ctx(expected + 300_000), expected, false));
+        assert!(pace.should_render(&clock, Demand::Work, ctx(expected), false, &mut expedite));
+        assert!(!pace.arm_after_render(&clock, Demand::Work, ctx(expected + 300_000), expected, false));
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected + period, Some(period * 3 / 4), true));
-        assert!(pace.should_render(&clock, FrameDemand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
         assert!(expedite);
     }
 
@@ -4237,6 +4145,8 @@ mod tests {
 
     #[test]
     fn post_frame_needs_present_preserves_wakes_and_launch_invalidation_without_spinning_animations() {
+        use layer_render::FrameDemand;
+
         let idle = UiChange::default();
         let canvas_wake = UiChange {
             canvas_wake: true,
@@ -4274,15 +4184,15 @@ mod tests {
         };
 
         let follow_up = post_frame_needs_present(&canvas_wake, FrameDemand::Wait, false);
-        let follow_up_base = if follow_up { FrameDemand::Work } else { FrameDemand::Wait };
+        let follow_up_base = if follow_up { Demand::Work } else { Demand::Wait };
         let follow_up_demand = owner_frame_demand(false, false, follow_up, follow_up_base);
         let mut pace = FramePaceState::default();
-        assert_eq!(follow_up_demand, FrameDemand::Work);
+        assert_eq!(follow_up_demand, Demand::Work);
         assert!(pace.arm_after_render(&clock, follow_up_demand, ctx, now, false));
 
         let anim_wake = post_frame_needs_present(&canvas_wake, FrameDemand::Animate, false);
-        let anim_demand = owner_frame_demand(false, false, anim_wake, FrameDemand::Animate);
-        assert_eq!(anim_demand, FrameDemand::Animate);
+        let anim_demand = owner_frame_demand(false, false, anim_wake, Demand::Animate);
+        assert_eq!(anim_demand, Demand::Animate);
         assert!(!pace.arm_after_render(&clock, anim_demand, ctx, now, false));
         assert!(pace.timer_armed);
         assert_eq!(pace.next_deadline_ns, ctx.now_ns + period);

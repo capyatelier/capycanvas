@@ -1,6 +1,7 @@
 pub mod app;
 pub mod bucket;
 pub mod compositor;
+pub mod model;
 pub mod pacing;
 pub mod platform;
 pub mod router;

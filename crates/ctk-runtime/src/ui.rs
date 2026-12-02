@@ -1,3 +1,4 @@
+use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
 use crate::state::{
     ActionSink, CompMsg, CompSender, DirectContact, DirectGestureState, PopupOpenSpec, PopupSlot,
@@ -11,6 +12,7 @@ use ctk::{
 use ctk_render::UiRenderer;
 use ctk_scene::{Rect, SceneTransaction, Size, TransformId};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -345,132 +347,83 @@ fn sync_accessibility_if_active(
     }
 }
 
-pub fn coalesce_ui_batch<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static>(
-    batch: Vec<UiMsg<S, A, Q>>,
-) -> Vec<UiMsg<S, A, Q>> {
-    if batch.len() <= 1 {
-        return batch;
+#[derive(PartialEq, Eq, Hash)]
+pub enum UiCoalesceKey {
+    Snapshot,
+    Viewport,
+    PointerMove(MouseButton),
+    PointerHover,
+    PopupMotion(PopupSlot),
+    TouchMove(u64),
+    Scroll,
+    ScrollSync(ScrollKey),
+    ChromePresented,
+}
+
+impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, A, Q> {
+    type Key = UiCoalesceKey;
+
+    fn route(&self) -> Route {
+        Route::Queued
     }
-    let mut out: Vec<UiMsg<S, A, Q>> = Vec::with_capacity(batch.len());
-    for msg in batch {
-        match (out.last_mut(), msg) {
-            (Some(UiMsg::Snapshot(prev)), UiMsg::Snapshot(next)) => {
-                *prev = next;
+
+    fn coalesce(&self) -> Coalesce<UiCoalesceKey> {
+        Coalesce::MergeAdjacent(match self {
+            UiMsg::Snapshot(_) => UiCoalesceKey::Snapshot,
+            UiMsg::Viewport { .. } => UiCoalesceKey::Viewport,
+            UiMsg::Pointer { phase: PointerPhase::Move, button, .. } => {
+                UiCoalesceKey::PointerMove(*button)
             }
+            UiMsg::PointerHover { .. } => UiCoalesceKey::PointerHover,
+            UiMsg::PopupPointerMotion { slot, .. } => UiCoalesceKey::PopupMotion(*slot),
+            UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
+            UiMsg::Scroll { .. } => UiCoalesceKey::Scroll,
+            UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
+            UiMsg::ChromePresented(_) => UiCoalesceKey::ChromePresented,
+            _ => return Coalesce::Barrier,
+        })
+    }
+
+    fn merge(&mut self, later: Self) {
+        match (self, later) {
             (
-                Some(UiMsg::Viewport {
-                    logical_size: prev_sz,
-                    scale: prev_sc,
-                }),
-                UiMsg::Viewport {
-                    logical_size,
-                    scale,
-                },
+                UiMsg::Pointer { position_logical, input_ns, input_seq, .. },
+                UiMsg::Pointer { position_logical: pos, input_ns: ns, input_seq: seq, .. },
+            )
+            | (
+                UiMsg::Touch { position_logical, input_ns, input_seq, .. },
+                UiMsg::Touch { position_logical: pos, input_ns: ns, input_seq: seq, .. },
             ) => {
-                *prev_sz = logical_size;
-                *prev_sc = scale;
+                *position_logical = pos;
+                *input_ns = (*input_ns).max(ns);
+                *input_seq = (*input_seq).max(seq);
             }
             (
-                Some(UiMsg::Pointer {
-                    phase: PointerPhase::Move,
-                    button: prev_btn,
-                    position_logical: prev_pos,
-                    input_ns: prev_ns,
-                    input_seq: prev_seq,
-                }),
-                UiMsg::Pointer {
-                    phase: PointerPhase::Move,
-                    button,
-                    position_logical,
-                    input_ns,
-                    input_seq,
-                },
-            ) if *prev_btn == button => {
-                *prev_pos = position_logical;
-                *prev_ns = (*prev_ns).max(input_ns);
-                *prev_seq = (*prev_seq).max(input_seq);
-            }
-            (
-                Some(UiMsg::PointerHover {
-                    position_logical: prev_pos,
-                    input_ns: prev_ns,
-                }),
-                UiMsg::PointerHover {
-                    position_logical,
-                    input_ns,
-                },
-            ) => {
-                *prev_pos = position_logical;
-                *prev_ns = (*prev_ns).max(input_ns);
-            }
-            (
-                Some(UiMsg::PopupPointerMotion {
-                    slot: prev_slot,
-                    position_logical: prev_pos,
-                }),
-                UiMsg::PopupPointerMotion {
-                    slot,
-                    position_logical,
-                },
-            ) if *prev_slot == slot => {
-                *prev_pos = position_logical;
-            }
-            (
-                Some(UiMsg::Touch {
-                    id: prev_id,
-                    phase: PointerPhase::Move,
-                    position_logical: prev_pos,
-                    input_ns: prev_ns,
-                    input_seq: prev_seq,
-                }),
-                UiMsg::Touch {
-                    id,
-                    phase: PointerPhase::Move,
-                    position_logical,
-                    input_ns,
-                    input_seq,
-                },
-            ) if *prev_id == id => {
-                *prev_pos = position_logical;
-                *prev_ns = (*prev_ns).max(input_ns);
-                *prev_seq = (*prev_seq).max(input_seq);
-            }
-            (
-                Some(UiMsg::Scroll {
-                    position_logical: prev_pos,
-                    delta_logical: prev_delta,
-                    input_ns: prev_ns,
-                    input_seq: prev_seq,
-                }),
+                UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq },
                 UiMsg::Scroll {
-                    position_logical,
-                    delta_logical,
-                    input_ns,
-                    input_seq,
+                    position_logical: pos,
+                    delta_logical: delta,
+                    input_ns: ns,
+                    input_seq: seq,
                 },
             ) => {
-                *prev_pos = position_logical;
-                prev_delta[0] += delta_logical[0];
-                prev_delta[1] += delta_logical[1];
-                *prev_ns = (*prev_ns).max(input_ns);
-                *prev_seq = (*prev_seq).max(input_seq);
+                *position_logical = pos;
+                delta_logical[0] += delta[0];
+                delta_logical[1] += delta[1];
+                *input_ns = (*input_ns).max(ns);
+                *input_seq = (*input_seq).max(seq);
             }
             (
-                Some(UiMsg::ScrollSync {
-                    key: prev_key,
-                    offset_y: prev_off,
-                }),
-                UiMsg::ScrollSync { key, offset_y },
-            ) if *prev_key == key => {
-                *prev_off = offset_y;
+                UiMsg::PointerHover { position_logical, input_ns },
+                UiMsg::PointerHover { position_logical: pos, input_ns: ns },
+            ) => {
+                *position_logical = pos;
+                *input_ns = (*input_ns).max(ns);
             }
-            (Some(UiMsg::ChromePresented(prev_rev)), UiMsg::ChromePresented(rev)) => {
-                *prev_rev = (*prev_rev).max(rev);
-            }
-            (_, next) => out.push(next),
+            (UiMsg::ChromePresented(rev), UiMsg::ChromePresented(next)) => *rev = (*rev).max(next),
+            (slot, later) => *slot = later,
         }
     }
-    out
 }
 
 enum DispatchedMsg<S, Q> {
@@ -516,427 +469,541 @@ pub fn spawn_ui_thread<App: CtkApp>(
         .name("ctk-ui".into())
         .spawn(move || {
             let _ = app.notify(AppEvent::WindowChrome(shared.layout.load().window_chrome()));
-            let mut action_sink: Option<Arc<dyn ActionSink<App::Action>>> = None;
-            let mut shell_cmd: Option<Arc<dyn ShellHandle>> = None;
-            let mut pending_close_request = false;
-            let mut logical_size = [1100u32, 760u32];
-            let mut scale = 1.0f64;
-            let mut initialized = false;
-            let mut scene_seq = 0u64;
-            let mut active_direct_contact: Option<DirectContact> = None;
-            let mut last_direct_gesture: Option<DirectGestureState> = None;
-            let mut last_backdrops = ScaledStillBackdrops::default();
-            let mut last_overviews: Vec<NavigatorOverviewSpec> = Vec::new();
-            let mut last_full_cache = false;
-            let mut last_chrome_hold = false;
-            let mut last_menu_id: Option<u64> = None;
-            let mut last_menu_hover: Option<usize> = None;
-            let mut last_tooltip_id: Option<u64> = None;
-            let mut last_ime = ImeCursorState::default();
-            let mut a11y_tracker = AccessibilityDeltaTracker::default();
             let a11y_action_tx = ui_self_tx.clone();
-            let a11y_activate_tx = ui_self_tx;
-            let mut a11y = a11y_factory(
+            let a11y = a11y_factory(
                 app.initial_accessibility_tree(),
                 Box::new(move |req| {
                     let _ = a11y_action_tx.send(UiMsg::AccessibilityAction(req));
                 }),
                 Box::new(move || {
-                    let _ = a11y_activate_tx.send(UiMsg::AccessibilityActivated);
+                    let _ = ui_self_tx.send(UiMsg::AccessibilityActivated);
                 }),
             );
-
-            while let Ok(msg) = rx.recv() {
-                let mut dirty = AppDirty::default();
-                let mut a11y_activated = false;
-                let mut latest_input_ns = 0u64;
-                let mut shutdown = false;
-                let mut pending_queries: Vec<(String, mpsc::Sender<Option<[f32; 4]>>)> = Vec::new();
-                let mut pending_custom: Vec<App::Query> = Vec::new();
-
-                let mut process = |m: UiMsg<App::Snapshot, App::Action, App::Query>| {
-                    let now = shared.now_ns();
-                    let vp = [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32];
-                    let dispatched = match m {
-                        UiMsg::BindActionSink(sink) => {
-                            if std::mem::take(&mut pending_close_request) {
-                                sink.on_request_close();
-                            }
-                            action_sink = Some(sink);
-                            return;
-                        }
-                        UiMsg::BindShell(sender) => {
-                            shell_cmd = Some(sender);
-                            return;
-                        }
-                        UiMsg::Viewport {
-                            logical_size: sz,
-                            scale: sc,
-                        } => {
-                            if sz != logical_size || (sc - scale).abs() > 1e-4 || !initialized {
-                                logical_size = sz;
-                                scale = sc;
-                                dirty.rebuild = true;
-                                dirty.a11y = true;
-                                a11y.set_root_bounds(f64::from(sz[0]), f64::from(sz[1]));
-                            }
-                            return;
-                        }
-                        UiMsg::AccessibilityActivated => {
-                            a11y_activated = true;
-                            dirty.a11y = true;
-                            return;
-                        }
-                        UiMsg::QueryTarget(name, reply) => {
-                            pending_queries.push((name, reply));
-                            return;
-                        }
-                        UiMsg::Custom(query) => {
-                            pending_custom.push(query);
-                            return;
-                        }
-                        UiMsg::Shutdown => {
-                            shutdown = true;
-                            return;
-                        }
-                        UiMsg::Snapshot(snapshot) => DispatchedMsg::Event {
-                            event: AppEvent::Snapshot { snapshot, now_ns: now },
-                            is_snapshot: true,
-                        },
-                        UiMsg::WindowChrome(c) => DispatchedMsg::event(AppEvent::WindowChrome(c)),
-                        UiMsg::ScrollSync { key, offset_y } => {
-                            DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
-                        }
-                        UiMsg::ChromePresented(r) => {
-                            DispatchedMsg::event(AppEvent::ChromePresented(r))
-                        }
-                        UiMsg::ContentMoving(m) => DispatchedMsg::event(AppEvent::ContentMoving(m)),
-                        UiMsg::CompositorSettled => {
-                            DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
-                        }
-                        UiMsg::DrawerFrameTick => DispatchedMsg::event(AppEvent::AnimationTick),
-                        UiMsg::TextureReady { key, texture_id } => {
-                            DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
-                        }
-                        UiMsg::Pointer { phase, button, position_logical: pos, input_ns, input_seq } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::Input {
-                                input: AppInput::Pointer { phase, button, pos, viewport: vp, input_ns, now_ns: now },
-                                input_ns,
-                                input_seq,
-                                contact: Some((DirectContact::Pointer, phase)),
-                            }
-                        }
-                        UiMsg::PointerSecondary { position_logical: pos, input_ns } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::input(AppInput::PointerSecondary { pos, input_ns, now_ns: now }, input_ns)
-                        }
-                        UiMsg::PointerHover { position_logical: pos, input_ns } => {
-                            DispatchedMsg::input(AppInput::PointerHover { pos, input_ns, now_ns: now }, input_ns)
-                        }
-                        UiMsg::PopupPointerMotion { slot, position_logical: pos } => {
-                            DispatchedMsg::input(AppInput::PopupMotion { slot, pos }, 0)
-                        }
-                        UiMsg::PopupPointerClick { slot, position_logical: pos, input_ns } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::input(AppInput::PopupClick { slot, pos, now_ns: now }, input_ns)
-                        }
-                        UiMsg::PopupDismissed { slot } => {
-                            DispatchedMsg::input(AppInput::PopupDismissed { slot }, 0)
-                        }
-                        UiMsg::Key { key, input_ns } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::input(AppInput::Key { key, input_ns, now_ns: now }, input_ns)
-                        }
-                        UiMsg::Ime { ime, input_ns } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
-                        }
-                        UiMsg::WindowFocus(focused) => {
-                            a11y.set_focused(focused);
-                            DispatchedMsg::input(AppInput::WindowFocus(focused), 0)
-                        }
-                        UiMsg::AccessibilityAction(request) => {
-                            DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
-                        }
-                        UiMsg::Touch { id, phase, position_logical: pos, input_ns, input_seq } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::Input {
-                                input: AppInput::Touch { id, phase, pos, viewport: vp, input_ns, now_ns: now },
-                                input_ns,
-                                input_seq,
-                                contact: Some((DirectContact::Touch(id), phase)),
-                            }
-                        }
-                        UiMsg::Scroll { position_logical: pos, delta_logical: delta, input_ns, input_seq } => {
-                            latest_input_ns = latest_input_ns.max(input_ns);
-                            DispatchedMsg::Input {
-                                input: AppInput::Scroll { pos, delta, input_ns, now_ns: now },
-                                input_ns,
-                                input_seq,
-                                contact: None,
-                            }
-                        }
-                    };
-                    match dispatched {
-                        DispatchedMsg::Input {
-                            input,
-                            input_ns,
-                            input_seq,
-                            contact,
-                        } => {
-                            let out = app.handle_input(input);
-                            if let Some((contact_id, phase)) = contact {
-                                if phase == PointerPhase::Down && out.consumed {
-                                    active_direct_contact = Some(contact_id);
-                                } else if matches!(
-                                    phase,
-                                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave
-                                ) && active_direct_contact == Some(contact_id)
-                                {
-                                    active_direct_contact = None;
-                                }
-                            }
-                            dispatch_input_outcome(
-                                &shared,
-                                action_sink.as_ref(),
-                                shell_cmd.as_ref(),
-                                &comp_tx,
-                                scene_seq,
-                                out,
-                                input_ns,
-                                input_seq,
-                                &mut dirty,
-                                &mut pending_close_request,
-                            );
-                        }
-                        DispatchedMsg::Event { event, is_snapshot } => {
-                            let out = app.notify(event);
-                            if is_snapshot {
-                                if out.dirty.rebuild || !initialized {
-                                    dirty.rebuild = true;
-                                    dirty.a11y = true;
-                                }
-                                if out.dirty.ime {
-                                    dirty.a11y = true;
-                                }
-                            }
-                            apply_notify_outcome(
-                                &shared,
-                                action_sink.as_ref(),
-                                scene_seq,
-                                out,
-                                &mut dirty,
-                                &mut last_chrome_hold,
-                            );
-                        }
-                    }
-                };
-
-                let mut batch = vec![msg];
-                while let Ok(next) = rx.try_recv() {
-                    batch.push(next);
-                }
-                for item in coalesce_ui_batch(batch) {
-                    process(item);
-                }
-                if shutdown {
-                    break;
-                }
-
-                for query in pending_custom {
-                    let vp = [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32];
-                    let sc = scale.max(0.5) as f32;
-                    let out = app.notify(AppEvent::Custom {
-                        query,
-                        viewport: vp,
-                        scale: sc,
-                        now_ns: shared.now_ns(),
-                    });
-                    apply_notify_outcome(
-                        &shared,
-                        action_sink.as_ref(),
-                        scene_seq,
-                        out,
-                        &mut dirty,
-                        &mut last_chrome_hold,
-                    );
-                }
-
-                if dirty.rebuild {
-                    let now = shared.now_ns();
-                    let vp = [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32];
-                    let sc = scale.max(0.5) as f32;
-                    let build_start = std::time::Instant::now();
-                    let built = app.build_scene(vp, sc, now);
-                    let ui_build_ns =
-                        build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    shared
-                        .hit_regions
-                        .store(Arc::new(built.scene.hit_regions.clone()));
-                    let backdrops = ScaledStillBackdrops {
-                        scale: sc,
-                        rects: built.still_backdrops,
-                    };
-                    let chrome_changed = backdrops != last_backdrops
-                        || built.navigator_overviews != last_overviews
-                        || built.need_full_cache != last_full_cache
-                        || built.need_subsurface_sync != last_chrome_hold;
-                    if chrome_changed {
-                        last_backdrops = backdrops.clone();
-                        last_overviews = built.navigator_overviews.clone();
-                        last_full_cache = built.need_full_cache;
-                        last_chrome_hold = built.need_subsurface_sync;
-                        shared.still_backdrops.store(Arc::new(backdrops));
-                        shared.overviews.store(Arc::new(built.navigator_overviews));
-                        shared
-                            .backdrop_full_cache
-                            .store(built.need_full_cache, Ordering::Release);
-                        shared
-                            .chrome_hold
-                            .store(built.need_subsurface_sync, Ordering::Release);
-                        if let Some(sink) = &action_sink {
-                            sink.on_chrome_changed();
-                        }
-                    }
-                    if let Some(sink) = &action_sink {
-                        for extra in built.extra_requests {
-                            sink.on_extra_request(extra);
-                        }
-                    }
-                    scene_seq = scene_seq.wrapping_add(1).max(1);
-                    let _ = comp_tx.send(CompMsg::Scene {
-                        scene_seq,
-                        scene: Arc::new(built.scene),
-                        motion: built.motion,
-                        animating_drawers: built.animating_drawers,
-                        input_ns: latest_input_ns,
-                        ui_build_ns,
-                    });
-                    shared
-                        .direct_scrolls
-                        .lock()
-                        .unwrap()
-                        .update(scene_seq, built.direct_scroll_targets);
-                    if !initialized {
-                        initialized = true;
-                        dirty.a11y = true;
-                    }
-                    if built.ime_active {
-                        dirty.ime = true;
-                    }
-                }
-
-                let next_direct_gesture = resolve_direct_gesture_state(
-                    scene_seq,
-                    &mut active_direct_contact,
-                    app.drag_state(),
-                );
-                if next_direct_gesture != last_direct_gesture {
-                    last_direct_gesture = next_direct_gesture.clone();
-                    shared.direct_gesture.store(Arc::new(next_direct_gesture));
-                }
-
-                if dirty.popup {
-                    let sc = scale.max(0.5) as f32;
-                    match app.active_popup(PopupSlot::Menu) {
-                        Some(popup) => {
-                            let id_changed = last_menu_id != Some(popup.id);
-                            let hover_changed = last_menu_hover != popup.hovered_item;
-                            if id_changed {
-                                if let Some(tx) = &shell_cmd {
-                                    tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                                        slot: PopupSlot::Menu,
-                                        generation: popup.id,
-                                        anchor_rect: popup.anchor_rect,
-                                        logical_size: popup.logical_size,
-                                        grab: popup.grab,
-                                        opened_input_ns: popup.opened_input_ns,
-                                    }));
-                                }
-                                last_menu_id = Some(popup.id);
-                                last_menu_hover = popup.hovered_item;
-                            }
-                            if id_changed || hover_changed {
-                                if let Some(scene) = app.build_popup_scene(PopupSlot::Menu, sc) {
-                                    let _ = comp_tx.send(CompMsg::PopupScene {
-                                        slot: PopupSlot::Menu,
-                                        generation: popup.id,
-                                        scene: Arc::new(scene),
-                                        opened_input_ns: popup.opened_input_ns,
-                                    });
-                                }
-                                last_menu_hover = popup.hovered_item;
-                            }
-                        }
-                        None => {
-                            if last_menu_id.take().is_some() {
-                                last_menu_hover = None;
-                                if let Some(tx) = &shell_cmd {
-                                    tx.send(ShellCmd::ClosePopup(PopupSlot::Menu));
-                                }
-                            }
-                        }
-                    }
-                    match app.active_popup(PopupSlot::Tooltip) {
-                        Some(tip) => {
-                            if last_tooltip_id != Some(tip.id) {
-                                if let Some(tx) = &shell_cmd {
-                                    tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                                        slot: PopupSlot::Tooltip,
-                                        generation: tip.id,
-                                        anchor_rect: tip.anchor_rect,
-                                        logical_size: tip.logical_size,
-                                        grab: false,
-                                        opened_input_ns: tip.opened_input_ns,
-                                    }));
-                                }
-                                if let Some(scene) = app.build_popup_scene(PopupSlot::Tooltip, sc) {
-                                    let _ = comp_tx.send(CompMsg::PopupScene {
-                                        slot: PopupSlot::Tooltip,
-                                        generation: tip.id,
-                                        scene: Arc::new(scene),
-                                        opened_input_ns: tip.opened_input_ns,
-                                    });
-                                }
-                                last_tooltip_id = Some(tip.id);
-                            }
-                        }
-                        None => {
-                            if last_tooltip_id.take().is_some()
-                                && let Some(tx) = &shell_cmd
-                            {
-                                tx.send(ShellCmd::ClosePopup(PopupSlot::Tooltip));
-                            }
-                        }
-                    }
-                }
-
-                if dirty.ime {
-                    let next_ime = app.ime_state();
-                    if next_ime != last_ime {
-                        last_ime = next_ime.clone();
-                        if let Some(tx) = &shell_cmd {
-                            tx.send(ShellCmd::SetImeState(next_ime));
-                        }
-                    }
-                }
-
-                if a11y_activated {
-                    a11y_tracker.reset();
-                }
-                if dirty.a11y || !a11y.is_active() {
-                    sync_accessibility_if_active(a11y.as_mut(), &mut a11y_tracker, || {
-                        app.build_a11y_tree()
-                    });
-                }
-
-                for (name, reply) in pending_queries {
-                    let _ = reply.send(app.query_target(&name));
-                }
-            }
+            let mut ui = UiLoop {
+                app,
+                shared,
+                comp_tx,
+                a11y,
+                a11y_tracker: AccessibilityDeltaTracker::default(),
+                action_sink: None,
+                shell_cmd: None,
+                pending_close_request: false,
+                logical_size: [1100, 760],
+                scale: 1.0,
+                initialized: false,
+                scene_seq: 0,
+                active_direct_contact: None,
+                last_direct_gesture: None,
+                last_backdrops: ScaledStillBackdrops::default(),
+                last_overviews: Vec::new(),
+                last_full_cache: false,
+                last_chrome_hold: false,
+                last_menu_id: None,
+                last_menu_hover: None,
+                last_tooltip_id: None,
+                last_ime: ImeCursorState::default(),
+                dirty: AppDirty::default(),
+                a11y_activated: false,
+                latest_input_ns: 0,
+                flow: ControlFlow::Continue(()),
+                pending_queries: Vec::new(),
+                pending_custom: Vec::new(),
+            };
+            model::run(&mut ui, Inbox::blocking(rx));
         })
         .expect("spawn ctk-ui thread")
+}
+
+struct UiLoop<App: CtkApp> {
+    app: App,
+    shared: Arc<SharedState<App::Snapshot>>,
+    comp_tx: CompSender,
+    a11y: Box<dyn AccessibilityPlatform>,
+    a11y_tracker: AccessibilityDeltaTracker,
+    action_sink: Option<Arc<dyn ActionSink<App::Action>>>,
+    shell_cmd: Option<Arc<dyn ShellHandle>>,
+    pending_close_request: bool,
+    logical_size: [u32; 2],
+    scale: f64,
+    initialized: bool,
+    scene_seq: u64,
+    active_direct_contact: Option<DirectContact>,
+    last_direct_gesture: Option<DirectGestureState>,
+    last_backdrops: ScaledStillBackdrops,
+    last_overviews: Vec<NavigatorOverviewSpec>,
+    last_full_cache: bool,
+    last_chrome_hold: bool,
+    last_menu_id: Option<u64>,
+    last_menu_hover: Option<usize>,
+    last_tooltip_id: Option<u64>,
+    last_ime: ImeCursorState,
+    dirty: AppDirty,
+    a11y_activated: bool,
+    latest_input_ns: u64,
+    flow: ControlFlow<()>,
+    pending_queries: Vec<(String, mpsc::Sender<Option<[f32; 4]>>)>,
+    pending_custom: Vec<App::Query>,
+}
+
+impl<App: CtkApp> UiLoop<App> {
+    fn process(&mut self, m: UiMsg<App::Snapshot, App::Action, App::Query>) {
+        let now = self.shared.now_ns();
+        let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
+        let dispatched = match m {
+            UiMsg::BindActionSink(sink) => {
+                if std::mem::take(&mut self.pending_close_request) {
+                    sink.on_request_close();
+                }
+                self.action_sink = Some(sink);
+                return;
+            }
+            UiMsg::BindShell(sender) => {
+                self.shell_cmd = Some(sender);
+                return;
+            }
+            UiMsg::Viewport { logical_size: sz, scale: sc } => {
+                if sz != self.logical_size || (sc - self.scale).abs() > 1e-4 || !self.initialized {
+                    self.logical_size = sz;
+                    self.scale = sc;
+                    self.dirty.rebuild = true;
+                    self.dirty.a11y = true;
+                    self.a11y.set_root_bounds(f64::from(sz[0]), f64::from(sz[1]));
+                }
+                return;
+            }
+            UiMsg::AccessibilityActivated => {
+                self.a11y_activated = true;
+                self.dirty.a11y = true;
+                return;
+            }
+            UiMsg::QueryTarget(name, reply) => {
+                self.pending_queries.push((name, reply));
+                return;
+            }
+            UiMsg::Custom(query) => {
+                self.pending_custom.push(query);
+                return;
+            }
+            UiMsg::Shutdown => {
+                self.flow = ControlFlow::Break(());
+                return;
+            }
+            UiMsg::Snapshot(snapshot) => DispatchedMsg::Event {
+                event: AppEvent::Snapshot { snapshot, now_ns: now },
+                is_snapshot: true,
+            },
+            UiMsg::WindowChrome(c) => DispatchedMsg::event(AppEvent::WindowChrome(c)),
+            UiMsg::ScrollSync { key, offset_y } => {
+                DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
+            }
+            UiMsg::ChromePresented(r) => DispatchedMsg::event(AppEvent::ChromePresented(r)),
+            UiMsg::ContentMoving(m) => DispatchedMsg::event(AppEvent::ContentMoving(m)),
+            UiMsg::CompositorSettled => {
+                DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
+            }
+            UiMsg::DrawerFrameTick => DispatchedMsg::event(AppEvent::AnimationTick),
+            UiMsg::TextureReady { key, texture_id } => {
+                DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
+            }
+            UiMsg::Pointer { phase, button, position_logical: pos, input_ns, input_seq } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::Input {
+                    input: AppInput::Pointer { phase, button, pos, viewport: vp, input_ns, now_ns: now },
+                    input_ns,
+                    input_seq,
+                    contact: Some((DirectContact::Pointer, phase)),
+                }
+            }
+            UiMsg::PointerSecondary { position_logical: pos, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::PointerSecondary { pos, input_ns, now_ns: now }, input_ns)
+            }
+            UiMsg::PointerHover { position_logical: pos, input_ns } => {
+                DispatchedMsg::input(AppInput::PointerHover { pos, input_ns, now_ns: now }, input_ns)
+            }
+            UiMsg::PopupPointerMotion { slot, position_logical: pos } => {
+                DispatchedMsg::input(AppInput::PopupMotion { slot, pos }, 0)
+            }
+            UiMsg::PopupPointerClick { slot, position_logical: pos, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::PopupClick { slot, pos, now_ns: now }, input_ns)
+            }
+            UiMsg::PopupDismissed { slot } => {
+                DispatchedMsg::input(AppInput::PopupDismissed { slot }, 0)
+            }
+            UiMsg::Key { key, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::Key { key, input_ns, now_ns: now }, input_ns)
+            }
+            UiMsg::Ime { ime, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
+            }
+            UiMsg::WindowFocus(focused) => {
+                self.a11y.set_focused(focused);
+                DispatchedMsg::input(AppInput::WindowFocus(focused), 0)
+            }
+            UiMsg::AccessibilityAction(request) => {
+                DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
+            }
+            UiMsg::Touch { id, phase, position_logical: pos, input_ns, input_seq } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::Input {
+                    input: AppInput::Touch { id, phase, pos, viewport: vp, input_ns, now_ns: now },
+                    input_ns,
+                    input_seq,
+                    contact: Some((DirectContact::Touch(id), phase)),
+                }
+            }
+            UiMsg::Scroll { position_logical: pos, delta_logical: delta, input_ns, input_seq } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::Input {
+                    input: AppInput::Scroll { pos, delta, input_ns, now_ns: now },
+                    input_ns,
+                    input_seq,
+                    contact: None,
+                }
+            }
+        };
+        match dispatched {
+            DispatchedMsg::Input { input, input_ns, input_seq, contact } => {
+                let out = self.app.handle_input(input);
+                if let Some((contact_id, phase)) = contact {
+                    if phase == PointerPhase::Down && out.consumed {
+                        self.active_direct_contact = Some(contact_id);
+                    } else if matches!(
+                        phase,
+                        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave
+                    ) && self.active_direct_contact == Some(contact_id)
+                    {
+                        self.active_direct_contact = None;
+                    }
+                }
+                self.dispatch_input_outcome(out, input_ns, input_seq);
+            }
+            DispatchedMsg::Event { event, is_snapshot } => {
+                let out = self.app.notify(event);
+                if is_snapshot {
+                    if out.dirty.rebuild || !self.initialized {
+                        self.dirty.rebuild = true;
+                        self.dirty.a11y = true;
+                    }
+                    if out.dirty.ime {
+                        self.dirty.a11y = true;
+                    }
+                }
+                self.apply_notify_outcome(out);
+            }
+        }
+    }
+
+    fn apply_notify_outcome(&mut self, out: NotifyOutcome) {
+        self.dirty.merge(out.dirty);
+        if let Some((key, offset_y)) = out.scroll_sync {
+            self.shared
+                .direct_scrolls
+                .lock()
+                .unwrap()
+                .sync_offset(self.scene_seq, key, offset_y, 0);
+        }
+        if let Some(hold) = out.chrome_hold
+            && hold != self.last_chrome_hold
+        {
+            self.last_chrome_hold = hold;
+            self.shared.chrome_hold.store(hold, Ordering::Release);
+            if let Some(sink) = &self.action_sink {
+                sink.on_chrome_changed();
+            }
+        }
+    }
+
+    fn dispatch_input_outcome(
+        &mut self,
+        out: InputOutcome<App::Action>,
+        input_ns: u64,
+        input_seq: u64,
+    ) {
+        if let Some(cmd) = out.window_command {
+            match cmd {
+                WindowCommand::Close => {
+                    if let Some(sink) = &self.action_sink {
+                        sink.on_request_close();
+                    } else {
+                        self.pending_close_request = true;
+                    }
+                }
+                WindowCommand::Minimize => {
+                    if let Some(shell) = &self.shell_cmd {
+                        shell.send(ShellCmd::Minimize);
+                    }
+                }
+                WindowCommand::ToggleMaximize => {
+                    if let Some(shell) = &self.shell_cmd {
+                        shell.send(ShellCmd::ToggleMaximize);
+                    }
+                }
+                WindowCommand::StartMove => {
+                    if let Some(shell) = &self.shell_cmd {
+                        shell.send(ShellCmd::StartMove);
+                    }
+                }
+                WindowCommand::ShowWindowMenu { position } => {
+                    if let Some(shell) = &self.shell_cmd {
+                        shell.send(ShellCmd::ShowWindowMenu(position));
+                    }
+                }
+            }
+        }
+        if let Some((key, offset_y)) = out.scroll_update {
+            self.shared
+                .direct_scrolls
+                .lock()
+                .unwrap()
+                .sync_offset(self.scene_seq, key, offset_y, input_seq);
+        }
+        if let Some((id, offset)) = out.compositor_override {
+            let _ = self.comp_tx.send(CompMsg::LocalTransform {
+                scene_seq: self.scene_seq,
+                id,
+                offset,
+                input_ns,
+                input_seq,
+            });
+        }
+        if let Some(id) = out.clear_compositor_override {
+            let scene_seq = self.scene_seq;
+            let _ = self.comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id });
+        }
+        if let Some(key) = out.cancel_scroll_fling {
+            let _ = self.comp_tx.send(CompMsg::CancelScrollFling(key));
+        }
+        if let Some(fling) = out.start_scroll_fling {
+            let _ = self.comp_tx.send(CompMsg::StartScrollFling(fling));
+        }
+        if let Some(sink) = &self.action_sink {
+            for action in out.actions {
+                sink.send_action(action);
+            }
+        }
+        self.dirty.merge(out.dirty);
+    }
+}
+
+impl<App: CtkApp> ModelApp for UiLoop<App> {
+    type Msg = UiMsg<App::Snapshot, App::Action, App::Query>;
+
+    fn handle(&mut self, batch: Batch<Self::Msg>, _: &mut Inbox<Self::Msg>) -> ControlFlow<()> {
+        for msg in batch.queued {
+            self.process(msg);
+        }
+        self.flow
+    }
+
+    fn after_messages(&mut self) {
+        for query in std::mem::take(&mut self.pending_custom) {
+            let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
+            let sc = self.scale.max(0.5) as f32;
+            let out = self.app.notify(AppEvent::Custom {
+                query,
+                viewport: vp,
+                scale: sc,
+                now_ns: self.shared.now_ns(),
+            });
+            self.apply_notify_outcome(out);
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.shared.now_ns()
+    }
+
+    fn period_ns(&self) -> u64 {
+        0
+    }
+
+    fn demand(&mut self, _: u64, _: u64) -> Demand {
+        Demand::Wait
+    }
+
+    fn render(&mut self, now_ns: u64, _: u64, _: Demand, _: &mut Inbox<Self::Msg>) {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
+        if dirty.rebuild {
+            let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
+            let sc = self.scale.max(0.5) as f32;
+            let build_start = std::time::Instant::now();
+            let built = self.app.build_scene(vp, sc, now_ns);
+            let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.shared
+                .hit_regions
+                .store(Arc::new(built.scene.hit_regions.clone()));
+            let backdrops = ScaledStillBackdrops {
+                scale: sc,
+                rects: built.still_backdrops,
+            };
+            let chrome_changed = backdrops != self.last_backdrops
+                || built.navigator_overviews != self.last_overviews
+                || built.need_full_cache != self.last_full_cache
+                || built.need_subsurface_sync != self.last_chrome_hold;
+            if chrome_changed {
+                self.last_backdrops = backdrops.clone();
+                self.last_overviews = built.navigator_overviews.clone();
+                self.last_full_cache = built.need_full_cache;
+                self.last_chrome_hold = built.need_subsurface_sync;
+                self.shared.still_backdrops.store(Arc::new(backdrops));
+                self.shared.overviews.store(Arc::new(built.navigator_overviews));
+                self.shared
+                    .backdrop_full_cache
+                    .store(built.need_full_cache, Ordering::Release);
+                self.shared
+                    .chrome_hold
+                    .store(built.need_subsurface_sync, Ordering::Release);
+                if let Some(sink) = &self.action_sink {
+                    sink.on_chrome_changed();
+                }
+            }
+            if let Some(sink) = &self.action_sink {
+                for extra in built.extra_requests {
+                    sink.on_extra_request(extra);
+                }
+            }
+            self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
+            let _ = self.comp_tx.send(CompMsg::Scene {
+                scene_seq: self.scene_seq,
+                scene: Arc::new(built.scene),
+                motion: built.motion,
+                animating_drawers: built.animating_drawers,
+                input_ns: latest_input_ns,
+                ui_build_ns,
+            });
+            self.shared
+                .direct_scrolls
+                .lock()
+                .unwrap()
+                .update(self.scene_seq, built.direct_scroll_targets);
+            if !self.initialized {
+                self.initialized = true;
+                dirty.a11y = true;
+            }
+            if built.ime_active {
+                dirty.ime = true;
+            }
+        }
+
+        let next_direct_gesture = resolve_direct_gesture_state(
+            self.scene_seq,
+            &mut self.active_direct_contact,
+            self.app.drag_state(),
+        );
+        if next_direct_gesture != self.last_direct_gesture {
+            self.last_direct_gesture = next_direct_gesture.clone();
+            self.shared.direct_gesture.store(Arc::new(next_direct_gesture));
+        }
+
+        if dirty.popup {
+            let sc = self.scale.max(0.5) as f32;
+            match self.app.active_popup(PopupSlot::Menu) {
+                Some(popup) => {
+                    let id_changed = self.last_menu_id != Some(popup.id);
+                    let hover_changed = self.last_menu_hover != popup.hovered_item;
+                    if id_changed {
+                        if let Some(tx) = &self.shell_cmd {
+                            tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
+                                slot: PopupSlot::Menu,
+                                generation: popup.id,
+                                anchor_rect: popup.anchor_rect,
+                                logical_size: popup.logical_size,
+                                grab: popup.grab,
+                                opened_input_ns: popup.opened_input_ns,
+                            }));
+                        }
+                        self.last_menu_id = Some(popup.id);
+                        self.last_menu_hover = popup.hovered_item;
+                    }
+                    if id_changed || hover_changed {
+                        if let Some(scene) = self.app.build_popup_scene(PopupSlot::Menu, sc) {
+                            let _ = self.comp_tx.send(CompMsg::PopupScene {
+                                slot: PopupSlot::Menu,
+                                generation: popup.id,
+                                scene: Arc::new(scene),
+                                opened_input_ns: popup.opened_input_ns,
+                            });
+                        }
+                        self.last_menu_hover = popup.hovered_item;
+                    }
+                }
+                None => {
+                    if self.last_menu_id.take().is_some() {
+                        self.last_menu_hover = None;
+                        if let Some(tx) = &self.shell_cmd {
+                            tx.send(ShellCmd::ClosePopup(PopupSlot::Menu));
+                        }
+                    }
+                }
+            }
+            match self.app.active_popup(PopupSlot::Tooltip) {
+                Some(tip) => {
+                    if self.last_tooltip_id != Some(tip.id) {
+                        if let Some(tx) = &self.shell_cmd {
+                            tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
+                                slot: PopupSlot::Tooltip,
+                                generation: tip.id,
+                                anchor_rect: tip.anchor_rect,
+                                logical_size: tip.logical_size,
+                                grab: false,
+                                opened_input_ns: tip.opened_input_ns,
+                            }));
+                        }
+                        if let Some(scene) = self.app.build_popup_scene(PopupSlot::Tooltip, sc) {
+                            let _ = self.comp_tx.send(CompMsg::PopupScene {
+                                slot: PopupSlot::Tooltip,
+                                generation: tip.id,
+                                scene: Arc::new(scene),
+                                opened_input_ns: tip.opened_input_ns,
+                            });
+                        }
+                        self.last_tooltip_id = Some(tip.id);
+                    }
+                }
+                None => {
+                    if self.last_tooltip_id.take().is_some()
+                        && let Some(tx) = &self.shell_cmd
+                    {
+                        tx.send(ShellCmd::ClosePopup(PopupSlot::Tooltip));
+                    }
+                }
+            }
+        }
+
+        if dirty.ime {
+            let next_ime = self.app.ime_state();
+            if next_ime != self.last_ime {
+                self.last_ime = next_ime.clone();
+                if let Some(tx) = &self.shell_cmd {
+                    tx.send(ShellCmd::SetImeState(next_ime));
+                }
+            }
+        }
+
+        if std::mem::take(&mut self.a11y_activated) {
+            self.a11y_tracker.reset();
+        }
+        if dirty.a11y || !self.a11y.is_active() {
+            sync_accessibility_if_active(self.a11y.as_mut(), &mut self.a11y_tracker, || {
+                self.app.build_a11y_tree()
+            });
+        }
+
+        for (name, reply) in std::mem::take(&mut self.pending_queries) {
+            let _ = reply.send(self.app.query_target(&name));
+        }
+    }
+
+    fn next_wake(&mut self, _: u64) -> NextWake {
+        NextWake::after(0)
+    }
+
+    fn shutdown(&mut self, _: &mut Inbox<Self::Msg>) {}
 }
 
 fn resolve_direct_gesture_state(
@@ -964,181 +1031,115 @@ fn resolve_direct_gesture_state(
     }
 }
 
-fn apply_notify_outcome<S: Send + Sync + 'static, A: Send + 'static>(
-    shared: &SharedState<S>,
-    action_sink: Option<&Arc<dyn ActionSink<A>>>,
-    scene_seq: u64,
-    out: NotifyOutcome,
-    dirty: &mut AppDirty,
-    last_chrome_hold: &mut bool,
-) {
-    dirty.merge(out.dirty);
-    if let Some((key, offset_y)) = out.scroll_sync {
-        shared
-            .direct_scrolls
-            .lock()
-            .unwrap()
-            .sync_offset(scene_seq, key, offset_y, 0);
-    }
-    if let Some(hold) = out.chrome_hold
-        && hold != *last_chrome_hold
-    {
-        *last_chrome_hold = hold;
-        shared.chrome_hold.store(hold, Ordering::Release);
-        if let Some(sink) = action_sink {
-            sink.on_chrome_changed();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_input_outcome<S: Send + Sync + 'static, A: Send + 'static>(
-    shared: &SharedState<S>,
-    action_sink: Option<&Arc<dyn ActionSink<A>>>,
-    shell_cmd: Option<&Arc<dyn ShellHandle>>,
-    comp_tx: &CompSender,
-    scene_seq: u64,
-    out: InputOutcome<A>,
-    input_ns: u64,
-    input_seq: u64,
-    dirty: &mut AppDirty,
-    pending_close_request: &mut bool,
-) {
-    if let Some(cmd) = out.window_command {
-        match cmd {
-            WindowCommand::Close => {
-                if let Some(sink) = action_sink {
-                    sink.on_request_close();
-                } else {
-                    *pending_close_request = true;
-                }
-            }
-            WindowCommand::Minimize => {
-                if let Some(shell) = shell_cmd {
-                    shell.send(ShellCmd::Minimize);
-                }
-            }
-            WindowCommand::ToggleMaximize => {
-                if let Some(shell) = shell_cmd {
-                    shell.send(ShellCmd::ToggleMaximize);
-                }
-            }
-            WindowCommand::StartMove => {
-                if let Some(shell) = shell_cmd {
-                    shell.send(ShellCmd::StartMove);
-                }
-            }
-            WindowCommand::ShowWindowMenu { position } => {
-                if let Some(shell) = shell_cmd {
-                    shell.send(ShellCmd::ShowWindowMenu(position));
-                }
-            }
-        }
-    }
-    if let Some((key, offset_y)) = out.scroll_update {
-        shared
-            .direct_scrolls
-            .lock()
-            .unwrap()
-            .sync_offset(scene_seq, key, offset_y, input_seq);
-    }
-    if let Some((id, offset)) = out.compositor_override {
-        let _ = comp_tx.send(CompMsg::LocalTransform {
-            scene_seq,
-            id,
-            offset,
-            input_ns,
-            input_seq,
-        });
-    }
-    if let Some(id) = out.clear_compositor_override {
-        let _ = comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id });
-    }
-    if let Some(key) = out.cancel_scroll_fling {
-        let _ = comp_tx.send(CompMsg::CancelScrollFling(key));
-    }
-    if let Some(fling) = out.start_scroll_fling {
-        let _ = comp_tx.send(CompMsg::StartScrollFling(fling));
-    }
-    if let Some(sink) = action_sink {
-        for action in out.actions {
-            sink.send_action(action);
-        }
-    }
-    dirty.merge(out.dirty);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const TEST_ROOT_NODE_ID: accesskit::NodeId = accesskit::NodeId(1);
 
+    fn describe(msg: &UiMsg<u32, (), ()>) -> String {
+        match msg {
+            UiMsg::Snapshot(snapshot) => format!("snapshot {snapshot}"),
+            UiMsg::Viewport { logical_size, scale } => format!("viewport {logical_size:?} {scale}"),
+            UiMsg::Pointer { phase, button, position_logical, input_ns, input_seq } => {
+                format!("pointer {phase:?} {button:?} {position_logical:?} {input_ns} {input_seq}")
+            }
+            UiMsg::PointerHover { position_logical, input_ns } => {
+                format!("hover {position_logical:?} {input_ns}")
+            }
+            UiMsg::PopupPointerMotion { slot, position_logical } => {
+                format!("popup {slot:?} {position_logical:?}")
+            }
+            UiMsg::Touch { id, phase, position_logical, input_ns, input_seq } => {
+                format!("touch {id} {phase:?} {position_logical:?} {input_ns} {input_seq}")
+            }
+            UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq } => {
+                format!("scroll {position_logical:?} {delta_logical:?} {input_ns} {input_seq}")
+            }
+            UiMsg::ScrollSync { key, offset_y } => format!("sync {} {offset_y}", key.0),
+            UiMsg::ChromePresented(revision) => format!("presented {revision}"),
+            UiMsg::CompositorSettled => "settled".into(),
+            _ => "other".into(),
+        }
+    }
+
     #[test]
-    fn coalesce_ui_batch_collapses_continuous_moves_and_sums_scroll_across_barriers() {
-        let batch: Vec<UiMsg<(), (), ()>> = vec![
-            UiMsg::Pointer {
-                phase: PointerPhase::Down,
-                button: MouseButton::Primary,
-                position_logical: [10.0, 20.0],
-                input_ns: 100,
-                input_seq: 1,
-            },
-            UiMsg::Pointer {
-                phase: PointerPhase::Move,
-                button: MouseButton::Primary,
-                position_logical: [15.0, 20.0],
-                input_ns: 200,
-                input_seq: 2,
-            },
-            UiMsg::Pointer {
-                phase: PointerPhase::Move,
-                button: MouseButton::Primary,
-                position_logical: [25.0, 20.0],
-                input_ns: 300,
-                input_seq: 3,
-            },
-            UiMsg::Pointer {
-                phase: PointerPhase::Up,
-                button: MouseButton::Primary,
-                position_logical: [25.0, 20.0],
-                input_ns: 400,
-                input_seq: 4,
-            },
-            UiMsg::Scroll {
-                position_logical: [50.0, 60.0],
-                delta_logical: [0.0, 12.0],
-                input_ns: 500,
-                input_seq: 5,
-            },
-            UiMsg::Scroll {
-                position_logical: [50.0, 60.0],
-                delta_logical: [0.0, 18.0],
-                input_ns: 600,
-                input_seq: 6,
-            },
-        ];
-        let out = coalesce_ui_batch(batch);
-        assert_eq!(out.len(), 4);
-        assert!(matches!(
-            out[1],
-            UiMsg::Pointer {
-                phase: PointerPhase::Move,
-                position_logical: [x, y],
-                input_ns: 300,
-                input_seq: 3,
-                ..
-            } if (x - 25.0).abs() < 1e-4 && (y - 20.0).abs() < 1e-4
-        ));
-        assert!(matches!(
-            out[3],
-            UiMsg::Scroll {
-                delta_logical: [dx, dy],
-                input_ns: 600,
-                input_seq: 6,
-                ..
-            } if dx.abs() < 1e-4 && (dy - 30.0).abs() < 1e-4
-        ));
+    fn ui_coalescing_merges_only_adjacent_messages_with_the_same_key() {
+        let pointer = |phase, button, x, ns| UiMsg::Pointer {
+            phase,
+            button,
+            position_logical: [x, 0.0],
+            input_ns: ns,
+            input_seq: ns,
+        };
+        let touch_move = |id, x, ns| UiMsg::Touch {
+            id,
+            phase: PointerPhase::Move,
+            position_logical: [x, 0.0],
+            input_ns: ns,
+            input_seq: ns,
+        };
+        let scroll = |dy, ns| UiMsg::Scroll {
+            position_logical: [5.0, 6.0],
+            delta_logical: [0.0, dy],
+            input_ns: ns,
+            input_seq: ns,
+        };
+        let out: Vec<String> = model::coalesce(vec![
+            pointer(PointerPhase::Down, MouseButton::Primary, 1.0, 1),
+            pointer(PointerPhase::Move, MouseButton::Primary, 2.0, 3),
+            pointer(PointerPhase::Move, MouseButton::Primary, 3.0, 2),
+            pointer(PointerPhase::Move, MouseButton::Secondary, 4.0, 4),
+            pointer(PointerPhase::Up, MouseButton::Primary, 4.0, 5),
+            scroll(12.0, 7),
+            scroll(18.0, 6),
+            UiMsg::Snapshot(Arc::new(1)),
+            UiMsg::Snapshot(Arc::new(2)),
+            UiMsg::Viewport { logical_size: [10, 20], scale: 2.0 },
+            UiMsg::Snapshot(Arc::new(3)),
+            touch_move(1, 1.0, 10),
+            touch_move(2, 2.0, 11),
+            touch_move(1, 3.0, 12),
+            touch_move(1, 4.0, 9),
+            UiMsg::PointerHover { position_logical: Some([1.0, 1.0]), input_ns: 20 },
+            UiMsg::PointerHover { position_logical: None, input_ns: 19 },
+            UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, position_logical: [1.0, 1.0] },
+            UiMsg::PopupPointerMotion { slot: PopupSlot::Tooltip, position_logical: [2.0, 2.0] },
+            UiMsg::ScrollSync { key: ScrollKey(1), offset_y: 1.0 },
+            UiMsg::ScrollSync { key: ScrollKey(1), offset_y: 2.0 },
+            UiMsg::ScrollSync { key: ScrollKey(2), offset_y: 3.0 },
+            UiMsg::ChromePresented(5),
+            UiMsg::ChromePresented(3),
+            UiMsg::CompositorSettled,
+            UiMsg::ChromePresented(4),
+        ])
+        .iter()
+        .map(describe)
+        .collect();
+        assert_eq!(
+            out,
+            [
+                "pointer Down Primary [1.0, 0.0] 1 1",
+                "pointer Move Primary [3.0, 0.0] 3 3",
+                "pointer Move Secondary [4.0, 0.0] 4 4",
+                "pointer Up Primary [4.0, 0.0] 5 5",
+                "scroll [5.0, 6.0] [0.0, 30.0] 7 7",
+                "snapshot 2",
+                "viewport [10, 20] 2",
+                "snapshot 3",
+                "touch 1 Move [1.0, 0.0] 10 10",
+                "touch 2 Move [2.0, 0.0] 11 11",
+                "touch 1 Move [4.0, 0.0] 12 12",
+                "hover None 20",
+                "popup Menu [1.0, 1.0]",
+                "popup Tooltip [2.0, 2.0]",
+                "sync 1 2",
+                "sync 2 3",
+                "presented 5",
+                "settled",
+                "presented 4",
+            ]
+        );
     }
 
     #[test]
@@ -1312,6 +1313,7 @@ mod tests {
         fn stop(&self) {}
     }
 
+    #[derive(Default)]
     struct ToyApp {
         inputs: Arc<std::sync::Mutex<Vec<&'static str>>>,
         events: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -1521,19 +1523,9 @@ mod tests {
         let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
         let sink = Arc::new(RecordingSink::default());
         let shell = Arc::new(RecordingShell::default());
-        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let app = ToyApp {
-            inputs: Arc::clone(&inputs),
-            events: Arc::clone(&events),
-            drag: DragState::Idle,
-            popup_open: false,
-            popup_hover: None,
-            ime_enabled: false,
-            scroll_offset: 0.0,
-            animating_drawers: false,
-            content_moving: false,
-        };
+        let app = ToyApp::default();
+        let inputs = Arc::clone(&app.inputs);
+        let events = Arc::clone(&app.events);
         let handle = spawn_ui_thread(
             app,
             Arc::clone(&shared),
@@ -1636,5 +1628,45 @@ mod tests {
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::LocalTransform { id: TransformId(9), .. })));
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::ClearLocalTransform { id: TransformId(9), .. })));
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::PopupScene { slot: PopupSlot::Menu, .. })));
+    }
+
+    #[test]
+    fn ui_thread_handles_its_whole_shutdown_batch_without_building_a_scene() {
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let sink = Arc::new(RecordingSink::default());
+        let app = ToyApp::default();
+        let events = Arc::clone(&app.events);
+        let key = |utf8: &str| UiMsg::Key {
+            key: KeyPress {
+                keysym: 0,
+                utf8: utf8.into(),
+                modifiers: ctk::KeyModifiers::default(),
+            },
+            input_ns: 10,
+        };
+        for msg in [
+            UiMsg::BindActionSink(sink.clone()),
+            UiMsg::Snapshot(Arc::new(1)),
+            key("a"),
+            UiMsg::Shutdown,
+            key("b"),
+        ] {
+            ui_tx.send(msg).unwrap();
+        }
+        spawn_ui_thread(
+            app,
+            Arc::new(SharedState::<u32>::default()),
+            ui_tx,
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
+        )
+        .join()
+        .unwrap();
+
+        assert_eq!(*sink.actions.lock().unwrap(), vec!["key", "key"]);
+        assert_eq!(*events.lock().unwrap(), vec!["window_chrome", "snapshot"]);
+        assert_eq!(comp_rx.try_iter().count(), 0);
     }
 }
