@@ -606,7 +606,7 @@ impl WgpuRasterizer {
         }
         for style in &styles {
             strokes.style_helpers(self, style, mask, true);
-            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, ANTICIPATED, generation); }
+            for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, OTHER, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
         startup.papers.clear();

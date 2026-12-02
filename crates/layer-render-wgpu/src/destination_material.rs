@@ -898,8 +898,8 @@ mod tests {
             assert_eq!(far.is_empty(), !gathered(&normal), "{preset:?} anticipates far kernels only when its taps can reach far");
             for kernel in far {
                 let demanded = |class| compile::tests::demands(compiler, class).contains(&kernel.identity());
-                assert!(!kernel.ready() && !demanded(crate::startup::BRUSH) && demanded(crate::startup::ANTICIPATED),
-                    "{preset:?} anticipates its far kernels after selection instead of waiting for them");
+                assert!(!kernel.ready() && !demanded(crate::startup::BRUSH) && demanded(crate::startup::OTHER),
+                    "{preset:?} warms its far kernels as visible after selection instead of blocking first ink");
             }
             brush.rendering.blend_mode = BrushBlendMode::Multiply;
             let multiply = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
