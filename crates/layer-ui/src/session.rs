@@ -1148,7 +1148,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.interaction.pointer.is_some_and(|p| !p.paint)
             || self.interaction.facts.popup_open
             || self.state.settings_open
-            || self.touch.is_active()
+            || self.touch.is_active() && !self.interaction.pointer.is_some_and(|p| self.finger.owns(p.id))
         {
             return false;
         }
@@ -17262,9 +17262,7 @@ mod tests {
                 let kind = if eraser_end { ToolKind::Eraser } else { kind };
                 for end in [ContactPhase::Up, ContactPhase::Cancel] {
                     s.cursor_input(Some(PenEvent { tool: kind, flags, ..event(&s, 1, PenPhase::Hover, 0.0) }));
-                    let phases = [None, Some(ContactPhase::Down), Some(ContactPhase::Move), Some(end)];
-                    let phases = if pointer_kind == PointerKind::Touch { &phases[..1] } else { &phases[..] };
-                    for &phase in phases {
+                    for phase in [None, Some(ContactPhase::Down), Some(ContactPhase::Move), Some(end)] {
                         if let Some(phase) = phase {
                             s.input(pointer_input(1, phase, pointer_kind, PointerButton::Primary, [225.0, 300.0], 0)).unwrap();
                         }

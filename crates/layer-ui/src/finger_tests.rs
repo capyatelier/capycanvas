@@ -96,12 +96,15 @@ fn finger_second_contact_withdraws_before_navigation_without_touching_history() 
     let before = s.engine.document().artwork.clone();
     let checkpoint = s.engine.checkpoint();
     let camera = s.state.camera.view();
+    s.cursor_input(Some(PenEvent { tool: ToolKind::Finger, ..event(&s, 1, PenPhase::Hover, 0.) }));
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_sample(&mut s, 1, ContactPhase::Move, [350., 300.], 30);
     finger_frames(&mut s, 32);
     assert!(s.engine.has_active_stroke());
+    assert!(s.canvas_cursor().is_some());
     let second = finger_sample(&mut s, 2, ContactPhase::Down, [500., 400.], 60);
     assert!(second.cancel_paint && !second.paint);
+    assert!(s.canvas_cursor().is_none());
     finger_sample(&mut s, 1, ContactPhase::Move, [400., 350.], 80);
     finger_sample(&mut s, 2, ContactPhase::Move, [550., 450.], 90);
     finger_sample(&mut s, 1, ContactPhase::Up, [400., 350.], 110);
