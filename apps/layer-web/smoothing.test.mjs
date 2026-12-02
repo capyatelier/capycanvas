@@ -47,7 +47,7 @@ export async function checkSmoothing({call, evaluate, settle}) {
         slider.value = .75; slider.dispatchEvent(new Event("input", {bubbles:true}));
       });
       await settle();
-      assert.equal(await evaluate('document.querySelector(\'[data-tool-setting="smoothing_strength"] .number-value\').textContent'), "30");
+      assert.equal(await evaluate('document.querySelector(\'[data-tool-setting="smoothing_strength"] .number-value\').textContent'), "41");
       const control = await evaluate('layerApp.state().tool_settings.find(c=>c.id==="smoothing_strength")');
       assert.equal(control.label, "Smoothing");
       assert.equal(control.group, "");

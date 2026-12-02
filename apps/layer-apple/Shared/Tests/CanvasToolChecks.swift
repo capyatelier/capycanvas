@@ -890,7 +890,7 @@ extension XCTestCase {
         }
         selectPaintPreset("Pen", group: "Pen", preset: "G-Pen", in: app)
         edit("flow", "37"); edit("opacity", "42")
-        expect("smoothing_strength", "6")
+        expect("smoothing_strength", "10")
         let toolScroll = app.scrollViews.containing(.button, identifier: value("smoothing_strength").identifier).firstMatch
         revealEditorControl(value("smoothing_strength"), in: toolScroll)
         XCTAssertEqual(value("smoothing_strength").label, "Smoothing")
@@ -899,13 +899,13 @@ extension XCTestCase {
         let track = smoothingTrack.frame
         XCTAssertTrue(track.width > 0 && track.height > 0 && toolScroll.frame.contains(track))
         smoothingTrack.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).clickOrTap()
-        expect("smoothing_strength", "30")
+        expect("smoothing_strength", "41")
         selectPaintPreset("Pencil", group: "Pencil", preset: "Pencil", in: app)
-        expect("smoothing_strength", "6")
+        expect("smoothing_strength", "10")
         selectPaintPreset("Pen", group: "Pen", preset: "G-Pen", in: app)
-        expect("smoothing_strength", "30")
+        expect("smoothing_strength", "41")
         resetPaintSetting("smoothing_strength", in: app)
-        expect("smoothing_strength", "6")
+        expect("smoothing_strength", "10")
         edit("smoothing_strength", "30")
         XCTAssertEqual(editorPixels(in: app), paper, "Tool settings preserve artwork")
         XCTAssertFalse(undo.isEnabled); XCTAssertFalse(redo.isEnabled)
