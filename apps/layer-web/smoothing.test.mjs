@@ -55,7 +55,7 @@ export async function checkSmoothing({call, evaluate, settle}) {
     }
     await action({type:"restore_workspace", workspace});
     for (const theme of ["light","dark"]) for (const feedback of [false,true]) {
-      await action({type:"restore_settings", settings:{...saved, theme, cursor:"none", feedback}});
+      await action({type:"restore_settings", settings:{...saved, theme, cursor_shape:"none", brush_outline:"never", feedback}});
       for (const strength of [0,.06,.5,1]) {
         await action({type:"set_tool_setting", id:"smoothing_strength", value:strength});
         const control = await evaluate('layerApp.state().tool_settings.find(c=>c.id==="smoothing_strength")');

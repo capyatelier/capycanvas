@@ -6,8 +6,66 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CursorMode {
+pub enum CursorShape {
     #[default]
+    Automatic,
+    None,
+    Cross,
+    Triangle,
+    Dot,
+    SinglePixelDot,
+    Sight,
+    Tool,
+}
+impl CursorShape {
+    pub const CHOICES: [Self; 8] = [
+        Self::Automatic,
+        Self::None,
+        Self::Cross,
+        Self::Triangle,
+        Self::Dot,
+        Self::SinglePixelDot,
+        Self::Sight,
+        Self::Tool,
+    ];
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Automatic => "taper-auto",
+            Self::None => "cursor-none",
+            Self::Cross => "cursor-cross",
+            Self::Triangle => "cursor-triangle",
+            Self::Dot => "cursor-dot",
+            Self::SinglePixelDot => "cursor-single-pixel-dot",
+            Self::Sight => "cursor-sight",
+            Self::Tool => "cursor-tool",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushOutline {
+    Always,
+    #[default]
+    HideWhilePainting,
+    Never,
+}
+impl BrushOutline {
+    pub const CHOICES: [Self; 3] = [Self::Always, Self::HideWhilePainting, Self::Never];
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Always => "brush-outline-always",
+            Self::HideWhilePainting => "brush-outline-hide-while-painting",
+            Self::Never => "brush-outline-never",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LegacyCursor {
     BrushSize,
     BrushSizeCross,
     Cross,
@@ -21,54 +79,67 @@ pub enum CursorMode {
     Tool,
     ToolBrushSize,
 }
-impl CursorMode {
-    pub const CHOICES: &'static [(Self, &'static str)] = &[
-        (Self::None, "None"),
-        (Self::Cross, "Cross"),
-        (Self::Triangle, "Triangle"),
-        (Self::Dot, "Dot"),
-        (Self::SinglePixelDot, "Single-pixel dot"),
-        (Self::Sight, "Sight"),
-        (Self::Tool, "Tool"),
-        (Self::BrushSize, "Brush size"),
-        (Self::ToolBrushSize, "Tool and brush size"),
-        (Self::BrushSizeCross, "Brush size and cross"),
-        (Self::BrushSizeDot, "Brush size and dot"),
-        (
-            Self::BrushSizeSinglePixelDot,
-            "Brush size and single-pixel dot",
-        ),
-    ];
-
-    pub const fn has_brush_size(self) -> bool {
-        matches!(
-            self,
-            Self::BrushSize
-                | Self::BrushSizeCross
-                | Self::BrushSizeDot
-                | Self::BrushSizeSinglePixelDot
-                | Self::ToolBrushSize
-        )
-    }
-
-    pub const fn has_tool(self) -> bool {
-        matches!(self, Self::Tool | Self::ToolBrushSize)
-    }
-
-    pub const fn icon(self) -> &'static str {
+impl LegacyCursor {
+    const fn shape(self) -> CursorShape {
         match self {
-            Self::None => "cursor-none",
-            Self::Cross => "cursor-cross",
-            Self::Triangle => "cursor-triangle",
-            Self::Dot => "cursor-dot",
-            Self::SinglePixelDot => "cursor-single-pixel-dot",
-            Self::Sight => "cursor-sight",
-            Self::BrushSize => "cursor-brush",
-            Self::BrushSizeCross => "cursor-brush-cross",
-            Self::BrushSizeDot => "cursor-brush-dot",
-            Self::BrushSizeSinglePixelDot => "cursor-brush-single-pixel-dot",
-            Self::Tool => "cursor-tool",
-            Self::ToolBrushSize => "cursor-tool-brush",
+            Self::BrushSize | Self::None => CursorShape::None,
+            Self::BrushSizeCross | Self::Cross => CursorShape::Cross,
+            Self::BrushSizeDot | Self::Dot => CursorShape::Dot,
+            Self::BrushSizeSinglePixelDot | Self::SinglePixelDot => CursorShape::SinglePixelDot,
+            Self::ToolBrushSize | Self::Tool => CursorShape::Tool,
+            Self::Triangle => CursorShape::Triangle,
+            Self::Sight => CursorShape::Sight,
+        }
+    }
+
+    const fn outline(self, hide_while_painting: bool) -> BrushOutline {
+        let brush_size = matches!(
+            self,
+            Self::BrushSize | Self::BrushSizeCross | Self::BrushSizeDot | Self::BrushSizeSinglePixelDot | Self::ToolBrushSize
+        );
+        match (brush_size, hide_while_painting) {
+            (false, _) => BrushOutline::Never,
+            (true, true) => BrushOutline::HideWhilePainting,
+            (true, false) => BrushOutline::Always,
+        }
+    }
+
+    pub(crate) const fn mirror(shape: CursorShape, outline: BrushOutline) -> (Self, bool) {
+        match outline {
+            BrushOutline::Never => (
+                match shape {
+                    CursorShape::Automatic | CursorShape::None => Self::None,
+                    CursorShape::Cross => Self::Cross,
+                    CursorShape::Triangle => Self::Triangle,
+                    CursorShape::Dot => Self::Dot,
+                    CursorShape::SinglePixelDot => Self::SinglePixelDot,
+                    CursorShape::Sight => Self::Sight,
+                    CursorShape::Tool => Self::Tool,
+                },
+                false,
+            ),
+            BrushOutline::Always | BrushOutline::HideWhilePainting => (
+                match shape {
+                    CursorShape::Automatic | CursorShape::None | CursorShape::Triangle => Self::BrushSize,
+                    CursorShape::Cross | CursorShape::Sight => Self::BrushSizeCross,
+                    CursorShape::Dot => Self::BrushSizeDot,
+                    CursorShape::SinglePixelDot => Self::BrushSizeSinglePixelDot,
+                    CursorShape::Tool => Self::ToolBrushSize,
+                },
+                matches!(outline, BrushOutline::HideWhilePainting),
+            ),
+        }
+    }
+
+    pub(crate) fn adopt(saved: &mut serde_json::Value) {
+        let Some(saved) = saved.as_object_mut() else { return };
+        let Some(legacy) = saved.get("cursor").and_then(|value| Self::deserialize(value).ok()) else { return };
+        let hide = saved.get("hide_cursor_while_drawing").and_then(serde_json::Value::as_bool).unwrap_or(true);
+        if saved.get("cursor_shape").is_none_or(|value| CursorShape::deserialize(value).is_err()) {
+            saved.insert("cursor_shape".into(), serde_json::to_value(legacy.shape()).unwrap());
+        }
+        if saved.get("brush_outline").is_none_or(|value| BrushOutline::deserialize(value).is_err()) {
+            saved.insert("brush_outline".into(), serde_json::to_value(legacy.outline(hide)).unwrap());
         }
     }
 }
@@ -77,7 +148,7 @@ impl CursorMode {
 pub struct CanvasCursor {
     /// Logical coordinates, independent of device pixel ratio.
     pub center: [f32; 2],
-    pub mode: CursorMode,
+    pub mode: CursorShape,
     /// GPU presentation shared by native and Web hosts.
     pub segments: Vec<CursorSegment>,
 }
@@ -98,11 +169,11 @@ impl Cursor {
         dabs: &[Dab],
         camera: &Camera,
         scale: f32,
-        mode: CursorMode,
+        marker: CursorShape,
         icon: &'static str,
         view: &mut CanvasCursor,
     ) {
-        view.mode = mode;
+        view.mode = marker;
         if let Some(event) = self.event {
             view.center = [
                 event.surface_position.x / scale,
@@ -110,7 +181,7 @@ impl Cursor {
             ];
         }
         let [cx, cy] = view.center;
-        if mode.has_tool() && let Some(marker) = layer_render::tool_cursor_marker(icon) {
+        if marker == CursorShape::Tool && let Some(marker) = layer_render::tool_cursor_marker(icon) {
             let [x, y] = layer_render::TOOL_CURSOR_HOTSPOTS[marker as usize - 7];
             let from = [cx - x - 2., cy - y - 2.];
             view.segments.push(CursorSegment {
@@ -121,14 +192,14 @@ impl Cursor {
                 scale: 1.,
             });
         }
-        match mode {
-            CursorMode::Cross | CursorMode::BrushSizeCross => {
+        match marker {
+            CursorShape::Cross => {
                 view.mark([cx, cy], 5.0, 4.0, scale);
             }
-            CursorMode::Dot | CursorMode::BrushSizeDot => {
+            CursorShape::Dot => {
                 view.mark([cx, cy], 1.5, 4.0, scale);
             }
-            CursorMode::SinglePixelDot | CursorMode::BrushSizeSinglePixelDot => {
+            CursorShape::SinglePixelDot => {
                 // Snap to one physical pixel, including fractional host scale.
                 let x = (cx * scale).floor() / scale;
                 let y = (cy * scale).floor() / scale;
@@ -140,10 +211,10 @@ impl Cursor {
                     scale: 1.0,
                 });
             }
-            CursorMode::Sight => {
+            CursorShape::Sight => {
                 view.mark([cx, cy], 7.0, 5.0, scale);
             }
-            CursorMode::Triangle => {
+            CursorShape::Triangle => {
                 view.segments.push(CursorSegment {
                     from: [cx, cy],
                     to: [cx + 10.0, cy + 14.0],
@@ -152,10 +223,7 @@ impl Cursor {
                     scale: 1.0,
                 });
             }
-            _ => {}
-        }
-        if !mode.has_brush_size() {
-            return;
+            CursorShape::Automatic | CursorShape::None | CursorShape::Tool => {}
         }
         let [a, b, c, d, tx, ty] = camera.document_to_surface().map(|v| v / scale);
         let marker_count = view.segments.len();

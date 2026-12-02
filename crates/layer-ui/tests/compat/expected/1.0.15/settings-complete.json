@@ -1,6 +1,8 @@
 {
   "accent": "#b85050",
+  "brush_outline": "never",
   "cursor": "cross",
+  "cursor_shape": "cross",
   "dark_base": "#444444",
   "eraser_end": {
     "erase": false,

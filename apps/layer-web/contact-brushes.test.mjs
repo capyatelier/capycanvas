@@ -18,7 +18,7 @@ export async function checkContactBrushes({call, evaluate, settle, penTilt=true}
   await wait("!document.querySelector('dialog[open]')");
   let photoTab;const historyFailures=[];
   const saved = await evaluate('layerApp.state().settings');
-  await action({type:'restore_settings',settings:{...saved,feedback:true,cursor:'none'}});
+  await action({type:'restore_settings',settings:{...saved,feedback:true,cursor_shape:'none',brush_outline:'never'}});
   await action({type:'preferences',action:{type:'edit',id:'missing_profile',value:0}});
   await evaluate(`window.contactTestOpen=window.showOpenFilePicker`);
   try {
@@ -89,7 +89,7 @@ export async function checkContactBrushes({call, evaluate, settle, penTilt=true}
         const label=`${theme} Brush ${id} tilt${tilt}`;
         const before=await shot();
         if(tilt==='60-diagonal'){
-          await action({type:'preferences',action:{type:'edit',id:'cursor',value:7}});
+          await action({type:'preferences',action:{type:'edit',id:'brush_outline',value:0}});
           await call('Input.dispatchMouseEvent',{type:'mouseMoved',pointerType:'pen',x:region.x,y:region.y,buttons:0,tiltX:angles[0],tiltY:angles[1]});
           const cursor=await shot();
           let xx=0,xy=0,yy=0,count=0;
@@ -99,7 +99,7 @@ export async function checkContactBrushes({call, evaluate, settle, penTilt=true}
           }
           assert.ok(count>20&&xy/(xx+yy)>.2&&Math.abs(xx-yy)/(xx+yy)<.12,`${label}: the GPU cursor follows the physical pen (${count}, ${xx}/${xy}/${yy})`);
           await writeFile(`${directory}/${theme}-${String(id).padStart(2,'0')}-tilt${tilt}-cursor.png`,Buffer.from(cursor.data,'base64'));
-          await action({type:'preferences',action:{type:'edit',id:'cursor',value:0}});
+          await action({type:'preferences',action:{type:'edit',id:'brush_outline',value:2}});
           await call('Input.dispatchMouseEvent',{type:'mouseMoved',pointerType:'pen',x:1,y:1,buttons:0});
         }
         await stroke(id,angles,tilt==='60-diagonal');

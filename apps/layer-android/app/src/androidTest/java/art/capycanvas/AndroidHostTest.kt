@@ -3063,8 +3063,9 @@ class AndroidHostTest {
             try { assertTrue(if (phase == MotionEvent.ACTION_HOVER_MOVE) canvas.dispatchGenericMotionEvent(event) else canvas.dispatchTouchEvent(event)) }
             finally { event.recycle() }
         }
-        fun cursor(mode: String) = action(obj("type" to "restore_settings", "settings" to
-            JSONObject(state().getJSONObject("settings").toString()).put("cursor", mode).put("feedback", false).put("platform_prediction", false)))
+        fun cursor(outline: String) = action(obj("type" to "restore_settings", "settings" to
+            JSONObject(state().getJSONObject("settings").toString()).put("cursor_shape", "none").put("brush_outline", outline)
+                .put("feedback", false).put("platform_prediction", false)))
         fun screen(name: String): IntArray {
             settle()
             val image = instrumentation.uiAutomation.takeScreenshot()
@@ -3108,14 +3109,14 @@ class AndroidHostTest {
                 for ((degrees, axis) in listOf(0 to -45, 40 to -45, 60 to -45, 40 to 45, 60 to 45)) {
                     invoke("clear_layer"); inclination = Math.toRadians(degrees.toDouble()); azimuth = Math.toRadians(axis.toDouble())
                     val name = "$theme-$brushName-$degrees-$axis"
-                    cursor("none"); send(MotionEvent.ACTION_HOVER_MOVE)
+                    cursor("never"); send(MotionEvent.ACTION_HOVER_MOVE)
                     val emptyScreen = screen("$name-empty")
-                    cursor("brush_size"); send(MotionEvent.ACTION_HOVER_MOVE)
+                    cursor("always"); send(MotionEvent.ACTION_HOVER_MOVE)
                     val shown = screen("$name-cursor")
                     val cursorShape = moments(256, 256) { index -> (0..2).sumOf { channel ->
                         kotlin.math.abs(((emptyScreen[index] shr (channel * 8)) and 255) - ((shown[index] shr (channel * 8)) and 255)).toDouble()
                     }.let { if (it > 24) it else 0.0 } }
-                    cursor("none"); settle()
+                    cursor("never"); settle()
                     val empty = gradientOutput()
                     send(MotionEvent.ACTION_DOWN); send(MotionEvent.ACTION_MOVE); send(MotionEvent.ACTION_UP); settle()
                     val painted = gradientOutput()
@@ -3182,23 +3183,23 @@ class AndroidHostTest {
             action(obj("type" to "set_brush_size", "value" to 48))
             preference("feedback", false)
             action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "cursor")))
-            action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "hide_cursor_while_drawing")))
+            action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "brush_outline")))
             action(obj("type" to "open_settings", "page" to "input"))
-            val toggle = compose.onNodeWithTag("preference-hide_cursor_while_drawing")
-            toggle.performScrollTo().assertIsOn().performClick()
-            waitState { !it.getJSONObject("settings").getBoolean("hide_cursor_while_drawing") }
-            toggle.assertIsOff()
-            assertFalse(state().getJSONObject("settings").getBoolean("hide_cursor_while_drawing"))
-            toggle.performClick()
-            waitState { it.getJSONObject("settings").getBoolean("hide_cursor_while_drawing") }
-            toggle.assertIsOn()
+            fun chooseOutline(index: Int, value: String) {
+                compose.onNodeWithTag("setting-choice-brush_outline").performScrollTo().performClick()
+                compose.onNodeWithTag("setting-choice-option-brush_outline-$index").performClick()
+                waitState { it.getJSONObject("settings").getString("brush_outline") == value }
+            }
+            chooseOutline(2, "never")
+            chooseOutline(1, "hide_while_painting")
             compose.onNodeWithTag("setting-choice-cursor").assertExists()
             capture("cursor-input-settings")
             action(obj("type" to "close_settings"))
             for (theme in listOf("light", "dark")) for (tool in listOf(MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_MOUSE)) {
                 action(obj("type" to "set_theme", "theme" to theme))
-                for (mode in listOf("tool", "tool_brush_size")) {
-                    action(obj("type" to "restore_settings", "settings" to JSONObject(saved.toString()).put("theme", theme).put("cursor", mode).put("feedback", false)))
+                for (mode in listOf("never", "always")) {
+                    action(obj("type" to "restore_settings", "settings" to JSONObject(saved.toString()).put("theme", theme)
+                        .put("cursor_shape", "tool").put("brush_outline", mode).put("feedback", false)))
                     val icons = mutableListOf<IntArray>()
                     for (command in listOf("pen", "pencil", "brush", "eraser", "lasso", "rectangle_select")) {
                         action(obj("type" to "invoke", "command" to command))
@@ -3210,35 +3211,36 @@ class AndroidHostTest {
                 }
                 action(obj("type" to "select_brush", "id" to 1))
                 action(obj("type" to "set_brush_size", "value" to 48))
-                action(obj("type" to "restore_settings", "settings" to JSONObject(saved.toString()).put("theme", theme).put("cursor", "brush_size").put("feedback", false)))
+                action(obj("type" to "restore_settings", "settings" to JSONObject(saved.toString()).put("theme", theme)
+                    .put("cursor_shape", "none").put("brush_outline", "hide_while_painting").put("feedback", false)))
                 send(MotionEvent.ACTION_HOVER_MOVE, tool)
                 val hover = pixels("$tool-hover")
-                preference("cursor", 0)
+                preference("brush_outline", 2)
                 val empty = pixels("$tool-none")
-                assertTrue("Hover cursor reaches the GPU", difference(hover, empty) > 4)
-                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "cursor")))
+                assertTrue("Hover outline reaches the GPU", difference(hover, empty) > 4)
+                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "brush_outline")))
                 send(MotionEvent.ACTION_DOWN, tool)
                 send(MotionEvent.ACTION_MOVE, tool)
                 val hidden = pixels("$tool-drawing-hidden")
-                preference("hide_cursor_while_drawing", false)
+                preference("brush_outline", 0)
                 val visible = pixels("$tool-drawing-visible")
-                assertTrue("Opting out shows the live cursor", difference(hidden, visible) > 4)
-                preference("hide_cursor_while_drawing", true)
-                assertEquals("Hiding clears the retained GPU cursor", 0, difference(hidden, pixels("$tool-hidden-again")))
-                preference("cursor", 0)
-                assertEquals("Hidden drawing matches No cursor", 0, difference(hidden, pixels("$tool-drawing-none")))
-                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "cursor")))
+                assertTrue("Always shows the live outline", difference(hidden, visible) > 4)
+                preference("brush_outline", 1)
+                assertEquals("Hiding clears the retained GPU outline", 0, difference(hidden, pixels("$tool-hidden-again")))
+                preference("brush_outline", 2)
+                assertEquals("Hidden drawing matches Never", 0, difference(hidden, pixels("$tool-drawing-none")))
+                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "brush_outline")))
                 send(MotionEvent.ACTION_UP, tool)
                 var released = pixels("$tool-released")
                 val presented = SystemClock.uptimeMillis() + 3_000
                 while (difference(released, hidden) <= 4 && SystemClock.uptimeMillis() < presented) released = pixels("$tool-released")
-                preference("cursor", 0)
+                preference("brush_outline", 2)
                 val painted = pixels("$tool-ink")
-                assertTrue("Release restores hover", difference(released, painted) > 4)
+                assertTrue("Release restores the hover outline", difference(released, painted) > 4)
                 assertTrue("Contact still deposits ink", difference(empty, painted) > 20)
                 action(obj("type" to "invoke", "command" to "undo"))
                 assertEquals("One undo removes the contact", 0, difference(empty, pixels("$tool-undo")))
-                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "cursor")))
+                action(obj("type" to "preferences", "action" to obj("type" to "reset", "id" to "brush_outline")))
             }
         } finally {
             send(MotionEvent.ACTION_CANCEL, MotionEvent.TOOL_TYPE_STYLUS)
@@ -3371,7 +3373,7 @@ class AndroidHostTest {
             assertEquals(listOf(listOf("finger_drawing"), listOf("rotate_with_two_fingers", "quick_pinch_fit", "quick_pinch_restore")),
                 groups("touch").map { it.array("rows").objects().map { row -> row.getString("id") } })
             assertEquals(listOf("Pointer", "Pen response", "Eraser end", "Pen buttons", "Navigation"), groups("input").map { it.getString("title") })
-            assertEquals(listOf("cursor", "hide_cursor_while_drawing"),
+            assertEquals(listOf("cursor", "brush_outline"),
                 groups("input").first().array("rows").objects().map { it.getString("id") })
             assertEquals(listOf("wheel_behavior", "pan_speed", "zoom_speed"),
                 groups("input").last().array("rows").objects().map { it.getString("id") })
@@ -3645,7 +3647,8 @@ class AndroidHostTest {
             assertEquals("$key vertical", y, vector.getDouble(1), .002)
         }
         action(obj("type" to "set_theme", "theme" to theme))
-        action(obj("type" to "restore_settings", "settings" to JSONObject(state().getJSONObject("settings").toString()).put("cursor", "none")))
+        action(obj("type" to "restore_settings", "settings" to JSONObject(state().getJSONObject("settings").toString())
+            .put("cursor_shape", "none").put("brush_outline", "never")))
         action(obj("type" to "invoke", "command" to "lasso"))
         val original = saved()
         open()

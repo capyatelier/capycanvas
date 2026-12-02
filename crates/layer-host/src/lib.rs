@@ -4481,7 +4481,8 @@ mod tests {
     fn packed_pen_device_flags_reach_hover_and_reject_sample_flags() {
         let mut host = NativeHost::new(layer_ui::Platform::Android).unwrap();
         let mut settings = host.session.state().settings.clone();
-        settings.cursor = layer_ui::CursorMode::None;
+        settings.cursor_shape = layer_ui::CursorShape::None;
+        settings.brush_outline = layer_ui::BrushOutline::Never;
         host.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
         for (device_flags, visible) in [
             (SampleFlags::NONE, false),
@@ -4495,7 +4496,7 @@ mod tests {
                 predicted: false, view_revision: host.session.state().camera.revision, device_flags,
             }).unwrap();
             let mode = host.session.canvas_cursor().unwrap().mode;
-            assert_eq!(mode, if visible { layer_ui::CursorMode::Sight } else { layer_ui::CursorMode::None });
+            assert_eq!(mode, if visible { layer_ui::CursorShape::Sight } else { layer_ui::CursorShape::None });
         }
         for device_flags in [SampleFlags::PREDICTED, SampleFlags::CORRECTION, SampleFlags::ESTIMATED, SampleFlags(1 << 15)] {
             assert!(host.pointer_batch(PointerBatch {

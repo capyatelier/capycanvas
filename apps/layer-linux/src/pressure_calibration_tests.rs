@@ -298,7 +298,7 @@ fn native_tilt_calibration() {
     w.dispatch(UiAction::SetTheme{theme:Some(theme)});
     native.ready();
     let output=std::path::PathBuf::from(std::env::var("LAYER_TEST_ARTIFACTS").unwrap());std::fs::create_dir_all(&output).unwrap();
-    let mut settings=state(&w).settings;settings.cursor=layer_ui::CursorMode::None;
+    let mut settings=state(&w).settings;settings.cursor_shape=layer_ui::CursorShape::None;settings.brush_outline=layer_ui::BrushOutline::Never;
     w.dispatch(UiAction::RestoreSettings{settings:Box::new(settings)});
     w.dispatch(UiAction::OpenSettings{page:SettingsPage::Input});pump(200);
     let adjust=find_named(w.preferences.dialog.upcast_ref(),"setting-pen-tilt-action").unwrap();super::histogram::scroll_to(&adjust);pump(100);
@@ -570,7 +570,7 @@ fn untouched_tilt_first_contact(app:&NativeTestApp,native:&mut RemoteInput,outpu
     w.window.maximize();w.window.present();ready(&w);native.ready();
     let theme=if std::env::var("CAPY_NATIVE_TEST_THEME").is_ok_and(|v|v=="dark"){Theme::Dark}else{Theme::Light};
     w.dispatch(UiAction::SetTheme {theme:Some(theme)});
-    let mut settings=state(&w).settings;settings.cursor=layer_ui::CursorMode::None;
+    let mut settings=state(&w).settings;settings.cursor_shape=layer_ui::CursorShape::None;settings.brush_outline=layer_ui::BrushOutline::Never;
     w.dispatch(UiAction::RestoreSettings {settings:Box::new(settings)});
     w.dispatch(UiAction::Invoke {command:CommandId::Lasso});
     w.dispatch(UiAction::Invoke {command:CommandId::PenTilt});pump(250);
@@ -600,7 +600,7 @@ fn tilt_dialog_preview(app:&NativeTestApp,native:&mut RemoteInput,output:&std::p
     native.settle_ms=100;native.timeout=Duration::from_secs(5);
     let w=Workspace::with_project(app,Some((new_drawing_at(256,256,SampleDepth::F32),None)));
     w.window.maximize();w.window.present();ready(&w);w.dispatch(UiAction::SetTheme {theme:Some(theme)});
-    let mut settings=state(&w).settings;settings.cursor=layer_ui::CursorMode::None;settings.tilt_calibrations.clear();
+    let mut settings=state(&w).settings;settings.cursor_shape=layer_ui::CursorShape::None;settings.brush_outline=layer_ui::BrushOutline::Never;settings.tilt_calibrations.clear();
     w.dispatch(UiAction::RestoreSettings {settings:Box::new(settings)});
     for bound in [false,true] {
         w.dispatch(UiAction::Invoke {command:CommandId::PenTilt});pump(250);

@@ -27,24 +27,24 @@ function Close-App {
     (Close-OwnedDrawing $review)|Out-Null
     Wait-Until {$review.Refresh();$review.HasExited} 'Cursor review did not close' 60 -Closing
 }
-function Cursor-Row {@((Model).preferences.pages.groups.rows|Where-Object id -eq 'cursor')[0]}
+function Row([string]$Id) {@((Model).preferences.pages.groups.rows|Where-Object id -eq $Id)[0]}
 function Preferences {
     Invoke-Id 'settings-button'
     Wait-Until {(Model).preferences} 'Preferences did not open'
     Invoke-Id 'preference-page-input'
-    Wait-Until {(Model).preferences.page -eq 'input' -and (Find 'preference-choice-cursor' -Visible)} 'Cursor choices did not appear'
-    if(@((Cursor-Row).kind.options).Count -ne 12 -or @((Cursor-Row).kind.icons).Count -ne 12){throw 'Cursor choices must come from shared metadata'}
+    Wait-Until {(Model).preferences.page -eq 'input' -and (Find 'preference-choice-cursor' -Visible) -and (Find 'preference-choice-brush_outline' -Visible)} 'Cursor choices did not appear'
+    foreach($choice in @(@('cursor',8),@('brush_outline',3))) {
+        $row=Row $choice[0]
+        if(@($row.kind.options).Count -ne $choice[1] -or @($row.kind.icons).Count -ne $choice[1]){throw "$($choice[0]) choices must come from shared metadata"}
+    }
 }
-function Choose-Cursor([string]$Label,[string]$Mode) {
-    $dropdown=(Control 'preference-choice-cursor').GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+function Choose([string]$Id,[string]$Key,[string]$Label,[string]$Value) {
+    $dropdown=(Control "preference-choice-$Id").GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     $dropdown.Expand()
     (Control $Label -Name -Type ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     $dropdown.Collapse()
-    Wait-Until {(Model).state.settings.cursor -eq $Mode} "Cursor mode did not change to $Mode"
-    Wait-Until {(Read-Snapshot (Settings-File)).cursor -eq $Mode} 'Cursor choice did not persist'
-    Capture ('settings-'+$Mode) -WithModel -Composed
-    Invoke-Id 'CloseButton'
-    Wait-Until {!(Model).preferences -and !(Find 'CloseButton' -Visible)} 'Preferences did not close'
+    Wait-Until {(Model).state.settings.$Key -eq $Value} "$Key did not change to $Value"
+    Wait-Until {(Read-Snapshot (Settings-File)).$Key -eq $Value} "$Key choice did not persist"
 }
 function Tool([string]$Id) {
     $command=@((Model).state.commands|Where-Object id -eq $Id)[0]
@@ -74,9 +74,13 @@ try {
     Start-App
     if((Model).state.theme -ne $Theme){throw 'Cursor review did not apply the requested theme'}
     $revision=(Model).state.document_file.revision
-    foreach($mode in @(@('Tool','tool'),@('Tool and brush size','tool_brush_size'))) {
+    foreach($mode in @(@('Never','never'),@('Always','always'))) {
         Preferences
-        Choose-Cursor $mode[0] $mode[1]
+        Choose 'cursor' 'cursor_shape' 'Tool' 'tool'
+        Choose 'brush_outline' 'brush_outline' $mode[0] $mode[1]
+        Capture ('settings-tool-'+$mode[1]) -WithModel -Composed
+        Invoke-Id 'CloseButton'
+        Wait-Until {!(Model).preferences -and !(Find 'CloseButton' -Visible)} 'Preferences did not close'
         foreach($device in @('mouse','pen')) {
             $seen=@()
             foreach($id in @('pen','pencil','brush','eraser','lasso','rectangle_select')) {
@@ -104,7 +108,7 @@ try {
     if((Model).state.document_file.revision -ne $revision){throw 'Cursor hover edited the drawing'}
     Close-App
     Start-App
-    if((Model).state.settings.cursor -ne 'tool_brush_size'){throw 'Cursor mode did not survive reopening'}
+    if((Model).state.settings.cursor_shape -ne 'tool' -or (Model).state.settings.brush_outline -ne 'always'){throw 'Cursor shape and brush outline did not survive reopening'}
     $checks.persistence='passed'
     Close-App
     $checks.evidence=$run

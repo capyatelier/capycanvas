@@ -9522,26 +9522,26 @@ fn native_cursor_vectors() {
     };
     w.dispatch(UiAction::OpenSettings { page: SettingsPage::Input });
     pump(200);
-    let toggle = named::<adw::SwitchRow>(w.window.upcast_ref(), "setting-hide-cursor-while-drawing");
-    assert!(toggle.is_active());
-    toggle.set_active(false);
-    assert!(!state(&w).settings.hide_cursor_while_drawing);
-    toggle.set_active(true);
+    let outline = named::<adw::ComboRow>(w.window.upcast_ref(), "setting-brush-outline");
+    assert_eq!(outline.model().unwrap().n_items(), 3);
+    assert_eq!(outline.selected(), 1);
+    outline.set_selected(2);
+    assert_eq!(state(&w).settings.brush_outline, layer_ui::BrushOutline::Never);
+    outline.set_selected(1);
+    assert_eq!(state(&w).settings.brush_outline, layer_ui::BrushOutline::HideWhilePainting);
     let choice = named::<adw::ComboRow>(w.window.upcast_ref(), "setting-cursor");
-    assert_eq!(choice.model().unwrap().n_items(), 12);
-    for mode in [layer_ui::CursorMode::Tool, layer_ui::CursorMode::ToolBrushSize] {
-        let index = layer_ui::CursorMode::CHOICES.iter().position(|&(item, _)| item == mode).unwrap();
-        choice.set_selected(index as u32);
-        assert_eq!(state(&w).settings.cursor, mode);
-    }
+    assert_eq!(choice.model().unwrap().n_items(), 8);
+    let tool = layer_ui::CursorShape::CHOICES.iter().position(|&shape| shape == layer_ui::CursorShape::Tool).unwrap();
+    choice.set_selected(tool as u32);
+    assert_eq!(state(&w).settings.cursor_shape, layer_ui::CursorShape::Tool);
     capture_reference(&w, "../../artifacts/ui/cursors/gtk-input-settings.png", 1.0);
     w.dispatch(UiAction::CloseSettings);
     pump(200);
     w.cursor_input(Some(hover()));
     assert!(ui_session_mut(&w).canvas_cursor().is_some());
-    for mode in [layer_ui::CursorMode::Tool, layer_ui::CursorMode::ToolBrushSize] {
-        let index = layer_ui::CursorMode::CHOICES.iter().position(|&(item, _)| item == mode).unwrap();
-        w.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Cursor, value: PreferenceValue::Choice(index as u32) } });
+    for mode in [layer_ui::BrushOutline::Never, layer_ui::BrushOutline::Always] {
+        let index = layer_ui::BrushOutline::CHOICES.iter().position(|&item| item == mode).unwrap();
+        w.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::BrushOutline, value: PreferenceValue::Choice(index as u32) } });
         for command in [CommandId::Pen, CommandId::Pencil, CommandId::Brush, CommandId::Eraser, CommandId::Clone, CommandId::Lasso, CommandId::RectangleSelect] {
             w.dispatch(UiAction::Invoke { command });
             w.cursor_input(Some(hover()));

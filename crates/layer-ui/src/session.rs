@@ -1143,33 +1143,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     LayerCanvasTool::Figure { shape, .. } if self.figure_options.needs_path(shape) => self.state.colors.transparent(),
                     _ => false,
                 }) || self.engine.document().drawing_content().is_none() && !self.vector_tool_accepts() } };
-        let contact = self.interaction.pointer.is_some_and(|p| p.paint);
-        let mode = if !painting && self.state.settings.cursor.has_tool() {
-            CursorMode::Tool
-        } else if !painting {
-            CursorMode::Cross
-        } else if self.state.settings.cursor == CursorMode::None
-            && !contact
-            && (event.tool == layer_engine::ToolKind::Mouse
-                || event.flags.contains(layer_engine::SampleFlags::INDIRECT_POINTER))
-        {
-            CursorMode::Sight
-        } else {
-            self.state.settings.cursor
-        };
         if self.interaction.navigation.is_some()
             || self.layer_interaction.tool.navigation().is_some()
             || self.interaction.pointer.is_some_and(|p| !p.paint)
             || self.interaction.facts.popup_open
             || self.state.settings_open
             || self.touch.is_active()
-            // Contact ownership changes before queued ink is rendered, and ends
-            // on release/cancel without waiting for stroke backing to finish.
-            || (self.state.settings.hide_cursor_while_drawing
-                && !blocked
-                && painting
-                && contact
-                && !(self.state.settings.cursor.has_brush_size() && erasing))
         {
             return false;
         }
@@ -1178,21 +1157,40 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map_or(1.0, |v| self.state.camera.viewport[0] as f32 / v[0]);
         if blocked {
             view.center = [event.surface_position.x / scale, event.surface_position.y / scale];
-            view.mode = CursorMode::Cross;
+            view.mode = CursorShape::Cross;
             view.cancel(scale);
             return true;
         }
+        let screen = self.screen_pointer(&event);
+        let marker = match self.state.settings.cursor_shape {
+            CursorShape::Automatic if screen => CursorShape::None,
+            CursorShape::Automatic => CursorShape::Tool,
+            shape => shape,
+        };
+        let contact = self.interaction.pointer.is_some_and(|p| p.paint);
+        let outline = painting && match self.state.settings.brush_outline {
+            BrushOutline::Always => true,
+            BrushOutline::HideWhilePainting => !contact || erasing
+                || matches!(self.state.brush.tool, Tool::Blend | Tool::Liquify | Tool::Clone | Tool::Heal | Tool::SpotHeal),
+            BrushOutline::Never => false,
+        };
         let selection_brush = self.selection_stroke_active();
         let icon = if self.layer_interaction.tool == LayerCanvasTool::Paint && erasing { "eraser" }
             else if self.layer_interaction.tool == LayerCanvasTool::Paint { tools::icon(self.state.brush.preset) }
             else { ToolVariant::active(&self.state).map_or("eyedropper", |tool| tool.icon_in(&self.state)) };
-        let dabs = if !mode.has_brush_size() { Vec::new() }
+        let dabs = if !outline { Vec::new() }
         else if selection_brush || self.selection_masks.target().is_some() { self.selection_brush_cursor(event) }
         else if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.engine
                 .cursor_contacts(event, &mut self.cursor.hover, self.cursor.origin_ns)
         } else {
             Vec::new()
+        };
+        let marker = match marker {
+            CursorShape::Tool if !painting => CursorShape::Tool,
+            _ if !painting => CursorShape::Cross,
+            CursorShape::None if dabs.is_empty() && !screen => CursorShape::Sight,
+            marker => marker,
         };
         self.cursor.view(
             self.engine.backend(),
@@ -1201,11 +1199,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             &dabs,
             &self.state.camera,
             scale,
-            mode,
+            marker,
             icon,
             view,
         );
         true
+    }
+    fn screen_pointer(&self, event: &PenEvent) -> bool {
+        match event.tool {
+            layer_engine::ToolKind::Finger => true,
+            layer_engine::ToolKind::Mouse => false,
+            _ if event.flags.contains(layer_engine::SampleFlags::INDIRECT_POINTER) => false,
+            _ => self.finger.device != DeviceClass::Desktop || !matches!(self.state.platform, Platform::Mac | Platform::Web),
+        }
     }
     pub(crate) fn switches_toolbar_drawer(&self, anchor: TileAnchor) -> bool {
         self
@@ -17174,7 +17180,8 @@ mod tests {
         invoke(&mut s, CommandId::Settings);
         assert!(s.canvas_cursor().is_none());
         let settings = Settings {
-            cursor: CursorMode::Cross,
+            cursor_shape: CursorShape::Cross,
+            brush_outline: BrushOutline::Never,
             ..Settings::default()
         };
         s.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
@@ -17185,7 +17192,7 @@ mod tests {
         s.cursor_input(None);
         assert!(s.canvas_cursor().is_none());
         let old: Settings = serde_json::from_str(r#"{"theme":null,"pan_speed":1.0}"#).unwrap();
-        assert_eq!(old.cursor, CursorMode::BrushSize);
+        assert_eq!((old.cursor_shape, old.brush_outline), (CursorShape::Automatic, BrushOutline::HideWhilePainting));
     }
 
     #[test]
@@ -17193,8 +17200,7 @@ mod tests {
         let mut s = session(Platform::Gtk);
         let mut view = CanvasCursor::default();
         s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.0)));
-        s.state.settings.hide_cursor_while_drawing = true;
-        // Selection and transform tools retain their crosshair during contact.
+        s.state.settings.brush_outline = BrushOutline::HideWhilePainting;
         s.layer_interaction.tool = LayerCanvasTool::Select;
         pointer(
             &mut s,
@@ -17204,7 +17210,7 @@ mod tests {
             PointerButton::Primary,
         );
         assert!(s.update_canvas_cursor(&mut view));
-        assert_eq!(view.mode, CursorMode::Cross);
+        assert_eq!(view.mode, CursorShape::Cross);
         s.input(UiInput::Blur).unwrap();
         assert!(!s.update_canvas_cursor(&mut view));
         assert!(view.segments.is_empty());
@@ -17214,152 +17220,117 @@ mod tests {
     }
 
     #[test]
-    fn brush_size_cursors_stay_visible_for_erasing_and_transparent_paint() {
-        let mut s = session(Platform::Gtk);
-        let mut view = CanvasCursor::default();
-        for (tool, slot, input_tool, flags, erasing) in [
-            (
-                CommandId::Pen,
-                ColorSlot::Foreground,
-                ToolKind::Pen,
-                SampleFlags::PRIMARY,
-                false,
-            ),
-            (
-                CommandId::Eraser,
-                ColorSlot::Foreground,
-                ToolKind::Pen,
-                SampleFlags::PRIMARY,
-                true,
-            ),
-            (
-                CommandId::Pen,
-                ColorSlot::Transparent,
-                ToolKind::Pen,
-                SampleFlags::PRIMARY,
-                true,
-            ),
-            (
-                CommandId::Pen,
-                ColorSlot::Foreground,
-                ToolKind::Eraser,
-                SampleFlags::PRIMARY,
-                true,
-            ),
-            (
-                CommandId::Pen,
-                ColorSlot::Foreground,
-                ToolKind::Pen,
-                SampleFlags::INVERTED,
-                true,
-            ),
-        ] {
-            invoke(&mut s, tool);
-            s.dispatch(UiAction::Color {
-                action: ColorAction::Select { slot },
-            })
-            .unwrap();
-            for &(mode, _) in CursorMode::CHOICES {
-                s.state.settings.cursor = mode;
-                let outline = matches!(
-                    mode,
-                    CursorMode::BrushSize
-                        | CursorMode::BrushSizeCross
-                        | CursorMode::BrushSizeDot
-                        | CursorMode::BrushSizeSinglePixelDot
-                        | CursorMode::ToolBrushSize
-                );
-                for kind in [PointerKind::Mouse, PointerKind::Pen] {
-                    for hide in [true, false] {
-                        s.state.settings.hide_cursor_while_drawing = hide;
-                        for end in [ContactPhase::Up, ContactPhase::Cancel] {
-                            s.cursor_input(Some(PenEvent {
-                                tool: input_tool,
-                                flags,
-                                ..event(&s, 1, PenPhase::Hover, 0.0)
-                            }));
-                            assert!(s.update_canvas_cursor(&mut view));
-                            assert_eq!(!view.segments.is_empty(), mode != CursorMode::None);
-                            for phase in [ContactPhase::Down, ContactPhase::Move, end] {
-                                s.input(pointer_input(1, phase, kind, PointerButton::Primary, [225.0, 300.0], 0))
-                                .unwrap();
-                                let visible = !hide || phase == end || (erasing && outline);
-                                assert_eq!(
-                                    s.update_canvas_cursor(&mut view),
-                                    visible,
-                                    "{tool:?} {slot:?} {mode:?} {kind:?} hide={hide} {phase:?}"
-                                );
-                                assert_eq!(
-                                    !view.segments.is_empty(),
-                                    visible && mode != CursorMode::None
-                                );
-                                assert_eq!(
-                                    view.segments.iter().any(|s| s.marker == 0.0),
-                                    visible && outline
-                                );
+    fn cursor_marker_and_brush_outline_follow_input_tool_and_contact() {
+        use CursorShape as Shape;
+        let inputs = [
+            ("mouse", Platform::Gtk, DeviceClass::Desktop, ToolKind::Mouse, SampleFlags::PRIMARY, PointerKind::Mouse, false),
+            ("GTK pen", Platform::Gtk, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
+            ("GTK screenless pen", Platform::Gtk, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::INDIRECT_POINTER, PointerKind::Pen, false),
+            ("Windows pen", Platform::Windows, DeviceClass::Desktop, ToolKind::Unknown, SampleFlags::NONE, PointerKind::Pen, true),
+            ("Mac pen", Platform::Mac, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, false),
+            ("Web desktop pen", Platform::Web, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, false),
+            ("Web tablet pen", Platform::Web, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
+            ("Android pen", Platform::Android, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
+            ("iPad pen", Platform::Ios, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
+            ("finger", Platform::Android, DeviceClass::Tablet, ToolKind::Finger, SampleFlags::PRIMARY, PointerKind::Touch, true),
+        ];
+        let tools = [
+            ("Pen", CommandId::Pen, ColorSlot::Foreground, false, true, false),
+            ("Eraser", CommandId::Eraser, ColorSlot::Foreground, false, true, true),
+            ("transparent color", CommandId::Pen, ColorSlot::Transparent, false, true, true),
+            ("eraser end", CommandId::Pen, ColorSlot::Foreground, true, true, true),
+            ("Blend", CommandId::Blend, ColorSlot::Foreground, false, true, true),
+            ("Liquify", CommandId::Liquify, ColorSlot::Foreground, false, true, true),
+            ("Clone", CommandId::Clone, ColorSlot::Foreground, false, true, true),
+            ("Heal", CommandId::Heal, ColorSlot::Foreground, false, true, true),
+            ("Spot Heal", CommandId::SpotHeal, ColorSlot::Foreground, false, true, true),
+            ("Rectangle selection", CommandId::Pen, ColorSlot::Foreground, false, false, false),
+        ];
+        for (input, platform, device, kind, flags, pointer_kind, screen) in inputs {
+            let mut s = session(platform);
+            s.set_device_class(device);
+            let mut view = CanvasCursor::default();
+            for (tool, command, slot, eraser_end, painting, keeps_outline) in tools {
+                if eraser_end && !kind.is_pen() { continue; }
+                invoke(&mut s, command);
+                s.dispatch(UiAction::Color { action: ColorAction::Select { slot } }).unwrap();
+                if !painting {
+                    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: SelectionTool::Rectangle.canvas_tool(RegionSource::Visible) } }).unwrap();
+                }
+                let kind = if eraser_end { ToolKind::Eraser } else { kind };
+                for end in [ContactPhase::Up, ContactPhase::Cancel] {
+                    s.cursor_input(Some(PenEvent { tool: kind, flags, ..event(&s, 1, PenPhase::Hover, 0.0) }));
+                    let phases = [None, Some(ContactPhase::Down), Some(ContactPhase::Move), Some(end)];
+                    let phases = if pointer_kind == PointerKind::Touch { &phases[..1] } else { &phases[..] };
+                    for &phase in phases {
+                        if let Some(phase) = phase {
+                            s.input(pointer_input(1, phase, pointer_kind, PointerButton::Primary, [225.0, 300.0], 0)).unwrap();
+                        }
+                        let contact = phase.is_some_and(|phase| phase != end);
+                        for shape in CursorShape::CHOICES {
+                            for outline in BrushOutline::CHOICES {
+                                s.state.settings.cursor_shape = shape;
+                                s.state.settings.brush_outline = outline;
+                                let resolved = match shape {
+                                    Shape::Automatic if screen => Shape::None,
+                                    Shape::Automatic => Shape::Tool,
+                                    shape => shape,
+                                };
+                                let drawn = painting && match outline {
+                                    BrushOutline::Always => true,
+                                    BrushOutline::HideWhilePainting => !contact || keeps_outline,
+                                    BrushOutline::Never => false,
+                                };
+                                let marker = match resolved {
+                                    Shape::Tool if !painting => Shape::Tool,
+                                    _ if !painting => Shape::Cross,
+                                    Shape::None if !drawn && !screen => Shape::Sight,
+                                    marker => marker,
+                                };
+                                let context = format!("{input} {tool} {phase:?} {shape:?} {outline:?}");
+                                assert!(s.update_canvas_cursor(&mut view), "{context}");
+                                assert_eq!(view.mode, marker, "{context}");
+                                assert_eq!(view.segments.iter().any(|segment| segment.marker == 0.0), drawn, "{context}");
+                                assert_eq!(view.segments.iter().any(|segment| segment.marker != 0.0), marker != Shape::None, "{context}");
                             }
                         }
                     }
                 }
             }
+            s.frame(2, 2).unwrap();
+            assert_eq!(s.engine.backend().dabs, 0, "{input}: cursor updates never deposit ink");
+            s.input(UiInput::Blur).unwrap();
+            s.cursor_input(None);
+            assert!(s.canvas_cursor().is_none());
         }
-        s.frame(2, 2).unwrap();
-        assert_eq!(
-            s.engine.backend().dabs,
-            0,
-            "cursor updates never deposit ink"
-        );
     }
 
     #[test]
-    fn none_cursor_uses_sight_only_for_confirmed_indirect_hover() {
+    fn automatic_cursor_and_sight_fallback_match_the_pointer() {
         let mut s = session(Platform::Gtk);
-        s.state.settings.cursor = CursorMode::None;
-        for (tool, flags, sight) in [
-            (ToolKind::Mouse, SampleFlags::PRIMARY, true),
-            (ToolKind::Pen, SampleFlags::INDIRECT_POINTER, true),
-            (ToolKind::Eraser, SampleFlags::INDIRECT_POINTER, true),
-            (ToolKind::Pen, SampleFlags::PRIMARY, false),
-            (ToolKind::Eraser, SampleFlags::PRIMARY, false),
-            (ToolKind::Unknown, SampleFlags::NONE, false),
-        ] {
-            for hide in [true, false] {
-                s.state.settings.hide_cursor_while_drawing = hide;
-                for end in [ContactPhase::Up, ContactPhase::Cancel] {
-                    s.cursor_input(Some(PenEvent {
-                        tool,
-                        flags,
-                        ..event(&s, 1, PenPhase::Hover, 0.0)
-                    }));
-                    let hover = s.canvas_cursor().unwrap();
-                    assert_eq!(
-                        hover.mode,
-                        if sight {
-                            CursorMode::Sight
-                        } else {
-                            CursorMode::None
-                        }
-                    );
-                    assert_eq!(!hover.segments.is_empty(), sight);
-                    for phase in [ContactPhase::Down, ContactPhase::Move, end] {
-                        s.input(pointer_input(1, phase, if tool == ToolKind::Mouse { PointerKind::Mouse } else { PointerKind::Pen }, PointerButton::Primary, [225.0, 300.0], 0))
-                        .unwrap();
-                        let cursor = s.canvas_cursor();
-                        assert_eq!(
-                            cursor.is_some_and(|c| !c.segments.is_empty()),
-                            sight && phase == end
-                        );
-                        assert_eq!(
-                            s.state.settings.cursor,
-                            CursorMode::None,
-                            "fallback never changes saved settings"
-                        );
-                    }
-                }
-            }
+        let hover = |s: &mut UiSession<Recorder>, tool, flags| {
+            s.cursor_input(Some(PenEvent { tool, flags, ..event(s, 1, PenPhase::Hover, 0.0) }));
+            s.canvas_cursor().unwrap()
+        };
+        assert_eq!(hover(&mut s, ToolKind::Mouse, SampleFlags::PRIMARY).mode, CursorShape::Tool);
+        assert_eq!(hover(&mut s, ToolKind::Pen, SampleFlags::PRIMARY).mode, CursorShape::None);
+        assert_eq!(hover(&mut s, ToolKind::Pen, SampleFlags::INDIRECT_POINTER).mode, CursorShape::Tool);
+        s.state.settings.cursor_shape = CursorShape::None;
+        let outlined = hover(&mut s, ToolKind::Mouse, SampleFlags::PRIMARY);
+        assert_eq!(outlined.mode, CursorShape::None);
+        assert!(!outlined.segments.is_empty() && outlined.segments.iter().all(|segment| segment.marker == 0.0));
+        s.state.settings.brush_outline = BrushOutline::Never;
+        let sight = hover(&mut s, ToolKind::Mouse, SampleFlags::PRIMARY);
+        assert_eq!((sight.mode, sight.segments.len()), (CursorShape::Sight, 1));
+        let pen = hover(&mut s, ToolKind::Pen, SampleFlags::PRIMARY);
+        assert_eq!((pen.mode, pen.segments.len()), (CursorShape::None, 0));
+        for platform in [Platform::Mac, Platform::Web] {
+            let mut s = session(platform);
+            s.state.settings.brush_outline = BrushOutline::Never;
+            assert_eq!(hover(&mut s, ToolKind::Pen, SampleFlags::PRIMARY).mode, CursorShape::Tool, "{platform:?}");
+            s.set_device_class(DeviceClass::Tablet);
+            assert_eq!(hover(&mut s, ToolKind::Pen, SampleFlags::PRIMARY).mode, CursorShape::None, "{platform:?}");
         }
-        s.input(UiInput::Blur).unwrap();
-        assert!(s.canvas_cursor().is_none());
     }
 
     #[test]
@@ -17373,7 +17344,13 @@ mod tests {
         }
         for platform in Platform::ALL {
             let mut s = session(platform);
-            s.state.settings.cursor = CursorMode::Tool;
+            let shape = |s: &mut UiSession<Recorder>, cursor_shape, brush_outline| {
+                s.state.settings.cursor_shape = cursor_shape;
+                s.state.settings.brush_outline = brush_outline;
+                s.canvas_cursor().unwrap()
+            };
+            s.state.settings.cursor_shape = CursorShape::Tool;
+            s.state.settings.brush_outline = BrushOutline::Never;
             for group in ToolGroup::ALL {
                 invoke(&mut s, group.tool().command());
                 s.dispatch(UiAction::SelectToolGroup { group }).unwrap();
@@ -17381,13 +17358,11 @@ mod tests {
                 let cursor = s.canvas_cursor().unwrap();
                 assert_eq!(cursor.segments.len(), 1);
                 assert_eq!(cursor.segments[0].marker, layer_render::tool_cursor_marker(tools::icon(s.state.brush.preset)).unwrap());
-                s.state.settings.cursor = CursorMode::BrushSize;
-                let outline = s.canvas_cursor().unwrap().segments;
-                s.state.settings.cursor = CursorMode::ToolBrushSize;
-                let combined = s.canvas_cursor().unwrap();
+                let outline = shape(&mut s, CursorShape::None, BrushOutline::Always).segments;
+                let combined = shape(&mut s, CursorShape::Tool, BrushOutline::Always);
                 assert_eq!(&combined.segments[..combined.segments.len() - 1], outline);
                 assert_eq!(&combined.segments[combined.segments.len() - 1..], cursor.segments);
-                s.state.settings.cursor = CursorMode::Tool;
+                shape(&mut s, CursorShape::Tool, BrushOutline::Never);
             }
             invoke(&mut s, CommandId::Eraser);
             for kind in SelectionTool::ALL {
@@ -17395,10 +17370,9 @@ mod tests {
                 s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.)));
                 let cursor = s.canvas_cursor().unwrap();
                 assert_eq!(cursor.segments[0].marker, layer_render::tool_cursor_marker(kind.command().icon().unwrap()).unwrap());
-                s.state.settings.cursor = CursorMode::ToolBrushSize;
-                let combined = s.canvas_cursor().unwrap();
+                let combined = shape(&mut s, CursorShape::Tool, BrushOutline::Always);
                 assert_eq!(combined.segments.iter().any(|segment| segment.marker == 0.), kind == SelectionTool::Brush);
-                s.state.settings.cursor = CursorMode::Tool;
+                shape(&mut s, CursorShape::Tool, BrushOutline::Never);
             }
             for shape in [FigureShape::Line, FigureShape::Rectangle, FigureShape::Ellipse, FigureShape::Path] {
                 s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape, paint: FigurePaint::Outline } } }).unwrap();
@@ -17430,14 +17404,16 @@ mod tests {
             s.set_viewport([500.0, 500.0], [pixels, pixels]).unwrap();
             s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.0)));
             let scale = pixels as f32 / 500.0;
-            s.state.settings.cursor = CursorMode::BrushSize;
+            s.state.settings.cursor_shape = CursorShape::None;
+            s.state.settings.brush_outline = BrushOutline::Always;
             let outline = s.canvas_cursor().unwrap().segments;
-            for &(mode, _) in CursorMode::CHOICES {
-                s.state.settings.cursor = mode;
+            for (shape, brush_outline) in CursorShape::CHOICES.into_iter().flat_map(|shape| BrushOutline::CHOICES.map(|outline| (shape, outline))) {
+                s.state.settings.cursor_shape = shape;
+                s.state.settings.brush_outline = brush_outline;
                 let cursor = s.canvas_cursor().unwrap();
                 let markers: Vec<_> = cursor.segments.iter().filter(|s| s.marker != 0.0).collect();
-                match mode {
-                    CursorMode::SinglePixelDot | CursorMode::BrushSizeSinglePixelDot => {
+                match shape {
+                    CursorShape::SinglePixelDot => {
                         assert_eq!(markers.len(), 1);
                         for axis in 0..2 {
                             let start = markers[0].from[axis] * scale;
@@ -17446,27 +17422,27 @@ mod tests {
                             assert!((end - start - 1.0).abs() < 0.001);
                         }
                     }
-                    CursorMode::Triangle => {
+                    CursorShape::Triangle => {
                         assert_eq!(markers.len(), 1);
                         assert_eq!(markers[0].from, cursor.center);
                         assert_eq!(markers[0].marker, 3.0);
                     }
-                    CursorMode::Sight => {
+                    CursorShape::Sight => {
                         assert_eq!(markers.len(), 1);
                         assert_eq!(markers[0].marker, 5.0);
                         assert_eq!(markers[0].to[0] - markers[0].from[0], 14.0);
                     }
-                    CursorMode::Cross | CursorMode::BrushSizeCross => {
+                    CursorShape::Cross => {
                         assert_eq!(markers.len(), 1);
                         assert_eq!(markers[0].marker, 4.0);
                         assert_eq!(markers[0].to[0] - markers[0].from[0], 10.0);
                     }
-                    CursorMode::Dot | CursorMode::BrushSizeDot => {
+                    CursorShape::Dot => {
                         assert_eq!(markers.len(), 1);
                         assert_eq!(markers[0].marker, 4.0);
                         assert_eq!(markers[0].to[0] - markers[0].from[0], 3.0);
                     }
-                    CursorMode::Tool | CursorMode::ToolBrushSize => {
+                    CursorShape::Tool => {
                         assert_eq!(markers.len(), 1);
                         assert_eq!(markers[0].marker, layer_render::tool_cursor_marker("pen").unwrap());
                         for axis in 0..2 {
@@ -17474,17 +17450,17 @@ mod tests {
                             assert!((markers[0].to[axis] - markers[0].from[axis] - 20.).abs() < 0.001);
                         }
                     }
-                    _ => assert!(markers.is_empty()),
+                    CursorShape::Automatic | CursorShape::None => assert!(markers.is_empty()),
                 }
                 let actual: Vec<_> = cursor
                     .segments
                     .into_iter()
                     .filter(|s| s.marker == 0.0)
                     .collect();
-                if mode.has_brush_size() {
-                    assert_eq!(actual, outline);
-                } else {
+                if brush_outline == BrushOutline::Never {
                     assert!(actual.is_empty());
+                } else {
+                    assert_eq!(actual, outline);
                 }
             }
         }

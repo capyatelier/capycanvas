@@ -1,5 +1,7 @@
 {
+  "brush_outline": "hide_while_painting",
   "cursor": "brush_size",
+  "cursor_shape": "none",
   "dark_base": "#333333",
   "feedback": true,
   "finger_drawing": "auto",

@@ -65,21 +65,24 @@ function Check-InputPreferences {
         (Control $expected[$index] -Name -Type ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
         Wait-Until {(Preference 'Cursor shape').kind.selected -eq $index} 'Cursor choice did not apply';Start-Sleep -Milliseconds 200
     }
-    if(!(Preference 'Hide cursor when painting').kind.active){throw 'Drawing cursor hiding is not enabled by default'}
-    (Preference-Switch 'Hide cursor when painting').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-    Wait-Until {!(Preference 'Hide cursor when painting').kind.active} 'Cursor hiding did not disable'
-    (Preference-Switch 'Hide cursor when painting').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+    if((Preference 'Brush outline').kind.selected -ne 1){throw 'Brush outline does not hide while painting by default'}
+    $outlines=@((Preference 'Brush outline').kind.options)
+    foreach($index in @(2,0,1)){
+        (Control 'Brush outline' -Name -Type ([System.Windows.Automation.ControlType]::ComboBox)).GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+        (Control $outlines[$index] -Name -Type ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+        Wait-Until {(Preference 'Brush outline').kind.selected -eq $index} 'Brush outline choice did not apply';Start-Sleep -Milliseconds 200
+    }
     if(!(Preference 'Use Windows stroke prediction').kind.active -or (Preference 'Prediction amount').enabled){throw 'Native prediction defaults differ'}
     (Preference-Switch 'Use Windows stroke prediction').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
     Wait-Until {!(Preference 'Use Windows stroke prediction').kind.active -and (Preference 'Prediction amount').enabled} 'Shared prediction fallback did not enable'
     (Preference-Switch 'Use Windows stroke prediction').GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
     (Control 'Cursor shape' -Name -Type ([System.Windows.Automation.ControlType]::ComboBox)).GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
-    (Control 'Brush size' -Name -Type ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+    (Control $expected[0] -Name -Type ([System.Windows.Automation.ControlType]::ListItem)).GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Capture 'input-preferences' -WithModel
     $dialog=Control 'Preferences' -Name -Type ([System.Windows.Automation.ControlType]::Window)
     (Control 'CloseButton' -Within $dialog).GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Wait-Until {!(Model).preferences} 'Input preferences did not close'
-    Write-Output 'PASS: All ten cursor modes, painting cursor visibility, native/shared prediction preferences'
+    Write-Output 'PASS: All cursor shapes and brush outline choices, native/shared prediction preferences'
 }
 function Set-Theme([string]$Theme) {
     & (Join-Path $PSScriptRoot 'open-application-menu.ps1') -Root $root -Name 'Edit'

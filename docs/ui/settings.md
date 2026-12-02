@@ -50,32 +50,41 @@ and closes with the field.
 About ends with a read-only two-column row, Dedicated to / Nagu, after Source
 code. Application license shows its value without a description.
 
-**Cursor shape** is one shared setting for canvas tools, with None first,
-followed by Cross, Triangle, Dot, Single-pixel dot, Sight and Tool, then Brush
-size, Tool and brush size, and brush-size outlines with a cross, a dot, or a
-single-pixel dot. The brush-size options retain the resolved brush-tip shape and
-dynamics. Existing saved cursor modes remain valid, and Reset still selects the
-brush-size outline.
-Single-pixel markers occupy one physical display pixel at any host scale.
-Dot is a tiny cross. Cross, Dot, and Sight use dark strokes with a light surround;
-Sight also has a center dot. Their silhouettes match the shared dropdown icons.
+**Cursor shape** and **Brush outline**, in Input's Pointer group, are shared
+settings for canvas tools. Cursor shape picks the marker at the pointer:
+Automatic, None, Cross, Triangle, Dot, Single-pixel dot, Sight or Tool.
+Automatic shows Tool for a mouse, trackpad or screenless pen and None for a
+screen pen or finger. Single-pixel markers occupy one physical display pixel at
+any host scale. Dot is a tiny cross. Cross, Dot, and Sight use dark strokes
+with a light surround; Sight also has a center dot. Their silhouettes match the
+shared dropdown icons.
 
 Tool shows the active tool's shared icon with its working point at the pointer:
 the pen nib, brush bristles or eraser edge. Geometric shapes use their center.
 It follows the selected medium, selection tool and figure or gradient shape, and shows the
-Eraser when erasing. Tool and brush size adds the resolved brush-tip outline for
-brush tools; other tools keep their icon. Tool icons stay the same screen size
+Eraser when erasing. Tool icons stay the same screen size
 while zooming and have dark silhouettes with a light surround on either theme.
+Tools that don't paint show their icon when the marker is Tool, and Cross
+otherwise.
 
-With None selected, mouse and trackpad hover still show Sight. Confirmed
-screenless tablet pens do too; display pens and pens whose device type is unknown
-stay hidden. GTK reads the tablet's native pointer property, and Windows reads
-the native pen device type. Hosts without that information leave pens unknown.
-This only changes cursor presentation: screenless pens retain pen input behavior.
+Brush outline draws the resolved brush-tip outline, with its shape and
+dynamics, for brush tools and the selection brush. Always shows it while
+hovering and painting. Hide while painting shows it while hovering and hides
+it during a painting contact, except for tools that change paint already on
+the canvas: the Eraser, transparent color, a pen's eraser end, Blend, Liquify,
+Clone, Heal and Spot Heal. Never hides it everywhere. Neither setting hides the
+marker during contact. Reset selects Automatic and Hide while painting;
+upgrading keeps a painter's earlier marker and outline instead.
 
-**Hide cursor when painting** hides the painting cursor during contact, except
-that brush-size outlines and their center markers stay visible for the Eraser,
-transparent color, and a pen's physical eraser. None stays invisible during contact.
+A mouse pointer never disappears: on a mouse, trackpad or screenless pen, None
+shows Sight whenever no outline is visible. A screen pen or finger shows
+nothing in that case. Fingers are screen pointers and mice are not. A pen the
+host reports as screenless is screenless: GTK reads the tablet's native pointer
+property, and Windows reads the native pen device type. Other pens are screen
+pens on phones and tablets. On desktops, macOS and Web pens are screenless,
+because those hosts cannot tell a pen display from a screenless tablet, while
+GTK and Windows keep unconfirmed pens as screen pens. This only changes cursor
+presentation: screenless pens retain pen input behavior.
 The shared Rust cursor model and GPU presenter apply this behavior on every host.
 
 **Use Pass Through for new groups**, in the Color page's Layers group, is off by
@@ -386,7 +395,10 @@ A type or meaning change, including a fixed array's length, needs a concrete
 conversion of the raw JSON before typed validation. Keep conversions from
 1.0.15 onward so painters can skip releases; do not add speculative steps or
 conversions for unreleased formats. Editing version 1 extends the two region
-sources with Auto and converts numeric smoothing to Smooth edges.
+sources with Auto and converts numeric smoothing to Smooth edges. Preferences
+fill a missing or unreadable `cursor_shape` and `brush_outline` from the
+released `cursor` and `hide_cursor_while_drawing` keys, and saving still writes
+those keys with the closest released look for older builds.
 Merged saves can retain old versions and keys, so every conversion must be safe
 to rerun on a partly upgraded document, filling or repairing only what the current
 format lacks and preserving current fields already present.

@@ -456,7 +456,7 @@ class BrushBenchmarkInstrumentation : Instrumentation() {
                 .put("feedback", prediction).put("platform_prediction", false)
                 .put("prediction_ms", arguments.getString("horizon")?.toInt() ?: 16)
             arguments.getString("theme")?.let { check(it in listOf("light", "dark")); settings.put("theme", it) }
-            if (visualBackground) settings.put("cursor", "none")
+            if (visualBackground) settings.put("cursor_shape", "none").put("brush_outline", "never")
             action(obj("type" to "restore_settings", "settings" to settings))
             SystemClock.sleep(1500)
             waitFor { host.snapshot?.optBoolean("brush_ready") == true }

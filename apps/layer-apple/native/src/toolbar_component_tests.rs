@@ -174,7 +174,7 @@ fn apple_preferences_publish_trigger_pages_with_touch_and_pen_settings() {
                 else { vec!["Pointer", "Pen response", "Eraser end", "Navigation"] });
             assert_eq!(input_groups[0]["rows"].as_array().unwrap().iter()
                 .map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
-                ["cursor", "hide_cursor_while_drawing"]);
+                ["cursor", "brush_outline"]);
             assert_eq!(input_groups.last().unwrap()["rows"].as_array().unwrap().iter()
                 .map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
                 ["wheel_behavior", "pan_speed", "zoom_speed"]);

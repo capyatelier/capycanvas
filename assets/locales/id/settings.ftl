@@ -49,7 +49,7 @@ settings-pointer = Penunjuk
 
 settings-cursor-shape = Bentuk kursor
 
-settings-hide-cursor-when-painting = Sembunyikan kursor saat melukis
+settings-brush-outline = Garis luar kuas
 
 settings-pen-response = Respons pena
 
@@ -113,14 +113,13 @@ settings-single-pixel-dot = Titik satu piksel
 
 settings-sight = Bidikan
 
-settings-tool-and-brush-size = Alat dan ukuran kuas
-settings-brush-size = Ukuran kuas
+settings-cursor-automatic = Otomatis
+settings-brush-outline-always = Selalu
 
-settings-brush-size-and-cross = Ukuran kuas dan silang
+settings-brush-outline-hide-while-painting = Sembunyikan saat melukis
 
-settings-brush-size-and-dot = Ukuran kuas dan titik
+settings-brush-outline-never = Tidak pernah
 
-settings-brush-size-and-single-pixel-dot = Ukuran kuas dan titik satu piksel
 
 settings-looking-up = Menengadah
 

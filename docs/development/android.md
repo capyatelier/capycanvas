@@ -425,8 +425,9 @@ Viewport navigation, profiling and attribution do not support this barrier.
     adjustment above a Solid Color fill.
   - `-e motion pan|pinch|rotate` measures touch navigation;
     `-e motion smooth_zoom -e zoomDirection horizontal|vertical` measures the
-    Zoom tool with stylus input; `-e motion hover -e cursor tool` or
-    `tool_brush_size` moves tool cursors without ink. The default `stroke` draws,
+    Zoom tool with stylus input; `-e motion hover -e cursor tool` moves the tool
+    cursor and brush outline without ink, and `-e brushOutline never` leaves only
+    the tool. The default `stroke` draws,
     with `osInput`, `canvasSize`, `brushSize`, `intervalMs`, `durationMs`,
     `repeats`, `blending` and `label`. Set `radiusX`, `radiusY` in surface pixels
     for a contained tier workload.

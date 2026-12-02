@@ -92,7 +92,7 @@ impl ZenIcon {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Settings {
     pub version: u32,
     pub new_document: NewDocumentSettings,
@@ -114,8 +114,8 @@ pub struct Settings {
     pub pressure_curve: layer_core::PressureResponse,
     #[serde(deserialize_with = "crate::lenient::map")]
     pub tilt_calibrations: BTreeMap<String,layer_core::TiltCalibration>,
-    pub cursor: CursorMode,
-    pub hide_cursor_while_drawing: bool,
+    pub cursor_shape: CursorShape,
+    pub brush_outline: BrushOutline,
     pub pan_speed: f32,
     pub zoom_speed: f32,
     pub zoom_tool: ZoomToolSettings,
@@ -170,6 +170,24 @@ impl VectorEraser {
         }
     }
 }
+impl Serialize for Settings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            #[serde(flatten, serialize_with = "Settings::serialize")]
+            settings: &'a Settings,
+            cursor: crate::cursor::LegacyCursor,
+            hide_cursor_while_drawing: bool,
+        }
+        let (cursor, hide_cursor_while_drawing) = crate::cursor::LegacyCursor::mirror(self.cursor_shape, self.brush_outline);
+        Saved { settings: self, cursor, hide_cursor_while_drawing }.serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for Settings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Settings::deserialize(deserializer)
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -190,8 +208,8 @@ impl Default for Settings {
             selection_painting: Default::default(),
             pressure_curve: layer_core::PressureResponse::default(),
             tilt_calibrations: BTreeMap::new(),
-            cursor: CursorMode::default(),
-            hide_cursor_while_drawing: true,
+            cursor_shape: CursorShape::default(),
+            brush_outline: BrushOutline::default(),
             pan_speed: 1.0,
             zoom_speed: 1.0,
             zoom_tool: ZoomToolSettings::default(),
@@ -265,8 +283,10 @@ impl Settings {
     }
     pub fn restore_localized(saved: &str, localization: &Localizer) -> Self {
         if saved.len() > Self::MAX_FILE_BYTES { return Self::default(); }
+        let mut value = serde_json::from_str(saved).unwrap_or_default();
+        crate::cursor::LegacyCursor::adopt(&mut value);
         let mut restored = crate::saved_state::restore_fields(
-            serde_json::from_str(saved).unwrap_or_default(), Self::default,
+            value, Self::default,
             |settings| settings.validate_localized(localization).is_ok(),
         );
         restored.version = 1;
@@ -417,7 +437,7 @@ pub enum PreferenceId {
     LightBase,
     Accent,
     Cursor,
-    HideCursorWhileDrawing,
+    BrushOutline,
     FingerDrawing,
     PanSpeed,
     ZoomSpeed,
@@ -457,7 +477,7 @@ impl PreferenceId {
             Self::LightBase => "light-base",
             Self::Accent => "accent",
             Self::Cursor => "cursor",
-            Self::HideCursorWhileDrawing => "hide-cursor-while-drawing",
+            Self::BrushOutline => "brush-outline",
             Self::FingerDrawing => "finger-drawing",
             Self::PanSpeed => "pan-speed",
             Self::ZoomSpeed => "zoom-speed",
@@ -974,20 +994,23 @@ pub enum HostRequestKind {
     Paper { request: crate::paper_library::PaperRequest },
 }
 
-fn cursor_label(value: CursorMode, localizer: &Localizer) -> String {
+fn cursor_label(value: CursorShape, localizer: &Localizer) -> String {
     localizer.text(match value {
-        CursorMode::None => MessageId::SETTINGS_NONE,
-        CursorMode::Cross => MessageId::SETTINGS_CROSS,
-        CursorMode::Triangle => MessageId::SETTINGS_TRIANGLE,
-        CursorMode::Dot => MessageId::SETTINGS_DOT,
-        CursorMode::SinglePixelDot => MessageId::SETTINGS_SINGLE_PIXEL_DOT,
-        CursorMode::Sight => MessageId::SETTINGS_SIGHT,
-        CursorMode::BrushSize => MessageId::SETTINGS_BRUSH_SIZE,
-        CursorMode::BrushSizeCross => MessageId::SETTINGS_BRUSH_SIZE_AND_CROSS,
-        CursorMode::BrushSizeDot => MessageId::SETTINGS_BRUSH_SIZE_AND_DOT,
-        CursorMode::BrushSizeSinglePixelDot => MessageId::SETTINGS_BRUSH_SIZE_AND_SINGLE_PIXEL_DOT,
-        CursorMode::Tool => MessageId::SETTINGS_TOOL,
-        CursorMode::ToolBrushSize => MessageId::SETTINGS_TOOL_AND_BRUSH_SIZE,
+        CursorShape::Automatic => MessageId::SETTINGS_CURSOR_AUTOMATIC,
+        CursorShape::None => MessageId::SETTINGS_NONE,
+        CursorShape::Cross => MessageId::SETTINGS_CROSS,
+        CursorShape::Triangle => MessageId::SETTINGS_TRIANGLE,
+        CursorShape::Dot => MessageId::SETTINGS_DOT,
+        CursorShape::SinglePixelDot => MessageId::SETTINGS_SINGLE_PIXEL_DOT,
+        CursorShape::Sight => MessageId::SETTINGS_SIGHT,
+        CursorShape::Tool => MessageId::SETTINGS_TOOL,
+    }).to_string()
+}
+fn outline_label(value: BrushOutline, localizer: &Localizer) -> String {
+    localizer.text(match value {
+        BrushOutline::Always => MessageId::SETTINGS_BRUSH_OUTLINE_ALWAYS,
+        BrushOutline::HideWhilePainting => MessageId::SETTINGS_BRUSH_OUTLINE_HIDE_WHILE_PAINTING,
+        BrushOutline::Never => MessageId::SETTINGS_BRUSH_OUTLINE_NEVER,
     }).to_string()
 }
 fn zen_label(value: ZenIcon, localizer: &Localizer) -> String {
@@ -1265,23 +1288,20 @@ impl Settings {
                             "",
                             PreferenceKind::Choice {
                                 presentation: ChoicePresentation::Dropdown,
-                                options: CursorMode::CHOICES.iter().map(|c| cursor_label(c.0, localizer)).collect(),
-                                icons: CursorMode::CHOICES
-                                    .iter()
-                                    .map(|(mode, _)| mode.icon().into())
-                                    .collect(),
-                                selected: CursorMode::CHOICES
-                                    .iter()
-                                    .position(|c| c.0 == self.cursor)
-                                    .unwrap() as u32,
+                                options: CursorShape::CHOICES.iter().map(|&shape| cursor_label(shape, localizer)).collect(),
+                                icons: CursorShape::CHOICES.iter().map(|shape| shape.icon().into()).collect(),
+                                selected: CursorShape::CHOICES.iter().position(|&shape| shape == self.cursor_shape).unwrap() as u32,
                             },
                         ),
                         row(
-                            HideCursorWhileDrawing,
-                            &localizer.text(MessageId::SETTINGS_HIDE_CURSOR_WHEN_PAINTING),
+                            BrushOutline,
+                            &localizer.text(MessageId::SETTINGS_BRUSH_OUTLINE),
                             "",
-                            PreferenceKind::Switch {
-                                active: self.hide_cursor_while_drawing,
+                            PreferenceKind::Choice {
+                                presentation: ChoicePresentation::Dropdown,
+                                options: crate::BrushOutline::CHOICES.iter().map(|&outline| outline_label(outline, localizer)).collect(),
+                                icons: crate::BrushOutline::CHOICES.iter().map(|outline| outline.icon().into()).collect(),
+                                selected: crate::BrushOutline::CHOICES.iter().position(|&outline| outline == self.brush_outline).unwrap() as u32,
                             },
                         ),
                     ],
@@ -1562,11 +1582,9 @@ impl Settings {
             Transparency => {
                 self.transparency = crate::Transparency::CHOICES[value.choice().unwrap() as usize].0
             }
-            Cursor => self.cursor = CursorMode::CHOICES[value.choice().unwrap() as usize].0,
+            Cursor => self.cursor_shape = CursorShape::CHOICES[value.choice().unwrap() as usize],
+            BrushOutline => self.brush_outline = crate::BrushOutline::CHOICES[value.choice().unwrap() as usize],
             FingerDrawing => self.finger_drawing = crate::FingerDrawing::ALL[value.choice().unwrap() as usize],
-            HideCursorWhileDrawing => {
-                self.hide_cursor_while_drawing = matches!(value, PreferenceValue::Bool(true))
-            }
             ZenIcon => self.zen_icon = crate::ZenIcon::CHOICES[value.choice().unwrap() as usize].0,
             ZenShowCapy => self.zen_show_capy = matches!(value, PreferenceValue::Bool(true)),
             DarkBase | LightBase => {
@@ -2522,59 +2540,139 @@ mod copy_tests {
     }
 
     #[test]
-    fn cursor_choices_preserve_saved_modes_and_reset_after_reordering() {
-        assert_eq!(CursorMode::CHOICES[0], (CursorMode::None, "None"));
-        for platform in Platform::ALL {
-            for saved in [
-                "brush_size",
-                "brush_size_cross",
-                "cross",
-                "dot",
-                "none",
-                "triangle",
-                "single_pixel_dot",
-                "sight",
-                "brush_size_dot",
-                "brush_size_single_pixel_dot",
-                "tool",
-                "tool_brush_size",
-            ] {
-                let mut settings: Settings =
-                    serde_json::from_value(serde_json::json!({ "cursor": saved })).unwrap();
-                let row = settings.field(PreferenceId::Cursor, platform).unwrap();
-                let PreferenceKind::Choice {
-                    options,
-                    icons,
-                    selected,
-                    ..
-                } = row.kind
-                else {
-                    panic!()
+    fn saved_cursor_settings_convert_released_keys_and_mirror_them_for_older_builds() {
+        use serde_json::json;
+        let released = [
+            ("brush_size", CursorShape::None, true),
+            ("brush_size_cross", CursorShape::Cross, true),
+            ("cross", CursorShape::Cross, false),
+            ("dot", CursorShape::Dot, false),
+            ("none", CursorShape::None, false),
+            ("triangle", CursorShape::Triangle, false),
+            ("single_pixel_dot", CursorShape::SinglePixelDot, false),
+            ("sight", CursorShape::Sight, false),
+            ("brush_size_dot", CursorShape::Dot, true),
+            ("brush_size_single_pixel_dot", CursorShape::SinglePixelDot, true),
+            ("tool", CursorShape::Tool, false),
+            ("tool_brush_size", CursorShape::Tool, true),
+        ];
+        let restored = |saved: serde_json::Value| {
+            let settings = Settings::restore(&saved.to_string());
+            (settings.cursor_shape, settings.brush_outline)
+        };
+        for (cursor, shape, brush_size) in released {
+            for (hide, hidden) in [(json!(true), true), (json!(false), false), (json!("unreadable"), true)] {
+                let outline = match (brush_size, hidden) {
+                    (false, _) => BrushOutline::Never,
+                    (true, true) => BrushOutline::HideWhilePainting,
+                    (true, false) => BrushOutline::Always,
                 };
-                assert_eq!(options.len(), 12);
-                assert_eq!(icons.len(), options.len());
-                assert_eq!(CursorMode::CHOICES[selected as usize].0, settings.cursor);
-                settings
-                    .edit(
-                        PreferenceId::Cursor,
-                        PreferenceValue::Choice(selected),
-                        platform,
-                    )
-                    .unwrap();
-                assert_eq!(serde_json::to_value(&settings).unwrap()["cursor"], saved);
-                settings
-                    .edit(PreferenceId::Cursor, PreferenceValue::Choice(0), platform)
-                    .unwrap();
-                assert_eq!(settings.cursor, CursorMode::None);
-                PreferencesState::default().edit(
-                    &mut settings,
-                    PreferenceAction::Reset {
-                        id: PreferenceId::Cursor,
-                    },
-                    platform,
-                 &Localizer::shared(UiLanguage::English));
-                assert_eq!(settings.cursor, CursorMode::BrushSize);
+                let saved = json!({"cursor": cursor, "hide_cursor_while_drawing": hide});
+                assert_eq!(restored(saved.clone()), (shape, outline), "{saved}");
+                let mut unreadable = saved.clone();
+                unreadable["zoom_speed"] = json!(-1.0);
+                unreadable["theme"] = json!(17);
+                assert_eq!(restored(unreadable.clone()), (shape, outline), "{unreadable}");
+                let mut newer = saved.clone();
+                newer["cursor_shape"] = json!("future");
+                newer["brush_outline"] = json!({"future": true});
+                assert_eq!(restored(newer.clone()), (shape, outline), "{newer}");
+                newer["cursor_shape"] = json!("sight");
+                assert_eq!(restored(newer.clone()), (CursorShape::Sight, outline), "{newer}");
+                newer["brush_outline"] = json!("never");
+                assert_eq!(restored(newer.clone()), (CursorShape::Sight, BrushOutline::Never), "{newer}");
             }
+            let missing = json!({"cursor": cursor});
+            assert_eq!(restored(missing.clone()).1, if brush_size { BrushOutline::HideWhilePainting } else { BrushOutline::Never }, "{missing}");
+        }
+        let defaults = (CursorShape::Automatic, BrushOutline::HideWhilePainting);
+        for saved in [json!({}), json!({"hide_cursor_while_drawing": false}), json!({"cursor": "future"}),
+            json!({"cursor_shape": "future", "brush_outline": "future"}), json!({"cursor": 3, "theme": 17})] {
+            assert_eq!(restored(saved.clone()), defaults, "{saved}");
+        }
+        assert_eq!(restored(json!({"brush_outline": "always", "cursor": "cross"})), (CursorShape::Cross, BrushOutline::Always));
+        assert_eq!(restored(json!({"cursor_shape": "automatic", "cursor": "tool"})), (CursorShape::Automatic, BrushOutline::Never));
+
+        let mirrored = [
+            (CursorShape::Automatic, "automatic", "brush_size", "none"),
+            (CursorShape::None, "none", "brush_size", "none"),
+            (CursorShape::Cross, "cross", "brush_size_cross", "cross"),
+            (CursorShape::Triangle, "triangle", "brush_size", "triangle"),
+            (CursorShape::Dot, "dot", "brush_size_dot", "dot"),
+            (CursorShape::SinglePixelDot, "single_pixel_dot", "brush_size_single_pixel_dot", "single_pixel_dot"),
+            (CursorShape::Sight, "sight", "brush_size_cross", "sight"),
+            (CursorShape::Tool, "tool", "tool_brush_size", "tool"),
+        ];
+        assert_eq!(mirrored.map(|row| row.0), CursorShape::CHOICES);
+        for (shape, name, outlined, plain) in mirrored {
+            for (outline, outline_name, cursor, hide) in [
+                (BrushOutline::Always, "always", outlined, false),
+                (BrushOutline::HideWhilePainting, "hide_while_painting", outlined, true),
+                (BrushOutline::Never, "never", plain, false),
+            ] {
+                let settings = Settings { cursor_shape: shape, brush_outline: outline, ..Settings::default() };
+                let saved = serde_json::to_value(&settings).unwrap();
+                assert_eq!(
+                    [&saved["cursor_shape"], &saved["brush_outline"], &saved["cursor"], &saved["hide_cursor_while_drawing"]],
+                    [&json!(name), &json!(outline_name), &json!(cursor), &json!(hide)],
+                );
+                assert_eq!(Settings::restore(&saved.to_string()), settings);
+                assert_eq!(serde_json::from_value::<Settings>(saved.clone()).unwrap(), settings);
+                let mut older = saved.clone();
+                older.as_object_mut().unwrap().retain(|key, _| key != "cursor_shape" && key != "brush_outline");
+                assert_eq!(restored(older).1, outline, "{shape:?} {outline:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_preferences_offer_cursor_shape_and_brush_outline_on_every_platform() {
+        for platform in Platform::ALL {
+            let mut settings = Settings::default();
+            let page = settings.pages(platform).into_iter().find(|page| page.id == SettingsPage::Input).unwrap();
+            let mut titles = vec!["Pointer", "Pen response", "Eraser end"];
+            if platform.pen_buttons() { titles.push("Pen buttons"); }
+            titles.push("Navigation");
+            assert_eq!(page.groups.iter().map(|group| group.title.as_str()).collect::<Vec<_>>(), titles, "{platform:?}");
+            for (title, ids) in [
+                ("Pointer", vec![PreferenceId::Cursor, PreferenceId::BrushOutline]),
+                ("Navigation", vec![PreferenceId::WheelBehavior, PreferenceId::PanSpeed, PreferenceId::ZoomSpeed]),
+            ] {
+                let group = page.groups.iter().find(|group| group.title == title).unwrap();
+                assert_eq!(group.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
+            }
+            for (id, title, labels, icons, selected) in [
+                (PreferenceId::Cursor, "Cursor shape",
+                    vec!["Automatic", "None", "Cross", "Triangle", "Dot", "Single-pixel dot", "Sight", "Tool"],
+                    vec!["taper-auto", "cursor-none", "cursor-cross", "cursor-triangle", "cursor-dot", "cursor-single-pixel-dot", "cursor-sight", "cursor-tool"], 0),
+                (PreferenceId::BrushOutline, "Brush outline", vec!["Always", "Hide while painting", "Never"],
+                    vec!["brush-outline-always", "brush-outline-hide-while-painting", "brush-outline-never"], 1),
+            ] {
+                let row = settings.field(id, platform).unwrap();
+                assert_eq!(row.title, title);
+                assert!(row.description.is_empty());
+                let PreferenceKind::Choice { presentation, options, icons: row_icons, selected: row_selected } = row.kind else { panic!("{id:?}") };
+                assert_eq!(presentation, ChoicePresentation::Dropdown);
+                assert_eq!((options, row_icons, row_selected), (labels.iter().map(|label| label.to_string()).collect(), icons.iter().map(|icon| icon.to_string()).collect(), selected));
+                assert!(settings.edit(id, PreferenceValue::Bool(false), platform).is_err());
+                assert!(settings.edit(id, PreferenceValue::Choice(labels.len() as u32), platform).is_err());
+                assert!(!settings.field(id, platform).unwrap().reset.unwrap().enabled);
+            }
+            for (index, shape) in CursorShape::CHOICES.into_iter().enumerate() {
+                settings.edit(PreferenceId::Cursor, PreferenceValue::Choice(index as u32), platform).unwrap();
+                assert_eq!(settings.cursor_shape, shape);
+            }
+            for (index, outline) in BrushOutline::CHOICES.into_iter().enumerate() {
+                settings.edit(PreferenceId::BrushOutline, PreferenceValue::Choice(index as u32), platform).unwrap();
+                assert_eq!(settings.brush_outline, outline);
+            }
+            assert_eq!(Settings::restore(&serde_json::to_string(&settings).unwrap()), settings);
+            for id in [PreferenceId::Cursor, PreferenceId::BrushOutline] {
+                assert!(settings.field(id, platform).unwrap().reset.unwrap().enabled);
+                PreferencesState::default().edit(&mut settings, PreferenceAction::Reset { id }, platform, &Localizer::shared(UiLanguage::English));
+            }
+            assert_eq!((settings.cursor_shape, settings.brush_outline), (CursorShape::Automatic, BrushOutline::HideWhilePainting));
+            assert_eq!(settings, Settings::default());
         }
     }
 
@@ -2602,44 +2700,6 @@ mod copy_tests {
         let settings = Settings::restore(r#"{"quick_pinch_fit":"invalid","quick_pinch_restore":false}"#);
         assert!(settings.quick_pinch_fit);
         assert!(!settings.quick_pinch_restore);
-    }
-
-    #[test]
-    fn pointer_preferences_belong_to_input_on_every_platform() {
-        for platform in Platform::ALL {
-            let mut settings = Settings::default();
-            assert!(settings.hide_cursor_while_drawing);
-            let page = settings.pages(platform).into_iter().find(|page| page.id == SettingsPage::Input).unwrap();
-            let mut titles = vec!["Pointer", "Pen response", "Eraser end"];
-            if platform.pen_buttons() { titles.push("Pen buttons"); }
-            titles.push("Navigation");
-            assert_eq!(page.groups.iter().map(|group| group.title.as_str()).collect::<Vec<_>>(), titles, "{platform:?}");
-            for (title, ids) in [
-                ("Pointer", vec![PreferenceId::Cursor, PreferenceId::HideCursorWhileDrawing]),
-                ("Navigation", vec![PreferenceId::WheelBehavior, PreferenceId::PanSpeed, PreferenceId::ZoomSpeed]),
-            ] {
-                let group = page.groups.iter().find(|group| group.title == title).unwrap();
-                assert_eq!(group.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
-            }
-            let id = PreferenceId::HideCursorWhileDrawing;
-            assert!(
-                settings
-                    .edit(id, PreferenceValue::Number(0.0), platform)
-                    .is_err()
-            );
-            settings
-                .edit(id, PreferenceValue::Bool(false), platform)
-                .unwrap();
-            assert!(!settings.hide_cursor_while_drawing);
-            let restored: Settings =
-                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-            assert_eq!(settings, restored);
-            assert!(settings.field(id, platform).unwrap().reset.unwrap().enabled);
-            settings
-                .edit(id, settings.default_value(id, platform).unwrap(), platform)
-                .unwrap();
-            assert!(settings.hide_cursor_while_drawing);
-        }
     }
 
     #[test]
@@ -2822,6 +2882,7 @@ mod copy_tests {
                 PreferenceId::DarkBase,
                 PreferenceId::LightBase,
                 PreferenceId::Cursor,
+                PreferenceId::BrushOutline,
                 PreferenceId::PanSpeed,
                 PreferenceId::ZoomSpeed,
                 PreferenceId::PredictionHorizon,

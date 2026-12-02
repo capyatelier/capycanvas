@@ -30,25 +30,23 @@ export async function checkPenRendering({ call, evaluate, settle }) {
   await action({ type: "select_brush", id: 1 });
   await action({ type: "set_brush_size", value: 18 });
   // Keep predicted ink from changing underneath cursor pixel comparisons.
-  await action({ type: "restore_settings", settings: { ...saved, cursor: "brush_size", hide_cursor_while_drawing: true, feedback: false } });
+  await action({ type: "restore_settings", settings: { ...saved, cursor_shape: "none", brush_outline: "hide_while_painting", feedback: false } });
   await action({ type: "open_settings", page: "input" });
   assert.equal(await evaluate("document.querySelector('#setting-cursor').closest('[data-page]').dataset.page"), "input");
-  assert.equal(await evaluate("document.querySelector('#setting-hide-cursor-while-drawing').checked"), true);
-  await inPage(() => document.querySelector('#setting-hide-cursor-while-drawing').click());
-  await settle();
-  assert.equal(await evaluate("layerApp.state().settings.hide_cursor_while_drawing"), false);
-  await action({ type: "preferences", action: { type: "reset", id: "hide_cursor_while_drawing" } });
-  assert.equal(await evaluate("document.querySelector('#setting-hide-cursor-while-drawing').checked"), true);
-  for (const [label, mode] of [["Tool", "tool"], ["Tool and brush size", "tool_brush_size"]]) {
-    await inPage(() => document.querySelector('.preference-choice:has(#setting-cursor) summary').click());
+  const choose = async (id, key, count, label, value) => {
+    await inPage(id => document.querySelector(`.preference-choice:has(#setting-${id}) summary`).click(), id);
     await settle();
-    assert.equal(await evaluate("document.querySelectorAll('.preference-choice:has(#setting-cursor) [role=option] svg').length"), 12);
-    const index = await evaluate(`layerApp.app.preferences().pages.flatMap(p=>p.groups).flatMap(g=>g.rows).find(r=>r.id==='cursor').kind.options.indexOf(${JSON.stringify(label)})`);
+    assert.equal(await evaluate(`document.querySelectorAll('.preference-choice:has(#setting-${id}) [role=option] svg').length`), count);
+    const index = await evaluate(`layerApp.app.preferences().pages.flatMap(p=>p.groups).flatMap(g=>g.rows).find(r=>r.id===${JSON.stringify(key)}).kind.options.indexOf(${JSON.stringify(label)})`);
     assert.ok(index >= 0);
-    await inPage(index => document.querySelector(`.preference-choice:has(#setting-cursor) [data-choice="${index}"]`).click(), index);
+    await inPage((id, index) => document.querySelector(`.preference-choice:has(#setting-${id}) [data-choice="${index}"]`).click(), id, index);
     await settle();
-    assert.equal(await evaluate("layerApp.state().settings.cursor"), mode);
-  }
+    assert.equal(await evaluate(`layerApp.state().settings.${key}`), value);
+  };
+  for (const [label, value] of [["Never", "never"], ["Always", "always"]]) await choose("brush-outline", "brush_outline", 3, label, value);
+  await action({ type: "preferences", action: { type: "reset", id: "brush_outline" } });
+  assert.equal(await evaluate("layerApp.state().settings.brush_outline"), "hide_while_painting");
+  for (const [label, value] of [["Tool", "tool"], ["Automatic", "automatic"]]) await choose("cursor", "cursor_shape", 8, label, value);
   await action({ type: "preferences", action: { type: "reset", id: "cursor" } });
   await action({ type: "close_settings" });
   const point = await inPage(() => {
@@ -89,8 +87,8 @@ export async function checkPenRendering({ call, evaluate, settle }) {
     });
     for (const theme of ["light", "dark"]) for (const pointerType of ["mouse", "pen"]) {
       await action({ type: "set_theme", theme });
-      for (const cursor of ["tool", "tool_brush_size"]) {
-        await action({ type: "restore_settings", settings: { ...saved, theme, cursor, hide_cursor_while_drawing: true, feedback: false } });
+      for (const brush_outline of ["never", "always"]) {
+        await action({ type: "restore_settings", settings: { ...saved, theme, cursor_shape: "tool", brush_outline, feedback: false } });
         const icons = [];
         for (const command of ["pen", "pencil", "brush", "eraser", "lasso", "rectangle_select"]) {
           await action({ type: "invoke", command });
@@ -98,14 +96,14 @@ export async function checkPenRendering({ call, evaluate, settle }) {
           const empty = await pixels();
           await send({ type: "mouseMoved", pointerType, ...point, buttons: 0 });
           const icon = await pixels();
-          assert.ok(difference(empty, icon) > 4, `${pointerType} ${cursor} ${command}: visible tool cursor`);
+          assert.ok(difference(empty, icon) > 4, `${pointerType} ${brush_outline} ${command}: visible tool cursor`);
           for (const previous of icons) assert.ok(difference(previous, icon) > 4, `${command}: distinct tool cursor`);
           icons.push(icon);
         }
       }
       await action({ type: "select_brush", id: 1 });
       await action({ type: "set_brush_size", value: 18 });
-      await action({ type: "restore_settings", settings: { ...saved, theme, cursor: "brush_size", hide_cursor_while_drawing: true, feedback: false } });
+      await action({ type: "restore_settings", settings: { ...saved, theme, cursor_shape: "none", brush_outline: "hide_while_painting", feedback: false } });
       await send({ type: "mouseMoved", pointerType, ...point, buttons: 0 });
       assert.ok(difference(before, await pixels()) > 4, `${pointerType} cursor reaches GPU pixels`);
       await away(pointerType);
@@ -117,13 +115,13 @@ export async function checkPenRendering({ call, evaluate, settle }) {
           x: point.x - 30 + i * 10, y: point.y, button: "left", buttons: 1, force: .3 + i * .1 });
       const hidden = await pixels();
       const preference = (id, value) => action({ type: "preferences", action: { type: "edit", id, value } });
-      await preference("hide_cursor_while_drawing", false);
-      assert.ok(difference(hidden, await pixels()) > 4, `${pointerType}: disabling hiding shows the live outline`);
-      await preference("hide_cursor_while_drawing", true);
-      assert.equal(difference(await pixels(), hidden), 0, `${pointerType}: enabling hiding clears the retained GPU cursor`);
-      await preference("cursor", 0);
-      assert.equal(difference(await pixels(), hidden), 0, `${pointerType}: hidden drawing matches No cursor pixels`);
-      await action({ type: "preferences", action: { type: "reset", id: "cursor" } });
+      await preference("brush_outline", 0);
+      assert.ok(difference(hidden, await pixels()) > 4, `${pointerType}: Always shows the live outline`);
+      await preference("brush_outline", 1);
+      assert.equal(difference(await pixels(), hidden), 0, `${pointerType}: hiding clears the retained GPU outline`);
+      await preference("brush_outline", 2);
+      assert.equal(difference(await pixels(), hidden), 0, `${pointerType}: hidden drawing matches Never pixels`);
+      await action({ type: "preferences", action: { type: "reset", id: "brush_outline" } });
       await send({ type: "mouseReleased", pointerType,
         x: point.x + 30, y: point.y, button: "left", buttons: 0, clickCount: 1, force: 0 });
       const released = await pixels();

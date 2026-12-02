@@ -366,7 +366,7 @@ fn complete_settings()->Settings {
         "dark_base":"#444444","light_base":"#cccccc","accent":"#b85050",
         "zen_icon":"sleeping","zen_show_capy":false,"phone_swap_sides":true,"finger_drawing":"off","pen_seen":true,"selection_painting":"black_white",
         "pressure_curve":[[0.,0.],[1.,1.]],"tilt_calibrations":{"coverage":layer_core::TiltCalibration::default()},
-        "cursor":"cross","hide_cursor_while_drawing":false,"pan_speed":1.5,"zoom_speed":0.75,
+        "cursor_shape":"cross","brush_outline":"never","pan_speed":1.5,"zoom_speed":0.75,
         "zoom_tool":{"zoom_out":true,"drag":"area","direction":"vertical","center_clicked_point":true},
         "wheel_zoom":true,"rotate_with_two_fingers":false,"quick_pinch_fit":false,
         "quick_pinch_restore":false,"snap_rotation":false,"pass_through_groups":true,

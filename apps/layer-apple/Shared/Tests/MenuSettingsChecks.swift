@@ -48,11 +48,13 @@ extension XCTestCase {
         reopen("appearance"); selected("theme", "Light")
 
         page("input")
-        for label in ["None", "Cross", "Triangle", "Single-pixel dot", "Sight", "Brush size",
-                      "Brush size and cross", "Brush size and dot", "Brush size and single-pixel dot", "Dot"] {
+        for label in ["Automatic", "None", "Cross", "Triangle", "Single-pixel dot", "Sight", "Tool", "Dot"] {
             choose("cursor", label)
         }
-        reopen("input"); selected("cursor", "Dot")
+        for label in ["Always", "Hide while painting", "Never"] {
+            choose("brush_outline", label)
+        }
+        reopen("input"); selected("cursor", "Dot"); selected("brush_outline", "Never")
         attachEditor(in: app, name: "settings-dropdown-cursor")
 
         #if os(macOS)
@@ -65,15 +67,12 @@ extension XCTestCase {
             waitForExpectations(timeout: 5)
         }
         page("input")
-        let hide = app.switches["preference-hide_cursor_while_drawing"]
         let master = app.switches["preference-feedback"]
         let native = app.switches["preference-platform_prediction"]
         let amount = app.buttons["number-value-Prediction amount"]
-        XCTAssertTrue(master.waitForExistence(timeout: 10)); XCTAssertTrue(native.exists); XCTAssertTrue(hide.exists)
+        XCTAssertTrue(master.waitForExistence(timeout: 10)); XCTAssertTrue(native.exists)
         XCTAssertTrue(app.switches["preference-eraser_erase"].exists, "macOS offers the tablet eraser end")
-        XCTAssertEqual(app.switches.count, 4)
-        active(hide, true); workspaceActivate(hide); active(hide, false)
-        reopen("input"); active(hide, false); workspaceActivate(hide); active(hide, true)
+        XCTAssertEqual(app.switches.count, 3)
         active(master, true); active(native, false); enabled(native, false)
         XCTAssertTrue(amount.exists); enabled(amount, true)
         workspaceActivate(master); active(master, false); enabled(native, false); enabled(amount, false)

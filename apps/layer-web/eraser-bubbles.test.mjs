@@ -111,7 +111,7 @@ export async function checkEraserBubbles({call, evaluate, settle}) {
           await send({type: 'set_brush_size', value: 80});
           await send({type: 'set_color', rgba: [0, 0, 0, 1]});
           const settings = await evaluate('layerApp.state().settings');
-          await send({type: 'restore_settings', settings: {...settings, theme, cursor: 'none', feedback: false}});
+          await send({type: 'restore_settings', settings: {...settings, theme, cursor_shape: 'none', brush_outline: 'never', feedback: false}});
           await ready();
           await call('Emulation.setTouchEmulationEnabled', {enabled: device === 'touch', maxTouchPoints: 5});
           const p = await evaluate(

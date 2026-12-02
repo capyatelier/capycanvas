@@ -1141,7 +1141,8 @@ fn preset_icons_follow_catalog_rows_remembered_tiles_and_canvas_cursors() {
         ] {
             let (mut s, panel, ids) = slot_fixture(platform, &[ToolSlotId::Drawing]);
             let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
-            s.state.settings.cursor = CursorMode::Tool;
+            s.state.settings.cursor_shape = CursorShape::Tool;
+            s.state.settings.brush_outline = BrushOutline::Never;
             let id = preset as u32;
             assert_eq!(tools::brush_catalog().find(|item| item.id == id).unwrap().icon, icon);
             assert_eq!(tools::brush_categories().flat_map(|category| category.brushes)

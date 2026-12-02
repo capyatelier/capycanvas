@@ -155,7 +155,8 @@ fn packed_pointer_device_flags_preserve_zero_rotation_and_indirect_hover() {
     for platform in [0, 1] {
         let app = App::new(platform);
         let mut settings = app.state()["settings"].clone();
-        settings["cursor"] = json!("none");
+        settings["cursor_shape"] = json!("none");
+        settings["brush_outline"] = json!("never");
         app.action(json!({"type":"restore_settings","settings":settings}));
         let recording = app.borrow().host.session.engine().recording.clone();
         recording.lock().unwrap().start("apple-device-flags").unwrap();
@@ -173,7 +174,8 @@ fn packed_pointer_device_flags_preserve_zero_rotation_and_indirect_hover() {
                 };
                 assert_eq!(result, 0, "platform={platform} updates={updates} flags={flags:#x}");
                 let cursor = app.borrow().host.session.canvas_cursor().unwrap();
-                assert_eq!(cursor.mode, if flags & indirect != 0 { layer_ui::CursorMode::Sight } else { layer_ui::CursorMode::None });
+                let screenless = platform == 1 || flags & indirect != 0;
+                assert_eq!(cursor.mode, if screenless { layer_ui::CursorShape::Sight } else { layer_ui::CursorShape::None });
                 expected.push(flags);
             }
         }
@@ -503,7 +505,7 @@ fn mac_manual_prediction_adds_lead_only_for_the_pen() {
             app.action(json!({"type":"set_tool_setting","id":"smoothing_strength","value":0}));
             app.action(json!({"type":"set_color","rgba":[0,0,1,1]}));
             app.invoke("settings");
-            app.action(json!({"type":"preferences","action":{"type":"edit","id":"hide_cursor_while_drawing","value":false}}));
+            app.action(json!({"type":"preferences","action":{"type":"edit","id":"brush_outline","value":0}}));
             app.action(json!({"type":"preferences","action":{"type":"edit","id":"prediction_horizon","value":milliseconds}}));
             app.action(json!({"type":"close_settings"}));
             app.draw_until_idle();

@@ -43,6 +43,7 @@ internal class ViewportFrameTiming(private val instrumentation: Instrumentation,
         val zoomDirection = args.getString("zoomDirection", "horizontal")!!
         check(zoomDirection in listOf("horizontal", "vertical"))
         val cursor = args.getString("cursor")
+        val brushOutline = args.getString("brushOutline")
         val retainedMotion = motion in listOf("stroke", "hover")
         val passThrough = args.getString("passThrough", "false") == "true"
         val navigator = args.getString("navigator", "true") == "true"
@@ -95,9 +96,10 @@ internal class ViewportFrameTiming(private val instrumentation: Instrumentation,
                 host.dispatch(obj("type" to "set_brush_size", "value" to brushSize))
                 host.preference(obj("type" to "edit", "id" to "feedback", "value" to prediction))
                 host.preference(obj("type" to "edit", "id" to "platform_prediction", "value" to false))
-                if (cursor != null || fingerMode != null) {
+                if (cursor != null || brushOutline != null || fingerMode != null) {
                     val settings = JSONObject(host.snapshot!!.getJSONObject("state").getJSONObject("settings").toString())
-                    cursor?.let { settings.put("cursor", it) }; fingerMode?.let { settings.put("finger_drawing", it) }
+                    cursor?.let { settings.put("cursor_shape", it) }; brushOutline?.let { settings.put("brush_outline", it) }
+                    fingerMode?.let { settings.put("finger_drawing", it) }
                     host.dispatch(obj("type" to "restore_settings", "settings" to settings))
                 }
                 host.dispatch(obj("type" to "customize", "action" to obj("type" to "set_panel_visible", "panel" to "navigator", "visible" to navigator)))

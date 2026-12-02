@@ -87,9 +87,9 @@ fn native_contact_brushes() {
                 else { [180 + column as u32 * 900, (base_y - 65.) as u32, 740, 130] };
             let before = contact_pixels(&w, region);
             if tilt == "60-diagonal" {
-                w.dispatch(UiAction::Preferences { action: PreferenceAction::Edit {
-                    id: PreferenceId::Cursor, value: PreferenceValue::Choice(7),
-                } });
+                for (id, choice) in [(PreferenceId::Cursor, 1), (PreferenceId::BrushOutline, 0)] {
+                    w.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id, value: PreferenceValue::Choice(choice) } });
+                }
                 let now = glib::monotonic_time() as u64 * 1000;
                 w.cursor_input(Some(PenEvent { pressure: 0., tilt_radians: angles.map(f32::to_radians),
                     ..pen_event(&camera, [550. + column as f32 * 900., base_y], PenPhase::Hover, now) }));

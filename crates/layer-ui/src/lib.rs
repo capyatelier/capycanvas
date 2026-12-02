@@ -175,7 +175,7 @@ pub use session::{
 pub use stats::{StatRow, StatsView};
 
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM, TouchGesture};
-pub use cursor::{CanvasCursor, CursorMode};
+pub use cursor::{BrushOutline, CanvasCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
     PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,
@@ -2014,7 +2014,8 @@ mod icon_tests {
         CommandId::ALL
             .into_iter()
             .filter_map(CommandId::icon)
-            .chain(CursorMode::CHOICES.iter().map(|(mode, _)| mode.icon()))
+            .chain(CursorShape::CHOICES.map(CursorShape::icon))
+            .chain(BrushOutline::CHOICES.map(BrushOutline::icon))
             .chain(ZenIcon::CHOICES.iter().map(|(icon, _)| icon.icon()))
             .chain(Panel::ALL.into_iter().map(Panel::icon))
             .chain(brush_categories().map(|c| c.icon))
