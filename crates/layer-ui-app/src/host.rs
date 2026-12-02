@@ -292,8 +292,19 @@ impl HostState {
                 Some(Rect::new(d.bounds.x, d.bounds.y, d.bounds.width.max(6.0), d.bounds.height))
             }
             TargetQuery::Drawer => self.hits.find_rect(|t| matches!(t, HitTarget::DrawerBody { .. })),
-            TargetQuery::DrawerToggle(panel) => self.hits.find_rect(|t| matches!(t, HitTarget::GroupGrip { panel: p, .. } if *p == panel))
-                .or_else(|| self.hits.find_rect(|t| matches!(t, HitTarget::CollapsedColumnIcon { panel: p, .. } if *p == panel))),
+            TargetQuery::DrawerGrip(panel) => {
+                let snap = self.snapshot.as_deref()?;
+                self.hits.find_rect(|t| {
+                    matches!(
+                        t,
+                        HitTarget::GroupGrip { group, panel: p, .. }
+                            if *p == panel
+                                && snap.customization.column_drawers.iter().any(|d| {
+                                    matches!(d.anchor, layer_ui::DrawerAnchor::Column { group: g, .. } if g == *group)
+                                })
+                    )
+                })
+            }
             TargetQuery::GroupGrip(panel) => group_grip(panel),
             TargetQuery::Grip(panel) => self.hits.find_rect(|t| matches!(t, HitTarget::PanelTab { panel: p, .. } if *p == panel))
                 .or_else(|| group_grip(panel)),

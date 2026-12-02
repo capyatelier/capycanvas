@@ -484,7 +484,7 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     host.update_snapshot(snap, 0);
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
 
-    let grip = host.target_arr(TargetQuery::DrawerToggle(Panel::Layers)).expect("drawer:layers");
+    let grip = host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)).expect("drawer:layers");
     let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
     let center = [800.0, 500.0];
     let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
@@ -500,6 +500,68 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     for a in up.actions {
         session.dispatch(a).expect("drawer drag up must succeed");
     }
+}
+
+#[test]
+fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
+    let mut session = test_session();
+    let layers_group = collapse_layers_column_with_drawers(&mut session);
+    let mut host = WorkspaceHost::new();
+    let snap0 = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let collapsed = host
+        .target_arr(TargetQuery::Collapsed(Panel::Layers))
+        .expect("collapsed:layers icon");
+    assert_eq!(
+        host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)),
+        None
+    );
+
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer {
+                group: layers_group,
+                panel: Panel::Layers,
+            },
+        })
+        .unwrap();
+    let snap1 = snap_from(&mut session, Some(&snap0), 2);
+    let measure = crate::measure_column_drawers_action(&snap1, [1600.0, 1000.0]);
+    session.dispatch(measure).unwrap();
+    host.update_snapshot(snap1, 10_000_000);
+
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
+    assert_eq!(
+        host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)),
+        None
+    );
+
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
+    assert!(host.has_animating_drawers());
+    let animating_grip = host
+        .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
+        .expect("mid-animation drawer grip");
+    assert_ne!(animating_grip, collapsed);
+
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
+    assert!(!host.has_animating_drawers());
+    let grip = host
+        .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
+        .expect("settled drawer grip");
+    assert_ne!(grip, collapsed);
+
+    let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
+    let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
+    assert!(down.consumed);
+    assert!(down.actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { .. })));
+    assert!(!down.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer { .. }
+        }
+    )));
 }
 
 #[test]

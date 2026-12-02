@@ -39,7 +39,7 @@ pub enum TargetQuery {
     LayerRow(u64),
     RightColumnEdge,
     Drawer,
-    DrawerToggle(Panel),
+    DrawerGrip(Panel),
     GroupGrip(Panel),
     Grip(Panel),
     Tab(Panel),

@@ -1201,13 +1201,13 @@ fn column_drawer_pull_and_workspace_switch_journey() {
 
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().target_rect(TargetQuery::DrawerToggle(Panel::Layers)).is_some()
+            headless.app().target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_some()
         }),
         "drawer:layers grip did not appear"
     );
     let grip = headless
         .app()
-        .target_rect(TargetQuery::DrawerToggle(Panel::Layers))
+        .target_rect(TargetQuery::DrawerGrip(Panel::Layers))
         .expect("drawer:layers grip");
     let start = rect_center(grip);
     let area = settled.work_area_logical;

@@ -817,9 +817,11 @@ impl Bench {
             "type": "customize",
             "action": { "type": "toggle_column_drawer", "group": group, "panel": "layers" }
         }))?;
-        self.settle("layers drawer open")?;
+        self.wait("layers drawer open", 5_000, |this, _| {
+            Ok(this.app()?.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_some())
+        })?;
         let result = (|| {
-            let Some(grip) = self.app()?.target_rect(TargetQuery::DrawerToggle(Panel::Layers)) else {
+            let Some(grip) = self.app()?.target_rect(TargetQuery::DrawerGrip(Panel::Layers)) else {
                 return skip("no Layers drawer grip visible");
             };
             let start = [
