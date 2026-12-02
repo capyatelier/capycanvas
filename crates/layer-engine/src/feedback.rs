@@ -572,9 +572,19 @@ fn platform_tip(
         .copied()
         .take_while(|point| point.elapsed_micros < reached.elapsed_micros)
         .chain([reached]);
-    let budget = motion.as_ref().map_or(PREDICTION_DISTANCE_PX, |motion| {
-        motion.display_distance_budget(0)
-    });
+    let budget = match &motion {
+        Some(motion) => motion.display_distance_budget(0),
+        None => real
+            .iter()
+            .rev()
+            .find(|point| point.elapsed_micros < latest.elapsed_micros)
+            .map_or(0., |previous| {
+                surface_distance(previous.position, latest.position, document_to_surface)
+                    * target_time.saturating_sub(latest.elapsed_micros) as f32
+                    / (latest.elapsed_micros - previous.elapsed_micros) as f32
+            })
+            .min(PREDICTION_DISTANCE_PX),
+    };
     let mut previous = latest;
     let mut walked = 0.;
     for point in path {
@@ -1008,10 +1018,10 @@ mod tests {
 
     #[test]
     fn stop_reversal_and_pressure_release_retract_without_filter_lag() {
-        for last in [
-            point(8., 0., 12_000),
-            point(6., 0., 12_000),
-            point(8., 4., 12_000),
+        for (last, moving) in [
+            (point(8., 0., 12_000), false),
+            (point(6., 0., 12_000), true),
+            (point(8., 4., 12_000), true),
         ] {
             let ahead = point(last.position.x + 1., last.position.y, 14_000);
             for platform in [&[][..], &[ahead]] {
@@ -1036,7 +1046,10 @@ mod tests {
                         InstantFeedbackConfig::default(),
                     )
                     .unwrap();
-                assert_eq!(tip.point, platform.last().copied().unwrap_or(last));
+                assert_eq!(
+                    tip.point,
+                    platform.last().copied().filter(|_| moving).unwrap_or(last)
+                );
             }
         }
         let mut state = PredictionState::default();
@@ -1157,8 +1170,34 @@ mod tests {
     }
 
     #[test]
+    fn at_a_reversal_without_a_fit_native_samples_reach_only_as_far_as_the_pen_moves() {
+        let real = [
+            point(0., 0., 0),
+            point(12., 0., 4_000),
+            point(24., 0., 8_000),
+            point(30., 0., 12_000),
+            point(28., 0., 16_000),
+        ];
+        assert!(motion_fit::MotionFit::fit(&real, IDENTITY, 1).is_none());
+        let latest = real[4];
+        let platform = [point(71., 0., 32_000)];
+        let tip = PredictionState::default()
+            .estimate(
+                &real,
+                &platform,
+                32_000,
+                IDENTITY,
+                InstantFeedbackConfig::default(),
+            )
+            .unwrap();
+        let lead = surface_distance(latest.position, tip.point.position, IDENTITY);
+        assert!((lead - 8.).abs() < 0.01, "{lead}");
+    }
+
+    #[test]
     fn native_horizon_is_independent_of_manual_time_and_entire_tail_is_bounded() {
-        let real = [point(0., 0., 0), point(4., 0., 4_000)];
+        let real: Vec<_> = (0..=4).map(|i| point(i as f32, 0., i * 1_000)).collect();
+        let latest = real[4];
         let config = InstantFeedbackConfig {
             prediction_horizon_micros: 0,
             ..InstantFeedbackConfig::default()
@@ -1171,15 +1210,15 @@ mod tests {
         let tip = state
             .estimate(&real, &looping, 20_000, IDENTITY, config)
             .unwrap();
-        let drawn: Vec<_> = std::iter::once(real[1])
-            .chain(state.preview_points(real[1], &looping, tip))
+        let drawn: Vec<_> = std::iter::once(latest)
+            .chain(state.preview_points(latest, &looping, tip))
             .collect();
         let length: f32 = drawn
             .windows(2)
             .map(|pair| surface_distance(pair[0].position, pair[1].position, IDENTITY))
             .sum();
         assert!((length - PREDICTION_DISTANCE_PX).abs() < 0.01, "{length}");
-        let toward = surface_distance(real[1].position, looping[0].position, IDENTITY);
+        let toward = surface_distance(latest.position, looping[0].position, IDENTITY);
         assert!(
             surface_distance(
                 tip.point.position,
