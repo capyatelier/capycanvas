@@ -347,6 +347,43 @@ function Select-Layer([string]$Label){
  $null=Inject 2 1 (@(Center (Control "layer-$id-name" -Within $list -Arranged))*6) $null "layer-$Label"
  Wait-Until {(Find "layer-$id-selection" -Within $list -Visible).Current.ItemStatus -eq 'Selected'} "The $Label layer did not become selected"
 }
+function Select-TopLayer{
+ $list=Layers-List
+ $top=@(Prefixed '^layer-row-[1-9]\d*$' $list|Sort-Object {$_.Current.BoundingRectangle.Top})[0]
+ if(!$top){throw 'Layers list has no visible artwork layer row'}
+ $id=$top.Current.AutomationId -replace '^layer-row-',''
+ if((Find "layer-$id-selection" -Within $list -Visible).Current.ItemStatus -ne 'Selected'){
+  $null=Inject 2 1 (@(Center (Control "layer-$id-name" -Within $list -Arranged))*6) $null 'layer-top'
+  Wait-Until {(Find "layer-$id-selection" -Within $list -Visible).Current.ItemStatus -eq 'Selected'} 'The top layer did not become selected'
+ }
+}
+function Clear-Selection{
+ if(Find 'canvas-bar-deselect' -Visible){
+  Chord @(0x11) 0x44
+  Wait-Until {!(Find 'canvas-bar-deselect' -Visible)} 'Selection did not clear'
+  Wait-Idle
+ }
+}
+function Prepare-Tap([string]$Tool,[int]$Index){
+ if($Tool -eq 'magic_wand'){
+  Clear-Selection
+  return
+ }
+ if($Tool -eq 'fill'){
+  if($Index -eq 1){
+   Clear-Selection
+   Select-TopLayer
+   $rows=Layer-Rows (Layers-List)
+   Chord @(0x11,0x10) 0x4E
+   Wait-Until {(Layer-Rows) -eq $rows+1} 'Fill: New layer did not add a layer row'
+   Navigation-Command 'White'
+   Wait-Idle
+  }else{
+   Navigation-Command 'Clear Entire Layer'
+   Wait-Idle
+  }
+ }
+}
 function Prefixed([string]$Pattern,$Within=$root){@($Within.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)|Where-Object {$_.Current.AutomationId -match $Pattern -and !$_.Current.IsOffscreen})}
 function Tabs{$strip=Find 'drawing-tabs';if($strip){Prefixed '^drawing-tab-(?!slide$)' $strip}else{@()}}
 function Drawing-Tab([string]$Stem){
@@ -596,12 +633,16 @@ $handlers=@{
   if($s.target -ne 'canvas'){Skip $e "Tap target '$($s.target)' has no Windows mapping";return}
   $reason=Place $s;if($reason){Skip $e $reason;return}
   if($s.tool){Navigation-Command $tools[$s.tool]}
+  $ready=if($s.tool -eq 'magic_wand'){{(Find 'canvas-bar-deselect' -Visible) -and (Canvas-Ready)}}
   $index=0
   foreach($point in $s.points){
-   $index++;Wait-Until {!(Notice-Text)} "$($s.id): an earlier notice stayed on the canvas" 10
-   Tap-Latency $e "$($s.id)-$index" (At $point[0] $point[1]) 3 $null -Changed -Stable -Surface 'canvas' -Seconds 120
+   $index++
+   Prepare-Tap $s.tool $index
+   Wait-Until {!(Notice-Text)} "$($s.id): an earlier notice stayed on the canvas" 10
+   Tap-Latency $e "$($s.id)-$index" (At $point[0] $point[1]) 3 $ready -Changed -Stable -Surface 'canvas' -Seconds 120
    $notice=Notice-Text;if($notice){throw [CapyBenchRefused]::new($notice)}
   }
+  if($s.tool -eq 'fill'){Navigation-Command 'Black';Wait-Idle}
  }
  scrub={param($s,$e)
   $n=Frames $s 240

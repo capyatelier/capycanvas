@@ -184,6 +184,48 @@ $results|ConvertTo-Json -Compress
             'unavailable': {'list': None, 'activated': []},
         })
 
+    def test_prepare_tap_clears_selections_and_prepares_unfilled_fill_target(self):
+        result = self.run_functions(('Clear-Selection', 'Select-TopLayer', 'Prepare-Tap'), r'''
+$script:events=@();$script:selected=$true;$script:rows=2;$script:topSelected=$false
+function Find([string]$Name,[switch]$Visible,$Within){
+ if($Name -eq 'canvas-bar-deselect' -and $script:selected){return [pscustomobject]@{Current=[pscustomobject]@{AutomationId=$Name}}}
+ if($Name -eq 'layer-2-selection'){return [pscustomobject]@{Current=[pscustomobject]@{ItemStatus=$(if($script:topSelected){'Selected'}else{''})}}}
+}
+function Wait-Until([scriptblock]$Condition,[string]$Message){if(!(& $Condition)){throw $Message}}
+function Wait-Idle{$script:events+=@('idle')}
+function Layers-List{'layer-list'}
+function Layer-Rows($List){$script:rows}
+function Prefixed([string]$Pattern,$Within){
+ @(
+  [pscustomobject]@{Current=[pscustomobject]@{AutomationId='layer-row-1';BoundingRectangle=[Windows.Rect]::new(0,60,100,40)}}
+  [pscustomobject]@{Current=[pscustomobject]@{AutomationId='layer-row-2';BoundingRectangle=[Windows.Rect]::new(0,20,100,40)}}
+ )
+}
+function Control([string]$Name,[switch]$Arranged,$Within){[pscustomobject]@{Current=[pscustomobject]@{AutomationId=$Name;BoundingRectangle=[Windows.Rect]::new(10,30,80,20)}}}
+function Center($Element){@(50,40)}
+function Inject($Kind,$Contacts,$Path,$Pressure,$Name){$script:events+=@("inject:$Name");$script:topSelected=$true}
+function Chord([uint16[]]$Modifiers,[uint16]$Key){
+ $script:events+=@("chord:$($Modifiers -join '+'):$Key")
+ if($Key -eq 0x44){$script:selected=$false}
+ if($Key -eq 0x4E){$script:rows++}
+}
+function Navigation-Command([string]$Label){$script:events+=@("cmd:$Label")}
+Prepare-Tap 'magic_wand' 1
+$script:selected=$true
+Prepare-Tap 'fill' 1
+Prepare-Tap 'fill' 2
+@{events=$script:events;selected=$script:selected;rows=$script:rows}|ConvertTo-Json -Compress
+''')
+        self.assertEqual(result, {
+            'events': [
+                'chord:17:68', 'idle',
+                'chord:17:68', 'idle', 'inject:layer-top', 'chord:17+16:78', 'cmd:White', 'idle',
+                'cmd:Clear Entire Layer', 'idle',
+            ],
+            'selected': False,
+            'rows': 3,
+        })
+
 
 class PalindromeTest(unittest.TestCase):
     def test_two_passes_run_a_b_b_a_with_each_first_pass_cold(self):
