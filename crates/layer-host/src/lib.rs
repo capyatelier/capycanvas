@@ -4507,6 +4507,20 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_paint_contact_shows_the_brush_outline_at_the_finger() {
+        let (_reference, mut host) = gpu_host(layer_ui::Platform::Android, [640, 480]);
+        let mut settings = host.session.state().settings.clone();
+        settings.brush_outline = layer_ui::BrushOutline::Always;
+        host.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+        pointer(&mut host, 9, 3, 0, &[200., 200., 1., 0., 0., 0., 0., 1_000_000., 1., 260., 200., 1., 0., 0., 0., 0., 9_000_000., 2.], false).unwrap();
+        let cursor = host.session.canvas_cursor().unwrap();
+        assert_eq!(cursor.center, [260., 200.]);
+        assert!(cursor.segments.iter().any(|segment| segment.marker == 0.));
+        pointer(&mut host, 9, 3, 0, &[260., 200., 1., 0., 0., 0., 0., 17_000_000., 3.], false).unwrap();
+        assert!(host.session.canvas_cursor().is_none());
+    }
+
+    #[test]
     fn a_pen_contact_before_the_first_renderer_does_not_ink_once_it_installs() {
         let reference = GpuReference::new();
         for platform in [layer_ui::Platform::Windows, layer_ui::Platform::Mac] {

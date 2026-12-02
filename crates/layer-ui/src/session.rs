@@ -1096,13 +1096,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine
                 .record_raw_input(event, self.state.camera.input_transform());
         }
-        if self.cursor.event.is_none() {
-            self.cursor.origin_ns = event.map_or(0, |e| e.timestamp_ns);
-        }
-        if event.is_none() {
-            self.cursor.hover.reset();
-        }
-        self.cursor.event = event;
+        self.cursor.place(event);
         self.warp_hover(event.filter(|e| e.phase == PenPhase::Hover).map(|e| self.state.camera.input_transform().map(e.surface_position)));
         if event.is_some_and(|e| e.phase == PenPhase::Hover) {
             self.sync_retouch_points();
@@ -4787,6 +4781,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.phase==PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED){self.finish_fill_reveal();self.finish_launch_reveal();}
         if event.tool == layer_engine::ToolKind::Finger {
             self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
+            if matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+                && self.interaction.pointer.is_some_and(|pointer| pointer.paint && self.finger.owns(pointer.id)) {
+                self.cursor.place(Some(event));
+            }
         }
         self.prepare_tilt_input(event);
         if !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
@@ -17234,7 +17232,6 @@ mod tests {
             ("Web tablet pen", Platform::Web, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
             ("Android pen", Platform::Android, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
             ("iPad pen", Platform::Ios, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
-            ("finger", Platform::Android, DeviceClass::Tablet, ToolKind::Finger, SampleFlags::PRIMARY, PointerKind::Touch, true),
         ];
         let tools = [
             ("Pen", CommandId::Pen, ColorSlot::Foreground, false, true, false),

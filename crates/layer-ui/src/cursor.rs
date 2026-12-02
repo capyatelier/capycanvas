@@ -160,6 +160,15 @@ pub(crate) struct Cursor {
     pub origin_ns: u64,
 }
 impl Cursor {
+    pub fn place(&mut self, event: Option<layer_engine::PenEvent>) {
+        if self.event.is_none() {
+            self.origin_ns = event.map_or(0, |e| e.timestamp_ns);
+        }
+        if event.is_none() {
+            self.hover.reset();
+        }
+        self.event = event;
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn view<R: CanvasRenderer>(
         &self,

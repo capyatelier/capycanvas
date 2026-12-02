@@ -96,12 +96,11 @@ fn finger_second_contact_withdraws_before_navigation_without_touching_history() 
     let before = s.engine.document().artwork.clone();
     let checkpoint = s.engine.checkpoint();
     let camera = s.state.camera.view();
-    s.cursor_input(Some(PenEvent { tool: ToolKind::Finger, ..event(&s, 1, PenPhase::Hover, 0.) }));
     finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
     finger_sample(&mut s, 1, ContactPhase::Move, [350., 300.], 30);
     finger_frames(&mut s, 32);
     assert!(s.engine.has_active_stroke());
-    assert!(s.canvas_cursor().is_some());
+    assert_eq!(s.canvas_cursor().map(|cursor| cursor.center), Some([350., 300.]));
     let second = finger_sample(&mut s, 2, ContactPhase::Down, [500., 400.], 60);
     assert!(second.cancel_paint && !second.paint);
     assert!(s.canvas_cursor().is_none());
@@ -110,10 +109,66 @@ fn finger_second_contact_withdraws_before_navigation_without_touching_history() 
     finger_sample(&mut s, 1, ContactPhase::Up, [400., 350.], 110);
     finger_sample(&mut s, 2, ContactPhase::Up, [550., 450.], 120);
     finger_frames(&mut s, 122);
+    assert!(s.canvas_cursor().is_none());
     assert_eq!(s.engine.document().artwork, before);
     assert_eq!(s.engine.checkpoint(), checkpoint);
     assert_eq!(s.engine.metrics().committed_strokes, 0);
     assert_ne!(s.state.camera.view(), camera);
+}
+
+#[test]
+fn finger_paint_contacts_place_the_cursor_and_follow_the_brush_outline() {
+    let tools = [
+        ("Pen", CommandId::Pen, ColorSlot::Foreground, false),
+        ("Eraser", CommandId::Eraser, ColorSlot::Foreground, true),
+        ("transparent color", CommandId::Pen, ColorSlot::Transparent, true),
+        ("Blend", CommandId::Blend, ColorSlot::Foreground, true),
+        ("Liquify", CommandId::Liquify, ColorSlot::Foreground, true),
+        ("Clone", CommandId::Clone, ColorSlot::Foreground, true),
+        ("Heal", CommandId::Heal, ColorSlot::Foreground, true),
+        ("Spot Heal", CommandId::SpotHeal, ColorSlot::Foreground, true),
+    ];
+    for (tool, command, slot, keeps_outline) in tools {
+        for end in [ContactPhase::Up, ContactPhase::Cancel] {
+            let mut s = finger_session();
+            invoke(&mut s, command);
+            s.dispatch(UiAction::Color { action: ColorAction::Select { slot } }).unwrap();
+            finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
+            finger_sample(&mut s, 1, ContactPhase::Move, [350., 300.], 30);
+            for outline in BrushOutline::CHOICES {
+                s.state.settings.brush_outline = outline;
+                let context = format!("{tool} {outline:?}");
+                let cursor = s.canvas_cursor().expect(&context);
+                assert_eq!((cursor.center, cursor.mode), ([350., 300.], CursorShape::None), "{context}");
+                let drawn = match outline {
+                    BrushOutline::Always => true,
+                    BrushOutline::HideWhilePainting => keeps_outline,
+                    BrushOutline::Never => false,
+                };
+                assert_eq!(cursor.segments.iter().any(|segment| segment.marker == 0.), drawn, "{context}");
+            }
+            finger_sample(&mut s, 1, end, [350., 300.], 40);
+            assert!(s.canvas_cursor().is_none(), "{tool} {end:?}");
+        }
+    }
+}
+
+#[test]
+fn a_finger_that_does_not_paint_leaves_the_canvas_cursor_to_the_pen() {
+    for mode in [FingerDrawing::Off, FingerDrawing::MoveCanvas] {
+        for hovering in [false, true] {
+            let mut s = finger_session();
+            s.state.settings.finger_drawing = mode;
+            if hovering { s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.))); }
+            let hover = s.canvas_cursor().map(|cursor| cursor.center);
+            assert_eq!(hover.is_some(), hovering);
+            assert!(!finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10).paint);
+            finger_sample(&mut s, 1, ContactPhase::Move, [260., 300.], 20);
+            assert_ne!(s.canvas_cursor().map(|cursor| cursor.center), Some([260., 300.]), "{mode:?}");
+            finger_sample(&mut s, 1, ContactPhase::Up, [260., 300.], 30);
+            assert_eq!(s.canvas_cursor().map(|cursor| cursor.center), hover, "{mode:?}");
+        }
+    }
 }
 
 #[test]

@@ -64,11 +64,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             paths: self.vector_paths.clone(), points: self.vector_points.clone(), selection: self.selection_tools.clone() };
         self.finger.contact.as_mut().unwrap().draft = Some(draft);
     }
+    fn release_finger_cursor(&mut self) {
+        if self.cursor.event.is_some_and(|event| event.tool == layer_engine::ToolKind::Finger) { self.cursor.place(None); }
+    }
     fn withdraw_finger(&mut self, reply: &mut InputReply) -> Result<(), String> {
         let contact = self.finger.contact.take();
         let pointer = self.interaction.pointer.filter(|pointer| pointer.kind == PointerKind::Touch);
         let raw = self.finger.raw.take();
         if contact.is_none() && pointer.is_none() && raw.is_none() { return Ok(()); }
+        self.release_finger_cursor();
         if let Some(raw) = raw && let Some(event) = self.take_pen_cancel(raw, layer_engine::ToolKind::Finger) {
             self.admit_pen(event);
         }
@@ -139,7 +143,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.finger.owns(id) {
                     if phase == ContactPhase::Cancel { self.withdraw_finger(reply)?; }
-                    else if phase == ContactPhase::Up { self.finger.contact = None; }
+                    else if phase == ContactPhase::Up { self.finger.contact = None; self.release_finger_cursor(); }
                     else { self.touch.update(&mut self.state.camera, id, pen_phase(phase), position, false, &self.state.settings); }
                 }
             }
