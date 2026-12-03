@@ -655,11 +655,11 @@ protection adds an installer and licence check that prevents this use.
 [unprotected standalone APKs](https://developers.google.com/android-publisher/api-ref/rest/v3/generatedapks/list)
 provided by Play. When protection is disabled, it can use the universal APK.
 It checks the actual manifest and DEX for Play licensing and Google service code,
-rejects split APKs, checks the package, version, Android 10 minimum and ARM64
-renderer, and verifies the signature before publishing the download. The public
-signing certificate in the script matches existing Android installations; an
-upload-key signature is not a substitute. A signing-key change needs explicit
-upgrade testing before changing this check.
+rejects split APKs, checks the package, version, Android 10 minimum and both
+64-bit renderers (ARM64 and x86-64), and verifies the signature before
+publishing the download. The public signing certificate in the script matches
+existing Android installations; an upload-key signature is not a substitute.
+A signing-key change needs explicit upgrade testing before changing this check.
 
 APK verification uses Java 25 and Android Build Tools 37.0.0. Play's APK
 Signature Scheme v3.2 signatures use ML-DSA; Java 17 cannot verify them. The

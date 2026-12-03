@@ -53,11 +53,14 @@ def verify_apk(apk, version, build_tools, package=PACKAGE, certificate=SIGNING_C
     if (re.search(r"\bsplit=", badging.splitlines()[0]) or "uses-split" in manifest
             or re.search(r"isSplitRequired[^\n]*=true", manifest)):
         raise ValueError("APK requires additional split APKs")
-    if "native-code: 'arm64-v8a'\n" not in badging:
-        raise ValueError("APK does not contain the release arm64-v8a libraries")
+    abis = ("arm64-v8a", "x86_64")
+    native_code = re.search(r"^native-code: (.*)$", badging, re.MULTILINE)
+    if not native_code or set(native_code[1].split()) != {f"'{abi}'" for abi in abis}:
+        raise ValueError("APK does not contain the release arm64-v8a and x86_64 libraries")
     with zipfile.ZipFile(apk) as archive:
-        if "lib/arm64-v8a/liblayer_android.so" not in archive.namelist():
-            raise ValueError("APK is missing the Android renderer")
+        for abi in abis:
+            if f"lib/{abi}/liblayer_android.so" not in archive.namelist():
+                raise ValueError(f"APK is missing the Android renderer for {abi}")
         if "classes.dex" not in archive.namelist():
             raise ValueError("APK is missing the Android application")
         for name in archive.namelist():

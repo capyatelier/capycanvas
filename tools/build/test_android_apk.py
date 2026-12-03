@@ -15,7 +15,7 @@ VERSION = "1.0.9"
 BADGING = """package: name='art.capycanvas.editor' versionCode='1000009' versionName='1.0.9' platformBuildVersionName='17'
 minSdkVersion:'29'
 targetSdkVersion:'37'
-native-code: 'arm64-v8a'
+native-code: 'arm64-v8a' 'x86_64'
 """
 MANIFEST = """E: manifest
   E: application
@@ -37,12 +37,12 @@ METADATA = {"generatedApks": [{
 }]}
 
 
-def apk_bytes(dex=b"Lart/capycanvas/MainActivity;", renderer=True):
+def apk_bytes(dex=b"Lart/capycanvas/MainActivity;", abis=("arm64-v8a", "x86_64")):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
         archive.writestr("classes.dex", dex)
-        if renderer:
-            archive.writestr("lib/arm64-v8a/liblayer_android.so", b"renderer")
+        for abi in abis:
+            archive.writestr(f"lib/{abi}/liblayer_android.so", b"renderer")
     return data.getvalue()
 
 
@@ -118,7 +118,7 @@ class AndroidApkTests(unittest.TestCase):
         for badging in (BADGING.replace("1000009", "1000008"), BADGING.replace("1.0.9", "1.0.8"),
                         BADGING.replace("art.capycanvas.editor", "art.capycanvas.dev"),
                         BADGING.replace("minSdkVersion:'29'", "minSdkVersion:'37'"),
-                        BADGING + "maxSdkVersion:'36'\n", BADGING.replace("arm64-v8a", "x86_64")):
+                        BADGING + "maxSdkVersion:'36'\n"):
             with self.subTest(badging=badging):
                 self.badging = badging
                 with self.assertRaises(ValueError):
@@ -135,10 +135,21 @@ class AndroidApkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "additional split APKs"):
             self.verify()
 
-    def test_rejects_missing_renderer(self):
-        self.apk.write_bytes(apk_bytes(renderer=False))
-        with self.assertRaisesRegex(ValueError, "missing the Android renderer"):
-            self.verify()
+    def test_requires_both_64_bit_abis_and_no_32_bit_abis(self):
+        for native_code in ("'arm64-v8a'", "'x86_64'", "'arm64-v8a' 'x86_64' 'x86'"):
+            with self.subTest(native_code=native_code):
+                self.badging = BADGING.replace("'arm64-v8a' 'x86_64'", native_code)
+                with self.assertRaisesRegex(ValueError, "release .* libraries"):
+                    self.verify()
+        self.badging = BADGING.replace("'arm64-v8a' 'x86_64'", "'x86_64' 'arm64-v8a'")
+        self.verify()
+
+    def test_rejects_missing_renderer_for_either_abi(self):
+        for abi in ("arm64-v8a", "x86_64"):
+            with self.subTest(abi=abi):
+                self.apk.write_bytes(apk_bytes(abis=(abi,)))
+                with self.assertRaisesRegex(ValueError, "missing the Android renderer"):
+                    self.verify()
 
     def test_rejects_wrong_certificate_even_if_source_stamp_matches(self):
         self.signature = "Signer #1 certificate SHA-256 digest: " + "a" * 64 + "\nSource Stamp Signer: " + SIGNATURE

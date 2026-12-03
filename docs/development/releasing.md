@@ -12,7 +12,7 @@ provide test and build details; the release sequence lives here.
 | --- | --- | --- |
 | Linux x86_64 | Signed Flatpak download and project-hosted update repository | Publish the GitHub Release, deploy Flatpak updates, verify installation and updating. Flathub app publication is not configured by these workflows. |
 | Web | Downloadable static/PWA ZIP and `editor.capycanvas.art` | Publish the ZIP and deploy the editor from the same tag; verify the live revision and offline/update journeys. |
-| Android ARM64 | Direct Play-signed APK; Play internal, closed (`alpha`) and open (`beta`) testing, and production | Verify both installation paths and check the tracks' current review state before promotion. |
+| Android ARM64 and x86-64 | Direct Play-signed APK; Play internal, closed (`alpha`) and open (`beta`) testing, and production | Verify both installation paths and check the tracks' current review state before promotion. |
 | Windows x64 and ARM64 | Signed installer and portable ZIP, plus MSIX for Partner Center | Verify both downloads and the MSIX contents on each architecture before uploading the MSIX. Store certification and publication are separate from CI. |
 | macOS Apple silicon | Signed, notarized DMG and Mac App Store archive upload | Verify download, Gatekeeper, installation and updating; check Store processing, review and release separately. |
 | iPadOS | App Store Connect archive upload and TestFlight | Verify processing and availability of the exact build to the intended tester group. Beta review and production App Store submission are separate actions. |
@@ -553,8 +553,9 @@ need the [checks for your change](testing.md) on appropriate hardware. WARP resu
 qualify hardware rendering or performance.
 
 Run `node --test tools/build/release-workflow.test.mjs` when changing release
-dependencies or publication gates. It executes the summary gate with Python 3;
-set `PYTHON` to the interpreter's path when it is not available as `python3`.
+architectures, dependencies or publication gates. It executes the summary gate
+with Python 3; set `PYTHON` to the interpreter's path when it is not available
+as `python3`.
 
 ## Release workflow
 
@@ -565,7 +566,7 @@ the same scripts developers run and the Rust version pinned in the workflow:
 | --- | --- | --- |
 | Linux | `packaging/flatpak/build.sh` and `packaging/flatpak/export.sh` with GNOME Platform and SDK 51 | `capycanvas-<version>-linux-x86_64.flatpak`; on a tag also `capycanvas.flatpakref` and `capycanvas-<version>-flatpak-repository.tar.zst` |
 | Web | `node apps/layer-web/package.mjs` | `capycanvas-<version>-web.zip` |
-| Android | `./gradlew :app:bundleRelease -PcapyAbi=arm64-v8a` | `capycanvas-<version>-android.aab`; on a tag also a Play-signed `capycanvas-<version>-android.apk` without Play licensing checks |
+| Android | `./gradlew :app:bundleRelease -PcapyAbi=arm64-v8a,x86_64` | `capycanvas-<version>-android.aab`; on a tag also a Play-signed `capycanvas-<version>-android.apk` without Play licensing checks |
 | Windows x64 and ARM64 | `package.ps1 -Architecture x64` / `-Architecture arm64`, `package-msix.ps1`, `test-msix.ps1` and `package-installer.ps1` | Separate `capycanvas-<version>-windows-<architecture>.zip`, `-setup.exe` and `.msix` |
 | macOS, iPadOS | `apps/layer-apple/scripts/release.sh mac`, `mac-store` and `ipad` | `capycanvas-<version>-macos-arm64.dmg`; private `mac-store-archive` and `ipad-archive`, uploaded separately on tag pushes |
 
