@@ -136,6 +136,15 @@ measured on low and mid tiers:
   Other mid-tier simple brushes need measurements at 1536 px; their older
   2048 px results are above the guarantee. Stacked-photo strokes remain below
   their targets.
+- Stamp brushes (2026-12-03, `651313565` → `98b04f3e2`, official benchmark)
+  meet the low-tier target for Airbrush, Paintbrush and Dual Texture at 1024 px
+  and 512 px and Marker at 512 px. They meet the mid-tier target for
+  Paintbrush and Dual Texture at both sizes and Marker at 512 px. For example,
+  Paintbrush 1024 px went from 5.1 to 68.2 updates/s on Low and from 18.1 to
+  123.9 on Mid. Marker 1024 px (29.0 and 53.5/s), Spray and mid-tier
+  Airbrush 1536 px (82.6/s) still miss. Pen-up settle is longer on most rows.
+  See the [Low](performance/low-tier.md#stamp-brushes) and
+  [Mid](performance/mid-tier.md#stamp-brushes) profiles.
 - Clone, Healing and Spot Healing at 512 px reach 114–120 fresh updates/s on
   the mid tier and 185–192 on the top tier. Their completion gaps meet the
   moving-stroke criterion. Bounded Healing finalization keeps navigation input

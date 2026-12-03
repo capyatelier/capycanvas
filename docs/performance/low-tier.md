@@ -9,6 +9,35 @@ is 4248 × 2832.
 - Geometry measurements use the 12 MP photo at Fit zoom. Older UI-only rows
   name their own canvas sizes.
 
+## Stamp brushes
+
+Measured 2026-12-03 against `651313565`, the build before the stamp engine:
+benchmark APKs in AB/BA pairs, candidate `98b04f3e2`. Official brush benchmark:
+12 MP photo at Fit under an empty paint layer, Perceptual, default workspace,
+three 10 s ellipse strokes per arm, thermal status 0. Medians of three pairs;
+G-Pen has eight.
+
+| Row | Completed updates/s, control → candidate | Completed p99 gap ms | Fresh input updates/s | Pen-up settle ms |
+| --- | ---: | ---: | ---: | ---: |
+| G-Pen 1024 px | 46.1 → 45.9 | 37.5 → 38.0 | 46.1 → 45.9 | 200 → 193 |
+| Airbrush 1024 px | 21.4 → 89.8 | 60.2 → 20.3 | 21.4 → 89.7 | 240 → 391 |
+| Paintbrush 1024 px | 5.1 → 68.2 | 586.3 → 29.6 | 5.1 → 68.2 | 317 → 601 |
+| Paintbrush 512 px | 31.4 → 125.0 | 49.4 → 14.4 | 31.4 → 124.8 | 164 → 383 |
+| Marker 1024 px | 5.3 → 29.0 | 248.7 → 47.9 | 5.3 → 29.0 | 415 → 619 |
+| Marker 512 px | 32.2 → 96.5 | 44.4 → 17.6 | 32.2 → 96.5 | 201 → 382 |
+| Spray 1024 px | 33.7 → 71.6 | 71.7 → 36.4 | 33.7 → 71.6 | 371 → 758 |
+| Spray 512 px | 22.0 → 55.9 | 92.9 → 38.0 | 22.0 → 55.9 | 379 → 763 |
+| Dual Texture 1024 px | 1.6 → 66.7 | 1156.2 → 27.8 | 1.6 → 66.7 | 1538 → 440 |
+| Dual Texture 512 px | 28.8 → 124.1 | 50.6 → 15.0 | 28.8 → 123.8 | 201 → 350 |
+
+The candidate meets the target for Airbrush, Paintbrush, Dual Texture and Marker
+512 px.
+- Marker 1024 px is GPU-bound in composition and waits on presentation.
+- Spray misses through intermittent present stalls in its tail.
+- G-Pen misses on both builds.
+- Pen-up settle is 150–400 ms longer on every stamp row except Dual Texture
+  1024 px; it delays no moving frame.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

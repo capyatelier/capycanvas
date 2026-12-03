@@ -25,6 +25,35 @@ canvas is 6000 × 4000.
   Kamvas Pad 12: a MediaTek MT8391 with the same Mali-G57 MC2 GPU and a 90 Hz
   panel. Use them only until the MovinkPad 11 is measured.
 
+## Stamp brushes
+
+Measured 2026-12-03 against `651313565`, the build before the stamp engine:
+benchmark APKs in AB/BA pairs, candidate `98b04f3e2`. Official brush benchmark at
+an Adaptive 90 Hz verified before every arm: 24 MP photo at Fit under an empty
+paint layer, Perceptual, default workspace, three 10 s ellipse strokes per arm,
+thermal status 0. Medians of three pairs; G-Pen has eight.
+
+| Row | Completed updates/s, control → candidate | Completed p99 gap ms | Fresh input updates/s | Pen-up settle ms |
+| --- | ---: | ---: | ---: | ---: |
+| G-Pen 1536 px | 33.6 → 33.4 | 43.2 → 42.9 | 33.6 → 33.4 | 214 → 212 |
+| Airbrush 1536 px | 20.6 → 82.6 | 62.2 → 18.2 | 20.6 → 82.6 | 231 → 418 |
+| Paintbrush 1024 px | 18.1 → 123.9 | 86.3 → 13.1 | 18.1 → 123.2 | 238 → 461 |
+| Paintbrush 512 px | 67.6 → 236.2 | 21.3 → 6.8 | 67.6 → 197.6 | 144 → 355 |
+| Marker 1024 px | 17.5 → 53.5 | 81.7 → 24.3 | 17.5 → 53.5 | 263 → 530 |
+| Marker 512 px | 64.2 → 139.2 | 22.0 → 9.4 | 64.2 → 138.5 | 161 → 337 |
+| Spray 1024 px | 35.6 → 79.5 | 70.4 → 32.3 | 35.6 → 79.0 | 457 → 940 |
+| Spray 512 px | 24.6 → 66.1 | 77.5 → 29.4 | 24.6 → 66.0 | 418 → 983 |
+| Dual Texture 1024 px | 15.0 → 126.3 | 83.7 → 12.6 | 15.0 → 125.2 | 282 → 403 |
+| Dual Texture 512 px | 71.0 → 237.1 | 18.9 → 6.7 | 71.0 → 197.2 | 154 → 315 |
+
+The candidate meets the target for Paintbrush, Dual Texture and Marker 512 px.
+- Airbrush 1536 px misses the rate by 7/s with no single bottleneck.
+- Marker 1024 px is bound by GPU composition and presentation waits.
+- Spray misses through intermittent present stalls.
+- G-Pen misses on both builds.
+- Pen-up settle is 120–560 ms longer on every stamp row; it delays no moving
+  frame.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate
