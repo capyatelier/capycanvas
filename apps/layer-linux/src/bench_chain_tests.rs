@@ -111,8 +111,10 @@ struct Bench {
     documents: HashMap<String, Opened>,
     shown: Option<u64>,
     renderers: Vec<Arc<Mutex<crate::timing::Stats>>>,
-    window_frames: Rc<RefCell<BTreeMap<i64, (u64, Option<u64>)>>>,
+    window_frames: WindowFrames,
 }
+
+type WindowFrames = Rc<RefCell<BTreeMap<i64, (u64, Option<u64>)>>>;
 
 impl Bench {
     fn w(&self) -> Outcome<Rc<Workspace>> {

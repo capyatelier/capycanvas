@@ -48,6 +48,8 @@ struct Section {
     chip_dot: gtk::Box,
 }
 
+type PadImage = Rc<RefCell<Option<(gtk::cairo::ImageSurface, [f32; 4])>>>;
+
 pub struct BrushSettingsDialog {
     pub(crate) dialog: adw::Dialog,
     workspace: RefCell<Weak<Workspace>>,
@@ -75,7 +77,7 @@ pub struct BrushSettingsDialog {
     redo: gtk::Button,
     pad: gtk::DrawingArea,
     pad_hint: gtk::Label,
-    pad_image: Rc<RefCell<Option<(gtk::cairo::ImageSurface, [f32; 4])>>>,
+    pad_image: PadImage,
     pad_request: Cell<Option<u64>>,
     pad_tick: RefCell<Option<gtk::TickCallbackId>>,
     pad_points: Rc<RefCell<Vec<[f32; 3]>>>,

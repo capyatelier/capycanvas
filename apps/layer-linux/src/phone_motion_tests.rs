@@ -132,10 +132,9 @@ fn presentation_settled(w: &Workspace) -> bool {
                     (bounds.y()+bounds.height()-parent.height() as f32).abs()<0.01);
             }
         }
-        if let Some(overlay)=parent.downcast_ref::<gtk::Overlay>() {
-            if overlay.is_clip_overlay(&widget) && widget.height()==overlay.height() && widget.width()==overlay.width() {
-                return widget.compute_bounds(overlay).is_some_and(|bounds|bounds.x().abs()<0.01 && bounds.y().abs()<0.01);
-            }
+        if let Some(overlay)=parent.downcast_ref::<gtk::Overlay>()
+            && overlay.is_clip_overlay(&widget) && widget.height()==overlay.height() && widget.width()==overlay.width() {
+            return widget.compute_bounds(overlay).is_some_and(|bounds|bounds.x().abs()<0.01 && bounds.y().abs()<0.01);
         }
         true
     })
@@ -335,8 +334,8 @@ pub(super) fn export_allocations(w: &Workspace, state_name: &str, capture_name: 
         let end_measure = end.as_ref().and_then(|widget| widget.downcast_ref::<gtk::Button>()).map(|button| {
             let label = widgets(button.upcast_ref()).filter_map(|widget| widget.downcast::<gtk::Label>().ok())
                 .find(|label| label.is_mapped());
-            let padding = button.style_context().padding();
-            let border = button.style_context().border();
+            #[allow(deprecated)]
+            let (padding, border) = (button.style_context().padding(), button.style_context().border());
             serde_json::json!({"button":width(button.upcast_ref()),"text":button.label().map(|text| text.to_string()),
                 "padding":[padding.left(),padding.top(),padding.right(),padding.bottom()],
                 "border":[border.left(),border.top(),border.right(),border.bottom()],
@@ -389,7 +388,8 @@ pub(super) fn export_allocations(w: &Workspace, state_name: &str, capture_name: 
         let bounds = |widget: &gtk::Widget| widget.compute_bounds(&w.window).map(|r| [r.x(),r.y(),r.width(),r.height()]);
         let labels = widgets(&widget).filter(|child| child.is_mapped()).filter_map(|child| child.downcast::<gtk::Label>().ok()).map(|label| label.text().to_string()).collect::<Vec<_>>();
         let selected=widget.downcast_ref::<adw::ComboRow>().map(|row| row.selected());
-        let padding=widget.style_context().padding();let border=widget.style_context().border();
+        #[allow(deprecated)]
+        let (padding, border) = (widget.style_context().padding(), widget.style_context().border());
         serde_json::json!({"name":widget.widget_name().to_string(),"type":widget.type_().name(),"bounds":bounds(&widget),
             "parent_bounds":widget.parent().as_ref().and_then(bounds),"labels":labels,"selected":selected,
             "padding":[padding.left(),padding.top(),padding.right(),padding.bottom()],"border":[border.left(),border.top(),border.right(),border.bottom()]})

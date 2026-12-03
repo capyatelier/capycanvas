@@ -160,12 +160,14 @@ impl Projection {
         for (row,page) in [(&self.size_link,ExportDialogPage::Size),(&self.color_link,ExportDialogPage::Color),(&self.preset_link,ExportDialogPage::Presets)] {
             row.connect_activated({let weak=Rc::downgrade(self);move|_|if let Some(p)=weak.upgrade(){p.send(ExportDialogAction::Navigate {page});}});
         }
-        self.nav.connect_visible_page_tag_notify({let weak=Rc::downgrade(self);move|nav|if let Some(p)=weak.upgrade().filter(|p|!p.updating.get()){
-            if let Some(page)=nav.visible_page_tag().as_deref().and_then(ExportDialogPage::from_tag){p.send(ExportDialogAction::Navigate {page});}
+        self.nav.connect_visible_page_tag_notify({let weak=Rc::downgrade(self);move|nav|if let Some(p)=weak.upgrade().filter(|p|!p.updating.get())
+            && let Some(page)=nav.visible_page_tag().as_deref().and_then(ExportDialogPage::from_tag)
+        {
+            p.send(ExportDialogAction::Navigate {page});
         }});
         let input=gtk::EventControllerLegacy::new();input.set_propagation_phase(gtk::PropagationPhase::Capture);
-        input.connect_event({let weak=Rc::downgrade(self);move|_,event|{if matches!(event.event_type(),gtk::gdk::EventType::ButtonPress|gtk::gdk::EventType::TouchBegin|gtk::gdk::EventType::KeyPress){if let Some(p)=weak.upgrade(){p.send(ExportDialogAction::OutputContact);}}glib::Propagation::Proceed}});self.range.add_controller(input);
-        self.export.connect_clicked({let weak=Rc::downgrade(self);move|_|if let Some(p)=weak.upgrade(){if numeric_inputs_ready(&p.numeric(),true)&&p.view().is_some_and(|view|view.can_export){p.response.set("export");crate::page_dialog::close_dialog(&p.dialog);}}});
+        input.connect_event({let weak=Rc::downgrade(self);move|_,event|{if matches!(event.event_type(),gtk::gdk::EventType::ButtonPress|gtk::gdk::EventType::TouchBegin|gtk::gdk::EventType::KeyPress) && let Some(p)=weak.upgrade(){p.send(ExportDialogAction::OutputContact);}glib::Propagation::Proceed}});self.range.add_controller(input);
+        self.export.connect_clicked({let weak=Rc::downgrade(self);move|_|if let Some(p)=weak.upgrade() && numeric_inputs_ready(&p.numeric(),true) && p.view().is_some_and(|view|view.can_export){p.response.set("export");crate::page_dialog::close_dialog(&p.dialog);}});
         self.cancel.connect_clicked({let dialog=self.dialog.downgrade();move|_|if let Some(dialog)=dialog.upgrade(){crate::page_dialog::close_dialog(&dialog);}});
         self.print.connect_activated({let weak=Rc::downgrade(self);move|_|{let Some(p)=weak.upgrade()else{return;};let Some(w)=p.w.upgrade()else{return;};
             let profile={let gpu=w.gpu.borrow();gpu.as_ref().and_then(|gpu|gpu.session.export_dialog_print_profile(p.id).ok()).flatten()};

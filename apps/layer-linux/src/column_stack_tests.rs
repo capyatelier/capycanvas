@@ -311,7 +311,7 @@ fn native_zen_panel_glass_crossfade() {
             assert_eq!(root.has_css_class("zen-hidden"), entering, "{name}: real Zen visibility changed");
             assert_eq!(state(&w).camera.document_to_surface(), matrix, "{name}: checker artwork remains stationary");
             let contrast: Vec<f64> = frames.iter().map(|pixels| {
-                let squared: f64 = pixels.chunks_exact(2).map(|pair| (0..3).map(|channel| {
+                let squared: f64 = pixels.as_chunks::<2>().0.iter().map(|pair| (0..3).map(|channel| {
                     let delta = f64::from(pair[0][channel]) - f64::from(pair[1][channel]); delta * delta
                 }).sum::<f64>()).sum();
                 (squared / 48.).sqrt()

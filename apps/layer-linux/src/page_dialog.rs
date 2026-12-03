@@ -285,13 +285,13 @@ pub fn present_with(dialog: &impl IsA<adw::Dialog>, parent_widget: &impl IsA<gtk
 pub fn close_dialog(dialog: &impl IsA<adw::Dialog>) -> bool {
     let dialog = dialog.as_ref();
     if !dialog.can_close() { dialog.emit_by_name::<()>("close-attempt", &[]); return false; }
-    if let Some(w) = owner(dialog.upcast_ref()) { if w.pages.close(dialog) { return true; } }
+    if let Some(w) = owner(dialog.upcast_ref()) && w.pages.close(dialog) { return true; }
     dialog.parent().is_some() && dialog.close()
 }
 
 pub fn force_close(dialog: &impl IsA<adw::Dialog>) {
     let dialog = dialog.as_ref();
-    if let Some(w) = owner(dialog.upcast_ref()) { if w.pages.close(dialog) { return; } }
+    if let Some(w) = owner(dialog.upcast_ref()) && w.pages.close(dialog) { return; }
     if dialog.parent().is_some() { dialog.force_close(); }
 }
 

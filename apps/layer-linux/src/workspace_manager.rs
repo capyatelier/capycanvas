@@ -288,7 +288,6 @@ impl NativeWorkspaces {
                 w,
                 move || w.workspaces.tick(&w)
             ));
-            return;
         }
     }
     pub fn send(&self, w: &Rc<Workspace>, input: WorkspaceInput) {

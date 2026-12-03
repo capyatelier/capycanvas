@@ -173,7 +173,7 @@ fn check_palette_reorder(devices: &[&str]) {
                 if let Some((clock, handler, paints)) = paints {
                     clock.disconnect(handler);
                     let (css, marker) = marker.as_ref().unwrap();
-                    assert_palette_drag_composition(&d.w, paints.take(), marker.clone(), surface, device);
+                    assert_palette_drag_composition(&d.w, paints.take(), *marker, surface, device);
                     d.w.dispatch(UiAction::SetTheme { theme: Some(drag_theme) });
                     gtk::style_context_remove_provider_for_display(&tile.display(), css);
                 }

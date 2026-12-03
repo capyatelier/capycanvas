@@ -886,7 +886,7 @@ fn assert_preview_caption_paint(widget: &gtk::Widget) {
     texture.download(&mut pixels, texture.width() as usize * 4);
     let alpha = pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect::<Vec<_>>();
     assert!(alpha.iter().any(|value| (49..=53).contains(value)), "caption background uses20%opacity");
-    assert!(alpha.iter().any(|value| *value == 255), "caption glyphs retain opaque paint");
+    assert!(alpha.contains(&255), "caption glyphs retain opaque paint");
 }
 
 fn caption_background_color(node: &gtk::gsk::RenderNode) -> [f32; 4] {

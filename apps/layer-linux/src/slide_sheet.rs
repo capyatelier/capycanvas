@@ -34,6 +34,7 @@ impl SlideSheet {
         });
         this
     }
+    #[cfg(test)]
     pub fn is_open(&self) -> bool { self.open.get() }
     pub fn show(&self, open: bool) -> bool {
         if self.open.replace(open) == open { return false; }

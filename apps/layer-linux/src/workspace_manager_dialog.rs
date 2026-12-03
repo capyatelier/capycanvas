@@ -634,8 +634,8 @@ impl ManagerUi {
         if let Some(dialog) = self.prompt.borrow().as_ref() {
             dialog.set_heading(Some(&prompt.title));
             dialog.set_body(&prompt.message);
-            crate::page_dialog::set_response_label(&dialog, "confirm", &prompt.confirm);
-            crate::page_dialog::set_response_label(&dialog, "cancel", prompt.cancel.as_deref().unwrap_or(&w.localization().text(layer_ui::MessageId::COMMON_CANCEL)));
+            crate::page_dialog::set_response_label(dialog, "confirm", &prompt.confirm);
+            crate::page_dialog::set_response_label(dialog, "cancel", prompt.cancel.as_deref().unwrap_or(&w.localization().text(layer_ui::MessageId::COMMON_CANCEL)));
             if let Some(localization) = unsafe { dialog.data::<Rc<RefCell<std::sync::Arc<layer_ui::Localizer>>>>("capy-prompt-localization") } {
                 *unsafe { localization.as_ref() }.borrow_mut() = w.localization();
             }

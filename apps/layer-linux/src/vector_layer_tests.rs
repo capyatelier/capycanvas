@@ -443,7 +443,7 @@ fn native_vector_trace_raster_and_enclose() {
         d.w.dispatch(UiAction::SetTheme {theme:Some(theme)});
         let size=ui_session(&d.w).engine().document().composition().size;
         let source=layer_core::color::source::rgba8_source(size,|x,y| {
-            if (400..900).contains(&x)&&(400..850).contains(&y)&&(x<406||x>=894||y<406||y>=844) {[0,0,0,255]}else{[0;4]}
+            if (400..900).contains(&x)&&(400..850).contains(&y)&&(!(406..894).contains(&x)||!(406..844).contains(&y)) {[0,0,0,255]}else{[0;4]}
         });
         ui_session_mut(&d.w).import_layer_source("Raster face lines",std::sync::Arc::unwrap_or_clone(source)).unwrap();d.w.wake();
         new_photo::ready(&d.w);

@@ -476,26 +476,25 @@ fn collect_gtk_panel_inventory(
             && rx0 < cx1
             && ry1 > cy0
             && ry0 < cy1
+            && let Some((kind, text)) = gtk_widget_kind(root)
         {
-            if let Some((kind, text)) = gtk_widget_kind(root) {
-                let suppressed = matches!(
-                    (inside_composite, kind),
-                    (Some("slider"), "slider" | "button")
-                        | (Some("menu_button"), "toggle" | "button")
-                );
-                if !suppressed {
-                    *counts.entry(kind.to_owned()).or_insert(0) += 1;
-                    if let Some(t) = text {
-                        if kind == "text_run" {
-                            texts.push(t);
-                        }
-                    }
+            let suppressed = matches!(
+                (inside_composite, kind),
+                (Some("slider"), "slider" | "button")
+                    | (Some("menu_button"), "toggle" | "button")
+            );
+            if !suppressed {
+                *counts.entry(kind.to_owned()).or_insert(0) += 1;
+                if let Some(t) = text
+                    && kind == "text_run"
+                {
+                    texts.push(t);
                 }
-                if matches!(type_name, "CapyNumberControl" | "CapyHdrColorScale") {
-                    next_composite = Some("slider");
-                } else if kind == "menu_button" {
-                    next_composite = Some("menu_button");
-                }
+            }
+            if matches!(type_name, "CapyNumberControl" | "CapyHdrColorScale") {
+                next_composite = Some("slider");
+            } else if kind == "menu_button" {
+                next_composite = Some("menu_button");
             }
         }
     }
@@ -554,7 +553,7 @@ fn native_l1e_gtk_inventory_and_captures() {
 
     let mut input = RemoteInput::new().settle_ms(120).timeout_secs(30);
     input.ready();
-    let _ = input.perform(serde_json::json!([{ "wait_ms": 200 }]));
+    input.perform(serde_json::json!([{ "wait_ms": 200 }]));
     pump(200);
 
     let theme = std::env::var("CAPY_NATIVE_TEST_THEME").unwrap_or_else(|_| "dark".into());
@@ -580,7 +579,7 @@ fn native_l1e_gtk_inventory_and_captures() {
                 }
             }
             wait_quiet(&w);
-            let _ = input.perform(serde_json::json!([{ "wait_ms": 200 }]));
+            input.perform(serde_json::json!([{ "wait_ms": 200 }]));
             pump(200);
         }
 
@@ -645,7 +644,7 @@ fn native_l1e_gtk_inventory_and_captures() {
         let tag = format!("gtk-{ws_name}-{theme}-{scale}x");
         let json_path = std::path::Path::new(&out_dir).join(format!("{tag}.inventory.json"));
         std::fs::write(&json_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
-        let _ = input.perform(serde_json::json!([{ "capture": tag }]));
+        input.perform(serde_json::json!([{ "capture": tag }]));
         println!(
             "L1E_GTK_INVENTORY tag={tag} work_area={work_area:?} zoom={:.6} translation={:?} panels={}",
             camera.zoom,

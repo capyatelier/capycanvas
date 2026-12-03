@@ -451,7 +451,7 @@ mod allocation {
                     let bridge = matches!(slot, Slot::DrawerConnection(_));
                     crate::navigator::Overviews::append_clipped(
                         snapshot,
-                        &node,
+                        node,
                         holes
                             .iter()
                             .filter(|(above, _)| *above >= order)
@@ -3409,14 +3409,14 @@ impl Workspace {
         }
         let shown = self.chrome_released.replace(revision) != revision;
         let presented = self.chrome_presented.replace(false);
-        if self.chrome.held() && (presented || shown) {
-            if let Some(g) = self.gpu.borrow().as_ref() {
-                let mut release = Some(g.session.engine().backend().release_chrome(revision));
-                glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-                    release.take().unwrap()();
-                    glib::ControlFlow::Break
-                });
-            }
+        if self.chrome.held() && (presented || shown)
+            && let Some(g) = self.gpu.borrow().as_ref()
+        {
+            let mut release = Some(g.session.engine().backend().release_chrome(revision));
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                release.take().unwrap()();
+                glib::ControlFlow::Break
+            });
         }
     }
     fn update_backdrop(&self) {

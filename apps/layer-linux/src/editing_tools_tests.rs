@@ -180,8 +180,8 @@ fn native_fill_areas_and_paint_unfilled() {
         w.dispatch(UiAction::Layer {action:LayerAction::ReferenceSelection});
         let target=layer_core::color::source::rgba8_source([384,256],|x,y| {
             if unfilled {if boxes.iter().any(|b|x>=b[0]+2&&x<b[2]-2&&y>=b[1]+2&&y<b[3]-2) {[0;4]}else{[255;4]}}
-            else if x>=150&&x<240&&(50..170).contains(&y) {[255;4]}
-            else if x>=270&&x<360&&(50..170).contains(&y) {[0,0,255,255]}else{[0;4]}
+            else if (150..240).contains(&x)&&(50..170).contains(&y) {[255;4]}
+            else if (270..360).contains(&x)&&(50..170).contains(&y) {[0,0,255,255]}else{[0;4]}
         });
         ui_session_mut(&w).import_layer_source("Area target",std::sync::Arc::unwrap_or_clone(target)).unwrap();w.wake();ready(&w);
         let original=active_paint(ui_session(&w).engine().document()).clone();
@@ -939,7 +939,7 @@ fn scribble_sheet(app:&adw::Application,input:&mut RemoteInput,theme:Theme,paper
         .save_to_png(output.join(format!("scribble-reference-raster-{paper}-{theme:?}.png"))).unwrap();
     invoke(&w,CommandId::Undo);ready(&w);
     assert!(ui_session(&w).engine().document().scene().visible(paper_layer));
-    capture_ui(&w, &output, &format!("scribble-reference-{paper}-{theme:?}.png"));
+    capture_ui(&w, output, &format!("scribble-reference-{paper}-{theme:?}.png"));
     w.dispatch(UiAction::Layer { action: LayerAction::ReferenceSelection });w.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } });
     let workspace = tool_settings_workspace(&w, &[CommandId::Fill], true, false);w.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(workspace) });
     invoke(&w, CommandId::FitCanvas);invoke(&w, CommandId::Fill);invoke(&w, CommandId::SelectionReference);
@@ -967,7 +967,7 @@ fn scribble_sheet(app:&adw::Application,input:&mut RemoteInput,theme:Theme,paper
             for x in 1814..=1818 {assert_eq!(sample(&flats,x,668)[3],255,"Shared G-Pen line middle has no gap");}
         }
         capture_scribble(&flats,[0,0,sheet.size[0],sheet.size[1]],&output.join(format!("scribble-flats-raster-{paper}-{theme:?}.png")));
-        capture_ui(&w,&output,&format!("scribble-flats-{paper}-{theme:?}.png"));
+        capture_ui(&w,output,&format!("scribble-flats-{paper}-{theme:?}.png"));
         invoke(&w,CommandId::Undo);ready(&w);assert_eq!(state(&w).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(),layers);assert_eq!(pixels(&raster(&w)),empty);
         invoke(&w,CommandId::Redo);ready(&w);assert_eq!(pixels(&raster(&w)),flats);
         invoke(&w,CommandId::Undo);ready(&w);assert_eq!(pixels(&raster(&w)),empty);
@@ -980,12 +980,12 @@ fn scribble_sheet(app:&adw::Application,input:&mut RemoteInput,theme:Theme,paper
             let before = raster(&w);
             scribble_path(input, &w, &[region.seed, region.seed]);
             committed(&w, &before);
-            capture_ui(&w, &output, &format!("scribble-{}-{}-{paper}-{theme:?}.png", case.preset, region.side));
+            capture_ui(&w, output, &format!("scribble-{}-{}-{paper}-{theme:?}.png", case.preset, region.side));
             let filled = pixels(&raster(&w));
             let [left, top, width, height] = case.bounds;
             capture_scribble(&filled,[0,0,sheet.size[0],sheet.size[1]],&output.join(format!("scribble-target-{}-{}-{paper}-{theme:?}.png",case.preset,region.side)));
             let tile_size = layer_core::raster::TILE_SIZE;let mut outside_cell = 0;
-            for (key, bytes) in &filled {for (index, pixel) in bytes.chunks_exact(4).enumerate() {
+            for (key, bytes) in &filled {for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let x = key.coordinate[0] * tile_size + index as u32 % tile_size;let y = key.coordinate[1] * tile_size + index as u32 / tile_size;
                 if pixel[3] != 0 && !((x >= left && y >= top && x < left + width && y < top + height) || scribble_distance(case,region,[x as f32 + 0.5,y as f32 + 0.5]) <= case.size * 0.5 + 1.5) {outside_cell += 1;}
             }}

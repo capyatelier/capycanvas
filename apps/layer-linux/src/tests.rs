@@ -1400,23 +1400,24 @@ fn native_startup_latency() {
     let reveal = Rc::new(Cell::new(None));
     let completed = Rc::new(Cell::new(None));
     w.launch.root.connect_transition_duration_notify(glib::clone!(#[strong] acknowledged, move |root| {
-        if root.transition_duration() == layer_ui::LAUNCH_REVEAL_MS as u32 {
-            if let Some(clock) = root.frame_clock() { acknowledged.set(Some((clock.frame_counter(), glib::monotonic_time()))); }
+        if root.transition_duration() == layer_ui::LAUNCH_REVEAL_MS as u32
+            && let Some(clock) = root.frame_clock() {
+            acknowledged.set(Some((clock.frame_counter(), glib::monotonic_time())));
         }
     }));
     w.launch.root.connect_reveal_child_notify(glib::clone!(#[strong] acknowledged, #[strong] reveal, move |root| {
-        if !root.reveals_child() && root.transition_duration() == layer_ui::LAUNCH_REVEAL_MS as u32 {
-            if let (Some(clock), Some((counter, _))) = (root.frame_clock(), acknowledged.get()) {
-                let current = clock.frame_counter();
-                let presented = (counter..current).filter_map(|frame| clock.timings(frame))
-                    .filter(|timing| timing.is_complete()).map(|timing| timing.presentation_time()).max().unwrap_or(0);
-                reveal.set(Some((current, clock.frame_time(), glib::monotonic_time(), presented)));
-            }
+        if !root.reveals_child() && root.transition_duration() == layer_ui::LAUNCH_REVEAL_MS as u32
+            && let (Some(clock), Some((counter, _))) = (root.frame_clock(), acknowledged.get()) {
+            let current = clock.frame_counter();
+            let presented = (counter..current).filter_map(|frame| clock.timings(frame))
+                .filter(|timing| timing.is_complete()).map(|timing| timing.presentation_time()).max().unwrap_or(0);
+            reveal.set(Some((current, clock.frame_time(), glib::monotonic_time(), presented)));
         }
     }));
     w.launch.root.connect_child_revealed_notify(glib::clone!(#[strong] reveal, #[strong] completed, move |root| {
-        if !root.is_child_revealed() && reveal.get().is_some() {
-            if let Some(clock) = root.frame_clock() { completed.set(Some(clock.frame_time())); }
+        if !root.is_child_revealed() && reveal.get().is_some()
+            && let Some(clock) = root.frame_clock() {
+            completed.set(Some(clock.frame_time()));
         }
     }));
     let paint_start = glib::monotonic_time();
@@ -14150,7 +14151,7 @@ fn workspace_unavailable_close_recovery(w: &Rc<Workspace>, mut visit: impl FnMut
         let (width, height) = viewport.split_once('x').unwrap();
         let expected = [width.parse::<i32>().unwrap(), height.parse::<i32>().unwrap()];
         until(|| [w.surface.width(), w.surface.height()] == expected, "the storage journey uses its requested private viewport");
-        assert_eq!(state(&w).phone_presentation(expected.map(|value| value as f32)).is_some(),
+        assert_eq!(state(w).phone_presentation(expected.map(|value| value as f32)).is_some(),
             expected[0].min(expected[1]) < 480, "the storage notice uses the requested phone or desktop presentation");
     }
     let copy = layer_ui::bootstrap_view(&w.localization());
@@ -14182,8 +14183,8 @@ fn workspace_unavailable_close_recovery(w: &Rc<Workspace>, mut visit: impl FnMut
     find_button(&dialog, &copy.common.keep_open).unwrap().emit_clicked();
     until(|| !dialog.is_mapped(), "Keep Open dismisses the close-save recovery prompt");
     assert!(w.window.is_visible());
-    assert_eq!(state(&w).brush.diameter, 83.);
-    assert!(!state(&w).document_file.close_ready);
+    assert_eq!(state(w).brush.diameter, 83.);
+    assert!(!state(w).document_file.close_ready);
     until(|| w.workspaces.root.is_mapped(), "the failed save shows its storage notice");
     drop(idle_paint(&w.window));
     let root = w.workspaces.root.upcast_ref::<gtk::Widget>();

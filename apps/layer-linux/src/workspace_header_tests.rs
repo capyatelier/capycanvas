@@ -1589,7 +1589,7 @@ fn native_unreadable_workspace_storage_input() {
 fn native_released_app_state_upgrade_input() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/layer-workspace/tests/compat/1.0.15");
     let workspaces = crate::storage::workspaces().unwrap();
-    std::fs::create_dir_all(&workspaces).unwrap();
+    std::fs::create_dir_all(workspaces).unwrap();
     let database = workspaces.join("workspaces.sqlite3");
     assert!(!database.exists());
     std::fs::copy(fixtures.join("workspaces.sqlite3"),database).unwrap();
@@ -3971,9 +3971,9 @@ fn assert_header_drag_frames(w: &Workspace, icon: &PaintedSample<()>, frames: Ve
         (pixels, texture.width() as usize, texture.height() as usize)
     };
     let (pixels, width, height) = render(&icon.node, &icon.bounds);
-    let foreground = pixels.chunks_exact(4).position(|p| p[3] == 255).expect("opaque icon pixels");
+    let foreground = pixels.as_chunks::<4>().0.iter().position(|p| p[3] == 255).expect("opaque icon pixels");
     let color = &pixels[foreground * 4..foreground * 4 + 3];
-    let pattern = pixels.chunks_exact(4).enumerate().filter(|(_, p)| p[3] == 0 || p[3] == 255)
+    let pattern = pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, p)| p[3] == 0 || p[3] == 255)
         .map(|(i, p)| (i % width, i / width, p[3] == 255)).collect::<Vec<_>>();
     assert!(frames.iter().any(|frame| frame.state), "pickup paints a drag frame");
     assert!(frames.last().is_some_and(|frame| !frame.state), "drop paints a restored header frame");

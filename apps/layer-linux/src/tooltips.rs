@@ -156,7 +156,7 @@ impl PenTooltips {
             .map(|(_, p)| p.clone());
         match provider {
             Some(provider) => provider(widget),
-            None => widget.tooltip_text().map(|text| layer_ui::Tip::text(text)),
+            None => widget.tooltip_text().map(layer_ui::Tip::text),
         }
         .filter(|tip| !tip.is_empty())
     }

@@ -585,19 +585,19 @@ fn restored_headers(headers: &[(adw::HeaderBar, gtk::Widget, bool, bool, Option<
     }
 }
 
-fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
+fn navigation_headers_settings(d: &mut Driver, capture_only: bool) {
     let warnings = bounds::size_warnings();
     let original = header_state(d.w.preferences.dialog.upcast_ref());
-    super::phone::capture(&mut d, "rest");
+    super::phone::capture(d, "rest");
     d.click(&d.named("zen-capy"));
     until(|| state(&d.w).phone.menu, "Capy opens its icon strip");
     d.click(&d.named("phone-preferences"));
-    let (_, frame) = page(&d);
+    let (_, frame) = page(d);
     let split = descendants::<adw::NavigationSplitView>(&frame).pop().unwrap();
     assert!(split.is_collapsed() && !split.shows_content(), "plain Settings opens its page list");
-    let root = done_header(&d, &frame, true);
-    let close_button = done_button(&d, &root);
-    capture(&mut d, "preferences-root");
+    let root = done_header(d, &frame, true);
+    let close_button = done_button(d, &root);
+    capture(d, "preferences-root");
     d.click(&d.named("preferences-search-toggle"));
     let search=named::<gtk::SearchEntry>(&frame,"settings-search");
     for (query,name) in [("color","preferences-query"),("zzznomatchzzz","preferences-empty")] {
@@ -615,7 +615,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
         super::histogram::scroll_to(&row);
         d.click(&row);
         until(|| split.shows_content(), "Preferences opens its page from the root list");
-        capture(&mut d, &format!("preferences-{}", settings.key()));
+        capture(d, &format!("preferences-{}", settings.key()));
         if settings==SettingsPage::Appearance && !capture_only {
             let row=find_named(&frame,"setting-theme").unwrap();super::phone::inventory_popup(d,&row,"preferences-reset-menu",true);
         }
@@ -667,7 +667,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
                 if !text.contains(' ') && (!link || row.id == PreferenceId::Website) && natural.pixel_size().0 <= label.width() {
                     assert_eq!(layout.line_count(), 1, "About {} keeps a fitting token on one line", row.id.key());
                 }
-                if row.id == PreferenceId::Website { capture(&mut d, "preferences-about-website"); }
+                if row.id == PreferenceId::Website { capture(d, "preferences-about-website"); }
                 if link {
                     let attributes = label.attributes().unwrap();
                     let hyphens = attributes.iterator().get(gtk::pango::AttrType::InsertHyphens).unwrap().downcast::<gtk::pango::AttrInt>().unwrap();
@@ -675,7 +675,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
                     assert!(native.activatable_widget().is_some_and(|widget| widget.is::<gtk::LinkButton>()));
                 }
             }
-            capture(&mut d, "preferences-about-values");
+            capture(d, "preferences-about-values");
         }
         for row in page.groups.iter().flat_map(|group| &group.rows).filter(|row| row.visible
             && matches!(&row.kind, PreferenceKind::Choice { icons, presentation: ChoicePresentation::Dropdown, .. } if icons.is_empty())) {
@@ -691,14 +691,14 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
                     assert!(!label.layout().is_ellipsized(), "Preferences {} choice {} keeps its whole value: {:?}", settings.key(), row.id.key(), label.text());
                 }
             }
-            capture(&mut d, &format!("preferences-{}-{}", settings.key(), row.id.key()));
+            capture(d, &format!("preferences-{}-{}", settings.key(), row.id.key()));
             if !capture_only && matches!(row.id, PreferenceId::Language | PreferenceId::MissingProfile) {
                 d.click(native.upcast_ref());
                 until(|| descendants::<gtk::Popover>(native.upcast_ref()).iter().any(|popup| popup.is_mapped()), "the native preference choice popup opens");
                 let popup = descendants::<gtk::Popover>(native.upcast_ref()).into_iter().find(|popup| popup.is_mapped()).unwrap();
                 let list = descendants::<gtk::ListView>(popup.upcast_ref()).into_iter().find(|list| list.is_mapped()).unwrap();
                 drop(idle_paint(&d.w.window));
-                capture(&mut d, &format!("preferences-{}-popup", row.id.key()));
+                capture(d, &format!("preferences-{}-popup", row.id.key()));
                 let options = descendants::<gtk::Label>(list.upcast_ref()).into_iter()
                     .filter(|label| label.is_mapped()).collect::<Vec<_>>();
                 assert!(!options.is_empty());
@@ -713,7 +713,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
                             icon.is_mapped() && icon.opacity() > 0. && icon.icon_name().as_deref() == Some("object-select-symbolic"))));
                     }
                 }
-                keys(&mut d, 0xff1b);
+                keys(d, 0xff1b);
                 until(|| !popup.is_mapped(), "Escape closes the native preference choice popup");
             }
         }
@@ -723,7 +723,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
         }
         let captured = warnings.lock().unwrap().clone();
         assert!(captured.is_empty(), "Preferences {}: GTK size warnings: {captured:?}", settings.key());
-        let subpage = done_header(&d, &frame, false);
+        let subpage = done_header(d, &frame, false);
         if settings == SettingsPage::Shortcuts {
             let one_back = |header: &adw::HeaderBar| {
                 let buttons = descendants::<gtk::Button>(header.upcast_ref()).into_iter().filter(|button| button.is_mapped()
@@ -740,13 +740,13 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
             until(|| ui_session(&d.w).preferences().unwrap().shortcut_page.category.is_some()
                 && !categories.is_mapped(), "the first Shortcuts category finishes opening");
             let category = named::<adw::PreferencesPage>(&frame, "shortcut-category-page");
-            let category_header = done_header(&d, &frame, false);
+            let category_header = done_header(d, &frame, false);
             let back = one_back(&category_header);
-            capture(&mut d, "preferences-shortcuts-category");
+            capture(d, "preferences-shortcuts-category");
             d.click(back.upcast_ref());
             until(|| ui_session(&d.w).preferences().unwrap().shortcut_page.category.is_none()
                 && categories.is_mapped() && !category.is_mapped(), "category Back returns to the Shortcuts list");
-            one_back(&done_header(&d, &frame, false));
+            one_back(&done_header(d, &frame, false));
             if state(&d.w).theme == Theme::Dark {
                 let nav = named::<adw::NavigationView>(&frame, "shortcut-navigation");
                 let content = nav.visible_page().unwrap().child().unwrap();
@@ -757,7 +757,7 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
                     adjustment.set_value((adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
                 }
                 drop(idle_paint(&d.w.window));
-                capture(&mut d, "preferences-shortcuts-bottom");
+                capture(d, "preferences-shortcuts-bottom");
                 one_back(&page_header(&frame));
                 for (scroll, position) in scrolls.iter().zip(positions) { scroll.vadjustment().set_value(position); }
             }
@@ -765,30 +765,30 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
         if settings==SettingsPage::Shortcuts {
             let search=named::<gtk::SearchEntry>(&frame,"shortcuts-search");search.set_text("Escape");search.grab_focus();
             until(|| ui_session(&d.w).preferences().unwrap().shortcut_query=="Escape" && search.delegate().is_some_and(|text| text.is_focus()),"the real Shortcuts search owns its non-empty query");
-            keys(&mut d,0xff1b);
+            keys(d,0xff1b);
             until(|| ui_session(&d.w).preferences().unwrap().shortcut_query.is_empty() && split.shows_content(),"first Escape clears shortcut search before navigating Back");
-            keys(&mut d,0xff1b);
+            keys(d,0xff1b);
         } else { d.click(icon_button(&subpage, "go-previous-symbolic").unwrap().upcast_ref()); }
         until(|| !split.shows_content(), "Preferences Back preserves the dialog");
-        assert_eq!(done_header(&d, &frame, true), root);
+        assert_eq!(done_header(d, &frame, true), root);
     }
     d.click(close_button.upcast_ref());
     until(|| d.w.visible_dialog().is_none() && !d.w.pages.root.is_transition_running(), "root Close closes Preferences");
     assert!(!state(&d.w).settings_open && close_button.parent().is_none());
     restored_headers(&original);
     d.w.dispatch(UiAction::Invoke { command: CommandId::Settings });
-    let (_, reopened) = page(&d);
-    done_header(&d, &reopened, true);
-    keys(&mut d, 0xff1b);
+    let (_, reopened) = page(d);
+    done_header(d, &reopened, true);
+    keys(d, 0xff1b);
     until(|| d.w.visible_dialog().is_none() && !d.w.pages.root.is_transition_running(), "Escape closes Preferences from its root list");
     assert!(!state(&d.w).settings_open);
     restored_headers(&original);
     d.w.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts });
-    let (_, direct) = page(&d);
+    let (_, direct) = page(d);
     let split = descendants::<adw::NavigationSplitView>(&direct).pop().unwrap();
     assert!(split.shows_content(), "direct Keyboard Shortcuts opens its page");
-    capture(&mut d, "preferences-shortcuts-direct");
-    let header = done_header(&d, &direct, false);
+    capture(d, "preferences-shortcuts-direct");
+    let header = done_header(d, &direct, false);
     for (action, name) in [
         (PreferenceAction::KeymapDetails { open: true }, "keymap-details"),
         (PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() }, "action-picker"),
@@ -796,14 +796,14 @@ fn navigation_headers_settings(mut d: &mut Driver, capture_only: bool) {
         (PreferenceAction::AddModifierKey, "modifier-key"),
     ] {
         d.w.dispatch(UiAction::Preferences { action });
-        let (sheet, frame) = page(&d);
+        let (sheet, frame) = page(d);
         assert_eq!(sheet.widget_name(), name);
-        let header = done_header(&d, &frame, true);
-        capture(&mut d, if name == "action-picker" { "choose-action" } else { name });
-        d.click(done_button(&d, &header).upcast_ref());
+        let header = done_header(d, &frame, true);
+        capture(d, if name == "action-picker" { "choose-action" } else { name });
+        d.click(done_button(d, &header).upcast_ref());
         until(|| d.w.visible_dialog().is_some_and(|dialog| dialog.widget_name() != name) && !d.w.pages.root.is_transition_running(), "Done closes its shortcut sheet");
     }
-    d.click(done_button(&d, &header).upcast_ref());
+    d.click(done_button(d, &header).upcast_ref());
     until(|| d.w.visible_dialog().is_none() && !d.w.servicing.get(), "Done closes direct Keyboard Shortcuts");
 
 }
@@ -1029,6 +1029,7 @@ fn w6c_named_forms(d: &mut Driver) {
     }
 }
 
+#[allow(deprecated)]
 fn w6c_profile_library(d: &mut Driver) {
     d.w.dispatch(UiAction::OpenSettings { page: SettingsPage::Color });
     let (settings, frame) = page(d);
@@ -1258,7 +1259,7 @@ fn w9_interrupted_seed() -> (layer_workspace::StoreWorker, layer_workspace::Comm
     use layer_workspace::{CommitBatch, Entity, Mutation, NamePolicy, Owner, StoreRequest, StoreResponse, StoreWorker};
     let directory = crate::storage::workspaces().expect("run with --native-storage");
     glib::MainContext::default().block_on(gtk::gio::spawn_blocking(move || {
-        let worker = StoreWorker::shared(&directory).unwrap();
+        let worker = StoreWorker::shared(directory).unwrap();
         assert!(matches!(pollster::block_on(worker.request(StoreRequest::List)).unwrap(), StoreResponse::List(_)));
         let layout = DockLayout::default();
         let entity = Entity::workspace("M9 interrupted changes", layer_ui::LayoutHistory::new(&layout), Default::default(), layout, 1_000_000);

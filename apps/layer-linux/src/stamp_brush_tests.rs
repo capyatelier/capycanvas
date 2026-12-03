@@ -202,7 +202,7 @@ fn native_stamp_brushes_large() {
     let tiles = layer_core::raster::TILE_SIZE;
     let halves = [0, 1].map(|half| paint.iter().filter(|(key, bytes)| {
         let left = key.coordinate[0] * tiles < size[0] / 2;
-        left == (half == 0) && bytes.chunks_exact(4).any(|pixel| pixel[3] > 0)
+        left == (half == 0) && bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0)
     }).count());
     capture_ui(&w, &output, "large-Spray.png");
     assert!(halves.iter().all(|count| *count > 0), "Spray at 256 px painted both halves of its path: {halves:?}");

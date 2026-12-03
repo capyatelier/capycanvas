@@ -3,11 +3,12 @@ use std::cell::{Cell, RefCell};
 
 mod imp {
     use super::*;
+    type ResizeCallback = Box<dyn Fn(i32)>;
     #[derive(Default)]
     pub struct Content {
         pub body: gtk::Box,
         pub preparing: Cell<bool>,
-        pub resized: RefCell<Option<Box<dyn Fn(i32)>>>,
+        pub resized: RefCell<Option<ResizeCallback>>,
     }
     #[glib::object_subclass]
     impl ObjectSubclass for Content {

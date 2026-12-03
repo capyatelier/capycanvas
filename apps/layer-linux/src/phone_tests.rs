@@ -32,13 +32,12 @@ fn click(d: &mut Driver, name: &str) {
 
 fn click_widget(d: &mut Driver, widget: &gtk::Widget) {
     if let Some(scroll) = std::iter::successors(widget.parent(), |parent| parent.parent())
-        .find_map(|parent| parent.downcast::<gtk::ScrolledWindow>().ok()) {
-        if widget.is_focusable() {
-            assert!(widget.grab_focus());
-            until(|| widget.compute_bounds(&scroll).is_some_and(|bounds|
-                bounds.y() >= -1. && bounds.y() + bounds.height() <= scroll.height() as f32 + 1.),
-                "scroll the actual menu action into view before clicking");
-        }
+        .find_map(|parent| parent.downcast::<gtk::ScrolledWindow>().ok())
+        && widget.is_focusable() {
+        assert!(widget.grab_focus());
+        until(|| widget.compute_bounds(&scroll).is_some_and(|bounds|
+            bounds.y() >= -1. && bounds.y() + bounds.height() <= scroll.height() as f32 + 1.),
+            "scroll the actual menu action into view before clicking");
     }
     d.click(widget);
 }
@@ -427,11 +426,10 @@ fn scroll_overflow(d: &mut Driver) {
             (bounds.x() + bounds.width()).min(d.w.surface.width() as f32),
             (bounds.y() + bounds.height()).min(d.w.surface.height() as f32)];
         for parent in std::iter::successors(scroll.parent(), |parent| parent.parent()) {
-            if parent.overflow() == gtk::Overflow::Hidden || parent.is::<gtk::Viewport>() || parent.is::<gtk::ScrolledWindow>() {
-                if let Some(bounds) = parent.compute_bounds(&d.w.surface) {
-                    clip = [clip[0].max(bounds.x()), clip[1].max(bounds.y()),
-                        clip[2].min(bounds.x() + bounds.width()), clip[3].min(bounds.y() + bounds.height())];
-                }
+            if (parent.overflow() == gtk::Overflow::Hidden || parent.is::<gtk::Viewport>() || parent.is::<gtk::ScrolledWindow>())
+                && let Some(bounds) = parent.compute_bounds(&d.w.surface) {
+                clip = [clip[0].max(bounds.x()), clip[1].max(bounds.y()),
+                    clip[2].min(bounds.x() + bounds.width()), clip[3].min(bounds.y() + bounds.height())];
             }
         }
         if clip[2] - clip[0] <= 2. || clip[3] - clip[1] <= 2. { continue; }
@@ -1023,7 +1021,7 @@ fn menu_pages(d: &mut Driver) {
     for (index, label) in submenus.into_iter().enumerate() {
         let row = widgets(&d.named("phone-menu-list")).find(|widget|
             widget.is_mapped() && widget.css_name() == "modelbutton"
-                && menu_text(&widget) == label).unwrap();
+                && menu_text(widget) == label).unwrap();
         d.click(&row);
         until(|| stack.visible_child_name().as_deref() == Some(menu_page_name(d, &label).as_str())
             && !stack.is_transition_running(), "phone submenu slides in place");
@@ -1093,7 +1091,7 @@ fn menu_pages(d: &mut Driver) {
     let camera_stack = d.named("phone-menu-pages").downcast::<gtk::Stack>().unwrap();
     let label = ApplicationMenu::File.localized_label(&d.w.localization());
     let row = widgets(&camera_stack.visible_child().unwrap()).find(|widget| widget.is_mapped()
-        && widget.css_name()=="modelbutton" && menu_text(&widget)==label.as_ref()).unwrap();
+        && widget.css_name()=="modelbutton" && menu_text(widget)==label.as_ref()).unwrap();
     d.click(&row);
     until(|| camera_stack.visible_child_name().as_deref()==Some(menu_page_name(d, &label).as_str()) && !camera_stack.is_transition_running(),
         "File opens at free zoom");
@@ -1299,7 +1297,7 @@ fn native_phone_menu_feedback() {
     assert!(!gtk::test_accessible_has_property(&caption, gtk::AccessibleProperty::KeyShortcuts), "the count is no keyboard shortcut");
     assert!(widgets(&caption).filter_map(|w| w.downcast::<gtk::Label>().ok()).any(|label| label.widget_name() == "menu-detail" && label.text() == "2"));
     assert!(!d.w.system_status.clock.is_ancestor(&d.named("phone-menu")) && !d.w.system_status.battery.is_ancestor(&d.named("phone-menu")));
-    let file = widgets(&d.named("phone-menu-list")).find(|row| row.css_name() == "modelbutton" && menu_text(&row) == ApplicationMenu::File.localized_label(&d.w.localization()).as_ref()).unwrap();
+    let file = widgets(&d.named("phone-menu-list")).find(|row| row.css_name() == "modelbutton" && menu_text(row) == ApplicationMenu::File.localized_label(&d.w.localization()).as_ref()).unwrap();
     assert_eq!(caption.height(), file.height(), "the drawing opener has native menu-row height");
     let row_height = file.height();
     let text_start = |row: &gtk::Widget| {
@@ -1488,7 +1486,7 @@ fn menu_layers(d: &mut Driver) {
     for label in path {
         let stack = d.named("phone-menu-pages").downcast::<gtk::Stack>().unwrap();
         until(|| !stack.is_transition_running() && widgets(stack.upcast_ref()).any(|row| row.is_mapped() && row.css_name() == "modelbutton" && menu_text(&row) == label), "Window panel action is mapped after its page slide");
-        let row = widgets(stack.upcast_ref()).find(|row| row.is_mapped() && row.css_name() == "modelbutton" && menu_text(&row) == label).unwrap();
+        let row = widgets(stack.upcast_ref()).find(|row| row.is_mapped() && row.css_name() == "modelbutton" && menu_text(row) == label).unwrap();
         assert!(row.grab_focus());
         let scroll = row.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>().unwrap();
         until(|| row.compute_bounds(&scroll).is_some_and(|b| b.y() >= -1. && b.y() + b.height() <= scroll.height() as f32 + 1.), "the Window action scrolls into view");
@@ -1788,8 +1786,8 @@ fn native_phone_disabled_menu_icons() {
         let mut surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, image.width(), image.height()).unwrap();
         { node.draw(&gtk::cairo::Context::new(&surface).unwrap()); }
         surface.flush();
-        let alpha = surface.data().unwrap().chunks_exact(4).map(|pixel| pixel[3]).max().unwrap();
-        alpha
+        let data = surface.data().unwrap();
+        data.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).max().unwrap()
     }
     let mut d = setup("art.capycanvas.DisabledPhoneMenuIcons");
     let localization = d.w.localization();
@@ -2247,7 +2245,7 @@ fn native_phone_toolbar_defaults() {
         }, &format!("switching to {} changes the phone toolbar and keeps Capy's menu on its page", preset.name()));
     };
     let switch_state = |d: &Driver, preset: WorkspacePreset, name: &str| {
-        switched(&d, preset, PhoneMenuRoute::default());
+        switched(d, preset, PhoneMenuRoute::default());
         let pill = format!("phone-menu-switch-{name}");
         until(|| find_named(d.w.window.upcast_ref(), &pill).and_then(|widget| widget.downcast::<gtk::ToggleButton>().ok())
             .is_some_and(|button| button.is_mapped() && button.is_active()), "the active pill follows the switched workspace");

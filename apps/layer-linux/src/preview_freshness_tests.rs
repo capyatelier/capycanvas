@@ -13,13 +13,15 @@ pub(crate) fn texture_pixels(texture: &gdk::Texture) -> ([i32; 2], Vec<u8>) {
     (size, bytes)
 }
 
+type PreviewPaintSample = (i64, Option<gtk::gsk::RenderNode>, Option<gdk::Texture>);
+
 pub(crate) struct PreviewPaints {
     clock: gdk::FrameClock,
     handler: glib::SignalHandlerId,
     renderer: gtk::gsk::Renderer,
     bounds: gtk::graphene::Rect,
     initial_texture: Option<gdk::Texture>,
-    frames: Rc<RefCell<Vec<(i64, Option<gtk::gsk::RenderNode>, Option<gdk::Texture>)>>>,
+    frames: Rc<RefCell<Vec<PreviewPaintSample>>>,
 }
 impl PreviewPaints {
     pub(crate) fn start(widget: &gtk::Widget, texture: impl Fn() -> Option<gdk::Texture> + 'static) -> Self {
@@ -64,7 +66,7 @@ impl PreviewPaints {
             let image = self.renderer.render_texture(node, Some(&self.bounds));
             let mut bytes = vec![0; image.width() as usize * image.height() as usize * 4];
             image.download(&mut bytes, image.width() as usize * 4);
-            assert!(bytes.chunks_exact(4).any(|pixel| pixel[3] > 0), "{name}: empty preview pixels at paint {time}");
+            assert!(bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "{name}: empty preview pixels at paint {time}");
         }
     }
     pub(crate) fn shows(&self, texture: &gdk::Texture) -> bool {

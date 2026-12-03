@@ -965,10 +965,10 @@ impl PalettePanel {
             #[weak(rename_to=panel)]
             self,
             async move {
-                if crate::alert::choose_intent(dialog, &w.window, layer_ui::PalettePanelView::EDIT_DIALOG, Some("save"), &[]).await == "save" {
-                    if panel.apply(named(&entry.text())) {
-                        panel.browse(false);
-                    }
+                if crate::alert::choose_intent(dialog, &w.window, layer_ui::PalettePanelView::EDIT_DIALOG, Some("save"), &[]).await == "save"
+                    && panel.apply(named(&entry.text()))
+                {
+                    panel.browse(false);
                 }
             }
         ));

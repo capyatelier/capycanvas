@@ -74,6 +74,7 @@ pub(super) fn save_scan(path: &std::path::Path) {
     gtk::gdk::MemoryTexture::new(400, 300, gtk::gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(pixels), 1600).save_to_png(path).unwrap();
 }
 
+#[allow(deprecated)]
 pub(super) fn import_scan(w: &Rc<Workspace>, dialog: &adw::Dialog, path: &std::path::Path) {
     let frame = crate::page_dialog::parent(dialog);
     click(&named::<gtk::Button>(&frame, "texture-import"));

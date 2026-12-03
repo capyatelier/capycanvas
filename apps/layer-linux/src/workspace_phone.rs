@@ -10,6 +10,8 @@ impl Workspace {
 #[derive(Clone, Copy)]
 enum Child { Chip(usize), Title, NativeGroup(usize), NativeButton(usize), Tool(usize, bool), Slider(usize), Settings }
 
+type ReportedPhoneLayout = ([f32; 2], [u32; 2], bool);
+
 pub(super) struct Phone {
     pub root: drawers::Columns,
     contact: RefCell<Option<(PhoneBarContact, gdk::Event)>>,
@@ -24,7 +26,7 @@ pub(super) struct Phone {
     native: [gtk::WindowControls; 2],
     buttons: RefCell<Vec<(usize, gtk::WindowControls)>>,
     decoration: RefCell<String>,
-    reported: Cell<Option<([f32; 2], [u32; 2], bool)>>,
+    reported: Cell<Option<ReportedPhoneLayout>>,
     loans: RefCell<Vec<(gtk::Widget, gtk::Widget, gtk::Box)>>,
 }
 impl Phone {
@@ -226,9 +228,7 @@ impl Phone {
                     w.dispatch(UiAction::Phone { action: PhoneAction::MoveTool { tile, before } });
                 }
                 PhoneBarOutcome::Pending if w.phone.held_menu.replace(false) => w.finish_context_hold(),
-                PhoneBarOutcome::Cancel => {
-                    if w.phone.held_menu.replace(false) { w.dismiss_context(); }
-                }
+                PhoneBarOutcome::Cancel if w.phone.held_menu.replace(false) => w.dismiss_context(),
                 _ => {}
             }
             w.surface.queue_allocate();

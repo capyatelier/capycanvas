@@ -23,7 +23,7 @@ impl WidgetImpl for View {
             let b=pill.bounds;let rect=graphene::Rect::new(b.x,b.y,b.width,b.height);
             let face=gtk::Snapshot::new();let [r,g,blue,a]=palette.glass.panel.0;
             face.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(rect,8.));face.append_color(&gdk::RGBA::new(r,g,blue,a),&rect);face.pop();
-            if let Some(node)=face.to_node(){snapshot.append_node(&crate::glass::surface(node));}
+            if let Some(node)=face.to_node(){snapshot.append_node(crate::glass::surface(node));}
             let y=b.y+b.height-7.;
             let gray=layer_ui::HexColor(std::array::from_fn(|i|((u16::from(palette.panel.0[i])+u16::from(palette.text.0[i]))/2) as u8));
             snapshot.append_color(&color(palette.input),&graphene::Rect::new(pill.track[0],y,pill.track[1]-pill.track[0],4.));

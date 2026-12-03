@@ -803,8 +803,8 @@ fn native_proof_dial_pointer_input() {
             assert_eq!((after.exposure,after.highlight_color),(before.exposure,before.highlight_color),"circle contact must not edit arcs");
             invoke(&w,CommandId::Undo);ready(&w);assert_eq!(rendition(),before,"one undo per circle gesture");
         }
-        for i in 0..2 {
-            let before=rendition();let from=at(g.arcs[i].point(0.2));let to=at(g.arcs[i].point(0.8));
+        for (i, arc) in g.arcs.iter().enumerate().take(2) {
+            let before=rendition();let from=at(arc.point(0.2));let to=at(arc.point(0.8));
             input.perform(serde_json::json!([event("down",from),event("move",to),event("up",to)]));
             let after=rendition();assert_eq!((after.contrast,after.balance),(before.contrast,before.balance));
             if i==0 {assert_ne!(after.exposure,before.exposure);assert_eq!(after.highlight_color,before.highlight_color);}

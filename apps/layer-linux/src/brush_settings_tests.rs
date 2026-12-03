@@ -289,7 +289,7 @@ fn native_brush_settings_editor() {
         redrawn_pad(&w, before, "the pad shows the Paintbrush sample");
         let sample = w.brush_settings.shown_pad();
         let pad = named::<gtk::DrawingArea>(&editor(&w), "brush-settings-pad");
-        let along = |i: usize| { let t = i as f32 / 12.; [0.15 + 0.7 * t, 0.5 + 0.3 * (t * 6.28).sin()] };
+        let along = |i: usize| { let t = i as f32 / 12.; [0.15 + 0.7 * t, 0.5 + 0.3 * (t * std::f32::consts::TAU).sin()] };
         let stroke = |range: std::ops::RangeInclusive<usize>| serde_json::Value::Array(range.flat_map(|i| {
             let point = screen_point(pad.upcast_ref(), &w.window, along(i));
             if i == 0 { vec![serde_json::json!({"point": point, "down": true})] } else { vec![serde_json::json!({"wait_ms": 40}), serde_json::json!({"point": point})] }
