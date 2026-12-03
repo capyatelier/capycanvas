@@ -286,22 +286,6 @@ pub struct WindowControlColors {
     pub icon: [f32; 4],
 }
 
-fn alpha_over(base: [f32; 4], overlay_rgb: [f32; 4], overlay_alpha: f32) -> [f32; 4] {
-    let oa = overlay_alpha.clamp(0.0, 1.0);
-    let ba = base[3].clamp(0.0, 1.0);
-    let out_a = oa + ba * (1.0 - oa);
-    if out_a <= 1e-6 {
-        return [0.0; 4];
-    }
-    let inv = 1.0 / out_a;
-    [
-        (overlay_rgb[0] * oa + base[0] * ba * (1.0 - oa)) * inv,
-        (overlay_rgb[1] * oa + base[1] * ba * (1.0 - oa)) * inv,
-        (overlay_rgb[2] * oa + base[2] * ba * (1.0 - oa)) * inv,
-        out_a,
-    ]
-}
-
 pub fn concentric_window_radii(
     rect: Rect,
     radii: Radii,
@@ -361,8 +345,8 @@ impl Widget for WindowControls<'_> {
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
         let fill_style = StateStyle {
             base: Color(self.colors.fill),
-            hover: Some(Color(alpha_over(self.colors.fill, self.colors.icon, 0.10))),
-            pressed: Some(Color(alpha_over(self.colors.fill, self.colors.icon, 0.16))),
+            hover: Some(Color(self.colors.fill).alpha_over(Color(self.colors.icon), 0.10)),
+            pressed: Some(Color(self.colors.fill).alpha_over(Color(self.colors.icon), 0.16)),
             ..StateStyle::uniform(Color(self.colors.fill))
         };
         for &(button, rect) in self.buttons {

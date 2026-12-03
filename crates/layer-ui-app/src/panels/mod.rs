@@ -631,7 +631,7 @@ pub fn handle_scroll_view_pointer(
                 max_scroll_y,
             }) => (
                 ctx.property_nodes
-                    .scroll_binding(*key)
+                    .scroll(*key)
                     .map(|b| (b.scroll_id, *transform_id, *max_scroll_y)),
                 None,
             ),
@@ -745,16 +745,8 @@ pub fn measure_panel_batch(
     PanelMeasurementBatch { context, reports }
 }
 
-pub(crate) fn format_hex_rgb(rgb: [f32; 3]) -> String {
-    let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{r:02X}{g:02X}{b:02X}")
-}
-
 pub(crate) fn rgb_hex(c: RgbColor) -> String {
-    let s = srgb_from_rgb_color(c);
-    format_hex_rgb([s[0], s[1], s[2]])
+    ctk_scene::Color(srgb_from_rgb_color(c)).to_hex_rgb()
 }
 
 pub(crate) fn srgb_from_rgb_color(c: RgbColor) -> [f32; 4] {

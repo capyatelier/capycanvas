@@ -18,12 +18,35 @@ impl Color {
         Self([r, g, b, a])
     }
 
+    pub fn from_rgb_u8(rgb: [u8; 3], alpha: f32) -> Self {
+        Self([f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, alpha])
+    }
+
     pub const fn with_alpha(self, alpha: f32) -> Self {
         Self([self.0[0], self.0[1], self.0[2], alpha])
     }
 
     pub const fn to_array(self) -> [f32; 4] {
         self.0
+    }
+
+    pub fn to_hex_rgb(self) -> String {
+        let [r, g, b] = [0, 1, 2].map(|i| (self.0[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
+
+    pub fn alpha_over(self, overlay: Self, overlay_alpha: f32) -> Self {
+        let oa = overlay_alpha.clamp(0.0, 1.0);
+        let ba = self.0[3].clamp(0.0, 1.0);
+        let out_a = oa + ba * (1.0 - oa);
+        if out_a <= 1e-6 { return Self::TRANSPARENT; }
+        let inv = 1.0 / out_a;
+        Self([
+            (overlay.0[0] * oa + self.0[0] * ba * (1.0 - oa)) * inv,
+            (overlay.0[1] * oa + self.0[1] * ba * (1.0 - oa)) * inv,
+            (overlay.0[2] * oa + self.0[2] * ba * (1.0 - oa)) * inv,
+            out_a,
+        ])
     }
 }
 

@@ -127,7 +127,7 @@ impl WorkspaceController {
 
     pub(crate) fn sync_drag_transform(&mut self, property_nodes: &ScenePropertyNodes) {
         if let Some(WorkspaceChromeDrag::WorkspaceItem { group_id: Some(gid), transform_id, .. }) = self.drag.as_mut() {
-            *transform_id = property_nodes.group_transform(*gid);
+            *transform_id = property_nodes.transform(&PropertyTarget::Group(*gid));
         }
     }
 
@@ -170,7 +170,7 @@ impl WorkspaceController {
                         let overlaps_y = g.bounds.y < div.bounds.y + div.bounds.height + 16.0
                             && g.bounds.y + g.bounds.height > div.bounds.y - 16.0;
                         if overlaps_y && (g.bounds.x - right_x).abs() <= 20.0
-                            && let Some(tx) = property_nodes.group_transform(g.id)
+                            && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
                         {
                             transforms.push(tx);
                         }
@@ -180,7 +180,7 @@ impl WorkspaceController {
                             let overlaps_y = g.bounds.y < div.bounds.y + div.bounds.height + 16.0
                                 && g.bounds.y + g.bounds.height > div.bounds.y - 16.0;
                             if overlaps_y && ((g.bounds.x + g.bounds.width) - div.bounds.x).abs() <= 20.0
-                                && let Some(tx) = property_nodes.group_transform(g.id)
+                                && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
                             {
                                 transforms.push(tx);
                             }
@@ -193,7 +193,7 @@ impl WorkspaceController {
                         let overlaps_x = g.bounds.x < div.bounds.x + div.bounds.width + 16.0
                             && g.bounds.x + g.bounds.width > div.bounds.x - 16.0;
                         if overlaps_x && (g.bounds.y - bottom_y).abs() <= 20.0
-                            && let Some(tx) = property_nodes.group_transform(g.id)
+                            && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
                         {
                             transforms.push(tx);
                         }
@@ -206,7 +206,7 @@ impl WorkspaceController {
                 })
             }
             WorkspaceChromeDrag::FloatingResize { group, edge, current, .. } => {
-                let tx = property_nodes.group_transform(*group)?;
+                let tx = property_nodes.transform(&PropertyTarget::Group(*group))?;
                 let axis_mask = match edge {
                     ResizeEdge::Left | ResizeEdge::BottomLeft => [1.0, 0.0],
                     ResizeEdge::Top | ResizeEdge::TopRight => [0.0, 1.0],
@@ -300,7 +300,7 @@ impl WorkspaceController {
                     if state.workspace.last_click.record(WorkspaceClickTarget::Group(*group), event.pos, event.now_ns) {
                         return EventResponse::action(AppMsg::Ui(UiAction::DoubleClickPanelHandle { group: *group, viewport: event.viewport }));
                     }
-                    let tx = state.property_nodes.group_transform(*group).or(Some(*transform_id));
+                    let tx = state.property_nodes.transform(&PropertyTarget::Group(*group)).or(Some(*transform_id));
                     let (frozen_tabs, tab_clip) = group_tab_state(&state.hits, state.resolved.as_ref(), *group);
                     let tabs = all_tabs(&state.hits);
                     let item = DockItem::Group { group: *group };
@@ -316,7 +316,7 @@ impl WorkspaceController {
                     .with_glass_changed()
                 }
                 Some(HitTarget::PanelTab { group, panel, transform_id, .. }) => {
-                    let tx = state.property_nodes.group_transform(*group).or(Some(*transform_id));
+                    let tx = state.property_nodes.transform(&PropertyTarget::Group(*group)).or(Some(*transform_id));
                     let (frozen_tabs, tab_clip) = group_tab_state(&state.hits, state.resolved.as_ref(), *group);
                     let tabs = all_tabs(&state.hits);
                     let item = DockItem::Panel { panel: *panel };
@@ -348,7 +348,7 @@ impl WorkspaceController {
                     .with_glass_changed()
                 }
                 Some(HitTarget::CollapsedColumnGrip { column, transform_id }) => {
-                    let tx = state.property_nodes.collapsed_column_transform(*column).or(Some(*transform_id));
+                    let tx = state.property_nodes.transform(&PropertyTarget::CollapsedColumn(*column)).or(Some(*transform_id));
                     let item = DockItem::Column { column: *column };
                     state.glass.mark_moving(GlassSurfaceId::CollapsedColumn(*column));
                     state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {

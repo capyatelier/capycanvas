@@ -189,7 +189,7 @@ impl HostState {
     }
 
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
-        let max_y = self.property_nodes.scroll_binding(key).map(|b| b.max_scroll_y);
+        let max_y = self.property_nodes.scroll(key).map(|b| b.max_scroll_y);
         self.panels.sync_scroll_offset(key, offset_y, max_y)
     }
 
@@ -578,16 +578,7 @@ impl WorkspaceHost {
     pub fn pending_close_confirm(&self) -> Option<(u32, &str)> { self.state.pending_close_confirm() }
     pub fn platform(&self) -> Platform { self.state.platform }
     pub fn property_nodes(&self) -> &ScenePropertyNodes { &self.state.property_nodes }
-    pub fn group_transform(&self, group_id: u32) -> Option<TransformId> { self.state.property_nodes.group_transform(group_id) }
-    pub fn collapsed_column_transform(&self, column_id: u32) -> Option<TransformId> { self.state.property_nodes.collapsed_column_transform(column_id) }
-    pub fn drawer_transform(&self, drawer_key: u32) -> Option<TransformId> { self.state.property_nodes.drawer_transform(drawer_key) }
-    pub fn bubble_transform(&self, bubble_id: u32) -> Option<TransformId> { self.state.property_nodes.bubble_transform(bubble_id) }
-    pub fn scroll_transform(&self, key: ScrollAreaKey) -> Option<TransformId> { self.state.property_nodes.scroll_transform(key) }
-    pub fn slider_transform(&self, id: &SliderId) -> Option<TransformId> { self.state.property_nodes.slider_transform(id) }
-    pub fn slider_binding(&self, id: &SliderId) -> Option<SliderTransformBinding> { self.state.property_nodes.slider_binding(id) }
-    pub fn panel_slider_transform(&self, panel: Panel, id: &SliderId) -> Option<TransformId> { self.state.property_nodes.panel_slider_transform(panel, id) }
-    pub fn panel_slider_binding(&self, panel: Panel, id: &SliderId) -> Option<SliderTransformBinding> { self.state.property_nodes.panel_slider_binding(panel, id) }
-    pub fn layer_row_transform(&self, layer_id: u64) -> Option<TransformId> { self.state.property_nodes.layer_row_transform(layer_id) }
+    pub fn transform(&self, key: &PropertyTarget) -> Option<TransformId> { self.state.property_nodes.transform(key) }
     pub fn last_viewport(&self) -> [f32; 2] { self.state.last_viewport }
     pub fn hits(&self) -> &SceneHits { &self.state.hits }
 
@@ -680,7 +671,7 @@ impl WorkspaceHost {
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
         self.state.hits.iter().filter_map(|(rect, target)| match target {
             HitTarget::ScrollArea { key, max_scroll_y, .. } if *max_scroll_y > MIN_SCROLLABLE_EXTENT => {
-                let binding = self.state.property_nodes.scroll_binding(*key)?;
+                let binding = self.state.property_nodes.scroll(*key)?;
                 Some(DirectScrollTarget {
                     key: *key,
                     transform_id: binding.transform_id,
@@ -1023,7 +1014,7 @@ impl WorkspaceHost {
         }
 
         for placement in next.bubble_placements.iter() {
-            if let Some(tx) = self.state.property_nodes.bubble_transform(placement.id) && placement.homing {
+            if let Some(tx) = self.state.property_nodes.transform(&PropertyTarget::Bubble(placement.id)) && placement.homing {
                 let prev_pos = self.state.snapshot.as_ref()
                     .and_then(|s| s.bubble_placements.iter().find(|p| p.id == placement.id))
                     .map_or(placement.center, |p| p.center);
@@ -1322,10 +1313,10 @@ impl WorkspaceHost {
                 };
                 match comp {
                     CapyComponent::CollapsedColumn(id) => {
-                        if let Some(tx) = subtree.root_transform { property_nodes.collapsed_columns.insert(*id, tx); }
+                        if let Some(tx) = subtree.root_transform { property_nodes.insert_transform(PropertyTarget::CollapsedColumn(*id), tx); }
                     }
                     CapyComponent::Group(g) => {
-                        if let Some(tx) = subtree.root_transform { property_nodes.groups.insert(g.id, tx); }
+                        if let Some(tx) = subtree.root_transform { property_nodes.insert_transform(PropertyTarget::Group(g.id), tx); }
                         collect_output(&g.panel_output, &mut requested_thumbnails, &mut navigator_overviews);
                         if let (Some(ws_inv), Some(panel_inv)) = (inventory.as_deref_mut(), g.inventory.as_ref()) {
                             ws_inv.insert(panel_inv.translated(translation[0], translation[1]));
@@ -1333,15 +1324,15 @@ impl WorkspaceHost {
                     }
                     CapyComponent::Drawer(d) => {
                         if let Some(tx) = subtree.root_transform {
-                            property_nodes.drawers.insert(d.key, tx);
+                            property_nodes.insert_transform(PropertyTarget::Drawer(d.key), tx);
                             if let Some(snap) = snapshot.as_deref() && let Some(group) = drawer_column_group(snap, d.key) {
-                                property_nodes.groups.insert(group, tx);
+                                property_nodes.insert_transform(PropertyTarget::Group(group), tx);
                             }
                         }
                         collect_output(&d.panel_output, &mut requested_thumbnails, &mut navigator_overviews);
                     }
                     CapyComponent::Bubble(id) => {
-                        if let Some(tx) = subtree.root_transform { property_nodes.bubbles.insert(*id, tx); }
+                        if let Some(tx) = subtree.root_transform { property_nodes.insert_transform(PropertyTarget::Bubble(*id), tx); }
                     }
                     _ => {}
                 }
@@ -1360,7 +1351,7 @@ impl WorkspaceHost {
             match target {
                 HitTarget::ScrollArea { key, transform_id, max_scroll_y } => {
                     if let Some(scroll_id) = scroll_id {
-                        property_nodes.scrolls.insert(*key, ScrollBinding {
+                        property_nodes.insert_scroll(*key, ScrollBinding {
                             scroll_id,
                             transform_id: *transform_id,
                             viewport_rect: rect,
@@ -1369,16 +1360,14 @@ impl WorkspaceHost {
                     }
                 }
                 HitTarget::Slider { panel, id, transform_id, track_offset, vertical, .. } => {
-                    let binding = SliderTransformBinding {
+                    property_nodes.insert_slider((*panel, id.clone()), SliderTransformBinding {
                         transform_id: *transform_id,
                         track: track_offset.translate(rect.x, rect.y),
                         vertical: *vertical,
-                    };
-                    property_nodes.panel_sliders.insert((*panel, id.clone()), binding);
-                    property_nodes.sliders.insert(id.clone(), binding);
+                    });
                 }
                 HitTarget::LayerRow { id, transform_id, .. } => {
-                    property_nodes.layer_rows.insert(*id, *transform_id);
+                    property_nodes.insert_transform(PropertyTarget::LayerRow(*id), *transform_id);
                 }
                 HitTarget::LayerRenameInput { .. } => {
                     inline_rename_rect = Some(rect);
@@ -1389,7 +1378,9 @@ impl WorkspaceHost {
 
         if snapshot.is_some() {
             self.state.workspace.sync_drag_transform(&property_nodes);
-            for (&id, &tx) in &property_nodes.bubbles { self.state.bubbles.sync_drag_transform(id, tx); }
+            for (target, &tx) in &property_nodes.transforms {
+                if let PropertyTarget::Bubble(id) = *target { self.state.bubbles.sync_drag_transform(id, tx); }
+            }
             for (&key, binding) in &property_nodes.scrolls {
                 self.state.panels.on_scroll_built(key, *binding);
                 self.state.motion.rebind_scroll_fling(key, binding.scroll_id, binding.transform_id, binding.max_scroll_y);

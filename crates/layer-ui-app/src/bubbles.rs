@@ -104,7 +104,7 @@ impl BubblesController {
                     let start_center = state.snapshot.as_deref()
                         .and_then(|s| s.bubble_placements.iter().find(|p| p.id == *id))
                         .map_or(event.pos, |p| p.center);
-                    let tx = state.property_nodes.bubble_transform(*id).or(Some(*transform_id));
+                    let tx = state.property_nodes.transform(&PropertyTarget::Bubble(*id)).or(Some(*transform_id));
                     state.glass.mark_moving(GlassSurfaceId::Bubble(*id));
                     state.bubbles.drag = Some(BubbleDrag { id: *id, transform_id: tx, origin: event.pos, current: event.pos, start_center, release_pending_seq: None });
                     EventResponse::action(drag_msg(*id, ContactPhase::Down)).with_capture().with_glass_changed()
@@ -173,7 +173,7 @@ pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snapshot) = ctx.frame().snapshot else { return [0.0, 0.0]; };
     let s = ctx.state();
-    s.bubbles.center_for(id, snapshot, &s.motion, s.property_nodes.bubble_transform(id))
+    s.bubbles.center_for(id, snapshot, &s.motion, s.property_nodes.transform(&PropertyTarget::Bubble(id)))
 }
 
 pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {

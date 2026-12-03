@@ -321,7 +321,7 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
     assert!(host.target_arr(TargetQuery::Bubble(bubble_id)).is_some());
     let bubble_tx = built
         .property_nodes
-        .bubble_transform(bubble_id)
+        .transform(&crate::PropertyTarget::Bubble(bubble_id))
         .expect("bubble transform");
 
     let mut spring = Animation::spring(
@@ -1943,8 +1943,8 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
     if let Some(layer_id) = snap0.document.layer_properties.layer {
         let sid = crate::SliderId::LayerOpacity(layer_id);
         if let (Some(layers_tx), Some(props_tx)) = (
-            host.panel_slider_transform(Panel::Layers, &sid),
-            host.panel_slider_transform(Panel::Properties, &sid),
+            host.property_nodes().slider_transform(&(Panel::Layers, sid.clone())),
+            host.property_nodes().slider_transform(&(Panel::Properties, sid)),
         ) {
             assert_ne!(layers_tx, props_tx);
         }
@@ -2039,7 +2039,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         .panel_group(Panel::Layers)
         .expect("layers group");
     let layers_tx = host
-        .group_transform(layers_group)
+        .transform(&crate::PropertyTarget::Group(layers_group))
         .expect("stable group transform");
     assert_ne!(layers_tx, TransformId::ROOT);
 
@@ -2067,7 +2067,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             (step + 2) as u64 * 8_000_000,
         );
         let built = host.build_scene(viewport, 1.0, Some(true), (step + 2) as u64 * 8_000_000);
-        assert_eq!(host.group_transform(layers_group), Some(layers_tx));
+        assert_eq!(host.transform(&crate::PropertyTarget::Group(layers_group)), Some(layers_tx));
         assert_eq!(
             host.group_revision(layers_group),
             Some(rev_after_down),
@@ -2123,7 +2123,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
     let bubble_id = b_snap.bubbles[0].view.id;
     host.update_snapshot(b_snap, 110_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 110_000_000);
-    let b_tx = host.bubble_transform(bubble_id).expect("bubble transform");
+    let b_tx = host.transform(&crate::PropertyTarget::Bubble(bubble_id)).expect("bubble transform");
     let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
     let _ = host.pointer_event(
@@ -2143,7 +2143,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         128_000_000,
     );
     let b_built = host.build_scene(viewport, 1.0, Some(true), 128_000_000);
-    assert_eq!(host.bubble_transform(bubble_id), Some(b_tx));
+    assert_eq!(host.transform(&crate::PropertyTarget::Bubble(bubble_id)), Some(b_tx));
     assert_eq!(host.bubble_revision(bubble_id), Some(b_rev));
     assert!(!b_built.scene.full_redraw);
 }
@@ -2171,27 +2171,20 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
         .expect("layers group");
     let group_tx = built0
         .property_nodes
-        .group_transform(layers_group)
+        .transform(&crate::PropertyTarget::Group(layers_group))
         .expect("group property node");
-    assert_eq!(host.group_transform(layers_group), Some(group_tx));
+    assert_eq!(host.transform(&crate::PropertyTarget::Group(layers_group)), Some(group_tx));
     assert_ne!(group_tx, TransformId::ROOT);
 
     let scroll_tx = built0
         .property_nodes
         .scroll_transform(crate::scroll_keys::LAYERS)
         .expect("layers scroll property node");
-    assert_eq!(host.scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
+    assert_eq!(host.property_nodes().scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
     assert_ne!(scroll_tx, TransformId::ROOT);
 
     let layer_id = session.state().layers[0].id;
     let slider_id = crate::SliderId::LayerOpacity(layer_id);
-    let slider_binding = built0
-        .property_nodes
-        .slider_binding(&slider_id)
-        .expect("layer opacity slider property node");
-    assert_eq!(host.slider_binding(&slider_id), Some(slider_binding));
-    assert_eq!(host.slider_transform(&slider_id), Some(slider_binding.transform_id));
-    assert_ne!(slider_binding.transform_id, TransformId::ROOT);
 
     let slider_rect = host.target_arr(TargetQuery::LayerOpacitySlider).unwrap();
     let slider_pt = [
@@ -2206,15 +2199,15 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     let crate::ComponentKey::Panel(slider_panel) = slider_owner else {
         panic!("expected panel owner for slider, got {slider_owner:?}");
     };
-    let panel_slider = built0
+    let slider_key = (slider_panel, slider_id.clone());
+    let slider_binding = built0
         .property_nodes
-        .panel_slider_binding(slider_panel, &slider_id)
+        .slider(&slider_key)
         .expect("panel slider binding");
-    assert_eq!(slider_hit.1, panel_slider.transform_id);
-    assert_eq!(
-        host.panel_slider_transform(slider_panel, &slider_id),
-        Some(panel_slider.transform_id)
-    );
+    assert_eq!(host.property_nodes().slider(&slider_key), Some(slider_binding));
+    assert_eq!(host.property_nodes().slider_transform(&slider_key), Some(slider_binding.transform_id));
+    assert_ne!(slider_binding.transform_id, TransformId::ROOT);
+    assert_eq!(slider_hit.1, slider_binding.transform_id);
 
     let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
     let panel_hit = crate::hit::hit_test_movable_panel(
@@ -2235,13 +2228,13 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     host.update_snapshot(snap1, 10_000_000);
     let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
 
-    assert_eq!(built1.property_nodes.group_transform(layers_group), Some(group_tx));
+    assert_eq!(built1.property_nodes.transform(&crate::PropertyTarget::Group(layers_group)), Some(group_tx));
     assert_eq!(
         built1.property_nodes.scroll_transform(crate::scroll_keys::LAYERS),
         Some(scroll_tx)
     );
     assert_eq!(
-        built1.property_nodes.slider_transform(&slider_id),
+        built1.property_nodes.slider_transform(&slider_key),
         Some(slider_binding.transform_id)
     );
 

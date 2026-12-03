@@ -51,8 +51,8 @@ pub use popup::{
     PopupModel, PopupStack, PopupView, paint_modal_dialog,
 };
 pub use retained::{
-    RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder, SubtreeSpliceTarget,
-    SubtreeTransform, rect_bits,
+    RetainedSubtree, SceneAssembly, SliderTransformBinding, SpliceOffsets, SubtreeBuilder,
+    SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
 };
 pub use sliders::{
     AxisSlider, CompactSlider, GripDots, LabeledSlider, LabeledSliderLayout, MenuButton,

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use ctk_scene::{
@@ -7,6 +9,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
+use crate::sliders::{ScrollAreaKey, ScrollBinding};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::motion::CompositorMotionState;
@@ -384,6 +387,40 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
     pub still_backdrops: &'a mut Vec<StillBackdropRect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderTransformBinding {
+    pub transform_id: TransformId,
+    pub track: Rect,
+    pub vertical: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransformRegistry<K: Eq + Hash, S: Eq + Hash> {
+    pub transforms: HashMap<K, TransformId>,
+    pub scrolls: HashMap<ScrollAreaKey, ScrollBinding>,
+    pub sliders: HashMap<S, SliderTransformBinding>,
+}
+
+impl<K: Eq + Hash, S: Eq + Hash> Default for TransformRegistry<K, S> {
+    fn default() -> Self { Self { transforms: HashMap::new(), scrolls: HashMap::new(), sliders: HashMap::new() } }
+}
+
+impl<K: Eq + Hash, S: Eq + Hash> TransformRegistry<K, S> {
+    pub fn clear(&mut self) {
+        self.transforms.clear();
+        self.scrolls.clear();
+        self.sliders.clear();
+    }
+    pub fn insert_transform(&mut self, key: K, id: TransformId) { self.transforms.insert(key, id); }
+    pub fn transform(&self, key: &K) -> Option<TransformId> { self.transforms.get(key).copied() }
+    pub fn insert_scroll(&mut self, key: ScrollAreaKey, binding: ScrollBinding) { self.scrolls.insert(key, binding); }
+    pub fn scroll(&self, key: ScrollAreaKey) -> Option<ScrollBinding> { self.scrolls.get(&key).copied() }
+    pub fn scroll_transform(&self, key: ScrollAreaKey) -> Option<TransformId> { self.scrolls.get(&key).map(|b| b.transform_id) }
+    pub fn insert_slider(&mut self, key: S, binding: SliderTransformBinding) { self.sliders.insert(key, binding); }
+    pub fn slider(&self, key: &S) -> Option<SliderTransformBinding> { self.sliders.get(key).copied() }
+    pub fn slider_transform(&self, key: &S) -> Option<TransformId> { self.sliders.get(key).map(|b| b.transform_id) }
 }
 
 pub struct SceneAssembly<T, O> {

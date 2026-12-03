@@ -487,12 +487,7 @@ pub fn metric_style_tag(platform: Platform, scale: f32, dark: bool) -> String {
 }
 
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
-    Color::rgba(
-        f32::from(hex.0[0]) / 255.0,
-        f32::from(hex.0[1]) / 255.0,
-        f32::from(hex.0[2]) / 255.0,
-        alpha,
-    )
+    Color::from_rgb_u8(hex.0, alpha)
 }
 
 pub const fn color_from_glass(glass: layer_color::GlassColor) -> Color {
