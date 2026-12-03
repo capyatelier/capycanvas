@@ -211,6 +211,14 @@ pub fn ak_rect(r: Rect) -> AkRect {
     AkRect::new(f64::from(r.x), f64::from(r.y), f64::from(r.max_x()), f64::from(r.max_y()))
 }
 
+pub fn viewport_ak_rect(vp: [f32; 2]) -> AkRect {
+    AkRect::new(0.0, 0.0, f64::from(vp[0]), f64::from(vp[1]))
+}
+
+pub fn index_in_range(node: NodeId, base: u64, len: u64) -> Option<usize> {
+    (base..base.saturating_add(len)).contains(&node.0).then(|| (node.0 - base) as usize)
+}
+
 pub fn toggled(on: bool) -> Toggled {
     if on { Toggled::True } else { Toggled::False }
 }
@@ -224,10 +232,62 @@ pub fn set_click_enabled(node: &mut Node, enabled: bool) {
     }
 }
 
+pub fn labeled_node(role: Role, author_id: impl Into<String>, label: impl Into<String>, bounds: Option<Rect>) -> Node {
+    let mut node = Node::new(role);
+    let author = author_id.into();
+    if !author.is_empty() { node.set_author_id(author); }
+    let label = label.into();
+    if !label.is_empty() { node.set_label(label); }
+    if let Some(r) = bounds { node.set_bounds(ak_rect(r)); }
+    node
+}
+
+pub fn focusable_node(role: Role, author_id: impl Into<String>, label: impl Into<String>, bounds: Rect) -> Node {
+    let mut node = labeled_node(role, author_id, label, Some(bounds));
+    node.add_action(Action::Focus);
+    node
+}
+
+pub fn container_node(role: Role, author_id: impl Into<String>, label: impl Into<String>, bounds: AkRect, children: Vec<NodeId>) -> Node {
+    let mut node = labeled_node(role, author_id, label, None);
+    node.set_bounds(bounds);
+    node.set_children(children);
+    node
+}
+
+pub fn toggle_button(author_id: impl Into<String>, label: impl Into<String>, bounds: Rect, on: bool, enabled: bool) -> Node {
+    let mut node = labeled_node(Role::Button, author_id, label, Some(bounds));
+    node.set_toggled(toggled(on));
+    set_click_enabled(&mut node, enabled);
+    node
+}
+
+pub fn slugify_camel(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len() + 4);
+    for (idx, ch) in raw.char_indices() {
+        if idx > 0 && ch.is_uppercase() { slug.push('_'); }
+        slug.push(ch.to_ascii_lowercase());
+    }
+    slug
+}
+
+pub fn slugify_kebab(prefix: &str, text: &str) -> String {
+    let mut slug = String::with_capacity(prefix.len() + text.len());
+    slug.push_str(prefix);
+    let start = slug.len();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() { slug.push(lower); }
+        } else if slug.len() > start && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    while slug.len() > start && slug.ends_with('-') { slug.pop(); }
+    slug
+}
+
 pub fn action_button(label: impl Into<String>, bounds: Rect) -> Node {
-    let mut btn = Node::new(Role::Button);
-    btn.set_label(label);
-    btn.set_bounds(ak_rect(bounds));
+    let mut btn = labeled_node(Role::Button, "", label, Some(bounds));
     btn.add_action(Action::Click);
     btn.add_action(Action::Focus);
     btn

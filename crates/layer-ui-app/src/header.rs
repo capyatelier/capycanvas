@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
-use ctk::a11y::{TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
+use ctk::a11y::{
+    TreeBuilder, ak_rect, container_node, index_in_range, labeled_button, toggle_button,
+};
 use ctk::{
     EventResponse, Interaction, PointerEvent, PointerPhase, StillBackdropRect, Variant,
     WindowControlA11yIds, WindowControls, click_button_pointer, emit_centered_icon,
@@ -388,12 +390,7 @@ pub(crate) fn emit_drawing_tabs(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<Compon
         }
     }
     if !tab_ids.is_empty() {
-        let mut strip = Node::new(Role::TabList);
-        strip.set_author_id("drawing-tabs");
-        strip.set_label("Drawings");
-        strip.set_bounds(ak_rect(tabs_bounds));
-        strip.set_children(tab_ids);
-        tree.push_node(DRAWING_TABS_NODE_ID, strip);
+        tree.push_node(DRAWING_TABS_NODE_ID, container_node(Role::TabList, "drawing-tabs", "Drawings", ak_rect(tabs_bounds), tab_ids));
     }
 }
 
@@ -412,8 +409,7 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     };
 
     if let Some(zen_rect) = hit_rect(&|t| matches!(t, HitTarget::ZenButton)) {
-        let mut zen = labeled_button("zen-capy", "Zen Mode", zen_rect);
-        zen.set_toggled(toggled(snap.is_some_and(|s| s.layout.workspace.zen_mode)));
+        let zen = toggle_button("zen-capy", "Zen Mode", zen_rect, snap.is_some_and(|s| s.layout.workspace.zen_mode), true);
         push(&mut nodes, &mut header_children, ZEN_NODE_ID, zen);
     }
 
@@ -433,12 +429,10 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         let active_ws = snap.layout.workspace_id.as_deref();
         for (idx, choice) in snap.layout.workspace_switcher.iter().take(100).enumerate() {
             let Some(rect) = hit_rect(&|t| matches!(t, HitTarget::WorkspaceSwitch { id } if *id == choice.id)) else { continue };
-            let mut btn = Node::new(Role::Button);
-            btn.set_author_id(format!("workspace-switch-{}", choice.id));
-            btn.set_label(choice.name.as_str());
-            btn.set_bounds(ak_rect(rect));
-            btn.set_toggled(toggled(active_ws == Some(choice.id.as_str())));
-            set_click_enabled(&mut btn, snap.layout.workspace_ready);
+            let btn = toggle_button(
+                format!("workspace-switch-{}", choice.id), choice.name.as_str(),
+                rect, active_ws == Some(choice.id.as_str()), snap.layout.workspace_ready,
+            );
             push(&mut nodes, &mut header_children, NodeId(WORKSPACE_SWITCH_BASE + idx as u64), btn);
         }
     }
@@ -453,12 +447,10 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     if header_children.is_empty() { return; }
     for (id, node) in nodes { out.push_a11y(None, id, || node); }
     let header_h = f.header_geometry.map_or(44.0, |g| g.size.height());
-    let mut header = Node::new(Role::Toolbar);
-    header.set_author_id("title-bar");
-    header.set_label("Application header");
-    header.set_bounds(AkRect::new(0.0, 0.0, f64::from(f.viewport[0]), f64::from(header_h)));
-    header.set_children(header_children);
-    out.push_a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || header);
+    let bounds = AkRect::new(0.0, 0.0, f64::from(f.viewport[0]), f64::from(header_h));
+    out.push_a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || {
+        container_node(Role::Toolbar, "title-bar", "Application header", bounds, header_children)
+    });
 }
 
 pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String {
@@ -476,8 +468,6 @@ pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click { return None; }
     let state = ctx.state();
-    let raw = req.target_node.0;
-
     if req.target_node == ZEN_NODE_ID {
         return Some(action_response(UiAction::Invoke { command: CommandId::ZenMode }));
     }
@@ -488,9 +478,9 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     ) {
         return Some(resp);
     }
-    if (HEADER_MENU_BASE..HEADER_MENU_BASE + 16).contains(&raw) {
+    if let Some(idx) = index_in_range(req.target_node, HEADER_MENU_BASE, 16) {
         let mut r = EventResponse::default();
-        if let Some(&(menu, _)) = MENU_INFO.get((raw - HEADER_MENU_BASE) as usize)
+        if let Some(&(menu, _)) = MENU_INFO.get(idx)
             && let Some(anchor) = state.hits.find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: m } if *m == menu))
         {
             r.messages.push(AppMsg::OpenMenu(menu, anchor));
@@ -501,16 +491,14 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
         }
         return Some(r);
     }
-    if (DRAWING_TAB_BASE..DRAWING_TAB_BASE + 100).contains(&raw) {
-        let idx = (raw - DRAWING_TAB_BASE) as usize;
+    if let Some(idx) = index_in_range(req.target_node, DRAWING_TAB_BASE, 100) {
         let mut r = EventResponse::consumed();
         if let Some(id) = state.snapshot.as_deref().and_then(|s| s.document.tabs.get(idx)).map(|tab| tab.id.clone()) {
             r.messages.push(AppMsg::SelectDrawingTab(id));
         }
         return Some(r);
     }
-    if (WORKSPACE_SWITCH_BASE..WORKSPACE_SWITCH_BASE + 100).contains(&raw) {
-        let idx = (raw - WORKSPACE_SWITCH_BASE) as usize;
+    if let Some(idx) = index_in_range(req.target_node, WORKSPACE_SWITCH_BASE, 100) {
         let action = state.snapshot.as_deref()
             .and_then(|s| s.layout.workspace_switcher.get(idx))
             .map(|choice| UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: choice.id.clone() } });

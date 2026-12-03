@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::{ActionRequest, Node, Role, TreeUpdate};
+use accesskit::{ActionRequest, Role, TreeUpdate};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarView, CloseDecision, ColorAction,
@@ -12,7 +12,7 @@ use layer_ui::{
     ToolOption, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
 use ctk_scene::{EffectId, Rect, SceneTransaction, TransformId};
-use ctk::a11y::{TreeBuilder, ak_rect};
+use ctk::a11y::{TreeBuilder, labeled_node};
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
 use ctk::{
     ActionBarItem, AnimProp, AnimTarget, Animation, Component, ComponentInput, Components,
@@ -1330,13 +1330,11 @@ fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         paint_toast_banner(banner, message, snapshot.host.host_error.is_some(), &f.tokens.color, out);
     }
     if let Some(notice) = snapshot.host.notice.as_ref() {
-        out.push_a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, || {
-            let mut frame = Node::new(Role::Status);
-            frame.set_author_id("canvas-notice");
-            frame.set_label(notice.text.as_str());
-            frame.set_bounds(ak_rect(banner));
-            frame
-        }, ComponentKey::Canvas);
+        out.push_a11y_owned(
+            Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID,
+            || labeled_node(Role::Status, "canvas-notice", notice.text.as_str(), Some(banner)),
+            ComponentKey::Canvas,
+        );
         out.push_a11y_owned(
             Some(a11y::CANVAS_NOTICE_NODE_ID), a11y::CANVAS_NOTICE_TEXT_NODE_ID,
             || a11y::label_node("canvas-notice-text", notice.text.as_str(), banner),

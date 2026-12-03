@@ -1,4 +1,4 @@
-use accesskit::{Action, Node, NodeId, Rect as AkRect, Role};
+use accesskit::{NodeId, Rect as AkRect, Role};
 use layer_ui::{
     Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DockLayout, DrawerDismissal, Edge, GroupPlacement, MessageId, Panel, ResizeEdge,
@@ -7,7 +7,7 @@ use layer_ui::{
 use ctk_scene::{
     ClipId, ClipNode, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TransformId,
 };
-use ctk::a11y::{ak_rect, labeled_button};
+use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_button, labeled_node};
 use ctk::{
     DockTabItem, DoubleClickTracker, Effect, EventResponse, GripDots, OptimisticDrag,
     PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter, emit_dock_tab_bar, hash_key,
@@ -701,11 +701,7 @@ impl GroupComponent {
             f64::from(gf.rect.y + 28.0),
         );
         out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), group_node_id, || {
-            let mut region = Node::new(Role::Group);
-            region.set_author_id(format!("workspace-group-{}", gf.group.id));
-            region.set_label(gf.group.active.localized_label(loc).as_ref());
-            region.set_bounds(ak_rect(gf.rect));
-            region
+            labeled_node(Role::Group, format!("workspace-group-{}", gf.group.id), gf.group.active.localized_label(loc).as_ref(), Some(gf.rect))
         });
 
         let tab_h = if gf.group.tabs_visible { theme.tab_bar_height } else { 0.0 };
@@ -746,12 +742,7 @@ impl GroupComponent {
         if let Some(grip_r) = grip_a11y_rect {
             let grip_id = NodeId(a11y::GROUP_GRIP_BASE + u64::from(gf.group.id));
             out.push_a11y(Some(group_node_id), grip_id, || {
-                let mut grip = Node::new(Role::Button);
-                grip.set_author_id(format!("group-grip-{}", gf.group.id));
-                grip.set_label(loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref());
-                grip.set_bounds(ak_rect(grip_r));
-                grip.add_action(Action::Focus);
-                grip
+                focusable_node(Role::Button, format!("group-grip-{}", gf.group.id), loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref(), grip_r)
             });
         }
 
@@ -771,11 +762,7 @@ impl GroupComponent {
             }
             if !tab_ids.is_empty() {
                 out.push_a11y(Some(group_node_id), tablist_id, || {
-                    let mut tablist = Node::new(Role::TabList);
-                    tablist.set_label(format!("{} Tabs", gf.group.active.localized_label(loc)));
-                    tablist.set_bounds(tabbar_ak);
-                    tablist.set_children(tab_ids);
-                    tablist
+                    container_node(Role::TabList, "", format!("{} Tabs", gf.group.active.localized_label(loc)), tabbar_ak, tab_ids)
                 });
             }
         }
@@ -919,11 +906,7 @@ pub(crate) fn build_workspace(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         let a11y_rect = if !zen_mode && !hit_rect.is_empty() { hit_rect } else { base };
         if !a11y_rect.is_empty() {
             out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), NodeId(a11y::DIVIDER_BASE + u64::from(div.id)), || {
-                let mut node = Node::new(Role::Splitter);
-                node.set_author_id(format!("divider-{}", div.id));
-                node.set_bounds(ak_rect(a11y_rect));
-                node.add_action(Action::Focus);
-                node
+                focusable_node(Role::Splitter, format!("divider-{}", div.id), "", a11y_rect)
             });
         }
     }

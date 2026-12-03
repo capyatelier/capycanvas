@@ -1,10 +1,10 @@
-use accesskit::{Node, Role};
+use accesskit::Role;
 use layer_ui::{
     ColumnDrawerMeasurement, ContentDrawer, DockLayout, DrawerAnchor, DrawerPlacement, Panel,
     UiAction, UiSnapshot,
 };
 use ctk_scene::{GlassMode, Radii, Rect};
-use ctk::a11y::ak_rect;
+use ctk::a11y::labeled_node;
 use ctk::{
     EventResponse, PointerEvent, PointerPhase, SubtreePainter, connected_radii,
     emit_equal_tab_strip, emit_sheet_column,
@@ -186,13 +186,11 @@ impl DrawerComponent {
         out.stamp_owner(ComponentKey::Drawer(self.key));
         let drawer_a11y = PanelA11y::drawer(df.snapshot, df.drawer, s.last_viewport, theme);
         out.push_a11y(Some(WORKSPACE_CONTAINER_NODE_ID), drawer_a11y.parent, || {
-            let mut node = Node::new(Role::Group);
-            node.set_author_id(match df.drawer.anchor {
+            let author = match df.drawer.anchor {
                 DrawerAnchor::Column { group, .. } if drawer_a11y.parent != TOOL_DRAWER_NODE_ID => format!("column-drawer-{group}"),
                 _ => "tool-drawer".to_owned(),
-            });
-            node.set_bounds(ak_rect(drawer_a11y.bounds));
-            node
+            };
+            labeled_node(Role::Group, author, "", Some(drawer_a11y.bounds))
         });
 
         let mut body_y = df.rect.y + theme.pad_drawer;

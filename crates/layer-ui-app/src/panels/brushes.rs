@@ -1,5 +1,5 @@
 use accesskit::{Node, NodeId, Role};
-use ctk::a11y::{ak_rect, set_click_enabled};
+use ctk::a11y::{labeled_node, set_click_enabled};
 use ctk::{Grid, ScrollView, Span, SubtreePaint, VirtualList, in_scroll_hit_range, place};
 use ctk_scene::{Color, Rect, TextAlign};
 use layer_ui::{
@@ -136,12 +136,7 @@ pub fn paint_brushes_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
 }
 
 pub(crate) fn tool_set_list(loc: &Localizer, bounds: Option<Rect>) -> Node {
-    let mut list = Node::new(Role::List);
-    list.set_label(loc.text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref());
-    if let Some(r) = bounds {
-        list.set_bounds(ak_rect(r));
-    }
-    list
+    labeled_node(Role::List, "", loc.text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), bounds)
 }
 
 pub(crate) fn declare_tool_set(
@@ -150,21 +145,12 @@ pub(crate) fn declare_tool_set(
     subtools: &[ToolSetItem],
     hits: &[(&UiAction, Rect)],
 ) {
-    if !ctx.declares_a11y() {
-        return;
-    }
+    if !ctx.declares_a11y() { return; }
     let selected = ctx.snapshot.settings.localization.text(MessageId::NATIVE_SEARCH_SELECTED);
     let bounds_of = |item: &ToolSetItem| hits.iter().find(|(action, _)| **action == item.action).map(|&(_, r)| r);
     let button = |item: &ToolSetItem, author_id: String, bounds: Option<Rect>| {
-        let mut btn = Node::new(Role::Button);
-        btn.set_author_id(author_id);
-        btn.set_label(item.label.as_ref());
-        if item.selected {
-            btn.set_state_description(selected.as_ref());
-        }
-        if let Some(r) = bounds {
-            btn.set_bounds(ak_rect(r));
-        }
+        let mut btn = labeled_node(Role::Button, author_id, item.label.as_ref(), bounds);
+        if item.selected { btn.set_state_description(selected.as_ref()); }
         set_click_enabled(&mut btn, item.enabled);
         btn
     };

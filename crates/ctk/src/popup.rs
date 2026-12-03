@@ -8,8 +8,8 @@ use ctk_scene::{
 };
 
 use crate::a11y::{
-    FocusPriority, TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled,
-    text_run_node, toggled,
+    FocusPriority, TreeBuilder, action_button, ak_rect, container_node, labeled_button,
+    labeled_node, set_click_enabled, text_run_node, toggled,
 };
 use crate::dispatch::EventResponse;
 use crate::interaction::Interaction;
@@ -588,10 +588,7 @@ pub fn paint_action_bar<T, O: Copy>(
         if declare {
             let bid = NodeId(item_base + idx as u64);
             out.push_a11y_owned(None, bid, || {
-                let mut node = Node::new(Role::Button);
-                node.set_author_id(btn.author_id);
-                node.set_label(btn.label);
-                node.set_bounds(ak_rect(r));
+                let mut node = labeled_node(Role::Button, btn.author_id, btn.label, Some(r));
                 if btn.checkable { node.set_toggled(toggled(btn.selected)); }
                 set_click_enabled(&mut node, btn.enabled);
                 node
@@ -602,14 +599,11 @@ pub fn paint_action_bar<T, O: Copy>(
         x += w + gap;
     }
     if !bar_children.is_empty() {
-        out.push_a11y_owned(Some(parent_id), bar_id, || {
-            let mut bar = Node::new(Role::Toolbar);
-            bar.set_author_id(bar_author_id);
-            bar.set_label(bar_label);
-            bar.set_bounds(ak_rect(bar_a11y_bounds));
-            bar.set_children(bar_children);
-            bar
-        }, owner);
+        out.push_a11y_owned(
+            Some(parent_id), bar_id,
+            || container_node(Role::Toolbar, bar_author_id, bar_label, ak_rect(bar_a11y_bounds), bar_children),
+            owner,
+        );
     }
     Some(bar_rect)
 }
@@ -678,12 +672,8 @@ pub fn paint_search_dialog<T, O, S: AsRef<str>>(
     if declare {
         out.push_a11y(None, ids.run, || text_run_node(props.query.to_owned(), input_rect));
         out.push_a11y(None, ids.input, || {
-            let mut n = Node::new(Role::SearchInput);
-            n.set_author_id(ids.input_author);
-            n.set_label(props.input_label);
+            let mut n = container_node(Role::SearchInput, ids.input_author, props.input_label, ak_rect(input_rect), vec![ids.run]);
             n.set_value(props.query);
-            n.set_bounds(ak_rect(input_rect));
-            n.set_children(vec![ids.run]);
             n.add_action(Action::SetValue);
             n.add_action(Action::Focus);
             n
@@ -714,10 +704,7 @@ pub fn paint_search_dialog<T, O, S: AsRef<str>>(
             if declare {
                 let rid = NodeId(ids.result_base + idx as u64);
                 out.push_a11y(None, rid, || {
-                    let mut row = Node::new(Role::Button);
-                    row.set_author_id(format!("{}{idx}", ids.result_prefix));
-                    row.set_label(label.as_ref());
-                    row.set_bounds(ak_rect(row_rect));
+                    let mut row = labeled_node(Role::Button, format!("{}{idx}", ids.result_prefix), label.as_ref(), Some(row_rect));
                     set_click_enabled(&mut row, enabled);
                     row
                 });
@@ -727,27 +714,13 @@ pub fn paint_search_dialog<T, O, S: AsRef<str>>(
             ry += props.row_h + row_gap;
         }
         if !result_ids.is_empty() {
-            out.push_a11y(None, ids.results, || {
-                let mut list = Node::new(Role::Group);
-                list.set_author_id(ids.results_author);
-                list.set_label(props.results_label);
-                list.set_bounds(ak_rect(results_bounds));
-                list.set_children(result_ids);
-                list
-            });
+            out.push_a11y(None, ids.results, || container_node(Role::Group, ids.results_author, props.results_label, ak_rect(results_bounds), result_ids));
             bar_children.push(ids.results);
             bar_bounds = bar_bounds.union(results_bounds);
         }
     }
     if declare {
-        out.push_a11y(Some(ids.parent), ids.dialog, || {
-            let mut bar = Node::new(Role::Dialog);
-            bar.set_author_id(ids.dialog_author);
-            bar.set_label(props.dialog_title);
-            bar.set_bounds(ak_rect(bar_bounds));
-            bar.set_children(bar_children);
-            bar
-        });
+        out.push_a11y(Some(ids.parent), ids.dialog, || container_node(Role::Dialog, ids.dialog_author, props.dialog_title, ak_rect(bar_bounds), bar_children));
         out.request_a11y_focus(FocusPriority::SEARCH, ids.input);
     }
 }

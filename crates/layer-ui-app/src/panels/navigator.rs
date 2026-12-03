@@ -1,5 +1,5 @@
-use accesskit::{Action, Node, Role};
-use ctk::a11y::ak_rect;
+use accesskit::Role;
+use ctk::a11y::focusable_node;
 use ctk::{EventResponse, Grid, PointerEvent, PointerPhase, Span, SubtreePaint, place};
 use ctk_scene::Rect;
 use layer_ui::{
@@ -160,12 +160,7 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         ctx.out.hits.push(overview_r, true, None, HitTarget::NavigatorOverview);
         let snapshot = ctx.snapshot;
         ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
-            let mut nav = Node::new(Role::Canvas);
-            nav.set_author_id("navigator-overview");
-            nav.set_label(snapshot.settings.localization.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref());
-            nav.set_bounds(ak_rect(overview_r));
-            nav.add_action(Action::Focus);
-            nav
+            focusable_node(Role::Canvas, "navigator-overview", snapshot.settings.localization.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref(), overview_r)
         });
     }
     ctx.record(ElementKind::CustomDrawing, overview_r, None);

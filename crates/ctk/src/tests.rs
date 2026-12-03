@@ -2004,6 +2004,15 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
         crate::a11y::union_non_empty(Rect::ZERO, Rect::new(5.0, 6.0, 10.0, 20.0)),
         Rect::new(5.0, 6.0, 10.0, 20.0)
     );
+    assert_eq!(crate::a11y::index_in_range(accesskit::NodeId(205), 200, 10), Some(5));
+    assert_eq!(crate::a11y::index_in_range(accesskit::NodeId(210), 200, 10), None);
+    assert_eq!(crate::a11y::slugify_camel("FitCanvas"), "fit_canvas");
+    assert_eq!(crate::a11y::slugify_kebab("menu-", "Save As..."), "menu-save-as");
+    let toggle = crate::a11y::toggle_button("t", "Toggle", spec.hit_rect, true, true);
+    assert_eq!(toggle.toggled(), Some(accesskit::Toggled::True));
+    let focusable = crate::a11y::focusable_node(Role::Splitter, "sp", "", spec.hit_rect);
+    assert_eq!(focusable.label(), None);
+    assert!(focusable.supports_action(Action::Focus));
     assert_eq!(crate::a11y::parse_scaled_number("75%", 100.0, 0.0, 1.0), Some(0.75));
     assert_eq!(crate::a11y::parse_scaled_number("abc", 100.0, 0.0, 1.0), None);
     let set_req = accesskit::ActionRequest {

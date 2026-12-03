@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use accesskit::{Action, Node, NodeId, Role};
-use ctk::a11y::{ak_rect, labeled_button};
+use accesskit::{Action, NodeId, Role};
+use ctk::a11y::{labeled_button, labeled_node};
 use layer_ui::{
     CommandId, LayerAction, LayerDropSurface, LayerFooterButton, LayerState, MessageId,
     NativeCaption, NumericControl, Panel, PanelScrollMeasurement, UiAction, UiSnapshot,
@@ -501,30 +501,22 @@ fn paint_layers_panel(ctx: &mut PanelContentContext<'_>, body: Rect, state: &Lay
 }
 
 fn declare_layers(ctx: &mut PanelContentContext<'_>, hits: LayersA11y) {
-    if !ctx.declares_a11y() {
-        return;
-    }
+    if !ctx.declares_a11y() { return; }
     let snapshot = ctx.snapshot;
     let loc = &*snapshot.settings.localization;
-    let mut list = Node::new(Role::List);
-    list.set_author_id("layer-list");
-    list.set_label(loc.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref());
-    if let Some(r) = hits.list {
-        list.set_bounds(ak_rect(r));
-    }
+    let list = labeled_node(Role::List, "layer-list", loc.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref(), hits.list);
     ctx.declare(None, LAYERS_LIST_NODE_ID, || list);
     for (idx, layer) in snapshot.document.layers.iter().take(512).enumerate() {
         let rid = NodeId(LAYER_ROW_BASE + idx as u64);
-        let mut row = Node::new(Role::ListItem);
-        row.set_author_id(format!("layer-row-{}", layer.id));
-        row.set_label(NativeCaption::LayerRow { title: layer.label.clone() }.message(loc));
+        let row_hits = hits.rows.iter().find(|(i, _)| *i == idx).map(|(_, h)| h);
+        let mut row = labeled_node(
+            Role::ListItem, format!("layer-row-{}", layer.id),
+            NativeCaption::LayerRow { title: layer.label.clone() }.message(loc),
+            row_hits.map(|h| h.row),
+        );
         row.add_action(Action::Click);
         row.add_action(Action::ScrollIntoView);
         row.add_action(Action::Focus);
-        let row_hits = hits.rows.iter().find(|(i, _)| *i == idx).map(|(_, h)| h);
-        if let Some(h) = row_hits {
-            row.set_bounds(ak_rect(h.row));
-        }
         ctx.declare(Some(LAYERS_LIST_NODE_ID), rid, || row);
         if let Some(h) = row_hits {
             if let Some(r) = h.visibility {
@@ -535,9 +527,7 @@ fn declare_layers(ctx: &mut PanelContentContext<'_>, hits: LayersA11y) {
             if let Some(r) = h.selection {
                 let selected = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
                 let mut sel = labeled_button(format!("layer-{}-selection", layer.id), selected.as_ref(), r);
-                if layer.selected {
-                    sel.set_state_description(selected.as_ref());
-                }
+                if layer.selected { sel.set_state_description(selected.as_ref()); }
                 ctx.declare(Some(rid), NodeId(LAYER_SELECTION_BASE + idx as u64), || sel);
             }
             let name = labeled_button(format!("layer-{}-name", layer.id), layer.label.as_str(), h.body);

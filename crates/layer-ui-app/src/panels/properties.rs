@@ -1,5 +1,5 @@
-use accesskit::{Action, Node, NodeId, Role};
-use ctk::a11y::ak_rect;
+use accesskit::{NodeId, Role};
+use ctk::a11y::focusable_node;
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
     ContactPhase, CurveEditorAction, CurveEditorTarget, EffectAction, LayerAction, Panel,
@@ -400,12 +400,7 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                         );
                         let epoch = control.curve.as_ref().map_or(0, |c| c.epoch);
                         ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || {
-                            let mut curve = Node::new(Role::Canvas);
-                            curve.set_author_id(format!("property-{}-curve", control.key));
-                            curve.set_label(control.label.as_str());
-                            curve.set_bounds(ak_rect(world_r));
-                            curve.add_action(Action::Focus);
-                            curve
+                            focusable_node(Role::Canvas, format!("property-{}-curve", control.key), control.label.as_str(), world_r)
                         });
                         curve_seq += 1;
                         ctx.out.hits.push(
