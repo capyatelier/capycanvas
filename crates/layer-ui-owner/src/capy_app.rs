@@ -951,7 +951,7 @@ impl CtkApp for CapyCtkApp {
                     },
                     CapyUiEvent::ContentMoving(moving) => {
                         if self.host.set_canvas_camera_moving(moving) {
-                            self.chrome.hold(self.host.glass().need_subsurface_sync(moving));
+                            self.chrome.hold(self.host.glass().need_embedded_sync(moving));
                         }
                         AppDirty::default()
                     }

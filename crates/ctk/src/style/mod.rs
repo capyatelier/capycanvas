@@ -175,15 +175,58 @@ impl ElevationTokens {
     }
 }
 
-/// Motion durations and curves of panel and bubble animations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconRole {
+    Check,
+    SubmenuArrow,
+    DropdownArrow,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconNames {
+    pub check: &'static str,
+    pub submenu_arrow: &'static str,
+    pub dropdown_arrow: &'static str,
+    pub window_minimize: &'static str,
+    pub window_maximize: &'static str,
+    pub window_restore: &'static str,
+    pub window_close: &'static str,
+}
+
+impl IconNames {
+    pub const GENERIC: Self = Self {
+        check: "check",
+        submenu_arrow: "submenu-arrow",
+        dropdown_arrow: "dropdown-arrow",
+        window_minimize: "minimize",
+        window_maximize: "maximize",
+        window_restore: "restore",
+        window_close: "close",
+    };
+
+    pub const fn name(self, role: IconRole) -> &'static str {
+        match role {
+            IconRole::Check => self.check,
+            IconRole::SubmenuArrow => self.submenu_arrow,
+            IconRole::DropdownArrow => self.dropdown_arrow,
+            IconRole::WindowMinimize => self.window_minimize,
+            IconRole::WindowMaximize => self.window_maximize,
+            IconRole::WindowRestore => self.window_restore,
+            IconRole::WindowClose => self.window_close,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTokens {
     pub transition: Duration,
     pub ease_out: Curve,
-    pub spring: Curve,
 }
 
-/// Typed design-token bundle: colours plus the metric scales every widget reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub color: ColorTokens,
@@ -192,6 +235,7 @@ pub struct Tokens {
     pub radius: RadiusTokens,
     pub border: BorderTokens,
     pub icon: IconTokens,
+    pub icons: IconNames,
     pub elevation: ElevationTokens,
     pub motion: MotionTokens,
 }
@@ -216,6 +260,7 @@ impl Tokens {
             },
             border: BorderTokens { thin: 0.75, standard: 1.0, selected: 1.25, emphasis: 1.5, thumb: 2.0 },
             icon: IconTokens { xs: 10.0, chevron: 12.0, sm: 14.0, md: 16.0, lg: 18.0, xl: 20.0 },
+            icons: IconNames::GENERIC,
             elevation: ElevationTokens {
                 panel_offset: 2.0, panel_blur: 6.0, panel_opacity: 0.24,
                 expanded_offset: 6.0, expanded_blur: 14.0, expanded_opacity: 0.34,
@@ -223,9 +268,13 @@ impl Tokens {
             motion: MotionTokens {
                 transition: Duration::from_millis(200),
                 ease_out: Curve::EASE_OUT_CUBIC,
-                spring: Curve::SPRING,
             },
         }
+    }
+
+    pub const fn with_icons(mut self, icons: IconNames) -> Self {
+        self.icons = icons;
+        self
     }
 
     pub const fn dark() -> Self { Self::new(ColorTokens::dark_default()) }

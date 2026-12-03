@@ -548,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_samples_match_old_ease_out_and_bubble_spring_frame_by_frame() {
+    fn animation_samples_match_ease_out_and_spring_curves() {
         let (from, to, start, dur) = ([-3.5, 120.25], [418.0, -0.75], 1_000_000u64, 180_000_000u64);
         let curve = Transition::new(AnimProp::Translation, Curve::EASE_OUT_CUBIC, Duration::from_nanos(dur));
         let mut tween = Animation::tween(AnimTarget::Transform(TransformId::ROOT), curve, from, to, start);
@@ -562,9 +562,10 @@ mod tests {
             assert_eq!((opacity.step(now), opacity.value[0].to_bits()), (!done, old_opacity.to_bits()), "opacity at {now}");
         }
 
+        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
         let mut old = OldSpring { position: [400.0, 300.0], velocity: [0.0, 0.0], target: [520.0, 360.0], last_ns: 0 };
         let mut spring = Animation::spring(
-            AnimTarget::Transform(TransformId::ROOT), AnimProp::Translation, Curve::SPRING, old.position, old.target, 0,
+            AnimTarget::Transform(TransformId::ROOT), AnimProp::Translation, spring_curve, old.position, old.target, 0,
         );
         let mut now = 0u64;
         for frame in 0..240u64 {
@@ -574,7 +575,7 @@ mod tests {
                 old.last_ns = now - 3_000_000;
                 let mut motion = CompositorMotionState::new();
                 motion.start(spring);
-                motion.retarget(Animation::spring(spring.target, AnimProp::Translation, Curve::SPRING, [0.0; 2], old.target, now - 3_000_000));
+                motion.retarget(Animation::spring(spring.target, AnimProp::Translation, spring_curve, [0.0; 2], old.target, now - 3_000_000));
                 spring = motion.animations[0];
             }
             assert_eq!(spring.step(now), old.step(now), "spring active at frame {frame}");

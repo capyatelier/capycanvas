@@ -138,6 +138,7 @@ impl HeaderComponent {
                 border: colors.border.0,
                 icon: colors.text.0,
             },
+            theme.icons,
             EffectId::ROOT,
             true,
             out,
@@ -380,7 +381,7 @@ fn paint_header_into(
         builder.content_damage_base.push(rect);
         let surface_id = GlassSurfaceId::HeaderBar(bar_idx as u32);
         let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-        let bd = !zen_mode && glass.include_in_canvas_backdrops(surface_id);
+        let bd = !zen_mode && glass.include_in_embedded_backdrops(surface_id);
         builder.push_glass_surface(
             rect,
             Radii::uniform(pill_radius),
@@ -420,7 +421,7 @@ fn paint_header_into(
             builder.content_damage_base.push(rect);
             let surface_id = GlassSurfaceId::HeaderBar(100 + entry.id);
             let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-            let bd = !zen_mode && glass.include_in_canvas_backdrops(surface_id);
+            let bd = !zen_mode && glass.include_in_embedded_backdrops(surface_id);
             let tint = match entry.item {
                 HeaderItem::DocumentTitle => theme.capy_color.document_tab_glass.0,
                 HeaderItem::Workspaces => theme.capy_color.switcher_glass.0,
@@ -647,6 +648,7 @@ fn paint_header_into(
             border: colors.border.0,
             icon: colors.text.0,
         },
+        theme.icons,
         zen_effect,
         !zen_mode,
         builder,
@@ -674,7 +676,7 @@ fn paint_zen_button(
         outline.width,
         false,
         glass.mode_for(surface_id),
-        glass.include_in_canvas_backdrops(surface_id),
+        glass.include_in_embedded_backdrops(surface_id),
         theme,
         TransformId::ROOT,
         EffectId::ROOT,

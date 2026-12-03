@@ -59,9 +59,9 @@ pub use sliders::{
     MenuButtonLayout, ScrollAreaKey, ScrollBinding, Separator, ToggleSwitch, slider_thumb_offset,
 };
 pub use style::{
-    BorderTokens, ColorTokens, ElevationTokens, IconTokens, MotionTokens, PopupStyle,
-    RadiusTokens, SliderStyle, SpacingTokens, StateStyle, Tokens, TypeStyle, TypographyTokens,
-    Variant, WidgetStyle,
+    BorderTokens, ColorTokens, ElevationTokens, IconNames, IconRole, IconTokens, MotionTokens,
+    PopupStyle, RadiusTokens, SliderStyle, SpacingTokens, StateStyle, Tokens, TypeStyle,
+    TypographyTokens, Variant, WidgetStyle,
 };
 pub use text_edit::{
     ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineEditorView,

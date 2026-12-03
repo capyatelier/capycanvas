@@ -284,7 +284,7 @@ fn paint_menu_item<A>(
             style.icon_size,
             style.icon_size,
         );
-        ctx.declare(check_r).icon("object-select-symbolic", colors.accent, None).finish();
+        ctx.declare(check_r).icon(style.check_icon, colors.accent, None).finish();
         label_x = check_r.max_x() + 4.0;
     }
     let right_reserve = if item.has_submenu {
@@ -306,7 +306,7 @@ fn paint_menu_item<A>(
             style.icon_size,
             style.icon_size,
         );
-        ctx.declare(arrow_r).icon("go-next-symbolic", colors.secondary_text, None).finish();
+        ctx.declare(arrow_r).icon(style.submenu_icon, colors.secondary_text, None).finish();
     } else if let Some(sc) = &item.shortcut {
         let sc_w = (right_reserve - 8.0).max(12.0);
         let sc_y = item.rect.y + (item.rect.height - 14.0) * 0.5;

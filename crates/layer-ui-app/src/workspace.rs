@@ -499,7 +499,7 @@ fn collect_bridge_rects(ctx: &CapyCtx<'_>) -> Vec<(Rect, GlassMode, bool)> {
         let rect = Rect::new(x, bridge.anchor.y, width, bridge.anchor.height);
         if rect.is_empty() { continue; }
         let sid = GlassSurfaceId::CollapsedColumn(col_id);
-        out.push((rect, glass.mode_for(sid), glass.include_in_canvas_backdrops(sid)));
+        out.push((rect, glass.mode_for(sid), glass.include_in_embedded_backdrops(sid)));
     }
     out
 }
@@ -556,7 +556,7 @@ fn resolve_collapsed_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<Resolved
     let sid = GlassSurfaceId::CollapsedColumn(column.id);
     let glass = &ctx.state().glass;
     let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(sid) };
-    let include_in_backdrops = !zen_mode && glass.include_in_canvas_backdrops(sid);
+    let include_in_backdrops = !zen_mode && glass.include_in_embedded_backdrops(sid);
     let radii = concentric_window_radii(rect, Radii(column.corner_radii), f.viewport, f.chrome.outer_corner_radius);
     Some(ResolvedCollapsedFrame { snapshot, column, rect, radii, zen_mode, mode, include_in_backdrops })
 }
@@ -726,7 +726,7 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
         || matches!(active_drag, Some(WorkspaceChromeDrag::Divider { .. }))
         || (zen_mode && !group.zen_kept);
     let glass_mode = if moving_now { GlassMode::MovingOwnsBlur } else { s.glass.mode_for(surface_id) };
-    let include_in_backdrops = !moving_now && s.glass.include_in_canvas_backdrops(surface_id);
+    let include_in_backdrops = !moving_now && s.glass.include_in_embedded_backdrops(surface_id);
     let radii = concentric_window_radii(rect.translate(translation[0], translation[1]), Radii(group.corner_radii), f.viewport, f.chrome.outer_corner_radius);
 
     Some(ResolvedGroupFrame {

@@ -581,7 +581,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         );
         builder.push_icon(
             Rect::new(60.0, 25.0, 16.0, 16.0),
-            "brush",
+            "star",
             [1.0; 4],
             child_tx,
             Some(clip0),
@@ -861,7 +861,7 @@ fn placement_places_flips_aligns_and_clamps_within_viewport() {
 
     let popup: crate::PopupModel<&str, ()> = crate::PopupModel::tooltip(
         1,
-        "Brush Tip".into(),
+        "Item Tip".into(),
         Rect::new(1580.0, 985.0, 0.0, 0.0),
         &crate::PopupStyle::new(&Tokens::dark()),
         0,
@@ -1454,7 +1454,7 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
         colors: &colors,
         style: &widget_style,
         rect: menu_rect,
-        icon: Some("brush-symbolic"),
+        icon: Some("item-icon"),
         label: "Normal",
     };
     let with_icon = menu.geometry();
@@ -1527,6 +1527,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                 crate::Interaction::PRESSED | crate::Interaction::HOVER,
             ],
             colors: wc_colors,
+            icons: crate::IconNames::GENERIC,
         };
         crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
         (buttons, list)
@@ -1602,7 +1603,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
             _ => None,
         })
         .collect();
-    assert_eq!(icons, vec!["object-select-symbolic", "go-next-symbolic"]);
+    assert_eq!(icons, vec!["check", "submenu-arrow"]);
     let texts: Vec<&str> = menu_scene
         .display_list
         .commands
@@ -1616,7 +1617,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
 
     let tooltip: crate::PopupModel<&str, u32> = crate::PopupModel::tooltip(
         2,
-        "Brush Tip".into(),
+        "Item Tip".into(),
         Rect::new(40.0, 40.0, 24.0, 24.0),
         &popup_style,
         20,
@@ -1634,7 +1635,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
     assert_eq!(tooltip_scene.display_list.commands.len(), 2);
     assert!(matches!(
         &tooltip_scene.display_list.commands[1],
-        DrawCmd::TextRun(run) if run.text.as_ref() == "Brush Tip" && run.align == TextAlign::Center
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Item Tip" && run.align == TextAlign::Center
     ));
 }
 

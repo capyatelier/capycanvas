@@ -193,7 +193,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
     let animating = progress < 0.999;
     let glass = &ctx.state().glass;
     let glass_mode = if animating { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-    let include_in_backdrops = !animating && glass.include_in_canvas_backdrops(surface_id);
+    let include_in_backdrops = !animating && glass.include_in_embedded_backdrops(surface_id);
     let mut radii = [theme.radius.surface; 4];
     let mut conn_rect = None;
     if let Some(conn) = placement.connection() {

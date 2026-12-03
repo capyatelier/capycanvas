@@ -303,7 +303,7 @@ pub fn paint_menu_button_row(ctx: &mut PanelContentContext<'_>, props: MenuButto
     }
     ctx.record(ElementKind::MenuButton, props.rect, None);
     ctx.record(ElementKind::TextRun, layout.text_rect, Some(props.label));
-    ctx.record(ElementKind::Icon, layout.chevron_rect, Some("pan-down-symbolic"));
+    ctx.record(ElementKind::Icon, layout.chevron_rect, Some(ctx.tokens.icons.dropdown_arrow));
 }
 
 pub struct NumericSliderProps<'a> {

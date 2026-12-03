@@ -97,14 +97,14 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
         }
     }
 
-    pub fn include_in_canvas_backdrops(&self, id: K) -> bool {
+    pub fn include_in_embedded_backdrops(&self, id: K) -> bool {
         matches!(self.state(id), GlassSurfaceState::Still | GlassSurfaceState::Settling { .. })
     }
 
     fn any_moving(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Moving)) }
     fn any_settling(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Settling { .. })) }
     pub fn need_full_cache(&self) -> bool { self.any_moving() || self.any_settling() }
-    pub fn need_subsurface_sync(&self, canvas_camera_moving: bool) -> bool { self.any_settling() || (canvas_camera_moving && self.any_moving()) }
+    pub fn need_embedded_sync(&self, embedded_content_moving: bool) -> bool { self.any_settling() || (embedded_content_moving && self.any_moving()) }
     pub fn chrome_presented(&self) -> u64 { self.chrome_presented }
 }
 
@@ -118,33 +118,33 @@ mod tests {
         let panel = 16;
 
         assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-        assert!(glass.include_in_canvas_backdrops(panel));
+        assert!(glass.include_in_embedded_backdrops(panel));
         assert!(!glass.need_full_cache());
-        assert!(!glass.need_subsurface_sync(false));
-        assert!(!glass.need_subsurface_sync(true));
+        assert!(!glass.need_embedded_sync(false));
+        assert!(!glass.need_embedded_sync(true));
 
         assert!(glass.mark_moving(panel));
         assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-        assert!(!glass.include_in_canvas_backdrops(panel));
+        assert!(!glass.include_in_embedded_backdrops(panel));
         assert!(glass.need_full_cache());
-        assert!(!glass.need_subsurface_sync(false));
-        assert!(glass.need_subsurface_sync(true));
+        assert!(!glass.need_embedded_sync(false));
+        assert!(glass.need_embedded_sync(true));
 
         assert!(glass.mark_settled(panel, 5));
         assert_eq!(glass.state(panel), GlassSurfaceState::Settling { handoff_chrome_rev: 5 });
         assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-        assert!(glass.include_in_canvas_backdrops(panel));
+        assert!(glass.include_in_embedded_backdrops(panel));
         assert!(glass.need_full_cache());
-        assert!(glass.need_subsurface_sync(false));
+        assert!(glass.need_embedded_sync(false));
 
         assert!(!glass.ack_chrome_presented(4));
         assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
 
         assert!(glass.ack_chrome_presented(5));
         assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-        assert!(glass.include_in_canvas_backdrops(panel));
+        assert!(glass.include_in_embedded_backdrops(panel));
         assert!(!glass.need_full_cache());
-        assert!(!glass.need_subsurface_sync(false));
-        assert!(!glass.need_subsurface_sync(true));
+        assert!(!glass.need_embedded_sync(false));
+        assert!(!glass.need_embedded_sync(true));
     }
 }

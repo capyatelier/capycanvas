@@ -163,7 +163,7 @@ fn bubble_glass_state(id: u32, snapshot: &UiSnapshot, state: &HostState) -> (boo
     let lifted = snapshot.bubble_placements.iter().find(|p| p.id == id).is_some_and(|p| p.lifted || p.homing);
     let sid = GlassSurfaceId::Bubble(id);
     let mode = if lifted { GlassMode::MovingOwnsBlur } else { state.glass.mode_for(sid) };
-    (lifted, mode, !lifted && state.glass.include_in_canvas_backdrops(sid))
+    (lifted, mode, !lifted && state.glass.include_in_embedded_backdrops(sid))
 }
 
 pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {

@@ -6,7 +6,7 @@ use crate::a11y::action_button;
 use crate::dispatch::{DoubleClickTracker, EventResponse, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::retained::SubtreeBuilder;
-use crate::style::StateStyle;
+use crate::style::{IconNames, IconRole, StateStyle};
 use crate::tree::{PaintCtx, Widget, paint_widget};
 use ctk_scene::{Color, EffectId, Radii, Rect, ShapeKind, TransformId};
 
@@ -68,6 +68,15 @@ impl WindowControlButton {
             Self::Minimize => WindowCommand::Minimize,
             Self::Maximize => WindowCommand::ToggleMaximize,
             Self::Close => WindowCommand::Close,
+        }
+    }
+
+    pub const fn icon_role(self, maximized: bool) -> IconRole {
+        match self {
+            Self::Minimize => IconRole::WindowMinimize,
+            Self::Maximize if maximized => IconRole::WindowRestore,
+            Self::Maximize => IconRole::WindowMaximize,
+            Self::Close => IconRole::WindowClose,
         }
     }
 }
@@ -323,18 +332,19 @@ pub struct WindowControls<'a> {
     pub maximized: bool,
     pub states: [Interaction; 3],
     pub colors: WindowControlColors,
+    pub icons: IconNames,
 }
 
 impl WindowControls<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn emit_into<T, O>(
         metrics: WindowControlMetrics, viewport_width: f32, chrome: WindowChromeState, states: [Interaction; 3],
-        colors: WindowControlColors, effect: EffectId, emit_hits: bool, out: &mut SubtreeBuilder<T, O>,
+        colors: WindowControlColors, icons: IconNames, effect: EffectId, emit_hits: bool, out: &mut SubtreeBuilder<T, O>,
         mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
         let layout = metrics.layout(viewport_width, chrome);
         let buttons = layout.as_slice();
-        let mut controls = WindowControls { buttons, metrics, maximized: chrome.maximized, states, colors };
+        let mut controls = WindowControls { buttons, metrics, maximized: chrome.maximized, states, colors, icons };
         paint_widget(&mut controls, &mut out.list, &mut out.clips, TransformId::ROOT, None, effect);
         let mut bounds = Rect::ZERO;
         for &(button, rect) in buttons {
@@ -363,12 +373,7 @@ impl Widget for WindowControls<'_> {
                 disc_d,
             );
             let fill = *fill_style.resolve(self.states[button.index()]);
-            let icon_name = match button {
-                WindowControlButton::Minimize => "window-minimize",
-                WindowControlButton::Maximize if self.maximized => "window-restore",
-                WindowControlButton::Maximize => "window-maximize",
-                WindowControlButton::Close => "window-close",
-            };
+            let icon_name = self.icons.name(button.icon_role(self.maximized));
             ctx.declare(disc_rect)
                 .shape(ShapeKind::Circle)
                 .radii(Radii::uniform(disc_d * 0.5))
@@ -617,6 +622,7 @@ mod tests {
                 maximized: chrome.maximized,
                 states,
                 colors,
+                icons: IconNames::GENERIC,
             };
             crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
             list
@@ -642,7 +648,7 @@ mod tests {
             .collect();
         assert_eq!(
             dark_icons,
-            vec!["window-minimize", "window-maximize", "window-close"]
+            vec!["minimize", "maximize", "close"]
         );
 
         let light_icons: Vec<&str> = light_list
@@ -655,7 +661,7 @@ mod tests {
             .collect();
         assert_eq!(
             light_icons,
-            vec!["window-minimize", "window-restore", "window-close"]
+            vec!["minimize", "restore", "close"]
         );
 
         let dark_fills: Vec<[f32; 4]> = dark_list
@@ -766,6 +772,7 @@ mod tests {
             WindowChromeState::default(),
             states,
             WindowControlColors { fill: [0.2; 4], border: [0.4; 4], icon: [1.0; 4] },
+            IconNames::GENERIC,
             EffectId::ROOT,
             true,
             &mut out,

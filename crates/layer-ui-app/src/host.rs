@@ -1027,7 +1027,7 @@ impl WorkspaceHost {
                 let prev_pos = self.state.snapshot.as_ref()
                     .and_then(|s| s.bubble_placements.iter().find(|p| p.id == placement.id))
                     .map_or(placement.center, |p| p.center);
-                self.state.motion.retarget(Animation::spring(AnimTarget::Transform(tx), AnimProp::Translation, CAPY_TOKENS.motion.spring, prev_pos, placement.center, now_ns));
+                self.state.motion.retarget(Animation::spring(AnimTarget::Transform(tx), AnimProp::Translation, crate::theme::BUBBLE_SPRING, prev_pos, placement.center, now_ns));
                 self.state.glass.mark_moving(GlassSurfaceId::Bubble(placement.id));
                 self.state.generations.bump_glass();
             }
@@ -1420,7 +1420,7 @@ impl WorkspaceHost {
             scene,
             still_backdrops,
             need_full_cache: self.state.glass.need_full_cache() || self.state.drawers.has_animating() || self.state.motion.is_active(),
-            need_subsurface_sync: self.state.glass.need_subsurface_sync(self.state.canvas_camera_moving),
+            need_subsurface_sync: self.state.glass.need_embedded_sync(self.state.canvas_camera_moving),
             motion: self.state.motion.clone(),
             zen_effect,
             requested_thumbnails,

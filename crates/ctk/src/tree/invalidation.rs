@@ -263,23 +263,23 @@ mod tests {
     #[test]
     fn dep_generations_and_pod_damage_track_selective_invalidation() {
         let mut gens = DepGenerations::new();
-        let layers = DepMask::bit(0);
-        let brush = DepMask::bit(1);
-        let both = layers | brush;
+        let dep_a = DepMask::bit(0);
+        let dep_b = DepMask::bit(1);
+        let both = dep_a | dep_b;
 
-        let s_layers_0 = gens.stamp(layers);
-        let s_brush_0 = gens.stamp(brush);
+        let s_a_0 = gens.stamp(dep_a);
+        let s_b_0 = gens.stamp(dep_b);
         let s_both_0 = gens.stamp(both);
 
         let a = Arc::new(10u32);
         let b = Arc::clone(&a);
         assert!(!gens.advance_arc_if(0, &a, &b));
-        assert_eq!(gens.stamp(layers), s_layers_0);
+        assert_eq!(gens.stamp(dep_a), s_a_0);
 
         let c = Arc::new(20u32);
         assert!(gens.advance_arc_if(0, &a, &c));
-        assert_ne!(gens.stamp(layers), s_layers_0);
-        assert_eq!(gens.stamp(brush), s_brush_0);
+        assert_ne!(gens.stamp(dep_a), s_a_0);
+        assert_eq!(gens.stamp(dep_b), s_b_0);
         assert_ne!(gens.stamp(both), s_both_0);
 
         let id_a = WidgetId::next();

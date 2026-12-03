@@ -1,4 +1,4 @@
-use super::Tokens;
+use super::{IconRole, Tokens};
 
 /// Menu and tooltip popup metrics.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +25,8 @@ pub struct PopupStyle {
     pub char_width: f32,
     pub shortcut_char_width: f32,
     pub tooltip_char_width: f32,
+    pub check_icon: &'static str,
+    pub submenu_icon: &'static str,
 }
 
 impl PopupStyle {
@@ -52,6 +54,8 @@ impl PopupStyle {
             char_width: 7.2,
             shortcut_char_width: 6.5,
             tooltip_char_width: 6.8,
+            check_icon: t.icons.name(IconRole::Check),
+            submenu_icon: t.icons.name(IconRole::SubmenuArrow),
         }
     }
 }
@@ -115,6 +119,7 @@ pub struct WidgetStyle {
     pub toggle_width: f32,
     pub toggle_height: f32,
     pub toggle_knob_diameter: f32,
+    pub dropdown_icon: &'static str,
     pub slider: SliderStyle,
     pub popup: PopupStyle,
 }
@@ -132,6 +137,7 @@ impl WidgetStyle {
             toggle_width: 40.0,
             toggle_height: 20.0,
             toggle_knob_diameter: 16.0,
+            dropdown_icon: t.icons.name(IconRole::DropdownArrow),
             slider: SliderStyle::new(t),
             popup: PopupStyle::new(t),
         }

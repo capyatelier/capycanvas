@@ -7,11 +7,22 @@ use layer_ui::{
 };
 use ctk_scene::{Color, Rect};
 use ctk::{
-    ColorTokens, ElevationTokens, Interaction, RadiusTokens, SpacingTokens, StateStyle, Tokens, Variant,
-    WidgetStyle,
+    ColorTokens, Curve, ElevationTokens, IconNames, Interaction, RadiusTokens, SpacingTokens,
+    StateStyle, Tokens, Variant, WidgetStyle,
 };
 
 pub const DRAWER_ANIM_DURATION_NS: u64 = (PANEL_EXPANSION_MS as u64) * 1_000_000;
+pub const BUBBLE_SPRING: Curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
+
+pub const CAPY_ICONS: IconNames = IconNames {
+    check: "object-select-symbolic",
+    submenu_arrow: "go-next-symbolic",
+    dropdown_arrow: "pan-down-symbolic",
+    window_minimize: "window-minimize",
+    window_maximize: "window-maximize",
+    window_restore: "window-restore",
+    window_close: "window-close",
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyColors {
@@ -172,7 +183,7 @@ impl Deref for CapyTokens {
 
 impl CapyTokens {
     const BASE: Tokens = {
-        let t = Tokens::new(ColorTokens::dark_default());
+        let t = Tokens::new(ColorTokens::dark_default()).with_icons(CAPY_ICONS);
         let m = PANEL_CONTROL_METRICS;
         Tokens {
             spacing: SpacingTokens { panel_inset: PANEL_CONTENT_INSET, ..t.spacing },

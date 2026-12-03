@@ -336,7 +336,7 @@ impl Widget for MenuButton<'_> {
             .max_lines(Some(1))
             .finish();
         ctx.declare(layout.chevron_rect)
-            .icon("pan-down-symbolic", colors.secondary_text, None)
+            .icon(style.dropdown_icon, colors.secondary_text, None)
             .finish();
     }
 }

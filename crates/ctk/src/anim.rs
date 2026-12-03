@@ -18,7 +18,6 @@ pub enum Curve {
 
 impl Curve {
     pub const EASE_OUT_CUBIC: Self = Self::CubicBezier { x1: 1.0 / 3.0, y1: 1.0, x2: 2.0 / 3.0, y2: 1.0 };
-    pub const SPRING: Self = Self::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
 
     pub fn sample(self, progress: f32) -> f32 {
         let x = progress.clamp(0.0, 1.0);
@@ -136,7 +135,8 @@ mod tests {
         assert_eq!((Curve::EASE_OUT_CUBIC.sample(0.0), Curve::EASE_OUT_CUBIC.sample(1.0)), (0.0, 1.0));
         let expected_mid = 1.0 - 0.5_f32.powi(3);
         assert!((Curve::EASE_OUT_CUBIC.sample(0.5) - expected_mid).abs() < 1e-5);
-        assert!(Curve::SPRING.sample(0.5) > 0.5);
+        let spring = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
+        assert!(spring.sample(0.5) > 0.5);
     }
 
     #[test]

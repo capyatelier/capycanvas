@@ -13,7 +13,7 @@ mod tests {
     fn arrays(rects: impl IntoIterator<Item = Rect>) -> Vec<[f32; 4]> { rects.into_iter().map(Rect::to_array).collect() }
 
     #[test]
-    fn spans_grid_and_virtual_list_reproduce_brushes_panel_rects_at_1_25x() {
+    fn spans_grid_and_virtual_list_place_nested_rows_and_chips() {
         let body = Rect::new(86.4, 48.0 + 36.0, 241.6, 220.79999 - 36.0);
         let list_vp = place(body, Span::inset(8.0, 16.0), Span::inset(8.0, 16.0));
         let grid = Grid::new(2, 26.0).gap(2.0, 2.0);
@@ -49,7 +49,7 @@ mod tests {
     }
 
     #[test]
-    fn flex_row_packs_ends_and_fills_between_like_a_layer_row_at_1_25x() {
+    fn flex_row_packs_leading_and_trailing_fixed_slots_around_fill() {
         let center = |size| Span::Center { size };
         let row = Flex::row()
             .slot_after(4.0, Main::Fixed(24.0), center(24.0))
@@ -81,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn grid_halves_reproduce_stats_label_and_value_columns() {
+    fn grid_splits_two_columns_and_clamps_visible_rows() {
         let grid = Grid::new(2, 16.0);
         let cells = (0..2).map(|i| grid.cell(225.6, i).translate(94.4, 92.0));
         assert_eq!(arrays(cells), [[94.4, 92.0, 112.8, 16.0], [207.20001, 92.0, 112.8, 16.0]]);

@@ -327,7 +327,7 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
     let mut spring = Animation::spring(
         AnimTarget::Transform(bubble_tx),
         AnimProp::Translation,
-        Curve::SPRING,
+        crate::theme::BUBBLE_SPRING,
         [400.0, 300.0],
         [520.0, 360.0],
         0,
