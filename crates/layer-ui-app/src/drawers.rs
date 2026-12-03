@@ -9,7 +9,7 @@ use ctk_scene::{ClipNode, DrawCmd, GlassMode, Radii, Rect, ShapeKind, TextAlign}
 use ctk::a11y::ak_rect;
 use ctk::{
     EntranceTweens, EventResponse, PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter,
-    Variant,
+    emit_equal_tab_strip,
 };
 
 use crate::a11y::{TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID};
@@ -20,7 +20,7 @@ use crate::panels::{AppMsg, PanelDeps};
 use crate::property_nodes::PropertyTarget;
 use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::retained::{SubtreeBuilder, rect_bits};
-use crate::theme::{CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, InkVariant, bounds_to_rect, selected_if};
+use crate::theme::{CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, bounds_to_rect};
 
 pub fn drawer_key(anchor: DrawerAnchor) -> u32 {
     match anchor {
@@ -297,22 +297,14 @@ impl DrawerComponent {
         if let Some(tabs) = &df.drawer.tabs {
             let tab_h = theme.tab_bar_height;
             let top_radii = Radii::new(df.radii.0[0], df.radii.0[1], 0.0, 0.0);
-            out.push_quad(Rect::new(df.rect.x, df.rect.y, df.rect.width, tab_h), top_radii, ShapeKind::Squircle, colors.surface_strip.0, [0.0; 4], 0.0, tx, Some(clip), f.zen_effect);
-            let tab_w = (df.rect.width / tabs.panels.len().max(1) as f32).max(theme.tab_icon_only_width);
-            let tab_ink = InkVariant::Tab.resolve(theme);
-            for (idx, panel) in tabs.panels.iter().enumerate() {
-                let tr = Rect::new(df.rect.x + idx as f32 * tab_w, df.rect.y, tab_w, tab_h);
-                let active = *panel == tabs.active;
-                if active {
-                    out.push_quad(tr, top_radii, ShapeKind::Squircle, colors.surface.0, [0.0; 4], 0.0, tx, Some(clip), f.zen_effect);
-                }
-                let ink = tab_ink.resolve(selected_if(active));
-                out.push_text(
-                    panel.localized_label(&df.snapshot.settings.localization),
-                    Rect::new(tr.x + theme.tab_padding_x, tr.y + (tab_h - theme.typography.header.line_height) * 0.5, (tr.width - theme.tab_padding_x * 2.0).max(8.0), theme.typography.header.line_height),
-                    theme.typography.label.size, ink.color.0, ink.weight, TextAlign::Start, tx, Some(clip), f.zen_effect,
-                );
-            }
+            let active_idx = tabs.panels.iter().position(|p| *p == tabs.active);
+            emit_equal_tab_strip(
+                Rect::new(df.rect.x, df.rect.y, df.rect.width, tab_h),
+                top_radii, theme.tab_icon_only_width, theme.tab_padding_x,
+                tabs.panels.len(), active_idx,
+                |idx| tabs.panels[idx].localized_label(&df.snapshot.settings.localization),
+                theme, tx, Some(clip), f.zen_effect, out,
+            );
             body_y = df.rect.y + tab_h + theme.pad_drawer;
         }
 

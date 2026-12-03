@@ -3,18 +3,19 @@ use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
 use ctk::a11y::{TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
-use layer_ui::{
-    ApplicationMenu, CommandId, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer,
-    MessageId, TitleBarRole, UiAction, UiSnapshot, WorkspaceCommand, ZenIcon,
-};
-use ctk_scene::{DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
 use ctk::{
     EventResponse, Interaction, PointerEvent, PointerPhase, StillBackdropRect, Variant,
-    WindowControlA11yIds, WindowControls,
+    WindowControlA11yIds, WindowControls, click_button_pointer, emit_centered_icon,
+    emit_centered_text, emit_document_tab_bar, emit_menu_bar, emit_pill_strip, strip_natural_width,
 };
 pub use ctk::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeState, WindowControlColors, WindowControlLabels, WindowControlMetrics,
+};
+use ctk_scene::{DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TransformId};
+use layer_ui::{
+    ApplicationMenu, CommandId, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer,
+    MessageId, TitleBarRole, UiAction, UiSnapshot, WorkspaceCommand, ZenIcon,
 };
 
 use crate::a11y::{
@@ -23,10 +24,10 @@ use crate::a11y::{
     WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_response, labeled_tab, maybe_action_response,
     union_non_empty,
 };
+use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::hit::{ComponentKey, HitTarget, WindowControlButton};
 use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppMsg;
-use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::retained::SubtreeBuilder;
 use crate::theme::{CAPY_TOKENS, CapyTokens, InkVariant, SurfaceVariant, bounds_to_rect, selected_if};
 
@@ -35,6 +36,18 @@ const WINDOW_CONTROL_A11Y: WindowControlA11yIds = WindowControlA11yIds {
     maximize: WINDOW_MAXIMIZE_NODE_ID,
     close: WINDOW_CLOSE_NODE_ID,
 };
+
+const MENU_INFO: [(ApplicationMenu, &str); 9] = [
+    (ApplicationMenu::File, "application-menu-file"),
+    (ApplicationMenu::Edit, "application-menu-edit"),
+    (ApplicationMenu::Image, "application-menu-image"),
+    (ApplicationMenu::Layer, "application-menu-layer"),
+    (ApplicationMenu::Select, "application-menu-select"),
+    (ApplicationMenu::Filter, "application-menu-filter"),
+    (ApplicationMenu::View, "application-menu-view"),
+    (ApplicationMenu::Window, "application-menu-window"),
+    (ApplicationMenu::Primary, "application-primary-menu"),
+];
 
 pub fn window_control_labels(localizer: &Localizer) -> WindowControlLabels<Arc<str>> {
     WindowControlLabels {
@@ -49,25 +62,13 @@ pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
     WindowControlMetrics {
         tile: size.tile(),
         margin: size.item_gap(),
-        icon_size: match size {
-            HeaderSize::Small => 16.0,
-            HeaderSize::Medium => 20.0,
-            HeaderSize::Large => 24.0,
-        },
+        icon_size: match size { HeaderSize::Small => 16.0, HeaderSize::Medium => 20.0, HeaderSize::Large => 24.0 },
         spacing: WINDOW_CONTROL_SPACING,
     }
 }
 
-pub fn window_control_buttons(
-    size: HeaderSize,
-    viewport_width: f32,
-    chrome: WindowChromeState,
-) -> Vec<(WindowControlButton, Rect)> {
+pub fn window_control_buttons(size: HeaderSize, viewport_width: f32, chrome: WindowChromeState) -> Vec<(WindowControlButton, Rect)> {
     window_control_metrics(size).buttons(viewport_width, chrome)
-}
-
-fn window_control_inset(size: HeaderSize, chrome: WindowChromeState) -> f32 {
-    window_control_metrics(size).right_inset(chrome)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,21 +76,14 @@ pub(crate) struct HeaderComponent;
 
 impl HeaderComponent {
     pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
-        let f = ctx.frame();
-        let s = ctx.state();
+        let (f, s) = (ctx.frame(), ctx.state());
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        f.snapshot.is_some().hash(&mut h);
-        s.generations.header_gen.hash(&mut h);
-        s.generations.theme_gen.hash(&mut h);
-        s.generations.glass_gen.hash(&mut h);
-        f.viewport[0].to_bits().hash(&mut h);
-        f.scale.to_bits().hash(&mut h);
-        f.dark.hash(&mut h);
-        f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode).hash(&mut h);
-        f.zen_effect.hash(&mut h);
-        f.chrome.hash(&mut h);
-        f.window_control_states.hash(&mut h);
-        f.colors_fp.hash(&mut h);
+        (
+            f.snapshot.is_some(), s.generations.header_gen, s.generations.theme_gen, s.generations.glass_gen,
+            f.viewport[0].to_bits(), f.scale.to_bits(), f.dark,
+            f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode),
+            f.zen_effect, f.chrome, f.window_control_states, f.colors_fp,
+        ).hash(&mut h);
         h.finish()
     }
 
@@ -104,75 +98,49 @@ impl HeaderComponent {
         let colors = &f.tokens.color;
         let header_size = HeaderSize::Small;
         let header_strip = Rect::new(0.0, 0.0, f.viewport[0], header_size.height());
-        if !header_strip.is_empty() {
-            out.hits.push(header_strip, true, None, HitTarget::HeaderDragRegion);
-        }
+        if !header_strip.is_empty() { out.hits.push(header_strip, true, None, HitTarget::HeaderDragRegion); }
         let inset = theme.header_fallback_inset;
-        let fallback_rect = Rect::new(
-            inset,
-            inset,
-            (f.viewport[0] - inset * 2.0).max(64.0),
-            theme.header_fallback_height,
-        );
+        let fallback_rect = Rect::new(inset, inset, (f.viewport[0] - inset * 2.0).max(64.0), theme.header_fallback_height);
         let radii = Radii::uniform(theme.radius.surface);
         out.list.push(DrawCmd::GlassPanel {
-            rect: fallback_rect,
-            radii,
-            tint: colors.surface_subtle.0,
-            border_color: colors.border.0,
-            border_width: theme.border.standard,
-            mode: GlassMode::StillContentBlur,
-            transform: TransformId::ROOT,
-            clip: None,
-            effect: EffectId::ROOT,
+            rect: fallback_rect, radii, tint: colors.surface_subtle.0, border_color: colors.border.0,
+            border_width: theme.border.standard, mode: GlassMode::StillContentBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
         });
         out.still_backdrops.push(StillBackdropRect { rect: fallback_rect, radii });
         out.content_damage_base.push(fallback_rect);
+        let wc_colors = WindowControlColors { fill: colors.surface_subtle.0, border: colors.border.0, icon: colors.text.0 };
         let wc_bounds = WindowControls::emit_into(
-            window_control_metrics(header_size),
-            f.viewport[0],
-            f.chrome,
-            f.window_control_states,
-            WindowControlColors {
-                fill: colors.surface_subtle.0,
-                border: colors.border.0,
-                icon: colors.text.0,
-            },
-            theme.icons,
-            EffectId::ROOT,
-            true,
-            out,
-            |button| HitTarget::WindowControl { button },
+            window_control_metrics(header_size), f.viewport[0], f.chrome, f.window_control_states,
+            wc_colors, theme.icons, EffectId::ROOT, true, out, |button| HitTarget::WindowControl { button },
         );
         out.base_rect = union_non_empty(fallback_rect, wc_bounds);
         declare_a11y(ctx, out);
     }
 
     pub(crate) fn handle_pointer(
-        &mut self,
-        ctx: &mut CapyEventCtx<'_>,
-        hit: Option<&HitTarget>,
-        hit_rect: Rect,
-        event: &PointerEvent,
-        interaction: Interaction,
+        &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<&HitTarget>, hit_rect: Rect,
+        event: &PointerEvent, interaction: Interaction,
     ) -> EventResponse<AppMsg> {
-        let is_drag_region = matches!(hit, Some(HitTarget::HeaderDragRegion));
-        let control = match hit {
-            Some(HitTarget::WindowControl { button }) => Some(*button),
-            _ => None,
-        };
-        match event.phase {
-            PointerPhase::Down => match hit {
-                Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
-                    EventResponse::consumed().with_capture()
-                }
+        let hovered = interaction.contains(Interaction::HOVER);
+        match hit {
+            Some(HitTarget::DrawingTab { id }) => {
+                return click_button_pointer(event.phase, hovered, || AppMsg::SelectDrawingTab(id.clone()));
+            }
+            Some(HitTarget::WorkspaceSwitch { id }) => {
+                return click_button_pointer(event.phase, hovered, || AppMsg::Ui(UiAction::WorkspaceManager {
+                    command: WorkspaceCommand::Switch { id: id.clone() },
+                }));
+            }
+            _ => {}
+        }
+        if event.phase == PointerPhase::Down {
+            match hit {
                 Some(HitTarget::ZenButton) => {
-                    EventResponse::action(AppMsg::Ui(UiAction::Invoke { command: CommandId::ZenMode }))
+                    return EventResponse::action(AppMsg::Ui(UiAction::Invoke { command: CommandId::ZenMode }));
                 }
                 Some(HitTarget::HeaderMenuButton { menu }) => {
-                    let mut r = EventResponse::consumed();
-                    r.messages.push(AppMsg::OpenMenu(*menu, hit_rect));
-                    r
+                    return EventResponse::consumed().with_msg(AppMsg::OpenMenu(*menu, hit_rect));
                 }
                 Some(HitTarget::HeaderItem { id, item }) => {
                     let action = match item {
@@ -180,177 +148,93 @@ impl HeaderComponent {
                         HeaderItem::Settings => UiAction::Invoke { command: CommandId::Settings },
                         _ => UiAction::ActivateHeaderItem { id: *id },
                     };
-                    EventResponse::action(AppMsg::Ui(action))
+                    return EventResponse::action(AppMsg::Ui(action));
                 }
-                _ => ctx
-                    .state_mut()
-                    .window_chrome
-                    .handle_pointer(is_drag_region, control, event, interaction, AppMsg::Window)
-                    .unwrap_or_else(EventResponse::ignored),
-            },
-            PointerPhase::Move => match hit {
-                Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
-                    EventResponse::consumed()
-                }
-                _ => ctx
-                    .state_mut()
-                    .window_chrome
-                    .handle_pointer(false, control, event, interaction, AppMsg::Window)
-                    .unwrap_or_else(|| EventResponse::ignored().with_release()),
-            },
-            PointerPhase::Up => {
-                let over = interaction.contains(Interaction::HOVER);
-                match hit {
-                    Some(HitTarget::DrawingTab { id }) => {
-                        let mut r = EventResponse::consumed().with_release();
-                        if over {
-                            r.messages.push(AppMsg::SelectDrawingTab(id.clone()));
-                        }
-                        r
-                    }
-                    Some(HitTarget::WorkspaceSwitch { id }) => {
-                        let mut r = EventResponse::consumed().with_release();
-                        if over {
-                            r.messages.push(AppMsg::Ui(UiAction::WorkspaceManager {
-                                command: WorkspaceCommand::Switch { id: id.clone() },
-                            }));
-                        }
-                        r
-                    }
-                    _ => ctx
-                        .state_mut()
-                        .window_chrome
-                        .handle_pointer(false, control, event, interaction, AppMsg::Window)
-                        .unwrap_or_else(|| EventResponse::ignored().with_release()),
-                }
+                _ => {}
             }
-            PointerPhase::Cancel | PointerPhase::Leave => match hit {
-                Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
-                    EventResponse::consumed().with_release()
-                }
-                _ => ctx
-                    .state_mut()
-                    .window_chrome
-                    .handle_pointer(false, control, event, interaction, AppMsg::Window)
-                    .unwrap_or_else(|| EventResponse::ignored().with_release()),
-            },
         }
+        let is_drag = event.phase == PointerPhase::Down && matches!(hit, Some(HitTarget::HeaderDragRegion));
+        let control = match hit { Some(HitTarget::WindowControl { button }) => Some(*button), _ => None };
+        ctx.state_mut().window_chrome.handle_pointer(is_drag, control, event, interaction, AppMsg::Window).unwrap_or_else(|| {
+            if event.phase == PointerPhase::Down { EventResponse::ignored() } else { EventResponse::ignored().with_release() }
+        })
     }
 }
 
 fn active_document_title(snapshot: &UiSnapshot) -> String {
-    let Some(tab) = snapshot.document.tabs.iter().find(|t| t.active) else {
-        return "Untitled".to_owned();
-    };
-    if tab.width > 0 && tab.height > 0 {
-        format!("{} · {} × {}", tab.title, tab.width, tab.height)
-    } else {
-        tab.title.clone()
-    }
+    let Some(tab) = snapshot.document.tabs.iter().find(|t| t.active) else { return "Untitled".to_owned(); };
+    if tab.width > 0 && tab.height > 0 { format!("{} · {} × {}", tab.title, tab.width, tab.height) } else { tab.title.clone() }
 }
 
-fn workspaces_switcher_width(snapshot: &UiSnapshot, theme: &CapyTokens) -> f32 {
-    let switcher = &snapshot.layout.workspace_switcher;
-    if switcher.is_empty() {
-        return theme.header_workspaces_width;
-    }
-    let mut width = theme.header_menu_bar_pad * 2.0;
-    for (idx, choice) in switcher.iter().enumerate() {
-        if idx > 0 {
-            width += theme.spacing.sm;
-        }
-        width += (choice.name.chars().count() as f32 * theme.header_menu_char_width + 18.0)
-            .clamp(48.0, 130.0);
-    }
-    width.max(theme.header_workspaces_width)
+fn workspace_item_width(name: &str, theme: &CapyTokens) -> f32 {
+    (name.chars().count() as f32 * theme.header_menu_char_width + 18.0).clamp(48.0, 130.0)
 }
 
-fn menu_labels_width(snapshot: &UiSnapshot, theme: &CapyTokens) -> f32 {
-    let loc = &snapshot.settings.localization;
-    let mut width = theme.header_menu_bar_pad * 2.0;
-    for (idx, menu) in ApplicationMenu::ALL.iter().enumerate() {
-        if idx > 0 {
-            width += theme.header_menu_bar_gap;
-        }
-        let label = menu.localized_label(loc);
-        width += (label.chars().count() as f32 * theme.header_menu_char_width + theme.header_menu_item_pad)
-            .max(theme.header_menu_item_min_width);
-    }
-    width.max(theme.header_menu_bar_min_width)
+fn menu_item_width(label: &str, theme: &CapyTokens) -> f32 {
+    (label.chars().count() as f32 * theme.header_menu_char_width + theme.header_menu_item_pad).max(theme.header_menu_item_min_width)
 }
 
 pub fn resolve_header_geometry(snapshot: &UiSnapshot, viewport_width: f32) -> HeaderGeometry {
     resolve_header_geometry_with_theme(snapshot, viewport_width, &CAPY_TOKENS)
 }
 
-pub fn resolve_header_geometry_with_theme(
-    snapshot: &UiSnapshot,
-    viewport_width: f32,
-    theme: &CapyTokens,
-) -> HeaderGeometry {
-    let chrome = WindowChromeState::from_flags(
-        false,
-        snapshot.layout.fullscreen,
-        TiledEdges::default(),
-        WindowCapabilities::default(),
-    );
+pub fn resolve_header_geometry_with_theme(snapshot: &UiSnapshot, viewport_width: f32, theme: &CapyTokens) -> HeaderGeometry {
+    let chrome = WindowChromeState::from_flags(false, snapshot.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default());
     resolve_header_geometry_with_chrome(snapshot, viewport_width, chrome, theme)
 }
 
 pub fn resolve_header_geometry_with_chrome(
-    snapshot: &UiSnapshot,
-    viewport_width: f32,
-    chrome: WindowChromeState,
-    theme: &CapyTokens,
+    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, theme: &CapyTokens,
 ) -> HeaderGeometry {
     let layout = &snapshot.layout.workspace.layout;
     let projected = layout.header.projected_for(snapshot.settings.platform);
     let size = projected.size;
     let active_title = active_document_title(snapshot);
-    let menus_w = menu_labels_width(snapshot, theme);
-    let workspaces_w = workspaces_switcher_width(snapshot, theme);
-
-    let metrics: Vec<HeaderMetric> = projected
-        .entries()
-        .map(|entry| {
-            let width = match entry.item {
-                HeaderItem::MenuLabels => menus_w,
-                HeaderItem::Workspaces => workspaces_w,
-                HeaderItem::DocumentTitle => (active_title.chars().count() as f32 * theme.header_title_char_width
-                    + theme.header_title_pad)
-                    .clamp(theme.header_title_min_width, theme.header_title_max_width),
-                HeaderItem::Clock => theme.header_clock_width,
-                HeaderItem::Battery => theme.header_battery_width,
-                _ => size.tile(),
-            };
-            HeaderMetric { id: entry.id, width }
-        })
-        .collect();
-
-    let right_inset = layout.titlebar_insets[1].max(window_control_inset(size, chrome));
-    projected.resolve_documents(
-        viewport_width,
-        [layout.titlebar_insets[0], right_inset],
-        &metrics,
-        snapshot.customization.header_editing,
-        snapshot.document.tabs.len().max(1),
-    )
+    let loc = &snapshot.settings.localization;
+    let menus_w = strip_natural_width(
+        theme.header_menu_bar_pad, theme.header_menu_bar_gap, theme.header_menu_bar_min_width,
+        ApplicationMenu::ALL.iter().map(|m| menu_item_width(m.localized_label(loc).as_ref(), theme)),
+    );
+    let switcher = &snapshot.layout.workspace_switcher;
+    let workspaces_w = if switcher.is_empty() {
+        theme.header_workspaces_width
+    } else {
+        strip_natural_width(
+            theme.header_menu_bar_pad, theme.spacing.sm, theme.header_workspaces_width,
+            switcher.iter().map(|c| workspace_item_width(&c.name, theme)),
+        )
+    };
+    let metrics: Vec<HeaderMetric> = projected.entries().map(|entry| {
+        let width = match entry.item {
+            HeaderItem::MenuLabels => menus_w,
+            HeaderItem::Workspaces => workspaces_w,
+            HeaderItem::DocumentTitle => (active_title.chars().count() as f32 * theme.header_title_char_width + theme.header_title_pad)
+                .clamp(theme.header_title_min_width, theme.header_title_max_width),
+            HeaderItem::Clock => theme.header_clock_width,
+            HeaderItem::Battery => theme.header_battery_width,
+            _ => size.tile(),
+        };
+        HeaderMetric { id: entry.id, width }
+    }).collect();
+    let right_inset = layout.titlebar_insets[1].max(window_control_metrics(size).right_inset(chrome));
+    projected.resolve_documents(viewport_width, [layout.titlebar_insets[0], right_inset], &metrics, snapshot.customization.header_editing, snapshot.document.tabs.len().max(1))
 }
 
-fn paint_header_into(
-    ctx: &CapyCtx<'_>,
-    snapshot: &UiSnapshot,
-    geometry: &HeaderGeometry,
-    builder: &mut SubtreeBuilder,
-) -> Rect {
+#[allow(clippy::too_many_arguments)]
+fn paint_header_glass(
+    rect: Rect, radius: f32, tint: [f32; 4], border: [f32; 4], border_w: f32,
+    surface_id: GlassSurfaceId, force_moving: bool, theme: &CapyTokens,
+    glass: &GlassOwnership, effect: EffectId, out: &mut SubtreeBuilder,
+) {
+    let mode = if force_moving { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
+    let bd = !force_moving && glass.include_in_embedded_backdrops(surface_id);
+    out.push_glass_surface(rect, Radii::uniform(radius), ShapeKind::Squircle, tint, border, border_w, false, mode, bd, theme, TransformId::ROOT, effect);
+}
+
+fn paint_header_into(ctx: &CapyCtx<'_>, snapshot: &UiSnapshot, geometry: &HeaderGeometry, out: &mut SubtreeBuilder) -> Rect {
     let f = ctx.frame();
-    let viewport_width = f.viewport[0];
-    let chrome = f.chrome;
-    let window_control_states = f.window_control_states;
-    let colors = &f.tokens.color;
-    let theme = &f.tokens;
-    let glass = &ctx.state().glass;
-    let zen_effect = f.zen_effect;
+    let (viewport_width, chrome, window_control_states, zen_effect) = (f.viewport[0], f.chrome, f.window_control_states, f.zen_effect);
+    let (theme, colors, glass) = (&f.tokens, &f.tokens.color, &ctx.state().glass);
     let layout = &snapshot.layout.workspace.layout;
     let projected = layout.header.projected_for(snapshot.settings.platform);
     let size = geometry.size;
@@ -360,240 +244,86 @@ fn paint_header_into(
     let mut union_bounds = Rect::ZERO;
 
     if !zen_mode {
-        let header_strip = Rect::new(0.0, 0.0, viewport_width, size.height());
-        if !header_strip.is_empty() {
-            builder.hits.push(header_strip, true, None, HitTarget::HeaderDragRegion);
-        }
+        let strip = Rect::new(0.0, 0.0, viewport_width, size.height());
+        if !strip.is_empty() { out.hits.push(strip, true, None, HitTarget::HeaderDragRegion); }
         for region in &geometry.native_drag_regions {
             let r = bounds_to_rect(*region);
-            if !r.is_empty() {
-                builder.hits.push(r, true, None, HitTarget::HeaderDragRegion);
-            }
+            if !r.is_empty() { out.hits.push(r, true, None, HitTarget::HeaderDragRegion); }
         }
     }
 
     for (bar_idx, bar) in geometry.bars.iter().enumerate() {
         let rect = bounds_to_rect(bar.bounds);
-        if rect.is_empty() {
-            continue;
-        }
+        if rect.is_empty() { continue; }
         union_bounds = union_bounds.union(rect);
-        builder.content_damage_base.push(rect);
-        let surface_id = GlassSurfaceId::HeaderBar(bar_idx as u32);
-        let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-        let bd = !zen_mode && glass.include_in_embedded_backdrops(surface_id);
-        builder.push_glass_surface(
-            rect,
-            Radii::uniform(pill_radius),
-            ShapeKind::Squircle,
-            colors.surface_subtle.0,
-            colors.border.0,
-            theme.border.standard,
-            false,
-            mode,
-            bd,
-            theme,
-            TransformId::ROOT,
-            zen_effect,
-        );
+        out.content_damage_base.push(rect);
+        paint_header_glass(rect, pill_radius, colors.surface_subtle.0, colors.border.0, theme.border.standard, GlassSurfaceId::HeaderBar(bar_idx as u32), zen_mode, theme, glass, zen_effect, out);
     }
 
     let active_title = active_document_title(snapshot);
     for placed in &geometry.items {
         let Ok(entry) = projected.entry(placed.id) else { continue };
         let rect = bounds_to_rect(placed.bounds);
-        if rect.is_empty() {
-            continue;
-        }
+        if rect.is_empty() { continue; }
         let is_capy = entry.item == HeaderItem::Capy;
         let effect = if is_capy { EffectId::ROOT } else { zen_effect };
         let in_bar = geometry.bars.iter().any(|b| b.items.contains(&entry.id));
 
         if is_capy {
             union_bounds = union_bounds.union(rect);
-            builder.content_damage_base.push(rect);
-            paint_zen_button(rect, size, zen_mode, theme, glass, builder);
+            out.content_damage_base.push(rect);
+            paint_zen_button(rect, size, zen_mode, theme, glass, out);
             continue;
         }
-
         if !in_bar && !matches!(entry.item, HeaderItem::Space) {
             union_bounds = union_bounds.union(rect);
-            builder.content_damage_base.push(rect);
-            let surface_id = GlassSurfaceId::HeaderBar(100 + entry.id);
-            let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-            let bd = !zen_mode && glass.include_in_embedded_backdrops(surface_id);
+            out.content_damage_base.push(rect);
             let tint = match entry.item {
                 HeaderItem::DocumentTitle => theme.capy_color.document_tab_glass.0,
                 HeaderItem::Workspaces => theme.capy_color.switcher_glass.0,
                 _ => colors.surface_subtle.0,
             };
-            builder.push_glass_surface(
-                rect,
-                Radii::uniform(pill_radius),
-                ShapeKind::Squircle,
-                tint,
-                colors.border.0,
-                theme.border.standard,
-                false,
-                mode,
-                bd,
-                theme,
-                TransformId::ROOT,
-                effect,
-            );
+            paint_header_glass(rect, pill_radius, tint, colors.border.0, theme.border.standard, GlassSurfaceId::HeaderBar(100 + entry.id), zen_mode, theme, glass, effect, out);
         }
 
-        let center_text_rect = |pad_x: f32| {
-            Rect::new(
-                rect.x + pad_x,
-                rect.y + (rect.height - theme.typography.label.line_height) * 0.5,
-                (rect.width - pad_x * 2.0).max(8.0),
-                theme.typography.label.line_height,
-            )
-        };
         match entry.item {
             HeaderItem::DocumentTitle => {
-                builder.push_text(
-                    active_title.as_str(),
-                    center_text_rect(12.0),
-                    theme.typography.header.size,
-                    colors.text.0,
-                    theme.typography.label.weight,
-                    TextAlign::Center,
-                    TransformId::ROOT,
-                    None,
-                    effect,
-                );
-                if !zen_mode && !snapshot.document.tabs.is_empty() {
-                    let count = snapshot.document.tabs.len() as f32;
-                    let tab_w = (rect.width / count).max(1.0);
-                    for (idx, tab) in snapshot.document.tabs.iter().enumerate() {
-                        let tx = rect.x + idx as f32 * tab_w;
-                        let w = if idx + 1 == snapshot.document.tabs.len() {
-                            (rect.max_x() - tx).max(1.0)
-                        } else {
-                            tab_w
-                        };
-                        builder.hits.push(
-                            Rect::new(tx, rect.y, w, rect.height),
-                            true,
-                            None,
-                            HitTarget::DrawingTab { id: tab.id.clone() },
-                        );
-                    }
-                }
+                let tabs = &snapshot.document.tabs;
+                emit_document_tab_bar(rect, active_title.as_str(), tabs.len(), theme, effect, !zen_mode, out, |idx| HitTarget::DrawingTab { id: tabs[idx].id.clone() });
             }
             HeaderItem::MenuLabels => {
-                if geometry.compact.contains(&entry.id) || rect.width < theme.header_compact_menu_threshold {
-                    let icon_sz = (size.icon() as f32).min(rect.width - theme.spacing.lg).max(theme.icon.chevron);
-                    builder.push_icon(
-                        Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
-                        "menu",
-                        colors.text.0,
-                        TransformId::ROOT,
-                        None,
-                        effect,
-                    );
-                    if !zen_mode {
-                        builder.hits.push(rect, true, None, HitTarget::HeaderMenuButton { menu: ApplicationMenu::Primary });
-                    }
-                } else {
-                    let loc = &snapshot.settings.localization;
-                    let labels = ApplicationMenu::ALL.map(|m| m.localized_label(loc));
-                    let raw_widths = labels.each_ref().map(|l| {
-                        (l.chars().count() as f32 * theme.header_menu_char_width + theme.header_menu_item_pad)
-                            .max(theme.header_menu_item_min_width)
-                    });
-                    let (pad, gap) = (theme.header_menu_bar_pad, theme.header_menu_bar_gap);
-                    let avail = (rect.width - pad * 2.0 - gap * labels.len().saturating_sub(1) as f32).max(24.0);
-                    let scale = (avail / raw_widths.iter().sum::<f32>().max(1.0)).min(1.0);
-                    let mut mx = rect.x + pad;
-                    for ((menu, label), raw_w) in ApplicationMenu::ALL.iter().zip(labels.iter()).zip(raw_widths.iter()) {
-                        let w = (raw_w * scale).max(16.0);
-                        builder.push_text(
-                            label.as_ref(),
-                            Rect::new(mx, rect.y + (rect.height - theme.typography.label.line_height) * 0.5, w, theme.typography.label.line_height),
-                            theme.typography.label.size,
-                            colors.text.0,
-                            theme.typography.label.weight,
-                            TextAlign::Center,
-                            TransformId::ROOT,
-                            None,
-                            effect,
-                        );
-                        if !zen_mode {
-                            builder.hits.push(Rect::new(mx, rect.y, w, rect.height), true, None, HitTarget::HeaderMenuButton { menu: *menu });
-                        }
-                        mx += w + gap;
-                    }
-                }
+                let compact = geometry.compact.contains(&entry.id) || rect.width < theme.header_compact_menu_threshold;
+                let loc = &snapshot.settings.localization;
+                let labels = ApplicationMenu::ALL.map(|m| m.localized_label(loc));
+                let raw_widths = labels.each_ref().map(|l| menu_item_width(l.as_ref(), theme));
+                emit_menu_bar(
+                    rect, compact, size.icon() as f32, theme.header_menu_bar_pad, theme.header_menu_bar_gap,
+                    &labels, &raw_widths, theme, effect, !zen_mode, out,
+                    || HitTarget::HeaderMenuButton { menu: ApplicationMenu::Primary },
+                    |idx| HitTarget::HeaderMenuButton { menu: ApplicationMenu::ALL[idx] },
+                );
             }
             HeaderItem::Workspaces => {
                 let switcher = &snapshot.layout.workspace_switcher;
                 if switcher.is_empty() {
-                    let ws_label = if layout.panel_group(layer_ui::Panel::Histogram).is_some() {
-                        "Photo"
-                    } else if layout.panel_group(layer_ui::Panel::Navigator).is_some() {
-                        "Paint"
-                    } else {
-                        "Sketch"
-                    };
-                    builder.push_text(ws_label, center_text_rect(12.0), theme.typography.label.size, colors.text.0, theme.typography.body.weight, TextAlign::Center, TransformId::ROOT, None, effect);
+                    let ws_label = if layout.panel_group(layer_ui::Panel::Histogram).is_some() { "Photo" }
+                        else if layout.panel_group(layer_ui::Panel::Navigator).is_some() { "Paint" }
+                        else { "Sketch" };
+                    emit_centered_text(rect, 12.0, ws_label, theme.typography.label.size, theme.typography.label.line_height, theme.typography.body.weight, colors.text, effect, out);
                 } else {
-                    let active_id = snapshot.layout.workspace_id.as_deref();
-                    let pad = theme.spacing.sm;
-                    let gap = theme.spacing.sm;
-                    let raw_widths: Vec<f32> = switcher
-                        .iter()
-                        .map(|c| (c.name.chars().count() as f32 * theme.header_menu_char_width + 18.0).clamp(48.0, 130.0))
-                        .collect();
-                    let avail = (rect.width - pad * 2.0 - gap * switcher.len().saturating_sub(1) as f32).max(24.0);
-                    let scale = (avail / raw_widths.iter().sum::<f32>().max(1.0)).min(1.0);
-                    let pill_h = (rect.height - 6.0).max(16.0);
-                    let pill_y = rect.y + (rect.height - pill_h) * 0.5;
-                    let mut sx = rect.x + pad;
-                    for (choice, raw_w) in switcher.iter().zip(raw_widths.iter()) {
-                        let w = (raw_w * scale).max(16.0);
-                        let item_rect = Rect::new(sx, pill_y, w, pill_h);
-                        let active = active_id == Some(choice.id.as_str());
-                        if active {
-                            builder.push_quad(
-                                item_rect,
-                                Radii::uniform(pill_h * 0.5),
-                                ShapeKind::Squircle,
-                                colors.accent.with_alpha(0.22).to_array(),
-                                colors.border.0,
-                                0.0,
-                                TransformId::ROOT,
-                                None,
-                                effect,
-                            );
-                        }
-                        builder.push_text(
-                            choice.name.as_str(),
-                            Rect::new(sx + 4.0, rect.y + (rect.height - theme.typography.label.line_height) * 0.5, (w - 8.0).max(8.0), theme.typography.label.line_height),
-                            theme.typography.label.size,
-                            colors.text.0,
-                            theme.typography.label.weight,
-                            TextAlign::Center,
-                            TransformId::ROOT,
-                            None,
-                            effect,
-                        );
-                        if !zen_mode {
-                            builder.hits.push(
-                                item_rect,
-                                true,
-                                None,
-                                HitTarget::WorkspaceSwitch { id: choice.id.clone() },
-                            );
-                        }
-                        sx += w + gap;
-                    }
+                    let active_idx = snapshot.layout.workspace_id.as_deref()
+                        .and_then(|id| switcher.iter().position(|c| c.id == id));
+                    emit_pill_strip(
+                        rect, theme.spacing.sm, theme.spacing.sm, switcher.len(), active_idx,
+                        |idx| workspace_item_width(&switcher[idx].name, theme),
+                        |idx| switcher[idx].name.as_str(),
+                        theme, effect, !zen_mode, out,
+                        |idx| HitTarget::WorkspaceSwitch { id: switcher[idx].id.clone() },
+                    );
                 }
             }
-            HeaderItem::Clock => builder.push_text("12:00", center_text_rect(theme.spacing.md), theme.typography.body.size, colors.secondary_text.0, theme.typography.body.weight, TextAlign::Center, TransformId::ROOT, None, effect),
-            HeaderItem::Battery => builder.push_text("100%", center_text_rect(theme.spacing.sm), theme.typography.caption.size, colors.secondary_text.0, theme.typography.body.weight, TextAlign::Center, TransformId::ROOT, None, effect),
+            HeaderItem::Clock => emit_centered_text(rect, theme.spacing.md, "12:00", theme.typography.body.size, theme.typography.label.line_height, theme.typography.body.weight, colors.secondary_text, effect, out),
+            HeaderItem::Battery => emit_centered_text(rect, theme.spacing.sm, "100%", theme.typography.caption.size, theme.typography.label.line_height, theme.typography.body.weight, colors.secondary_text, effect, out),
             HeaderItem::Menu | HeaderItem::Settings | HeaderItem::Fullscreen | HeaderItem::Tool { .. } => {
                 let icon_name = match entry.item {
                     HeaderItem::Menu => "menu",
@@ -602,15 +332,7 @@ fn paint_header_into(
                     HeaderItem::Tool { control } => control.icon(),
                     _ => "menu",
                 };
-                let icon_sz = (size.icon() as f32).min(rect.width - theme.spacing.lg).max(theme.icon.chevron);
-                builder.push_icon(
-                    Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
-                    icon_name,
-                    colors.text.0,
-                    TransformId::ROOT,
-                    None,
-                    effect,
-                );
+                emit_centered_icon(rect, icon_name, size.icon() as f32, theme.spacing.lg, theme.icon.chevron, colors.text, effect, out);
             }
             HeaderItem::Space | HeaderItem::Capy => {}
         }
@@ -625,7 +347,7 @@ fn paint_header_into(
             } else {
                 HitTarget::HeaderItem { id: entry.id, item: entry.item }
             };
-            builder.hits.push(rect, true, None, target);
+            out.hits.push(rect, true, None, target);
         }
     }
 
@@ -633,64 +355,24 @@ fn paint_header_into(
         let zen_rect = bounds_to_rect(geometry.zen_button);
         if !zen_rect.is_empty() {
             union_bounds = union_bounds.union(zen_rect);
-            builder.content_damage_base.push(zen_rect);
-            paint_zen_button(zen_rect, size, zen_mode, theme, glass, builder);
+            out.content_damage_base.push(zen_rect);
+            paint_zen_button(zen_rect, size, zen_mode, theme, glass, out);
         }
     }
 
+    let wc_colors = WindowControlColors { fill: colors.surface_subtle.0, border: colors.border.0, icon: colors.text.0 };
     let wc_bounds = WindowControls::emit_into(
-        window_control_metrics(size),
-        viewport_width,
-        chrome,
-        window_control_states,
-        WindowControlColors {
-            fill: colors.surface_subtle.0,
-            border: colors.border.0,
-            icon: colors.text.0,
-        },
-        theme.icons,
-        zen_effect,
-        !zen_mode,
-        builder,
-        |button| HitTarget::WindowControl { button },
+        window_control_metrics(size), viewport_width, chrome, window_control_states,
+        wc_colors, theme.icons, zen_effect, !zen_mode, out, |button| HitTarget::WindowControl { button },
     );
     union_non_empty(union_bounds, wc_bounds)
 }
 
-fn paint_zen_button(
-    rect: Rect,
-    size: HeaderSize,
-    zen_mode: bool,
-    theme: &CapyTokens,
-    glass: &GlassOwnership,
-    builder: &mut SubtreeBuilder,
-) {
-    let surface_id = GlassSurfaceId::HeaderBar(u32::MAX);
+fn paint_zen_button(rect: Rect, size: HeaderSize, zen_mode: bool, theme: &CapyTokens, glass: &GlassOwnership, out: &mut SubtreeBuilder) {
     let outline = *SurfaceVariant::ZenButton.resolve(theme).resolve(selected_if(zen_mode));
-    builder.push_glass_surface(
-        rect,
-        Radii::uniform(rect.width.min(rect.height) * 0.5),
-        ShapeKind::Squircle,
-        outline.fill.0,
-        outline.border.0,
-        outline.width,
-        false,
-        glass.mode_for(surface_id),
-        glass.include_in_embedded_backdrops(surface_id),
-        theme,
-        TransformId::ROOT,
-        EffectId::ROOT,
-    );
-    let icon_sz = (size.icon() as f32).min(rect.width - theme.spacing.md).max(theme.icon.sm);
-    builder.push_icon(
-        Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + (rect.height - icon_sz) * 0.5, icon_sz, icon_sz),
-        ZenIcon::LookingUp.icon(),
-        InkVariant::ZenIcon.resolve(theme).resolve(selected_if(zen_mode)).color.0,
-        TransformId::ROOT,
-        None,
-        EffectId::ROOT,
-    );
-    builder.hits.push(rect, true, None, HitTarget::ZenButton);
+    paint_header_glass(rect, rect.width.min(rect.height) * 0.5, outline.fill.0, outline.border.0, outline.width, GlassSurfaceId::HeaderBar(u32::MAX), false, theme, glass, EffectId::ROOT, out);
+    emit_centered_icon(rect, ZenIcon::LookingUp.icon(), size.icon() as f32, theme.spacing.md, theme.icon.sm, InkVariant::ZenIcon.resolve(theme).resolve(selected_if(zen_mode)).color, EffectId::ROOT, out);
+    out.hits.push(rect, true, None, HitTarget::ZenButton);
 }
 
 pub(crate) fn emit_drawing_tabs(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
@@ -718,66 +400,56 @@ pub(crate) fn emit_drawing_tabs(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<Compon
 }
 
 fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
-    if !out.declares_a11y() {
-        return;
-    }
+    if !out.declares_a11y() { return; }
     let (f, state) = (ctx.frame(), ctx.state());
-    let snap = f.snapshot;
-    let loc = state.localizer();
+    let (snap, loc) = (f.snapshot, state.localizer());
     let hit_rect = |pred: &dyn Fn(&HitTarget) -> bool| out.hits.iter().find_map(|(r, t)| pred(t).then_some(*r));
     let mut nodes: Vec<(NodeId, Node)> = Vec::new();
     let mut header_children: Vec<NodeId> = Vec::new();
-    let push = |nodes: &mut Vec<(NodeId, Node)>, id: NodeId, node: Node| {
-        let fresh = !nodes.iter().any(|(n, _)| *n == id);
-        if fresh { nodes.push((id, node)); }
-        fresh
+    let push = |nodes: &mut Vec<(NodeId, Node)>, children: &mut Vec<NodeId>, id: NodeId, node: Node| {
+        if !nodes.iter().any(|(n, _)| *n == id) {
+            nodes.push((id, node));
+            children.push(id);
+        }
     };
 
     if let Some(zen_rect) = hit_rect(&|t| matches!(t, HitTarget::ZenButton)) {
         let mut zen = labeled_button("zen-capy", "Zen Mode", zen_rect);
         zen.set_toggled(toggled(snap.is_some_and(|s| s.layout.workspace.zen_mode)));
-        if push(&mut nodes, ZEN_NODE_ID, zen) { header_children.push(ZEN_NODE_ID); }
+        push(&mut nodes, &mut header_children, ZEN_NODE_ID, zen);
     }
 
     for (rect, target) in out.hits.iter() {
-        if let HitTarget::HeaderMenuButton { menu } = target {
-            let (idx, author_id) = menu_info(*menu);
-            let id = NodeId(HEADER_MENU_BASE + idx);
-            let mut btn = labeled_button(author_id, menu.localized_label(&loc).as_ref(), *rect);
+        if let HitTarget::HeaderMenuButton { menu } = target
+            && let Some((idx, (_, author_id))) = MENU_INFO.iter().enumerate().find(|(_, (m, _))| *m == *menu)
+        {
+            let mut btn = labeled_button(*author_id, menu.localized_label(&loc).as_ref(), *rect);
             btn.set_has_popup(HasPopup::Menu);
-            if push(&mut nodes, id, btn) { header_children.push(id); }
+            push(&mut nodes, &mut header_children, NodeId(HEADER_MENU_BASE + idx as u64), btn);
         }
     }
 
     if let Some(snap) = snap {
         let has_tab = |t: &HitTarget| matches!(t, HitTarget::DrawingTab { id } if snap.document.tabs.iter().take(96).any(|tab| tab.id == *id));
-        if out.hits.iter().any(|(_, t)| has_tab(t)) {
-            header_children.push(DRAWING_TABS_NODE_ID);
-        }
+        if out.hits.iter().any(|(_, t)| has_tab(t)) { header_children.push(DRAWING_TABS_NODE_ID); }
         let active_ws = snap.layout.workspace_id.as_deref();
         for (idx, choice) in snap.layout.workspace_switcher.iter().take(100).enumerate() {
             let Some(rect) = hit_rect(&|t| matches!(t, HitTarget::WorkspaceSwitch { id } if *id == choice.id)) else { continue };
-            let wid = NodeId(WORKSPACE_SWITCH_BASE + idx as u64);
             let mut btn = Node::new(Role::Button);
             btn.set_author_id(format!("workspace-switch-{}", choice.id));
             btn.set_label(choice.name.as_str());
             btn.set_bounds(ak_rect(rect));
             btn.set_toggled(toggled(active_ws == Some(choice.id.as_str())));
             set_click_enabled(&mut btn, snap.layout.workspace_ready);
-            if push(&mut nodes, wid, btn) { header_children.push(wid); }
+            push(&mut nodes, &mut header_children, NodeId(WORKSPACE_SWITCH_BASE + idx as u64), btn);
         }
     }
 
     let labels = window_control_labels(&loc);
     WINDOW_CONTROL_A11Y.declare(
-        &labels,
-        f.chrome.maximized,
+        &labels, f.chrome.maximized,
         |button| hit_rect(&|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button)),
-        |id, node| {
-            if push(&mut nodes, id, node) {
-                header_children.push(id);
-            }
-        },
+        |id, node| push(&mut nodes, &mut header_children, id, node),
     );
 
     if header_children.is_empty() { return; }
@@ -791,75 +463,26 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     out.push_a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || header);
 }
 
-fn menu_info(menu: ApplicationMenu) -> (u64, &'static str) {
-    match menu {
-        ApplicationMenu::File => (0, "application-menu-file"),
-        ApplicationMenu::Edit => (1, "application-menu-edit"),
-        ApplicationMenu::Image => (2, "application-menu-image"),
-        ApplicationMenu::Layer => (3, "application-menu-layer"),
-        ApplicationMenu::Select => (4, "application-menu-select"),
-        ApplicationMenu::Filter => (5, "application-menu-filter"),
-        ApplicationMenu::View => (6, "application-menu-view"),
-        ApplicationMenu::Window => (7, "application-menu-window"),
-        ApplicationMenu::Primary => (8, "application-primary-menu"),
-    }
-}
-
-fn menu_from_index(idx: u64) -> Option<ApplicationMenu> {
-    match idx {
-        0 => Some(ApplicationMenu::File),
-        1 => Some(ApplicationMenu::Edit),
-        2 => Some(ApplicationMenu::Image),
-        3 => Some(ApplicationMenu::Layer),
-        4 => Some(ApplicationMenu::Select),
-        5 => Some(ApplicationMenu::Filter),
-        6 => Some(ApplicationMenu::View),
-        7 => Some(ApplicationMenu::Window),
-        8 => Some(ApplicationMenu::Primary),
-        _ => None,
-    }
-}
-
 pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String {
     let app_name = layer_ui::bootstrap_view(loc).app_name;
-    let Some(snap) = snap else {
-        return app_name.to_string();
-    };
-    match snap
-        .document
-        .tabs
-        .iter()
-        .find(|t| t.active)
-        .or_else(|| snap.document.tabs.first())
-    {
+    let Some(snap) = snap else { return app_name.to_string(); };
+    match snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first()) {
         Some(tab) => {
-            let mark = if snap.document.document_file.modified {
-                "• "
-            } else {
-                ""
-            };
+            let mark = if snap.document.document_file.modified { "• " } else { "" };
             format!("{mark}{} · {app_name}", tab.title)
         }
         None => app_name.to_string(),
     }
 }
 
-pub(crate) fn accessibility_action(
-    ctx: &mut CapyEventCtx<'_>,
-    req: &ActionRequest,
-) -> Option<EventResponse<AppMsg>> {
-    if req.action != Action::Click {
-        return None;
-    }
+pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<EventResponse<AppMsg>> {
+    if req.action != Action::Click { return None; }
     let state = ctx.state();
     let raw = req.target_node.0;
 
     if req.target_node == ZEN_NODE_ID {
-        return Some(action_response(UiAction::Invoke {
-            command: CommandId::ZenMode,
-        }));
+        return Some(action_response(UiAction::Invoke { command: CommandId::ZenMode }));
     }
-
     if let Some(resp) = WINDOW_CONTROL_A11Y.accessibility_action(
         req,
         |button| state.hits.find_rect(|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button)).is_some(),
@@ -867,13 +490,10 @@ pub(crate) fn accessibility_action(
     ) {
         return Some(resp);
     }
-
     if (HEADER_MENU_BASE..HEADER_MENU_BASE + 16).contains(&raw) {
         let mut r = EventResponse::default();
-        if let Some(menu) = menu_from_index(raw - HEADER_MENU_BASE)
-            && let Some(anchor) = state
-                .hits
-                .find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: m } if *m == menu))
+        if let Some(&(menu, _)) = MENU_INFO.get((raw - HEADER_MENU_BASE) as usize)
+            && let Some(anchor) = state.hits.find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: m } if *m == menu))
         {
             r.messages.push(AppMsg::OpenMenu(menu, anchor));
             r.consumed = true;
@@ -883,34 +503,20 @@ pub(crate) fn accessibility_action(
         }
         return Some(r);
     }
-
     if (DRAWING_TAB_BASE..DRAWING_TAB_BASE + 100).contains(&raw) {
         let idx = (raw - DRAWING_TAB_BASE) as usize;
         let mut r = EventResponse::consumed();
-        if let Some(id) = state
-            .snapshot
-            .as_deref()
-            .and_then(|s| s.document.tabs.get(idx))
-            .map(|tab| tab.id.clone())
-        {
+        if let Some(id) = state.snapshot.as_deref().and_then(|s| s.document.tabs.get(idx)).map(|tab| tab.id.clone()) {
             r.messages.push(AppMsg::SelectDrawingTab(id));
         }
         return Some(r);
     }
-
     if (WORKSPACE_SWITCH_BASE..WORKSPACE_SWITCH_BASE + 100).contains(&raw) {
         let idx = (raw - WORKSPACE_SWITCH_BASE) as usize;
-        let action = state
-            .snapshot
-            .as_deref()
+        let action = state.snapshot.as_deref()
             .and_then(|s| s.layout.workspace_switcher.get(idx))
-            .map(|choice| UiAction::WorkspaceManager {
-                command: WorkspaceCommand::Switch {
-                    id: choice.id.clone(),
-                },
-            });
+            .map(|choice| UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: choice.id.clone() } });
         return Some(maybe_action_response(action));
     }
-
     None
 }

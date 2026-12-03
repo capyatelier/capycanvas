@@ -2,7 +2,7 @@ mod flex;
 mod scroll;
 
 pub use ctk_scene::Size;
-pub use flex::{Flex, Grid, Main, Span, place};
+pub use flex::{Flex, Grid, Main, Span, fit_strip, place, strip_natural_width};
 pub use scroll::{MAX_POOLED_VISIBLE_ROWS, ScrollExtent, VirtualList, visible_rows};
 
 #[cfg(test)]

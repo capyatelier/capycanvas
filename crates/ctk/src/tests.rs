@@ -2087,3 +2087,31 @@ fn double_click_tracker_matches_target_interval_and_distance() {
     tracker.clear();
     assert!(!tracker.record(2u32, [30.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 2));
 }
+
+#[test]
+fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
+    let tokens = Tokens::dark();
+    assert_eq!(crate::strip_natural_width(5.0, 2.0, 100.0, [40.0, 50.0]), 102.0);
+    let mut out: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 48.0], 1.0, false);
+    crate::emit_menu_bar(
+        Rect::new(0.0, 0.0, 200.0, 36.0), false, 16.0, 5.0, 2.0,
+        &["File", "Edit"], &[50.0, 50.0], &tokens, EffectId::ROOT, true, &mut out,
+        || 99, |i| i,
+    );
+    assert_eq!(out.hits.iter().count(), 2);
+    crate::emit_pill_strip(
+        Rect::new(0.0, 0.0, 200.0, 36.0), 4.0, 4.0, 2, Some(1),
+        |_| 60.0, |i| if i == 0 { "A" } else { "B" },
+        &tokens, EffectId::ROOT, true, &mut out, |i| 10 + i,
+    );
+    crate::emit_document_tab_bar(
+        Rect::new(0.0, 0.0, 180.0, 36.0), "Doc", 3, &tokens, EffectId::ROOT, true, &mut out, |i| 20 + i,
+    );
+    assert_eq!(out.hits.iter().count(), 7);
+    let down = crate::click_button_pointer(PointerPhase::Down, true, || 7u32);
+    assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
+    let up_in = crate::click_button_pointer(PointerPhase::Up, true, || 7u32);
+    assert_eq!(up_in.messages, vec![7]);
+    let up_out = crate::click_button_pointer(PointerPhase::Up, false, || 7u32);
+    assert!(up_out.messages.is_empty());
+}

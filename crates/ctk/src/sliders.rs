@@ -1,6 +1,8 @@
-use ctk_scene::{Color, Radii, Rect, ScrollId, ShapeKind, TextAlign, TransformId};
+use ctk_scene::{ClipId, Color, EffectId, Radii, Rect, ScrollId, ShapeKind, TextAlign, TransformId};
 
-use crate::style::{ColorTokens, SliderStyle, WidgetStyle};
+use crate::layout::fit_strip;
+use crate::retained::SubtreeBuilder;
+use crate::style::{ColorTokens, IconRole, SliderStyle, Tokens, WidgetStyle};
 use crate::tree::{PaintCtx, Widget};
 
 pub(crate) const TEXT_WEIGHT: f32 = 400.0;
@@ -393,5 +395,115 @@ impl Widget for GripDots {
             ctx.declare(Rect::new(cx + dx - r, cy + dy - r, r * 2.0, r * 2.0))
                 .shape(ShapeKind::Circle).radii(Radii::uniform(r)).fill(self.color).finish();
         }
+    }
+}
+
+pub fn emit_centered_icon<T, O>(
+    rect: Rect, icon: &'static str, preferred: f32, inset: f32, min_size: f32,
+    tint: Color, effect: EffectId, out: &mut SubtreeBuilder<T, O>,
+) {
+    let sz = preferred.min(rect.width - inset).max(min_size);
+    out.push_icon(
+        Rect::new(rect.x + (rect.width - sz) * 0.5, rect.y + (rect.height - sz) * 0.5, sz, sz),
+        icon, tint.0, TransformId::ROOT, None, effect,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_centered_text<T, O>(
+    rect: Rect, pad_x: f32, text: &str, font_size: f32, line_height: f32, weight: f32,
+    color: Color, effect: EffectId, out: &mut SubtreeBuilder<T, O>,
+) {
+    let tr = Rect::new(rect.x + pad_x, rect.y + (rect.height - line_height) * 0.5, (rect.width - pad_x * 2.0).max(8.0), line_height);
+    out.push_text(text, tr, font_size, color.0, weight, TextAlign::Center, TransformId::ROOT, None, effect);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_menu_bar<T, O, S: AsRef<str>>(
+    rect: Rect, compact: bool, compact_icon_size: f32, pad: f32, gap: f32,
+    labels: &[S], raw_widths: &[f32], tokens: &Tokens, effect: EffectId, emit_hits: bool,
+    out: &mut SubtreeBuilder<T, O>, mut make_compact_hit: impl FnMut() -> T, mut make_item_hit: impl FnMut(usize) -> T,
+) {
+    if compact {
+        emit_centered_icon(rect, tokens.icons.name(IconRole::Menu), compact_icon_size, tokens.spacing.lg, tokens.icon.chevron, tokens.color.text, effect, out);
+        if emit_hits { out.hits.push(rect, true, None, make_compact_hit()); }
+        return;
+    }
+    let ty = tokens.typography.label;
+    fit_strip(rect, pad, gap, 16.0, raw_widths.iter().copied(), |idx, item_r| {
+        let tr = Rect::new(item_r.x, item_r.y + (item_r.height - ty.line_height) * 0.5, item_r.width, ty.line_height);
+        out.push_text(labels[idx].as_ref(), tr, ty.size, tokens.color.text.0, ty.weight, TextAlign::Center, TransformId::ROOT, None, effect);
+        if emit_hits { out.hits.push(item_r, true, None, make_item_hit(idx)); }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_pill_strip<T, O, S: AsRef<str>>(
+    rect: Rect, pad: f32, gap: f32, count: usize, active_idx: Option<usize>,
+    mut item_width: impl FnMut(usize) -> f32, mut item_label: impl FnMut(usize) -> S,
+    tokens: &Tokens, effect: EffectId, emit_hits: bool,
+    out: &mut SubtreeBuilder<T, O>, mut make_hit: impl FnMut(usize) -> T,
+) {
+    let pill_h = (rect.height - 6.0).max(16.0);
+    let pill_y = rect.y + (rect.height - pill_h) * 0.5;
+    let ty = tokens.typography.label;
+    let mut sum = 0.0_f32;
+    for idx in 0..count { sum += item_width(idx); }
+    let avail = (rect.width - pad * 2.0 - gap * count.saturating_sub(1) as f32).max(24.0);
+    let scale = (avail / sum.max(1.0)).min(1.0);
+    let mut x = rect.x + pad;
+    for idx in 0..count {
+        let w = (item_width(idx) * scale).max(16.0);
+        let item_r = Rect::new(x, pill_y, w, pill_h);
+        if active_idx == Some(idx) {
+            out.push_quad(item_r, Radii::uniform(pill_h * 0.5), ShapeKind::Squircle, tokens.color.accent.with_alpha(0.22).0, tokens.color.border.0, 0.0, TransformId::ROOT, None, effect);
+        }
+        emit_centered_text(Rect::new(x, rect.y, w, rect.height), 4.0, item_label(idx).as_ref(), ty.size, ty.line_height, ty.weight, tokens.color.text, effect, out);
+        if emit_hits { out.hits.push(item_r, true, None, make_hit(idx)); }
+        x += w + gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_document_tab_bar<T, O>(
+    rect: Rect, title: &str, tab_count: usize, tokens: &Tokens, effect: EffectId, emit_hits: bool,
+    out: &mut SubtreeBuilder<T, O>, mut make_hit: impl FnMut(usize) -> T,
+) {
+    emit_centered_text(rect, 12.0, title, tokens.typography.header.size, tokens.typography.label.line_height, tokens.typography.label.weight, tokens.color.text, effect, out);
+    if emit_hits && tab_count > 0 {
+        let tab_w = (rect.width / tab_count as f32).max(1.0);
+        for idx in 0..tab_count {
+            let tx = rect.x + idx as f32 * tab_w;
+            let w = if idx + 1 == tab_count { (rect.max_x() - tx).max(1.0) } else { tab_w };
+            out.hits.push(Rect::new(tx, rect.y, w, rect.height), true, None, make_hit(idx));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_equal_tab_strip<T, O, S: AsRef<str>>(
+    rect: Rect, top_radii: Radii, min_tab_w: f32, pad_x: f32, count: usize, active_idx: Option<usize>,
+    mut label: impl FnMut(usize) -> S, tokens: &Tokens, tx: TransformId, clip: Option<ClipId>,
+    effect: EffectId, out: &mut SubtreeBuilder<T, O>,
+) {
+    out.push_quad(rect, top_radii, ShapeKind::Squircle, tokens.color.surface_strip.0, [0.0; 4], 0.0, tx, clip, effect);
+    let tab_w = (rect.width / count.max(1) as f32).max(min_tab_w);
+    let lh = tokens.typography.header.line_height;
+    for idx in 0..count {
+        let tr = Rect::new(rect.x + idx as f32 * tab_w, rect.y, tab_w, rect.height);
+        let active = active_idx == Some(idx);
+        if active {
+            out.push_quad(tr, top_radii, ShapeKind::Squircle, tokens.color.surface.0, [0.0; 4], 0.0, tx, clip, effect);
+        }
+        let (color, weight) = if active {
+            (tokens.color.text.0, tokens.typography.title.weight)
+        } else {
+            (tokens.color.secondary_text.0, tokens.typography.body.weight)
+        };
+        out.push_text(
+            label(idx).as_ref(),
+            Rect::new(tr.x + pad_x, tr.y + (rect.height - lh) * 0.5, (tr.width - pad_x * 2.0).max(8.0), lh),
+            tokens.typography.label.size, color, weight, TextAlign::Start, tx, clip, effect,
+        );
     }
 }

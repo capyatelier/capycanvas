@@ -18,6 +18,7 @@ pub const CAPY_ICONS: IconNames = IconNames {
     check: "object-select-symbolic",
     submenu_arrow: "go-next-symbolic",
     dropdown_arrow: "pan-down-symbolic",
+    menu: "menu",
     window_minimize: "window-minimize",
     window_maximize: "window-maximize",
     window_restore: "window-restore",

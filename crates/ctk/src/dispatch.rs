@@ -242,6 +242,23 @@ impl<Msg> EventResponse<Msg> {
     }
 }
 
+pub fn click_button_pointer<Msg>(
+    phase: PointerPhase,
+    hovered: bool,
+    on_click: impl FnOnce() -> Msg,
+) -> EventResponse<Msg> {
+    match phase {
+        PointerPhase::Down => EventResponse::consumed().with_capture(),
+        PointerPhase::Move => EventResponse::consumed(),
+        PointerPhase::Up => {
+            let mut r = EventResponse::consumed().with_release();
+            if hovered { r.messages.push(on_click()); }
+            r
+        }
+        PointerPhase::Cancel | PointerPhase::Leave => EventResponse::consumed().with_release(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureDecision {
     Undecided,

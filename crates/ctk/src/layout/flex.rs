@@ -215,3 +215,24 @@ impl Grid {
         rows as f32 * self.row_height + rows.saturating_sub(1) as f32 * self.gap[1]
     }
 }
+
+pub fn strip_natural_width(pad: f32, gap: f32, min_total: f32, widths: impl IntoIterator<Item = f32>) -> f32 {
+    let (mut count, mut sum) = (0usize, 0.0_f32);
+    for w in widths { sum += w; count += 1; }
+    (pad * 2.0 + sum + gap * count.saturating_sub(1) as f32).max(min_total)
+}
+
+pub fn fit_strip<I>(rect: Rect, pad: f32, gap: f32, min_item: f32, widths: I, mut emit: impl FnMut(usize, Rect))
+where I: IntoIterator<Item = f32>, I::IntoIter: Clone {
+    let iter = widths.into_iter();
+    let (mut count, mut sum) = (0usize, 0.0_f32);
+    for w in iter.clone() { sum += w; count += 1; }
+    let avail = (rect.width - pad * 2.0 - gap * count.saturating_sub(1) as f32).max(24.0);
+    let scale = (avail / sum.max(1.0)).min(1.0);
+    let mut x = rect.x + pad;
+    for (idx, raw_w) in iter.enumerate() {
+        let w = (raw_w * scale).max(min_item);
+        emit(idx, Rect::new(x, rect.y, w, rect.height));
+        x += w + gap;
+    }
+}
