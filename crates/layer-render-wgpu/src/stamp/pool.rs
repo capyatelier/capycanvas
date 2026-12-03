@@ -298,10 +298,10 @@ impl SlotPool {
                 old_bytes,
             );
             let old = std::mem::replace(&mut self.buffer, new_buffer);
-            let saved = Arc::clone(&old);
-            encoder.retire(old);
+            #[cfg(not(target_arch = "wasm32"))]
+            encoder.retire(Arc::clone(&old));
             self.capacity = new_capacity;
-            Some((saved, old_capacity))
+            Some((old, old_capacity))
         } else {
             None
         };

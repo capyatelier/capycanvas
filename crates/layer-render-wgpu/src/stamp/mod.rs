@@ -450,9 +450,13 @@ impl ResolveStaging {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            if let Some(old) = self.buffer.replace(new_buf) {
+            let old = self.buffer.replace(new_buf);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(old) = old {
                 encoder.retire(old);
             }
+            #[cfg(target_arch = "wasm32")]
+            drop(old);
             self.bindings.clear();
             base = 0;
             self.cursor = jobs.len();
