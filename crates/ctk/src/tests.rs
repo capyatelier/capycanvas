@@ -2125,4 +2125,25 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         crate::resize_rect_by_edges(Rect::new(100.0, 100.0, 200.0, 150.0), [30.0, -20.0], [120.0, 80.0], [true, false, true, false]),
         Rect::new(130.0, 80.0, 170.0, 170.0)
     );
+    let sr = crate::connected_radii(12.0, [true, false, false, true]);
+    assert_eq!(sr.0, [0.0, 12.0, 12.0, 0.0]);
+    let mut sheet: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 400.0], 1.0, false);
+    let clip = sheet.push_sheet_surface(
+        Rect::new(20.0, 40.0, 200.0, 160.0),
+        Some(Rect::new(0.0, 40.0, 20.0, 40.0)),
+        sr,
+        ctk_scene::GlassMode::StillContentBlur,
+        true,
+        &tokens,
+        TransformId::ROOT,
+        EffectId::ROOT,
+    );
+    assert_eq!(sheet.base_rect, Rect::new(0.0, 40.0, 220.0, 160.0));
+    assert_eq!(sheet.still_backdrops.len(), 2);
+    let mut bodies = 0usize;
+    crate::emit_sheet_column(
+        Rect::new(20.0, 48.0, 180.0, 140.0), 8.0, 24.0, 2, |i| if i == 0 { "One" } else { "Two" },
+        &tokens, TransformId::ROOT, Some(clip), EffectId::ROOT, &mut sheet, |_, _, _| { bodies += 1; },
+    );
+    assert_eq!(bodies, 2);
 }

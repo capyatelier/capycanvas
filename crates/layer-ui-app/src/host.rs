@@ -20,18 +20,19 @@ use ctk::a11y::{
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
 use ctk::{
     AnimProp, AnimTarget, Animation, ColorTokens, Component, ComponentInput, Components,
-    CompositorMotionState, Effect, EventResponse, ImeCursorState, ImeEvent, InlineTextEditor,
-    Interaction, KeyPress, MIN_SCROLLABLE_EXTENT, ModalDialogButton, ModalDialogProps, MouseButton,
-    PodDamageTracker, PointerEvent, PointerPhase, PointerSource, PopupStyle, RoutedHit,
-    SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput,
-    StableTransformPool, StillBackdropRect, Transition, WindowChromeInteraction, WindowChromeState,
-    WindowCommand, WindowControlLabels, live_scroll_hit_offsets, paint_modal_dialog,
+    CompositorMotionState, Effect, EntranceTweens, EventResponse, ImeCursorState, ImeEvent,
+    InlineTextEditor, Interaction, KeyPress, MIN_SCROLLABLE_EXTENT, ModalDialogButton,
+    ModalDialogProps, MouseButton, PodDamageTracker, PointerEvent, PointerPhase, PointerSource,
+    PopupStyle, RoutedHit, SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset,
+    ScrollInput, StableTransformPool, StillBackdropRect, Transition, WindowChromeInteraction,
+    WindowChromeState, WindowCommand, WindowControlLabels, live_scroll_hit_offsets,
+    paint_modal_dialog,
 };
 use crate::SliderId;
 
 use crate::a11y;
 use crate::bubbles::{self, BubblesController};
-use crate::drawers::{DrawerComponent, DrawersController, drawer_column_group, drawer_key};
+use crate::drawers::{DrawerComponent, all_drawers, drawer_column_group, drawer_key};
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_chrome, window_control_labels};
 use crate::hit::{ComponentKey, HitTarget, SceneHits, TargetQuery, hit_test_scroll};
 use crate::inventory::WorkspaceInventory;
@@ -46,7 +47,7 @@ use crate::retained::{
     StateGenerations, SubtreeBuilder, bounds_bits, colors_fingerprint,
 };
 use crate::theme::{
-    CAPY_TOKENS, CapyTokens, default_platform,
+    CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, default_platform,
 };
 use crate::workspace::{self, GroupComponent, WorkspaceController};
 
@@ -94,7 +95,7 @@ pub(crate) struct HostState {
     pub(crate) hits: SceneHits,
     pub(crate) panels: PanelRegistry,
     pub(crate) workspace: WorkspaceController,
-    pub(crate) drawers: DrawersController,
+    pub(crate) drawers: EntranceTweens<u32>,
     pub(crate) bubbles: BubblesController,
     pub(crate) glass: GlassOwnership,
     pub(crate) motion: CompositorMotionState,
@@ -128,7 +129,7 @@ impl HostState {
             hits: SceneHits::new(),
             panels: PanelRegistry::new(),
             workspace: WorkspaceController::new(),
-            drawers: DrawersController::new(),
+            drawers: EntranceTweens::new(DRAWER_ANIM_DURATION_NS, CAPY_TOKENS.motion.ease_out),
             bubbles: BubblesController::new(),
             glass: GlassOwnership::new(),
             motion: CompositorMotionState::new(),
@@ -605,7 +606,7 @@ impl WorkspaceHost {
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool { self.state.sync_scroll_offset(key, offset_y) }
     pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { self.state.target_rect(target) }
-    pub fn has_animating_drawers(&self) -> bool { self.state.drawers.has_animating() }
+    pub fn has_animating_drawers(&self) -> bool { self.state.drawers.has_active() }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
 
     pub fn focus_canvas(&mut self) -> bool {
@@ -966,7 +967,7 @@ impl WorkspaceHost {
     pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
         let handoff = self.next_chrome_rev();
         let changed = !self.has_active_drag()
-            && !self.state.drawers.has_animating()
+            && !self.state.drawers.has_active()
             && self.state.glass.mark_all_moving_settled(handoff);
         if changed { self.state.generations.bump_glass(); }
         changed
@@ -1001,9 +1002,14 @@ impl WorkspaceHost {
         }
         self.state.last_zen_mode = zen_now;
 
-        self.state.drawers.sync_from_snapshot(&next, now_ns, &mut self.state.glass);
+        self.state.drawers.sync_glass(
+            all_drawers(&next).map(|d| drawer_key(d.anchor)),
+            now_ns,
+            &mut self.state.glass,
+            GlassSurfaceId::Drawer,
+        );
 
-        for drawer in next.customization.drawer.iter().chain(next.customization.column_drawers.iter()) {
+        for drawer in all_drawers(&next) {
             let key = ComponentKey::Drawer(drawer_key(drawer.anchor));
             if self.components.get(&key).is_none() { self.components.push(CapyComponent::from_key(&key)); }
             for &panel in drawer.columns.iter().flatten() {
@@ -1246,7 +1252,7 @@ impl WorkspaceHost {
 
             let prev_glass_rev = self.state.chrome_rev_counter;
             let mut next_rev = self.state.chrome_rev_counter.max(self.state.glass.chrome_presented() + 1);
-            self.state.drawers.step_animations(now_ns, &mut self.state.glass, || {
+            self.state.drawers.step_glass(now_ns, &mut self.state.glass, GlassSurfaceId::Drawer, || {
                 let r = next_rev;
                 next_rev += 1;
                 r
@@ -1257,7 +1263,7 @@ impl WorkspaceHost {
             }
 
             for group in &resolved.groups { self.state.panels.ensure_panel(group.active); }
-            for drawer in snap.customization.drawer.iter().chain(snap.customization.column_drawers.iter()) {
+            for drawer in all_drawers(snap) {
                 for &panel in drawer.columns.iter().flatten() { self.state.panels.ensure_panel(panel); }
             }
 
@@ -1410,7 +1416,7 @@ impl WorkspaceHost {
         BuiltScene {
             scene,
             still_backdrops,
-            need_full_cache: self.state.glass.need_full_cache() || self.state.drawers.has_animating() || self.state.motion.is_active(),
+            need_full_cache: self.state.glass.need_full_cache() || self.state.drawers.has_active() || self.state.motion.is_active(),
             need_subsurface_sync: self.state.glass.need_embedded_sync(self.state.canvas_camera_moving),
             motion: self.state.motion.clone(),
             zen_effect,
@@ -1462,7 +1468,7 @@ fn scene_component_keys(state: &HostState, snapshot: &UiSnapshot, resolved: &Res
     keys.extend(state.workspace.ordered_group_ids(resolved, snapshot.workspace_update.drag.as_ref()).into_iter().map(ComponentKey::Group));
     keys.push(ComponentKey::Workspace);
     keys.push(ComponentKey::DropHint);
-    let drawers = snapshot.customization.drawer.iter().chain(snapshot.customization.column_drawers.iter());
+    let drawers = all_drawers(snapshot);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(drawer_key(d.anchor))));
     keys.extend(snapshot.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);

@@ -574,3 +574,32 @@ pub fn emit_dock_tab_bar<T, O, S: AsRef<str>>(
     if interactive { out.hits.push(grip_r, true, None, make_grip_hit()); }
     (grip_r, tab_rects)
 }
+
+pub fn connected_radii(radius: f32, square_corners: [bool; 4]) -> Radii {
+    let mut r = [radius; 4];
+    for (slot, sq) in r.iter_mut().zip(square_corners) {
+        if sq { *slot = 0.0; }
+    }
+    Radii(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_sheet_column<T, O, S: AsRef<str>>(
+    col_bounds: Rect, pad: f32, title_gap: f32, count: usize,
+    mut title: impl FnMut(usize) -> S, tokens: &Tokens, tx: TransformId, clip: Option<ClipId>,
+    effect: EffectId, out: &mut SubtreeBuilder<T, O>, mut on_body: impl FnMut(usize, Rect, &mut SubtreeBuilder<T, O>),
+) {
+    let per_h = (col_bounds.height / count.max(1) as f32).max(24.0);
+    for idx in 0..count {
+        let py = col_bounds.y + idx as f32 * per_h;
+        out.push_text(
+            title(idx).as_ref(),
+            Rect::new(col_bounds.x + pad, py, (col_bounds.width - pad * 2.0).max(8.0), tokens.typography.header.line_height),
+            tokens.typography.header.size, tokens.color.text.0, tokens.typography.title.weight, TextAlign::Start, tx, clip, effect,
+        );
+        let body = Rect::new(col_bounds.x, py + title_gap, col_bounds.width, (per_h - title_gap - tokens.spacing.xs).max(0.0));
+        if body.width >= 4.0 && body.height >= 4.0 {
+            on_body(idx, body, out);
+        }
+    }
+}

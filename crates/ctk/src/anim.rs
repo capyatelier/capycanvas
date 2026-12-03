@@ -122,6 +122,15 @@ impl<K: Copy + Eq> EntranceTweens<K> {
             }
         }
     }
+
+    pub fn sync_glass<G: Copy + Eq + std::hash::Hash, I>(&mut self, keys: I, now_ns: u64, glass: &mut crate::glass::GlassOwnership<G>, mut surface: impl FnMut(K) -> G)
+    where I: IntoIterator<Item = K>, I::IntoIter: Clone {
+        self.sync_active(keys, now_ns, |key| { glass.mark_moving(surface(key)); });
+    }
+
+    pub fn step_glass<G: Copy + Eq + std::hash::Hash>(&mut self, now_ns: u64, glass: &mut crate::glass::GlassOwnership<G>, mut surface: impl FnMut(K) -> G, mut next_rev: impl FnMut() -> u64) {
+        self.step(now_ns, |key| { glass.mark_settled(surface(key), next_rev()); });
+    }
 }
 
 #[cfg(test)]
@@ -156,5 +165,11 @@ mod tests {
         assert_eq!(finished, vec![1]);
         assert!(!tweens.has_active());
         assert_eq!(tweens.progress(1), 1.0);
+
+        let mut glass = crate::glass::GlassOwnership::<u32>::new();
+        tweens.sync_glass([7u32], 2_000, &mut glass, |k| k);
+        assert_eq!(glass.state(7), crate::glass::GlassSurfaceState::Moving);
+        tweens.step_glass(2_200, &mut glass, |k| k, || 3);
+        assert_eq!(glass.state(7), crate::glass::GlassSurfaceState::Settling { handoff_chrome_rev: 3 });
     }
 }

@@ -248,6 +248,29 @@ impl<T, O> SubtreeBuilder<T, O> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn push_sheet_surface(
+        &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii, mode: GlassMode,
+        include_in_backdrops: bool, tokens: &Tokens, tx: TransformId, effect: EffectId,
+    ) -> ClipId {
+        let colors = &tokens.color;
+        let mut outer_bounds = rect;
+        if let Some(cr) = conn_rect {
+            outer_bounds = outer_bounds.union(cr);
+            self.list.push(DrawCmd::GlassPanel {
+                rect: cr, radii: Radii::ZERO, tint: colors.surface.0, border_color: [0.0; 4],
+                border_width: 0.0, mode, transform: tx, clip: None, effect,
+            });
+            if include_in_backdrops {
+                self.still_backdrops.push(StillBackdropRect { rect: cr, radii: Radii::ZERO });
+            }
+        }
+        self.push_glass_surface(rect, radii, ShapeKind::Squircle, colors.surface.0, colors.border.0, tokens.border.standard, true, mode, include_in_backdrops, tokens, tx, effect);
+        self.base_rect = outer_bounds;
+        self.elevated = true;
+        self.clips.push(ClipNode { parent: None, rect, radii, transform: tx })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn push_quad(
         &mut self,
         rect: Rect,

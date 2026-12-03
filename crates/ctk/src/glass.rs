@@ -101,6 +101,14 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
         matches!(self.state(id), GlassSurfaceState::Still | GlassSurfaceState::Settling { .. })
     }
 
+    pub fn surface_state(&self, id: K, moving: bool) -> (GlassMode, bool) {
+        if moving {
+            (GlassMode::MovingOwnsBlur, false)
+        } else {
+            (self.mode_for(id), self.include_in_embedded_backdrops(id))
+        }
+    }
+
     fn any_moving(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Moving)) }
     fn any_settling(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Settling { .. })) }
     pub fn need_full_cache(&self) -> bool { self.any_moving() || self.any_settling() }
@@ -119,6 +127,8 @@ mod tests {
 
         assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
         assert!(glass.include_in_embedded_backdrops(panel));
+        assert_eq!(glass.surface_state(panel, false), (GlassMode::StillContentBlur, true));
+        assert_eq!(glass.surface_state(panel, true), (GlassMode::MovingOwnsBlur, false));
         assert!(!glass.need_full_cache());
         assert!(!glass.need_embedded_sync(false));
         assert!(!glass.need_embedded_sync(true));
@@ -143,6 +153,8 @@ mod tests {
         assert!(glass.ack_chrome_presented(5));
         assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
         assert!(glass.include_in_embedded_backdrops(panel));
+        assert_eq!(glass.surface_state(panel, false), (GlassMode::StillContentBlur, true));
+        assert_eq!(glass.surface_state(panel, true), (GlassMode::MovingOwnsBlur, false));
         assert!(!glass.need_full_cache());
         assert!(!glass.need_embedded_sync(false));
         assert!(!glass.need_embedded_sync(true));

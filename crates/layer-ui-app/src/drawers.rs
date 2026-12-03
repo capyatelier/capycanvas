@@ -5,11 +5,11 @@ use layer_ui::{
     ColumnDrawerMeasurement, ContentDrawer, DockLayout, DrawerAnchor, DrawerPlacement, Panel,
     UiAction, UiSnapshot,
 };
-use ctk_scene::{ClipNode, DrawCmd, GlassMode, Radii, Rect, ShapeKind, TextAlign};
+use ctk_scene::{GlassMode, Radii, Rect};
 use ctk::a11y::ak_rect;
 use ctk::{
-    EntranceTweens, EventResponse, PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter,
-    emit_equal_tab_strip,
+    EventResponse, PointerEvent, PointerPhase, SubtreePainter, connected_radii,
+    emit_equal_tab_strip, emit_sheet_column,
 };
 
 use crate::a11y::{TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID};
@@ -18,9 +18,9 @@ use crate::host::CapyCtx;
 use crate::panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput};
 use crate::panels::{AppMsg, PanelDeps};
 use crate::property_nodes::PropertyTarget;
-use crate::glass::{GlassOwnership, GlassSurfaceId};
+use crate::glass::GlassSurfaceId;
 use crate::retained::{SubtreeBuilder, rect_bits};
-use crate::theme::{CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, bounds_to_rect};
+use crate::theme::{CAPY_TOKENS, CapyTokens, bounds_to_rect};
 
 pub fn drawer_key(anchor: DrawerAnchor) -> u32 {
     match anchor {
@@ -36,37 +36,24 @@ pub fn drawer_key(anchor: DrawerAnchor) -> u32 {
 }
 
 fn panel_discriminant(panel: Panel) -> u32 {
+    const BUILTIN: [Panel; 19] = [
+        Panel::Toolbar, Panel::Commands, Panel::Brushes, Panel::BrushSets, Panel::FilterTypes,
+        Panel::SculptSets, Panel::Tools, Panel::ToolSettings, Panel::Color, Panel::Palettes,
+        Panel::Sizes, Panel::Layers, Panel::Adjustments, Panel::Properties, Panel::Stats,
+        Panel::Navigator, Panel::Proof, Panel::Histogram, Panel::Waveform,
+    ];
     match panel {
-        Panel::Toolbar => 1,
-        Panel::Commands => 2,
-        Panel::Brushes => 3,
-        Panel::BrushSets => 4,
-        Panel::FilterTypes => 5,
-        Panel::SculptSets => 6,
-        Panel::Tools => 7,
-        Panel::ToolSettings => 8,
-        Panel::Color => 9,
-        Panel::Palettes => 10,
-        Panel::Sizes => 11,
-        Panel::Layers => 12,
-        Panel::Adjustments => 13,
-        Panel::Properties => 14,
-        Panel::Stats => 15,
-        Panel::Navigator => 16,
-        Panel::Proof => 17,
-        Panel::Histogram => 18,
-        Panel::Waveform => 19,
         Panel::CustomToolbar(id) => 100 + id,
+        _ => BUILTIN.iter().position(|&p| p == panel).map_or(0, |i| i as u32 + 1),
     }
 }
 
+pub(crate) fn all_drawers(snapshot: &UiSnapshot) -> impl Iterator<Item = &ContentDrawer> + Clone {
+    snapshot.customization.drawer.iter().chain(snapshot.customization.column_drawers.iter())
+}
+
 pub(crate) fn find_drawer(snapshot: &UiSnapshot, key: u32) -> Option<&ContentDrawer> {
-    snapshot
-        .customization
-        .drawer
-        .iter()
-        .chain(snapshot.customization.column_drawers.iter())
-        .find(|d| drawer_key(d.anchor) == key)
+    all_drawers(snapshot).find(|d| drawer_key(d.anchor) == key)
 }
 
 pub(crate) fn drawer_column_group(snapshot: &UiSnapshot, key: u32) -> Option<u32> {
@@ -112,56 +99,6 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
     UiAction::MeasureColumnDrawers { measurements }
 }
 
-#[derive(Clone, Debug)]
-pub struct DrawersController {
-    tweens: EntranceTweens<u32>,
-}
-
-impl Default for DrawersController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DrawersController {
-    pub fn new() -> Self {
-        Self {
-            tweens: EntranceTweens::new(DRAWER_ANIM_DURATION_NS, CAPY_TOKENS.motion.ease_out),
-        }
-    }
-
-    pub fn has_animating(&self) -> bool {
-        self.tweens.has_active()
-    }
-
-    pub fn progress(&self, key: u32) -> f32 {
-        self.tweens.progress(key)
-    }
-
-    pub fn sync_from_snapshot(&mut self, snapshot: &UiSnapshot, now_ns: u64, glass: &mut GlassOwnership) {
-        let keys = snapshot
-            .customization
-            .drawer
-            .iter()
-            .chain(snapshot.customization.column_drawers.iter())
-            .map(|d| drawer_key(d.anchor));
-        self.tweens.sync_active(keys, now_ns, |key| {
-            glass.mark_moving(GlassSurfaceId::Drawer(key));
-        });
-    }
-
-    pub fn step_animations(
-        &mut self,
-        now_ns: u64,
-        glass: &mut GlassOwnership,
-        mut next_chrome_rev: impl FnMut() -> u64,
-    ) {
-        self.tweens.step(now_ns, |key| {
-            glass.mark_settled(GlassSurfaceId::Drawer(key), next_chrome_rev());
-        });
-    }
-}
-
 struct ResolvedDrawerFrame<'a> {
     snapshot: &'a UiSnapshot,
     drawer: &'a ContentDrawer,
@@ -181,7 +118,8 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
     let theme = &f.tokens;
     let target_placement = resolve_drawer_placement(drawer, layout, f.viewport, theme)?;
     let progress = ctx.state().drawers.progress(key).clamp(0.0, 1.0);
-    let placement = if progress < 0.999 {
+    let animating = progress < 0.999;
+    let placement = if animating {
         let closed = target_placement.closed();
         target_placement.interpolate_from(&closed, progress)
     } else {
@@ -189,22 +127,16 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
     };
     let rect = bounds_to_rect(placement.bounds);
     if rect.width < 1.0 || rect.height < 1.0 { return None; }
-    let surface_id = GlassSurfaceId::Drawer(key);
-    let animating = progress < 0.999;
-    let glass = &ctx.state().glass;
-    let glass_mode = if animating { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-    let include_in_backdrops = !animating && glass.include_in_embedded_backdrops(surface_id);
-    let mut radii = [theme.radius.surface; 4];
-    let mut conn_rect = None;
-    if let Some(conn) = placement.connection() {
-        for (i, sq) in conn.square_corners.into_iter().enumerate() {
-            if sq { radii[i] = 0.0; }
+    let (glass_mode, include_in_backdrops) = ctx.state().glass.surface_state(GlassSurfaceId::Drawer(key), animating);
+    let (radii, conn_rect) = match placement.connection() {
+        Some(conn) => {
+            let r = bounds_to_rect(conn.bounds);
+            (connected_radii(theme.radius.surface, conn.square_corners), (!r.is_empty()).then_some(r))
         }
-        let r = bounds_to_rect(conn.bounds);
-        if !r.is_empty() { conn_rect = Some(r); }
-    }
+        None => (Radii::uniform(theme.radius.surface), None),
+    };
     Some(ResolvedDrawerFrame {
-        snapshot, drawer, placement, rect, conn_rect, radii: Radii(radii),
+        snapshot, drawer, placement, rect, conn_rect, radii,
         glass_mode, include_in_backdrops, animating,
     })
 }
@@ -257,21 +189,7 @@ impl DrawerComponent {
         let tx = s.allocator.id_for(PropertyTarget::Drawer(self.key));
         out.set_root_transform(tx);
 
-        let mut outer_bounds = df.rect;
-        if let Some(cr) = df.conn_rect {
-            outer_bounds = outer_bounds.union(cr);
-            out.list.push(DrawCmd::GlassPanel {
-                rect: cr, radii: Radii::ZERO, tint: colors.surface.0,
-                border_color: [0.0; 4], border_width: 0.0, mode: df.glass_mode,
-                transform: tx, clip: None, effect: f.zen_effect,
-            });
-            if df.include_in_backdrops {
-                out.still_backdrops.push(StillBackdropRect { rect: cr, radii: Radii::ZERO });
-            }
-        }
-
-        out.push_glass_surface(df.rect, df.radii, ShapeKind::Squircle, colors.surface.0, colors.border.0, theme.border.standard, true, df.glass_mode, df.include_in_backdrops, theme, tx, f.zen_effect);
-        let clip = out.clips.push(ClipNode { parent: None, rect: df.rect, radii: df.radii, transform: tx });
+        let clip = out.push_sheet_surface(df.rect, df.conn_rect, df.radii, df.glass_mode, df.include_in_backdrops, theme, tx, f.zen_effect);
         out.hits.push(df.rect, true, None, HitTarget::DrawerBody { drawer_key: self.key, transform_id: tx });
         out.stamp_owner(ComponentKey::Drawer(self.key));
         let drawer_a11y = PanelA11y::drawer(df.snapshot, df.drawer, s.last_viewport, theme);
@@ -312,27 +230,18 @@ impl DrawerComponent {
             let col_bounds = df.placement.columns.get(col_idx).copied()
                 .map(|c| Rect::new(df.rect.x + c.x, body_y, c.width, (df.rect.max_y() - body_y - theme.pad_drawer).max(0.0)))
                 .unwrap_or_else(|| Rect::new(df.rect.x + theme.pad_drawer, body_y, (df.rect.width - theme.pad_drawer * 2.0).max(0.0), (df.rect.max_y() - body_y - theme.pad_drawer).max(0.0)));
-            let per_h = (col_bounds.height / col_panels.len().max(1) as f32).max(24.0);
-            for (pi, panel) in col_panels.iter().enumerate() {
-                let py = col_bounds.y + pi as f32 * per_h;
-                out.push_text(
-                    panel.localized_label(&df.snapshot.settings.localization),
-                    Rect::new(col_bounds.x + theme.pad_drawer, py, (col_bounds.width - theme.pad_drawer * 2.0).max(8.0), theme.typography.header.line_height),
-                    theme.typography.header.size, colors.text.0, theme.typography.title.weight, TextAlign::Start, tx, Some(clip), f.zen_effect,
-                );
-                let body = Rect::new(col_bounds.x, py + theme.drawer_title_gap, col_bounds.width, (per_h - theme.drawer_title_gap - theme.spacing.xs).max(0.0));
-                if body.width >= 4.0 && body.height >= 4.0 {
+            emit_sheet_column(
+                col_bounds, theme.pad_drawer, theme.drawer_title_gap, col_panels.len(),
+                |pi| col_panels[pi].localized_label(&df.snapshot.settings.localization),
+                theme, tx, Some(clip), f.zen_effect, out,
+                |pi, body, out| {
+                    let panel = col_panels[pi];
                     let mut panel_ctx = PanelContentContext {
                         painter: SubtreePainter {
-                            tokens: &theme.ctk,
-                            colors,
-                            tx,
-                            clip,
-                            effect: f.zen_effect,
-                            interactive: !df.animating,
-                            out,
+                            tokens: &theme.ctk, colors, tx, clip, effect: f.zen_effect,
+                            interactive: !df.animating, out,
                         },
-                        panel: *panel,
+                        panel,
                         snapshot: df.snapshot,
                         theme,
                         optimistic_sdr: f.panel_input.optimistic_sdr,
@@ -346,14 +255,11 @@ impl DrawerComponent {
                         visible_clip: body,
                         active_scroll_y: 0.0,
                     };
-                    s.panels.paint_panel(*panel, &mut panel_ctx, body);
-                    out.stamp_owner(ComponentKey::Panel(*panel));
-                }
-            }
+                    s.panels.paint_panel(panel, &mut panel_ctx, body);
+                    out.stamp_owner(ComponentKey::Panel(panel));
+                },
+            );
         }
-
-        out.base_rect = outer_bounds;
-        out.elevated = true;
     }
 
     pub(crate) fn handle_pointer(&mut self, hit: Option<&HitTarget>, event: &PointerEvent) -> EventResponse<AppMsg> {

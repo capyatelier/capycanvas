@@ -58,8 +58,9 @@ pub use retained::{
 pub use sliders::{
     AxisSlider, CompactSlider, DockTabItem, GripDots, LabeledSlider, LabeledSliderLayout,
     MenuButton, MenuButtonLayout, ScrollAreaKey, ScrollBinding, Separator, ToggleSwitch,
-    emit_centered_icon, emit_centered_text, emit_dock_tab_bar, emit_document_tab_bar,
-    emit_equal_tab_strip, emit_menu_bar, emit_pill_strip, slider_thumb_offset,
+    connected_radii, emit_centered_icon, emit_centered_text, emit_dock_tab_bar,
+    emit_document_tab_bar, emit_equal_tab_strip, emit_menu_bar, emit_pill_strip,
+    emit_sheet_column, slider_thumb_offset,
 };
 pub use style::{
     BorderTokens, ColorTokens, ElevationTokens, IconNames, IconRole, IconTokens, MotionTokens,

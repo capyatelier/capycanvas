@@ -226,8 +226,7 @@ fn paint_header_glass(
     surface_id: GlassSurfaceId, force_moving: bool, theme: &CapyTokens,
     glass: &GlassOwnership, effect: EffectId, out: &mut SubtreeBuilder,
 ) {
-    let mode = if force_moving { GlassMode::MovingOwnsBlur } else { glass.mode_for(surface_id) };
-    let bd = !force_moving && glass.include_in_embedded_backdrops(surface_id);
+    let (mode, bd) = glass.surface_state(surface_id, force_moving);
     out.push_glass_surface(rect, Radii::uniform(radius), ShapeKind::Squircle, tint, border, border_w, false, mode, bd, theme, TransformId::ROOT, effect);
 }
 

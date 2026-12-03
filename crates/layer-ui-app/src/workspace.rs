@@ -482,10 +482,7 @@ fn resolve_collapsed_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<Resolved
     let rect = bounds_to_rect(column.bounds);
     if rect.is_empty() { return None; }
     let zen_mode = snapshot.layout.workspace.zen_mode;
-    let sid = GlassSurfaceId::CollapsedColumn(column.id);
-    let glass = &ctx.state().glass;
-    let mode = if zen_mode { GlassMode::MovingOwnsBlur } else { glass.mode_for(sid) };
-    let include_in_backdrops = !zen_mode && glass.include_in_embedded_backdrops(sid);
+    let (mode, include_in_backdrops) = ctx.state().glass.surface_state(GlassSurfaceId::CollapsedColumn(column.id), zen_mode);
     let radii = concentric_window_radii(rect, Radii(column.corner_radii), f.viewport, f.chrome.outer_corner_radius);
     Some(ResolvedCollapsedFrame { snapshot, column, rect, radii, zen_mode, mode, include_in_backdrops })
 }
@@ -652,12 +649,10 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
     let rect = bounds_to_rect(base_bounds);
     if rect.is_empty() { return None; }
 
-    let surface_id = GlassSurfaceId::Group(group.id);
     let moving_now = (elevated && (translation[0].abs() > 0.1 || translation[1].abs() > 0.1))
         || matches!(active_drag.map(|d| &d.kind), Some(WorkspaceDragKind::Divider { .. }))
         || (zen_mode && !group.zen_kept);
-    let glass_mode = if moving_now { GlassMode::MovingOwnsBlur } else { s.glass.mode_for(surface_id) };
-    let include_in_backdrops = !moving_now && s.glass.include_in_embedded_backdrops(surface_id);
+    let (glass_mode, include_in_backdrops) = s.glass.surface_state(GlassSurfaceId::Group(group.id), moving_now);
     let radii = concentric_window_radii(rect.translate(translation[0], translation[1]), Radii(group.corner_radii), f.viewport, f.chrome.outer_corner_radius);
 
     Some(ResolvedGroupFrame {
