@@ -1404,7 +1404,7 @@ impl WorkspaceHost {
 
         let force_full = snapshot_missing || std::mem::take(&mut self.state.pending_full_redraw);
         let mut surface_hasher = std::collections::hash_map::DefaultHasher::new();
-        (viewport.map(f32::to_bits), scale.to_bits(), dark, chrome, zen_opacity.to_bits()).hash(&mut surface_hasher);
+        (viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits()).hash(&mut surface_hasher);
         let (scene, hits, still_backdrops) = assembly.finalize(
             viewport,
             chrome.outer_corner_radius,

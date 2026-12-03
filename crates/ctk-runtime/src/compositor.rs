@@ -8,7 +8,7 @@ use crate::state::{
 use crate::ui::{CtkApp, ResizeFallback};
 use ctk::CompositorMotionState;
 use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
-use ctk_scene::{PixelRect, SceneTransaction, TransformId};
+use ctk_scene::{PixelRect, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -17,6 +17,51 @@ use std::thread::JoinHandle;
 const LATCH_WAKE_EPSILON_NS: u64 = 200_000;
 const LATCH_PACED_SLACK_NS: u64 = 500_000;
 const FAILED_ACQUIRE_BACKOFF_NS: u64 = 8_333_333;
+
+#[derive(Default)]
+struct PendingSceneDamage {
+    full_redraw: bool,
+    dirty_rects: Vec<Rect>,
+}
+
+impl PendingSceneDamage {
+    fn mark_full(&mut self) {
+        self.full_redraw = true;
+        self.dirty_rects.clear();
+    }
+
+    fn add_rect(&mut self, rect: Rect) {
+        if !self.full_redraw && !rect.is_empty() {
+            self.dirty_rects.push(rect);
+        }
+    }
+
+    fn merge_scene(&mut self, scene: &SceneTransaction) {
+        if scene.full_redraw {
+            self.mark_full();
+        } else if !self.full_redraw {
+            self.dirty_rects.extend_from_slice(&scene.dirty_rects);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.full_redraw && self.dirty_rects.is_empty()
+    }
+
+    fn apply_to(&self, working: &mut SceneTransaction) {
+        if self.full_redraw || working.full_redraw {
+            working.full_redraw = true;
+            working.dirty_rects.clear();
+        } else if !self.dirty_rects.is_empty() {
+            working.dirty_rects.extend_from_slice(&self.dirty_rects);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.full_redraw = false;
+        self.dirty_rects.clear();
+    }
+}
 
 #[derive(Default)]
 struct LocalTransformOrder {
@@ -645,6 +690,8 @@ fn run_compositor<App: CtkApp>(
     let mut pending_configure: Option<(u32, [u32; 2], f64, bool, u64)> = None;
     let mut dirty = false;
     let mut scene_replaced = false;
+    let mut latest_scene_presented = true;
+    let mut pending_damage = PendingSceneDamage::default();
     let mut dirty_input_ns = 0u64;
     let mut latest_ui_build_ns = 0u64;
     let mut frame_callback_inflight = false;
@@ -678,7 +725,13 @@ fn run_compositor<App: CtkApp>(
                 input_ns,
                 ui_build_ns,
             } => {
+                if !latest_scene_presented
+                    && let Some(prev) = latest_scene.as_deref()
+                {
+                    pending_damage.merge_scene(prev);
+                }
                 latest_scene = Some(scene);
+                latest_scene_presented = false;
                 current_scene_seq = scene_seq;
                 fallback_scene_active = false;
                 motion.clear_all_local_offsets();
@@ -711,6 +764,9 @@ fn run_compositor<App: CtkApp>(
                 if !fallback_scene_active && (scene_seq == 0 || scene_seq == current_scene_seq) {
                     motion.clear_local_offset(id);
                     transform_order.clear(id);
+                    if let Some(prev_bounds) = motion.last_bounds.remove(&id) {
+                        pending_damage.add_rect(prev_bounds);
+                    }
                     dirty = true;
                     scene_replaced = true;
                 }
@@ -926,10 +982,14 @@ fn run_compositor<App: CtkApp>(
         if needs_reconfig {
             main_target.configure(&device, &make_config());
             driver.damage.clear();
+            pending_damage.mark_full();
             shared
                 .telemetry
                 .swapchain_reconfigures
                 .fetch_add(1, Ordering::AcqRel);
+        }
+        if force_full {
+            pending_damage.mark_full();
         }
 
         let scene_matches = latest_scene.as_ref().is_some_and(|s| {
@@ -952,8 +1012,10 @@ fn run_compositor<App: CtkApp>(
                 fallback_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             );
             scene.full_redraw = true;
+            pending_damage.mark_full();
             shared.ui.hit_regions.store(Arc::new(scene.hit_regions.clone()));
             latest_scene = Some(Arc::new(scene));
+            latest_scene_presented = false;
             fallback_scene_active = true;
             motion.clear_all_local_offsets();
             transform_order.clear_all();
@@ -966,7 +1028,7 @@ fn run_compositor<App: CtkApp>(
         };
 
         let motion_active_before = motion.is_active() || !motion.local_offsets.is_empty();
-        let active_scene: &SceneTransaction = if motion_active_before || force_full || needs_reconfig {
+        let active_scene: &SceneTransaction = if motion_active_before || !pending_damage.is_empty() {
             let working = match frame_scene.as_mut() {
                 Some(existing) => {
                     existing.copy_from(base_scene);
@@ -974,11 +1036,14 @@ fn run_compositor<App: CtkApp>(
                 }
                 None => frame_scene.insert(base_scene.clone()),
             };
+            pending_damage.apply_to(working);
             if motion_active_before {
                 let step = motion.apply_and_step(frame_start_ns, working);
-                if !force_full && !needs_reconfig && !scene_replaced && !step.dirty_rects.is_empty() {
+                if !working.full_redraw && !scene_replaced && !step.dirty_rects.is_empty() {
                     working.dirty_rects = step.dirty_rects;
                     working.full_redraw = false;
+                } else if !working.full_redraw && !step.dirty_rects.is_empty() {
+                    working.dirty_rects.extend_from_slice(&step.dirty_rects);
                 }
                 for (key, offset_y) in step.scroll_updates {
                     let _ = ui_tx.send(UiMsg::ScrollSync { key, offset_y });
@@ -991,9 +1056,6 @@ fn run_compositor<App: CtkApp>(
                 was_animating = false;
                 let _ = ui_tx.send(UiMsg::CompositorSettled);
             }
-            if force_full || needs_reconfig {
-                working.full_redraw = true;
-            }
             working
         } else {
             if was_animating {
@@ -1005,6 +1067,7 @@ fn run_compositor<App: CtkApp>(
 
         let Some(frame) = main_target.acquire(&device, make_config, || {
             driver.damage.clear();
+            pending_damage.mark_full();
             shared
                 .telemetry
                 .swapchain_reconfigures
@@ -1020,7 +1083,7 @@ fn run_compositor<App: CtkApp>(
             continue;
         };
 
-        let buffer_age = if needs_reconfig || force_full {
+        let buffer_age = if needs_reconfig || pending_damage.full_redraw {
             0
         } else {
             frame.buffer_age()
@@ -1132,6 +1195,8 @@ fn run_compositor<App: CtkApp>(
         has_presented_once = true;
         dirty = false;
         scene_replaced = false;
+        latest_scene_presented = true;
+        pending_damage.clear();
         dirty_input_ns = 0;
         latest_ui_build_ns = 0;
         shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
@@ -1439,5 +1504,48 @@ mod tests {
         assert_eq!(popup_frames.len(), 2);
         assert_eq!(popup_frames[1].presented_ns, 61_000_000);
         assert!(!popup_frames[1].is_menu);
+    }
+
+    #[test]
+    fn pending_scene_damage_preserves_full_redraw_and_unions_partial_rects_across_coalesced_scenes() {
+        let vp = ctk_scene::Size::new(1600.0, 1000.0);
+        let mut full_scene = SceneTransaction::empty(vp, 1.0);
+        full_scene.full_redraw = true;
+        full_scene.dirty_rects = vec![Rect::new(0.0, 0.0, 1600.0, 1000.0)];
+
+        let mut empty_follow_up = SceneTransaction::empty(vp, 1.0);
+        empty_follow_up.full_redraw = false;
+
+        let mut pending = PendingSceneDamage::default();
+        assert!(pending.is_empty());
+        pending.merge_scene(&full_scene);
+        assert!(!pending.is_empty());
+        pending.apply_to(&mut empty_follow_up);
+        assert!(empty_follow_up.full_redraw);
+        assert!(empty_follow_up.dirty_rects.is_empty());
+
+        let header = Rect::new(0.0, 0.0, 1600.0, 48.0);
+        let mut header_only = SceneTransaction::empty(vp, 1.0);
+        header_only.full_redraw = false;
+        header_only.dirty_rects = vec![header];
+        pending.apply_to(&mut header_only);
+        assert!(header_only.full_redraw);
+
+        pending.clear();
+        assert!(pending.is_empty());
+
+        let panel_a = Rect::new(0.0, 48.0, 280.0, 400.0);
+        let panel_b = Rect::new(1310.0, 560.0, 290.0, 440.0);
+        let mut partial_a = SceneTransaction::empty(vp, 1.0);
+        partial_a.full_redraw = false;
+        partial_a.dirty_rects = vec![panel_a];
+        let mut partial_b = SceneTransaction::empty(vp, 1.0);
+        partial_b.full_redraw = false;
+        partial_b.dirty_rects = vec![panel_b];
+
+        pending.merge_scene(&partial_a);
+        pending.apply_to(&mut partial_b);
+        assert!(!partial_b.full_redraw);
+        assert_eq!(partial_b.dirty_rects, vec![panel_b, panel_a]);
     }
 }

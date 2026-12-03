@@ -3722,3 +3722,37 @@ fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
         .expect("workspace-close-dialog");
     assert!(menu_pos < recovery_pos);
 }
+
+#[test]
+fn theme_switch_after_first_build_rebuilds_header_and_panels_with_full_redraw() {
+    let mut session = test_session();
+    session.dispatch(UiAction::SetTheme { theme: Some(layer_ui::Theme::Light) }).unwrap();
+    let light_snap = snap_from(&mut session, None, 1);
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&light_snap), 1_000);
+    let light_scene = host.build_scene([1600.0, 1000.0], 1.0, None, 1_000);
+    assert!(light_scene.scene.full_redraw);
+    let header_rev_0 = host.header_revision();
+    let group_revs_0 = host.group_revisions();
+    assert!(!group_revs_0.is_empty());
+
+    session.dispatch(UiAction::SetTheme { theme: Some(layer_ui::Theme::Dark) }).unwrap();
+    let dark_snap = snap_from(&mut session, Some(&light_snap), 2);
+    assert!(host.update_snapshot(dark_snap, 2_000));
+    let dark_scene = host.build_scene([1600.0, 1000.0], 1.0, None, 2_000);
+    assert!(dark_scene.scene.full_redraw);
+    assert!(host.header_revision() > header_rev_0);
+    let group_revs_1 = host.group_revisions();
+    for (id, rev0) in &group_revs_0 {
+        assert!(group_revs_1.get(id).is_some_and(|r| r > rev0), "group {id} did not rebuild on theme switch");
+    }
+
+    let override_light = host.build_scene([1600.0, 1000.0], 1.0, Some(false), 3_000);
+    assert!(override_light.scene.full_redraw);
+    assert!(host.header_revision() > header_rev_0 + 1);
+    let group_revs_2 = host.group_revisions();
+    for (id, rev1) in &group_revs_1 {
+        assert!(group_revs_2.get(id).is_some_and(|r| r > rev1), "group {id} did not rebuild on dark_override switch");
+    }
+}
