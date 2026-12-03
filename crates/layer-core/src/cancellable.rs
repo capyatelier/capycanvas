@@ -2,7 +2,9 @@
 //! on it, and worker file streams fail every operation once it is set.
 use std::{io::{self, Read, Seek, SeekFrom, Write}, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}};
 
-static WAITING: Mutex<Vec<(usize, Weak<dyn Fn() + Send + Sync>)>> = Mutex::new(Vec::new());
+type CancelWaiters = Vec<(usize, Weak<dyn Fn() + Send + Sync>)>;
+
+static WAITING: Mutex<CancelWaiters> = Mutex::new(Vec::new());
 fn address(flag: &AtomicBool) -> usize { std::ptr::from_ref(flag).addr() }
 pub fn cancel(flag: &AtomicBool) {
     flag.store(true, Ordering::Release);

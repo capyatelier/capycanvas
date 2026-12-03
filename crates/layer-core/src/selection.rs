@@ -529,7 +529,7 @@ mod selection_tests {
             let mut moved=selection.clone();moved.affine.0[4]+=1.;
             assert_eq!(moved.content_version().matches(&name),Some(false));
             moved.affine=selection.affine;assert_eq!(moved.content_version().matches(&name),Some(true));
-            moved.inverted=!selection.inverted;assert_eq!(moved.content_version().matches(&name),Some(false));
+            moved.inverted = !selection.inverted;assert_eq!(moved.content_version().matches(&name),Some(false));
             let bytes=serde_json::to_vec(&selection).unwrap();
             let restored:Selection=serde_json::from_slice(&bytes).unwrap();
             assert_eq!(restored,selection);

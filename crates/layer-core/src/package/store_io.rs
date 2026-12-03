@@ -13,6 +13,7 @@ pub struct DirectoryEntry {pub name:String,pub directory:bool}
 
 pub trait StoreFile: RangeReader {
     fn len(&self)->FileFuture<'_,u64>;
+    fn is_empty(&self)->FileFuture<'_,bool> {Box::pin(async move {Ok(self.len().await?==0)})}
     fn read_at(&self,offset:u64,length:usize)->FileFuture<'_,Arc<[u8]>>;
     fn write_at<'a>(&'a self,offset:u64,bytes:&'a [u8])->FileFuture<'a,()>;
     fn flush(&self)->FileFuture<'_,()>;
@@ -112,7 +113,9 @@ mod native {
             let mut facts=std::mem::MaybeUninit::<libc::statvfs>::uninit();
             if unsafe {libc::statvfs(path.as_ptr(),facts.as_mut_ptr())}!=0 {return Err(storage_error(std::io::Error::last_os_error()));}
             let facts=unsafe {facts.assume_init()};
-            Ok(StorageFacts {scope,available_bytes:(facts.f_bavail as u64).checked_mul(facts.f_frsize as u64),epoch})
+            #[allow(clippy::unnecessary_cast)]
+            let available_bytes=(facts.f_bavail as u64).checked_mul(facts.f_frsize as u64);
+            Ok(StorageFacts {scope,available_bytes,epoch})
         }
         #[cfg(windows)]
         {

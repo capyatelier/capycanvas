@@ -419,9 +419,9 @@ impl SessionStore {
         for id in ids {
             let location=self.index.get(id).ok_or("Missing durable resource index")?.location.range();let pack=location.pack.id;
             let extent=location.pack.extent.load(Ordering::Acquire);
-            if !extents.contains_key(&pack) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = extents.entry(pack) {
                 if location.pack.file.len().await?<extent {return Err("Recovery pack is shorter than its committed extent".into());}
-                extents.insert(pack,extent);
+                entry.insert(extent);
             }
         }Ok(extents)
     }

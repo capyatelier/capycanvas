@@ -6,7 +6,8 @@ pub fn normalize_filtered_tile(descriptor:PixelDescriptor,bytes:&[u8],crc:u32)->
     crate::tile_io::verify_crc(bytes,Some(crc))?;
     crate::raster::TileBlob::from_filtered_deflate(crate::PortableId::random(),descriptor,bytes).ok().and_then(|tile|tile.memory_compressed().ok().flatten()).ok_or_else(||crate::tile_io::MALFORMED_TILE.into())
 }
-struct Reader {backing:ImmutableBacking,ranges:Arc<Mutex<BTreeMap<(u64,usize),Arc<PackageIdentity>>>>}
+type LeaseRanges = Arc<Mutex<BTreeMap<(u64,usize),Arc<PackageIdentity>>>>;
+struct Reader {backing:ImmutableBacking,ranges:LeaseRanges}
 impl RangeReader for Reader {
     fn allocation_bytes(&self,offset:u64,length:usize)->usize {
         let input=self.backing.read_source().map_or(length,|source|source.allocation_bytes(offset,length));
@@ -46,7 +47,7 @@ pub struct PackageLease(Arc<Lease>);
 #[derive(Default)]
 pub(crate) struct WeakPackageLease(Weak<Lease>);
 impl WeakPackageLease {pub(crate) fn upgrade(&self)->Option<PackageLease> {self.0.upgrade().map(PackageLease)}}
-struct Lease {generation:crate::PortableId,backing:ImmutableBacking,reads:ReadSource,ranges:Arc<Mutex<BTreeMap<(u64,usize),Arc<PackageIdentity>>>>}
+struct Lease {generation:crate::PortableId,backing:ImmutableBacking,reads:ReadSource,ranges:LeaseRanges}
 impl PackageLease {
     pub fn new(backing:ImmutableBacking)->Self {backing.package_lease()}
     pub(crate) fn read_source(&self)->&ReadSource {&self.0.reads}

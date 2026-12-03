@@ -166,7 +166,7 @@ pub fn remap_image(source: &SourceImage, extent: [u32; 2], map: GridMap, max_byt
             output.fill(0);
             let mut decoded = Decoded {
                 tiles: Vec::with_capacity(4),
-                read: Box::new(|coordinate| source.tiles.get(&coordinate).map(|tile| decode_tile(tile)).transpose()),
+                read: Box::new(|coordinate| source.tiles.get(&coordinate).map(decode_tile).transpose()),
             };
             let keep = [[0; 2], extent.map(i64::from)];
             fill_tile(&mut output, bpp, [tx, ty], keep, source_extent, map, &mut decoded)?;

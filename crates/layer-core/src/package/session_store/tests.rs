@@ -21,8 +21,9 @@
     }
     #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
     pub(super) struct IoCounts {pub opens:u64,pub lists:u64,pub reads:u64,pub facts:u64}
+    type HeldRead = (Arc<dyn StoreFile>,u64,usize,Option<u32>,ReadCompletion);
     #[derive(Default)]
-    pub(super) struct Control {pub fault:Option<Fault>,pub(super) io:IoCounts,pub(super) space:Option<Option<u64>>,pub(super) count:usize,pub(super) operations:Vec<String>,hold_reads:bool,reads:std::collections::VecDeque<(Arc<dyn StoreFile>,u64,usize,Option<u32>,ReadCompletion)>}
+    pub(super) struct Control {pub fault:Option<Fault>,pub(super) io:IoCounts,pub(super) space:Option<Option<u64>>,pub(super) count:usize,pub(super) operations:Vec<String>,hold_reads:bool,reads:std::collections::VecDeque<HeldRead>}
     fn controls()->&'static Mutex<BTreeMap<PathBuf,Weak<Transport>>> {
         static CONTROLS:OnceLock<Mutex<BTreeMap<PathBuf,Weak<Transport>>>>=OnceLock::new();CONTROLS.get_or_init(Default::default)
     }

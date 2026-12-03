@@ -367,8 +367,10 @@ impl TileBlob {
             compressed:Arc::new(crate::raster_storage::Bytes::package(range))})
     }
     pub(crate) fn from_transferred_range(resource_id:crate::PortableId,descriptor:PixelDescriptor,range:Arc<crate::package::lease::PackageRange>,identity:Option<TileContentIdentity>)->Result<Self,String> {
-        if let Some(TileContentIdentity::Stored {bytes,crc32,descriptor:digest}|TileContentIdentity::Package {bytes,crc32,descriptor:digest,..})=identity {
-            if range.identity.integrity()!=Some(crate::authored::EncodedIntegrity {bytes,crc32}) || crate::package::session_store::tile_fingerprint(resource_id,descriptor,bytes,crc32)?!=digest {return Err("Conflicting immutable stored tile identity".into());}
+        if let Some(TileContentIdentity::Stored {bytes,crc32,descriptor:digest}|TileContentIdentity::Package {bytes,crc32,descriptor:digest,..})=identity
+            && (range.identity.integrity()!=Some(crate::authored::EncodedIntegrity {bytes,crc32}) || crate::package::session_store::tile_fingerprint(resource_id,descriptor,bytes,crc32)?!=digest)
+        {
+            return Err("Conflicting immutable stored tile identity".into());
         }
         let mut tile=Self::from_package_range(resource_id,descriptor,range)?;
         if identity.is_some() {tile.content_identity=identity;}Ok(tile)

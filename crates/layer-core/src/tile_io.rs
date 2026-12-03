@@ -837,8 +837,10 @@ mod tests {
             seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;
             let operation=(seed%10) as usize;seen[operation]+=1;let index=(seed>>16) as usize;
             match operation {
-                0|1=>if let Some(source)=&sources[index%sources.len()] {
-                    if let Ok(RangeState::Ready(bytes))=source.poll((index%128) as u64*64,64) {leases.push(bytes);}
+                0|1=>if let Some(source)=&sources[index%sources.len()]
+                    && let Ok(RangeState::Ready(bytes))=source.poll((index%128) as u64*64,64)
+                {
+                    leases.push(bytes);
                 },
                 2=>if let Some(source)=&sources[index%sources.len()] {
                     let mut wait=source.wait((index%128) as u64*64,64).unwrap();

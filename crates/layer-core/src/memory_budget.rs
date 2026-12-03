@@ -1773,7 +1773,7 @@ mod tests {
                     owners[index].0=None;
                     owners.push(register(on));
                 } else {
-                    unified=!unified;
+                    unified = !unified;
                     budget.update_device(gpu,device(unified));
                     seen.insert("unified flipped");
                 }

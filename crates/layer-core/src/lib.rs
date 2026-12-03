@@ -3805,12 +3805,16 @@ mod tests {
         let mut bad_fade = stamp.clone();
         bad_fade.path.fade_steps = 100_001;
         assert!(bad_fade.validate().is_err());
-        let mut bad_mask_contact = BrushSnapshot::default();
-        bad_mask_contact.tip = BrushTip::Mask(AssetId::from("test:mask-tip"));
-        bad_mask_contact.contact = Some(BrushContact::default());
+        let bad_mask_contact = BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from("test:mask-tip")),
+            contact: Some(BrushContact::default()),
+            ..BrushSnapshot::default()
+        };
         assert_eq!(bad_mask_contact.validate(), Err(BrushError::InvalidAdvanced));
-        let mut ok_mask_stamp = BrushSnapshot::default();
-        ok_mask_stamp.tip = BrushTip::Mask(AssetId::from("test:mask-tip"));
+        let ok_mask_stamp = BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from("test:mask-tip")),
+            ..BrushSnapshot::default()
+        };
         ok_mask_stamp.validate().unwrap();
         default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask().validate().unwrap();
     }

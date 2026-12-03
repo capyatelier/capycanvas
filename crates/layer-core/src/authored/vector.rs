@@ -31,9 +31,8 @@ pub struct IdHasher(u64);
 impl Hasher for IdHasher {
     #[inline] fn finish(&self) -> u64 { self.0 }
     #[inline] fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for word in &mut words { self.write_u64(u64::from_le_bytes(word.try_into().unwrap())); }
-        let rest = words.remainder();
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &word in words { self.write_u64(u64::from_le_bytes(word)); }
         if !rest.is_empty() { let mut word = [0; 8]; word[..rest.len()].copy_from_slice(rest); self.write_u64(u64::from_le_bytes(word)); }
     }
     #[inline] fn write_u64(&mut self, value: u64) { self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15); }

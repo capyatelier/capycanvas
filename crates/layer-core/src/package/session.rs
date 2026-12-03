@@ -58,7 +58,7 @@ impl Editor {
     }
     pub fn capture_session(&self,capture:ArtworkCapture)->Result<EditorCapture,crate::DocumentError> {
         let Editor {document,undo,redo,checkpoint:edit_checkpoint,next_checkpoint,..}=self;
-        let Document {artwork,working,revision,owner,scene_index:_,next_stroke_id:_,..}=document;
+        let Document {artwork,working,revision,owner,..}=document;
         let checkpoint=capture.checkpoint;
         if checkpoint.document!=artwork.id || checkpoint.owner!=*owner
             || checkpoint.artwork_generation!=*revision || checkpoint.working_generation!=working.generation

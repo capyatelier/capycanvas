@@ -1823,10 +1823,10 @@ mod organization_tests {
 
             let ordered = doc.ordered_layers().to_vec();
             for &h in &ordered {
-                if next_u64() % 4 == 0 {
-                    if let Some(occ) = doc.artwork.occurrences.get_mut(h) {
-                        occ.locked = true;
-                    }
+                if next_u64() % 4 == 0
+                    && let Some(occ) = doc.artwork.occurrences.get_mut(h)
+                {
+                    occ.locked = true;
                 }
             }
 
@@ -1835,12 +1835,10 @@ mod organization_tests {
                 .ordered_layers()
                 .iter()
                 .find(|&&h| reference_can_delete_layers(&doc, &[h]))
+                && let Ok(edit) = doc.delete_layers_edit(&[victim])
+                && doc.apply(edit).is_ok()
             {
-                if let Ok(edit) = doc.delete_layers_edit(&[victim]) {
-                    if doc.apply(edit).is_ok() {
-                        deleted_handle = Some(victim);
-                    }
-                }
+                deleted_handle = Some(victim);
             }
 
             let mut candidates = doc.ordered_layers().to_vec();

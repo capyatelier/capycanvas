@@ -131,7 +131,7 @@ fn heavy(size: [u32; 2], ids: &mut Ids) -> Result<Artwork> {
         let waves = waves(&mut random, size);
         let strokes = tiles(ids, RasterPlane::Color.descriptor(color), size, |origin, bytes| {
             for wave in waves.iter().filter(|wave| wave.reaches(origin)) { wave.paint(origin, size, bytes); }
-            bytes.chunks_exact(4).any(|pixel| pixel[3] > 0)
+            bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0)
         })?;
         painted.push(paint(&mut art, ids, &name, blend, raster(RasterPlane::Color, strokes), None)?);
     }
@@ -165,7 +165,7 @@ fn layers(size: [u32; 2], ids: &mut Ids) -> Result<Artwork> {
         let waves = waves(&mut random, size);
         let tiles = tiles(ids, RasterPlane::Color.descriptor(color), size, |origin, bytes| {
             for wave in waves.iter().filter(|wave| wave.reaches(origin)) { wave.paint(origin, size, bytes); }
-            bytes.chunks_exact(4).any(|pixel| pixel[3] > 0)
+            bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0)
         })?;
         paint(art, ids, name, blend, raster(RasterPlane::Color, tiles), None)
     };
@@ -193,9 +193,9 @@ fn photo_row(size: [u32; 2], y: u32, row: &mut [u8]) {
     let [width, height] = size.map(u64::from);
     let (y64, [radius, half, gap]) = (u64::from(y), rings(size));
     let band = (3 * height / 10..7 * height / 10).contains(&y64);
-    for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+    for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let x = x as u64;
-        pixel.copy_from_slice(&if band { [255; 3] } else { [(x * 255 / width) as u8, (y64 * 255 / height) as u8, 160 - ((x + y64) * 100 / (width + height)) as u8] });
+        *pixel = if band { [255; 3] } else { [(x * 255 / width) as u8, (y64 * 255 / height) as u8, 160 - ((x + y64) * 100 / (width + height)) as u8] };
     }
     let dy = (f64::from(y) + 0.5 - height as f64 / 2.).abs();
     if !band || dy > radius + half { return; }
@@ -348,7 +348,7 @@ mod tests {
             assert!(line(closed, band[0]..middle) && line(closed, middle..band[1]), "even rings are closed");
             assert_eq!(at(gapped, middle), [255; 3]);
             let clear = band[0]..middle - (radius + half) as u32 - 1;
-            assert!(clear.into_iter().all(|y| !row(y).chunks_exact(3).any(|pixel| pixel == [0; 3])), "band rows above the rings stay white");
+            assert!(clear.into_iter().all(|y| !row(y).as_chunks::<3>().0.contains(&[0; 3])), "band rows above the rings stay white");
             assert_ne!(at(0, 0), at(size[0] - 1, size[1] - 1));
         }
     }

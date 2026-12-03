@@ -68,11 +68,13 @@ pub(super) fn triggered(total:u64,dead:u64,available:Option<u64>)->bool {
     dead>total/4 || dead>DEAD_TRIGGER || available.is_some_and(|bytes|bytes<PACK_BYTES+MAX_RANGE_BYTES as u64)
 }
 
+type LivePackRanges = BTreeMap<u64,(Arc<StoreRange>,u64,u32)>;
+
 impl SessionStore {
     pub(super) fn seal_compaction_output(&mut self) {
         if self.compaction.as_ref().is_some_and(|copy|self.append.is_some_and(|(id,_)|id==copy.target)) {self.append=None;}
     }
-    fn compaction_candidate(&mut self)->Option<(Candidate,BTreeMap<u64,(Arc<StoreRange>,u64,u32)>)> {
+    fn compaction_candidate(&mut self)->Option<(Candidate,LivePackRanges)> {
         let mut identities=BTreeSet::new();
         for head in self.head.iter().chain(self.compaction_fallback.iter()) {
             for generation in std::iter::once(&head.current).chain(head.previous.as_ref()) {
@@ -82,7 +84,7 @@ impl SessionStore {
             }
         }
         self.retain_index(&identities);
-        let mut live=BTreeMap::<PortableId,BTreeMap<u64,(Arc<StoreRange>,u64,u32)>>::new();
+        let mut live=BTreeMap::<PortableId,LivePackRanges>::new();
         for entry in self.index.values() {
             let range=entry.location.range();
             live.entry(range.pack.id).or_default().entry(range.offset).or_insert((range,entry.location.length,entry.location.crc));
