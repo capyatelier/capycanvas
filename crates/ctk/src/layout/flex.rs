@@ -236,3 +236,22 @@ where I: IntoIterator<Item = f32>, I::IntoIter: Clone {
         x += w + gap;
     }
 }
+
+pub fn resize_rect_by_edges(start: Rect, delta: [f32; 2], min: [f32; 2], edges: [bool; 4]) -> Rect {
+    let mut r = start;
+    if edges[0] {
+        let new_w = (r.width - delta[0]).max(min[0]);
+        r.x += r.width - new_w;
+        r.width = new_w;
+    } else if edges[1] {
+        r.width = (r.width + delta[0]).max(min[0]);
+    }
+    if edges[2] {
+        let new_h = (r.height - delta[1]).max(min[1]);
+        r.y += r.height - new_h;
+        r.height = new_h;
+    } else if edges[3] {
+        r.height = (r.height + delta[1]).max(min[1]);
+    }
+    r
+}

@@ -2114,4 +2114,15 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     assert_eq!(up_in.messages, vec![7]);
     let up_out = crate::click_button_pointer(PointerPhase::Up, false, || 7u32);
     assert!(up_out.messages.is_empty());
+
+    let mut drag = Some(crate::OptimisticDrag::start(1u32, Some(TransformId::ROOT), [10.0, 20.0]));
+    assert_eq!(drag.as_mut().unwrap().move_to([25.0, 40.0]), [15.0, 20.0]);
+    assert!(drag.as_ref().unwrap().direct_gesture([0.0, 0.0]).is_some());
+    assert_eq!(drag.as_mut().unwrap().release([25.0, 40.0], 5), Some(TransformId::ROOT));
+    assert_eq!(crate::OptimisticDrag::reconcile(&mut drag, 4), (false, None));
+    assert_eq!(crate::OptimisticDrag::reconcile(&mut drag, 5), (true, Some(TransformId::ROOT)));
+    assert_eq!(
+        crate::resize_rect_by_edges(Rect::new(100.0, 100.0, 200.0, 150.0), [30.0, -20.0], [120.0, 80.0], [true, false, true, false]),
+        Rect::new(130.0, 80.0, 170.0, 170.0)
+    );
 }

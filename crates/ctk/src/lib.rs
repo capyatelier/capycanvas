@@ -23,12 +23,13 @@ pub use a11y::{FocusPriority, TreeBuilder};
 pub use anim::{AnimProp, Curve, EntranceTweens, Transition};
 pub use component::{
     Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
-    SliderGroup, SliderHit,
+    SliderGroup, SliderHit, cancel_controls, controls_active, controls_direct_gesture,
+    controls_revision,
 };
 pub use dispatch::{
     DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP, DoubleClickTracker,
-    Effect, EventResponse, GestureArbiter, GestureDecision, MouseButton, PointerEvent,
-    PointerPhase, PointerSource, ScrollInput, click_button_pointer,
+    Effect, EventResponse, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag,
+    PointerEvent, PointerPhase, PointerSource, ScrollInput, click_button_pointer,
 };
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
@@ -38,7 +39,7 @@ pub use hit::{
 pub use interaction::Interaction;
 pub use layout::{
     Flex, Grid, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
-    place, strip_natural_width, visible_rows,
+    place, resize_rect_by_edges, strip_natural_width, visible_rows,
 };
 pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState, DirectGestureBinding,
@@ -55,10 +56,10 @@ pub use retained::{
     SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
 };
 pub use sliders::{
-    AxisSlider, CompactSlider, GripDots, LabeledSlider, LabeledSliderLayout, MenuButton,
-    MenuButtonLayout, ScrollAreaKey, ScrollBinding, Separator, ToggleSwitch, emit_centered_icon,
-    emit_centered_text, emit_document_tab_bar, emit_equal_tab_strip, emit_menu_bar,
-    emit_pill_strip, slider_thumb_offset,
+    AxisSlider, CompactSlider, DockTabItem, GripDots, LabeledSlider, LabeledSliderLayout,
+    MenuButton, MenuButtonLayout, ScrollAreaKey, ScrollBinding, Separator, ToggleSwitch,
+    emit_centered_icon, emit_centered_text, emit_dock_tab_bar, emit_document_tab_bar,
+    emit_equal_tab_strip, emit_menu_bar, emit_pill_strip, slider_thumb_offset,
 };
 pub use style::{
     BorderTokens, ColorTokens, ElevationTokens, IconNames, IconRole, IconTokens, MotionTokens,

@@ -242,6 +242,50 @@ impl<Msg> EventResponse<Msg> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct OptimisticDrag<K> {
+    pub kind: K,
+    pub transform_id: Option<TransformId>,
+    pub origin: [f32; 2],
+    pub current: [f32; 2],
+    pub release_pending_seq: Option<u64>,
+}
+
+impl<K> OptimisticDrag<K> {
+    pub fn start(kind: K, transform_id: Option<TransformId>, origin: [f32; 2]) -> Self {
+        Self { kind, transform_id, origin, current: origin, release_pending_seq: None }
+    }
+
+    pub fn is_released(&self) -> bool { self.release_pending_seq.is_some() }
+
+    pub fn delta(&self) -> [f32; 2] { [self.current[0] - self.origin[0], self.current[1] - self.origin[1]] }
+
+    pub fn distance(&self) -> f32 { let d = self.delta(); d[0].hypot(d[1]) }
+
+    pub fn move_to(&mut self, pos: [f32; 2]) -> [f32; 2] {
+        self.current = pos;
+        self.delta()
+    }
+
+    pub fn release(&mut self, pos: [f32; 2], seq: u64) -> Option<TransformId> {
+        self.current = pos;
+        self.release_pending_seq = Some(seq);
+        self.transform_id
+    }
+
+    pub fn reconcile(slot: &mut Option<Self>, acked_seq: u64) -> (bool, Option<TransformId>) {
+        if !slot.as_ref().and_then(|d| d.release_pending_seq).is_some_and(|seq| acked_seq >= seq) {
+            return (false, None);
+        }
+        (true, slot.take().and_then(|d| d.transform_id))
+    }
+
+    pub fn direct_gesture(&self, base_offset: [f32; 2]) -> Option<crate::motion::DirectGestureBinding> {
+        if self.is_released() { return None; }
+        Some(crate::motion::DirectGestureBinding::translate(vec![self.transform_id?], self.origin, base_offset, [1.0, 1.0], 1.0e6))
+    }
+}
+
 pub fn click_button_pointer<Msg>(
     phase: PointerPhase,
     hovered: bool,

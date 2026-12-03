@@ -507,3 +507,70 @@ pub fn emit_equal_tab_strip<T, O, S: AsRef<str>>(
         );
     }
 }
+
+pub struct DockTabItem<S> {
+    pub natural_w: f32,
+    pub label: S,
+    pub icon: &'static str,
+    pub active: bool,
+    pub show_icon: bool,
+    pub show_name: bool,
+    pub preview_dx: f32,
+    pub dragged_x_w: Option<(f32, f32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_dock_tab_bar<T, O, S: AsRef<str>>(
+    rect: Rect, radii: Radii, grip_min_w: f32, min_tab_w: f32, min_text_w: f32, pad_x: f32, icon_gap: f32,
+    grip_dot_alpha: f32, grip_dot_radius: f32, grip_dot_spacing: f32,
+    items: &[DockTabItem<S>], tokens: &Tokens, tx: TransformId, clip: Option<ClipId>,
+    effect: EffectId, interactive: bool, out: &mut SubtreeBuilder<T, O>,
+    mut make_tab_hit: impl FnMut(usize) -> T, mut make_grip_hit: impl FnMut() -> T,
+) -> (Rect, Vec<Rect>) {
+    let colors = &tokens.color;
+    out.push_quad(rect, Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), ShapeKind::Squircle, colors.surface_strip.0, [0.0; 4], 0.0, tx, clip, effect);
+    let avail_tabs_w = (rect.width - grip_min_w).max(32.0);
+    let total_w: f32 = items.iter().map(|i| i.natural_w).sum();
+    let scale_w = if total_w > avail_tabs_w && total_w > 0.0 { avail_tabs_w / total_w } else { 1.0 };
+    let mut tab_rects = Vec::with_capacity(items.len());
+    let mut x = rect.x;
+    for (idx, item) in items.iter().enumerate() {
+        let w = (item.natural_w * scale_w).max(min_tab_w);
+        let base_r = Rect::new(x, rect.y, w, rect.height);
+        tab_rects.push(base_r);
+        let draw_r = match item.dragged_x_w {
+            Some((dx, dw)) => Rect::new(dx, rect.y, dw, rect.height),
+            None => base_r.translate(item.preview_dx, 0.0),
+        };
+        let show_name = item.show_name && draw_r.width >= min_text_w;
+        if item.active {
+            let tl = if idx == 0 { radii.0[0] } else { tokens.radius.tab };
+            out.push_quad(draw_r, Radii::new(tl, tokens.radius.tab, 0.0, 0.0), ShapeKind::Squircle, colors.surface.0, [0.0; 4], 0.0, tx, clip, effect);
+        }
+        let mut cx = draw_r.x + pad_x;
+        let fg = if item.active { colors.text.0 } else { colors.secondary_text.0 };
+        if item.show_icon {
+            let icon_sz = tokens.icon.sm;
+            let ix = if show_name { cx } else { draw_r.x + (draw_r.width - icon_sz) * 0.5 };
+            out.push_icon(Rect::new(ix, draw_r.y + (draw_r.height - icon_sz) * 0.5, icon_sz, icon_sz), item.icon, fg, tx, clip, effect);
+            cx += icon_sz + icon_gap;
+        }
+        if show_name {
+            let tw = (draw_r.max_x() - cx - tokens.spacing.md).max(8.0);
+            let lh = tokens.typography.body.line_height;
+            let weight = if item.active { tokens.typography.title.weight } else { tokens.typography.body.weight };
+            out.push_text(item.label.as_ref(), Rect::new(cx, draw_r.y + (draw_r.height - lh) * 0.5, tw, lh), tokens.typography.label.size, fg, weight, TextAlign::Start, tx, clip, effect);
+        }
+        if interactive { out.hits.push(base_r, true, None, make_tab_hit(idx)); }
+        x += w;
+    }
+    let grip_x = x.min(rect.max_x() - grip_min_w);
+    let grip_r = Rect::new(grip_x, rect.y, (rect.max_x() - grip_x).max(grip_min_w), rect.height);
+    let mut dots = GripDots::new(
+        Rect::new(grip_r.max_x() - 22.0, grip_r.y, 18.0, grip_r.height),
+        false, colors.secondary_text.with_alpha(grip_dot_alpha), grip_dot_radius, grip_dot_spacing,
+    );
+    crate::tree::paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, clip, effect);
+    if interactive { out.hits.push(grip_r, true, None, make_grip_hit()); }
+    (grip_r, tab_rects)
+}

@@ -1190,3 +1190,38 @@ impl<Msg> ScrollView<Msg> {
         resp
     }
 }
+
+pub fn controls_revision<Id: Eq + Hash, Meta, Msg>(
+    extra: u64,
+    sliders: Option<&SliderGroup<Id, Meta>>,
+    scroll: Option<&ScrollView<Msg>>,
+) -> u64 {
+    extra
+        .wrapping_add(sliders.map_or(0, SliderGroup::revision).wrapping_mul(31))
+        .wrapping_add(scroll.map_or(0, ScrollView::revision).wrapping_mul(131))
+}
+
+pub fn controls_active<Id: Eq + Hash, Meta, Msg>(
+    extra: bool,
+    sliders: Option<&SliderGroup<Id, Meta>>,
+    scroll: Option<&ScrollView<Msg>>,
+) -> bool {
+    extra || sliders.is_some_and(SliderGroup::has_active) || scroll.is_some_and(ScrollView::has_active_drag)
+}
+
+pub fn controls_direct_gesture<Id: Eq + Hash, Meta, Msg>(
+    sliders: Option<&SliderGroup<Id, Meta>>,
+    scroll: Option<&ScrollView<Msg>>,
+) -> Option<DirectGestureBinding> {
+    sliders.and_then(SliderGroup::direct_gesture).or_else(|| scroll.and_then(ScrollView::direct_gesture))
+}
+
+pub fn cancel_controls<Id: Clone + Eq + Hash, Meta, Msg>(
+    sliders: Option<&mut SliderGroup<Id, Meta>>,
+    scroll: Option<&mut ScrollView<Msg>>,
+    make_cancel_msg: impl FnOnce(&Id, f32) -> Msg,
+) -> EventResponse<Msg> {
+    let mut resp = sliders.map_or_else(EventResponse::default, |sg| sg.cancel(make_cancel_msg));
+    if let Some(sv) = scroll { resp.merge(sv.cancel_drag()); }
+    resp
+}

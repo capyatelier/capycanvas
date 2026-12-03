@@ -28,8 +28,9 @@ use layer_ui::{
 use ctk_scene::Rect;
 use ctk::{
     EventResponse, ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, PointerEvent,
-    PointerPhase, ScrollBinding, ScrollHitOffset, ScrollAreaKey, ScrollView, SliderGroup, SliderHit,
-    WindowCommand,
+    PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SliderGroup,
+    SliderHit, WindowCommand, cancel_controls, controls_active, controls_direct_gesture,
+    controls_revision,
 };
 use crate::SliderId;
 
@@ -163,29 +164,15 @@ pub trait PanelView: Send {
         false
     }
 
-    fn state_revision(&self) -> u64 {
-        self.extra_state_revision()
-            .wrapping_add(self.slider_group().map_or(0, SliderGroup::revision).wrapping_mul(31))
-            .wrapping_add(self.scroll_view().map_or(0, ScrollView::revision).wrapping_mul(131))
-    }
+    fn state_revision(&self) -> u64 { controls_revision(self.extra_state_revision(), self.slider_group(), self.scroll_view()) }
 
-    fn has_active_interaction(&self) -> bool {
-        self.has_extra_interaction()
-            || self.slider_group().is_some_and(SliderGroup::has_active)
-            || self.scroll_view().is_some_and(ScrollView::has_active_drag)
-    }
+    fn has_active_interaction(&self) -> bool { controls_active(self.has_extra_interaction(), self.slider_group(), self.scroll_view()) }
 
     fn on_scroll_built(&mut self, binding: ScrollBinding) {
-        if let Some(sv) = self.scroll_view_mut() {
-            sv.on_binding(binding);
-        }
+        if let Some(sv) = self.scroll_view_mut() { sv.on_binding(binding); }
     }
 
-    fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.slider_group()
-            .and_then(SliderGroup::direct_gesture)
-            .or_else(|| self.scroll_view().and_then(ScrollView::direct_gesture))
-    }
+    fn active_direct_gesture(&self) -> Option<DirectGestureBinding> { controls_direct_gesture(self.slider_group(), self.scroll_view()) }
 
     fn paint_group_body(
         &self,
@@ -254,12 +241,8 @@ pub trait PanelView: Send {
     }
 
     fn cancel_interaction(&mut self, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> {
-        let mut resp = self
-            .slider_group_mut()
-            .map_or_else(EventResponse::default, cancel_slider_group);
-        if let Some(sv) = self.scroll_view_mut() {
-            resp.merge(sv.cancel_drag());
-        }
+        let mut resp = self.slider_group_mut().map_or_else(EventResponse::default, cancel_slider_group);
+        if let Some(sv) = self.scroll_view_mut() { resp.merge(sv.cancel_drag()); }
         resp
     }
 
@@ -510,46 +493,27 @@ impl PanelRegistry {
 }
 
 pub fn handle_slider_group_pointer(
-    sliders: &mut AppSliderGroup,
-    event: &PointerEvent,
-    hit: Option<&HitTarget>,
-    hit_rect: Rect,
-    ctx: &mut PanelEventCtx<'_>,
+    sliders: &mut AppSliderGroup, event: &PointerEvent, hit: Option<&HitTarget>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
 ) -> Option<EventResponse<AppMsg>> {
     let slider_hit = match hit {
-        Some(HitTarget::Slider {
-            id,
-            transform_id,
-            track_offset,
-            vertical,
-            numeric,
-            value,
-            ..
-        }) => Some(SliderHit {
-            id,
-            transform_id: *transform_id,
-            track: track_offset.translate(hit_rect.x, hit_rect.y),
-            vertical: *vertical,
-            value: *value,
-            meta: numeric,
+        Some(HitTarget::Slider { id, transform_id, track_offset, vertical, numeric, value, .. }) => Some(SliderHit {
+            id, transform_id: *transform_id, track: track_offset.translate(hit_rect.x, hit_rect.y),
+            vertical: *vertical, value: *value, meta: numeric,
         }),
         _ => None,
     };
     sliders.handle_pointer(
-        event,
-        slider_hit,
-        || ctx.alloc_action_seq(),
+        event, slider_hit, || ctx.alloc_action_seq(),
         |numeric, current, frac| {
             let next_val = resolve_slider_position(numeric, current, frac);
-            let (fill, _) = resolve_slider_fill_and_text(numeric, next_val);
-            (next_val, fill)
+            (next_val, resolve_slider_fill_and_text(numeric, next_val).0)
         },
         |id, phase, val| slider_msg(id, pointer_to_contact(phase), val),
     )
 }
 
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> EventResponse<AppMsg> {
-    sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))
+    cancel_controls::<_, _, AppMsg>(Some(sliders), None, |id, val| slider_msg(id, ContactPhase::Cancel, val))
 }
 
 fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
@@ -563,88 +527,36 @@ fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
 
 pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppMsg {
     match id {
-        SliderId::ToolbarSize(_) => AppMsg::Ui(UiAction::SetToolSetting {
-            id: "size".into(),
-            value,
-        }),
+        SliderId::ToolbarSize(_) => AppMsg::Ui(UiAction::SetToolSetting { id: "size".into(), value }),
         SliderId::ToolbarStrength(_) => AppMsg::Ui(UiAction::SetBrushStrength { value }),
-        SliderId::ToolSetting(setting_id) => AppMsg::Ui(UiAction::ToolSettingContact {
-            id: (*setting_id).into(),
-            phase,
-            value: Some(value),
-        }),
+        SliderId::ToolSetting(setting_id) => AppMsg::Ui(UiAction::ToolSettingContact { id: (*setting_id).into(), phase, value: Some(value) }),
         SliderId::LayerOpacity(layer) => AppMsg::Ui(UiAction::Effect {
-            action: EffectAction::Gesture {
-                phase,
-                action: Box::new(EffectAction::LayerOpacity {
-                    layer: *layer,
-                    opacity: value,
-                }),
-            },
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::LayerOpacity { layer: *layer, opacity: value }) },
         }),
         SliderId::LayerProperty { layer, key } => AppMsg::Ui(UiAction::Effect {
-            action: EffectAction::Gesture {
-                phase,
-                action: Box::new(EffectAction::Number {
-                    layer: *layer,
-                    key: key.clone(),
-                    operation: NumericOperation::Value {
-                        value: f64::from(value),
-                    },
-                }),
-            },
+            action: EffectAction::Gesture { phase, action: Box::new(EffectAction::Number { layer: *layer, key: key.clone(), operation: NumericOperation::Value { value: f64::from(value) } }) },
         }),
-        SliderId::ProofNumber(key) => AppMsg::Proof(ProofAction::Number {
-            key: (*key).into(),
-            value: f64::from(value),
-            phase: Some(phase),
-        }),
+        SliderId::ProofNumber(key) => AppMsg::Proof(ProofAction::Number { key: (*key).into(), value: f64::from(value), phase: Some(phase) }),
     }
 }
 
-pub fn handle_action_button_pointer(
-    event: &PointerEvent,
-    hit: Option<&HitTarget>,
-) -> EventResponse<AppMsg> {
-    if event.phase != PointerPhase::Down {
-        return EventResponse::default();
-    }
-    match hit {
-        Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action }) => {
-            EventResponse::action(AppMsg::Ui(action.clone()))
-        }
+pub fn handle_action_button_pointer(event: &PointerEvent, hit: Option<&HitTarget>) -> EventResponse<AppMsg> {
+    match (event.phase, hit) {
+        (PointerPhase::Down, Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action })) => EventResponse::action(AppMsg::Ui(action.clone())),
         _ => EventResponse::default(),
     }
 }
 
-pub fn handle_scroll_view_pointer(
-    scroll: &mut ScrollView<AppMsg>,
-    event: &PointerEvent,
-    hit: Option<&HitTarget>,
-    ctx: &PanelEventCtx<'_>,
-) -> EventResponse<AppMsg> {
-    let (area, tap_msg) = if event.phase == PointerPhase::Down {
-        match hit {
-            Some(HitTarget::ScrollArea {
-                key,
-                transform_id,
-                max_scroll_y,
-            }) => (
-                ctx.property_nodes
-                    .scroll(*key)
-                    .map(|b| (b.scroll_id, *transform_id, *max_scroll_y)),
-                None,
-            ),
-            Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action }) => {
-                let area = hit_test_scroll(ctx.hits, event.pos)
-                    .filter(|(_, key, ..)| *key == scroll.key())
-                    .map(|(_, _, sid, tx, max_y, _)| (sid, tx, max_y));
-                (area, Some(AppMsg::Ui(action.clone())))
-            }
-            _ => (None, None),
+pub fn handle_scroll_view_pointer(scroll: &mut ScrollView<AppMsg>, event: &PointerEvent, hit: Option<&HitTarget>, ctx: &PanelEventCtx<'_>) -> EventResponse<AppMsg> {
+    let (area, tap_msg) = match (event.phase, hit) {
+        (PointerPhase::Down, Some(HitTarget::ScrollArea { key, transform_id, max_scroll_y })) => {
+            (ctx.property_nodes.scroll(*key).map(|b| (b.scroll_id, *transform_id, *max_scroll_y)), None)
         }
-    } else {
-        (None, None)
+        (PointerPhase::Down, Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action })) => (
+            hit_test_scroll(ctx.hits, event.pos).filter(|(_, key, ..)| *key == scroll.key()).map(|(_, _, sid, tx, max_y, _)| (sid, tx, max_y)),
+            Some(AppMsg::Ui(action.clone())),
+        ),
+        _ => (None, None),
     };
     scroll.handle_pointer(event, area, tap_msg)
 }

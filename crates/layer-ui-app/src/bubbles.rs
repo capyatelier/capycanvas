@@ -7,8 +7,8 @@ use layer_ui::{
 };
 use ctk_scene::{Color, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
 use ctk::{
-    AnimProp, AnimTarget, CompositorMotionState, Effect, EventResponse, Interaction, PaintCtx,
-    PointerEvent, PointerPhase, StillBackdropRect, Variant, Widget,
+    AnimProp, AnimTarget, CompositorMotionState, Effect, EventResponse, Interaction,
+    OptimisticDrag, PaintCtx, PointerEvent, PointerPhase, StillBackdropRect, Variant, Widget,
 };
 
 use crate::hit::{HitRegistry, HitTarget};
@@ -22,20 +22,16 @@ use crate::theme::{CapyTokens, InkVariant, SurfaceVariant, selected_if};
 pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
 
 #[derive(Clone, Copy, Debug)]
-struct BubbleDrag {
+struct BubbleDragKind {
     id: u32,
-    transform_id: Option<TransformId>,
-    origin: [f32; 2],
-    current: [f32; 2],
     start_center: [f32; 2],
-    release_pending_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BubblesController {
     stamp_textures: HashMap<u32, u64>,
     stamp_gens: HashMap<u32, u64>,
-    drag: Option<BubbleDrag>,
+    drag: Option<OptimisticDrag<BubbleDragKind>>,
 }
 
 impl BubblesController {
@@ -44,16 +40,8 @@ impl BubblesController {
     pub fn has_active_interaction(&self) -> bool { self.drag.is_some() }
 
     pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        let drag = self.drag.as_ref().filter(|d| d.release_pending_seq.is_none())?;
-        let tx = drag.transform_id?;
-        Some(DirectGestureBinding::Translate {
-            transforms: vec![tx],
-            origin: drag.origin,
-            base_offset: drag.start_center,
-            axis_mask: [1.0, 1.0],
-            clamp_min: [-1.0e6, -1.0e6],
-            clamp_max: [1.0e6, 1.0e6],
-        })
+        let drag = self.drag.as_ref()?;
+        drag.direct_gesture(drag.kind.start_center)
     }
 
     pub fn set_stamp_texture(&mut self, bubble_id: u32, texture_id: Option<u64>) -> bool {
@@ -69,14 +57,15 @@ impl BubblesController {
     }
 
     pub(crate) fn sync_drag_transform(&mut self, id: u32, tx: TransformId) {
-        if let Some(drag) = self.drag.as_mut().filter(|d| d.id == id) {
+        if let Some(drag) = self.drag.as_mut().filter(|d| d.kind.id == id) {
             drag.transform_id = Some(tx);
         }
     }
 
     pub(crate) fn center_for(&self, id: u32, snapshot: &UiSnapshot, motion: &CompositorMotionState, tx: Option<TransformId>) -> [f32; 2] {
-        if let Some(drag) = self.drag.filter(|d| d.id == id) {
-            return [drag.start_center[0] + (drag.current[0] - drag.origin[0]), drag.start_center[1] + (drag.current[1] - drag.origin[1])];
+        if let Some(drag) = self.drag.filter(|d| d.kind.id == id) {
+            let d = drag.delta();
+            return [drag.kind.start_center[0] + d[0], drag.kind.start_center[1] + d[1]];
         }
         if let Some(spring) = tx.and_then(|tx| motion.animation(AnimTarget::Transform(tx), AnimProp::Translation)) {
             return spring.value;
@@ -85,11 +74,7 @@ impl BubblesController {
     }
 
     pub fn reconcile(&mut self, acked_action_seq: u64) -> Option<TransformId> {
-        if self.drag.as_ref().and_then(|d| d.release_pending_seq).is_some_and(|seq| acked_action_seq >= seq) {
-            self.drag.take().and_then(|d| d.transform_id)
-        } else {
-            None
-        }
+        OptimisticDrag::reconcile(&mut self.drag, acked_action_seq).1
     }
 
     pub(crate) fn handle_pointer_in(state: &mut HostState, event: &PointerEvent, hit: Option<&HitTarget>) -> EventResponse<AppMsg> {
@@ -106,7 +91,7 @@ impl BubblesController {
                         .map_or(event.pos, |p| p.center);
                     let tx = state.property_nodes.transform(&PropertyTarget::Bubble(*id)).or(Some(*transform_id));
                     state.glass.mark_moving(GlassSurfaceId::Bubble(*id));
-                    state.bubbles.drag = Some(BubbleDrag { id: *id, transform_id: tx, origin: event.pos, current: event.pos, start_center, release_pending_seq: None });
+                    state.bubbles.drag = Some(OptimisticDrag::start(BubbleDragKind { id: *id, start_center }, tx, event.pos));
                     EventResponse::action(drag_msg(*id, ContactPhase::Down)).with_capture().with_glass_changed()
                 }
                 Some(HitTarget::BubbleHistoryHalf { index, .. }) => {
@@ -122,26 +107,21 @@ impl BubblesController {
                 _ => EventResponse::default(),
             },
             PointerPhase::Move => {
-                let Some(drag) = state.bubbles.drag.as_mut().filter(|d| d.release_pending_seq.is_none()) else {
-                    return EventResponse::default();
-                };
-                drag.current = event.pos;
-                let next_center = [drag.start_center[0] + (event.pos[0] - drag.origin[0]), drag.start_center[1] + (event.pos[1] - drag.origin[1])];
-                let mut resp = EventResponse::action(drag_msg(drag.id, ContactPhase::Move));
+                let Some(drag) = state.bubbles.drag.as_mut().filter(|d| !d.is_released()) else { return EventResponse::default(); };
+                let d = drag.move_to(event.pos);
+                let next_center = [drag.kind.start_center[0] + d[0], drag.kind.start_center[1] + d[1]];
+                let mut resp = EventResponse::action(drag_msg(drag.kind.id, ContactPhase::Move));
                 resp.effects.extend(drag.transform_id.map(|tx| Effect::OverrideTransform(tx, next_center)));
                 resp
             }
             PointerPhase::Up => {
-                let Some(drag) = state.bubbles.drag.as_mut().filter(|d| d.release_pending_seq.is_none()) else {
-                    return EventResponse::default();
-                };
-                drag.current = event.pos;
+                let Some(drag) = state.bubbles.drag.as_mut().filter(|d| !d.is_released()) else { return EventResponse::default(); };
                 let seq = state.next_action_seq;
                 state.next_action_seq += 1;
-                drag.release_pending_seq = Some(seq);
-                EventResponse::action(drag_msg(drag.id, ContactPhase::Up))
+                let tx = drag.release(event.pos, seq);
+                EventResponse::action(drag_msg(drag.kind.id, ContactPhase::Up))
                     .with_release()
-                    .with_clear_override_opt(drag.transform_id)
+                    .with_clear_override_opt(tx)
                     .with_glass_changed()
             }
             PointerPhase::Cancel | PointerPhase::Leave => state.bubbles.cancel_interaction(event),
@@ -151,7 +131,7 @@ impl BubblesController {
     pub fn cancel_interaction(&mut self, event: &PointerEvent) -> EventResponse<AppMsg> {
         let Some(drag) = self.drag.take() else { return EventResponse::default(); };
         EventResponse::action(AppMsg::Ui(UiAction::Bubble {
-            action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id: drag.id }, phase: ContactPhase::Cancel, position: event.pos, viewport: event.viewport },
+            action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id: drag.kind.id }, phase: ContactPhase::Cancel, position: event.pos, viewport: event.viewport },
         }))
         .with_release()
         .with_clear_override_opt(drag.transform_id)

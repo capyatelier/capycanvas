@@ -33,6 +33,10 @@ pub enum DirectGestureBinding {
 }
 
 impl DirectGestureBinding {
+    pub fn translate(transforms: Vec<TransformId>, origin: [f32; 2], base_offset: [f32; 2], axis_mask: [f32; 2], clamp: f32) -> Self {
+        Self::Translate { transforms, origin, base_offset, axis_mask, clamp_min: [-clamp, -clamp], clamp_max: [clamp, clamp] }
+    }
+
     pub fn evaluate(&self, pos: [f32; 2]) -> Option<Vec<(TransformId, [f32; 2])>> {
         match self {
             Self::Translate {

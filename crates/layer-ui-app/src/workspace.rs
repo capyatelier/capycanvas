@@ -7,12 +7,13 @@ use layer_ui::{
     ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use ctk_scene::{
-    ClipId, ClipNode, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId,
+    ClipId, ClipNode, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TransformId,
 };
 use ctk::a11y::{ak_rect, labeled_button};
 use ctk::{
-    DoubleClickTracker, Effect, EventResponse, GripDots, PointerEvent, PointerPhase,
-    StillBackdropRect, SubtreePainter, paint_widget,
+    DockTabItem, DoubleClickTracker, Effect, EventResponse, GripDots, OptimisticDrag,
+    PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter, emit_dock_tab_bar, paint_widget,
+    resize_rect_by_edges,
 };
 pub use ctk::concentric_window_radii;
 
@@ -28,77 +29,20 @@ use crate::retained::{CHROME_DEP_LOCALIZATION, SubtreeBuilder, bounds_bits, rect
 use crate::theme::{CAPY_TOKENS, bounds_to_rect, rect_to_bounds};
 
 #[derive(Clone, Debug)]
-enum WorkspaceChromeDrag {
-    Divider {
-        id: u32,
-        current: [f32; 2],
-        optimistic_layout: DockLayout,
-        release_pending_seq: Option<u64>,
-    },
-    WorkspaceItem {
-        item: DockItem,
-        group_id: Option<u32>,
-        transform_id: Option<TransformId>,
-        origin: [f32; 2],
-        current: [f32; 2],
-        frozen_tabs: Vec<TabHit>,
-        tab_clip: Option<Bounds>,
-        started_tab_drag: bool,
-        release_pending_seq: Option<u64>,
-    },
-    FloatingResize {
-        group: u32,
-        edge: ResizeEdge,
-        origin: [f32; 2],
-        current: [f32; 2],
-        start_bounds: Bounds,
-        release_pending_seq: Option<u64>,
-    },
+enum WorkspaceDragKind {
+    Divider { id: u32, optimistic_layout: DockLayout },
+    WorkspaceItem { item: DockItem, group_id: Option<u32>, frozen_tabs: Vec<TabHit>, tab_clip: Option<Bounds>, started_tab_drag: bool },
+    FloatingResize { group: u32, edge: ResizeEdge, start_bounds: Bounds },
 }
 
-impl WorkspaceChromeDrag {
-    fn release_pending_seq(&self) -> Option<u64> {
-        match self {
-            Self::Divider { release_pending_seq, .. }
-            | Self::WorkspaceItem { release_pending_seq, .. }
-            | Self::FloatingResize { release_pending_seq, .. } => *release_pending_seq,
-        }
-    }
-
-    fn is_released(&self) -> bool { self.release_pending_seq().is_some() }
-
-    fn optimistic_floating_bounds(&self, group_id: u32) -> Option<Bounds> {
-        let Self::FloatingResize { group, edge, origin, current, start_bounds, .. } = self else {
-            return None;
-        };
-        if *group != group_id { return None; }
-        let (dx, dy) = (current[0] - origin[0], current[1] - origin[1]);
-        let mut b = *start_bounds;
-        let (min_w, min_h) = (layer_ui::TOOL_PANEL_MIN_WIDTH, 80.0_f32);
-        match edge {
-            ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => {
-                let new_w = (b.width - dx).max(min_w);
-                b.x += b.width - new_w;
-                b.width = new_w;
-            }
-            ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => {
-                b.width = (b.width + dx).max(min_w);
-            }
-            _ => {}
-        }
-        match edge {
-            ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => {
-                let new_h = (b.height - dy).max(min_h);
-                b.y += b.height - new_h;
-                b.height = new_h;
-            }
-            ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => {
-                b.height = (b.height + dy).max(min_h);
-            }
-            _ => {}
-        }
-        Some(b)
-    }
+fn optimistic_floating_bounds(drag: &OptimisticDrag<WorkspaceDragKind>, group_id: u32) -> Option<Bounds> {
+    let WorkspaceDragKind::FloatingResize { group, edge, start_bounds } = &drag.kind else { return None; };
+    if *group != group_id { return None; }
+    let left = matches!(edge, ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft);
+    let right = matches!(edge, ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight);
+    let top = matches!(edge, ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight);
+    let bottom = matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight);
+    Some(rect_to_bounds(resize_rect_by_edges(bounds_to_rect(*start_bounds), drag.delta(), [layer_ui::TOOL_PANEL_MIN_WIDTH, 80.0], [left, right, top, bottom])))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +53,7 @@ enum WorkspaceClickTarget {
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceController {
-    drag: Option<WorkspaceChromeDrag>,
+    drag: Option<OptimisticDrag<WorkspaceDragKind>>,
     last_click: DoubleClickTracker<WorkspaceClickTarget>,
 }
 
@@ -117,8 +61,8 @@ impl WorkspaceController {
     pub fn new() -> Self { Self::default() }
 
     pub fn optimistic_layout(&self) -> Option<&DockLayout> {
-        match &self.drag {
-            Some(WorkspaceChromeDrag::Divider { optimistic_layout, .. }) => Some(optimistic_layout),
+        match self.drag.as_ref().map(|d| &d.kind) {
+            Some(WorkspaceDragKind::Divider { optimistic_layout, .. }) => Some(optimistic_layout),
             _ => None,
         }
     }
@@ -126,8 +70,10 @@ impl WorkspaceController {
     pub fn has_active_interaction(&self) -> bool { self.drag.is_some() }
 
     pub(crate) fn sync_drag_transform(&mut self, property_nodes: &ScenePropertyNodes) {
-        if let Some(WorkspaceChromeDrag::WorkspaceItem { group_id: Some(gid), transform_id, .. }) = self.drag.as_mut() {
-            *transform_id = property_nodes.transform(&PropertyTarget::Group(*gid));
+        if let Some(drag) = self.drag.as_mut()
+            && let WorkspaceDragKind::WorkspaceItem { group_id: Some(gid), .. } = drag.kind
+        {
+            drag.transform_id = property_nodes.transform(&PropertyTarget::Group(gid));
         }
     }
 
@@ -153,39 +99,28 @@ impl WorkspaceController {
         property_nodes: &ScenePropertyNodes,
     ) -> Option<DirectGestureBinding> {
         let drag = self.drag.as_ref().filter(|d| !d.is_released())?;
-        match drag {
-            WorkspaceChromeDrag::WorkspaceItem { transform_id: Some(tx), origin, .. } => {
-                Some(DirectGestureBinding::Translate {
-                    transforms: vec![*tx], origin: *origin, base_offset: [0.0, 0.0],
-                    axis_mask: [1.0, 1.0], clamp_min: [-1.0e6, -1.0e6], clamp_max: [1.0e6, 1.0e6],
-                })
-            }
-            WorkspaceChromeDrag::Divider { id, current, .. } => {
+        match &drag.kind {
+            WorkspaceDragKind::WorkspaceItem { .. } => drag.direct_gesture([0.0, 0.0]),
+            WorkspaceDragKind::Divider { id, .. } => {
                 let resolved = resolved?;
                 let div = resolved.dividers.iter().find(|d| d.id == *id)?;
                 let mut transforms = Vec::new();
                 let axis_mask = if div.axis == Axis::Horizontal {
-                    let right_x = div.bounds.x + div.bounds.width;
-                    for g in &resolved.groups {
-                        let overlaps_y = g.bounds.y < div.bounds.y + div.bounds.height + 16.0
-                            && g.bounds.y + g.bounds.height > div.bounds.y - 16.0;
-                        if overlaps_y && (g.bounds.x - right_x).abs() <= 20.0
-                            && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
-                        {
-                            transforms.push(tx);
-                        }
-                    }
-                    if transforms.is_empty() {
+                    let collect = |transforms: &mut Vec<TransformId>, right_side: bool| {
+                        let edge = if right_side { div.bounds.x + div.bounds.width } else { div.bounds.x };
                         for g in &resolved.groups {
                             let overlaps_y = g.bounds.y < div.bounds.y + div.bounds.height + 16.0
                                 && g.bounds.y + g.bounds.height > div.bounds.y - 16.0;
-                            if overlaps_y && ((g.bounds.x + g.bounds.width) - div.bounds.x).abs() <= 20.0
+                            let g_edge = if right_side { g.bounds.x } else { g.bounds.x + g.bounds.width };
+                            if overlaps_y && (g_edge - edge).abs() <= 20.0
                                 && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
                             {
                                 transforms.push(tx);
                             }
                         }
-                    }
+                    };
+                    collect(&mut transforms, true);
+                    if transforms.is_empty() { collect(&mut transforms, false); }
                     [1.0, 0.0]
                 } else {
                     let bottom_y = div.bounds.y + div.bounds.height;
@@ -200,12 +135,9 @@ impl WorkspaceController {
                     }
                     [0.0, 1.0]
                 };
-                (!transforms.is_empty()).then_some(DirectGestureBinding::Translate {
-                    transforms, origin: *current, base_offset: [0.0, 0.0],
-                    axis_mask, clamp_min: [-120.0, -120.0], clamp_max: [120.0, 120.0],
-                })
+                (!transforms.is_empty()).then(|| DirectGestureBinding::translate(transforms, drag.current, [0.0, 0.0], axis_mask, 120.0))
             }
-            WorkspaceChromeDrag::FloatingResize { group, edge, current, .. } => {
+            WorkspaceDragKind::FloatingResize { group, edge, .. } => {
                 let tx = property_nodes.transform(&PropertyTarget::Group(*group))?;
                 let axis_mask = match edge {
                     ResizeEdge::Left | ResizeEdge::BottomLeft => [1.0, 0.0],
@@ -213,24 +145,13 @@ impl WorkspaceController {
                     ResizeEdge::TopLeft => [1.0, 1.0],
                     ResizeEdge::Right | ResizeEdge::Bottom | ResizeEdge::BottomRight => return None,
                 };
-                Some(DirectGestureBinding::Translate {
-                    transforms: vec![tx], origin: *current, base_offset: [0.0, 0.0],
-                    axis_mask, clamp_min: [-120.0, -120.0], clamp_max: [120.0, 120.0],
-                })
+                Some(DirectGestureBinding::translate(vec![tx], drag.current, [0.0, 0.0], axis_mask, 120.0))
             }
-            _ => None,
         }
     }
 
     pub fn reconcile(&mut self, acked_action_seq: u64) -> (bool, Option<TransformId>) {
-        if !self.drag.as_ref().and_then(WorkspaceChromeDrag::release_pending_seq).is_some_and(|seq| acked_action_seq >= seq) {
-            return (false, None);
-        }
-        let tx = match self.drag.take() {
-            Some(WorkspaceChromeDrag::WorkspaceItem { transform_id, .. }) => transform_id,
-            _ => None,
-        };
-        (true, tx)
+        OptimisticDrag::reconcile(&mut self.drag, acked_action_seq)
     }
 
     pub(crate) fn handle_pointer_in(state: &mut HostState, event: &PointerEvent, hit: Option<&HitTarget>) -> EventResponse<AppMsg> {
@@ -287,9 +208,11 @@ impl WorkspaceController {
                     if let Some(res) = state.resolved.as_ref() {
                         for g in &res.groups { state.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
                     }
-                    state.workspace.drag = Some(WorkspaceChromeDrag::Divider {
-                        id: *id, current: event.pos, optimistic_layout, release_pending_seq: None,
-                    });
+                    state.workspace.drag = Some(OptimisticDrag::start(
+                        WorkspaceDragKind::Divider { id: *id, optimistic_layout },
+                        None,
+                        event.pos,
+                    ));
                     EventResponse::action(AppMsg::Ui(UiAction::DragDivider {
                         id: *id, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport,
                     }))
@@ -305,10 +228,13 @@ impl WorkspaceController {
                     let tabs = all_tabs(&state.hits);
                     let item = DockItem::Group { group: *group };
                     state.glass.mark_moving(GlassSurfaceId::Group(*group));
-                    state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {
-                        item, group_id: Some(*group), transform_id: tx, origin: event.pos, current: event.pos,
-                        frozen_tabs, tab_clip, started_tab_drag: false, release_pending_seq: None,
-                    });
+                    state.workspace.drag = Some(OptimisticDrag::start(
+                        WorkspaceDragKind::WorkspaceItem {
+                            item, group_id: Some(*group), frozen_tabs, tab_clip, started_tab_drag: false,
+                        },
+                        tx,
+                        event.pos,
+                    ));
                     EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
                         item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs,
                     }))
@@ -321,10 +247,13 @@ impl WorkspaceController {
                     let tabs = all_tabs(&state.hits);
                     let item = DockItem::Panel { panel: *panel };
                     state.glass.mark_moving(GlassSurfaceId::Group(*group));
-                    state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {
-                        item, group_id: Some(*group), transform_id: tx, origin: event.pos, current: event.pos,
-                        frozen_tabs, tab_clip, started_tab_drag: false, release_pending_seq: None,
-                    });
+                    state.workspace.drag = Some(OptimisticDrag::start(
+                        WorkspaceDragKind::WorkspaceItem {
+                            item, group_id: Some(*group), frozen_tabs, tab_clip, started_tab_drag: false,
+                        },
+                        tx,
+                        event.pos,
+                    ));
                     EventResponse::action(AppMsg::Ui(UiAction::SelectPanelTab { group: *group, panel: *panel }))
                         .with_msg(AppMsg::Ui(UiAction::DragWorkspace {
                             item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs,
@@ -337,10 +266,11 @@ impl WorkspaceController {
                         .and_then(|r| r.groups.iter().find(|g| g.id == *group))
                         .map_or_default(|g| g.bounds);
                     state.glass.mark_moving(GlassSurfaceId::Group(*group));
-                    state.workspace.drag = Some(WorkspaceChromeDrag::FloatingResize {
-                        group: *group, edge: *edge, origin: event.pos, current: event.pos,
-                        start_bounds, release_pending_seq: None,
-                    });
+                    state.workspace.drag = Some(OptimisticDrag::start(
+                        WorkspaceDragKind::FloatingResize { group: *group, edge: *edge, start_bounds },
+                        None,
+                        event.pos,
+                    ));
                     EventResponse::action(AppMsg::Ui(UiAction::ResizeFloating {
                         group: *group, edge: *edge, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport,
                     }))
@@ -351,10 +281,13 @@ impl WorkspaceController {
                     let tx = state.property_nodes.transform(&PropertyTarget::CollapsedColumn(*column)).or(Some(*transform_id));
                     let item = DockItem::Column { column: *column };
                     state.glass.mark_moving(GlassSurfaceId::CollapsedColumn(*column));
-                    state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {
-                        item, group_id: None, transform_id: tx, origin: event.pos, current: event.pos,
-                        frozen_tabs: Vec::new(), tab_clip: None, started_tab_drag: false, release_pending_seq: None,
-                    });
+                    state.workspace.drag = Some(OptimisticDrag::start(
+                        WorkspaceDragKind::WorkspaceItem {
+                            item, group_id: None, frozen_tabs: Vec::new(), tab_clip: None, started_tab_drag: false,
+                        },
+                        tx,
+                        event.pos,
+                    ));
                     EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
                         item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs: Vec::new(),
                     }))
@@ -376,19 +309,19 @@ impl WorkspaceController {
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return EventResponse::default();
                 };
-                match drag {
-                    WorkspaceChromeDrag::Divider { id, current, optimistic_layout, .. } => {
-                        *current = event.pos;
+                let delta = drag.move_to(event.pos);
+                let dist = drag.distance();
+                let tx = drag.transform_id;
+                match &mut drag.kind {
+                    WorkspaceDragKind::Divider { id, optimistic_layout } => {
                         let _ = optimistic_layout.resize_workspace(*id, event.pos, event.viewport);
                         EventResponse::action(AppMsg::Ui(UiAction::DragDivider {
                             id: *id, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport,
                         }))
                     }
-                    WorkspaceChromeDrag::WorkspaceItem { item, transform_id, origin, current, frozen_tabs, tab_clip, started_tab_drag, .. } => {
-                        *current = event.pos;
-                        let delta = [event.pos[0] - origin[0], event.pos[1] - origin[1]];
+                    WorkspaceDragKind::WorkspaceItem { item, frozen_tabs, tab_clip, started_tab_drag, .. } => {
                         let mut resp = EventResponse::consumed().with_rebuild();
-                        if matches!(item, DockItem::Panel { .. }) && !*started_tab_drag && delta[0].hypot(delta[1]) >= 4.0 {
+                        if matches!(item, DockItem::Panel { .. }) && !*started_tab_drag && dist >= 4.0 {
                             if let Some(clip) = *tab_clip {
                                 resp.messages.push(AppMsg::Ui(UiAction::BeginTabDrag { tabs: frozen_tabs.clone(), clip }));
                                 *started_tab_drag = true;
@@ -397,11 +330,10 @@ impl WorkspaceController {
                         resp.messages.push(AppMsg::Ui(UiAction::DragWorkspace {
                             item: *item, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport, tabs: all_tabs(&state.hits),
                         }));
-                        resp.effects.extend(transform_id.map(|tx| Effect::OverrideTransform(tx, delta)));
+                        resp.effects.extend(tx.map(|t| Effect::OverrideTransform(t, delta)));
                         resp
                     }
-                    WorkspaceChromeDrag::FloatingResize { group, edge, current, .. } => {
-                        *current = event.pos;
+                    WorkspaceDragKind::FloatingResize { group, edge, .. } => {
                         EventResponse::action(AppMsg::Ui(UiAction::ResizeFloating {
                             group: *group, edge: *edge, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport,
                         }))
@@ -414,30 +346,26 @@ impl WorkspaceController {
                 };
                 let seq = state.next_action_seq;
                 state.next_action_seq += 1;
-                match drag {
-                    WorkspaceChromeDrag::Divider { id, current, optimistic_layout, release_pending_seq } => {
-                        *current = event.pos;
+                drag.release(event.pos, seq);
+                let tx = drag.transform_id;
+                match &mut drag.kind {
+                    WorkspaceDragKind::Divider { id, optimistic_layout } => {
                         let _ = optimistic_layout.resize_workspace(*id, event.pos, event.viewport);
-                        *release_pending_seq = Some(seq);
                         EventResponse::action(AppMsg::Ui(UiAction::DragDivider {
                             id: *id, phase: ContactPhase::Up, position: event.pos, viewport: event.viewport,
                         }))
                         .with_release()
                         .with_glass_changed()
                     }
-                    WorkspaceChromeDrag::WorkspaceItem { item, transform_id, current, release_pending_seq, .. } => {
-                        *current = event.pos;
-                        *release_pending_seq = Some(seq);
+                    WorkspaceDragKind::WorkspaceItem { item, .. } => {
                         EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
                             item: *item, phase: ContactPhase::Up, position: event.pos, viewport: event.viewport, tabs: all_tabs(&state.hits),
                         }))
                         .with_release()
-                        .with_clear_override_opt(*transform_id)
+                        .with_clear_override_opt(tx)
                         .with_glass_changed()
                     }
-                    WorkspaceChromeDrag::FloatingResize { group, edge, current, release_pending_seq, .. } => {
-                        *current = event.pos;
-                        *release_pending_seq = Some(seq);
+                    WorkspaceDragKind::FloatingResize { group, edge, .. } => {
                         EventResponse::action(AppMsg::Ui(UiAction::ResizeFloating {
                             group: *group, edge: *edge, phase: ContactPhase::Up, position: event.pos, viewport: event.viewport,
                         }))
@@ -452,21 +380,22 @@ impl WorkspaceController {
 
     pub fn cancel_interaction(&mut self, event: &PointerEvent) -> EventResponse<AppMsg> {
         let Some(drag) = self.drag.take() else { return EventResponse::default(); };
-        match drag {
-            WorkspaceChromeDrag::Divider { id, .. } => EventResponse::action(AppMsg::Ui(UiAction::DragDivider {
+        let tx = drag.transform_id;
+        match drag.kind {
+            WorkspaceDragKind::Divider { id, .. } => EventResponse::action(AppMsg::Ui(UiAction::DragDivider {
                 id, phase: ContactPhase::Cancel, position: event.pos, viewport: event.viewport,
             }))
             .with_release()
             .with_glass_changed(),
-            WorkspaceChromeDrag::WorkspaceItem { item, transform_id, frozen_tabs, .. } => {
+            WorkspaceDragKind::WorkspaceItem { item, frozen_tabs, .. } => {
                 EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
                     item, phase: ContactPhase::Cancel, position: event.pos, viewport: event.viewport, tabs: frozen_tabs,
                 }))
                 .with_release()
-                .with_clear_override_opt(transform_id)
+                .with_clear_override_opt(tx)
                 .with_glass_changed()
             }
-            WorkspaceChromeDrag::FloatingResize { group, edge, .. } => {
+            WorkspaceDragKind::FloatingResize { group, edge, .. } => {
                 EventResponse::action(AppMsg::Ui(UiAction::ResizeFloating {
                     group, edge, phase: ContactPhase::Cancel, position: event.pos, viewport: event.viewport,
                 }))
@@ -477,11 +406,11 @@ impl WorkspaceController {
     }
 }
 
-fn is_group_dragged(group_id: u32, drag_pres: Option<&WorkspaceDragPresentation>, active_drag: Option<&WorkspaceChromeDrag>) -> bool {
+fn is_group_dragged(group_id: u32, drag_pres: Option<&WorkspaceDragPresentation>, active_drag: Option<&OptimisticDrag<WorkspaceDragKind>>) -> bool {
     if let Some(drag_group) = drag_pres.and_then(|d| d.group.as_ref()) {
         return drag_group.id == group_id;
     }
-    matches!(active_drag, Some(WorkspaceChromeDrag::WorkspaceItem { item: DockItem::Group { .. }, group_id: Some(gid), .. }) if *gid == group_id)
+    matches!(active_drag.map(|d| &d.kind), Some(WorkspaceDragKind::WorkspaceItem { item: DockItem::Group { .. }, group_id: Some(gid), .. }) if *gid == group_id)
 }
 
 fn collect_bridge_rects(ctx: &CapyCtx<'_>) -> Vec<(Rect, GlassMode, bool)> {
@@ -701,11 +630,13 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
     let mut translation = [0.0_f32, 0.0_f32];
     let mut elevated = group.floating;
 
-    if let Some(opt_bounds) = active_drag.and_then(|d| d.optimistic_floating_bounds(group.id)) {
+    if let Some(opt_bounds) = active_drag.and_then(|d| optimistic_floating_bounds(d, group.id)) {
         base_bounds = opt_bounds;
         elevated = true;
-    } else if let Some(WorkspaceChromeDrag::WorkspaceItem { item: DockItem::Group { .. }, group_id: Some(gid), origin, current, .. }) = active_drag && *gid == group.id {
-        translation = [current[0] - origin[0], current[1] - origin[1]];
+    } else if let Some(drag) = active_drag
+        && matches!(drag.kind, WorkspaceDragKind::WorkspaceItem { item: DockItem::Group { .. }, group_id: Some(gid), .. } if gid == group.id)
+    {
+        translation = drag.delta();
         if let Some(pos) = drag_pres.and_then(|d| d.group.as_ref()).filter(|p| p.id == group.id) {
             base_bounds.width = pos.bounds.width;
             base_bounds.height = pos.bounds.height;
@@ -723,7 +654,7 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
 
     let surface_id = GlassSurfaceId::Group(group.id);
     let moving_now = (elevated && (translation[0].abs() > 0.1 || translation[1].abs() > 0.1))
-        || matches!(active_drag, Some(WorkspaceChromeDrag::Divider { .. }))
+        || matches!(active_drag.map(|d| &d.kind), Some(WorkspaceDragKind::Divider { .. }))
         || (zen_mode && !group.zen_kept);
     let glass_mode = if moving_now { GlassMode::MovingOwnsBlur } else { s.glass.mode_for(surface_id) };
     let include_in_backdrops = !moving_now && s.glass.include_in_embedded_backdrops(surface_id);
@@ -1001,95 +932,37 @@ impl GroupComponent {
 }
 
 fn paint_group_tabs(
-    ctx: &CapyCtx<'_>,
-    gf: &ResolvedGroupFrame<'_>,
-    tx: TransformId,
-    group_clip: ClipId,
-    builder: &mut SubtreeBuilder,
+    ctx: &CapyCtx<'_>, gf: &ResolvedGroupFrame<'_>, tx: TransformId, group_clip: ClipId, builder: &mut SubtreeBuilder,
 ) -> (Rect, Vec<Rect>) {
-    let (colors, theme, group, rect, radii) = (&ctx.frame().tokens.color, &ctx.frame().tokens, gf.group, gf.rect, gf.radii);
-    let tab_h = theme.tab_bar_height;
-    builder.push_quad(Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), ShapeKind::Squircle, colors.surface_strip.0, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
-
-    let grip_min_w = theme.tab_grip_width.max(24.0);
-    let avail_tabs_w = (rect.width - grip_min_w).max(32.0);
-    let tab_count = group.panels.len().max(1);
-    let mut tab_widths = Vec::with_capacity(tab_count);
-    let mut total_w = 0.0_f32;
-    for (idx, panel) in group.panels.iter().enumerate() {
-        let show_name = group.tab_presentations.get(idx).is_none_or(|p| p.show_name);
-        let natural = if show_name {
-            let label = panel.localized_label(&gf.snapshot.settings.localization);
+    let (theme, group, rect) = (&ctx.frame().tokens, gf.group, gf.rect);
+    let tab_drag = gf.drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == group.id);
+    let world_origin_x = rect.x + gf.translation[0];
+    let loc = &gf.snapshot.settings.localization;
+    let items: Vec<_> = group.panels.iter().enumerate().map(|(idx, &panel)| {
+        let pres = group.tab_presentations.get(idx);
+        let show_name = pres.is_none_or(|p| p.show_name);
+        let label = panel.localized_label(loc);
+        let natural_w = if show_name {
             (label.len() as f32 * theme.tab_char_width + 34.0).clamp(theme.tab_natural_min_width, theme.tab_natural_max_width)
         } else {
             theme.tab_icon_only_width
         };
-        tab_widths.push(natural);
-        total_w += natural;
-    }
-    let scale_w = if total_w > avail_tabs_w && total_w > 0.0 { avail_tabs_w / total_w } else { 1.0 };
-
-    let tab_drag = gf.drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == group.id);
-    let world_origin_x = rect.x + gf.translation[0];
-    let mut tab_rects = Vec::with_capacity(tab_count);
-    let mut x = rect.x;
-    for (idx, panel) in group.panels.iter().enumerate() {
-        let w = (tab_widths[idx] * scale_w).max(theme.tab_min_width);
-        let base_tab_rect = Rect::new(x, rect.y, w, tab_h);
-        tab_rects.push(base_tab_rect);
-
         let preview_dx = tab_drag.and_then(|td| td.preview.offsets.iter().find(|o| o.index == idx)).map_or(0.0, |o| o.x);
-        let draw_rect = if let Some(td) = tab_drag.filter(|td| td.panel == *panel) {
-            Rect::new(rect.x + (td.preview.bounds.x - world_origin_x), rect.y, td.preview.bounds.width, tab_h)
-        } else {
-            base_tab_rect.translate(preview_dx, 0.0)
-        };
-
-        let active = *panel == group.active;
-        let pres = group.tab_presentations.get(idx);
-        let show_icon = pres.is_none_or(|p| p.show_icon);
-        let show_name = pres.is_none_or(|p| p.show_name) && draw_rect.width >= theme.tab_min_text_width;
-
-        if active {
-            let tl = if idx == 0 { radii.0[0] } else { theme.radius.tab };
-            builder.push_quad(draw_rect, Radii::new(tl, theme.radius.tab, 0.0, 0.0), ShapeKind::Squircle, colors.surface.0, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
+        let dragged_x_w = tab_drag.filter(|td| td.panel == panel)
+            .map(|td| (rect.x + (td.preview.bounds.x - world_origin_x), td.preview.bounds.width));
+        DockTabItem {
+            natural_w, label, icon: panel.icon(), active: panel == group.active,
+            show_icon: pres.is_none_or(|p| p.show_icon), show_name, preview_dx, dragged_x_w,
         }
-
-        let mut content_x = draw_rect.x + theme.tab_padding_x;
-        let fg = if active { colors.text.0 } else { colors.secondary_text.0 };
-        if show_icon {
-            let icon_sz = theme.icon.sm;
-            let ix = if show_name { content_x } else { draw_rect.x + (draw_rect.width - icon_sz) * 0.5 };
-            builder.push_icon(Rect::new(ix, draw_rect.y + (draw_rect.height - icon_sz) * 0.5, icon_sz, icon_sz), panel.icon(), fg, tx, Some(group_clip), gf.effect);
-            content_x += icon_sz + theme.tab_icon_gap;
-        }
-        if show_name {
-            let text_w = (draw_rect.max_x() - content_x - theme.spacing.md).max(8.0);
-            builder.push_text(
-                panel.localized_label(&gf.snapshot.settings.localization),
-                Rect::new(content_x, draw_rect.y + (draw_rect.height - theme.typography.body.line_height) * 0.5, text_w, theme.typography.body.line_height),
-                theme.typography.label.size, fg, if active { theme.typography.title.weight } else { theme.typography.body.weight },
-                TextAlign::Start, tx, Some(group_clip), gf.effect,
-            );
-        }
-
-        if gf.interactive {
-            builder.hits.push(base_tab_rect, true, None, HitTarget::PanelTab { group: group.id, panel: *panel, index: idx, transform_id: tx });
-        }
-        x += w;
-    }
-
-    let grip_x = x.min(rect.max_x() - grip_min_w);
-    let grip_rect = Rect::new(grip_x, rect.y, (rect.max_x() - grip_x).max(grip_min_w), tab_h);
-    let mut dots = GripDots::new(
-        Rect::new(grip_rect.max_x() - 22.0, grip_rect.y, 18.0, grip_rect.height),
-        false, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing,
-    );
-    paint_widget(&mut dots, &mut builder.list, &mut builder.clips, tx, Some(group_clip), gf.effect);
-    if gf.interactive {
-        builder.hits.push(grip_rect, true, None, HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: tx });
-    }
-    (grip_rect, tab_rects)
+    }).collect();
+    emit_dock_tab_bar(
+        Rect::new(rect.x, rect.y, rect.width, theme.tab_bar_height), gf.radii,
+        theme.tab_grip_width.max(24.0), theme.tab_min_width, theme.tab_min_text_width,
+        theme.tab_padding_x, theme.tab_icon_gap, theme.grip_dot_alpha, theme.grip_dot_radius,
+        theme.grip_dot_spacing, &items, theme, tx, Some(group_clip), gf.effect, gf.interactive, builder,
+        |idx| HitTarget::PanelTab { group: group.id, panel: group.panels[idx], index: idx, transform_id: tx },
+        || HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: tx },
+    )
 }
 
 pub(crate) fn workspace_visible(ctx: &CapyCtx<'_>) -> bool { ctx.frame().resolved.is_some() }
