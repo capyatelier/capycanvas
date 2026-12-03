@@ -1740,6 +1740,19 @@ fn frames_idle_waits_for_worker_settled_pending_work_and_settling_submission() {
 }
 
 #[test]
+fn frames_drawn_does_not_wait_for_the_renderer_to_settle() {
+    let (mut worker, _commands, _chrome, _reply) = channels(Default::default());
+    worker.report.pending_work.store(true, Ordering::Release);
+    worker.report.settling.store(true, Ordering::Release);
+    worker.settling_roots.push(layer_core::raster::RasterRevision::pending());
+    assert!(!worker.frames_idle());
+    assert!(worker.frames_drawn(), "a worker with no frame in flight has drawn its frames while refinement, presentation shaders or merges are still pending");
+
+    worker.in_flight.store(1, Ordering::Release);
+    assert!(!worker.frames_drawn(), "an in-flight frame is not drawn");
+}
+
+#[test]
 fn async_region_reply_demands_frame_work_until_consumed() {
     let (mut worker, _commands, _chrome, reply) = channels(Default::default());
     let generation = worker.region_generation;

@@ -1391,8 +1391,11 @@ impl RenderWorker {
     pub fn worker_is_retired(&self) -> bool {
         self.retirement.as_ref().is_some_and(|retirement| retirement.is_complete())
     }
-    pub fn frames_idle(&self) -> bool {
+    pub fn frames_drawn(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
+    }
+    pub fn frames_idle(&self) -> bool {
+        self.frames_drawn()
             && !self.has_pending_submission()
             && !self.report.pending_work.load(Ordering::Acquire)
             && self.report.settled.load(Ordering::Acquire)

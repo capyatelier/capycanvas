@@ -632,7 +632,7 @@ impl OwnerRuntime {
         let backend = engine.backend();
         if engine.metrics().frames <= baseline
             || !backend.startup.canvas_ready
-            || !backend.frames_idle()
+            || !backend.frames_drawn()
         {
             return;
         }
