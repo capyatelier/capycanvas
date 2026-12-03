@@ -21,12 +21,11 @@ use crate::a11y::{
     slider_node_id,
 };
 use crate::color_shaders::{GradientBarStop, GradientInterpolation, gradient_bar_cmd};
-use crate::drawers::resolve_drawer_placement;
 use crate::hit::{ComponentKey, HitTarget};
 use crate::inventory::{ElementKind, PanelInventory};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::property_nodes::PropertyTarget;
-use crate::theme::{CapyTokens, bounds_to_rect};
+use crate::theme::CapyTokens;
 
 pub mod scroll_keys {
     use ctk::ScrollAreaKey;
@@ -93,25 +92,12 @@ impl PanelA11y {
         }
     }
 
-    pub fn drawer(
-        snapshot: &UiSnapshot,
-        drawer: &ContentDrawer,
-        viewport: [f32; 2],
-        theme: &CapyTokens,
-    ) -> Self {
-        let tool_drawer = snapshot
-            .customization
-            .drawer
-            .as_ref()
-            .is_some_and(|d| std::ptr::eq(d, drawer));
+    pub fn drawer(snapshot: &UiSnapshot, drawer: &ContentDrawer, bounds: Rect) -> Self {
+        let tool_drawer = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
         let parent = match drawer.anchor {
-            DrawerAnchor::Column { group, .. } if !tool_drawer => {
-                NodeId(COLUMN_DRAWER_BASE + u64::from(group))
-            }
+            DrawerAnchor::Column { group, .. } if !tool_drawer => NodeId(COLUMN_DRAWER_BASE + u64::from(group)),
             _ => TOOL_DRAWER_NODE_ID,
         };
-        let bounds = resolve_drawer_placement(drawer, &snapshot.layout.workspace.layout, viewport, theme)
-            .map_or(Rect::ZERO, |p| bounds_to_rect(p.bounds));
         Self { parent, bounds }
     }
 }

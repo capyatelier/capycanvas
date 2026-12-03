@@ -185,8 +185,6 @@ impl HostState {
         Rect::new((vp[0] - w - 8.0).max(0.0), (vp[1] - h - 8.0).max(0.0), w.min(vp[0]), h.min(vp[1]))
     }
 
-    pub(crate) fn host_banner_rect(&self) -> Rect { toast_banner_rect(self.last_viewport) }
-
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         let max_y = self.property_nodes.scroll(key).map(|b| b.max_scroll_y);
         self.panels.sync_scroll_offset(key, offset_y, max_y)
@@ -565,7 +563,7 @@ impl WorkspaceHost {
     pub fn set_command_search_query(&mut self, query: String) { self.state.command_search_query = query; }
     pub fn scroll_layer_into_view(&mut self, layer_id: u64) -> bool { self.state.scroll_layer_into_view(layer_id) }
     pub fn canvas_view_info_rect(&self) -> Rect { self.state.canvas_view_info_rect() }
-    pub fn host_banner_rect(&self) -> Rect { self.state.host_banner_rect() }
+    pub fn host_banner_rect(&self) -> Rect { toast_banner_rect(self.state.last_viewport) }
     pub fn workspace_close_recovery_open(&self) -> bool { self.state.workspace_close_recovery_open }
     pub fn window_chrome(&self) -> WindowChromeState { self.state.window_chrome.chrome() }
     pub fn window_control_labels(&self) -> WindowControlLabels<Arc<str>> { self.state.window_control_labels() }

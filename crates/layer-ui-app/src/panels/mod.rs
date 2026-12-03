@@ -57,18 +57,10 @@ pub enum AppMsg {
 }
 
 pub enum PanelHostEvent<'a> {
-    SetThumbnail {
-        layer_id: u64,
-        mask: bool,
-        revision: u64,
-        texture_id: u64,
-    },
+    SetThumbnail { layer_id: u64, mask: bool, revision: u64, texture_id: u64 },
     SetProofTextureReady(bool),
     SetInlineRenameText(&'a str),
-    SetInlineRenameRect {
-        rect: Rect,
-        scale: f32,
-    },
+    SetInlineRenameRect { rect: Rect, scale: f32 },
     CommitInlineRename,
 }
 
@@ -96,17 +88,9 @@ impl PanelDeps {
     pub const HDR: Self = Self(1 << 16);
     pub const COUNT: usize = 17;
 
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    pub const fn intersects(self, other: Self) -> bool {
-        (self.0 & other.0) != 0
-    }
-
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
+    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+    pub const fn intersects(self, other: Self) -> bool { (self.0 & other.0) != 0 }
+    pub const fn bits(self) -> u32 { self.0 }
 }
 
 pub struct PanelMeasureContext<'a> {
@@ -140,61 +124,25 @@ pub trait PanelView: Send {
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>);
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
 
-    fn scroll_view(&self) -> Option<&ScrollView<AppMsg>> {
-        None
-    }
-
-    fn scroll_view_mut(&mut self) -> Option<&mut ScrollView<AppMsg>> {
-        None
-    }
-
-    fn slider_group(&self) -> Option<&AppSliderGroup> {
-        None
-    }
-
-    fn slider_group_mut(&mut self) -> Option<&mut AppSliderGroup> {
-        None
-    }
-
-    fn extra_state_revision(&self) -> u64 {
-        0
-    }
-
-    fn has_extra_interaction(&self) -> bool {
-        false
-    }
-
+    fn scroll_view(&self) -> Option<&ScrollView<AppMsg>> { None }
+    fn scroll_view_mut(&mut self) -> Option<&mut ScrollView<AppMsg>> { None }
+    fn slider_group(&self) -> Option<&AppSliderGroup> { None }
+    fn slider_group_mut(&mut self) -> Option<&mut AppSliderGroup> { None }
+    fn extra_state_revision(&self) -> u64 { 0 }
+    fn has_extra_interaction(&self) -> bool { false }
     fn state_revision(&self) -> u64 { controls_revision(self.extra_state_revision(), self.slider_group(), self.scroll_view()) }
-
     fn has_active_interaction(&self) -> bool { controls_active(self.has_extra_interaction(), self.slider_group(), self.scroll_view()) }
-
-    fn on_scroll_built(&mut self, binding: ScrollBinding) {
-        if let Some(sv) = self.scroll_view_mut() { sv.on_binding(binding); }
-    }
-
+    fn on_scroll_built(&mut self, binding: ScrollBinding) { if let Some(sv) = self.scroll_view_mut() { sv.on_binding(binding); } }
     fn active_direct_gesture(&self) -> Option<DirectGestureBinding> { controls_direct_gesture(self.slider_group(), self.scroll_view()) }
-
-    fn paint_group_body(
-        &self,
-        _layout: &DockLayout,
-        _group: &GroupPlacement,
-        body: Rect,
-        ctx: &mut PanelContentContext<'_>,
-    ) {
+    fn paint_group_body(&self, _layout: &DockLayout, _group: &GroupPlacement, body: Rect, ctx: &mut PanelContentContext<'_>) {
         self.paint(ctx, body);
     }
 
-    fn handle_pointer(
-        &mut self,
-        event: &PointerEvent,
-        hit: Option<&HitTarget>,
-        hit_rect: Rect,
-        ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        if let Some(sg) = self.slider_group_mut() {
-            if let Some(resp) = handle_slider_group_pointer(sg, event, hit, hit_rect, ctx) {
-                return resp;
-            }
+    fn handle_pointer(&mut self, event: &PointerEvent, hit: Option<&HitTarget>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> {
+        if let Some(sg) = self.slider_group_mut()
+            && let Some(resp) = handle_slider_group_pointer(sg, event, hit, hit_rect, ctx)
+        {
+            return resp;
         }
         if let Some(sv) = self.scroll_view_mut() {
             handle_scroll_view_pointer(sv, event, hit, ctx)
@@ -203,69 +151,28 @@ pub trait PanelView: Send {
         }
     }
 
-    fn handle_scroll(
-        &mut self,
-        delta: [f32; 2],
-        hit: &HitTarget,
-        _ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        let Some(sv) = self.scroll_view_mut() else {
-            return EventResponse::default();
-        };
-        if let HitTarget::ScrollArea {
-            transform_id,
-            max_scroll_y,
-            ..
-        } = hit
-        {
-            sv.handle_wheel(delta[1], *max_scroll_y, Some(*transform_id))
-        } else {
-            EventResponse::default()
+    fn handle_scroll(&mut self, delta: [f32; 2], hit: &HitTarget, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> {
+        let Some(sv) = self.scroll_view_mut() else { return EventResponse::default(); };
+        match hit {
+            HitTarget::ScrollArea { transform_id, max_scroll_y, .. } => sv.handle_wheel(delta[1], *max_scroll_y, Some(*transform_id)),
+            _ => EventResponse::default(),
         }
     }
 
-    fn handle_key(
-        &mut self,
-        _key: &KeyPress,
-        _ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        EventResponse::default()
-    }
-
-    fn handle_ime(
-        &mut self,
-        _ime: &ImeEvent,
-        _ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        EventResponse::default()
-    }
-
+    fn handle_key(&mut self, _key: &KeyPress, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> { EventResponse::default() }
+    fn handle_ime(&mut self, _ime: &ImeEvent, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> { EventResponse::default() }
     fn cancel_interaction(&mut self, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> {
         let mut resp = self.slider_group_mut().map_or_else(EventResponse::default, cancel_slider_group);
         if let Some(sv) = self.scroll_view_mut() { resp.merge(sv.cancel_drag()); }
         resp
     }
-
     fn reconcile(&mut self, snapshot: &UiSnapshot, _scale: f32) -> bool {
-        self.slider_group_mut()
-            .is_some_and(|sg| sg.reconcile(snapshot.acked_action_seq))
+        self.slider_group_mut().is_some_and(|sg| sg.reconcile(snapshot.acked_action_seq))
     }
-
-    fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
-        None
-    }
-
-    fn ime_state(&mut self) -> ImeCursorState {
-        ImeCursorState::default()
-    }
-
-    fn optimistic_sdr(&self) -> Option<SdrRendition> {
-        None
-    }
-
-    fn handle_host_event(&mut self, _event: PanelHostEvent<'_>) -> EventResponse<AppMsg> {
-        EventResponse::default()
-    }
+    fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> { None }
+    fn ime_state(&mut self) -> ImeCursorState { ImeCursorState::default() }
+    fn optimistic_sdr(&self) -> Option<SdrRendition> { None }
+    fn handle_host_event(&mut self, _event: PanelHostEvent<'_>) -> EventResponse<AppMsg> { EventResponse::default() }
 }
 
 pub struct PanelRegistry {
@@ -274,17 +181,12 @@ pub struct PanelRegistry {
 }
 
 impl Default for PanelRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl PanelRegistry {
     pub fn new() -> Self {
-        let mut reg = Self {
-            panels: HashMap::new(),
-            order: Vec::new(),
-        };
+        let mut reg = Self { panels: HashMap::new(), order: Vec::new() };
         reg.register(layers::LayersPanel::new());
         reg.register(brushes::BrushesPanel::new());
         reg.register(tool_set::ToolSetPanel::new(Panel::Tools));
@@ -313,21 +215,11 @@ impl PanelRegistry {
         self.panels.insert(id, Box::new(panel));
     }
 
-    pub fn registered_panels(&self) -> &[Panel] {
-        &self.order
-    }
-
-    pub fn get(&self, panel: Panel) -> Option<&dyn PanelView> {
-        self.panels.get(&panel).map(Box::as_ref)
-    }
-
+    pub fn registered_panels(&self) -> &[Panel] { &self.order }
+    pub fn get(&self, panel: Panel) -> Option<&dyn PanelView> { self.panels.get(&panel).map(Box::as_ref) }
     pub fn ensure_panel(&mut self, panel: Panel) {
-        if !self.panels.contains_key(&panel) {
-            self.panels
-                .insert(panel, Box::new(toolbar::ToolbarPanel::new(panel)));
-        }
+        self.panels.entry(panel).or_insert_with(|| Box::new(toolbar::ToolbarPanel::new(panel)));
     }
-
     pub fn get_mut(&mut self, panel: Panel) -> &mut dyn PanelView {
         self.ensure_panel(panel);
         self.panels.get_mut(&panel).unwrap().as_mut()
@@ -336,158 +228,73 @@ impl PanelRegistry {
     pub fn prepare_paint_ctx(&self, panel: Panel, ctx: &mut PanelContentContext<'_>) {
         if let Some(view) = self.get(panel) {
             ctx.panel_scroll_offset = view.scroll_view().map_or(0.0, ScrollView::offset_y);
-            if let Some(sg) = view.slider_group() {
-                ctx.load_sliders(sg.controller());
-            } else {
-                ctx.slider_overrides.clear();
-            }
-            if let Some(sdr) = view.optimistic_sdr() {
-                ctx.optimistic_sdr = Some(sdr);
-            }
+            if let Some(sg) = view.slider_group() { ctx.load_sliders(sg.controller()); } else { ctx.slider_overrides.clear(); }
+            if let Some(sdr) = view.optimistic_sdr() { ctx.optimistic_sdr = Some(sdr); }
         } else {
             ctx.panel_scroll_offset = 0.0;
             ctx.slider_overrides.clear();
         }
     }
 
-    pub fn paint_panel(
-        &self,
-        panel: Panel,
-        ctx: &mut PanelContentContext<'_>,
-        body: Rect,
-    ) {
+    pub fn paint_panel(&self, panel: Panel, ctx: &mut PanelContentContext<'_>, body: Rect) {
         self.prepare_paint_ctx(panel, ctx);
-        if let Some(view) = self.get(panel) {
-            view.paint(ctx, body);
-        }
+        if let Some(view) = self.get(panel) { view.paint(ctx, body); }
     }
 
-    pub fn paint_group_body(
-        &self,
-        layout: &DockLayout,
-        group: &GroupPlacement,
-        body: Rect,
-        ctx: &mut PanelContentContext<'_>,
-    ) {
+    pub fn paint_group_body(&self, layout: &DockLayout, group: &GroupPlacement, body: Rect, ctx: &mut PanelContentContext<'_>) {
         self.prepare_paint_ctx(group.active, ctx);
-        if let Some(view) = self.get(group.active) {
-            view.paint_group_body(layout, group, body, ctx);
-        }
+        if let Some(view) = self.get(group.active) { view.paint_group_body(layout, group, body, ctx); }
     }
 
-    pub fn deps(&self, panel: Panel) -> PanelDeps {
-        self.get(panel)
-            .map_or(toolbar::TOOLBAR_DEPS, PanelView::deps)
+    fn scroll_view_for(&self, key: ScrollAreaKey) -> Option<&ScrollView<AppMsg>> {
+        self.panels.values().find_map(|p| p.scroll_view().filter(|sv| sv.key() == key))
     }
 
-    pub fn state_revision(&self, panel: Panel) -> u64 {
-        self.get(panel).map_or(0, PanelView::state_revision)
-    }
-
-    pub fn has_any_active_interaction(&self) -> bool {
-        self.panels
-            .values()
-            .any(|p| p.has_active_interaction())
-    }
-
-    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 {
-        self.panels
-            .values()
-            .find_map(|p| p.scroll_view().filter(|sv| sv.key() == key))
-            .map_or(0.0, ScrollView::offset_y)
-    }
-
-    pub fn built_scroll_offset(&self, key: ScrollAreaKey) -> f32 {
-        self.panels
-            .values()
-            .find_map(|p| p.scroll_view().filter(|sv| sv.key() == key))
-            .map_or(0.0, ScrollView::built_offset_y)
-    }
-
-    pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.panels
-            .values()
-            .find_map(|p| p.active_direct_gesture())
-    }
+    pub fn deps(&self, panel: Panel) -> PanelDeps { self.get(panel).map_or(toolbar::TOOLBAR_DEPS, PanelView::deps) }
+    pub fn state_revision(&self, panel: Panel) -> u64 { self.get(panel).map_or(0, PanelView::state_revision) }
+    pub fn has_any_active_interaction(&self) -> bool { self.panels.values().any(|p| p.has_active_interaction()) }
+    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.scroll_view_for(key).map_or(0.0, ScrollView::offset_y) }
+    pub fn built_scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.scroll_view_for(key).map_or(0.0, ScrollView::built_offset_y) }
+    pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> { self.panels.values().find_map(|p| p.active_direct_gesture()) }
 
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
-        let mut changed = false;
-        for panel in self.panels.values_mut() {
-            if let Some(sv) = panel.scroll_view_mut().filter(|sv| sv.key() == key) {
-                changed |= sv.sync_offset(offset_y, max_y);
-            }
-        }
-        changed
+        self.panels.values_mut().fold(false, |changed, p| {
+            changed | p.scroll_view_mut().filter(|sv| sv.key() == key).is_some_and(|sv| sv.sync_offset(offset_y, max_y))
+        })
     }
 
     pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) {
         for panel in self.panels.values_mut() {
-            if panel.scroll_view().is_some_and(|sv| sv.key() == key) {
-                panel.on_scroll_built(binding);
-            }
+            if panel.scroll_view().is_some_and(|sv| sv.key() == key) { panel.on_scroll_built(binding); }
         }
     }
 
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> {
-        self.panels.values().find_map(|p| {
-            p.slider_group()
-                .filter(|sg| sg.accepts(id))
-                .and_then(|sg| sg.optimistic_value(id))
-        })
+        self.panels.values().find_map(|p| p.slider_group().filter(|sg| sg.accepts(id)).and_then(|sg| sg.optimistic_value(id)))
     }
 
-    pub fn set_slider_value(
-        &mut self,
-        id: &SliderId,
-        value: f32,
-        phase: ContactPhase,
-        release_seq: Option<u64>,
-    ) -> EventResponse<AppMsg> {
+    pub fn set_slider_value(&mut self, id: &SliderId, value: f32, phase: ContactPhase, release_seq: Option<u64>) -> EventResponse<AppMsg> {
         let mut combined = EventResponse::default();
         let mut emitted_msg = false;
         for panel in self.panels.values_mut() {
             if let Some(sg) = panel.slider_group_mut().filter(|sg| sg.accepts(id)) {
                 let mut resp = sg.set_value(id.clone(), value, release_seq, slider_msg(id, phase, value));
-                if emitted_msg {
-                    resp.messages.clear();
-                } else if !resp.messages.is_empty() {
-                    emitted_msg = true;
-                }
+                if emitted_msg { resp.messages.clear(); } else if !resp.messages.is_empty() { emitted_msg = true; }
                 combined.merge(resp);
             }
         }
-        if !emitted_msg {
-            combined.messages.push(slider_msg(id, phase, value));
-        }
+        if !emitted_msg { combined.messages.push(slider_msg(id, phase, value)); }
         combined
     }
 
     pub fn reconcile_all(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {
-        let mut changed = false;
-        for panel in self.panels.values_mut() {
-            changed |= panel.reconcile(snapshot, scale);
-        }
-        changed
+        self.panels.values_mut().fold(false, |changed, p| changed | p.reconcile(snapshot, scale))
     }
 
-    pub fn optimistic_sdr(&self) -> Option<SdrRendition> {
-        self.get(Panel::Proof).and_then(PanelView::optimistic_sdr)
-    }
-
-    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
-        self.get(Panel::Layers)
-            .and_then(PanelView::inline_rename_editor)
-    }
-
-    pub fn ime_state(&mut self) -> ImeCursorState {
-        self.get_mut(Panel::Layers).ime_state()
-    }
-
-    pub fn send_host_event(
-        &mut self,
-        panel: Panel,
-        event: PanelHostEvent<'_>,
-    ) -> EventResponse<AppMsg> {
+    pub fn optimistic_sdr(&self) -> Option<SdrRendition> { self.get(Panel::Proof).and_then(PanelView::optimistic_sdr) }
+    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> { self.get(Panel::Layers).and_then(PanelView::inline_rename_editor) }
+    pub fn ime_state(&mut self) -> ImeCursorState { self.get_mut(Panel::Layers).ime_state() }
+    pub fn send_host_event(&mut self, panel: Panel, event: PanelHostEvent<'_>) -> EventResponse<AppMsg> {
         self.get_mut(panel).handle_host_event(event)
     }
 }
@@ -584,94 +391,43 @@ pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAc
     UiAction::MeasureHeader { height, items }
 }
 
-pub fn measure_panel_batch(
-    snapshot: &UiSnapshot,
-    viewport: [f32; 2],
-    scale: f32,
-    dark: bool,
-    generation: u64,
-) -> PanelMeasurementBatch {
+pub fn measure_panel_batch(snapshot: &UiSnapshot, viewport: [f32; 2], scale: f32, dark: bool, generation: u64) -> PanelMeasurementBatch {
     let theme = &CAPY_TOKENS;
     let registry = PanelRegistry::new();
     let context = PanelMetricContext {
-        generation: generation.max(1),
-        scale: scale.clamp(0.5, 8.0),
-        layout_grid: 1.0,
-        text_scale: 1.0,
+        generation: generation.max(1), scale: scale.clamp(0.5, 8.0), layout_grid: 1.0, text_scale: 1.0,
         style: metric_style_tag(snapshot.settings.platform, scale, dark),
     };
-    let empty = PanelMeasurementBatch {
-        context: context.clone(),
-        reports: Vec::new(),
-    };
-    let requests = snapshot
-        .layout_input
-        .with_panel_measurements(empty)
+    let requests = snapshot.layout_input
+        .with_panel_measurements(PanelMeasurementBatch { context: context.clone(), reports: Vec::new() })
         .map(|input| input.resolve(viewport).measurement_requests)
         .unwrap_or_default();
-
     let pad = theme.spacing.panel_inset;
-    let doc_size = snapshot
-        .document
-        .tabs
-        .iter()
-        .find(|t| t.active)
+    let doc_size = snapshot.document.tabs.iter().find(|t| t.active)
         .or_else(|| snapshot.document.tabs.first())
-        .map(|t| [t.width, t.height])
-        .unwrap_or([2048, 1536]);
-
-    let reports = requests
-        .into_iter()
-        .map(|request| {
-            let width = request.width.max(100.0);
-            let inner_width = (width - pad * 2.0).max(32.0);
-            let measure_ctx = PanelMeasureContext {
-                snapshot,
-                theme,
-                width,
-                inner_width,
-                doc_size,
-            };
-            let (content_height, scroll) = registry
-                .get(request.identity.panel)
-                .map_or((200.0, None), |view| view.measure(&measure_ctx));
-            let title = request
-                .identity
-                .panel
-                .localized_label(&snapshot.settings.localization);
-            let tab_w = (title.len() as f32 * theme.tab_measure_char_width + 38.0)
-                .max(theme.tab_measure_min_width);
-            PanelMeasurementReport {
-                request,
-                context: context.clone(),
-                tab_widths: Some([tab_w, theme.tab_icon_only_width]),
-                body: Some(PanelBodyMeasurement {
-                    actual_width: width,
-                    content_height,
-                    scroll,
-                }),
-            }
-        })
-        .collect();
-
+        .map_or([2048, 1536], |t| [t.width, t.height]);
+    let reports = requests.into_iter().map(|request| {
+        let width = request.width.max(100.0);
+        let measure_ctx = PanelMeasureContext { snapshot, theme, width, inner_width: (width - pad * 2.0).max(32.0), doc_size };
+        let (content_height, scroll) = registry.get(request.identity.panel).map_or((200.0, None), |v| v.measure(&measure_ctx));
+        let title = request.identity.panel.localized_label(&snapshot.settings.localization);
+        let tab_w = (title.len() as f32 * theme.tab_measure_char_width + 38.0).max(theme.tab_measure_min_width);
+        PanelMeasurementReport {
+            request, context: context.clone(),
+            tab_widths: Some([tab_w, theme.tab_icon_only_width]),
+            body: Some(PanelBodyMeasurement { actual_width: width, content_height, scroll }),
+        }
+    }).collect();
     PanelMeasurementBatch { context, reports }
 }
 
-pub(crate) fn rgb_hex(c: RgbColor) -> String {
-    ctk_scene::Color(srgb_from_rgb_color(c)).to_hex_rgb()
-}
+pub(crate) fn rgb_hex(c: RgbColor) -> String { ctk_scene::Color(srgb_from_rgb_color(c)).to_hex_rgb() }
 
 pub(crate) fn srgb_from_rgb_color(c: RgbColor) -> [f32; 4] {
     let enc = c.encoded_in(RgbSpace::Srgb).unwrap_or(c.rgba);
-    [
-        enc[0].clamp(0.0, 1.0),
-        enc[1].clamp(0.0, 1.0),
-        enc[2].clamp(0.0, 1.0),
-        1.0,
-    ]
+    [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]
 }
 
 pub(crate) fn linear_srgb_from_rgb_color(c: RgbColor) -> [f32; 4] {
-    c.linear_in(RgbSpace::Srgb)
-        .unwrap_or([c.rgba[0], c.rgba[1], c.rgba[2], c.rgba[3]])
+    c.linear_in(RgbSpace::Srgb).unwrap_or(c.rgba)
 }

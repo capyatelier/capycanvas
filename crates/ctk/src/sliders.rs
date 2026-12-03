@@ -398,6 +398,7 @@ impl Widget for GripDots {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_centered_icon<T, O>(
     rect: Rect, icon: &'static str, preferred: f32, inset: f32, min_size: f32,
     tint: Color, effect: EffectId, out: &mut SubtreeBuilder<T, O>,

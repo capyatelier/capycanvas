@@ -515,14 +515,10 @@ pub fn paint_modal_dialog<T: Clone, O: Copy>(props: ModalDialogProps<'_, T, O>, 
     }
     if !dialog_children.is_empty() {
         out.push_a11y_owned(
-            Some(props.root_id),
-            props.dialog_id,
+            Some(props.root_id), props.dialog_id,
             || {
-                let mut dialog = Node::new(Role::AlertDialog);
-                dialog.set_label(props.heading);
+                let mut dialog = container_node(Role::AlertDialog, "", props.heading, ak_rect(vp_rect), dialog_children);
                 dialog.set_description(props.description);
-                dialog.set_bounds(ak_rect(vp_rect));
-                dialog.set_children(dialog_children);
                 dialog
             },
             props.owner,

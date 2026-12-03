@@ -103,6 +103,7 @@ struct ResolvedDrawerFrame<'a> {
     snapshot: &'a UiSnapshot,
     drawer: &'a ContentDrawer,
     placement: DrawerPlacement,
+    target_rect: Rect,
     rect: Rect,
     conn_rect: Option<Rect>,
     radii: Radii,
@@ -117,6 +118,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
     let drawer = find_drawer(snapshot, key)?;
     let theme = &f.tokens;
     let target_placement = resolve_drawer_placement(drawer, layout, f.viewport, theme)?;
+    let target_rect = bounds_to_rect(target_placement.bounds);
     let progress = ctx.state().drawers.progress(key).clamp(0.0, 1.0);
     let animating = progress < 0.999;
     let placement = if animating {
@@ -136,7 +138,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
         None => (Radii::uniform(theme.radius.surface), None),
     };
     Some(ResolvedDrawerFrame {
-        snapshot, drawer, placement, rect, conn_rect, radii,
+        snapshot, drawer, placement, target_rect, rect, conn_rect, radii,
         glass_mode, include_in_backdrops, animating,
     })
 }
@@ -184,7 +186,7 @@ impl DrawerComponent {
         let clip = out.push_sheet_surface(df.rect, df.conn_rect, df.radii, df.glass_mode, df.include_in_backdrops, theme, tx, f.zen_effect);
         out.hits.push(df.rect, true, None, HitTarget::DrawerBody { drawer_key: self.key, transform_id: tx });
         out.stamp_owner(ComponentKey::Drawer(self.key));
-        let drawer_a11y = PanelA11y::drawer(df.snapshot, df.drawer, s.last_viewport, theme);
+        let drawer_a11y = PanelA11y::drawer(df.snapshot, df.drawer, df.target_rect);
         out.push_a11y(Some(WORKSPACE_CONTAINER_NODE_ID), drawer_a11y.parent, || {
             let author = match df.drawer.anchor {
                 DrawerAnchor::Column { group, .. } if drawer_a11y.parent != TOOL_DRAWER_NODE_ID => format!("column-drawer-{group}"),
