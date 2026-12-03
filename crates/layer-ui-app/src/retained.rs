@@ -1,9 +1,9 @@
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::Arc;
 
-use ctk::{DepGenerations, DepMask};
+use ctk::{DepGenerations, DepMask, hash_key};
 pub use ctk::rect_bits;
-use layer_ui::{Bounds, CommandState, UiSnapshot};
+use layer_ui::{CommandState, UiSnapshot};
 
 use crate::hit::{ComponentKey, HitTarget};
 use crate::panels::PanelDeps;
@@ -22,84 +22,41 @@ const DEP_WORKSPACE_UPDATE: u8 = 41;
 const DEP_BUBBLE_PLACEMENTS: u8 = 42;
 const DEP_LOCALIZATION: u8 = 43;
 
+pub const CHROME_DEP_HEADER: DepMask = DepMask::bit(DEP_HEADER);
+pub const CHROME_DEP_LAYOUT: DepMask = DepMask::bit(DEP_LAYOUT);
+pub const CHROME_DEP_CUSTOMIZATION: DepMask = DepMask::bit(DEP_CUSTOMIZATION);
+pub const CHROME_DEP_BUBBLES: DepMask = DepMask::bit(DEP_BUBBLES);
+pub const CHROME_DEP_THEME: DepMask = DepMask::bit(DEP_THEME);
+pub const CHROME_DEP_GLASS: DepMask = DepMask::bit(DEP_GLASS);
 pub const CHROME_DEP_HOST: DepMask = DepMask::bit(DEP_HOST);
 pub const CHROME_DEP_COMMAND_SEARCH: DepMask = DepMask::bit(DEP_COMMAND_SEARCH);
 pub const CHROME_DEP_CANVAS_BAR: DepMask = DepMask::bit(DEP_CANVAS_BAR);
-pub const CHROME_DEP_LAYOUT: DepMask = DepMask::bit(DEP_LAYOUT);
+pub const CHROME_DEP_WORKSPACE_UPDATE: DepMask = DepMask::bit(DEP_WORKSPACE_UPDATE);
 pub const CHROME_DEP_LOCALIZATION: DepMask = DepMask::bit(DEP_LOCALIZATION);
 
 const PANEL_DEPS_MASK: DepMask = DepMask::from_bits((1u64 << PanelDeps::COUNT) - 1);
 
-#[derive(Clone, Debug)]
-pub struct StateGenerations {
-    gens: DepGenerations,
-    pub header_gen: u64,
-    pub layout_gen: u64,
-    pub customization_gen: u64,
-    pub bubbles_gen: u64,
-    pub theme_gen: u64,
-    pub glass_gen: u64,
+pub const fn panel_deps_mask(mask: PanelDeps) -> DepMask {
+    DepMask::from_bits(mask.bits() as u64)
 }
 
-impl Default for StateGenerations {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Clone, Debug, Default)]
+pub struct StateGenerations {
+    gens: DepGenerations,
 }
 
 impl StateGenerations {
-    pub fn new() -> Self {
-        Self {
-            gens: DepGenerations::new(),
-            header_gen: 1,
-            layout_gen: 1,
-            customization_gen: 1,
-            bubbles_gen: 1,
-            theme_gen: 1,
-            glass_gen: 1,
-        }
-    }
-
-    pub fn bump_deps(&mut self, mask: PanelDeps) {
-        self.gens.bump(DepMask::from_bits(u64::from(mask.bits())));
-    }
-
-    pub fn bump_all_deps(&mut self) {
-        self.gens.bump(PANEL_DEPS_MASK);
-    }
-
-    pub fn bump_glass(&mut self) {
-        self.gens.bump_bit(DEP_GLASS);
-        self.glass_gen = self.gens.generation(DEP_GLASS);
-    }
-
-    pub fn bump_theme_and_header(&mut self) {
-        self.gens.bump(DepMask::bit(DEP_THEME) | DepMask::bit(DEP_HEADER));
-        self.theme_gen = self.gens.generation(DEP_THEME);
-        self.header_gen = self.gens.generation(DEP_HEADER);
-    }
-
-    pub fn deps_fingerprint(&self, mask: PanelDeps) -> u64 {
-        self.gens.stamp(DepMask::from_bits(u64::from(mask.bits())))
-    }
-
-    pub fn stamp(&self, mask: DepMask) -> u64 {
-        self.gens.stamp(mask)
-    }
-
-    fn sync_public_fields(&mut self) {
-        self.header_gen = self.gens.generation(DEP_HEADER);
-        self.layout_gen = self.gens.generation(DEP_LAYOUT);
-        self.customization_gen = self.gens.generation(DEP_CUSTOMIZATION);
-        self.bubbles_gen = self.gens.generation(DEP_BUBBLES);
-        self.theme_gen = self.gens.generation(DEP_THEME);
-        self.glass_gen = self.gens.generation(DEP_GLASS);
-    }
+    pub fn new() -> Self { Self { gens: DepGenerations::new() } }
+    pub fn bump_deps(&mut self, mask: PanelDeps) { self.gens.bump(panel_deps_mask(mask)); }
+    pub fn bump_all_deps(&mut self) { self.gens.bump(PANEL_DEPS_MASK); }
+    pub fn bump_glass(&mut self) { self.gens.bump_bit(DEP_GLASS); }
+    pub fn bump_theme_and_header(&mut self) { self.gens.bump(CHROME_DEP_THEME | CHROME_DEP_HEADER); }
+    pub fn stamp(&self, mask: DepMask) -> u64 { self.gens.stamp(mask) }
+    pub fn stamp_with<T: Hash>(&self, mask: DepMask, extra: T) -> u64 { self.gens.stamp_with(mask, extra) }
 
     pub fn update_from_snapshot(&mut self, prev: Option<&UiSnapshot>, next: &UiSnapshot) -> bool {
         let Some(prev) = prev else {
             self.gens.bump_all();
-            self.sync_public_fields();
             return true;
         };
 
@@ -269,7 +226,6 @@ impl StateGenerations {
         if dirty_deps != PanelDeps::NONE {
             self.bump_deps(dirty_deps);
         }
-        self.sync_public_fields();
         any_changed
     }
 }
@@ -282,21 +238,15 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
 pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey>;
 pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey>;
 
-pub fn bounds_bits(b: Bounds) -> [u32; 4] {
-    [b.x.to_bits(), b.y.to_bits(), b.width.to_bits(), b.height.to_bits()]
-}
-
 pub(crate) fn colors_fingerprint(t: &CapyTokens) -> u64 {
     let (c, x) = (&t.color, &t.capy_color);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    c.dark.hash(&mut h);
-    for rgba in [
-        c.surface, c.surface_strip, x.source_glass, c.surface_subtle, x.switcher_glass, c.selection,
-        x.document_tab_glass, c.text, c.secondary_text, c.accent, c.accent_fg, c.scrim, c.destructive,
-        c.destructive_fill, c.error, c.control_fill, c.control_hover, c.border, c.divider, c.shadow,
-        c.expanded_shadow, x.drop_hint_body, x.drop_hint_border,
-    ] {
-        rgba.0.map(f32::to_bits).hash(&mut h);
-    }
-    h.finish()
+    hash_key((
+        c.dark,
+        [
+            c.surface, c.surface_strip, x.source_glass, c.surface_subtle, x.switcher_glass, c.selection,
+            x.document_tab_glass, c.text, c.secondary_text, c.accent, c.accent_fg, c.scrim, c.destructive,
+            c.destructive_fill, c.error, c.control_fill, c.control_hover, c.border, c.divider, c.shadow,
+            c.expanded_shadow, x.drop_hint_body, x.drop_hint_border,
+        ].map(|rgba| rgba.0.map(f32::to_bits)),
+    ))
 }

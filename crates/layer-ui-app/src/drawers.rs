@@ -1,5 +1,3 @@
-use std::hash::{Hash, Hasher};
-
 use accesskit::{Node, Role};
 use layer_ui::{
     ColumnDrawerMeasurement, ContentDrawer, DockLayout, DrawerAnchor, DrawerPlacement, Panel,
@@ -19,7 +17,9 @@ use crate::panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput};
 use crate::panels::{AppMsg, PanelDeps};
 use crate::property_nodes::PropertyTarget;
 use crate::glass::GlassSurfaceId;
-use crate::retained::{SubtreeBuilder, rect_bits};
+use crate::retained::{
+    CHROME_DEP_CUSTOMIZATION, CHROME_DEP_LOCALIZATION, SubtreeBuilder, panel_deps_mask, rect_bits,
+};
 use crate::theme::{CAPY_TOKENS, CapyTokens, bounds_to_rect};
 
 pub fn drawer_key(anchor: DrawerAnchor) -> u32 {
@@ -158,27 +158,19 @@ impl DrawerComponent {
     pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
         let Some(df) = resolve_drawer_frame(ctx, self.key) else { return 0; };
         let (f, s) = (ctx.frame(), ctx.state());
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        rect_bits(df.rect).hash(&mut h);
-        df.conn_rect.map(rect_bits).hash(&mut h);
-        df.radii.0.map(f32::to_bits).hash(&mut h);
-        df.drawer.columns.hash(&mut h);
-        df.drawer.tabs.as_ref().map(|t| t.active).hash(&mut h);
-        if let Some(tabs) = &df.drawer.tabs { tabs.panels.hash(&mut h); }
-        let mut combined_deps = PanelDeps::NONE;
+        let (mut combined_deps, mut panel_revs) = (PanelDeps::NONE, 0xcbf2_9ce4_8422_2325_u64);
         for &panel in df.drawer.columns.iter().flatten() {
             combined_deps = combined_deps.union(s.panels.deps(panel));
-            panel.hash(&mut h);
-            s.panels.state_revision(panel).hash(&mut h);
+            panel_revs = panel_revs.wrapping_mul(0x1000_0000_01b3) ^ s.panels.state_revision(panel);
         }
-        s.generations.deps_fingerprint(combined_deps).hash(&mut h);
-        std::mem::discriminant(&df.glass_mode).hash(&mut h);
-        df.include_in_backdrops.hash(&mut h);
-        df.animating.hash(&mut h);
-        f.zen_effect.hash(&mut h);
-        f.scale.to_bits().hash(&mut h);
-        f.colors_fp.hash(&mut h);
-        h.finish()
+        s.generations.stamp_with(
+            CHROME_DEP_CUSTOMIZATION | CHROME_DEP_LOCALIZATION | panel_deps_mask(combined_deps),
+            (
+                rect_bits(df.rect), df.conn_rect.map(rect_bits), df.radii.0.map(f32::to_bits),
+                panel_revs, std::mem::discriminant(&df.glass_mode), df.include_in_backdrops,
+                df.animating, f.zen_effect, f.scale.to_bits(), f.colors_fp,
+            ),
+        )
     }
 
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {

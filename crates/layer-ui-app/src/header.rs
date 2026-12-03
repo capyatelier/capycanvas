@@ -1,4 +1,3 @@
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
@@ -28,7 +27,7 @@ use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::hit::{ComponentKey, HitTarget, WindowControlButton};
 use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppMsg;
-use crate::retained::SubtreeBuilder;
+use crate::retained::{CHROME_DEP_GLASS, CHROME_DEP_HEADER, CHROME_DEP_THEME, SubtreeBuilder};
 use crate::theme::{CAPY_TOKENS, CapyTokens, InkVariant, SurfaceVariant, bounds_to_rect, selected_if};
 
 const WINDOW_CONTROL_A11Y: WindowControlA11yIds = WindowControlA11yIds {
@@ -77,14 +76,14 @@ pub(crate) struct HeaderComponent;
 impl HeaderComponent {
     pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
         let (f, s) = (ctx.frame(), ctx.state());
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (
-            f.snapshot.is_some(), s.generations.header_gen, s.generations.theme_gen, s.generations.glass_gen,
-            f.viewport[0].to_bits(), f.scale.to_bits(), f.dark,
-            f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode),
-            f.zen_effect, f.chrome, f.window_control_states, f.colors_fp,
-        ).hash(&mut h);
-        h.finish()
+        s.generations.stamp_with(
+            CHROME_DEP_HEADER | CHROME_DEP_THEME | CHROME_DEP_GLASS,
+            (
+                f.snapshot.is_some(), f.viewport[0].to_bits(), f.scale.to_bits(), f.dark,
+                f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode),
+                f.zen_effect, f.chrome, f.window_control_states, f.colors_fp,
+            ),
+        )
     }
 
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {

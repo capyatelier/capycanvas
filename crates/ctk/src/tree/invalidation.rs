@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -101,6 +101,16 @@ impl DepGenerations {
         }
         hash
     }
+
+    pub fn stamp_with<T: Hash>(&self, mask: DepMask, extra: T) -> u64 {
+        hash_key((self.stamp(mask), extra))
+    }
+}
+
+pub fn hash_key(value: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone, Debug, PartialEq)]

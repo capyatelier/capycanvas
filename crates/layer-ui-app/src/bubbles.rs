@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 
 use layer_ui::{
     BubbleAction, BubbleGrab, BubbleKind, BubblePresentation, CommandId, ContactPhase, UiAction,
@@ -16,7 +15,7 @@ use crate::host::{CapyCtx, DirectGestureBinding, HostState};
 use crate::panels::AppMsg;
 use crate::property_nodes::PropertyTarget;
 use crate::glass::GlassSurfaceId;
-use crate::retained::SubtreeBuilder;
+use crate::retained::{CHROME_DEP_BUBBLES, SubtreeBuilder};
 use crate::theme::{CapyTokens, InkVariant, SurfaceVariant, selected_if};
 
 pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
@@ -155,19 +154,17 @@ pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
 }
 
 pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
-    let f = ctx.frame();
+    let (f, s) = (ctx.frame(), ctx.state());
     let Some(snapshot) = f.snapshot else { return 0; };
-    let s = ctx.state();
     let (lifted, glass_mode, include_in_backdrops) = bubble_glass_state(id, snapshot, s);
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.generations.bubbles_gen.hash(&mut h);
-    s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0).hash(&mut h);
-    lifted.hash(&mut h);
-    std::mem::discriminant(&glass_mode).hash(&mut h);
-    include_in_backdrops.hash(&mut h);
-    f.scale.to_bits().hash(&mut h);
-    f.colors_fp.hash(&mut h);
-    h.finish()
+    s.generations.stamp_with(
+        CHROME_DEP_BUBBLES,
+        (
+            s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0),
+            lifted, std::mem::discriminant(&glass_mode), include_in_backdrops,
+            f.scale.to_bits(), f.colors_fp,
+        ),
+    )
 }
 
 pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {

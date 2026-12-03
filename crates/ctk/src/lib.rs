@@ -81,7 +81,7 @@ pub use text_edit::{
 };
 pub use tree::{
     DepGenerations, DepMask, Element, PaintCtx, PodDamageTracker, StableTransformPool, Widget,
-    WidgetId, paint_widget,
+    WidgetId, hash_key, paint_widget,
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,

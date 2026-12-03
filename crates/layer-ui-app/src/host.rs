@@ -1,4 +1,3 @@
-use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +23,7 @@ use ctk::{
     SearchDialogProps, StableTransformPool, StillBackdropRect, Transition, WindowChromeState,
     WindowCommand, WindowControlButton, WindowControlLabels, WindowOutcome, WindowShell,
     close_menu_popup, dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
-    dispatch_pointer_event, live_scroll_hit_offsets, open_menu_popup, paint_action_bar,
+    dispatch_pointer_event, hash_key, live_scroll_hit_offsets, open_menu_popup, paint_action_bar,
     paint_modal_dialog, paint_search_dialog, paint_toast_banner, popup_pointer_click,
     toast_banner_rect,
 };
@@ -43,8 +42,8 @@ use crate::popup::{AppPopupModel, AppPopupStack, menu_sections};
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes, SliderTransformBinding};
 use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::retained::{
-    CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LOCALIZATION,
-    StateGenerations, SubtreeBuilder, bounds_bits, colors_fingerprint,
+    CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LAYOUT,
+    CHROME_DEP_LOCALIZATION, StateGenerations, SubtreeBuilder, colors_fingerprint,
 };
 use crate::theme::{
     CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, default_platform,
@@ -1203,12 +1202,11 @@ impl WorkspaceHost {
         self.state.property_nodes = property_nodes.clone();
 
         let force_full = snapshot_missing || std::mem::take(&mut self.state.pending_full_redraw);
-        let mut surface_hasher = std::collections::hash_map::DefaultHasher::new();
-        (viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits()).hash(&mut surface_hasher);
+        let surface_hash = hash_key((viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits()));
         let (scene, hits, still_backdrops) = assembly.finalize(
             viewport,
             chrome.outer_corner_radius,
-            surface_hasher.finish(),
+            surface_hash,
             force_full,
             now_ns,
             &mut self.damage,
@@ -1310,12 +1308,10 @@ fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
 fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     if f.snapshot.is_none() { return 0; }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    f.viewport.map(f32::to_bits).hash(&mut h);
-    f.scale.to_bits().hash(&mut h);
-    f.colors_fp.hash(&mut h);
-    s.generations.stamp(CHROME_DEP_HOST | CHROME_DEP_CANVAS_BAR | CHROME_DEP_LOCALIZATION).hash(&mut h);
-    h.finish()
+    s.generations.stamp_with(
+        CHROME_DEP_HOST | CHROME_DEP_CANVAS_BAR | CHROME_DEP_LOCALIZATION,
+        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp),
+    )
 }
 
 fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
@@ -1380,17 +1376,14 @@ fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
 
 fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    f.viewport.map(f32::to_bits).hash(&mut h);
-    f.scale.to_bits().hash(&mut h);
-    f.colors_fp.hash(&mut h);
-    f.resolved.map(|r| bounds_bits(r.work_area)).hash(&mut h);
-    s.workspace_close_recovery_open.hash(&mut h);
-    s.command_search_query.hash(&mut h);
-    s.generations
-        .stamp(CHROME_DEP_HOST | CHROME_DEP_COMMAND_SEARCH | CHROME_DEP_LOCALIZATION)
-        .hash(&mut h);
-    h.finish()
+    s.generations.stamp_with(
+        CHROME_DEP_HOST | CHROME_DEP_COMMAND_SEARCH | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION,
+        (
+            f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp,
+            s.workspace.optimistic_layout_key(), s.workspace_close_recovery_open,
+            s.command_search_query.as_str(),
+        ),
+    )
 }
 
 fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {

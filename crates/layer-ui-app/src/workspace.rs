@@ -1,10 +1,8 @@
-use std::hash::{Hash, Hasher};
-
 use accesskit::{Action, Node, NodeId, Rect as AkRect, Role};
 use layer_ui::{
     Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DockLayout, DrawerDismissal, Edge, GroupPlacement, MessageId, Panel, ResizeEdge,
-    ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
+    ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use ctk_scene::{
     ClipId, ClipNode, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TransformId,
@@ -12,8 +10,8 @@ use ctk_scene::{
 use ctk::a11y::{ak_rect, labeled_button};
 use ctk::{
     DockTabItem, DoubleClickTracker, Effect, EventResponse, GripDots, OptimisticDrag,
-    PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter, emit_dock_tab_bar, paint_widget,
-    resize_rect_by_edges,
+    PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter, emit_dock_tab_bar, hash_key,
+    paint_widget, resize_rect_by_edges,
 };
 pub use ctk::concentric_window_radii;
 
@@ -25,7 +23,10 @@ use crate::panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput};
 use crate::panels::AppMsg;
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
 use crate::glass::GlassSurfaceId;
-use crate::retained::{CHROME_DEP_LOCALIZATION, SubtreeBuilder, bounds_bits, rect_bits};
+use crate::retained::{
+    CHROME_DEP_CUSTOMIZATION, CHROME_DEP_GLASS, CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION,
+    CHROME_DEP_WORKSPACE_UPDATE, SubtreeBuilder, panel_deps_mask, rect_bits,
+};
 use crate::theme::{CAPY_TOKENS, bounds_to_rect, rect_to_bounds};
 
 #[derive(Clone, Debug)]
@@ -63,6 +64,14 @@ impl WorkspaceController {
     pub fn optimistic_layout(&self) -> Option<&DockLayout> {
         match self.drag.as_ref().map(|d| &d.kind) {
             Some(WorkspaceDragKind::Divider { optimistic_layout, .. }) => Some(optimistic_layout),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn optimistic_layout_key(&self) -> Option<(u32, [u32; 2])> {
+        let drag = self.drag.as_ref()?;
+        match drag.kind {
+            WorkspaceDragKind::Divider { id, .. } => Some((id, drag.current.map(f32::to_bits))),
             _ => None,
         }
     }
@@ -432,19 +441,20 @@ fn collect_bridge_rects(ctx: &CapyCtx<'_>) -> Vec<(Rect, GlassMode, bool)> {
     out
 }
 
-pub(crate) fn bridges_visible(ctx: &CapyCtx<'_>) -> bool { !collect_bridge_rects(ctx).is_empty() }
+pub(crate) fn bridges_visible(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().resolved.is_some_and(|r| {
+        r.panel_bridges().into_iter().any(|(_, _, b)| {
+            b.width() > 0.5 && matches!(b.direction, Edge::Left | Edge::Right) && b.anchor.height > 0.0
+        })
+    })
+}
 
 pub(crate) fn bridges_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
-    let f = ctx.frame();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for (rect, mode, include_in_backdrops) in collect_bridge_rects(ctx) {
-        rect_bits(rect).hash(&mut h);
-        std::mem::discriminant(&mode).hash(&mut h);
-        include_in_backdrops.hash(&mut h);
-    }
-    f.zen_effect.hash(&mut h);
-    f.colors_fp.hash(&mut h);
-    h.finish()
+    let (f, s) = (ctx.frame(), ctx.state());
+    s.generations.stamp_with(
+        CHROME_DEP_LAYOUT | CHROME_DEP_GLASS,
+        (s.workspace.optimistic_layout_key(), f.viewport.map(f32::to_bits), f.scale.to_bits(), f.zen_effect, f.colors_fp),
+    )
 }
 
 pub(crate) fn build_bridges(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
@@ -486,25 +496,6 @@ fn resolve_collapsed_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<Resolved
     Some(ResolvedCollapsedFrame { snapshot, column, rect, radii, zen_mode, mode, include_in_backdrops })
 }
 
-fn collapsed_column_items_fingerprint(snapshot: &UiSnapshot, column: &CollapsedColumnPlacement) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    column.id.hash(&mut h);
-    for group in &column.groups {
-        group.group.hash(&mut h);
-        bounds_bits(group.divider).hash(&mut h);
-        for icon in &group.icons {
-            icon.panel.hash(&mut h);
-            bounds_bits(icon.bounds).hash(&mut h);
-            icon.corner_radii.map(f32::to_bits).hash(&mut h);
-            let open = snapshot.customization.column_drawers.iter().any(|d| {
-                matches!(d.anchor, layer_ui::DrawerAnchor::Column { column: c, group: g, origin } if c == column.id && g == group.group && origin == icon.panel)
-            });
-            open.hash(&mut h);
-        }
-    }
-    h.finish()
-}
-
 pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     resolve_collapsed_frame(ctx, id).is_some()
 }
@@ -512,19 +503,14 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn collapsed_column_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     let Some(cf) = resolve_collapsed_frame(ctx, id) else { return 0; };
     let (f, s) = (ctx.frame(), ctx.state());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bounds_bits(cf.column.bounds).hash(&mut h);
-    bounds_bits(cf.column.content).hash(&mut h);
-    bounds_bits(cf.column.grip).hash(&mut h);
-    cf.radii.0.map(f32::to_bits).hash(&mut h);
-    collapsed_column_items_fingerprint(cf.snapshot, cf.column).hash(&mut h);
-    s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
-    std::mem::discriminant(&cf.mode).hash(&mut h);
-    cf.include_in_backdrops.hash(&mut h);
-    cf.zen_mode.hash(&mut h);
-    f.zen_effect.hash(&mut h);
-    f.colors_fp.hash(&mut h);
-    h.finish()
+    s.generations.stamp_with(
+        CHROME_DEP_LAYOUT | CHROME_DEP_CUSTOMIZATION | CHROME_DEP_LOCALIZATION,
+        (
+            id, s.workspace.optimistic_layout_key(), rect_bits(cf.rect), cf.radii.0.map(f32::to_bits),
+            std::mem::discriminant(&cf.mode), cf.include_in_backdrops, cf.zen_mode, f.zen_effect,
+            f.scale.to_bits(), f.colors_fp,
+        ),
+    )
 }
 
 pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
@@ -660,49 +646,6 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
     })
 }
 
-fn hash_toolbar_control(control: ToolbarControl, h: &mut impl Hasher) {
-    std::mem::discriminant(&control).hash(h);
-    match control {
-        ToolbarControl::ToolSlot { slot } => std::mem::discriminant(&slot).hash(h),
-        ToolbarControl::Command { command } => std::mem::discriminant(&command).hash(h),
-        ToolbarControl::Brush { id } => id.hash(h),
-        ToolbarControl::Size { tenths } => tenths.hash(h),
-        ToolbarControl::ToolOptions { style } => (style.text, style.sliders).hash(h),
-        ToolbarControl::Panel { panel } => panel.hash(h),
-        ToolbarControl::Color | ToolbarControl::ColorPicker | ToolbarControl::BrushSizeSlider
-        | ToolbarControl::BrushStrengthSlider | ToolbarControl::Divider => {}
-    }
-}
-
-fn hash_group_tiles(layout: &DockLayout, group: &GroupPlacement, h: &mut impl Hasher) {
-    let Some(tile_layout) = group.tiles.as_ref() else { false.hash(h); return; };
-    let Ok(config) = layout.panel(group.active) else { false.hash(h); return; };
-    true.hash(h);
-    tile_layout.presentation.tile_corner_radius.to_bits().hash(h);
-    tile_layout.presentation.tile_icon_size.hash(h);
-    tile_layout.grip.map(bounds_bits).hash(h);
-    for (t, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
-        t.id.hash(h);
-        hash_toolbar_control(t.control, h);
-        bounds_bits(*tb).hash(h);
-    }
-}
-
-fn hash_tab_drag(group_id: u32, translation: [f32; 2], drag_pres: Option<&WorkspaceDragPresentation>, h: &mut impl Hasher) {
-    let Some(td) = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == group_id) else {
-        false.hash(h);
-        return;
-    };
-    true.hash(h);
-    td.panel.hash(h);
-    bounds_bits(td.preview.bounds).hash(h);
-    translation.map(f32::to_bits).hash(h);
-    for o in &td.preview.offsets {
-        o.index.hash(h);
-        o.x.to_bits().hash(h);
-    }
-}
-
 pub(crate) struct GroupComponent {
     pub(crate) id: u32,
     pub(crate) panel_output: PanelRenderOutput,
@@ -724,37 +667,18 @@ impl GroupComponent {
         let Some(gf) = resolve_group_frame(ctx, self.id) else { return 0; };
         let (f, s) = (ctx.frame(), ctx.state());
         let active_panel = gf.group.active;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        rect_bits(gf.rect).hash(&mut h);
-        gf.radii.0.map(f32::to_bits).hash(&mut h);
-        active_panel.hash(&mut h);
-        gf.group.panels.hash(&mut h);
-        gf.group.tabs_visible.hash(&mut h);
-        for p in &gf.group.tab_presentations { (p.show_icon, p.show_name).hash(&mut h); }
-        std::mem::discriminant(&gf.group.axis).hash(&mut h);
-        gf.group.floating.hash(&mut h);
-        gf.elevated.hash(&mut h);
-        gf.group.zen_kept.hash(&mut h);
-        gf.interactive.hash(&mut h);
-        gf.group.footer_grip.map(bounds_bits).hash(&mut h);
-        for rh in &gf.group.resize_handles {
-            std::mem::discriminant(&rh.edge).hash(&mut h);
-            bounds_bits(rh.bounds).hash(&mut h);
-        }
-        hash_group_tiles(gf.layout, gf.group, &mut h);
-        s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
-        s.generations.deps_fingerprint(s.panels.deps(active_panel)).hash(&mut h);
-        s.panels.state_revision(active_panel).hash(&mut h);
-        (active_panel == Panel::Color).then_some(f.panel_input.optimistic_sdr).flatten()
-            .map(|r| [r.exposure.to_bits(), r.headroom.to_bits()]).hash(&mut h);
-        std::mem::discriminant(&gf.glass_mode).hash(&mut h);
-        gf.include_in_backdrops.hash(&mut h);
-        gf.effect.hash(&mut h);
-        hash_tab_drag(gf.group.id, gf.translation, gf.drag_pres, &mut h);
-        f.scale.to_bits().hash(&mut h);
-        f.colors_fp.hash(&mut h);
-        (f.want_inventory || self.inventory.is_some()).hash(&mut h);
-        h.finish()
+        let tab_drag = gf.drag_pres.and_then(|d| d.tab.as_ref()).is_some_and(|t| t.group == gf.group.id);
+        let tab_drag_key = tab_drag.then(|| (s.generations.stamp(CHROME_DEP_WORKSPACE_UPDATE), gf.translation.map(f32::to_bits)));
+        let sdr = (active_panel == Panel::Color).then_some(f.panel_input.optimistic_sdr).flatten()
+            .map(|r| [r.exposure.to_bits(), r.headroom.to_bits()]);
+        s.generations.stamp_with(
+            CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION | panel_deps_mask(s.panels.deps(active_panel)),
+            (
+                (rect_bits(gf.rect), gf.radii.0.map(f32::to_bits), active_panel, gf.elevated, gf.interactive),
+                (s.panels.state_revision(active_panel), sdr, std::mem::discriminant(&gf.glass_mode), gf.include_in_backdrops, gf.effect),
+                (tab_drag_key, f.scale.to_bits(), f.colors_fp, f.want_inventory || self.inventory.is_some()),
+            ),
+        )
     }
 
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
@@ -967,22 +891,12 @@ fn has_outside_drawer_backdrop(snapshot: &UiSnapshot) -> bool {
 }
 
 pub(crate) fn workspace_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
-    let f = ctx.frame();
-    let (Some(snapshot), Some(resolved)) = (f.snapshot, f.resolved) else { return 0; };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    snapshot.layout.workspace.zen_mode.hash(&mut h);
-    for div in &resolved.dividers {
-        if !div.fixed {
-            div.id.hash(&mut h);
-            div.band.hash(&mut h);
-            std::mem::discriminant(&div.axis).hash(&mut h);
-            bounds_bits(div.bounds).hash(&mut h);
-        }
-    }
-    let backdrop = has_outside_drawer_backdrop(snapshot);
-    backdrop.hash(&mut h);
-    if backdrop { f.viewport.map(f32::to_bits).hash(&mut h); }
-    h.finish()
+    let (f, s) = (ctx.frame(), ctx.state());
+    if f.snapshot.is_none() || f.resolved.is_none() { return 0; }
+    s.generations.stamp_with(
+        CHROME_DEP_LAYOUT | CHROME_DEP_CUSTOMIZATION,
+        (s.workspace.optimistic_layout_key(), f.viewport.map(f32::to_bits), f.scale.to_bits()),
+    )
 }
 
 pub(crate) fn build_workspace(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
@@ -1028,12 +942,7 @@ pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx)
 
 pub(crate) fn drop_hint_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let Some(rect) = drop_hint_rect(ctx) else { return 0; };
-    let theme = &ctx.frame().tokens;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    rect_bits(rect).hash(&mut h);
-    theme.capy_color.drop_hint_body.0.map(f32::to_bits).hash(&mut h);
-    theme.capy_color.drop_hint_border.0.map(f32::to_bits).hash(&mut h);
-    h.finish()
+    hash_key((rect_bits(rect), ctx.frame().colors_fp))
 }
 
 pub(crate) fn build_drop_hint(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
