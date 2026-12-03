@@ -743,10 +743,7 @@ impl HeadlessApp {
     pub fn wait_ready(&self, timeout: Duration) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.presentation().mode() == PresentationMode::Manual
-                && (self.presentation().pending_main_feedback_count() > 0
-                    || self.presentation().main_frame_callback_pending())
-            {
+            if self.presentation().mode() == PresentationMode::Manual {
                 self.tick_vblank();
             }
             if self.app.layout().configured && self.app.ui_presents() > 0 {
