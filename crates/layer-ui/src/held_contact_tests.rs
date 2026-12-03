@@ -923,3 +923,55 @@ fn provisional_display_predicts_pure_undo_redo_and_hides_pending_on_mixed_queue(
     assert!(s.deferred_edits.is_empty());
     assert!(s.renderer_mut().stamp_display.is_empty());
 }
+
+#[test]
+fn async_stamp_publication_between_frames_refreshes_document_and_advances_state_revision() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey};
+
+    let mut s = session(Platform::Android);
+    s.files.unpublished = true;
+    s.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.frame(1_000_000, 1_000_000).unwrap();
+
+    s.pen(event(&s, 1, PenPhase::Down, 0.5));
+    s.pen(event(&s, 2, PenPhase::Up, 0.5));
+    settle(&mut s);
+    invoke(&mut s, CommandId::Undo);
+    settle(&mut s);
+
+    s.renderer_mut().hold_captures = true;
+    s.pen(event(&s, 3, PenPhase::Down, 0.5));
+    s.pen(event(&s, 4, PenPhase::Up, 0.5));
+    s.frame(50_000_000, 50_000_000).unwrap();
+    s.frame(60_000_000, 60_000_000).unwrap();
+    assert!(s.engine.has_pending_document_edits());
+    assert_eq!(s.renderer_mut().held_publications.len(), 1);
+
+    let state_rev_before = s.state.revision;
+    let doc_rev_before = s.state.document_file.revision;
+    let active_id = s.state.layers.iter().find(|l| l.selected).unwrap().id;
+    let paint_rev_before = s.state.layers.iter().find(|l| l.id == active_id).unwrap().paint_revision;
+
+    let (target, pub_rev) = s.renderer_mut().held_publications.pop().unwrap();
+    let descriptor = RasterPlane::Color.descriptor_for(
+        s.engine.document().composition().color,
+        s.engine.document().scene().color_mode(target),
+    );
+    let bytes = vec![128; descriptor.byte_len([TILE_SIZE; 2]).unwrap()];
+    let mut data = RasterData::default();
+    data.tiles.insert(
+        TileKey { plane: RasterPlane::Color, coordinate: [0, 0] },
+        RasterTile::backed(TileBlob::encode(descriptor, &bytes).unwrap()),
+    );
+    pub_rev.publish(Ok(data)).unwrap();
+
+    assert_eq!(s.frame_demand(), layer_render::FrameDemand::Work);
+    let change = s.frame(70_000_000, 70_000_000).unwrap();
+    assert!(!s.engine.has_pending_document_edits());
+    assert_ne!(change.regions & regions::DOCUMENT, 0);
+    assert!(s.state.revision > state_rev_before);
+    assert!(s.state.document_file.revision > doc_rev_before);
+    assert_eq!(s.state.document_file.revision, s.engine.document().revision);
+    let paint_rev_after = s.state.layers.iter().find(|l| l.id == active_id).unwrap().paint_revision;
+    assert_ne!(paint_rev_after, paint_rev_before);
+}

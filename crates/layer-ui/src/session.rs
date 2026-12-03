@@ -5381,15 +5381,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         let pending_edits = self.engine.has_pending_document_edits();
         let (undo_before, redo_before, _) = self.provisional_history_state();
         let command_activity = (self.canvas_idle(), undo_before, redo_before);
+        let stamp_revision = self.engine.document().revision;
         if let Err(cause) = self.engine.poll_stamp_publication() {
             return Err(error(cause));
         }
+        let stamp_changed = if self.engine.document().revision != stamp_revision {
+            self.refresh_document();
+            regions::DOCUMENT
+        } else {
+            0
+        };
         for failure in self.engine.take_stamp_failures() {
             self.notify(failure);
         }
         let fill_changed=self.advance_fill_gesture(now_ns)?;
         self.update_shader_idle();
-        let mut changed = fill_changed | self.poll_filter_installation() | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
+        let mut changed = stamp_changed | fill_changed | self.poll_filter_installation() | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
             | self.advance_edge_contact(now_ns)?.regions;
         if std::mem::take(&mut self.pressure_meter_changed) { changed |= regions::PRESSURE_CALIBRATION; }
         if std::mem::take(&mut self.tilt_meter_changed) { changed |= regions::TILT_CALIBRATION; }
