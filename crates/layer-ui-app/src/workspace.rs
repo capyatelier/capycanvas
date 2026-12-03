@@ -206,7 +206,7 @@ impl WorkspaceController {
                     };
                     let _ = optimistic_layout.resize_workspace(*id, event.pos, event.viewport);
                     if let Some(res) = state.resolved.as_ref() {
-                        for g in &res.groups { state.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
+                        for g in &res.groups { state.shell.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
                     }
                     state.workspace.drag = Some(OptimisticDrag::start(
                         WorkspaceDragKind::Divider { id: *id, optimistic_layout },
@@ -344,8 +344,7 @@ impl WorkspaceController {
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return EventResponse::default();
                 };
-                let seq = state.next_action_seq;
-                state.next_action_seq += 1;
+                let seq = state.shell.next_action_seq();
                 drag.release(event.pos, seq);
                 let tx = drag.transform_id;
                 match &mut drag.kind {

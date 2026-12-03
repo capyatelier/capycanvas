@@ -116,8 +116,7 @@ impl BubblesController {
             }
             PointerPhase::Up => {
                 let Some(drag) = state.bubbles.drag.as_mut().filter(|d| !d.is_released()) else { return EventResponse::default(); };
-                let seq = state.next_action_seq;
-                state.next_action_seq += 1;
+                let seq = state.shell.next_action_seq();
                 let tx = drag.release(event.pos, seq);
                 EventResponse::action(drag_msg(drag.kind.id, ContactPhase::Up))
                     .with_release()

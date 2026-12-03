@@ -1,8 +1,9 @@
 use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
-use accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeUpdate};
+use accesskit::{ActionRequest, Node, Role, TreeUpdate};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarView, CloseDecision, ColorAction,
@@ -11,22 +12,21 @@ use layer_ui::{
     MessageId, Panel, PanelVectorCache, Platform, PointerButton, ResolvedLayout, Theme,
     ToolOption, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
-use ctk_scene::{
-    EffectId, Radii, Rect, SceneTransaction, ShapeKind, TextAlign, TransformId,
-};
-use ctk::a11y::{
-    FocusPriority, TreeBuilder, ak_rect, labeled_button, set_click_enabled, text_run_node, toggled,
-};
+use ctk_scene::{EffectId, Rect, SceneTransaction, TransformId};
+use ctk::a11y::{TreeBuilder, ak_rect};
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
 use ctk::{
-    AnimProp, AnimTarget, Animation, ColorTokens, Component, ComponentInput, Components,
+    ActionBarItem, AnimProp, AnimTarget, Animation, Component, ComponentInput, Components,
     CompositorMotionState, Effect, EntranceTweens, EventResponse, ImeCursorState, ImeEvent,
-    InlineTextEditor, Interaction, KeyPress, MIN_SCROLLABLE_EXTENT, ModalDialogButton,
-    ModalDialogProps, MouseButton, PodDamageTracker, PointerEvent, PointerPhase, PointerSource,
-    PopupStyle, RoutedHit, SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset,
-    ScrollInput, StableTransformPool, StillBackdropRect, Transition, WindowChromeInteraction,
-    WindowChromeState, WindowCommand, WindowControlLabels, live_scroll_hit_offsets,
-    paint_modal_dialog,
+    InlineTextEditor, Interaction, KeyPress, ModalDialogButton, ModalDialogProps, MouseButton,
+    PodDamageTracker, PointerEvent, PointerPhase, PopupStyle, RoutedHit, SceneAssembly,
+    ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput, SearchDialogIds,
+    SearchDialogProps, StableTransformPool, StillBackdropRect, Transition, WindowChromeState,
+    WindowCommand, WindowControlButton, WindowControlLabels, WindowOutcome, WindowShell,
+    close_menu_popup, dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
+    dispatch_pointer_event, live_scroll_hit_offsets, open_menu_popup, paint_action_bar,
+    paint_modal_dialog, paint_search_dialog, paint_toast_banner, popup_pointer_click,
+    toast_banner_rect,
 };
 use crate::SliderId;
 
@@ -50,6 +50,8 @@ use crate::theme::{
     CAPY_TOKENS, CapyTokens, DRAWER_ANIM_DURATION_NS, default_platform,
 };
 use crate::workspace::{self, GroupComponent, WorkspaceController};
+
+type CapyShell = WindowShell<ApplicationMenu, UiAction, GlassSurfaceId, HitTarget, ComponentKey>;
 
 const KEYSYM_UP: u32 = 0xff52;
 const KEYSYM_DOWN: u32 = 0xff54;
@@ -88,17 +90,15 @@ pub struct BuiltScene {
 }
 
 pub(crate) struct HostState {
+    pub(crate) shell: CapyShell,
     pub(crate) snapshot: Option<Arc<UiSnapshot>>,
     pub(crate) platform: Platform,
     pub(crate) resolved: Option<ResolvedLayout>,
     pub(crate) header_geometry: Option<HeaderGeometry>,
-    pub(crate) hits: SceneHits,
     pub(crate) panels: PanelRegistry,
     pub(crate) workspace: WorkspaceController,
     pub(crate) drawers: EntranceTweens<u32>,
     pub(crate) bubbles: BubblesController,
-    pub(crate) glass: GlassOwnership,
-    pub(crate) motion: CompositorMotionState,
     pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) property_nodes: ScenePropertyNodes,
@@ -106,33 +106,45 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool,
     pub(crate) zen_effect_id: EffectId,
     pub(crate) canvas_camera_moving: bool,
-    pub(crate) next_action_seq: u64,
-    pub(crate) chrome_rev_counter: u64,
-    pub(crate) last_viewport: [f32; 2],
-    pub(crate) last_scale: f32,
-    pub(crate) popups: AppPopupStack,
-    pub(crate) window_chrome: WindowChromeInteraction,
     pub(crate) workspace_close_recovery_open: bool,
-    pub(crate) pending_full_redraw: bool,
     pub(crate) command_search_query: String,
     pub(crate) command_search_param_id: Option<String>,
     pub(crate) command_search_was_open: bool,
 }
 
+impl Deref for HostState {
+    type Target = CapyShell;
+    fn deref(&self) -> &Self::Target { &self.shell }
+}
+
+impl DerefMut for HostState {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.shell }
+}
+
+impl AsMut<CapyShell> for HostState {
+    fn as_mut(&mut self) -> &mut CapyShell { &mut self.shell }
+}
+
 impl HostState {
     fn with_platform(platform: Platform) -> Self {
         Self {
+            shell: WindowShell::new(
+                ComponentKey::Header,
+                ComponentKey::Popups,
+                [
+                    HitTarget::WindowControl { button: WindowControlButton::Minimize },
+                    HitTarget::WindowControl { button: WindowControlButton::Maximize },
+                    HitTarget::WindowControl { button: WindowControlButton::Close },
+                ],
+            ),
             snapshot: None,
             platform,
             resolved: None,
             header_geometry: None,
-            hits: SceneHits::new(),
             panels: PanelRegistry::new(),
             workspace: WorkspaceController::new(),
             drawers: EntranceTweens::new(DRAWER_ANIM_DURATION_NS, CAPY_TOKENS.motion.ease_out),
             bubbles: BubblesController::new(),
-            glass: GlassOwnership::new(),
-            motion: CompositorMotionState::new(),
             panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             property_nodes: ScenePropertyNodes::default(),
@@ -140,14 +152,7 @@ impl HostState {
             last_zen_mode: false,
             zen_effect_id: EffectId::ROOT,
             canvas_camera_moving: false,
-            next_action_seq: 1,
-            chrome_rev_counter: 1,
-            last_viewport: [1200.0, 900.0],
-            last_scale: 1.0,
-            popups: AppPopupStack::new(),
-            window_chrome: WindowChromeInteraction::new(),
             workspace_close_recovery_open: false,
-            pending_full_redraw: true,
             command_search_query: String::new(),
             command_search_param_id: None,
             command_search_was_open: false,
@@ -181,13 +186,7 @@ impl HostState {
         Rect::new((vp[0] - w - 8.0).max(0.0), (vp[1] - h - 8.0).max(0.0), w.min(vp[0]), h.min(vp[1]))
     }
 
-    pub(crate) fn host_banner_rect(&self) -> Rect { host_banner_rect(self.last_viewport) }
-
-    pub(crate) fn next_action_seq(&mut self) -> u64 {
-        let seq = self.next_action_seq;
-        self.next_action_seq += 1;
-        seq
-    }
+    pub(crate) fn host_banner_rect(&self) -> Rect { toast_banner_rect(self.last_viewport) }
 
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         let max_y = self.property_nodes.scroll(key).map(|b| b.max_scroll_y);
@@ -213,11 +212,11 @@ impl HostState {
     ) -> R {
         let mut ctx = PanelEventCtx {
             snapshot: self.snapshot.as_deref(),
-            hits: &self.hits,
+            hits: &self.shell.hits,
             scroll_offsets,
             property_nodes: &self.property_nodes,
-            scale: self.last_scale,
-            next_action_seq: &mut self.next_action_seq,
+            scale: self.shell.last_scale,
+            next_action_seq: &mut self.shell.next_action_seq,
         };
         f(self.panels.get_mut(panel), &mut ctx)
     }
@@ -562,12 +561,7 @@ impl WorkspaceHost {
         }
     }
 
-    fn window_control_states(&self) -> [Interaction; 3] {
-        ctk::resolve_window_control_states(|button| {
-            self.components
-                .target_interaction(&ComponentKey::Header, &HitTarget::WindowControl { button })
-        })
-    }
+    fn window_control_states(&self) -> [Interaction; 3] { self.state.window_control_states(&self.components) }
     pub fn command_search_query(&self) -> &str { &self.state.command_search_query }
     pub fn set_command_search_query(&mut self, query: String) { self.state.command_search_query = query; }
     pub fn scroll_layer_into_view(&mut self, layer_id: u64) -> bool { self.state.scroll_layer_into_view(layer_id) }
@@ -582,12 +576,7 @@ impl WorkspaceHost {
     pub fn transform(&self, key: &PropertyTarget) -> Option<TransformId> { self.state.property_nodes.transform(key) }
     pub fn last_viewport(&self) -> [f32; 2] { self.state.last_viewport }
     pub fn hits(&self) -> &SceneHits { &self.state.hits }
-
-    pub fn hit_probe(&self, points: &[[f32; 2]]) -> Vec<Option<String>> {
-        let scrolls = self.live_scroll_hit_offsets();
-        points.iter().map(|&pos| self.state.hits.hit_test_owned_scrolled(pos, &scrolls)
-            .map(|(_, owner, target, rect)| format!("{owner:?} {target:?} {:?}", rect.to_array()))).collect()
-    }
+    pub fn hit_probe(&self, points: &[[f32; 2]]) -> Vec<Option<String>> { self.state.hit_probe(points, &self.live_scroll_hit_offsets()) }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.menu() }
     pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
@@ -621,31 +610,12 @@ impl WorkspaceHost {
     }
 
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
-        let changed = self.state.window_chrome.set_chrome(chrome);
-        if changed {
-            self.components.clear_interaction_if(|key, target| {
-                *key == ComponentKey::Header
-                    && matches!(target, HitTarget::WindowControl { button } if !chrome.has_button(*button))
-            });
-            self.state.pending_full_redraw = true;
-        }
-        changed
+        self.state.set_window_chrome(&mut self.components, chrome)
     }
 
     pub fn secondary_click(&mut self, pos: [f32; 2], _now_ns: u64) -> UiEventOutcome {
-        let mut out = UiEventOutcome::default();
-        if self.dismiss_all_popups() {
-            out.popup_changed = true;
-            out.a11y_changed = true;
-        }
-        self.state.window_chrome.clear_pending_move();
-        if let Some((_, target, _)) = self.state.hits.hit_test(pos) {
-            out.consumed = true;
-            if matches!(target, HitTarget::HeaderDragRegion) {
-                out.window_command = self.state.window_chrome.drag_region_secondary_click(pos);
-            }
-        }
-        out
+        let win = self.state.secondary_click(&mut self.components, pos, |t| matches!(t, HitTarget::HeaderDragRegion));
+        self.finish_outcome(win, 0)
     }
 
     pub fn set_platform(&mut self, platform: Platform) {
@@ -670,69 +640,35 @@ impl WorkspaceHost {
     }
 
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
-        self.state.hits.iter().filter_map(|(rect, target)| match target {
-            HitTarget::ScrollArea { key, max_scroll_y, .. } if *max_scroll_y > MIN_SCROLLABLE_EXTENT => {
-                let binding = self.state.property_nodes.scroll(*key)?;
-                Some(DirectScrollTarget {
-                    key: *key,
-                    transform_id: binding.transform_id,
-                    viewport_rect: *rect,
-                    offset_y: self.scroll_offset(*key).clamp(0.0, *max_scroll_y),
-                    max_scroll_y: *max_scroll_y,
-                })
-            }
-            _ => None,
-        }).collect()
+        self.state.direct_scroll_targets(
+            &self.state.property_nodes.scrolls,
+            |t| match t { HitTarget::ScrollArea { key, max_scroll_y, .. } => Some((*key, *max_scroll_y)), _ => None },
+            |key| self.scroll_offset(key),
+        )
     }
 
     pub fn set_slider_value(&mut self, id: &SliderId, value: f32, phase: ContactPhase, out: &mut UiEventOutcome) {
         let release_seq = (phase == ContactPhase::Up).then(|| self.next_action_seq());
         let resp = self.state.panels.set_slider_value(id, value, phase, release_seq);
-        self.apply_event_response(resp, 0, out);
+        let mut win = WindowOutcome::default();
+        self.state.apply_response(&mut self.components, resp, &mut win);
+        self.merge_outcome(win, 0, out);
     }
 
     pub fn open_menu_popup(&mut self, menu: ApplicationMenu, anchor_rect: Rect, input_ns: u64) -> bool {
-        let Some(snap) = self.state.snapshot.clone() else { return false; };
-        let Some(model) = snap.application_menu(menu)
-            .or_else(|| snap.application_menu(ApplicationMenu::File))
-            .or_else(|| snap.application_menu(ApplicationMenu::Primary))
-        else { return false; };
-        let cancel_ev = PointerEvent::cancel([anchor_rect.x, anchor_rect.y], self.state.last_viewport, input_ns);
-        self.cancel_active_capture(&cancel_ev, &mut UiEventOutcome::default());
-        let style = PopupStyle::new(&CAPY_TOKENS);
-        self.state.popups.open_menu(menu, model.title.clone(), menu_sections(model), anchor_rect, &style, input_ns);
-        self.components.clear_hover_for(&ComponentKey::Popups);
-        true
+        open_menu_in(&mut self.components, &mut self.state, menu, anchor_rect, input_ns)
     }
 
     pub fn close_menu_popup(&mut self) -> bool {
-        let cancel_ev = PointerEvent::cancel([0.0, 0.0], self.state.last_viewport, 0);
-        self.cancel_active_capture(&cancel_ev, &mut UiEventOutcome::default());
-        self.components.clear_hover_for(&ComponentKey::Popups);
-        self.state.popups.close_menu()
+        close_menu_in(&mut self.components, &mut self.state)
     }
 
     pub fn open_tooltip_popup(&mut self, text: String, anchor_rect: Rect, input_ns: u64) -> bool {
-        if self.has_active_drag() { return false; }
-        let style = PopupStyle::new(&CAPY_TOKENS);
-        self.state.popups.open_tooltip(text, anchor_rect, &style, input_ns)
+        !self.has_active_drag() && self.state.popups.open_tooltip(text, anchor_rect, &PopupStyle::new(&CAPY_TOKENS), input_ns)
     }
 
-    pub fn dismiss_top_popup(&mut self) -> bool {
-        let (changed, menu_closed) = self.state.popups.dismiss_top();
-        if menu_closed {
-            self.components.clear_hover_for(&ComponentKey::Popups);
-        }
-        changed
-    }
-
-    pub fn dismiss_all_popups(&mut self) -> bool {
-        let (menu_closed, tooltip_closed) = self.state.popups.dismiss_all();
-        if menu_closed {
-            self.components.clear_hover_for(&ComponentKey::Popups);
-        }
-        menu_closed || tooltip_closed
-    }
+    pub fn dismiss_top_popup(&mut self) -> bool { self.state.dismiss_top_popup(&mut self.components) }
+    pub fn dismiss_all_popups(&mut self) -> bool { self.state.dismiss_all_popups(&mut self.components) }
 
     pub fn build_popup_scene(&self, popup: &AppPopupModel, dark_override: Option<bool>, scale: f32) -> SceneTransaction {
         let tokens = self.resolved_tokens(dark_override);
@@ -741,119 +677,49 @@ impl WorkspaceHost {
     }
 
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
-        if self.state.popups.menu().is_none() {
-            return false;
-        }
-        let prev = self.hovered_popup_item();
-        match self.state.popups.hit_menu_item(pos) {
-            Some(index) => {
-                self.components.set_hover(Some((ComponentKey::Popups, HitTarget::PopupItem { index })));
-            }
-            None => {
-                self.components.clear_hover_for(&ComponentKey::Popups);
-            }
-        }
-        self.hovered_popup_item() != prev
+        self.state.popup_pointer_motion(&mut self.components, |index| HitTarget::PopupItem { index }, pos)
     }
 
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
-        let Some(idx) = self.state.popups.hit_menu_item(pos) else {
-            let mut out = UiEventOutcome::default();
-            if self.close_menu_popup() {
-                out.popup_changed = true;
-                out.a11y_changed = true;
-                out.consumed = true;
-            }
-            return out;
-        };
-        self.activate_popup_item(idx)
+        let win = popup_pointer_click(&mut self.components, &mut self.state, pos, AppMsg::Ui, |s| CapyEventCtx::new(s, &[]));
+        self.finish_outcome(win, 0)
     }
 
     pub fn activate_popup_item(&mut self, index: usize) -> UiEventOutcome {
-        let resp = self.state.popups.activate_menu_item(index, AppMsg::Ui);
-        let mut out = UiEventOutcome::default();
-        self.apply_event_response(resp, 0, &mut out);
-        out
+        let win = self.state.activate_popup_item(&mut self.components, index, AppMsg::Ui);
+        self.finish_outcome(win, 0)
     }
 
     pub fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now_ns: u64) -> UiEventOutcome {
-        let mut out = UiEventOutcome::default();
-        let prev_wc = self.window_control_states();
-        if self.state.popups.menu().is_none() {
-            let next_hover = match pos {
-                Some(pt) if !self.has_active_drag() => self
-                    .state
-                    .hits
-                    .hit_test_owned(pt)
-                    .map(|(_, owner, target, _)| (owner, target.clone())),
-                _ => None,
-            };
-            self.components.route_hover(next_hover);
-        } else {
-            self.components.clear_hover_if(|k, _| *k != ComponentKey::Popups);
-        }
-        if self.window_control_states() != prev_wc {
-            out.needs_rebuild = true;
-            self.state.pending_full_redraw = true;
-        }
-        let Some(pt) = pos else {
-            if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
-            return out;
-        };
-        if self.state.popups.menu().is_some() || self.has_active_drag() {
-            if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
-            return out;
-        }
         let maximized = self.state.window_chrome.chrome().maximized;
         let control_labels = self.window_control_labels();
         let scrolls = self.live_scroll_hit_offsets();
-        let tip = self.state.hits.hit_test_scrolled(pt, &scrolls).and_then(|(_, target, rect)| {
-            let label = match target {
-                HitTarget::WindowControl { button } => Some(control_labels.label_for(*button, maximized).to_owned()),
-                HitTarget::ZenButton => Some("Zen Mode".to_owned()),
-                HitTarget::HeaderItem { item: HeaderItem::Settings, .. } => Some("Settings".to_owned()),
-                HitTarget::HeaderItem { item: HeaderItem::Fullscreen, .. } => Some("Fullscreen".to_owned()),
-                HitTarget::HeaderItem { item: HeaderItem::Workspaces, .. } => Some("Workspaces".to_owned()),
-                HitTarget::ToolbarTile { control, .. } => Some(format!("{control:?}")),
-                _ => None,
-            }?;
-            Some((label, rect))
+        let style = PopupStyle::new(&CAPY_TOKENS);
+        let has_drag = self.has_active_drag();
+        let win = self.state.dispatch_hover(&mut self.components, has_drag, pos, &scrolls, &style, now_ns, |target| match target {
+            HitTarget::WindowControl { button } => Some(control_labels.label_for(*button, maximized).to_owned()),
+            HitTarget::ZenButton => Some("Zen Mode".to_owned()),
+            HitTarget::HeaderItem { item: HeaderItem::Settings, .. } => Some("Settings".to_owned()),
+            HitTarget::HeaderItem { item: HeaderItem::Fullscreen, .. } => Some("Fullscreen".to_owned()),
+            HitTarget::HeaderItem { item: HeaderItem::Workspaces, .. } => Some("Workspaces".to_owned()),
+            HitTarget::ToolbarTile { control, .. } => Some(format!("{control:?}")),
+            _ => None,
         });
-        let changed = match tip {
-            Some((text, rect)) => self.open_tooltip_popup(text, rect, now_ns),
-            None => self.close_tooltip_popup(),
-        };
-        if changed {
-            out.popup_changed = true;
-            out.a11y_changed = true;
-        }
-        out
+        self.finish_outcome(win, now_ns)
     }
 
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        let event = PointerEvent::leave(viewport, now_ns);
-        let mut out = UiEventOutcome::default();
-        if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
-        let prev_wc = self.window_control_states();
-        self.cancel_active_capture(&event, &mut out);
-        self.components.route_hover(None);
-        if self.window_control_states() != prev_wc {
-            out.needs_rebuild = true;
-            self.state.pending_full_redraw = true;
-        }
-        out
+        let win = dispatch_leave(&mut self.components, &mut self.state, viewport, now_ns, |s| CapyEventCtx::new(s, &[]));
+        self.finish_outcome(win, now_ns)
     }
 
     pub fn key_event(&mut self, key: &KeyPress, now_ns: u64) -> UiEventOutcome {
+        let popups = dispatch_component_input(
+            &mut self.components, &mut self.state, &ComponentKey::Popups, None, Rect::ZERO,
+            ComponentInput::Key(key), |s| CapyEventCtx::new(s, &[]),
+        );
+        if popups.consumed { return self.finish_outcome(popups, now_ns); }
         let mut out = UiEventOutcome::default();
-        let popups_resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.route_input(&ComponentKey::Popups, &mut ctx, None, Rect::ZERO, ComponentInput::Key(key))
-        };
-        if popups_resp.consumed {
-            self.apply_event_response(popups_resp, now_ns, &mut out);
-            return out;
-        }
         if key.keysym == KEYSYM_ESCAPE && self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some()) {
             out.actions.push(UiAction::Customize { action: CustomizationAction::CloseExpanded });
             out.consumed = true;
@@ -873,22 +739,19 @@ impl WorkspaceHost {
             out.a11y_changed = true;
             return out;
         }
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.route_input(&ComponentKey::Panel(Panel::Layers), &mut ctx, None, Rect::ZERO, ComponentInput::Key(key))
-        };
-        self.apply_event_response(resp, now_ns, &mut out);
-        out
+        let win = dispatch_component_input(
+            &mut self.components, &mut self.state, &ComponentKey::Panel(Panel::Layers), None, Rect::ZERO,
+            ComponentInput::Key(key), |s| CapyEventCtx::new(s, &[]),
+        );
+        self.finish_outcome(win, now_ns)
     }
 
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
-        let mut out = UiEventOutcome::default();
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.route_input(&ComponentKey::Panel(Panel::Layers), &mut ctx, None, Rect::ZERO, ComponentInput::Ime(ime))
-        };
-        self.apply_event_response(resp, now_ns, &mut out);
-        out
+        let win = dispatch_component_input(
+            &mut self.components, &mut self.state, &ComponentKey::Panel(Panel::Layers), None, Rect::ZERO,
+            ComponentInput::Ime(ime), |s| CapyEventCtx::new(s, &[]),
+        );
+        self.finish_outcome(win, now_ns)
     }
 
     pub fn build_accessibility_tree(&self) -> TreeUpdate {
@@ -897,15 +760,8 @@ impl WorkspaceHost {
     }
 
     pub fn apply_accessibility_action(&mut self, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.route_accessibility_action(&mut ctx, &req)
-        };
-        let mut out = UiEventOutcome::default();
-        if let Some(resp) = resp {
-            self.apply_event_response(resp, now_ns, &mut out);
-        }
-        out
+        let win = dispatch_accessibility_action(&mut self.components, &mut self.state, &req, |s| CapyEventCtx::new(s, &[]));
+        self.finish_outcome(win, now_ns)
     }
 
     fn resolved_tokens(&self, dark_override: Option<bool>) -> CapyTokens {
@@ -938,18 +794,16 @@ impl WorkspaceHost {
     }
 
     pub fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        let mut out = UiEventOutcome::default();
         let Some((owner, key, _scroll_id, transform_id, max_scroll_y, rect)) = hit_test_scroll(&self.state.hits, pos) else {
-            return out;
+            return UiEventOutcome::default();
         };
         let routed = RoutedHit { owner, target: HitTarget::ScrollArea { key, transform_id, max_scroll_y } };
         let scroll = ScrollInput { pos, delta, now_ns };
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.route_input(&owner, &mut ctx, Some(&routed), rect, ComponentInput::Scroll(&scroll))
-        };
-        self.apply_event_response(resp, now_ns, &mut out);
-        out
+        let win = dispatch_component_input(
+            &mut self.components, &mut self.state, &owner, Some(&routed), rect,
+            ComponentInput::Scroll(&scroll), |s| CapyEventCtx::new(s, &[]),
+        );
+        self.finish_outcome(win, now_ns)
     }
 
     pub fn set_canvas_camera_moving(&mut self, moving: bool) -> bool {
@@ -965,10 +819,7 @@ impl WorkspaceHost {
     }
 
     pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
-        let handoff = self.next_chrome_rev();
-        let changed = !self.has_active_drag()
-            && !self.state.drawers.has_active()
-            && self.state.glass.mark_all_moving_settled(handoff);
+        let changed = !self.has_active_drag() && !self.state.drawers.has_active() && self.state.settle_moving_glass();
         if changed { self.state.generations.bump_glass(); }
         changed
     }
@@ -985,19 +836,17 @@ impl WorkspaceHost {
         let reconciled = ws_reconciled || bubble_tx.is_some();
         if let Some(tx) = ws_tx { self.state.motion.clear_local_offset(tx); }
         if let Some(tx) = bubble_tx { self.state.motion.clear_local_offset(tx); }
-        if reconciled {
-            let handoff = self.next_chrome_rev();
-            if self.state.glass.mark_all_moving_settled(handoff) {
-                self.state.generations.bump_glass();
-            }
+        if reconciled && self.state.settle_moving_glass() {
+            self.state.generations.bump_glass();
         }
 
         let zen_now = next.layout.workspace.zen_mode;
         if had_snapshot && zen_now != self.state.last_zen_mode {
             let fade = Transition::new(AnimProp::Opacity, CAPY_TOKENS.motion.ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS));
             let (from, to) = if zen_now { (1.0, 0.0) } else { (0.0, 1.0) };
-            self.state.motion.start(Animation::tween(AnimTarget::Effect(self.state.zen_effect_id), fade, [from, 0.0], [to, 0.0], now_ns));
-            for idx in 0..32u32 { self.state.glass.mark_moving(GlassSurfaceId::HeaderBar(idx)); }
+            let zen_id = self.state.zen_effect_id;
+            self.state.shell.motion.start(Animation::tween(AnimTarget::Effect(zen_id), fade, [from, 0.0], [to, 0.0], now_ns));
+            for idx in 0..32u32 { self.state.shell.glass.mark_moving(GlassSurfaceId::HeaderBar(idx)); }
             self.state.generations.bump_glass();
         }
         self.state.last_zen_mode = zen_now;
@@ -1005,7 +854,7 @@ impl WorkspaceHost {
         self.state.drawers.sync_glass(
             all_drawers(&next).map(|d| drawer_key(d.anchor)),
             now_ns,
-            &mut self.state.glass,
+            &mut self.state.shell.glass,
             GlassSurfaceId::Drawer,
         );
 
@@ -1057,100 +906,66 @@ impl WorkspaceHost {
     }
 
     pub fn pointer_event(&mut self, phase: ContactPhase, button: PointerButton, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        self.dispatch_pointer_event(PointerEvent {
-            source: PointerSource::Mouse { button: map_button(button) },
-            phase: map_phase(phase), pos, viewport, now_ns,
-        })
+        self.dispatch_pointer_event(PointerEvent::mouse(map_button(button), map_phase(phase), pos, viewport, now_ns))
     }
 
     pub fn touch_event(&mut self, touch_id: u64, phase: ContactPhase, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        self.dispatch_pointer_event(PointerEvent {
-            source: PointerSource::Touch { id: touch_id },
-            phase: map_phase(phase), pos, viewport, now_ns,
-        })
+        self.dispatch_pointer_event(PointerEvent::touch(touch_id, map_phase(phase), pos, viewport, now_ns))
     }
 
     pub fn pen_event(&mut self, phase: ContactPhase, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        self.dispatch_pointer_event(PointerEvent {
-            source: PointerSource::Pen, phase: map_phase(phase), pos, viewport, now_ns,
-        })
+        self.dispatch_pointer_event(PointerEvent::pen(map_phase(phase), pos, viewport, now_ns))
     }
 
     fn dispatch_pointer_event(&mut self, event: PointerEvent) -> UiEventOutcome {
-        let mut out = UiEventOutcome::default();
+        let now_ns = event.now_ns;
         let scrolls = self.live_scroll_hit_offsets();
-        let mut hit_for_down: Option<(RoutedHit<HitTarget, ComponentKey>, Rect)> = None;
-
-        if event.phase == PointerPhase::Down {
-            if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
-            let hit = self.state.hits.routed_hit_scrolled(event.pos, &scrolls);
-            let prev_open_menu = self.state.popups.open_menu_key().copied();
-            if prev_open_menu.is_some() {
-                self.close_menu_popup();
-                out.popup_changed = true;
-                out.a11y_changed = true;
-                out.consumed = true;
-                if let Some((RoutedHit { target: HitTarget::HeaderMenuButton { menu }, .. }, hit_rect)) = hit
-                    && prev_open_menu != Some(menu)
-                {
-                    self.open_menu_popup(menu, hit_rect, event.now_ns);
-                }
-                return out;
-            }
-            if !matches!(hit.as_ref().map(|(r, _)| &r.target), Some(HitTarget::HeaderDragRegion)) {
-                self.state.window_chrome.clear_drag_click();
-            }
-            let clicked_rename = hit.as_ref().is_some_and(|(r, _)| matches!(r.target, HitTarget::LayerRenameInput { .. }));
-            if self.state.panels.inline_rename_editor().is_some() && !clicked_rename {
-                let commit_resp = self.state.panels.send_host_event(Panel::Layers, PanelHostEvent::CommitInlineRename);
-                self.apply_event_response(commit_resp, event.now_ns, &mut out);
-            }
-            if hit.is_none() && self.focus_canvas() { out.a11y_changed = true; }
-            hit_for_down = hit;
-        }
-
-        let prev_wc = self.window_control_states();
-        let hit_for_event = self.state.hits.pointer_hit_scrolled(
-            event.phase,
-            event.pos,
-            self.components.has_capture(),
+        let win = dispatch_pointer_event(
+            &mut self.components,
+            &mut self.state,
             &scrolls,
-            hit_for_down,
+            event,
+            |components, state, ev, hit, out| {
+                let prev_open_menu = state.popups.open_menu_key().copied();
+                if prev_open_menu.is_some() {
+                    close_menu_in(components, state);
+                    out.popup_changed = true;
+                    out.a11y_changed = true;
+                    out.consumed = true;
+                    if let Some((RoutedHit { target: HitTarget::HeaderMenuButton { menu }, .. }, hit_rect)) = hit
+                        && prev_open_menu != Some(*menu)
+                    {
+                        open_menu_in(components, state, *menu, *hit_rect, ev.now_ns);
+                    }
+                    return true;
+                }
+                if !matches!(hit.as_ref().map(|(r, _)| &r.target), Some(HitTarget::HeaderDragRegion)) {
+                    state.window_chrome.clear_drag_click();
+                }
+                let clicked_rename = hit.as_ref().is_some_and(|(r, _)| matches!(r.target, HitTarget::LayerRenameInput { .. }));
+                if state.panels.inline_rename_editor().is_some() && !clicked_rename {
+                    let commit_resp = state.panels.send_host_event(Panel::Layers, PanelHostEvent::CommitInlineRename);
+                    state.apply_response(components, commit_resp, out);
+                }
+                if hit.is_none() && components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID)) {
+                    out.a11y_changed = true;
+                }
+                false
+            },
+            |s, sc| CapyEventCtx::new(s, sc),
         );
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &scrolls);
-            self.components.route_pointer_with_hit(&mut ctx, event, hit_for_event)
-        };
-        if self.window_control_states() != prev_wc {
-            out.needs_rebuild = true;
-        }
-        let settling_glass = resp.glass_changed && matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave);
-        self.apply_event_response(resp, event.now_ns, &mut out);
-        if settling_glass {
-            let handoff = self.next_chrome_rev();
-            self.state.glass.mark_all_moving_settled(handoff);
-            self.state.generations.bump_glass();
-        }
+        self.finish_outcome(win, now_ns)
+    }
+
+    fn finish_outcome(&mut self, win: WindowOutcome<AppMsg>, now_ns: u64) -> UiEventOutcome {
+        let mut out = UiEventOutcome::default();
+        self.merge_outcome(win, now_ns, &mut out);
         out
     }
 
-    fn cancel_active_capture(&mut self, event: &PointerEvent, out: &mut UiEventOutcome) {
-        let resp = {
-            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
-            self.components.cancel_capture(&mut ctx, event)
-        };
-        let settle = resp.glass_changed;
-        self.apply_event_response(resp, event.now_ns, out);
-        if settle {
-            let handoff = self.next_chrome_rev();
-            self.state.glass.mark_all_moving_settled(handoff);
-            self.state.generations.bump_glass();
-        }
-    }
-
-    fn apply_event_response(&mut self, resp: EventResponse<AppMsg>, now_ns: u64, out: &mut UiEventOutcome) {
+    fn merge_outcome(&mut self, win: WindowOutcome<AppMsg>, now_ns: u64, out: &mut UiEventOutcome) {
         let mut pending_menu = None;
-        for msg in resp.messages {
+        for msg in win.messages {
             match msg {
                 AppMsg::Ui(action) => out.actions.push(action),
                 AppMsg::Proof(action) => out.proof_actions.push(action),
@@ -1161,21 +976,17 @@ impl WorkspaceHost {
                 AppMsg::OpenMenu(menu, anchor) => pending_menu = Some((menu, anchor)),
             }
         }
-        self.state.motion.apply_effects(&resp.effects);
-        out.effects.extend(resp.effects);
-        if resp.glass_changed {
+        out.effects.extend(win.effects);
+        if win.glass_changed {
             self.state.generations.bump_glass();
             out.glass_changed = true;
         }
-        if resp.start_window_move { out.window_command.get_or_insert(WindowCommand::StartMove); }
-        out.needs_rebuild |= resp.needs_rebuild;
-        out.popup_changed |= resp.popup_changed;
-        if resp.popup_changed && self.state.popups.menu().is_none() {
-            self.components.clear_hover_for(&ComponentKey::Popups);
-        }
-        out.ime_changed |= resp.ime_changed;
-        out.a11y_changed |= resp.a11y_changed;
-        out.consumed |= resp.consumed;
+        if let Some(cmd) = win.window_command { out.window_command.get_or_insert(cmd); }
+        out.needs_rebuild |= win.needs_rebuild;
+        out.popup_changed |= win.popup_changed;
+        out.ime_changed |= win.ime_changed;
+        out.a11y_changed |= win.a11y_changed;
+        out.consumed |= win.consumed;
         if let Some((menu, anchor)) = pending_menu && self.open_menu_popup(menu, anchor, now_ns) {
             out.popup_changed = true;
             out.a11y_changed = true;
@@ -1250,15 +1061,7 @@ impl WorkspaceHost {
                 inv.work_area = [resolved.work_area.x, resolved.work_area.y, resolved.work_area.width, resolved.work_area.height];
             }
 
-            let prev_glass_rev = self.state.chrome_rev_counter;
-            let mut next_rev = self.state.chrome_rev_counter.max(self.state.glass.chrome_presented() + 1);
-            self.state.drawers.step_glass(now_ns, &mut self.state.glass, GlassSurfaceId::Drawer, || {
-                let r = next_rev;
-                next_rev += 1;
-                r
-            });
-            if next_rev != prev_glass_rev {
-                self.state.chrome_rev_counter = next_rev;
+            if self.state.shell.step_entrance_glass(&mut self.state.drawers, now_ns, GlassSurfaceId::Drawer) {
                 self.state.generations.bump_glass();
             }
 
@@ -1426,12 +1229,6 @@ impl WorkspaceHost {
         }
     }
 
-    fn next_chrome_rev(&mut self) -> u64 {
-        let rev = self.state.chrome_rev_counter.max(self.state.glass.chrome_presented() + 1);
-        self.state.chrome_rev_counter = rev + 1;
-        rev
-    }
-
     #[cfg(test)]
     pub(crate) fn header_revision(&self) -> u64 {
         self.components.revision(&ComponentKey::Header).unwrap_or(0)
@@ -1454,6 +1251,27 @@ impl WorkspaceHost {
     pub(crate) fn bubble_revision(&self, id: u32) -> Option<u64> {
         self.components.revision(&ComponentKey::Bubble(id))
     }
+}
+
+fn open_menu_in(
+    components: &mut Components<CapyComponent>, state: &mut HostState,
+    menu: ApplicationMenu, anchor: Rect, input_ns: u64,
+) -> bool {
+    let Some(snap) = state.snapshot.clone() else { return false; };
+    let Some(model) = snap.application_menu(menu)
+        .or_else(|| snap.application_menu(ApplicationMenu::File))
+        .or_else(|| snap.application_menu(ApplicationMenu::Primary))
+    else { return false; };
+    if open_menu_popup(components, state, menu, model.title.clone(), menu_sections(model), anchor, &PopupStyle::new(&CAPY_TOKENS), input_ns, |s| CapyEventCtx::new(s, &[])) {
+        state.generations.bump_glass();
+    }
+    true
+}
+
+fn close_menu_in(components: &mut Components<CapyComponent>, state: &mut HostState) -> bool {
+    let (closed, glass_changed) = close_menu_popup(components, state, |s| CapyEventCtx::new(s, &[]));
+    if glass_changed { state.generations.bump_glass(); }
+    closed
 }
 
 fn static_component_keys(panels: &PanelRegistry) -> Vec<ComponentKey> {
@@ -1510,34 +1328,28 @@ fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         union_bounds = union_bounds.union(bar_rect);
         out.content_damage_base.push(bar_rect);
     }
-    let banner = host_banner_rect(f.viewport);
+    let banner = toast_banner_rect(f.viewport);
     if let Some(message) = snapshot.host.host_error.as_deref().or_else(|| snapshot.host.notice.as_ref().map(|n| n.text.as_str())) {
-        let is_error = snapshot.host.host_error.is_some();
         union_bounds = union_bounds.union(banner);
-        out.content_damage_base.push(banner);
-        out.push_quad(banner, Radii::uniform(12.0), ShapeKind::Squircle, f.tokens.color.surface.0, if is_error { f.tokens.color.error.0 } else { f.tokens.color.border.0 }, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-        out.push_text(message, Rect::new(banner.x + 14.0, banner.y + 10.0, banner.width - 28.0, 16.0), 12.5, if is_error { f.tokens.color.error.0 } else { f.tokens.color.text.0 }, 400.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
+        paint_toast_banner(banner, message, snapshot.host.host_error.is_some(), &f.tokens.color, out);
     }
     if let Some(notice) = snapshot.host.notice.as_ref() {
-        let frame = || {
+        out.push_a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, || {
             let mut frame = Node::new(Role::Status);
             frame.set_author_id("canvas-notice");
             frame.set_label(notice.text.as_str());
             frame.set_bounds(ak_rect(banner));
             frame
-        };
-        out.push_a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, frame, ComponentKey::Canvas);
+        }, ComponentKey::Canvas);
         out.push_a11y_owned(
-            Some(a11y::CANVAS_NOTICE_NODE_ID),
-            a11y::CANVAS_NOTICE_TEXT_NODE_ID,
+            Some(a11y::CANVAS_NOTICE_NODE_ID), a11y::CANVAS_NOTICE_TEXT_NODE_ID,
             || a11y::label_node("canvas-notice-text", notice.text.as_str(), banner),
             ComponentKey::Canvas,
         );
     }
     if let Some(err) = snapshot.host.host_error.as_deref() {
         out.push_a11y_owned(
-            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-            a11y::CANVAS_STATUS_NODE_ID,
+            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), a11y::CANVAS_STATUS_NODE_ID,
             || a11y::label_node("canvas-status", err, banner),
             ComponentKey::Canvas,
         );
@@ -1588,7 +1400,7 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     let work_area = f.resolved.map_or(Bounds { x: 0.0, y: 0.0, width: f.viewport[0], height: f.viewport[1] }, |r| r.work_area);
     let mut painted = false;
     if let Some(search) = snapshot.command_search.as_ref() {
-        paint_command_search_overlay(search, &s.command_search_query, loc, work_area, f.viewport, &f.tokens.color, out);
+        paint_command_search_overlay(search, &s.command_search_query, loc, work_area, f.viewport, &f.tokens, out);
         painted = true;
     }
     if let Some((req_id, heading)) = pending_close_confirm(&snapshot.host.requests) {
@@ -1719,214 +1531,89 @@ fn handle_popups_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> EventRespons
     EventResponse::ignored()
 }
 
-fn host_banner_rect(viewport: [f32; 2]) -> Rect {
-    let (banner_w, banner_h) = ((viewport[0] - 48.0).clamp(220.0, 520.0), 36.0);
-    Rect::new(((viewport[0] - banner_w) * 0.5).round(), (viewport[1] - banner_h - 18.0).max(8.0).round(), banner_w, banner_h)
-}
-
-fn paint_canvas_bar_overlay(bar: &CanvasBarView, viewport: [f32; 2], colors: &ColorTokens, out: &mut SubtreeBuilder) -> Option<Rect> {
-    struct BarButton {
-        author_id: String,
-        label: String,
-        display: String,
-        action: UiAction,
-        enabled: bool,
-        accent: bool,
-        checkable: bool,
-        selected: bool,
-    }
-
-    let mut buttons: Vec<BarButton> = Vec::new();
+fn paint_canvas_bar_overlay(bar: &CanvasBarView, viewport: [f32; 2], colors: &ctk::ColorTokens, out: &mut SubtreeBuilder) -> Option<Rect> {
+    let mut items = Vec::new();
+    let mut push_btn = |author_id: String, label: String, display: String, action: UiAction, enabled: bool, accent: bool, checkable: bool, selected: bool| {
+        items.push(ActionBarItem {
+            author_id, label, display,
+            target: HitTarget::CanvasBarAction { context: bar.context, action, enabled },
+            enabled, accent, checkable, selected,
+        });
+    };
     for item in bar.items.iter().chain(&bar.completion) {
         if let Some(menu) = item.menu {
             let ToolOption::Action { state, .. } = &item.option else { continue; };
-            buttons.push(BarButton {
-                author_id: format!("canvas-bar-menu-{}", menu.id()),
-                label: item.label.to_string(), display: item.label.to_string(),
-                action: UiAction::Invoke { command: state.id }, enabled: state.enabled,
-                accent: item.accent, checkable: false, selected: false,
-            });
+            push_btn(
+                format!("canvas-bar-menu-{}", menu.id()), item.label.to_string(), item.label.to_string(),
+                UiAction::Invoke { command: state.id }, state.enabled, item.accent, false, false,
+            );
             continue;
         }
         match &item.option {
             ToolOption::Action { state, checkable, .. } => {
-                let slug = a11y::command_id_slug(state.id);
                 let display = if item.label.is_empty() { state.label.to_string() } else { item.label.to_string() };
-                buttons.push(BarButton {
-                    author_id: format!("canvas-bar-{slug}"), label: state.label.to_string(), display,
-                    action: UiAction::Invoke { command: state.id }, enabled: state.enabled,
-                    accent: item.accent, checkable: *checkable, selected: state.selected,
-                });
+                push_btn(
+                    format!("canvas-bar-{}", a11y::command_id_slug(state.id)), state.label.to_string(), display,
+                    UiAction::Invoke { command: state.id }, state.enabled, item.accent, *checkable, state.selected,
+                );
             }
-            ToolOption::Choice { id, label, segmented, items, .. } => {
+            ToolOption::Choice { id, label, segmented, items: entries, .. } => {
                 if *segmented {
-                    for (idx, entry) in items.iter().enumerate() {
-                        buttons.push(BarButton {
-                            author_id: format!("canvas-bar-choice-{id}-{idx}"),
-                            label: entry.label.to_string(), display: entry.label.to_string(),
-                            action: entry.action.clone(), enabled: entry.enabled,
-                            accent: false, checkable: true, selected: entry.selected,
-                        });
+                    for (idx, entry) in entries.iter().enumerate() {
+                        push_btn(
+                            format!("canvas-bar-choice-{id}-{idx}"), entry.label.to_string(), entry.label.to_string(),
+                            entry.action.clone(), entry.enabled, false, true, entry.selected,
+                        );
                     }
-                } else if let Some(entry) = items.iter().find(|e| e.selected).or_else(|| items.first()) {
-                    buttons.push(BarButton {
-                        author_id: format!("canvas-bar-choice-{id}"),
-                        label: label.to_string(), display: entry.label.to_string(),
-                        action: entry.action.clone(), enabled: entry.enabled,
-                        accent: false, checkable: false, selected: false,
-                    });
+                } else if let Some(entry) = entries.iter().find(|e| e.selected).or_else(|| entries.first()) {
+                    push_btn(
+                        format!("canvas-bar-choice-{id}"), label.to_string(), entry.label.to_string(),
+                        entry.action.clone(), entry.enabled, false, false, false,
+                    );
                 }
             }
             _ => {}
         }
     }
-    if buttons.is_empty() { return None; }
-
-    let (gap, pad, btn_h) = (6.0_f32, 6.0_f32, 32.0_f32);
-    let widths: Vec<f32> = buttons.iter().map(|b| (b.display.chars().count() as f32 * 7.2 + 20.0).clamp(36.0, 148.0)).collect();
-    let total_w = (widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32 + pad * 2.0)
-        .min((viewport[0] - 24.0).max(120.0));
-    let bar_h = btn_h + pad * 2.0;
-    let bar_rect = Rect::new(((viewport[0] - total_w) * 0.5).round(), (viewport[1] - bar_h - 60.0).max(52.0).round(), total_w, bar_h);
-    out.push_quad(bar_rect, Radii::uniform(14.0), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-
-    let mut x = bar_rect.x + pad;
-    let avail = (bar_rect.width - pad * 2.0 - gap * widths.len().saturating_sub(1) as f32).max(32.0);
-    let raw_sum = widths.iter().sum::<f32>().max(1.0);
-    let scale = (avail / raw_sum).min(1.0);
-    let mut bar_children = Vec::with_capacity(buttons.len());
-    let mut bar_a11y_bounds = Rect::ZERO;
-    for (idx, (btn, raw_w)) in buttons.into_iter().zip(widths).enumerate() {
-        let w = (raw_w * scale).max(24.0);
-        let r = Rect::new(x, bar_rect.y + pad, w, btn_h);
-        let fill = if btn.accent || btn.selected { colors.accent.0 } else { colors.control_fill.0 };
-        let fg = if btn.accent || btn.selected { colors.accent_fg.0 } else if btn.enabled { colors.text.0 } else { colors.secondary_text.0 };
-        out.push_quad(r, Radii::uniform(8.0), ShapeKind::Squircle, fill, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-        out.push_text(btn.display.as_str(), Rect::new(r.x + 6.0, r.y + (r.height - 16.0) * 0.5, (r.width - 12.0).max(8.0), 16.0), 12.5, fg, 400.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
-        out.hits.push(r, true, None, HitTarget::CanvasBarAction {
-            context: bar.context, action: btn.action, enabled: btn.enabled,
-        });
-        let bid = NodeId(a11y::CANVAS_BAR_ITEM_BASE + idx as u64);
-        let node = || {
-            let mut node = Node::new(Role::Button);
-            node.set_author_id(btn.author_id);
-            node.set_label(btn.label);
-            node.set_bounds(ak_rect(r));
-            if btn.checkable { node.set_toggled(toggled(btn.selected)); }
-            set_click_enabled(&mut node, btn.enabled);
-            node
-        };
-        out.push_a11y_owned(None, bid, node, ComponentKey::Canvas);
-        bar_children.push(bid);
-        bar_a11y_bounds = a11y::union_non_empty(bar_a11y_bounds, r);
-        x += w + gap;
-    }
-    if !bar_children.is_empty() {
-        let bar_node = || {
-            let mut bar_node = Node::new(Role::Toolbar);
-            bar_node.set_author_id("canvas-action-bar");
-            bar_node.set_label("Canvas actions");
-            bar_node.set_bounds(ak_rect(bar_a11y_bounds));
-            bar_node.set_children(bar_children);
-            bar_node
-        };
-        out.push_a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_ACTION_BAR_NODE_ID, bar_node, ComponentKey::Canvas);
-    }
-    Some(bar_rect)
+    paint_action_bar(
+        items, viewport, colors, a11y::WORKSPACE_CONTAINER_NODE_ID, a11y::CANVAS_ACTION_BAR_NODE_ID,
+        a11y::CANVAS_BAR_ITEM_BASE, "canvas-action-bar", "Canvas actions", ComponentKey::Canvas, out,
+    )
 }
 
-fn paint_command_search_overlay(search: &CommandSearchView, query_text: &str, loc: &Localizer, work_area: Bounds, viewport: [f32; 2], colors: &ColorTokens, out: &mut SubtreeBuilder) {
-    out.hits.push(Rect::new(0.0, 0.0, viewport[0], viewport[1]), true, None, HitTarget::CommandSearchBackdrop);
-
+fn paint_command_search_overlay(search: &CommandSearchView, query_text: &str, loc: &Localizer, work_area: Bounds, viewport: [f32; 2], tokens: &CapyTokens, out: &mut SubtreeBuilder) {
     let placed = COMMAND_SEARCH_STYLE.placement(viewport, work_area, false);
-    let (inset, gap, row_h, row_gap) = (COMMAND_SEARCH_STYLE.inset as f32, COMMAND_SEARCH_STYLE.gap as f32, COMMAND_SEARCH_STYLE.row_height as f32, 2.0_f32);
-    let card_w = placed.width.max(240.0).min((viewport[0] - 16.0).max(240.0));
-    let (card_x, card_y) = (((viewport[0] - card_w) * 0.5).max(8.0).round(), placed.y.max(16.0).round());
-    let entering_param = search.parameter.is_some();
-    let max_rows = (((viewport[1] - card_y - 104.0) / (row_h + row_gap)).floor() as usize).clamp(1, 10);
-    let visible_rows = if entering_param { 0 } else { search.results.len().min(max_rows) };
-    let rows_h = if visible_rows > 0 { gap + visible_rows as f32 * row_h + visible_rows.saturating_sub(1) as f32 * row_gap } else { 0.0 };
-    let card = Rect::new(card_x, card_y, card_w, (inset * 2.0 + 32.0 + rows_h + 24.0).min((viewport[1] - card_y - 8.0).max(96.0)));
-    out.push_quad(card, Radii::uniform(COMMAND_SEARCH_STYLE.radius as f32), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-
-    let close_sz = 32.0_f32;
-    let input_rect = Rect::new(card.x + inset, card.y + inset, (card.width - inset * 2.0 - close_sz - gap).max(80.0), 32.0);
-    let close_rect = Rect::new(card.max_x() - inset - close_sz, card.y + inset, close_sz, close_sz);
-
-    out.push_quad(input_rect, Radii::uniform(8.0), ShapeKind::Squircle, colors.control_fill.0, colors.accent.0, 1.5, TransformId::ROOT, None, EffectId::ROOT);
-    out.push_text(query_text, Rect::new(input_rect.x + 10.0, input_rect.y + 7.0, (input_rect.width - 20.0).max(8.0), 18.0), 13.0, colors.text.0, 400.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
-    out.hits.push(input_rect, true, None, HitTarget::CommandSearchInput);
-
-    out.push_a11y(None, a11y::COMMAND_SEARCH_RUN_NODE_ID, || text_run_node(query_text.to_owned(), input_rect));
-    out.push_a11y(None, a11y::COMMAND_SEARCH_NODE_ID, || {
-        let input_label = search.parameter.as_ref().map(|p| p.label.clone())
-            .unwrap_or_else(|| loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS).to_string());
-        let mut input_node = Node::new(Role::SearchInput);
-        input_node.set_author_id("command-search");
-        input_node.set_label(input_label);
-        input_node.set_value(query_text);
-        input_node.set_bounds(ak_rect(input_rect));
-        input_node.set_children(vec![a11y::COMMAND_SEARCH_RUN_NODE_ID]);
-        input_node.add_action(Action::SetValue);
-        input_node.add_action(Action::Focus);
-        input_node
-    });
-
-    out.push_quad(close_rect, Radii::uniform(8.0), ShapeKind::Squircle, colors.control_fill.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-    out.push_icon(Rect::new(close_rect.x + 8.0, close_rect.y + 8.0, 16.0, 16.0), "window-close", colors.text.0, TransformId::ROOT, None, EffectId::ROOT);
-    out.hits.push(close_rect, true, None, HitTarget::CommandSearchClose);
-    out.push_a11y(None, a11y::COMMAND_SEARCH_CLOSE_NODE_ID, || labeled_button("command-search-close", loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH).as_ref(), close_rect));
-
-    let mut bar_children = vec![a11y::COMMAND_SEARCH_NODE_ID, a11y::COMMAND_SEARCH_CLOSE_NODE_ID];
-    let mut bar_bounds = input_rect.union(close_rect);
-
-    if !entering_param {
-        let mut ry = input_rect.max_y() + gap;
-        let mut result_ids = Vec::with_capacity(visible_rows);
-        let mut results_bounds = Rect::ZERO;
-        for (idx, cmd) in search.results.iter().take(visible_rows).enumerate() {
-            let row_rect = Rect::new(card.x + inset, ry, card.width - inset * 2.0, row_h);
-            let is_selected = idx == search.selected;
-            out.push_quad(row_rect, Radii::uniform(8.0), ShapeKind::Squircle, if is_selected { colors.selection.0 } else { [0.0; 4] }, if is_selected { colors.accent.0 } else { [0.0; 4] }, if is_selected { 1.0 } else { 0.0 }, TransformId::ROOT, None, EffectId::ROOT);
-            let fg = if cmd.enabled { colors.text.0 } else { colors.secondary_text.0 };
-            out.push_text(cmd.label.as_str(), Rect::new(row_rect.x + 12.0, row_rect.y + (row_rect.height - 18.0) * 0.5, (row_rect.width - 24.0).max(8.0), 18.0), 13.0, fg, 400.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
-            out.hits.push(row_rect, true, None, HitTarget::CommandSearchResult { index: idx, id: cmd.id.clone(), enabled: cmd.enabled });
-            let rid = NodeId(a11y::COMMAND_RESULT_BASE + idx as u64);
-            out.push_a11y(None, rid, || {
-                let mut row = Node::new(Role::Button);
-                row.set_author_id(format!("command-result-{idx}"));
-                row.set_label(cmd.label.as_str());
-                row.set_bounds(ak_rect(row_rect));
-                set_click_enabled(&mut row, cmd.enabled);
-                row
-            });
-            result_ids.push(rid);
-            results_bounds = a11y::union_non_empty(results_bounds, row_rect);
-            ry += row_h + row_gap;
-        }
-        if !result_ids.is_empty() {
-            out.push_a11y(None, a11y::COMMAND_RESULTS_NODE_ID, || {
-                let mut list = Node::new(Role::Group);
-                list.set_author_id("command-results");
-                list.set_label(loc.text(MessageId::COMMANDS_COMMANDS).as_ref());
-                list.set_bounds(ak_rect(results_bounds));
-                list.set_children(result_ids);
-                list
-            });
-            bar_children.push(a11y::COMMAND_RESULTS_NODE_ID);
-            bar_bounds = bar_bounds.union(results_bounds);
-        }
-    }
-
-    out.push_a11y(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), a11y::COMMAND_BAR_NODE_ID, || {
-        let mut bar = Node::new(Role::Dialog);
-        bar.set_author_id("command-bar");
-        bar.set_label(loc.text(MessageId::NATIVE_SEARCH_TITLE).as_ref());
-        bar.set_bounds(ak_rect(bar_bounds));
-        bar.set_children(bar_children);
-        bar
-    });
-    out.request_a11y_focus(FocusPriority::SEARCH, a11y::COMMAND_SEARCH_NODE_ID);
+    let default_input = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
+    let input_label = search.parameter.as_ref().map(|p| p.label.as_str()).unwrap_or(default_input.as_ref());
+    let dialog_title = loc.text(MessageId::NATIVE_SEARCH_TITLE);
+    let close_label = loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH);
+    let results_label = loc.text(MessageId::COMMANDS_COMMANDS);
+    paint_search_dialog(
+        SearchDialogProps {
+            viewport, card_w: placed.width, card_y: placed.y,
+            radius: COMMAND_SEARCH_STYLE.radius as f32, inset: COMMAND_SEARCH_STYLE.inset as f32,
+            gap: COMMAND_SEARCH_STYLE.gap as f32, row_h: COMMAND_SEARCH_STYLE.row_height as f32,
+            query: query_text, dialog_title: dialog_title.as_ref(), input_label,
+            close_label: close_label.as_ref(), results_label: results_label.as_ref(),
+            selected: search.selected, show_results: search.parameter.is_none(),
+            result_count: search.results.len(), backdrop: HitTarget::CommandSearchBackdrop,
+            input_hit: HitTarget::CommandSearchInput, close_hit: HitTarget::CommandSearchClose,
+            ids: SearchDialogIds {
+                parent: a11y::DRAWING_WORKSPACE_ROOT_NODE_ID, dialog: a11y::COMMAND_BAR_NODE_ID,
+                input: a11y::COMMAND_SEARCH_NODE_ID, run: a11y::COMMAND_SEARCH_RUN_NODE_ID,
+                close: a11y::COMMAND_SEARCH_CLOSE_NODE_ID, results: a11y::COMMAND_RESULTS_NODE_ID,
+                result_base: a11y::COMMAND_RESULT_BASE, dialog_author: "command-bar",
+                input_author: "command-search", close_author: "command-search-close",
+                results_author: "command-results", result_prefix: "command-result-",
+            },
+        },
+        tokens,
+        out,
+        |idx| {
+            let cmd = &search.results[idx];
+            (cmd.label.as_str(), cmd.enabled, HitTarget::CommandSearchResult { index: idx, id: cmd.id.clone(), enabled: cmd.enabled })
+        },
+    );
 }
 
 fn map_button(button: PointerButton) -> MouseButton {

@@ -2146,4 +2146,25 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         &tokens, TransformId::ROOT, Some(clip), EffectId::ROOT, &mut sheet, |_, _, _| { bodies += 1; },
     );
     assert_eq!(bodies, 2);
+
+    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let mut comps = crate::Components::<ToyComponent>::new();
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect: Rect::new(10.0, 10.0, 80.0, 24.0), node_id: accesskit::NodeId(2),
+        builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    shell.hits.push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    let style = crate::PopupStyle::new(&tokens);
+    let hover = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, false, Some([20.0, 20.0]), &[], &style, 10, |_| Some("Tip".into()));
+    assert!(hover.popup_changed && shell.popups.tooltip().is_some());
+    let down = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 300.0], 20),
+        |_, _, _, _, _| false,
+        |_, _| ToyCtx { button_gen: 1, slider_gen: 1, slider_visible: false, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 },
+    );
+    assert_eq!(down.messages, vec![ToyMsg::Pressed(7)]);
+    assert!(shell.popups.tooltip().is_none());
 }

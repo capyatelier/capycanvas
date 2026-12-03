@@ -61,6 +61,18 @@ pub struct PointerEvent {
 }
 
 impl PointerEvent {
+    pub const fn mouse(button: MouseButton, phase: PointerPhase, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
+        Self { source: PointerSource::Mouse { button }, phase, pos, viewport, now_ns }
+    }
+
+    pub const fn touch(id: u64, phase: PointerPhase, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
+        Self { source: PointerSource::Touch { id }, phase, pos, viewport, now_ns }
+    }
+
+    pub const fn pen(phase: PointerPhase, pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
+        Self { source: PointerSource::Pen, phase, pos, viewport, now_ns }
+    }
+
     pub const fn cancel(pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
         Self { source: PointerSource::Mouse { button: MouseButton::Primary }, phase: PointerPhase::Cancel, pos, viewport, now_ns }
     }

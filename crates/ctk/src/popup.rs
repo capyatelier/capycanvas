@@ -1,19 +1,22 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use accesskit::{Node, NodeId, Role};
+use accesskit::{Action, Node, NodeId, Role};
 use ctk_scene::{
     ClipTree, Color, DisplayList, DrawCmd, EffectId, EffectTree, HitRegionBuilder, Radii, Rect,
     SceneTransaction, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId, TransformTree,
 };
 
-use crate::a11y::{FocusPriority, TreeBuilder, action_button, ak_rect, set_click_enabled, toggled};
+use crate::a11y::{
+    FocusPriority, TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled,
+    text_run_node, toggled,
+};
 use crate::dispatch::EventResponse;
 use crate::interaction::Interaction;
 use crate::placement::{Placement, PlacementRequest, normalize_anchor, place_anchored};
 use crate::retained::SubtreeBuilder;
 use crate::sliders::TEXT_WEIGHT;
-use crate::style::{ColorTokens, PopupStyle, StateStyle};
+use crate::style::{ColorTokens, IconRole, PopupStyle, StateStyle, Tokens};
 use crate::tree::{PaintCtx, Widget, paint_widget};
 
 #[derive(Clone, Debug)]
@@ -528,6 +531,227 @@ pub fn paint_modal_dialog<T: Clone, O: Copy>(props: ModalDialogProps<'_, T, O>, 
     }
 }
 
+pub fn toast_banner_rect(viewport: [f32; 2]) -> Rect {
+    let (w, h) = ((viewport[0] - 48.0).clamp(220.0, 520.0), 36.0);
+    Rect::new(((viewport[0] - w) * 0.5).round(), (viewport[1] - h - 18.0).max(8.0).round(), w, h)
+}
+
+pub fn paint_toast_banner<T, O>(
+    banner: Rect, message: &str, is_error: bool, colors: &ColorTokens, out: &mut SubtreeBuilder<T, O>,
+) {
+    out.content_damage_base.push(banner);
+    let border = if is_error { colors.error.0 } else { colors.border.0 };
+    let text = if is_error { colors.error.0 } else { colors.text.0 };
+    out.push_quad(banner, Radii::uniform(12.0), ShapeKind::Squircle, colors.surface.0, border, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+    out.push_text(message, Rect::new(banner.x + 14.0, banner.y + 10.0, banner.width - 28.0, 16.0), 12.5, text, 400.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
+}
+
+pub struct ActionBarItem<T> {
+    pub author_id: String,
+    pub label: String,
+    pub display: String,
+    pub target: T,
+    pub enabled: bool,
+    pub accent: bool,
+    pub checkable: bool,
+    pub selected: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_action_bar<T, O: Copy>(
+    items: Vec<ActionBarItem<T>>, viewport: [f32; 2], colors: &ColorTokens,
+    parent_id: NodeId, bar_id: NodeId, item_base: u64, bar_author_id: &str, bar_label: &str,
+    owner: O, out: &mut SubtreeBuilder<T, O>,
+) -> Option<Rect> {
+    if items.is_empty() { return None; }
+    let (gap, pad, btn_h) = (6.0_f32, 6.0_f32, 32.0_f32);
+    let widths: Vec<f32> = items.iter().map(|b| (b.display.chars().count() as f32 * 7.2 + 20.0).clamp(36.0, 148.0)).collect();
+    let raw_sum = widths.iter().sum::<f32>().max(1.0);
+    let gap_sum = gap * widths.len().saturating_sub(1) as f32;
+    let total_w = (raw_sum + gap_sum + pad * 2.0).min((viewport[0] - 24.0).max(120.0));
+    let bar_h = btn_h + pad * 2.0;
+    let bar_rect = Rect::new(((viewport[0] - total_w) * 0.5).round(), (viewport[1] - bar_h - 60.0).max(52.0).round(), total_w, bar_h);
+    out.push_quad(bar_rect, Radii::uniform(14.0), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+    let scale = ((bar_rect.width - pad * 2.0 - gap_sum).max(32.0) / raw_sum).min(1.0);
+    let declare = out.declares_a11y();
+    let mut bar_children = if declare { Vec::with_capacity(items.len()) } else { Vec::new() };
+    let mut bar_a11y_bounds = Rect::ZERO;
+    let mut x = bar_rect.x + pad;
+    for (idx, (btn, raw_w)) in items.into_iter().zip(widths).enumerate() {
+        let w = (raw_w * scale).max(24.0);
+        let r = Rect::new(x, bar_rect.y + pad, w, btn_h);
+        let fill = if btn.accent || btn.selected { colors.accent.0 } else { colors.control_fill.0 };
+        let fg = if btn.accent || btn.selected { colors.accent_fg.0 } else if btn.enabled { colors.text.0 } else { colors.secondary_text.0 };
+        out.push_quad(r, Radii::uniform(8.0), ShapeKind::Squircle, fill, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+        out.push_text(btn.display.as_str(), Rect::new(r.x + 6.0, r.y + (r.height - 16.0) * 0.5, (r.width - 12.0).max(8.0), 16.0), 12.5, fg, 400.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
+        out.hits.push(r, true, None, btn.target);
+        if declare {
+            let bid = NodeId(item_base + idx as u64);
+            out.push_a11y_owned(None, bid, || {
+                let mut node = Node::new(Role::Button);
+                node.set_author_id(btn.author_id);
+                node.set_label(btn.label);
+                node.set_bounds(ak_rect(r));
+                if btn.checkable { node.set_toggled(toggled(btn.selected)); }
+                set_click_enabled(&mut node, btn.enabled);
+                node
+            }, owner);
+            bar_children.push(bid);
+            bar_a11y_bounds = if bar_a11y_bounds.is_empty() { r } else { bar_a11y_bounds.union(r) };
+        }
+        x += w + gap;
+    }
+    if !bar_children.is_empty() {
+        out.push_a11y_owned(Some(parent_id), bar_id, || {
+            let mut bar = Node::new(Role::Toolbar);
+            bar.set_author_id(bar_author_id);
+            bar.set_label(bar_label);
+            bar.set_bounds(ak_rect(bar_a11y_bounds));
+            bar.set_children(bar_children);
+            bar
+        }, owner);
+    }
+    Some(bar_rect)
+}
+
+pub struct SearchDialogIds<'a> {
+    pub parent: NodeId,
+    pub dialog: NodeId,
+    pub input: NodeId,
+    pub run: NodeId,
+    pub close: NodeId,
+    pub results: NodeId,
+    pub result_base: u64,
+    pub dialog_author: &'a str,
+    pub input_author: &'a str,
+    pub close_author: &'a str,
+    pub results_author: &'a str,
+    pub result_prefix: &'a str,
+}
+
+pub struct SearchDialogProps<'a, T> {
+    pub viewport: [f32; 2],
+    pub card_w: f32,
+    pub card_y: f32,
+    pub radius: f32,
+    pub inset: f32,
+    pub gap: f32,
+    pub row_h: f32,
+    pub query: &'a str,
+    pub dialog_title: &'a str,
+    pub input_label: &'a str,
+    pub close_label: &'a str,
+    pub results_label: &'a str,
+    pub selected: usize,
+    pub show_results: bool,
+    pub result_count: usize,
+    pub backdrop: T,
+    pub input_hit: T,
+    pub close_hit: T,
+    pub ids: SearchDialogIds<'a>,
+}
+
+pub fn paint_search_dialog<T, O, S: AsRef<str>>(
+    props: SearchDialogProps<'_, T>, tokens: &Tokens, out: &mut SubtreeBuilder<T, O>,
+    mut result_item: impl FnMut(usize) -> (S, bool, T),
+) {
+    let colors = &tokens.color;
+    out.hits.push(Rect::new(0.0, 0.0, props.viewport[0], props.viewport[1]), true, None, props.backdrop);
+    let row_gap = 2.0_f32;
+    let card_w = props.card_w.max(240.0).min((props.viewport[0] - 16.0).max(240.0));
+    let (card_x, card_y) = (((props.viewport[0] - card_w) * 0.5).max(8.0).round(), props.card_y.max(16.0).round());
+    let max_rows = (((props.viewport[1] - card_y - 104.0) / (props.row_h + row_gap)).floor() as usize).clamp(1, 10);
+    let visible_rows = if props.show_results { props.result_count.min(max_rows) } else { 0 };
+    let rows_h = if visible_rows > 0 { props.gap + visible_rows as f32 * props.row_h + visible_rows.saturating_sub(1) as f32 * row_gap } else { 0.0 };
+    let card = Rect::new(card_x, card_y, card_w, (props.inset * 2.0 + 32.0 + rows_h + 24.0).min((props.viewport[1] - card_y - 8.0).max(96.0)));
+    out.push_quad(card, Radii::uniform(props.radius), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+
+    let close_sz = 32.0_f32;
+    let input_rect = Rect::new(card.x + props.inset, card.y + props.inset, (card.width - props.inset * 2.0 - close_sz - props.gap).max(80.0), 32.0);
+    let close_rect = Rect::new(card.max_x() - props.inset - close_sz, card.y + props.inset, close_sz, close_sz);
+    out.push_quad(input_rect, Radii::uniform(8.0), ShapeKind::Squircle, colors.control_fill.0, colors.accent.0, 1.5, TransformId::ROOT, None, EffectId::ROOT);
+    out.push_text(props.query, Rect::new(input_rect.x + 10.0, input_rect.y + 7.0, (input_rect.width - 20.0).max(8.0), 18.0), 13.0, colors.text.0, 400.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
+    out.hits.push(input_rect, true, None, props.input_hit);
+
+    let declare = out.declares_a11y();
+    let ids = &props.ids;
+    if declare {
+        out.push_a11y(None, ids.run, || text_run_node(props.query.to_owned(), input_rect));
+        out.push_a11y(None, ids.input, || {
+            let mut n = Node::new(Role::SearchInput);
+            n.set_author_id(ids.input_author);
+            n.set_label(props.input_label);
+            n.set_value(props.query);
+            n.set_bounds(ak_rect(input_rect));
+            n.set_children(vec![ids.run]);
+            n.add_action(Action::SetValue);
+            n.add_action(Action::Focus);
+            n
+        });
+    }
+
+    out.push_quad(close_rect, Radii::uniform(8.0), ShapeKind::Squircle, colors.control_fill.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+    out.push_icon(Rect::new(close_rect.x + 8.0, close_rect.y + 8.0, 16.0, 16.0), tokens.icons.name(IconRole::WindowClose), colors.text.0, TransformId::ROOT, None, EffectId::ROOT);
+    out.hits.push(close_rect, true, None, props.close_hit);
+    if declare {
+        out.push_a11y(None, ids.close, || labeled_button(ids.close_author, props.close_label, close_rect));
+    }
+
+    let mut bar_children = if declare { vec![ids.input, ids.close] } else { Vec::new() };
+    let mut bar_bounds = input_rect.union(close_rect);
+    if visible_rows > 0 {
+        let mut ry = input_rect.max_y() + props.gap;
+        let mut result_ids = if declare { Vec::with_capacity(visible_rows) } else { Vec::new() };
+        let mut results_bounds = Rect::ZERO;
+        for idx in 0..visible_rows {
+            let (label, enabled, target) = result_item(idx);
+            let row_rect = Rect::new(card.x + props.inset, ry, card.width - props.inset * 2.0, props.row_h);
+            let is_sel = idx == props.selected;
+            out.push_quad(row_rect, Radii::uniform(8.0), ShapeKind::Squircle, if is_sel { colors.selection.0 } else { [0.0; 4] }, if is_sel { colors.accent.0 } else { [0.0; 4] }, if is_sel { 1.0 } else { 0.0 }, TransformId::ROOT, None, EffectId::ROOT);
+            let fg = if enabled { colors.text.0 } else { colors.secondary_text.0 };
+            out.push_text(label.as_ref(), Rect::new(row_rect.x + 12.0, row_rect.y + (row_rect.height - 18.0) * 0.5, (row_rect.width - 24.0).max(8.0), 18.0), 13.0, fg, 400.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
+            out.hits.push(row_rect, true, None, target);
+            if declare {
+                let rid = NodeId(ids.result_base + idx as u64);
+                out.push_a11y(None, rid, || {
+                    let mut row = Node::new(Role::Button);
+                    row.set_author_id(format!("{}{idx}", ids.result_prefix));
+                    row.set_label(label.as_ref());
+                    row.set_bounds(ak_rect(row_rect));
+                    set_click_enabled(&mut row, enabled);
+                    row
+                });
+                result_ids.push(rid);
+                results_bounds = if results_bounds.is_empty() { row_rect } else { results_bounds.union(row_rect) };
+            }
+            ry += props.row_h + row_gap;
+        }
+        if !result_ids.is_empty() {
+            out.push_a11y(None, ids.results, || {
+                let mut list = Node::new(Role::Group);
+                list.set_author_id(ids.results_author);
+                list.set_label(props.results_label);
+                list.set_bounds(ak_rect(results_bounds));
+                list.set_children(result_ids);
+                list
+            });
+            bar_children.push(ids.results);
+            bar_bounds = bar_bounds.union(results_bounds);
+        }
+    }
+    if declare {
+        out.push_a11y(Some(ids.parent), ids.dialog, || {
+            let mut bar = Node::new(Role::Dialog);
+            bar.set_author_id(ids.dialog_author);
+            bar.set_label(props.dialog_title);
+            bar.set_bounds(ak_rect(bar_bounds));
+            bar.set_children(bar_children);
+            bar
+        });
+        out.request_a11y_focus(FocusPriority::SEARCH, ids.input);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +821,34 @@ mod tests {
         assert_eq!(out.hits.iter().count(), 3);
         let subtree = out.finish_owned(1, 7);
         assert!(subtree.has_declared_a11y());
+
+        let mut bar_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let banner = toast_banner_rect([800.0, 600.0]);
+        paint_toast_banner(banner, "Saved", false, &tokens.color, &mut bar_out);
+        let bar_rect = paint_action_bar(
+            vec![ActionBarItem { author_id: "a".into(), label: "Apply".into(), display: "Apply".into(), target: 10, enabled: true, accent: true, checkable: false, selected: false }],
+            [800.0, 600.0], &tokens.color, NodeId(1), NodeId(20), 200, "bar", "Actions", 7, &mut bar_out,
+        );
+        assert!(bar_rect.is_some());
+        assert_eq!(bar_out.hits.iter().count(), 1);
+
+        let mut search_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        paint_search_dialog(
+            SearchDialogProps {
+                viewport: [800.0, 600.0], card_w: 360.0, card_y: 48.0, radius: 12.0, inset: 12.0,
+                gap: 8.0, row_h: 32.0, query: "zoom", dialog_title: "Search", input_label: "Query",
+                close_label: "Close", results_label: "Results", selected: 0, show_results: true,
+                result_count: 1, backdrop: 0, input_hit: 1, close_hit: 2,
+                ids: SearchDialogIds {
+                    parent: NodeId(1), dialog: NodeId(30), input: NodeId(31), run: NodeId(32),
+                    close: NodeId(33), results: NodeId(34), result_base: 300,
+                    dialog_author: "dlg", input_author: "inp", close_author: "cls",
+                    results_author: "res", result_prefix: "row-",
+                },
+            },
+            &tokens, &mut search_out, |_| ("Zoom In", true, 3),
+        );
+        assert_eq!(search_out.hits.iter().count(), 4);
+        assert!(search_out.finish_owned(1, 7).has_declared_a11y());
     }
 }

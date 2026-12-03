@@ -6,6 +6,7 @@ pub mod component;
 pub mod dispatch;
 pub mod glass;
 pub mod hit;
+pub mod host;
 pub mod interaction;
 pub mod layout;
 pub mod motion;
@@ -36,6 +37,11 @@ pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,
     in_scroll_hit_range, live_scroll_hit_offsets, select_scrollable_index,
 };
+pub use host::{
+    WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
+    dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
+    dispatch_pointer_event, open_menu_popup, popup_pointer_click,
+};
 pub use interaction::Interaction;
 pub use layout::{
     Flex, Grid, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
@@ -48,8 +54,10 @@ pub use motion::{
 pub use painter::{PaintTarget, SubtreePaint, SubtreePainter};
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use popup::{
-    ModalDialogButton, ModalDialogProps, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind,
-    PopupModel, PopupStack, PopupView, paint_modal_dialog,
+    ActionBarItem, ModalDialogButton, ModalDialogProps, PopupA11yIds, PopupItemLayout,
+    PopupItemSpec, PopupKind, PopupModel, PopupStack, PopupView, SearchDialogIds,
+    SearchDialogProps, paint_action_bar, paint_modal_dialog, paint_search_dialog,
+    paint_toast_banner, toast_banner_rect,
 };
 pub use retained::{
     RetainedSubtree, SceneAssembly, SliderTransformBinding, SpliceOffsets, SubtreeBuilder,
