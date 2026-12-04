@@ -1,4 +1,4 @@
-use ctk::{Interaction, ScrollView, Span, Update, place};
+use ctk::{Interaction, ScrollAreaKey, ScrollView, Span, Update, place};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{MessageId, Panel, PanelScrollMeasurement};
 use layer_ui_kit::CapySeparator;
@@ -8,7 +8,7 @@ use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 use layer_ui_kit::metrics::stats::*;
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
@@ -17,7 +17,7 @@ use crate::panels::{
 pub struct StatsPanel { pub(crate) scroll: ScrollView<AppIntent> }
 
 impl StatsPanel {
-    pub fn new() -> Self { Self { scroll: ScrollView::new(scroll_keys::for_panel(Panel::Stats)) } }
+    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
 }
 
 impl PanelModule for StatsPanel {
@@ -39,7 +39,7 @@ impl PanelModule for StatsPanel {
         let loc = &ctx.snapshot.settings.localization;
         let stats_opt = ctx.snapshot.stats.as_ref().as_ref();
 
-        ctx.with_scroll(scroll_keys::for_panel(Panel::Stats), viewport, CONTENT_HEIGHT, |ctx, _| {
+        ctx.with_scroll(viewport, CONTENT_HEIGHT, |ctx, _| {
             let mut y = viewport.y;
             let full = |y: f32, h: f32| Rect::new(viewport.x, y, inner_w, h);
             let chart_after = stats_opt.map_or(2, |s| s.chart_after_rows);
@@ -90,11 +90,7 @@ impl PanelModule for StatsPanel {
 
             let rec_label = loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING);
             let rec_r = full(y, m.control_height);
-            let rtr = place(
-                rec_r, Span::inset(m.spacing.lg, REC_LABEL_MIN_WIDTH),
-                Span::start(m.spacing.md, m.typography.label.line_height),
-            );
-            ctx.control_button(rec_r, rec_label.as_ref(), rtr, false, Interaction::NONE);
+            ctx.control_button(rec_r, rec_label.as_ref(), false, Interaction::NONE);
         });
     }
 

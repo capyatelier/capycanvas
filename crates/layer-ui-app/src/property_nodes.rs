@@ -1,4 +1,4 @@
-use ctk::ScrollAreaKey;
+use ctk::{MountId, ScrollAreaKey};
 pub use ctk::{SliderTransformBinding, TransformRegistry};
 use layer_ui::Panel;
 
@@ -21,8 +21,8 @@ pub enum PropertyTarget {
     Drawer(DrawerId),
     Bubble(u32),
     Scroll(ScrollAreaKey),
-    SliderThumb(Panel, SliderId),
-    LayerRow(u64),
+    SliderThumb(MountId, SliderId),
+    LayerRow(MountId, u64),
 }
 
 pub type ScenePropertyNodes = TransformRegistry<PropertyTarget, (Panel, SliderId)>;

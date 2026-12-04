@@ -59,6 +59,12 @@ pub enum TargetQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PanelSlot {
+    Group(u32),
+    Drawer(DrawerId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComponentKey {
     Header,
     Bridges,
@@ -70,7 +76,7 @@ pub enum ComponentKey {
     Bubble(u32),
     Canvas,
     Popups,
-    Panel(Panel),
+    Panel(PanelSlot, Panel),
 }
 
 pub type HitRegistry = GenericHitRegistry<LocalHit>;

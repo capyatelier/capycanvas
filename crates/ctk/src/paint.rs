@@ -16,6 +16,7 @@ use crate::glass::StillBackdropRect;
 use crate::hit::in_scroll_hit_range;
 use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
+use crate::mount::{MountId, MountRegistry};
 use crate::retained::{SubtreeBuilder, SubtreeTransform};
 use crate::style::{
     Border, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
@@ -69,6 +70,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     pub show_scrollbars: bool,
     scroll: Option<ActiveScroll>,
     measurer: Option<&'a RefCell<CachedTextMeasurer>>,
+    mounts: Option<&'a MountRegistry<O>>,
 }
 
 impl<'a, T, O> PaintCtx<'a, T, O> {
@@ -76,7 +78,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         Self {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true, show_scrollbars: true,
-            scroll: None, measurer: None,
+            scroll: None, measurer: None, mounts: None,
         }
     }
 
@@ -85,11 +87,23 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self
     }
 
+    pub(crate) fn with_mounts(mut self, mounts: &'a MountRegistry<O>) -> Self {
+        self.mounts = Some(mounts);
+        self
+    }
+
+    pub fn mount_id(&self, key: &O) -> Option<MountId>
+    where
+        O: Eq + Hash + Clone,
+    {
+        self.mounts.and_then(|m| m.get(key))
+    }
+
     pub fn reborrow(&mut self) -> PaintCtx<'_, T, O> {
         PaintCtx {
             out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
             tone: self.tone, interactive: self.interactive, show_scrollbars: self.show_scrollbars,
-            scroll: self.scroll, measurer: self.measurer,
+            scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
         }
     }
 

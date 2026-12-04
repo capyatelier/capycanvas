@@ -12,44 +12,33 @@ use layer_ui::{
     CommandSearchAction, CommandSearchView, ContextMenu, Localizer, MessageId, ToolOption, UiAction,
     pending_close_confirm,
 };
-use layer_ui_kit::metrics::dialog as dm;
-use layer_ui_kit::{CapyActionBar, CapyClass, CapyDialog, CapyTheme, CapyToast};
+use layer_ui_kit::{CapyActionBar, CapyClass, CapyDialog, CapyTheme, CapyToast, metrics::dialog as dm};
 
-use crate::a11y;
-use crate::hit::ComponentKey;
-use crate::host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx};
-use crate::panels::{AppIntent, PanelPart};
-use crate::popup::{AppPopupKey, active_document_id, menu_sections};
-use crate::retained::{
-    CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LAYOUT,
-    CHROME_DEP_LOCALIZATION, CapyPaintCtx,
+use crate::{
+    a11y, hit::ComponentKey, host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
+    panels::{AppIntent, PanelPart}, popup::{AppPopupKey, active_document_id, menu_sections},
+    retained::{
+        CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LAYOUT,
+        CHROME_DEP_LOCALIZATION, CapyPaintCtx,
+    },
+    scene::CapyComponent,
 };
-use crate::scene::CapyComponent;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayPart {
-    CanvasBarAction { context: CanvasBarContext, action: UiAction, enabled: bool },
-    CloseConfirmBackdrop,
-    CloseConfirmAction { id: u32, decision: CloseDecision },
-    WorkspaceCloseRecoveryBackdrop,
-    WorkspaceCloseRecoveryAction { discard: bool },
-    CommandSearchBackdrop,
-    CommandSearchInput,
-    CommandSearchClose,
+    CanvasBarAction { index: usize, context: CanvasBarContext, action: UiAction, enabled: bool },
+    CloseConfirmBackdrop, CloseConfirmAction { id: u32, decision: CloseDecision },
+    WorkspaceCloseRecoveryBackdrop, WorkspaceCloseRecoveryAction { discard: bool },
+    CommandSearchBackdrop, CommandSearchInput, CommandSearchClose,
     CommandSearchResult { index: usize, id: String, enabled: bool },
     PopupItem { index: usize },
 }
-
 impl OverlayPart {
     pub fn part_key(&self) -> u64 {
         match self {
-            Self::CanvasBarAction { context, action, .. } => {
-                hash_key((1u8, format!("{context:?}"), format!("{action:?}")))
-            }
+            Self::CanvasBarAction { index, .. } => hash_key((1u8, *index)),
             Self::CloseConfirmBackdrop => hash_key(2u8),
-            Self::CloseConfirmAction { id, decision } => {
-                hash_key((3u8, *id, std::mem::discriminant(decision)))
-            }
+            Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
             Self::WorkspaceCloseRecoveryBackdrop => hash_key(4u8),
             Self::WorkspaceCloseRecoveryAction { discard } => hash_key((5u8, *discard)),
             Self::CommandSearchBackdrop => hash_key(6u8),
@@ -66,7 +55,6 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
     })
 }
-
 pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     if f.snapshot.is_none() { return 0; }
@@ -75,14 +63,12 @@ pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
         (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp),
     )
 }
-
 pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
     let (f, s) = (ctx.frame(), ctx.state());
     let Some(snap) = f.snapshot else { return };
     let (theme, loc) = (&f.theme, &snap.settings.localization);
-    let mount = s.parts.mount_for(ComponentKey::Canvas);
-    let mut parts = s.parts.canvas.borrow_mut();
-    parts.clear();
+    let Some(mount) = out.mount_id(&ComponentKey::Canvas) else { return };
+    let mut parts = s.parts.take_canvas(mount);
     let mut bounds = Rect::ZERO;
     if let Some(bar) = snap.canvas_bar.as_ref()
         && let Some(r) = paint_canvas_bar(bar, f.viewport, loc, theme, &mut parts, mount, out)
@@ -90,11 +76,12 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         bounds = bounds.union(r);
         out.record_damage(r);
     }
+    s.parts.put_canvas(mount, parts);
     let class = if snap.host.host_error.is_some() { CapyToast::Error } else { CapyToast::Info };
     let banner = toast_banner_rect(f.viewport, &theme.toast_style(class, out.tone));
-    let msg = snap.host.host_error.as_deref()
-        .or_else(|| snap.host.notice.as_ref().map(|n| n.text.as_str()));
-    if let Some(message) = msg {
+    if let Some(message) = snap.host.host_error.as_deref()
+        .or_else(|| snap.host.notice.as_ref().map(|n| n.text.as_str()))
+    {
         bounds = bounds.union(banner);
         ToastBanner { class, rect: banner, message }.paint(out, theme);
     }
@@ -115,15 +102,13 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
     }
     out.set_base_rect(bounds, false);
 }
-
 pub(crate) fn handle_canvas_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
     if ev.phase != PointerPhase::Down { return Update::ignored(); }
-    match hit.and_then(|h| ctx.state().parts.resolve_canvas(h)) {
-        Some(OverlayPart::CanvasBarAction { context, action, enabled: true }) => {
-            let act = UiAction::CanvasBarEdit { context, action: Box::new(action) };
-            Update::intent(AppIntent::Ui(act))
+    match hit.and_then(|h| ctx.state().parts.canvas(h)) {
+        Some(OverlayPart::CanvasBarAction { context, action, enabled: true, .. }) => {
+            Update::intent(AppIntent::Ui(UiAction::CanvasBarEdit { context, action: Box::new(action) }))
         }
         Some(OverlayPart::CanvasBarAction { .. }) => Update::consumed(),
         _ => Update::ignored(),
@@ -135,7 +120,6 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some()
     })
 }
-
 pub(crate) fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     s.generations.stamp_with(
@@ -147,16 +131,14 @@ pub(crate) fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
         ),
     )
 }
-
 pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
     let (f, s) = (ctx.frame(), ctx.state());
     let Some(snap) = f.snapshot else { return };
     let (theme, c, loc) = (&f.theme, &f.theme.palette, &snap.settings.localization);
     let fallback_wa = Bounds { x: 0.0, y: 0.0, width: f.viewport[0], height: f.viewport[1] };
     let wa = f.resolved.map_or(fallback_wa, |r| r.work_area);
-    let mount = s.parts.mount_for(ComponentKey::Popups);
-    let mut parts = s.parts.popups.borrow_mut();
-    parts.clear();
+    let Some(mount) = out.mount_id(&ComponentKey::Popups) else { return };
+    let mut parts = s.parts.take_popups(mount);
     let mut reg = |part: OverlayPart| parts.register_hit(mount, part.part_key(), part);
     let mut painted = false;
     if let Some(search) = snap.command_search.as_ref() {
@@ -166,21 +148,15 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
     if let Some((id, heading)) = pending_close_confirm(&snap.host.requests) {
         let (spec, save) = (layer_ui::new_document_spec(loc), loc.text(MessageId::COMMON_SAVE));
         let buttons = [
-            ModalDialogButton::new(
-                spec.cancel.as_ref(), c.control_fill, c.text,
+            ModalDialogButton::new(spec.cancel.as_ref(), c.control_fill, c.text,
                 reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Cancel }),
-                a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
-            ),
-            ModalDialogButton::new(
-                spec.discard.as_ref(), c.destructive_fill, c.destructive,
+                a11y::CLOSE_CONFIRM_CANCEL_NODE_ID),
+            ModalDialogButton::new(spec.discard.as_ref(), c.destructive_fill, c.destructive,
                 reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Discard }),
-                a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
-            ),
-            ModalDialogButton::new(
-                save.as_ref(), c.accent, c.accent_fg,
+                a11y::CLOSE_CONFIRM_DISCARD_NODE_ID),
+            ModalDialogButton::new(save.as_ref(), c.accent, c.accent_fg,
                 reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Save }),
-                a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
-            ),
+                a11y::CLOSE_CONFIRM_SAVE_NODE_ID),
         ];
         ModalDialog {
             class: CapyDialog::Modal, viewport: f.viewport, card_w: dm::CLOSE_CONFIRM_CARD_WIDTH,
@@ -195,16 +171,12 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
     if s.workspace_close_recovery_open {
         let copy = layer_ui::bootstrap_view(loc);
         let buttons = [
-            ModalDialogButton::new(
-                copy.common.keep_open.as_ref(), c.control_fill, c.text,
+            ModalDialogButton::new(copy.common.keep_open.as_ref(), c.control_fill, c.text,
                 reg(OverlayPart::WorkspaceCloseRecoveryAction { discard: false }),
-                a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID,
-            ),
-            ModalDialogButton::new(
-                copy.recovery.close_without_saving.as_ref(), c.destructive_fill, c.destructive,
-                reg(OverlayPart::WorkspaceCloseRecoveryAction { discard: true }),
-                a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID,
-            ),
+                a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID),
+            ModalDialogButton::new(copy.recovery.close_without_saving.as_ref(), c.destructive_fill,
+                c.destructive, reg(OverlayPart::WorkspaceCloseRecoveryAction { discard: true }),
+                a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
         ];
         ModalDialog {
             class: CapyDialog::Modal, viewport: f.viewport, card_w: dm::RECOVERY_CARD_WIDTH,
@@ -218,45 +190,39 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         painted = true;
     }
     if let Some(menu) = s.popups.top_menu() {
-        for index in 0..menu.items.len() {
-            let _ = reg(OverlayPart::PopupItem { index });
-        }
+        for index in 0..menu.items.len() { let _ = reg(OverlayPart::PopupItem { index }); }
     }
+    s.parts.put_popups(mount, parts);
     if painted { out.set_base_rect(Rect::new(0.0, 0.0, f.viewport[0], f.viewport[1]), false); }
 }
 
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
+    use OverlayPart as P;
     if ev.phase != PointerPhase::Down { return Update::ignored(); }
-    match hit.and_then(|h| ctx.state().parts.resolve_popups(h)) {
-        Some(OverlayPart::CloseConfirmBackdrop) => ctx.state().pending_close_confirm().map_or_else(
-            Update::ignored,
-            |(id, _)| Update::intent(AppIntent::CloseConfirm(id, CloseDecision::Cancel)),
+    match hit.and_then(|h| ctx.state().parts.popups(h)) {
+        Some(P::CloseConfirmBackdrop) => ctx.state().pending_close_confirm().map_or_else(
+            Update::ignored, |(id, _)| Update::intent(AppIntent::CloseConfirm(id, CloseDecision::Cancel)),
         ),
-        Some(OverlayPart::CloseConfirmAction { id, decision }) => {
-            Update::intent(AppIntent::CloseConfirm(id, decision))
-        }
-        Some(OverlayPart::WorkspaceCloseRecoveryBackdrop) => {
-            Update::intent(AppIntent::WorkspaceCloseRecovery(false))
-        }
-        Some(OverlayPart::WorkspaceCloseRecoveryAction { discard }) => {
+        Some(P::CloseConfirmAction { id, decision }) => Update::intent(AppIntent::CloseConfirm(id, decision)),
+        Some(P::WorkspaceCloseRecoveryBackdrop) => Update::intent(AppIntent::WorkspaceCloseRecovery(false)),
+        Some(P::WorkspaceCloseRecoveryAction { discard }) => {
             Update::intent(AppIntent::WorkspaceCloseRecovery(discard))
         }
-        Some(OverlayPart::CommandSearchBackdrop | OverlayPart::CommandSearchClose) => {
+        Some(P::CommandSearchBackdrop | P::CommandSearchClose) => {
             Update::intent(AppIntent::Ui(UiAction::CommandSearch { action: CommandSearchAction::Close }))
         }
-        Some(OverlayPart::CommandSearchInput) => {
-            Update::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID)
-        }
-        Some(OverlayPart::CommandSearchResult { id, enabled: true, .. }) => {
+        Some(P::CommandSearchInput) => Update::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID),
+        Some(P::CommandSearchResult { id, enabled: true, .. }) => {
             let s = ctx.state();
             let value = s.snapshot.as_deref().and_then(|sn| sn.command_search.as_ref().as_ref())
                 .and_then(|cs| cs.parameter.as_ref()).map(|_| s.command_search.query.clone());
-            let act = UiAction::CommandSearch { action: CommandSearchAction::Execute { id, value } };
-            Update::intent(AppIntent::Ui(act))
+            Update::intent(AppIntent::Ui(UiAction::CommandSearch {
+                action: CommandSearchAction::Execute { id, value },
+            }))
         }
-        Some(OverlayPart::CommandSearchResult { .. }) => Update::consumed(),
+        Some(P::CommandSearchResult { .. }) => Update::consumed(),
         _ => Update::ignored(),
     }
 }
@@ -267,15 +233,9 @@ fn default_menu_style() -> ctk::MenuStyle {
     });
     *STYLE
 }
-
-fn sync_popup_item_parts(state: &HostState) {
-    let mount = state.parts.mount_for(ComponentKey::Popups);
-    let mut table = state.parts.popups.borrow_mut();
-    table.clear();
-    let count = state.popups.top_menu().map_or(0, |m| m.items.len());
-    for index in 0..count {
-        let p = OverlayPart::PopupItem { index };
-        let _ = table.register_hit(mount, p.part_key(), p);
+fn sync_popup_item_parts(state: &HostState, mount: Option<MountId>) {
+    if let Some(mount) = mount.or_else(|| state.parts.popups_mount()) {
+        state.parts.sync_popup_items(mount, state.popups.top_menu().map_or(0, |m| m.items.len()));
     }
 }
 
@@ -287,30 +247,18 @@ pub(crate) fn handle_popups_key(
         return Update::intent(AppIntent::WorkspaceCloseRecovery(false));
     }
     if let Some((id, _)) = s.pending_close_confirm() && let Some(act) = classify_modal_key(key) {
-        let dec = match act {
-            ModalKeyAction::Cancel => CloseDecision::Cancel,
-            ModalKeyAction::Confirm => CloseDecision::Save,
-        };
+        let dec = match act { ModalKeyAction::Cancel => CloseDecision::Cancel, ModalKeyAction::Confirm => CloseDecision::Save };
         return Update::intent(AppIntent::CloseConfirm(id, dec));
     }
     if s.popups.top_menu().is_some() {
-        let style = default_menu_style();
         let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
-        return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
-            MenuKeyOutcome::Moved(_) => {
-                s.epochs.bump_popup();
-                Update::consumed()
-            }
-            MenuKeyOutcome::OpenedSubmenu
-            | MenuKeyOutcome::ClosedSubmenu
-            | MenuKeyOutcome::ClosedAll => {
-                sync_popup_item_parts(s);
-                s.epochs.bump_popup();
-                Update::consumed()
+        return match s.popups.handle_menu_key(key, &default_menu_style(), vp, now_ns) {
+            MenuKeyOutcome::Moved(_) => { s.epochs.bump_popup(); Update::consumed() }
+            MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
+                sync_popup_item_parts(s, None); s.epochs.bump_popup(); Update::consumed()
             }
             MenuKeyOutcome::Activated { action, .. } => {
-                sync_popup_item_parts(s);
-                s.epochs.bump_popup();
+                sync_popup_item_parts(s, None); s.epochs.bump_popup();
                 let mut upd = Update::consumed();
                 if let Some(a) = action { upd.push_intent(AppIntent::Ui(a)); }
                 upd
@@ -319,8 +267,7 @@ pub(crate) fn handle_popups_key(
         };
     }
     let Some(param) = s.snapshot.as_deref()
-        .and_then(|sn| sn.command_search.as_ref().as_ref())
-        .map(|c| c.parameter.is_some())
+        .and_then(|sn| sn.command_search.as_ref().as_ref()).map(|c| c.parameter.is_some())
     else { return Update::ignored() };
     let Some(act) = s.command_search.handle_key(key, !param) else { return Update::ignored() };
     let sa = |a| Update::intent(AppIntent::Ui(UiAction::CommandSearch { action: a }));
@@ -329,50 +276,36 @@ pub(crate) fn handle_popups_key(
         SearchKeyAction::Commit => sa(CommandSearchAction::Commit { text: s.command_search.query.clone() }),
         SearchKeyAction::Move(delta) => sa(CommandSearchAction::Move { delta }),
         SearchKeyAction::QueryEdited => {
-            let mut u = Update::consumed();
-            if !param {
-                u.push_intent(AppIntent::Ui(UiAction::CommandSearch {
-                    action: CommandSearchAction::Query { text: s.command_search.query.clone() },
-                }));
-            }
-            u
+            if !param { sa(CommandSearchAction::Query { text: s.command_search.query.clone() }) }
+            else { Update::consumed() }
         }
     }
 }
 
 pub(crate) fn is_blend_opener_valid(
-    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>,
-    snap: &layer_ui::UiSnapshot, layer_id: u64, opener_mount: MountId,
-    document_id: Option<&str>, check_hits: bool,
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
+    layer_id: u64, opener_mount: MountId, document_id: Option<&str>, check_hits: bool,
 ) -> bool {
-    if !mounts.is_live(opener_mount) { return false; }
-    if active_document_id(snap).as_deref() != document_id { return false; }
     let tools = &snap.document.layer_tools;
-    if !tools.controls.blend || tools.blend_menu.is_none() { return false; }
-    if !tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id) { return false; }
-    if check_hits
-        && !state.hits.iter().any(|(_, h)| matches!(
-            state.parts.resolve_panel(*h),
-            Some((_, PanelPart::LayerBlendButton { layer_id: lid, container_mount }))
-                if lid == layer_id && container_mount == opener_mount
-        ))
-    {
-        return false;
-    }
-    true
+    mounts.is_live(opener_mount)
+        && active_document_id(snap).as_deref() == document_id
+        && tools.controls.blend && tools.blend_menu.is_some()
+        && tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id)
+        && (!check_hits || state.hits.iter().any(|(_, h)| matches!(
+            state.parts.panel_for_mount(opener_mount, *h),
+            Some(PanelPart::LayerBlendButton { layer_id: lid }) if lid == layer_id
+        )))
 }
 
 pub(crate) fn is_active_menu_valid(
-    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>,
-    snap: &layer_ui::UiSnapshot, check_hits: bool,
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
+    check_hits: bool,
 ) -> bool {
     match state.popups.open_menu_key() {
         None => true,
-        Some(AppPopupKey::LayerBlend { document_id, layer_id, opener_mount }) => {
-            is_blend_opener_valid(
-                state, mounts, snap, *layer_id, *opener_mount, document_id.as_deref(), check_hits,
-            )
-        }
+        Some(AppPopupKey::LayerBlend { document_id, layer_id, opener_mount }) => is_blend_opener_valid(
+            state, mounts, snap, *layer_id, *opener_mount, document_id.as_deref(), check_hits,
+        ),
         Some(_) => !state.popups.is_opener_stale(mounts),
     }
 }
@@ -383,16 +316,14 @@ fn open_context_menu(
     model: &ContextMenu, anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
-    let style = default_menu_style();
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
-        anchor, &style, input_ns, opener, out, empty_event_ctx,
+        anchor, &default_menu_style(), input_ns, opener, out, empty_event_ctx,
     );
-    if opened { sync_popup_item_parts(state); }
+    if opened { sync_popup_item_parts(state, components.mounts().get(&ComponentKey::Popups)); }
     if out.glass_changed { state.generations.bump_glass(); }
     opened
 }
-
 pub(crate) fn open_app_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, menu: ApplicationMenu,
     anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
@@ -403,29 +334,22 @@ pub(crate) fn open_app_menu_in(
         .or_else(|| snap.application_menu(ApplicationMenu::File))
         .or_else(|| snap.application_menu(ApplicationMenu::Primary))
     else { return false };
-    open_context_menu(
-        components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener, out,
-    )
+    open_context_menu(components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener, out)
 }
-
 pub(crate) fn open_blend_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, layer_id: u64,
     anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
-    let Some(snap) = state.snapshot.clone() else { return false };
-    let Some((opener_mount, _)) = opener else { return false };
-    let document_id = active_document_id(&snap);
-    if !is_blend_opener_valid(
-        state, components.mounts(), &snap, layer_id, opener_mount, document_id.as_deref(), true,
-    ) {
+    let (Some(snap), Some((opener_mount, _))) = (state.snapshot.clone(), opener) else { return false };
+    let doc_id = active_document_id(&snap);
+    if !is_blend_opener_valid(state, components.mounts(), &snap, layer_id, opener_mount, doc_id.as_deref(), true) {
         return false;
     }
     let Some(model) = snap.document.layer_tools.blend_menu.as_ref() else { return false };
-    let key = AppPopupKey::LayerBlend { document_id, layer_id, opener_mount };
+    let key = AppPopupKey::LayerBlend { document_id: doc_id, layer_id, opener_mount };
     open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
-
 pub(crate) fn close_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, now_ns: u64,
     out: &mut ctk::WindowOutcome<AppIntent>,
@@ -441,32 +365,29 @@ fn paint_canvas_bar(
 ) -> Option<Rect> {
     let mut items = Vec::new();
     let mut push = |author_id: String, label: String, display: String, action: UiAction, f: [bool; 4]| {
-        let part = OverlayPart::CanvasBarAction { context: bar.context, action, enabled: f[0] };
+        let part = OverlayPart::CanvasBarAction { index: items.len(), context: bar.context, action, enabled: f[0] };
         let target = parts.register_hit(mount, part.part_key(), part);
         items.push(ActionBarItem {
-            author_id, label, display, target,
-            enabled: f[0], accent: f[1], checkable: f[2], selected: f[3],
+            author_id, label, display, target, enabled: f[0], accent: f[1], checkable: f[2], selected: f[3],
         });
     };
     for item in bar.items.iter().chain(&bar.completion) {
         if let Some(menu) = item.menu {
             if let ToolOption::Action { state, .. } = &item.option {
                 let lbl = item.label.to_string();
-                let act = UiAction::Invoke { command: state.id };
-                push(format!("canvas-bar-menu-{}", menu.id()), lbl.clone(), lbl, act,
-                    [state.enabled, item.accent, false, false]);
+                push(format!("canvas-bar-menu-{}", menu.id()), lbl.clone(), lbl,
+                    UiAction::Invoke { command: state.id }, [state.enabled, item.accent, false, false]);
             }
             continue;
         }
         match &item.option {
             ToolOption::Action { state, checkable, .. } => {
                 let disp = if item.label.is_empty() { state.label.as_ref() } else { item.label.as_ref() };
-                let aid = format!("canvas-bar-{}", a11y::command_id_slug(state.id));
-                let act = UiAction::Invoke { command: state.id };
-                push(aid, state.label.to_string(), disp.to_string(), act,
+                push(format!("canvas-bar-{}", a11y::command_id_slug(state.id)), state.label.to_string(),
+                    disp.to_string(), UiAction::Invoke { command: state.id },
                     [state.enabled, item.accent, *checkable, state.selected]);
             }
-            ToolOption::Choice { id, segmented, items: entries, .. } if *segmented => {
+            ToolOption::Choice { id, segmented: true, items: entries, .. } => {
                 for (i, e) in entries.iter().enumerate() {
                     let lbl = e.label.to_string();
                     push(format!("canvas-bar-choice-{id}-{i}"), lbl.clone(), lbl, e.action.clone(),
@@ -482,12 +403,11 @@ fn paint_canvas_bar(
             _ => {}
         }
     }
-    let bar_label = loc.text(MessageId::NATIVE_COLOR_CANVAS_ACTIONS);
     ActionBar {
         class_standard: CapyActionBar::Standard, class_accent: CapyActionBar::Accent, items, viewport,
         parent_id: a11y::WORKSPACE_CONTAINER_NODE_ID, bar_id: a11y::CANVAS_ACTION_BAR_NODE_ID,
         item_base: a11y::CANVAS_BAR_ITEM_BASE, bar_author_id: "canvas-action-bar",
-        bar_label: bar_label.as_ref(), owner: ComponentKey::Canvas,
+        bar_label: loc.text(MessageId::NATIVE_COLOR_CANVAS_ACTIONS).as_ref(), owner: ComponentKey::Canvas,
     }.paint(out, theme)
 }
 
@@ -500,8 +420,7 @@ fn paint_command_search(
     let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
     let input_label = search.parameter.as_ref().map_or(default_in.as_ref(), |p| p.label.as_str());
     let (title, close, results) = (
-        loc.text(MessageId::NATIVE_SEARCH_TITLE),
-        loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
+        loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
         loc.text(MessageId::COMMANDS_COMMANDS),
     );
     SearchDialog {

@@ -1,6 +1,9 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
-use ctk::{Interaction, PointerEvent, PointerPhase, ScrollView, SliderGroup, ToggleSwitch, Update};
+use ctk::{
+    Interaction, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, ToggleSwitch,
+    Update, hash_key,
+};
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition, LayerBlend};
 use layer_ui::{
@@ -15,20 +18,14 @@ use layer_ui_kit::CapyClass;
 use crate::SliderId;
 use crate::a11y::CURVE_PLOT_BASE;
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
     dispatch_standard_panel_event, handle_scroll_view_pointer, handle_scrollbar_pointer,
     handle_slider_group_pointer, srgb_from_rgb_color,
 };
 
-struct CurveDrag {
-    layer_id: u64,
-    key: String,
-    epoch: u64,
-    rect: Rect,
-}
-
+struct CurveDrag { layer_id: u64, key: String, epoch: u64, rect: Rect }
 impl CurveDrag {
     fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
         AppIntent::Ui(UiAction::CurveEditor {
@@ -39,26 +36,21 @@ impl CurveDrag {
             },
         })
     }
-
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
 }
 
 pub struct PropertiesPanel {
-    pub(crate) sliders: AppSliderGroup,
-    pub(crate) scroll: ScrollView<AppIntent>,
+    pub(crate) sliders: AppSliderGroup, pub(crate) scroll: ScrollView<AppIntent>,
     curve_drag: Option<CurveDrag>,
 }
-
 impl PropertiesPanel {
-    pub fn new() -> Self {
+    pub fn new(scroll_key: ScrollAreaKey) -> Self {
         let sliders = SliderGroup::with_filter(|id| {
             matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. })
         });
-        Self { sliders, scroll: ScrollView::new(scroll_keys::PROPERTIES), curve_drag: None }
+        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None }
     }
-
     pub(crate) fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() }
-
     fn curve_pointer(
         &mut self, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect,
     ) -> Option<Update<AppIntent>> {
@@ -73,9 +65,7 @@ impl PropertiesPanel {
             PointerPhase::Move => self.curve_drag.as_ref()
                 .map(|d| Update::intent(d.contact_msg(ContactPhase::Move, d.local(event.pos)))),
             PointerPhase::Up | PointerPhase::Cancel => self.curve_drag.take().map(|d| {
-                let ph = if event.phase == PointerPhase::Cancel {
-                    ContactPhase::Cancel
-                } else { ContactPhase::Up };
+                let ph = if event.phase == PointerPhase::Cancel { ContactPhase::Cancel } else { ContactPhase::Up };
                 Update::intent(d.contact_msg(ph, d.local(event.pos))).with_release()
             }),
             PointerPhase::Leave => None,
@@ -86,9 +76,7 @@ impl PropertiesPanel {
 fn prop_row_h(kind: &PropertyKind, std_h: f32, curve_h: f32, grad_h: f32) -> f32 {
     match kind {
         PropertyKind::Number { .. } => NUMBER_MEASURE_HEIGHT,
-        PropertyKind::Curve => curve_h,
-        PropertyKind::Gradient => grad_h,
-        _ => std_h,
+        PropertyKind::Curve => curve_h, PropertyKind::Gradient => grad_h, _ => std_h,
     }
 }
 
@@ -130,7 +118,7 @@ impl PanelModule for PropertiesPanel {
             + row_step * (usize::from(has_type_row) + usize::from(has_action_row)) as f32;
         let content_h = (header_h + controls_h + CONTENT_BOTTOM_PAD).max(viewport.height);
 
-        ctx.with_scroll(scroll_keys::PROPERTIES, viewport, content_h, |ctx, _| {
+        ctx.with_scroll(viewport, content_h, |ctx, _| {
             let mut y = viewport.y;
             let label_h = m.typography.label.line_height;
             let full = |y: f32, h: f32| Rect::new(viewport.x, y, inner_w, h);
@@ -176,26 +164,23 @@ impl PanelModule for PropertiesPanel {
                     ctx.menu_button(Rect::new(x, y, pw, m.control_height), None, label, None);
                     x += pw + m.spacing.sm;
                 }
-                for act in &props.actions {
+                for (act_idx, act) in props.actions.iter().enumerate() {
                     let aw = (act.label.len() as f32 * ACTION_BTN_CHAR_WIDTH + ACTION_BTN_PAD_X)
                         .clamp(ACTION_BTN_MIN_WIDTH, ACTION_BTN_MAX_WIDTH);
                     if x + aw > viewport.max_x() { break; }
                     let ar = Rect::new(x, y, aw, m.control_height);
-                    let tr = Rect::new(
-                        ar.x + m.spacing.md, ar.y + m.spacing.md,
-                        (ar.width - m.spacing.md * 2.0).max(ACTION_BTN_TEXT_MIN_WIDTH), label_h,
-                    );
                     let action = UiAction::Effect { action: act.action.clone() };
-                    let state = ctx.interaction_for_action(&action, None);
-                    ctx.control_button(ar, act.label.as_str(), tr, true, state);
-                    ctx.push_action_hit(ar, action);
+                    let key = hash_key((1u8, act_idx));
+                    let state = ctx.interaction_for_action(key, None);
+                    ctx.control_button(ar, act.label.as_str(), true, state);
+                    ctx.push_action_hit(ar, key, action);
                     x += aw + m.spacing.sm;
                 }
                 y += row_step;
             }
 
             let (mut last_section, layer_id, mut curve_seq) = (None, props.layer.unwrap_or(0), 0);
-            for control in &props.controls {
+            for (ctrl_idx, control) in props.controls.iter().enumerate() {
                 let label = control.label.as_str();
                 if let Some(sec) = control.section.as_deref() && last_section != Some(sec) {
                     last_section = Some(sec);
@@ -223,15 +208,17 @@ impl PanelModule for PropertiesPanel {
                             y + (m.control_height - m.prop_toggle_height) * 0.5,
                             m.prop_toggle_width, m.prop_toggle_height,
                         );
+                        let key = hash_key((2u8, ctrl_idx, control.key.as_str()));
                         let action = (!control.disabled && layer_id != 0)
                             .then(|| set_effect(EffectValue::Toggle(!on)));
-                        let state = action.as_ref()
-                            .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, None))
+                        let state = if action.is_some() {
+                            ctx.interaction_for_action(key, None)
+                        } else { Interaction::NONE }
                             .with(Interaction::DISABLED, control.disabled);
                         ToggleSwitch { class: CapyClass, rect: sw_r, on, state }
                             .paint(&mut ctx.paint, ctx.theme);
                         ctx.record(ElementKind::Toggle, sw_r, None);
-                        if let Some(a) = action { ctx.push_action_hit(sw_r, a); }
+                        if let Some(a) = action { ctx.push_action_hit(sw_r, key, a); }
                         y += row_step;
                     }
                     PropertyKind::Choice { options } => {
@@ -246,15 +233,17 @@ impl PanelModule for PropertiesPanel {
                             (inner_w - lw - m.spacing.sm).max(CHOICE_MENU_MIN_WIDTH), m.control_height,
                         );
                         let next_idx = if options.is_empty() { 0 } else { (idx + 1) % options.len() };
+                        let key = hash_key((3u8, ctrl_idx, control.key.as_str()));
                         let action = (!control.disabled && layer_id != 0 && options.len() > 1).then(|| {
-                            if control.key == "blend" {
+                            let act = if control.key == "blend" {
                                 let blend = LayerBlend::ALL.get(next_idx).copied()
                                     .unwrap_or(LayerBlend::Normal);
                                 let action = LayerAction::Blend { id: layer_id, value: blend.code() };
                                 UiAction::Layer { action }
                             } else {
                                 set_effect(EffectValue::Choice(next_idx as u32))
-                            }
+                            };
+                            (key, act)
                         });
                         ctx.menu_button(dd_r, None, chosen, action);
                         y += row_step;

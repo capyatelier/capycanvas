@@ -32,7 +32,9 @@ pub use component::{
     Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,
 };
-pub use coords::{ControlLocal, OutputScale, PhysicalPx, Point, TextScale, WindowLogical};
+pub use coords::{
+    ControlLocal, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
+};
 pub use dispatch::{
     CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
     DoubleClickTracker, Effect, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag,

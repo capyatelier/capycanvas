@@ -18,7 +18,7 @@ use crate::drawers::{
 };
 use crate::glass::GlassSurfaceId;
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_chrome};
-use crate::hit::{ComponentKey, DrawerId};
+use crate::hit::{ComponentKey, DrawerId, PanelSlot};
 use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, ZEN_FADE_DURATION_NS};
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
@@ -28,39 +28,28 @@ use crate::overlays::{
 };
 use crate::panel_ctx::PanelRenderInput;
 use crate::panels::navigator::NavigatorOverviewSpec;
-use crate::panels::{AppIntent, PanelEvent, PanelRegistry};
+use crate::panels::{AppIntent, BUILTIN_PANELS, PanelEvent};
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
 use crate::targets::extract_scene_bindings;
 use crate::workspace::{self, GroupComponent, WorkspaceController};
 
 pub(crate) enum CapyComponent {
-    Header(HeaderComponent),
-    Bridges,
-    CollapsedColumn(u32),
-    Group(GroupComponent),
-    Workspace,
-    DropHint,
-    Drawer(DrawerComponent),
-    Bubble(u32),
-    Canvas,
-    Popups,
-    Panel(Panel),
+    Header(HeaderComponent), Bridges, CollapsedColumn(u32), Group(GroupComponent),
+    Workspace, DropHint, Drawer(DrawerComponent), Bubble(u32), Canvas, Popups,
+    Panel(PanelSlot, Panel),
 }
 
 impl CapyComponent {
     pub(crate) fn from_key(key: &ComponentKey) -> Self {
+        use ComponentKey as K;
         match *key {
-            ComponentKey::Header => Self::Header(HeaderComponent),
-            ComponentKey::Bridges => Self::Bridges,
-            ComponentKey::CollapsedColumn(id) => Self::CollapsedColumn(id),
-            ComponentKey::Group(id) => Self::Group(GroupComponent::new(id)),
-            ComponentKey::Workspace => Self::Workspace,
-            ComponentKey::DropHint => Self::DropHint,
-            ComponentKey::Drawer(id) => Self::Drawer(DrawerComponent::new(id)),
-            ComponentKey::Bubble(id) => Self::Bubble(id),
-            ComponentKey::Canvas => Self::Canvas,
-            ComponentKey::Popups => Self::Popups,
-            ComponentKey::Panel(panel) => Self::Panel(panel),
+            K::Header => Self::Header(HeaderComponent), K::Bridges => Self::Bridges,
+            K::CollapsedColumn(id) => Self::CollapsedColumn(id),
+            K::Group(id) => Self::Group(GroupComponent::new(id)),
+            K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
+            K::Drawer(id) => Self::Drawer(DrawerComponent::new(id)), K::Bubble(id) => Self::Bubble(id),
+            K::Canvas => Self::Canvas, K::Popups => Self::Popups,
+            K::Panel(slot, panel) => Self::Panel(slot, panel),
         }
     }
 }
@@ -73,37 +62,27 @@ impl Component for CapyComponent {
     type Msg = AppIntent;
 
     fn key(&self) -> ComponentKey {
+        use ComponentKey as K;
         match self {
-            Self::Header(_) => ComponentKey::Header,
-            Self::Bridges => ComponentKey::Bridges,
-            Self::CollapsedColumn(id) => ComponentKey::CollapsedColumn(*id),
-            Self::Group(g) => ComponentKey::Group(g.id),
-            Self::Workspace => ComponentKey::Workspace,
-            Self::DropHint => ComponentKey::DropHint,
-            Self::Drawer(d) => ComponentKey::Drawer(d.id),
-            Self::Bubble(id) => ComponentKey::Bubble(*id),
-            Self::Canvas => ComponentKey::Canvas,
-            Self::Popups => ComponentKey::Popups,
-            Self::Panel(p) => ComponentKey::Panel(*p),
+            Self::Header(_) => K::Header, Self::Bridges => K::Bridges,
+            Self::CollapsedColumn(id) => K::CollapsedColumn(*id), Self::Group(g) => K::Group(g.id),
+            Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
+            Self::Drawer(d) => K::Drawer(d.id), Self::Bubble(id) => K::Bubble(*id),
+            Self::Canvas => K::Canvas, Self::Popups => K::Popups,
+            Self::Panel(slot, p) => K::Panel(*slot, *p),
         }
     }
-
     fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
         match self {
-            Self::Header(_) => true,
-            Self::Bridges => workspace::bridges_visible(ctx),
+            Self::Header(_) => true, Self::Bridges => workspace::bridges_visible(ctx),
             Self::CollapsedColumn(id) => workspace::collapsed_column_visible(*id, ctx),
-            Self::Group(g) => g.visible(ctx),
-            Self::Workspace => workspace::workspace_visible(ctx),
-            Self::DropHint => workspace::drop_hint_visible(ctx),
-            Self::Drawer(d) => d.visible(ctx),
+            Self::Group(g) => g.visible(ctx), Self::Workspace => workspace::workspace_visible(ctx),
+            Self::DropHint => workspace::drop_hint_visible(ctx), Self::Drawer(d) => d.visible(ctx),
             Self::Bubble(id) => bubbles::bubble_visible(*id, ctx),
-            Self::Canvas => canvas_overlay_visible(ctx),
-            Self::Popups => popups_overlay_visible(ctx),
-            Self::Panel(_) => false,
+            Self::Canvas => canvas_overlay_visible(ctx), Self::Popups => popups_overlay_visible(ctx),
+            Self::Panel(_, _) => false,
         }
     }
-
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
         match self {
             Self::Group(g) => g.translation(ctx),
@@ -111,39 +90,28 @@ impl Component for CapyComponent {
             _ => [0.0, 0.0],
         }
     }
-
     fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
         match self {
-            Self::Header(h) => h.fingerprint(ctx),
-            Self::Bridges => workspace::bridges_fingerprint(ctx),
+            Self::Header(h) => h.fingerprint(ctx), Self::Bridges => workspace::bridges_fingerprint(ctx),
             Self::CollapsedColumn(id) => workspace::collapsed_column_fingerprint(*id, ctx),
-            Self::Group(g) => g.fingerprint(ctx),
-            Self::Workspace => workspace::workspace_fingerprint(ctx),
-            Self::DropHint => workspace::drop_hint_fingerprint(ctx),
-            Self::Drawer(d) => d.fingerprint(ctx),
+            Self::Group(g) => g.fingerprint(ctx), Self::Workspace => workspace::workspace_fingerprint(ctx),
+            Self::DropHint => workspace::drop_hint_fingerprint(ctx), Self::Drawer(d) => d.fingerprint(ctx),
             Self::Bubble(id) => bubbles::bubble_fingerprint(*id, ctx),
             Self::Canvas => canvas_overlay_fingerprint(ctx),
-            Self::Popups => popups_overlay_fingerprint(ctx),
-            Self::Panel(_) => 0,
+            Self::Popups => popups_overlay_fingerprint(ctx), Self::Panel(_, _) => 0,
         }
     }
-
     fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
         match self {
-            Self::Header(h) => h.build(ctx, out),
-            Self::Bridges => workspace::build_bridges(ctx, out),
+            Self::Header(h) => h.build(ctx, out), Self::Bridges => workspace::build_bridges(ctx, out),
             Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, ctx, out),
-            Self::Group(g) => g.build(ctx, out),
-            Self::Workspace => workspace::build_workspace(ctx, out),
-            Self::DropHint => workspace::build_drop_hint(ctx, out),
-            Self::Drawer(d) => d.build(ctx, out),
+            Self::Group(g) => g.build(ctx, out), Self::Workspace => workspace::build_workspace(ctx, out),
+            Self::DropHint => workspace::build_drop_hint(ctx, out), Self::Drawer(d) => d.build(ctx, out),
             Self::Bubble(id) => bubbles::build_bubble(*id, ctx, out),
             Self::Canvas => build_canvas_overlay(ctx, out),
-            Self::Popups => build_popups_overlay(ctx, out),
-            Self::Panel(_) => {}
+            Self::Popups => build_popups_overlay(ctx, out), Self::Panel(_, _) => {}
         }
     }
-
     fn accessibility(&self, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         match self {
             Self::Header(_) => header::emit_drawing_tabs(ctx, tree),
@@ -159,67 +127,65 @@ impl Component for CapyComponent {
         &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<&RoutedHit<LocalHit, ComponentKey>>,
         hit_rect: Rect, input: ComponentInput<'_>,
     ) -> Update<AppIntent> {
+        use ComponentInput as I;
         let hit_target = hit.map(|h| h.target);
-        let down_hit = matches!(input, ComponentInput::Pointer(ev, _) if ev.phase == PointerPhase::Down)
+        let down_hit = matches!(input, I::Pointer(ev, _) if ev.phase == PointerPhase::Down)
             .then_some(hit_target).flatten();
         match (self, input) {
-            (Self::Header(h), ComponentInput::Pointer(ev, inter)) => {
+            (Self::Header(h), I::Pointer(ev, inter)) => {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
             }
-            (Self::CollapsedColumn(_), ComponentInput::Pointer(ev, _)) => {
+            (Self::CollapsedColumn(_), I::Pointer(ev, _)) => {
                 workspace::handle_collapsed_column_pointer(ctx.state(), down_hit, ev)
             }
-            (Self::Group(g), ComponentInput::Pointer(ev, _)) => g.handle_pointer(ctx.state(), down_hit, ev),
-            (Self::Workspace, ComponentInput::Pointer(ev, _)) => {
+            (Self::Group(g), I::Pointer(ev, _)) => g.handle_pointer(ctx.state(), down_hit, ev),
+            (Self::Workspace, I::Pointer(ev, _)) => {
                 WorkspaceController::handle_pointer_in(ctx.state_mut(), ev, down_hit)
             }
-            (Self::Drawer(d), ComponentInput::Pointer(ev, _)) => {
-                d.handle_pointer(ctx.state(), down_hit, ev)
-            }
-            (Self::Bubble(_), ComponentInput::Pointer(ev, _)) => {
+            (Self::Drawer(d), I::Pointer(ev, _)) => d.handle_pointer(ctx.state(), down_hit, ev),
+            (Self::Bubble(_), I::Pointer(ev, _)) => {
                 BubblesController::handle_pointer_in(ctx.state_mut(), ev, down_hit)
             }
-            (Self::Canvas, ComponentInput::Pointer(ev, _)) => handle_canvas_pointer(ctx, down_hit, ev),
-            (Self::Popups, ComponentInput::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
-            (Self::Popups, ComponentInput::Key(key)) => handle_popups_key(ctx, key, ctx.now_ns()),
-            (Self::Panel(panel), ComponentInput::Pointer(ev, _)) => {
-                let part = down_hit.and_then(|h| ctx.state().parts.resolve_panel(h)).map(|(_, p)| p);
-                ctx.with_panel(*panel, |v, p| {
-                    v.event(PanelEvent::Pointer { event: ev, part: part.as_ref(), hit_rect, ctx: p })
-                })
-            }
-            (Self::Panel(panel), ComponentInput::SecondaryClick(ev)) => {
-                let part = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)).map(|(_, p)| p);
-                ctx.with_panel(*panel, |v, p| {
-                    v.event(PanelEvent::SecondaryClick {
-                        event: ev, part: part.as_ref(), hit_rect, ctx: p,
-                    })
-                })
-            }
-            (Self::Panel(panel), ComponentInput::LongPress(ev)) => {
-                let part = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)).map(|(_, p)| p);
-                ctx.with_panel(*panel, |v, p| {
-                    v.event(PanelEvent::LongPress {
-                        event: ev, part: part.as_ref(), hit_rect, ctx: p,
-                    })
-                })
-            }
-            (Self::Panel(panel), ComponentInput::Scroll(scroll)) => {
-                let Some((_, part)) = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)) else {
-                    return Update::ignored();
-                };
-                ctx.state_mut().panels.get_mut(*panel)
-                    .event(PanelEvent::Scroll { delta: scroll.delta, part: &part })
-            }
-            (Self::Panel(panel), ComponentInput::Key(key)) => {
-                let focused = ctx.focused();
-                ctx.with_panel(*panel, |v, p| v.event(PanelEvent::Key { key, focused, ctx: p }))
-            }
-            (Self::Panel(panel), ComponentInput::Ime(ime)) => {
-                ctx.state_mut().panels.get_mut(*panel).event(PanelEvent::Ime(ime))
-            }
-            (Self::Panel(panel), ComponentInput::FocusLost(node)) => {
-                ctx.state_mut().panels.get_mut(*panel).event(PanelEvent::FocusLost(node))
+            (Self::Canvas, I::Pointer(ev, _)) => handle_canvas_pointer(ctx, down_hit, ev),
+            (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
+            (Self::Popups, I::Key(key)) => handle_popups_key(ctx, key, ctx.now_ns()),
+            (Self::Panel(slot, panel), input) => {
+                let Some(mount) = hit_target.map(|h| h.mount)
+                    .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
+                else { return Update::ignored() };
+                let part = |h: Option<LocalHit>| h.and_then(|x| ctx.state().parts.panel_for_mount(mount, x));
+                match input {
+                    I::Pointer(ev, _) => {
+                        let p = part(down_hit);
+                        ctx.with_panel(mount, |v, pc| {
+                            v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc })
+                        })
+                    }
+                    I::SecondaryClick(ev) => {
+                        let p = part(hit_target);
+                        ctx.with_panel(mount, |v, pc| v.event(PanelEvent::SecondaryClick {
+                            event: ev, part: p.as_ref(), hit_rect, ctx: pc,
+                        }))
+                    }
+                    I::LongPress(ev) => {
+                        let p = part(hit_target);
+                        ctx.with_panel(mount, |v, pc| v.event(PanelEvent::LongPress {
+                            event: ev, part: p.as_ref(), hit_rect, ctx: pc,
+                        }))
+                    }
+                    I::Scroll(s) => part(hit_target).and_then(|p| {
+                        ctx.state_mut().panels.get_mut_by_mount(mount)
+                            .map(|v| v.event(PanelEvent::Scroll { delta: s.delta, part: &p }))
+                    }).unwrap_or_else(Update::ignored),
+                    I::Key(key) => {
+                        let focused = ctx.focused();
+                        ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Key { key, focused, ctx: pc }))
+                    }
+                    I::Ime(ime) => ctx.state_mut().panels.get_mut_by_mount(mount)
+                        .map_or_else(Update::ignored, |v| v.event(PanelEvent::Ime(ime))),
+                    I::FocusLost(node) => ctx.state_mut().panels.get_mut_by_mount(mount)
+                        .map_or_else(Update::ignored, |v| v.event(PanelEvent::FocusLost(node))),
+                }
             }
             _ => Update::ignored(),
         }
@@ -234,7 +200,7 @@ impl Component for CapyComponent {
             Self::Group(g) => a11y::panels::action_group(g.id, ctx, req),
             Self::Canvas => a11y::canvas::action(ctx, req),
             Self::Popups => a11y::popups::action(ctx, req),
-            Self::Panel(_) => a11y::panels::action_panel(ctx, req),
+            Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
             _ => None,
         }
     }
@@ -251,7 +217,7 @@ pub(crate) fn update_snapshot(
         let (pl, nl) = (&prev.layout.workspace.layout, &next.layout.workspace.layout);
         let custom = state.resolved.as_ref().into_iter().flat_map(|r| &r.groups)
             .map(|g| g.active).filter(|p| matches!(p, Panel::CustomToolbar(_)));
-        for panel in state.panels.registered_panels().iter().copied().chain(custom) {
+        for panel in BUILTIN_PANELS.iter().copied().chain(custom) {
             state.panel_config_gens.advance_if(panel, pl.panel(panel).ok() != nl.panel(panel).ok());
         }
     }
@@ -305,10 +271,6 @@ pub(crate) fn update_snapshot(
             state.generations.bump_glass();
         }
         components.ensure(&ComponentKey::Drawer(id), CapyComponent::from_key);
-        for &panel in drawer.columns.iter().flatten() {
-            state.panels.ensure_panel(panel);
-            components.ensure(&ComponentKey::Panel(panel), CapyComponent::from_key);
-        }
     }
     state.open_drawers = next_drawers;
 
@@ -403,37 +365,33 @@ pub(crate) fn build_scene_inner(
             motion_settled = true;
         }
         for group in &resolved.groups {
-            state.panels.ensure_panel(group.active);
             let prev = state.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == group.id));
             state.group_gens.advance_if(group.id, prev != Some(group));
-        }
-        for panel in all_drawers(snap).flat_map(|d| d.columns.iter().flatten().copied()) {
-            state.panels.ensure_panel(panel);
         }
         let keys = scene_component_keys(state, snap, &resolved);
         panel_input = PanelRenderInput { optimistic_sdr: state.panels.optimistic_sdr() };
         resolved_owned = Some(resolved);
         keys
     } else {
-        static_component_keys(&state.panels)
+        static_component_keys()
     };
 
     let mut unmount_out = ctk::WindowOutcome::default();
-    let focused = components.focused_node();
     let (unmount_upd, unmount_tr) = {
-        let mut ev_ctx = CapyEventCtx::new(state, &[], focused, now_ns);
+        let mut ev_ctx = CapyEventCtx::new(state, &[], components.focused_node(), now_ns);
         components.sync_order_with_ctx(&scene_keys, &mut ev_ctx, now_ns, CapyComponent::from_key)
     };
     state.apply_capture_transition(unmount_tr, None, &mut unmount_out);
     state.apply_update(components, unmount_upd, &mut unmount_out);
-    state.parts.sync_mounts(components.mounts(), &scene_keys);
+    state.parts.retain_live(components.mounts());
+    state.a11y_bindings.retain_live(components.mounts());
+    state.panels.sync_mounts(components.mounts(), &scene_keys, snapshot.as_deref(), scale);
     if state.popups.is_opener_stale(components.mounts()) {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if unmount_out.glass_changed { state.generations.bump_glass(); }
 
-    let effective_layout =
-        snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&s.layout.workspace.layout));
+    let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&s.layout.workspace.layout));
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(),
@@ -441,8 +399,7 @@ pub(crate) fn build_scene_inner(
         zen_effect, panel_input, viewport, scale, want_inventory: inventory.is_some(),
         show_scrollbars: state.show_scrollbars(),
     };
-    let ctx = CapyCtx::build(state, frame);
-    components.build_scene_with(&ctx, viewport, scale, &mut splice, |comp, subtree, tr| {
+    components.build_scene_with(&CapyCtx::build(state, frame), viewport, scale, &mut splice, |comp, subtree, tr| {
         if let Some(tx) = subtree.root_transform {
             let target = match comp {
                 CapyComponent::CollapsedColumn(id) => Some(PropertyTarget::CollapsedColumn(*id)),
@@ -472,13 +429,10 @@ pub(crate) fn build_scene_inner(
             requested_thumbnails.extend_from_slice(&out.requested_thumbnails);
             navigator_overviews.extend(out.navigator_overviews.iter().map(|ov| NavigatorOverviewSpec {
                 overview_rect: ov.overview_rect.translate(tr[0], tr[1]),
-                clip_rect: ov.clip_rect.translate(tr[0], tr[1]),
-                ..*ov
+                clip_rect: ov.clip_rect.translate(tr[0], tr[1]), ..*ov
             }));
         }
-        damage.record_subtree(
-            comp.key(), subtree, tr, &CAPY_METRICS.elevation, CAPY_METRICS.dirty_expand_pad,
-        );
+        damage.record_subtree(comp.key(), subtree, tr, &CAPY_METRICS.elevation, CAPY_METRICS.dirty_expand_pad);
     });
 
     extract_scene_bindings(&assembly.hits, &state.parts, &mut property_nodes);
@@ -504,22 +458,20 @@ pub(crate) fn build_scene_inner(
     );
     state.hits = hits;
     components.reconcile_long_press_target(&state.hits);
-    let pruned_upd = {
-        let focused = components.focused_node();
-        let mut ev_ctx = CapyEventCtx::new(state, &[], focused, now_ns);
-        components.drain_pruned_focus(&mut ev_ctx)
-    };
+    let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
+        state, &[], components.focused_node(), now_ns,
+    ));
     state.apply_update(components, pruned_upd, &mut unmount_out);
     if let Some(snap) = snapshot.as_deref()
         && !is_active_menu_valid(state, components.mounts(), snap, true)
     {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
-    let (mut unmount_actions, mut unmount_effects) = (Vec::new(), Vec::new());
+    let (mut actions, mut effects) = (Vec::new(), Vec::new());
     for op in unmount_out.ops {
         match op {
-            ctk::UpdateOp::Intent(AppIntent::Ui(action)) => unmount_actions.push(action),
-            ctk::UpdateOp::Effect(effect) => unmount_effects.push(effect),
+            ctk::UpdateOp::Intent(AppIntent::Ui(a)) => actions.push(a),
+            ctk::UpdateOp::Effect(e) => effects.push(e),
             _ => {}
         }
     }
@@ -528,17 +480,12 @@ pub(crate) fn build_scene_inner(
         need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, requested_thumbnails, navigator_overviews,
-        property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
-        actions: unmount_actions, effects: unmount_effects,
+        property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed, actions, effects,
     }
 }
 
-pub(crate) fn static_component_keys(panels: &PanelRegistry) -> Vec<ComponentKey> {
-    let mut keys = vec![
-        ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::Popups,
-    ];
-    keys.extend(panels.registered_panels().iter().copied().map(ComponentKey::Panel));
-    keys
+pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
+    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::Popups]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
@@ -551,12 +498,13 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.extend([ComponentKey::Canvas, ComponentKey::Popups]);
-    keys.extend(state.panels.registered_panels().iter().copied().map(ComponentKey::Panel));
-    keys.extend(
-        res.groups.iter().map(|g| g.active)
-            .chain(drawers.flat_map(|d| d.columns.iter().flatten().copied()))
-            .filter(|p| matches!(p, Panel::CustomToolbar(_)))
-            .map(ComponentKey::Panel),
-    );
+    keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
+    for drawer in drawers {
+        let did = DrawerId::from_anchor(drawer.anchor);
+        keys.extend(
+            drawer.columns.iter().flatten().copied()
+                .map(move |p| ComponentKey::Panel(PanelSlot::Drawer(did), p)),
+        );
+    }
     keys
 }

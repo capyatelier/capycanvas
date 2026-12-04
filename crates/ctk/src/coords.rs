@@ -9,6 +9,9 @@ pub struct WindowLogical;
 pub struct ControlLocal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PopupLocal;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PhysicalPx;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +116,10 @@ impl Point<WindowLogical> {
         Point::new(self.x - origin.x, self.y - origin.y)
     }
 
+    pub fn to_popup_local(self, popup_rect: Rect) -> Point<PopupLocal> {
+        Point::new(self.x - popup_rect.x, self.y - popup_rect.y)
+    }
+
     pub fn to_physical(self, scale: OutputScale) -> Point<PhysicalPx> {
         Point::new(self.x * scale.factor(), self.y * scale.factor())
     }
@@ -121,6 +128,12 @@ impl Point<WindowLogical> {
 impl Point<ControlLocal> {
     pub fn to_window(self, origin: Rect) -> Point<WindowLogical> {
         Point::new(self.x + origin.x, self.y + origin.y)
+    }
+}
+
+impl Point<PopupLocal> {
+    pub fn to_window(self, popup_rect: Rect) -> Point<WindowLogical> {
+        Point::new(self.x + popup_rect.x, self.y + popup_rect.y)
     }
 }
 
@@ -143,6 +156,10 @@ mod tests {
         let local = win.to_local(origin);
         assert_eq!(local.to_array(), [60.0, 60.0]);
         assert_eq!(local.to_window(origin), win);
+
+        let popup = win.to_popup_local(origin);
+        assert_eq!(popup.to_array(), [60.0, 60.0]);
+        assert_eq!(popup.to_window(origin), win);
 
         let phys = win.to_physical(scale);
         assert_eq!(phys.to_array(), [200.0, 160.0]);

@@ -2,7 +2,10 @@ use crate::state::{
     CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, PopupSurface, RuntimeCore,
     ShellUiMsg, ShellUiSender,
 };
-use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource, PressGrant};
+use ctk::{
+    ImeEvent, KeyModifiers, KeyPress, MouseButton, OutputScale, Point, PointerPhase,
+    PointerSource, PressGrant, WindowLogical,
+};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -526,7 +529,9 @@ impl InputRouter {
             CaptureTarget::Content => emit(RouterAction::ContentTouch {
                 id,
                 phase,
-                position_physical: [position_logical[0] * scale, position_logical[1] * scale],
+                position_physical: Point::<WindowLogical>::from_array(position_logical)
+                    .to_physical(OutputScale::new(scale))
+                    .to_array(),
                 time_ns: time.content_ns,
             }),
             CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
@@ -601,10 +606,9 @@ impl InputRouter {
                         id: 1,
                         phase: PointerPhase::Move,
                         button,
-                        position_physical: [
-                            position_logical[0] * scale,
-                            position_logical[1] * scale,
-                        ],
+                        position_physical: Point::<WindowLogical>::from_array(position_logical)
+                            .to_physical(OutputScale::new(scale))
+                            .to_array(),
                         time_ns: time.content_ns,
                     }),
                     Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _)) => {}
@@ -631,7 +635,9 @@ impl InputRouter {
                             });
                         }
                         emit(RouterAction::ContentPointerHover(Some((
-                            [position_logical[0] * scale, position_logical[1] * scale],
+                            Point::<WindowLogical>::from_array(position_logical)
+                                .to_physical(OutputScale::new(scale))
+                                .to_array(),
                             time.content_ns,
                         ))));
                     }
@@ -677,7 +683,9 @@ impl InputRouter {
                             id: 1,
                             phase: PointerPhase::Up,
                             button,
-                            position_physical: [pos[0] * scale, pos[1] * scale],
+                            position_physical: Point::<WindowLogical>::from_array(pos)
+                                .to_physical(OutputScale::new(scale))
+                                .to_array(),
                             time_ns: time.content_ns,
                         }),
                         CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
@@ -728,7 +736,9 @@ impl InputRouter {
                         id: 1,
                         phase: PointerPhase::Down,
                         button,
-                        position_physical: [pos[0] * scale, pos[1] * scale],
+                        position_physical: Point::<WindowLogical>::from_array(pos)
+                            .to_physical(OutputScale::new(scale))
+                            .to_array(),
                         time_ns: time.content_ns,
                     }),
                     CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
@@ -949,13 +959,15 @@ impl InputRouter {
                     }
                     GesturePhase::End => gesture_scale.unwrap_or(self.pinch_scale),
                 };
+                let output_scale = OutputScale::new(scale_factor);
                 emit(RouterAction::ContentPinch {
                     phase,
-                    origin_physical: [orig[0] * scale_factor, orig[1] * scale_factor],
-                    delta_physical: [
-                        delta_logical[0] * scale_factor,
-                        delta_logical[1] * scale_factor,
-                    ],
+                    origin_physical: Point::<WindowLogical>::from_array(orig)
+                        .to_physical(output_scale)
+                        .to_array(),
+                    delta_physical: Point::<WindowLogical>::from_array(delta_logical)
+                        .to_physical(output_scale)
+                        .to_array(),
                     scale,
                     rotation: rotation_radians,
                 });

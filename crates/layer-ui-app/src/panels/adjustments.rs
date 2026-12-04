@@ -1,11 +1,11 @@
-use ctk::{Interaction, ScrollView, Span, Update, VirtualList, place};
+use ctk::{Interaction, ScrollAreaKey, ScrollView, Span, Update, VirtualList, hash_key, place};
 use ctk_scene::Rect;
 use layer_ui::{MessageId, Panel, PanelScrollMeasurement};
 use layer_ui_kit::components::controls::paint_adjustment_row;
 use layer_ui_kit::metrics::adjustments::*;
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
@@ -14,7 +14,7 @@ use crate::panels::{
 pub struct AdjustmentsPanel { pub(crate) scroll: ScrollView<AppIntent> }
 
 impl AdjustmentsPanel {
-    pub fn new() -> Self { Self { scroll: ScrollView::new(scroll_keys::ADJUSTMENTS) } }
+    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
 }
 
 impl PanelModule for AdjustmentsPanel {
@@ -60,11 +60,12 @@ impl PanelModule for AdjustmentsPanel {
         );
         let adjustments = &snapshot.document.adjustments;
         let list = VirtualList::new(adjustments.len(), ROW_HEIGHT + m.spacing.xs, ROW_HEIGHT);
-        ctx.with_scroll(scroll_keys::ADJUSTMENTS, list_vp, list.height(), |ctx, scope| {
+        ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
             for idx in list.rows(-scope.offset_y, list_vp.height) {
                 let item = &adjustments[idx];
                 let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
-                let state = ctx.interaction_for_action(&item.action, None);
+                let key = hash_key((1u8, idx));
+                let state = ctx.interaction_for_action(key, None);
                 let (prev_r, ir, tr) = paint_adjustment_row(
                     &mut ctx.paint, ctx.theme, r, item.category_icon, item.label.as_ref(), state,
                 );
@@ -72,7 +73,7 @@ impl PanelModule for AdjustmentsPanel {
                 ctx.record(ElementKind::CustomDrawing, prev_r, None);
                 ctx.record(ElementKind::Icon, ir, Some(item.category_icon));
                 ctx.record(ElementKind::TextRun, tr, Some(item.label.as_ref()));
-                ctx.push_action_hit(r, item.action.clone());
+                ctx.push_action_hit(r, key, item.action.clone());
             }
         });
     }

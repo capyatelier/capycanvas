@@ -1,7 +1,8 @@
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled};
 use ctk::{
-    Grid, Interaction, ScrollView, Span, Update, VirtualList, in_scroll_hit_range, place,
+    Grid, Interaction, ScrollAreaKey, ScrollView, Span, Update, VirtualList, hash_key,
+    in_scroll_hit_range, place,
 };
 use ctk_scene::Rect;
 use layer_ui::{
@@ -13,16 +14,17 @@ use layer_ui_kit::metrics::brushes::*;
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
 };
+use crate::targets::A11yBinding;
 
 pub struct BrushesPanel { pub(crate) scroll: ScrollView<AppIntent> }
 
 impl BrushesPanel {
-    pub fn new() -> Self { Self { scroll: ScrollView::new(scroll_keys::BRUSHES) } }
+    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
 }
 
 fn group_cols(width: f32, count: usize) -> usize {
@@ -41,7 +43,7 @@ impl PanelModule for BrushesPanel {
         let (groups, subtools) =
             (&ctx.snapshot.brush.tool_set.groups, &ctx.snapshot.brush.tool_set.subtools);
         if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
-            declare_tool_set(ctx, groups, subtools, &[]);
+            declare_tool_set(ctx, groups, subtools, &[], None);
             return;
         }
         let m = ctx.theme.metrics;
@@ -52,13 +54,13 @@ impl PanelModule for BrushesPanel {
         let groups_h = if groups.is_empty() { 0.0 } else { grid.height(groups.len()) + m.spacing.xl };
         let list = VirtualList::new(subtools.len(), m.brush_row_height + ROW_GAP, m.brush_row_height);
         let mut hits = Vec::new();
-        ctx.with_scroll(scroll_keys::BRUSHES, list_vp, groups_h + list.height(), |ctx, scope| {
+        ctx.with_scroll(list_vp, groups_h + list.height(), |ctx, scope| {
             let scroll_y = scope.offset_y;
             for (idx, group) in groups.iter().enumerate() {
                 let r = grid.cell(list_vp.width, idx).translate(list_vp.x, list_vp.y);
                 if !in_scroll_hit_range(r.y - scroll_y, r.height, list_vp) { continue; }
-                let node = (idx < 128).then_some(NodeId(TOOL_GROUP_BASE + idx as u64));
-                paint_brush_item(ctx, r, group, node, true, &mut hits);
+                let node = (idx < 128).then(|| ctx.scoped_node(NodeId(TOOL_GROUP_BASE + idx as u64)));
+                paint_brush_item(ctx, r, group, hash_key((1u8, idx)), node, true, &mut hits);
             }
             if !groups.is_empty() && !subtools.is_empty() {
                 let sep = place(
@@ -73,11 +75,11 @@ impl PanelModule for BrushesPanel {
             }
             for idx in list.rows(groups_h - scroll_y, list_vp.height) {
                 let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + groups_h);
-                let node = (idx < 512).then_some(NodeId(BRUSH_ROW_BASE + idx as u64));
-                paint_brush_item(ctx, row_r, &subtools[idx], node, false, &mut hits);
+                let node = (idx < 512).then(|| ctx.scoped_node(NodeId(BRUSH_ROW_BASE + idx as u64)));
+                paint_brush_item(ctx, row_r, &subtools[idx], hash_key((2u8, idx)), node, false, &mut hits);
             }
         });
-        declare_tool_set(ctx, groups, subtools, &hits);
+        declare_tool_set(ctx, groups, subtools, &hits, Some(list_vp));
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
@@ -86,11 +88,11 @@ impl PanelModule for BrushesPanel {
 }
 
 fn paint_brush_item<'a>(
-    ctx: &mut PanelContentContext<'_>, r: Rect, item: &'a ToolSetItem,
+    ctx: &mut PanelContentContext<'_>, r: Rect, item: &'a ToolSetItem, key: u64,
     node: Option<NodeId>, is_group: bool, hits: &mut Vec<(&'a UiAction, Rect)>,
 ) {
     let label = item.label.as_ref();
-    let state = ctx.interaction_for_action(&item.action, node)
+    let state = ctx.interaction_for_action(key, node)
         .with(Interaction::SELECTED, item.selected)
         .with(Interaction::DISABLED, !item.enabled);
     let (kind, (ir, tr)) = if is_group {
@@ -103,7 +105,7 @@ fn paint_brush_item<'a>(
     ctx.record(kind, r, Some(label));
     ctx.record(ElementKind::Icon, ir, Some(item.icon));
     ctx.record(ElementKind::TextRun, tr, Some(label));
-    if item.enabled && let Some(b) = ctx.push_action_hit(r, item.action.clone()) {
+    if item.enabled && let Some(b) = ctx.push_action_hit(r, key, item.action.clone()) {
         hits.push((&item.action, b));
     }
 }
@@ -127,10 +129,32 @@ pub(crate) fn tool_set_list(loc: &Localizer, bounds: Option<Rect>) -> Node {
 
 pub(crate) fn declare_tool_set(
     ctx: &mut PanelContentContext<'_>, groups: &[ToolSetItem],
-    subtools: &[ToolSetItem], hits: &[(&UiAction, Rect)],
+    subtools: &[ToolSetItem], hits: &[(&UiAction, Rect)], list_bounds: Option<Rect>,
 ) {
+    let scoped = |ctx: &PanelContentContext<'_>, base: NodeId| {
+        if ctx.panel == Panel::Brushes {
+            ctx.scoped_node(base)
+        } else {
+            ctk::a11y::keyed_node(base.0, (ctx.panel, ctx.panel_mount))
+        }
+    };
+    let list_node = scoped(ctx, BRUSHES_LIST_NODE_ID);
+    for (idx, group) in groups.iter().take(128).enumerate() {
+        if group.enabled {
+            let id = scoped(ctx, NodeId(TOOL_GROUP_BASE + idx as u64));
+            ctx.bind_a11y(id, A11yBinding::Action(group.action.clone()));
+        }
+    }
+    for (idx, item) in subtools.iter().take(512).enumerate() {
+        if item.enabled {
+            let id = scoped(ctx, NodeId(BRUSH_ROW_BASE + idx as u64));
+            ctx.bind_a11y(id, A11yBinding::Action(item.action.clone()));
+        }
+    }
     if !ctx.declares_a11y() { return; }
-    let selected = ctx.snapshot.settings.localization.text(MessageId::NATIVE_SEARCH_SELECTED);
+    let loc = &*ctx.snapshot.settings.localization;
+    ctx.declare(None, list_node, || tool_set_list(loc, list_bounds));
+    let selected = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
     let bounds_of = |item: &ToolSetItem| hits.iter().find(|(a, _)| **a == item.action).map(|&(_, r)| r);
     let button = |item: &ToolSetItem, author_id: String, bounds: Option<Rect>| {
         let mut btn = labeled_node(Role::Button, author_id, item.label.as_ref(), bounds);
@@ -141,10 +165,12 @@ pub(crate) fn declare_tool_set(
     let fallback = (!ctx.a11y.bounds.is_empty()).then_some(ctx.a11y.bounds);
     for (idx, group) in groups.iter().take(128).enumerate() {
         let btn = button(group, format!("tool-group-{idx}"), bounds_of(group).or(fallback));
-        ctx.declare(None, NodeId(TOOL_GROUP_BASE + idx as u64), || btn);
+        let id = scoped(ctx, NodeId(TOOL_GROUP_BASE + idx as u64));
+        ctx.declare(None, id, || btn);
     }
     for (idx, item) in subtools.iter().take(512).enumerate() {
         let btn = button(item, format!("tool-subtool-{idx}"), bounds_of(item));
-        ctx.declare(Some(BRUSHES_LIST_NODE_ID), NodeId(BRUSH_ROW_BASE + idx as u64), || btn);
+        let id = scoped(ctx, NodeId(BRUSH_ROW_BASE + idx as u64));
+        ctx.declare(Some(list_node), id, || btn);
     }
 }

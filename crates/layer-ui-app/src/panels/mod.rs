@@ -6,10 +6,10 @@ use std::collections::HashMap;
 
 use accesskit::NodeId;
 use ctk::{
-    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, LongPressEvent, MountId, PointerEvent,
-    PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SecondaryClickEvent,
-    SliderGroup, SliderHit, Update, WindowCommand, controls_revision, hash_key,
-    with_shared_measurer,
+    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, LongPressEvent, MountId, MountRegistry,
+    PointerEvent, PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView,
+    SecondaryClickEvent, SliderGroup, SliderHit, Update, WindowCommand, controls_revision,
+    hash_key, with_shared_measurer,
 };
 use ctk_scene::{Rect, TextMeasureRequest, TextStyle, TransformId};
 use layer_core::color::{RgbColor, RgbSpace, hdr::SdrRendition};
@@ -22,8 +22,9 @@ use layer_ui::{
 use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag, metrics::{panel, tabs}};
 
 use crate::{
-    SliderId, header::resolve_header_geometry, hit::SceneHits, host::DirectGestureBinding,
-    panel_ctx::{PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position},
+    SliderId, header::resolve_header_geometry, hit::{ComponentKey, PanelSlot, SceneHits},
+    host::DirectGestureBinding,
+    panel_ctx::{PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position, scroll_keys},
     property_nodes::ScenePropertyNodes, targets::{ScenePartTables, hit_test_scroll},
 };
 use {
@@ -36,6 +37,13 @@ use {
 
 pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 
+pub(crate) const BUILTIN_PANELS: [Panel; 19] = [
+    Panel::Layers, Panel::Brushes, Panel::Tools, Panel::BrushSets, Panel::SculptSets,
+    Panel::ToolSettings, Panel::Sizes, Panel::Color, Panel::Palettes, Panel::Properties,
+    Panel::Adjustments, Panel::FilterTypes, Panel::Navigator, Panel::Histogram, Panel::Waveform,
+    Panel::Stats, Panel::Proof, Panel::Toolbar, Panel::Commands,
+];
+
 #[derive(Debug)]
 pub enum AppIntent {
     Ui(UiAction), Proof(ProofAction), Window(WindowCommand),
@@ -45,17 +53,25 @@ pub enum AppIntent {
     CloseActivePopup,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PanelPartKey {
+    Action(u64), CircleAction(u64), Slider(SliderId), ScrollArea(ScrollAreaKey),
+    Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton, LayerRow(u64),
+    LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), ColorWheelStage,
+    NavigatorOverview, TileGrip(u32, Panel),
+}
+impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelPart {
-    Action(UiAction), CircleAction(UiAction),
+    Action { key: u64, action: UiAction }, CircleAction { key: u64, action: UiAction },
     Slider {
         id: SliderId, tx: TransformId, track_offset: Rect,
         vertical: bool, numeric: NumericControl, value: f32,
     },
     ScrollArea { key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32 },
     Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32, max_scroll_y: f32, tx: TransformId },
-    ToolbarTile { tile_id: u32, control: ToolbarControl },
-    LayerBlendButton { layer_id: u64, container_mount: MountId },
+    ToolbarTile { tile_id: u32, control: ToolbarControl }, LayerBlendButton { layer_id: u64 },
     LayerRow {
         id: u64, tx: TransformId, row_offset_x: f32, row_width: f32,
         can_swipe_left: bool, right_swipe: Option<LayerAction>,
@@ -68,30 +84,29 @@ pub enum PanelPart {
     },
     TileGrip { group: u32, panel: Panel, tx: TransformId },
 }
-
 impl PanelPart {
-    pub fn part_key(&self) -> u64 {
+    pub fn key(&self) -> PanelPartKey {
+        use PanelPartKey as K;
         match self {
-            Self::Action(a) => hash_key((1u8, format!("{a:?}"))),
-            Self::CircleAction(a) => hash_key((2u8, format!("{a:?}"))),
-            Self::Slider { id, .. } => hash_key((3u8, id)),
-            Self::ScrollArea { key, .. } => hash_key((4u8, key)),
-            Self::Scrollbar { key, .. } => hash_key((5u8, key)),
-            Self::ToolbarTile { tile_id, .. } => hash_key((6u8, tile_id)),
-            Self::LayerBlendButton { .. } => hash_key(7u8), Self::ProofDial { .. } => hash_key(10u8),
-            Self::LayerRow { id, .. } => hash_key((8u8, id)),
-            Self::LayerRenameInput { id } => hash_key((9u8, id)),
-            Self::CurvePlot { layer_id, key, .. } => hash_key((11u8, layer_id, key)),
-            Self::ColorWheelStage { .. } => hash_key(12u8), Self::NavigatorOverview => hash_key(13u8),
-            Self::TileGrip { group, panel, .. } => hash_key((14u8, group, panel)),
+            Self::Action { key, .. } => K::Action(*key),
+            Self::CircleAction { key, .. } => K::CircleAction(*key),
+            Self::Slider { id, .. } => K::Slider(id.clone()),
+            Self::ScrollArea { key, .. } => K::ScrollArea(*key),
+            Self::Scrollbar { key, .. } => K::Scrollbar(*key),
+            Self::ToolbarTile { tile_id, .. } => K::ToolbarTile(*tile_id),
+            Self::LayerBlendButton { .. } => K::LayerBlendButton,
+            Self::LayerRow { id, .. } => K::LayerRow(*id),
+            Self::LayerRenameInput { id } => K::LayerRenameInput(*id),
+            Self::ProofDial { .. } => K::ProofDial,
+            Self::CurvePlot { layer_id, key, .. } => K::CurvePlot(*layer_id, key.clone()),
+            Self::ColorWheelStage { .. } => K::ColorWheelStage,
+            Self::NavigatorOverview => K::NavigatorOverview,
+            Self::TileGrip { group, panel, .. } => K::TileGrip(*group, *panel),
         }
     }
+    pub fn part_key(&self) -> u64 { self.key().token() }
 }
 
-pub enum PanelHostEvent {
-    SetThumbnail { layer_id: u64, mask: bool, revision: u64, texture_id: u64 },
-    SetProofTextureReady(bool),
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PanelDeps(u32);
 impl PanelDeps {
@@ -110,11 +125,31 @@ impl PanelDeps {
     pub const fn bits(self) -> u32 { self.0 }
 }
 
+pub fn panel_deps(panel: Panel) -> PanelDeps {
+    match panel {
+        Panel::Layers => PanelDeps::DOCUMENT_LAYERS,
+        Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => PanelDeps::BRUSH_TOOL_SET,
+        Panel::ToolSettings => PanelDeps::BRUSH_TOOL_SETTINGS,
+        Panel::Sizes => PanelDeps::BRUSH_STATE,
+        Panel::Color => PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR),
+        Panel::Palettes => PanelDeps::BRUSH_LIBRARY.union(PanelDeps::BRUSH_COLORS),
+        Panel::Properties => PanelDeps::DOCUMENT_PROPERTIES,
+        Panel::Adjustments => PanelDeps::DOCUMENT_ADJUSTMENTS.union(PanelDeps::DOCUMENT_FILTERS),
+        Panel::FilterTypes => PanelDeps::DOCUMENT_FILTERS,
+        Panel::Navigator => PanelDeps::CAMERA.union(PanelDeps::DOCUMENT_TABS),
+        Panel::Histogram | Panel::Waveform => PanelDeps::HISTOGRAMS,
+        Panel::Stats => PanelDeps::STATS,
+        Panel::Proof => PanelDeps::PROOF.union(PanelDeps::HDR),
+        Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => toolbar::TOOLBAR_DEPS,
+    }
+}
+
 pub struct PanelMeasureContext<'a> {
     pub snapshot: &'a UiSnapshot, pub metrics: &'a CapyMetrics,
     pub width: f32, pub inner_width: f32, pub doc_size: [u32; 2],
 }
 pub struct PanelEventCtx<'a> {
+    pub panel_mount: MountId,
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub property_nodes: &'a ScenePropertyNodes,
     pub scale: f32, pub next_action_seq: &'a mut u64,
@@ -142,8 +177,8 @@ pub enum PanelEvent<'a, 'b> {
     Key { key: &'a KeyPress, focused: Option<NodeId>, ctx: &'a mut PanelEventCtx<'b> },
     Ime(&'a ImeEvent), FocusLost(NodeId), Cancel,
     Reconcile { snapshot: &'a UiSnapshot, scale: f32 },
-    Host(PanelHostEvent),
 }
+
 pub trait PanelModule: Send {
     fn panel(&self) -> Panel;
     fn deps(&self) -> PanelDeps;
@@ -192,134 +227,187 @@ pub fn handle_scrollbar_pointer(
     scroll.handle_scrollbar_pointer(event, track, ch, tx)
 }
 
-macro_rules! panel_init { ($ty:ty) => { <$ty>::new() }; ($ty:ty, $init:expr) => { $init }; }
-macro_rules! panel_default_impl {
-    ($ty:ty) => { impl Default for $ty { fn default() -> Self { Self::new() } } };
-    ($ty:ty, $init:expr) => {};
+#[derive(Default)]
+pub struct PanelSharedData {
+    pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,
+    pub proof_texture_ready: bool, pub layers_rev: u64, pub proof_rev: u64,
 }
-macro_rules! define_panel_registry {
-    (builtins: [$(($variant:ident, $field:ident : $ty:ty $(= $init:expr)?)),* $(,)?],
-     scrolls: [$($s_variant:ident => $s_field:ident),* $(,)?],
-     sliders: [$($g_variant:ident => $g_field:ident),* $(,)?],) => {
-        $( panel_default_impl!($ty $(, $init)?); )*
-        const BUILTIN_PANEL_ORDER: [Panel; 19] = [ $( Panel::$variant ),* ];
-        pub struct PanelRegistry {
-            $( pub(crate) $field: $ty, )*
-            custom_toolbars: HashMap<u32, ToolbarPanel>,
+
+enum PanelBody {
+    Layers(Box<LayersPanel>), Brushes(BrushesPanel), ToolSet(ToolSetPanel),
+    ToolSettings(ToolSettingsPanel), Sizes(SizesPanel), Color(ColorPanel),
+    Palettes(PalettesPanel), Properties(PropertiesPanel), Adjustments(AdjustmentsPanel),
+    FilterTypes(FilterTypesPanel), Navigator(NavigatorPanel), Histogram(HistogramPanel),
+    Stats(StatsPanel), Proof(ProofPanel), Toolbar(ToolbarPanel),
+}
+macro_rules! match_body {
+    ($self:expr, $p:ident => $expr:expr) => {
+        match $self {
+            Self::Layers($p) => { let $p = &**$p; $expr }
+            Self::Brushes($p) => $expr, Self::ToolSet($p) => $expr,
+            Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr, Self::Color($p) => $expr,
+            Self::Palettes($p) => $expr, Self::Properties($p) => $expr, Self::Adjustments($p) => $expr,
+            Self::FilterTypes($p) => $expr, Self::Navigator($p) => $expr, Self::Histogram($p) => $expr,
+            Self::Stats($p) => $expr, Self::Proof($p) => $expr, Self::Toolbar($p) => $expr,
         }
-        impl Default for PanelRegistry { fn default() -> Self { Self::new() } }
-        impl PanelRegistry {
-            pub fn new() -> Self {
-                Self { $( $field: panel_init!($ty $(, $init)?), )* custom_toolbars: HashMap::new() }
-            }
-            pub fn registered_panels(&self) -> &[Panel] { &BUILTIN_PANEL_ORDER }
-            pub fn ensure_panel(&mut self, panel: Panel) {
-                let Panel::CustomToolbar(id) = panel else { return };
-                self.custom_toolbars.entry(id).or_insert_with(|| ToolbarPanel::new(panel));
-            }
-            pub fn get(&self, panel: Panel) -> Option<&dyn PanelModule> {
-                match panel {
-                    $( Panel::$variant => Some(&self.$field), )*
-                    Panel::CustomToolbar(i) => self.custom_toolbars.get(&i).map(|p| p as &dyn PanelModule),
-                }
-            }
-            pub fn get_mut(&mut self, panel: Panel) -> &mut dyn PanelModule {
-                self.ensure_panel(panel);
-                match panel {
-                    $( Panel::$variant => &mut self.$field, )*
-                    Panel::CustomToolbar(id) => self.custom_toolbars.get_mut(&id).unwrap(),
-                }
-            }
-            fn scroll_view_of(&self, panel: Panel) -> Option<&ScrollView<AppIntent>> {
-                match panel { $( Panel::$s_variant => Some(&self.$s_field.scroll), )* _ => None }
-            }
-            fn slider_group_of(&self, panel: Panel) -> Option<&AppSliderGroup> {
-                match panel {
-                    $( Panel::$g_variant => Some(&self.$g_field.sliders), )*
-                    Panel::CustomToolbar(id) => self.custom_toolbars.get(&id).map(|p| &p.sliders),
-                    _ => None,
-                }
-            }
-            fn all_scroll_views(&self) -> [&ScrollView<AppIntent>; 12] { [$(&self.$s_field.scroll),*] }
-            fn all_scroll_views_mut(&mut self) -> [&mut ScrollView<AppIntent>; 12] {
-                [$(&mut self.$s_field.scroll),*]
-            }
-            fn all_slider_groups(&self) -> impl Iterator<Item = &AppSliderGroup> {
-                [$(&self.$g_field.sliders),*].into_iter()
-                    .chain(self.custom_toolbars.values().map(|p| &p.sliders))
-            }
-            fn all_slider_groups_mut(&mut self) -> impl Iterator<Item = &mut AppSliderGroup> {
-                [$(&mut self.$g_field.sliders),*].into_iter()
-                    .chain(self.custom_toolbars.values_mut().map(|p| &mut p.sliders))
-            }
+    };
+    (mut $self:expr, $p:ident => $expr:expr) => {
+        match $self {
+            Self::Layers($p) => { let $p = &mut **$p; $expr }
+            Self::Brushes($p) => $expr, Self::ToolSet($p) => $expr,
+            Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr, Self::Color($p) => $expr,
+            Self::Palettes($p) => $expr, Self::Properties($p) => $expr, Self::Adjustments($p) => $expr,
+            Self::FilterTypes($p) => $expr, Self::Navigator($p) => $expr, Self::Histogram($p) => $expr,
+            Self::Stats($p) => $expr, Self::Proof($p) => $expr, Self::Toolbar($p) => $expr,
+        }
+    };
+}
+macro_rules! match_scroll {
+    ($self:expr, $p:ident => $expr:expr) => {
+        match $self {
+            Self::Layers($p) => $expr, Self::Brushes($p) => $expr, Self::ToolSet($p) => $expr,
+            Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr, Self::Palettes($p) => $expr,
+            Self::Properties($p) => $expr, Self::Adjustments($p) => $expr,
+            Self::FilterTypes($p) => $expr, Self::Stats($p) => $expr, _ => None,
+        }
+    };
+}
+macro_rules! match_sliders {
+    ($self:expr, $p:ident => $expr:expr) => {
+        match $self {
+            Self::Layers($p) => $expr, Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr,
+            Self::Properties($p) => $expr, Self::Proof($p) => $expr, Self::Toolbar($p) => $expr, _ => None,
         }
     };
 }
 
-define_panel_registry! {
-    builtins: [
-        (Layers, layers: LayersPanel), (Brushes, brushes: BrushesPanel),
-        (Tools, tools: ToolSetPanel = ToolSetPanel::new(Panel::Tools)),
-        (BrushSets, brush_sets: ToolSetPanel = ToolSetPanel::new(Panel::BrushSets)),
-        (SculptSets, sculpt_sets: ToolSetPanel = ToolSetPanel::new(Panel::SculptSets)),
-        (ToolSettings, tool_settings: ToolSettingsPanel), (Sizes, sizes: SizesPanel),
-        (Color, color: ColorPanel), (Palettes, palettes: PalettesPanel),
-        (Properties, properties: PropertiesPanel), (Adjustments, adjustments: AdjustmentsPanel),
-        (FilterTypes, filter_types: FilterTypesPanel), (Navigator, navigator: NavigatorPanel),
-        (Histogram, histogram: HistogramPanel = HistogramPanel::new(false)),
-        (Waveform, waveform: HistogramPanel = HistogramPanel::new(true)),
-        (Stats, stats: StatsPanel), (Proof, proof: ProofPanel),
-        (Toolbar, toolbar: ToolbarPanel = ToolbarPanel::new(Panel::Toolbar)),
-        (Commands, commands: ToolbarPanel = ToolbarPanel::new(Panel::Commands)),
-    ],
-    scrolls: [Layers => layers, Brushes => brushes, Tools => tools, BrushSets => brush_sets,
-        SculptSets => sculpt_sets, ToolSettings => tool_settings, Sizes => sizes, Palettes => palettes,
-        Properties => properties, Adjustments => adjustments, FilterTypes => filter_types, Stats => stats],
-    sliders: [Layers => layers, ToolSettings => tool_settings, Sizes => sizes, Properties => properties,
-        Proof => proof, Toolbar => toolbar, Commands => commands],
+impl PanelBody {
+    fn new(panel: Panel, sk: ScrollAreaKey) -> Self {
+        match panel {
+            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk))),
+            Panel::Brushes => Self::Brushes(BrushesPanel::new(sk)),
+            Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
+            Panel::ToolSettings => Self::ToolSettings(ToolSettingsPanel::new(sk)),
+            Panel::Sizes => Self::Sizes(SizesPanel::new(sk)),
+            Panel::Color => Self::Color(ColorPanel::new()),
+            Panel::Palettes => Self::Palettes(PalettesPanel::new(sk)),
+            Panel::Properties => Self::Properties(PropertiesPanel::new(sk)),
+            Panel::Adjustments => Self::Adjustments(AdjustmentsPanel::new(sk)),
+            Panel::FilterTypes => Self::FilterTypes(FilterTypesPanel::new(sk)),
+            Panel::Navigator => Self::Navigator(NavigatorPanel::new()),
+            Panel::Histogram => Self::Histogram(HistogramPanel::new(false)),
+            Panel::Waveform => Self::Histogram(HistogramPanel::new(true)),
+            Panel::Stats => Self::Stats(StatsPanel::new(sk)),
+            Panel::Proof => Self::Proof(ProofPanel::new()),
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Self::Toolbar(ToolbarPanel::new(panel)),
+        }
+    }
+    fn as_module(&self) -> &dyn PanelModule { match_body!(self, p => p) }
+    fn as_module_mut(&mut self) -> &mut dyn PanelModule { match_body!(mut self, p => p) }
+    fn scroll(&self) -> Option<&ScrollView<AppIntent>> { match_scroll!(self, p => Some(&p.scroll)) }
+    fn scroll_mut(&mut self) -> Option<&mut ScrollView<AppIntent>> { match_scroll!(self, p => Some(&mut p.scroll)) }
+    fn sliders(&self) -> Option<&AppSliderGroup> { match_sliders!(self, p => Some(&p.sliders)) }
+    fn sliders_mut(&mut self) -> Option<&mut AppSliderGroup> { match_sliders!(self, p => Some(&mut p.sliders)) }
+    fn extra_revision(&self) -> u64 {
+        match self { Self::Layers(p) => p.extra_revision(), Self::Proof(p) => p.extra_revision(), _ => 0 }
+    }
+    fn has_extra_interaction(&self) -> bool {
+        match self {
+            Self::Layers(p) => p.has_extra_interaction(), Self::Color(p) => p.has_extra_interaction(),
+            Self::Properties(p) => p.has_extra_interaction(),
+            Self::Navigator(p) => p.has_extra_interaction(), Self::Proof(p) => p.has_extra_interaction(),
+            _ => false,
+        }
+    }
+    fn revision(&self, shared: u64) -> u64 {
+        controls_revision(self.extra_revision().wrapping_add(shared), self.sliders(), self.scroll())
+    }
+}
+
+struct PanelInstance { slot: PanelSlot, panel: Panel, scroll_key: ScrollAreaKey, is_primary: bool, body: PanelBody }
+
+#[derive(Default)]
+pub struct PanelRegistry {
+    instances: HashMap<MountId, PanelInstance>, pub(crate) shared: PanelSharedData,
 }
 
 impl PanelRegistry {
-    pub fn prepare_paint_ctx(&self, panel: Panel, ctx: &mut PanelContentContext<'_>) {
-        ctx.panel_scroll_offset = self.scroll_view_of(panel).map_or(0.0, ScrollView::offset_y);
-        match self.slider_group_of(panel) {
-            Some(sg) => ctx.load_sliders(sg.controller()), None => ctx.slider_overrides.clear(),
+    pub fn new() -> Self { Self::default() }
+    pub fn deps(&self, p: Panel) -> PanelDeps { panel_deps(p) }
+
+    pub(crate) fn sync_mounts(
+        &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
+        snapshot: Option<&UiSnapshot>, scale: f32,
+    ) {
+        self.instances.retain(|&m, _| mounts.is_live(m));
+        for &key in keys {
+            let ComponentKey::Panel(slot, panel) = key else { continue };
+            let Some(mount) = mounts.get(&key) else { continue };
+            if self.instances.contains_key(&mount) { continue; }
+            let is_primary = !self.instances.values().any(|i| i.panel == panel && i.is_primary);
+            let scroll_key = if is_primary { scroll_keys::for_panel(panel) }
+                else { ScrollAreaKey(hash_key((mount, panel))) };
+            let mut body = PanelBody::new(panel, scroll_key);
+            if let Some(snap) = snapshot {
+                let _ = body.as_module_mut().event(PanelEvent::Reconcile { snapshot: snap, scale });
+            }
+            self.instances.insert(mount, PanelInstance { slot, panel, scroll_key, is_primary, body });
         }
-        if panel == Panel::Proof && let Some(s) = self.proof.optimistic_sdr() {
+    }
+
+    pub(crate) fn mount_for(&self, slot: PanelSlot, panel: Panel) -> Option<MountId> {
+        self.instances.iter().find_map(|(&m, i)| (i.slot == slot && i.panel == panel).then_some(m))
+    }
+    pub(crate) fn get_mut_by_mount(&mut self, mount: MountId) -> Option<&mut dyn PanelModule> {
+        self.instances.get_mut(&mount).map(|i| i.body.as_module_mut())
+    }
+    pub(crate) fn scroll_key_for(&self, mount: MountId, panel: Panel) -> ScrollAreaKey {
+        self.instances.get(&mount).map_or_else(|| scroll_keys::for_panel(panel), |i| i.scroll_key)
+    }
+    pub(crate) fn is_primary(&self, mount: MountId) -> bool {
+        self.instances.get(&mount).is_none_or(|i| i.is_primary)
+    }
+
+    pub fn paint_panel(&self, mount: MountId, ctx: &mut PanelContentContext<'_>, body: Rect) {
+        let Some(inst) = self.instances.get(&mount) else { return };
+        ctx.panel_scroll_offset = inst.body.scroll().map_or(0.0, ScrollView::offset_y);
+        match inst.body.sliders() {
+            Some(sg) => ctx.load_sliders(sg.controller()),
+            None => ctx.slider_overrides.clear(),
+        }
+        if let PanelBody::Proof(p) = &inst.body && let Some(s) = p.optimistic_sdr() {
             ctx.optimistic_sdr = Some(s);
         }
-    }
-    pub fn paint_panel(&self, panel: Panel, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        self.prepare_paint_ctx(panel, ctx);
-        if let Some(module) = self.get(panel) { module.paint(ctx, body); }
+        inst.body.as_module().paint(ctx, body);
     }
     pub fn paint_group_body<'a>(
-        &self, layout: &'a DockLayout, group: &'a GroupPlacement,
+        &self, mount: MountId, layout: &'a DockLayout, group: &'a GroupPlacement,
         body: Rect, ctx: &mut PanelContentContext<'a>,
     ) {
         (ctx.layout, ctx.group) = (Some(layout), Some(group));
-        self.paint_panel(group.active, ctx, body);
+        self.paint_panel(mount, ctx, body);
         (ctx.layout, ctx.group) = (None, None);
     }
-    pub fn deps(&self, p: Panel) -> PanelDeps {
-        self.get(p).map_or(toolbar::TOOLBAR_DEPS, PanelModule::deps)
-    }
-    pub fn state_revision(&self, panel: Panel) -> u64 {
-        let extra = match panel {
-            Panel::Layers => self.layers.extra_revision(), Panel::Proof => self.proof.extra_revision(),
-            _ => 0,
+
+    pub fn state_revision(&self, mount: MountId) -> u64 {
+        let Some(inst) = self.instances.get(&mount) else { return 0 };
+        let shared = match inst.panel {
+            Panel::Layers => self.shared.layers_rev, Panel::Proof => self.shared.proof_rev, _ => 0,
         };
-        controls_revision(extra, self.slider_group_of(panel), self.scroll_view_of(panel))
+        inst.body.revision(shared)
+    }
+    pub fn state_revision_for(&self, slot: PanelSlot, panel: Panel) -> u64 {
+        self.mount_for(slot, panel).map_or(0, |m| self.state_revision(m))
     }
     pub fn has_any_active_interaction(&self) -> bool {
-        self.layers.has_extra_interaction() || self.color.has_extra_interaction()
-            || self.properties.has_extra_interaction() || self.navigator.has_extra_interaction()
-            || self.proof.has_extra_interaction()
-            || self.all_slider_groups().any(SliderGroup::has_active)
-            || self.all_scroll_views().into_iter().any(ScrollView::has_active_drag)
+        self.instances.values().any(|i| {
+            i.body.has_extra_interaction()
+                || i.body.sliders().is_some_and(SliderGroup::has_active)
+                || i.body.scroll().is_some_and(ScrollView::has_active_drag)
+        })
     }
     fn scroll_view_by_key(&self, key: ScrollAreaKey) -> Option<&ScrollView<AppIntent>> {
-        self.all_scroll_views().into_iter().find(|sv| sv.key() == key)
+        self.instances.values().filter_map(|i| i.body.scroll()).find(|sv| sv.key() == key)
     }
     pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 {
         self.scroll_view_by_key(key).map_or(0.0, ScrollView::offset_y)
@@ -328,26 +416,34 @@ impl PanelRegistry {
         self.scroll_view_by_key(key).map_or(0.0, ScrollView::built_offset_y)
     }
     pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.layers.active_direct_gesture()
-            .or_else(|| self.all_slider_groups().find_map(SliderGroup::direct_gesture))
-            .or_else(|| self.all_scroll_views().into_iter().find_map(ScrollView::direct_gesture))
+        self.instances.values().find_map(|inst| {
+            let layers = match &inst.body { PanelBody::Layers(l) => l.active_direct_gesture(), _ => None };
+            layers.or_else(|| inst.body.sliders().and_then(SliderGroup::direct_gesture))
+                .or_else(|| inst.body.scroll().and_then(ScrollView::direct_gesture))
+        })
     }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
-        self.all_scroll_views_mut().into_iter()
+        self.instances.values_mut().filter_map(|i| i.body.scroll_mut())
             .fold(false, |c, sv| c | (sv.key() == key && sv.sync_offset(offset_y, max_y)))
     }
     pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) {
-        if key == self.layers.scroll.key() { self.layers.on_scroll_built(binding); return; }
-        for sv in self.all_scroll_views_mut() { if sv.key() == key { sv.on_binding(binding); } }
+        for inst in self.instances.values_mut() {
+            if let PanelBody::Layers(l) = &mut inst.body && l.scroll.key() == key {
+                l.on_scroll_built(binding);
+            } else if let Some(sv) = inst.body.scroll_mut() && sv.key() == key {
+                sv.on_binding(binding);
+            }
+        }
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> {
-        self.all_slider_groups().find_map(|sg| sg.accepts(id).then(|| sg.optimistic_value(id)).flatten())
+        self.instances.values().filter_map(|i| i.body.sliders())
+            .find_map(|sg| sg.accepts(id).then(|| sg.optimistic_value(id)).flatten())
     }
     pub fn set_slider_value(
         &mut self, id: &SliderId, value: f32, phase: ContactPhase, release_seq: Option<u64>,
     ) -> Update<AppIntent> {
         let (mut combined, mut emitted) = (Update::ignored(), false);
-        for sg in self.all_slider_groups_mut().filter(|sg| sg.accepts(id)) {
+        for sg in self.instances.values_mut().filter_map(|i| i.body.sliders_mut()).filter(|s| s.accepts(id)) {
             let mut upd = sg.set_value(id.clone(), value, release_seq, slider_msg(id, phase, value));
             if emitted { upd.retain_intents(|_| false); } else { emitted = upd.has_intents(); }
             combined.merge(upd);
@@ -356,29 +452,50 @@ impl PanelRegistry {
         combined
     }
     pub fn reconcile_all(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {
-        let mut changed = false;
-        for panel in BUILTIN_PANEL_ORDER {
-            let before = self.state_revision(panel);
-            let _ = self.get_mut(panel).event(PanelEvent::Reconcile { snapshot, scale });
-            changed |= self.state_revision(panel) != before;
+        self.instances.values_mut().fold(false, |changed, inst| {
+            let before = inst.body.revision(0);
+            let _ = inst.body.as_module_mut().event(PanelEvent::Reconcile { snapshot, scale });
+            changed || inst.body.revision(0) != before
+        })
+    }
+    pub fn optimistic_sdr(&self) -> Option<SdrRendition> {
+        self.instances.values().find_map(|i| match &i.body { PanelBody::Proof(p) => p.optimistic_sdr(), _ => None })
+    }
+    pub fn ime_state(&mut self) -> ImeCursorState {
+        self.instances.values_mut().find_map(|i| match &mut i.body {
+            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l.ime_state()), _ => None,
+        }).unwrap_or_default()
+    }
+    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
+        self.instances.values().find_map(|i| match &i.body {
+            PanelBody::Layers(l) => l.inline_rename_editor(), _ => None,
+        })
+    }
+    pub(crate) fn inline_rename_for(&self, mount: MountId) -> Option<(u64, &InlineTextEditor)> {
+        match &self.instances.get(&mount)?.body { PanelBody::Layers(l) => l.inline_rename_editor(), _ => None }
+    }
+    pub fn set_inline_rename_text(&mut self, text: &str) {
+        if let Some(l) = self.instances.values_mut().find_map(|i| match &mut i.body {
+            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l), _ => None,
+        }) { l.set_inline_rename_text(text); }
+    }
+    pub(crate) fn set_inline_rename_text_for(&mut self, mount: MountId, text: &str) {
+        if let Some(PanelBody::Layers(l)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
+            l.set_inline_rename_text(text);
         }
-        for custom in self.custom_toolbars.values_mut() {
-            let before = custom.sliders.revision();
-            let _ = custom.event(PanelEvent::Reconcile { snapshot, scale });
-            changed |= custom.sliders.revision() != before;
-        }
+    }
+    pub fn has_ime_preedit(&self) -> bool {
+        self.instances.values().any(|i| matches!(&i.body, PanelBody::Layers(l) if l.has_ime_preedit()))
+    }
+    pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
+        let changed = self.shared.layer_thumbnails.insert((id, mask), (rev, tex)) != Some((rev, tex));
+        if changed { self.shared.layers_rev = self.shared.layers_rev.wrapping_add(1); }
         changed
     }
-    pub fn optimistic_sdr(&self) -> Option<SdrRendition> { self.proof.optimistic_sdr() }
-    pub fn ime_state(&mut self) -> ImeCursorState { self.layers.ime_state() }
-    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
-        self.layers.inline_rename_editor()
-    }
-    pub fn has_ime_preedit(&self) -> bool { self.layers.has_ime_preedit() }
-    pub fn send_host_event(&mut self, panel: Panel, event: PanelHostEvent) -> bool {
-        let before = self.state_revision(panel);
-        let _ = self.get_mut(panel).event(PanelEvent::Host(event));
-        self.state_revision(panel) != before
+    pub fn set_proof_texture_ready(&mut self, ready: bool) -> bool {
+        let changed = std::mem::replace(&mut self.shared.proof_texture_ready, ready) != ready;
+        if changed { self.shared.proof_rev = self.shared.proof_rev.wrapping_add(1); }
+        changed
     }
 }
 
@@ -427,8 +544,8 @@ pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
 }
 pub fn handle_action_button_pointer(event: &PointerEvent, part: Option<&PanelPart>) -> Update<AppIntent> {
     match (event.phase, part) {
-        (PointerPhase::Down, Some(PanelPart::Action(a) | PanelPart::CircleAction(a))) =>
-            Update::intent(AppIntent::Ui(a.clone())),
+        (PointerPhase::Down, Some(PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. })) =>
+            Update::intent(AppIntent::Ui(action.clone())),
         _ => Update::ignored(),
     }
 }
@@ -439,11 +556,11 @@ pub fn handle_scroll_view_pointer(
     let (area, tap_msg) = match (event.phase, part) {
         (PointerPhase::Down, Some(PanelPart::ScrollArea { key, tx, max_scroll_y })) =>
             (ctx.property_nodes.scroll(*key).map(|b| (b.scroll_id, *tx, *max_scroll_y)), None),
-        (PointerPhase::Down, Some(PanelPart::Action(a) | PanelPart::CircleAction(a))) => (
+        (PointerPhase::Down, Some(PanelPart::Action { action, .. } | PanelPart::CircleAction { action, .. })) => (
             hit_test_scroll(ctx.hits, ctx.parts, event.pos)
-                .filter(|(_, key, ..)| *key == scroll.key())
-                .map(|(_, _, sid, tx, max_y, _)| (sid, tx, max_y)),
-            Some(AppIntent::Ui(a.clone())),
+                .filter(|(_, _, key, ..)| *key == scroll.key())
+                .map(|(_, _, _, sid, tx, max_y, _)| (sid, tx, max_y)),
+            Some(AppIntent::Ui(action.clone())),
         ),
         _ => (None, None),
     };
@@ -451,7 +568,7 @@ pub fn handle_scroll_view_pointer(
 }
 
 pub fn registered_content_panels() -> Vec<Panel> {
-    BUILTIN_PANEL_ORDER.iter().copied()
+    BUILTIN_PANELS.iter().copied()
         .filter(|p| !matches!(p, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))).collect()
 }
 pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAction {
@@ -468,7 +585,7 @@ const POLICY_MAX_METRIC_SCALE: f32 = 8.0;
 pub fn measure_panel_batch(
     snapshot: &UiSnapshot, viewport: [f32; 2], scale: f32, dark: bool, generation: u64,
 ) -> PanelMeasurementBatch {
-    let (metrics, registry) = (&CAPY_METRICS, PanelRegistry::new());
+    let metrics = &CAPY_METRICS;
     let context = PanelMetricContext {
         generation: generation.max(1), scale: scale.clamp(0.5, POLICY_MAX_METRIC_SCALE),
         layout_grid: 1.0, text_scale: 1.0,
@@ -485,9 +602,9 @@ pub fn measure_panel_batch(
         let width = request.width.max(panel::DEFAULT_MEASURE_WIDTH);
         let inner_width = (width - metrics.spacing.panel_inset * 2.0).max(panel::DEFAULT_MEASURE_INNER_MIN);
         let mctx = PanelMeasureContext { snapshot, metrics, width, inner_width, doc_size };
-        let (content_height, scroll) = registry.get(request.identity.panel)
-            .map_or((panel::DEFAULT_MEASURE_HEIGHT, None), |v| v.measure(&mctx));
-        let title = request.identity.panel.localized_label(&snapshot.settings.localization);
+        let p = request.identity.panel;
+        let (content_height, scroll) = PanelBody::new(p, scroll_keys::for_panel(p)).as_module().measure(&mctx);
+        let title = p.localized_label(&snapshot.settings.localization);
         let mw = with_shared_measurer(|c| c.measure(TextMeasureRequest::new(&title, tab_ts)).width);
         let tab_w = (mw + tabs::MEASURE_PAD_WIDTH).max(tabs::MEASURE_MIN_WIDTH);
         PanelMeasurementReport {

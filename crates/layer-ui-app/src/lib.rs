@@ -28,7 +28,8 @@ pub use header::{
     window_control_metrics,
 };
 pub use hit::{
-    ComponentKey, DrawerId, HitRegistry, SceneHits, TargetQuery, WindowCommand, WindowControlButton,
+    ComponentKey, DrawerId, HitRegistry, PanelSlot, SceneHits, TargetQuery, WindowCommand,
+    WindowControlButton,
 };
 pub use host::{
     AppOutputOp, BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome,

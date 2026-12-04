@@ -45,8 +45,8 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     }
     let idx = index_in_range(req.target_node, CANVAS_BAR_ITEM_BASE, 100)?;
     let state = ctx.state();
-    let hit = state.hits.iter().filter_map(|(_, h)| match state.parts.resolve_canvas(*h) {
-        Some(OverlayPart::CanvasBarAction { context, action, enabled }) => Some((context, action, enabled)),
+    let hit = state.hits.iter().filter_map(|(_, h)| match state.parts.canvas(*h) {
+        Some(OverlayPart::CanvasBarAction { context, action, enabled, .. }) => Some((context, action, enabled)),
         _ => None,
     }).nth(idx);
     let mut upd = Update::ignored();

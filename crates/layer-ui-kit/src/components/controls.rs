@@ -97,12 +97,15 @@ pub fn paint_control_button<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     label: &str,
-    _text_rect: Rect,
     caption_size: bool,
     state: Interaction,
-) {
+) -> Rect {
     let class = if caption_size { CapyButton::Tile } else { CapyButton::AccentToggle };
-    Button::new(class, rect).label(label).state(state).paint(ctx, theme);
+    Button::new(class, rect)
+        .label(label)
+        .state(state)
+        .paint(ctx, theme)
+        .unwrap_or(rect)
 }
 
 pub struct ControlIconButton {

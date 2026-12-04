@@ -99,7 +99,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         let mut upd = ctx.state_mut().popups.activate_menu_item(idx, AppIntent::Ui);
         if ctx.state().popups.top_menu().is_none() {
             ctx.state_mut().epochs.bump_popup();
-            if let Some((m, Some(n))) = opener && ctx.state().parts.is_mount_live(m) {
+            if let Some((m, Some(n))) = opener && ctx.state().parts.has_mount(m) {
                 upd = upd.with_focus(n);
             }
         }

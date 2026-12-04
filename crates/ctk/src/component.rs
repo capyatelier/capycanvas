@@ -588,7 +588,7 @@ impl<C: Component> Components<C> {
                         declares_a11y,
                         interaction.snapshot(focus),
                     );
-                    let mut paint = PaintCtx::from_builder(&mut builder);
+                    let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts);
                     component.build(ctx, &mut paint);
                     builder.finish_owned(next_rev, key.clone())
                 },

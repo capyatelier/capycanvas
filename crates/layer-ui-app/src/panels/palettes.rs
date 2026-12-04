@@ -1,4 +1,4 @@
-use ctk::{Interaction, ScrollView, Update};
+use ctk::{Interaction, ScrollAreaKey, ScrollView, Update, hash_key};
 use ctk_scene::{Rect, TextAlign};
 use layer_core::color::RgbColor;
 use layer_ui::{
@@ -13,7 +13,7 @@ use layer_ui_kit::metrics::palettes::*;
 use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event, rgb_hex, srgb_from_rgb_color,
@@ -22,7 +22,7 @@ use crate::panels::{
 pub struct PalettesPanel { pub(crate) scroll: ScrollView<AppIntent> }
 
 impl PalettesPanel {
-    pub fn new() -> Self { Self { scroll: ScrollView::new(scroll_keys::PALETTES) } }
+    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
 }
 
 impl PanelModule for PalettesPanel {
@@ -64,7 +64,7 @@ impl PanelModule for PalettesPanel {
             let r = cell_r(x, y, idx);
             if let Some(&color) = library.history.get(idx) {
                 let action = UiAction::Color { action: ColorAction::Definition { color } };
-                paint_swatch_btn(ctx, r, color, false, action);
+                paint_swatch_btn(ctx, r, hash_key((1u8, idx)), color, false, action);
             } else {
                 paint_swatch_tile(&mut ctx.paint, ctx.theme, r, None, Interaction::NONE);
             }
@@ -85,7 +85,7 @@ impl PanelModule for PalettesPanel {
         let swatches = active_palette.map_or(&[][..], |p| p.swatches.as_slice());
         let total_rows = (swatches.len() + 1).div_ceil(grid.columns.max(1) as usize);
         let content_h = (total_rows as f32 * pitch).max(scroll_vp.height);
-        ctx.with_scroll(scroll_keys::PALETTES, scroll_vp, content_h, |ctx, scope| {
+        ctx.with_scroll(scroll_vp, content_h, |ctx, scope| {
             let in_view = |r: Rect| {
                 let sy = r.y - scope.offset_y;
                 sy + r.height >= scroll_vp.y - pitch && sy <= scroll_vp.max_y() + pitch
@@ -96,7 +96,10 @@ impl PanelModule for PalettesPanel {
                 let action = UiAction::Color {
                     action: ColorAction::Library { action: ColorLibraryAction::Use { id: swatch.id } },
                 };
-                paint_swatch_btn(ctx, r, swatch.color, library.selected == Some(swatch.id), action);
+                paint_swatch_btn(
+                    ctx, r, hash_key((2u8, swatch.id)), swatch.color,
+                    library.selected == Some(swatch.id), action,
+                );
             }
             let add_r = cell_r(scroll_vp.x, scroll_vp.y, swatches.len());
             if in_view(add_r) {
@@ -107,13 +110,15 @@ impl PanelModule for PalettesPanel {
                     };
                     UiAction::Color { action: ColorAction::Library { action: store } }
                 });
-                let state = add_action.as_ref()
-                    .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, None));
+                let add_key = hash_key(3u8);
+                let state = if add_action.is_some() {
+                    ctx.interaction_for_action(add_key, None)
+                } else { Interaction::NONE };
                 ctx.icon_button(
                     ElementKind::Button, add_r, m.radius.md, "list-add-symbolic",
                     m.icon.sm, state, false,
                 );
-                if let Some(action) = add_action { ctx.push_action_hit(add_r, action); }
+                if let Some(action) = add_action { ctx.push_action_hit(add_r, add_key, action); }
             }
         });
 
@@ -152,10 +157,10 @@ impl PanelModule for PalettesPanel {
 }
 
 fn paint_swatch_btn(
-    ctx: &mut PanelContentContext<'_>, r: Rect, color: RgbColor, selected: bool, action: UiAction,
+    ctx: &mut PanelContentContext<'_>, r: Rect, key: u64, color: RgbColor, selected: bool, action: UiAction,
 ) {
-    let state = ctx.interaction_for_action(&action, None).with(Interaction::SELECTED, selected);
+    let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, selected);
     paint_swatch_tile(&mut ctx.paint, ctx.theme, r, Some(srgb_from_rgb_color(color)), state);
     ctx.record(ElementKind::Button, r, None);
-    ctx.push_action_hit(r, action);
+    ctx.push_action_hit(r, key, action);
 }

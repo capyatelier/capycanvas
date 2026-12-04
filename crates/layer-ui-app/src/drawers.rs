@@ -13,8 +13,8 @@ use layer_ui_kit::components::surface::{GlassState, sheet_surface_clipped};
 use layer_ui_kit::{CAPY_METRICS, CapyMetrics, CapyTabBar, bounds_to_rect, metrics::drawer};
 use crate::{
     a11y::{TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
-    glass::GlassSurfaceId, hit::{ComponentKey, DrawerId}, host::{CapyCtx, HostState},
-    panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput},
+    glass::GlassSurfaceId, hit::{ComponentKey, DrawerId, PanelSlot}, host::{CapyCtx, HostState},
+    panel_ctx::{PanelA11y, PanelRenderOutput, paint_mounted_panel},
     panels::{AppIntent, PanelDeps}, property_nodes::PropertyTarget,
     retained::{CHROME_DEP_CUSTOMIZATION, CHROME_DEP_LOCALIZATION, CapyPaintCtx, panel_deps_mask, rect_bits},
 };
@@ -103,9 +103,10 @@ impl DrawerComponent {
         let Some(df) = resolve_drawer_frame(ctx, self.id) else { return 0 };
         let (f, s) = (ctx.frame(), ctx.state());
         let (mut deps, mut revs) = (PanelDeps::NONE, 0xcbf2_9ce4_8422_2325_u64);
+        let slot = PanelSlot::Drawer(self.id);
         for &panel in df.drawer.columns.iter().flatten() {
             deps = deps.union(s.panels.deps(panel));
-            revs = revs.wrapping_mul(0x1000_0000_01b3) ^ s.panels.state_revision(panel);
+            revs = revs.wrapping_mul(0x1000_0000_01b3) ^ s.panels.state_revision_for(slot, panel);
         }
         let mask = CHROME_DEP_CUSTOMIZATION | CHROME_DEP_LOCALIZATION | panel_deps_mask(deps);
         s.generations.stamp_with(mask, (
@@ -119,11 +120,9 @@ impl DrawerComponent {
         let Some(df) = resolve_drawer_frame(ctx, self.id) else { return };
         let (f, s) = (ctx.frame(), ctx.state());
         let (theme, m, tx, loc) = (&f.theme, &f.theme.metrics, df.tx, &df.snapshot.settings.localization);
-        let drawer_mount = s.parts.mount_for(ComponentKey::Drawer(self.id));
+        let Some(drawer_mount) = out.mount_id(&ComponentKey::Drawer(self.id)) else { return };
         let (body_hit, grip_hit) = {
-            let mut drawers = s.parts.drawers.borrow_mut();
-            let table = drawers.entry(self.id).or_default();
-            table.clear();
+            let mut table = s.parts.take_drawer(drawer_mount);
             let mut reg = |p: DrawerPart| table.register_hit(drawer_mount, p.part_key(), p);
             let bh = reg(DrawerPart::Body { id: self.id, transform_id: tx });
             let gh = if let DrawerAnchor::Column { group, .. } = df.drawer.anchor {
@@ -132,6 +131,7 @@ impl DrawerComponent {
                     .unwrap_or(Panel::Layers);
                 Some(reg(DrawerPart::ColumnGrip { group, panel, transform_id: tx }))
             } else { None };
+            s.parts.put_drawer(drawer_mount, table);
             (bh, gh)
         };
         out.set_root_transform(tx);
@@ -179,25 +179,11 @@ impl DrawerComponent {
                         bottom_gap: m.spacing.sm, count: col_panels.len(),
                     }.paint(out, theme, |pi| col_panels[pi].localized_label(loc),
                         |pi, body, out: &mut CapyPaintCtx<'_>| {
-                            let panel = col_panels[pi];
-                            let panel_mount = s.parts.mount_for(ComponentKey::Panel(panel));
-                            let mut panel_tables = s.parts.panels.borrow_mut();
-                            let p_table = panel_tables.entry(panel).or_default();
-                            p_table.clear();
                             out.with_interactive(!df.animating, |out| {
-                                let mut pctx = PanelContentContext {
-                                    paint: out.reborrow(), parts: p_table, panel_mount,
-                                    container_mount: drawer_mount, panel, snapshot: df.snapshot,
-                                    layout: None, group: None, theme, a11y: drawer_a11y,
-                                    optimistic_sdr: f.panel_input.optimistic_sdr,
-                                    panel_scroll_offset: 0.0, slider_overrides: Vec::new(),
-                                    allocator: &s.allocator, inventory: None, visible_clip: body,
-                                    requested_thumbnails: &mut self.panel_output.requested_thumbnails,
-                                    navigator_overviews: &mut self.panel_output.navigator_overviews,
-                                    show_scrollbars: f.show_scrollbars,
-                                };
-                                s.panels.paint_panel(panel, &mut pctx, body);
-                                pctx.paint.stamp_owner(ComponentKey::Panel(panel));
+                                paint_mounted_panel(
+                                    s, f, out, PanelSlot::Drawer(self.id), col_panels[pi], body,
+                                    drawer_a11y, df.snapshot, None, &mut self.panel_output, None,
+                                );
                             });
                         },
                     );
@@ -208,7 +194,7 @@ impl DrawerComponent {
     pub(crate) fn handle_pointer(
         &mut self, state: &HostState, hit: Option<LocalHit>, event: &PointerEvent,
     ) -> Update<AppIntent> {
-        let part = hit.and_then(|h| state.parts.resolve_drawer(h));
+        let part = hit.and_then(|h| state.parts.drawer(h));
         if event.phase == PointerPhase::Down && matches!(part, Some(DrawerPart::Body { .. })) {
             Update::consumed()
         } else { Update::ignored() }

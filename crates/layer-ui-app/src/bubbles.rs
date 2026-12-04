@@ -85,7 +85,7 @@ impl BubblesController {
         use {BubbleAction as A, BubblePart as P, ContactPhase as C};
         let (pos, act) = (event.pos, |action| Update::intent(AppIntent::Ui(UiAction::Bubble { action })));
         match event.phase {
-            PointerPhase::Down => match hit.and_then(|h| state.parts.resolve_bubble(h)) {
+            PointerPhase::Down => match hit.and_then(|h| state.parts.bubble(h)) {
                 Some(P::Face { id, transform_id }) => {
                     let start = state.snapshot.as_deref()
                         .and_then(|s| placement(s, id)).map_or(pos, |p| p.center);
@@ -162,21 +162,21 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
     let Some(bubble) = snap.bubbles.iter().find(|b| b.view.id == id) else { return };
     let (lifted, mode, include) = bubble_glass_state(id, snap, s);
     let tx = s.allocator.id_for(PropertyTarget::Bubble(id));
-    let mount = s.parts.mount_for(ComponentKey::Bubble(id));
+    let Some(mount) = out.mount_id(&ComponentKey::Bubble(id)) else { return };
     let face_part = BubblePart::Face { id, transform_id: tx };
     let face_state = if lifted || s.bubbles.is_dragging(id) { Interaction::PRESSED } else {
         let probe = LocalHit::probe(mount, face_part.part_key());
         out.interaction_for_owned(&ComponentKey::Bubble(id), &probe, None)
     };
     let (face_hit, hist, rings, beads) = {
-        let (mut bs, v) = (s.parts.bubbles.borrow_mut(), &bubble.view);
-        let t = bs.entry(id).or_default();
-        t.clear();
+        let (mut t, v) = (s.parts.take_bubble(mount), &bubble.view);
         let mut reg = |p: BubblePart| t.register_hit(mount, p.part_key(), p);
         let h = [0, 1].map(|index| reg(BubblePart::HistoryHalf { id, index }));
         let r: Vec<_> = (0..v.rings.len()).map(|i| reg(BubblePart::Ring { id, ring_index: i })).collect();
         let b: Vec<_> = (0..v.beads.len()).map(|i| reg(BubblePart::Bead { id, bead_index: i })).collect();
-        (reg(face_part), h, r, b)
+        let f_hit = reg(face_part);
+        s.parts.put_bubble(mount, t);
+        (f_hit, h, r, b)
     };
     out.set_root_transform(tx);
     let stamp = s.bubbles.stamp_textures.get(&id).copied();

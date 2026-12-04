@@ -24,47 +24,34 @@ use crate::panels::{
     handle_action_button_pointer, linear_srgb_from_rgb_color,
 };
 
-const POLICY_HDR_EV_MIN: f64 = -4.0;
-const POLICY_HDR_EV_MAX: f64 = 4.0;
-const POLICY_HDR_EV_STEP: f64 = 0.1;
-const POLICY_HDR_RANGE_EPSILON: f32 = 0.0001;
+const POLICY_HDR_EV_MIN: f64 = -4.0; const POLICY_HDR_EV_MAX: f64 = 4.0;
+const POLICY_HDR_EV_STEP: f64 = 0.1; const POLICY_HDR_RANGE_EPSILON: f32 = 0.0001;
 
 enum ColorDrag {
     Wheel { wheel_rect: Rect, size: f32, part: ColorWheelPart },
     HdrArc { stage_rect: Rect, size: f32, range: [f32; 2] },
 }
-
 pub struct ColorPanel {
-    drag: Option<ColorDrag>,
-    last_arc_click: DoubleClickTracker,
-    pending_release_seq: Option<u64>,
+    drag: Option<ColorDrag>, last_arc_click: DoubleClickTracker, pending_release_seq: Option<u64>,
 }
-
 fn color_contact(phase: ContactPhase) -> AppIntent { AppIntent::Ui(UiAction::ColorContact { phase }) }
 fn color_msg(action: ColorAction) -> AppIntent { AppIntent::Ui(UiAction::Color { action }) }
 fn local_pt(r: Rect, pos: [f32; 2]) -> [f32; 2] { [pos[0] - r.x, pos[1] - r.y] }
-
 fn color_layout(width: f32, hdr: bool) -> Option<ColorPanelLayout> {
     if hdr { ColorPanelLayout::with_hdr(width) } else { ColorPanelLayout::new(width) }
 }
-
+impl Default for ColorPanel { fn default() -> Self { Self::new() } }
 impl ColorPanel {
     pub fn new() -> Self {
         Self { drag: None, last_arc_click: DoubleClickTracker::new(), pending_release_seq: None }
     }
-
     pub(crate) fn has_extra_interaction(&self) -> bool {
         self.drag.is_some() || self.pending_release_seq.is_some()
     }
-
     fn start_drag(&mut self, drag: ColorDrag, action: ColorAction) -> Update<AppIntent> {
-        self.drag = Some(drag);
-        self.pending_release_seq = None;
-        Update::intent(color_contact(ContactPhase::Down))
-            .with_intent(color_msg(action))
-            .with_capture()
+        (self.drag, self.pending_release_seq) = (Some(drag), None);
+        Update::intent(color_contact(ContactPhase::Down)).with_intent(color_msg(action)).with_capture()
     }
-
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         self.pending_release_seq = None;
         if self.drag.take().is_none() { return Update::ignored(); }
@@ -220,15 +207,20 @@ impl PanelModule for ColorPanel {
                 &mut ctx.paint, ctx.theme, rect, lin_rgba, sw_h, rendition, colors.slot == slot,
             );
             ctx.record(ElementKind::Button, rect, None);
-            ctx.push_circle_action_hit(rect, UiAction::Color { action: ColorAction::Select { slot } });
+            let key = ctk::hash_key((1u8, std::mem::discriminant(&slot)));
+            ctx.push_circle_action_hit(rect, key, UiAction::Color { action: ColorAction::Select { slot } });
         }
 
-        for (r, s) in layout.shapes.into_iter().zip(colors.other_shapes()) {
-            paint_color_icon_button(ctx, at(r), shape_icon(s), ColorAction::Shape { shape: s });
+        for (idx, (r, s)) in layout.shapes.into_iter().zip(colors.other_shapes()).enumerate() {
+            paint_color_icon_button(
+                ctx, at(r), ctk::hash_key((2u8, idx)), shape_icon(s), ColorAction::Shape { shape: s },
+            );
         }
-        paint_color_icon_button(ctx, at(layout.swap), "layer-color-swap-symbolic", ColorAction::Swap);
         paint_color_icon_button(
-            ctx, at(layout.edit), "document-edit-symbolic", ColorAction::ToggleReadout,
+            ctx, at(layout.swap), ctk::hash_key(3u8), "layer-color-swap-symbolic", ColorAction::Swap,
+        );
+        paint_color_icon_button(
+            ctx, at(layout.edit), ctk::hash_key(4u8), "document-edit-symbolic", ColorAction::ToggleReadout,
         );
 
         let v = colors.readout_text();
@@ -239,7 +231,7 @@ impl PanelModule for ColorPanel {
         );
         ctx.record(ElementKind::Button, text_r, None);
         ctx.text(text_r, readout.as_str(), TextRole::TinySecondary, TextAlign::Center);
-        ctx.push_action_hit(text_r, UiAction::Color { action: ColorAction::ToggleReadout });
+        ctx.push_action_hit(text_r, ctk::hash_key(5u8), UiAction::Color { action: ColorAction::ToggleReadout });
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
@@ -322,13 +314,13 @@ fn shape_icon(shape: ColorShape) -> &'static str {
 }
 
 fn paint_color_icon_button(
-    ctx: &mut PanelContentContext<'_>, r: Rect, icon: &'static str, action: ColorAction,
+    ctx: &mut PanelContentContext<'_>, r: Rect, key: u64, icon: &'static str, action: ColorAction,
 ) {
     if r.width < MIN_BODY_EXTENT || r.height < MIN_BODY_EXTENT { return; }
     let ui_action = UiAction::Color { action };
-    let state = ctx.interaction_for(&PanelPart::CircleAction(ui_action.clone()), None);
+    let state = ctx.interaction_for_circle_action(key, None);
     let ir = paint_circle_icon_button(&mut ctx.paint, ctx.theme, r, icon, state);
     ctx.record(ElementKind::Button, r, None);
     ctx.record(ElementKind::Icon, ir, Some(icon));
-    ctx.push_circle_action_hit(r, ui_action);
+    ctx.push_circle_action_hit(r, key, ui_action);
 }

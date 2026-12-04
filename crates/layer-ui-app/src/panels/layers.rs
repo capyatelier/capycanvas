@@ -5,8 +5,9 @@ use ctk::a11y::{labeled_button, labeled_node};
 use ctk::{
     DEFAULT_DRAG_SLOP, DoubleClickTracker, Effect, Flex, FocusEntry, FocusScopeId, GestureArbiter,
     GestureDecision, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry,
-    InlineTextEditor, Interaction, KeyPress, Main, PointerEvent, PointerPhase, ScrollBinding,
-    ScrollView, SliderGroup, Span, Update, VirtualList, in_scroll_hit_range, place,
+    InlineTextEditor, Interaction, KeyPress, Main, MountId, PointerEvent, PointerPhase,
+    ScrollAreaKey, ScrollBinding, ScrollView, SliderGroup, Span, Update, VirtualList, hash_key,
+    in_scroll_hit_range, place,
 };
 use ctk_scene::{CursorIcon, Rect, ScrollId, TextAlign, TransformId};
 use layer_ui::{
@@ -23,20 +24,20 @@ use layer_ui_kit::components::layer_row::{
 use layer_ui_kit::metrics::layers::*;
 
 use crate::a11y::{
-    LAYER_BLEND_NODE_ID, LAYER_DELETE_NODE_ID, LAYER_NAME_BASE, LAYER_NEW_NODE_ID,
-    LAYER_RENAME_NODE_ID, LAYER_ROW_BASE, LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE,
-    LAYERS_LIST_NODE_ID,
+    LAYER_BLEND_NODE_ID, LAYER_DELETE_NODE_ID, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID,
+    LAYERS_LIST_NODE_ID, layer_name_node_id, layer_row_node_id, layer_selection_node_id,
+    layer_visibility_node_id,
 };
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelEventCtx, PanelHostEvent,
-    PanelMeasureContext, PanelModule, PanelPart, cancel_slider_group, handle_scroll_view_pointer,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelEventCtx, PanelMeasureContext,
+    PanelModule, PanelPart, cancel_slider_group, handle_scroll_view_pointer,
     handle_scrollbar_pointer, handle_slider_group_pointer,
 };
+use crate::popup::active_document_id;
 use crate::{
     SliderId, host::DirectGestureBinding, inventory::ElementKind,
-    panel_ctx::{PanelContentContext, scroll_keys},
-    property_nodes::PropertyTarget,
-    targets::{hit_test_layer_row_scrolled, hit_test_scroll},
+    panel_ctx::PanelContentContext, property_nodes::PropertyTarget,
+    targets::{A11yBinding, LayerA11yKind, hit_test_layer_row_scrolled, hit_test_scroll},
 };
 
 pub const LAYER_THUMB_TEXTURE_BASE: u64 = 30_000;
@@ -59,7 +60,10 @@ struct LayerRowDrag {
 pub struct LayersPanel {
     pub(crate) sliders: AppSliderGroup, pub(crate) scroll: ScrollView<AppIntent>,
     row_drag: Option<LayerRowDrag>, swipe_offsets: HashMap<u64, f32>,
-    thumbnails: HashMap<(u64, bool), (u64, u64)>, inline_rename: Option<(u64, InlineTextEditor)>,
+    pending_blend_press: Option<(u64, MountId, NodeId, Rect)>,
+    blend_anchor: Cell<Option<(u64, NodeId, Rect)>>,
+    rename_node: Cell<NodeId>,
+    inline_rename: Option<(u64, InlineTextEditor)>,
     optimistic_rename_layer: Option<u64>, last_layer_click: DoubleClickTracker<u64>,
     rename_box: Cell<Option<(Rect, f32)>>, last_scale: f32, revision: u64,
 }
@@ -67,11 +71,12 @@ pub struct LayersPanel {
 fn layer_msg(action: LayerAction) -> AppIntent { AppIntent::Ui(UiAction::Layer { action }) }
 
 impl LayersPanel {
-    pub fn new() -> Self {
+    pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
-            scroll: ScrollView::new(scroll_keys::LAYERS),
-            row_drag: None, swipe_offsets: HashMap::new(), thumbnails: HashMap::new(),
+            scroll: ScrollView::new(scroll_key),
+            row_drag: None, swipe_offsets: HashMap::new(), pending_blend_press: None,
+            blend_anchor: Cell::new(None), rename_node: Cell::new(LAYER_RENAME_NODE_ID),
             inline_rename: None, optimistic_rename_layer: None,
             last_layer_click: DoubleClickTracker::new(),
             rename_box: Cell::new(None), last_scale: 1.0, revision: 0,
@@ -79,7 +84,9 @@ impl LayersPanel {
     }
 
     pub(crate) fn extra_revision(&self) -> u64 { self.revision }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.row_drag.is_some() }
+    pub(crate) fn has_extra_interaction(&self) -> bool {
+        self.row_drag.is_some() || self.pending_blend_press.is_some()
+    }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
     pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
@@ -114,7 +121,7 @@ impl LayersPanel {
             GestureDecision::VerticalScroll => {
                 let (_, Some(tx), max_y, start_y) = drag.scroll_binding? else { return None };
                 Some(DirectGestureBinding::Scroll {
-                    key: scroll_keys::LAYERS, transform_id: tx, origin_y: drag.arbiter.origin[1],
+                    key: self.scroll.key(), transform_id: tx, origin_y: drag.arbiter.origin[1],
                     start_offset_y: start_y, max_scroll_y: max_y, slop_cleared: true,
                 })
             }
@@ -158,33 +165,26 @@ impl LayersPanel {
     fn drop_hint(&self) -> Option<(u64, f32)> {
         self.row_drag.as_ref().filter(|d| d.arbiter.decision == GestureDecision::Drag)?.drop_target
     }
-    fn handle_host_event(&mut self, event: PanelHostEvent) -> Update<AppIntent> {
-        if let PanelHostEvent::SetThumbnail { layer_id, mask, revision, texture_id } = event {
-            let val = (revision, texture_id);
-            if self.thumbnails.insert((layer_id, mask), val) != Some(val) { self.bump(); }
-        }
-        Update::ignored()
-    }
-
     fn handle_pointer(
         &mut self, event: &PointerEvent, part: Option<&PanelPart>,
         hit_r: Rect, ctx: &mut PanelEventCtx<'_>,
     ) -> Update<AppIntent> {
         self.last_scale = ctx.scale;
-        if let Some(u) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_r, ctx) {
-            return u;
-        }
+        if let Some(u) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_r, ctx) { return u; }
         if let Some(u) = handle_scrollbar_pointer(&mut self.scroll, event, part) { return u; }
         match event.phase {
             PointerPhase::Down => match part {
-                Some(PanelPart::LayerBlendButton { layer_id, container_mount }) => {
-                    Update::intent(AppIntent::OpenLayerBlendMenu {
-                        layer_id: *layer_id, anchor: hit_r,
-                        opener: Some((*container_mount, Some(LAYER_BLEND_NODE_ID))),
-                    }).with_focus(LAYER_BLEND_NODE_ID)
+                Some(PanelPart::LayerBlendButton { layer_id }) => {
+                    let enabled = ctx.snapshot.is_some_and(|s| {
+                        let t = &s.document.layer_tools;
+                        t.controls.blend && t.editing_layer.is_some() && t.blend_menu.is_some()
+                    });
+                    if !enabled { return Update::consumed(); }
+                    let blend_node = self.blend_anchor.get().map_or(LAYER_BLEND_NODE_ID, |(_, n, _)| n);
+                    self.pending_blend_press = Some((*layer_id, ctx.panel_mount, blend_node, hit_r));
+                    Update::consumed().with_capture().with_focus(blend_node)
                 }
-                Some(PanelPart::LayerRenameInput { .. }) =>
-                    Update::consumed().with_focus(LAYER_RENAME_NODE_ID),
+                Some(PanelPart::LayerRenameInput { .. }) => Update::consumed().with_focus(self.rename_node.get()),
                 Some(PanelPart::LayerRow {
                     id, tx, row_offset_x, row_width, can_swipe_left, right_swipe,
                 }) => {
@@ -193,80 +193,80 @@ impl LayersPanel {
                         self.start_rename(*id, ctx.snapshot, ctx.scale);
                         self.optimistic_rename_layer = Some(*id);
                         return Update::intent(layer_msg(LayerAction::BeginRename { id: *id }))
-                            .with_focus(LAYER_RENAME_NODE_ID)
-                            .with_ime_changed();
+                            .with_focus(self.rename_node.get()).with_ime_changed();
                     }
                     let prev_swipes = self.swipe_offsets.len();
                     self.swipe_offsets.retain(|k, _| *k == *id);
-                    let cleared_swipe = self.swipe_offsets.len() != prev_swipes;
-                    if cleared_swipe { self.bump(); }
+                    let cleared = self.swipe_offsets.len() != prev_swipes;
+                    if cleared { self.bump(); }
+                    let skey = self.scroll.key();
                     let scroll_binding = hit_test_scroll(ctx.hits, ctx.parts, event.pos)
-                        .filter(|(_, key, ..)| *key == scroll_keys::LAYERS)
-                        .map(|(_, _, sid, stx, max_y, _)| (sid, Some(stx), max_y, self.scroll.offset_y()));
+                        .filter(|(_, _, key, ..)| *key == skey)
+                        .map(|(_, _, _, sid, stx, max_y, _)| (sid, Some(stx), max_y, self.scroll.offset_y()));
                     self.row_drag = Some(LayerRowDrag {
                         id: *id, row_rect, transform_id: Some(*tx), scroll_binding,
                         can_swipe_left: *can_swipe_left, right_swipe: right_swipe.clone(),
                         arbiter: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP),
                         drop_target: None,
                     });
-                    let mut upd = Update::consumed()
-                        .with_capture()
-                        .with_effect(Effect::CancelFling(scroll_keys::LAYERS));
-                    upd.rebuild = cleared_swipe;
+                    let mut upd = Update::consumed().with_capture().with_effect(Effect::CancelFling(skey));
+                    upd.rebuild = cleared;
                     upd
                 }
                 _ => handle_scroll_view_pointer(&mut self.scroll, event, part, ctx),
             },
             PointerPhase::Move => {
+                if self.pending_blend_press.is_some() { return Update::consumed(); }
                 let Some(drag) = self.row_drag.as_mut() else {
                     return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx);
                 };
-                let mut resp = Update::consumed();
-                let [ox, oy] = drag.arbiter.origin;
+                let (mut resp, [ox, oy]) = (Update::consumed(), drag.arbiter.origin);
                 let (dx, dy) = (event.pos[0] - ox, event.pos[1] - oy);
                 let can_scroll = drag.scroll_binding.is_some_and(|(_, _, max_y, _)| max_y > 0.5);
-                let on_thumb = ox <= drag.row_rect.x + THUMB_TAP_ZONE_WIDTH;
                 let decision = drag.arbiter.arbitrate(
                     event.pos, event.source, drag.can_swipe_left, drag.right_swipe.is_some(),
-                    can_scroll, on_thumb,
+                    can_scroll, ox <= drag.row_rect.x + THUMB_TAP_ZONE_WIDTH,
                 );
                 match decision {
                     GestureDecision::Undecided => {}
                     GestureDecision::HorizontalSwipe => {
-                        let max_right = POLICY_SWIPE_RIGHT_THRESHOLD + POLICY_SWIPE_RIGHT_OVERSCROLL;
-                        let clamped = if dx < 0.0 && drag.can_swipe_left {
-                            dx.clamp(-SWIPE_REVEAL_WIDTH, 0.0)
-                        } else if dx > 0.0 && drag.right_swipe.is_some() {
-                            dx.clamp(0.0, max_right)
-                        } else { 0.0 };
+                        let max_r = POLICY_SWIPE_RIGHT_THRESHOLD + POLICY_SWIPE_RIGHT_OVERSCROLL;
+                        let clamped = if dx < 0.0 && drag.can_swipe_left { dx.clamp(-SWIPE_REVEAL_WIDTH, 0.0) }
+                            else if dx > 0.0 && drag.right_swipe.is_some() { dx.clamp(0.0, max_r) }
+                            else { 0.0 };
                         self.swipe_offsets.insert(drag.id, clamped);
                         if let Some(tx) = drag.transform_id {
                             resp.push_effect(Effect::OverrideTransform(tx, [clamped, 0.0]));
                         }
-                        self.bump();
-                        resp.rebuild = true;
+                        self.bump(); resp.rebuild = true;
                     }
                     GestureDecision::VerticalScroll => {
                         drag.arbiter.update_velocity(event.pos, event.now_ns);
-                        if let Some((_, scroll_tx, max_y, start_y)) = drag.scroll_binding {
-                            self.scroll.apply_offset(start_y - dy, max_y, scroll_tx, &mut resp);
+                        if let Some((_, stx, max_y, start_y)) = drag.scroll_binding {
+                            self.scroll.apply_offset(start_y - dy, max_y, stx, &mut resp);
                         }
                     }
                     GestureDecision::Drag => {
                         if let Some((tid, tr)) = hit_test_layer_row_scrolled(
-                            ctx.hits, ctx.parts, event.pos, ctx.scroll_offsets,
+                            ctx.hits, ctx.parts, ctx.panel_mount, event.pos, ctx.scroll_offsets,
                         ) && tid != drag.id
                         {
                             let frac = ((event.pos[1] - tr.y) / tr.height.max(1.0)).clamp(0.0, 1.0);
                             drag.drop_target = Some((tid, frac));
-                            self.bump();
-                            resp.rebuild = true;
+                            self.bump(); resp.rebuild = true;
                         }
                     }
                 }
                 resp
             }
             PointerPhase::Up => {
+                if let Some((layer_id, mount, blend_node, anchor)) = self.pending_blend_press.take() {
+                    return if anchor.contains(event.pos) {
+                        Update::intent(AppIntent::OpenLayerBlendMenu {
+                            layer_id, anchor, opener: Some((mount, Some(blend_node))),
+                        }).with_release().with_focus(blend_node)
+                    } else { Update::consumed().with_release() };
+                }
                 let Some(drag) = self.row_drag.take() else {
                     return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx);
                 };
@@ -289,26 +289,18 @@ impl LayersPanel {
                             }
                         }
                     }
-                    GestureDecision::VerticalScroll => {
-                        if let Some((sid, tx, max_y, _)) = drag.scroll_binding {
-                            self.scroll.maybe_start_fling(
-                                sid, tx, drag.arbiter.velocity[1], max_y, event.now_ns, &mut resp,
-                            );
-                        }
-                    }
-                    GestureDecision::Drag => {
-                        if let Some((target, fraction)) = drag.drop_target {
-                            let drop = LayerAction::Drop {
-                                id: drag.id, target, fraction, surface: LayerDropSurface::Row,
-                            };
-                            resp.push_intent(layer_msg(drop));
-                        }
-                    }
+                    GestureDecision::VerticalScroll => if let Some((sid, tx, max_y, _)) = drag.scroll_binding {
+                        self.scroll.maybe_start_fling(
+                            sid, tx, drag.arbiter.velocity[1], max_y, event.now_ns, &mut resp,
+                        );
+                    },
+                    GestureDecision::Drag => if let Some((target, fraction)) = drag.drop_target {
+                        resp.push_intent(layer_msg(LayerAction::Drop {
+                            id: drag.id, target, fraction, surface: LayerDropSurface::Row,
+                        }));
+                    },
                 }
-                if drag.arbiter.decision != GestureDecision::Undecided {
-                    self.bump();
-                    resp.rebuild = true;
-                }
+                if drag.arbiter.decision != GestureDecision::Undecided { self.bump(); resp.rebuild = true; }
                 resp
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
@@ -320,9 +312,7 @@ impl LayersPanel {
     ) -> Update<AppIntent> {
         self.sync_rename_box();
         if let Some((id, editor)) = self.inline_rename.as_mut() {
-            if focused.is_some_and(|f| f != LAYER_RENAME_NODE_ID) {
-                return Update::ignored();
-            }
+            if focused.is_some_and(|f| f != self.rename_node.get()) { return Update::ignored(); }
             let (id, result) = (*id, editor.handle_key(key));
             self.bump();
             return match result {
@@ -332,24 +322,13 @@ impl LayersPanel {
             };
         }
         let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
-        if plain
-            && matches!(
-                key.keysym,
-                ctk::text_edit::KEYSYM_RETURN
-                    | ctk::text_edit::KEYSYM_KP_ENTER
-                    | ctk::text_edit::KEYSYM_SPACE
-            )
-            && focused == Some(LAYER_BLEND_NODE_ID)
-            && let Some((layer_id, mount, anchor)) =
-                ctx.hits.iter().find_map(|(r, h)| match ctx.parts.resolve_panel(*h) {
-                    Some((_, PanelPart::LayerBlendButton { layer_id, container_mount })) => {
-                        Some((layer_id, container_mount, *r))
-                    }
-                    _ => None,
-                })
+        if plain && matches!(
+            key.keysym,
+            ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER | ctk::text_edit::KEYSYM_SPACE
+        ) && let Some((layer_id, blend_node, anchor)) = self.blend_anchor.get() && focused == Some(blend_node)
         {
             return Update::intent(AppIntent::OpenLayerBlendMenu {
-                layer_id, anchor, opener: Some((mount, Some(LAYER_BLEND_NODE_ID))),
+                layer_id, anchor, opener: Some((ctx.panel_mount, Some(blend_node))),
             });
         }
         Update::ignored()
@@ -362,6 +341,9 @@ impl LayersPanel {
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders);
         resp.merge(self.scroll.cancel_drag());
+        if self.pending_blend_press.take().is_some() {
+            resp.merge(Update::consumed().with_release());
+        }
         if let Some(drag) = self.row_drag.take() {
             self.swipe_offsets.remove(&drag.id);
             self.bump();
@@ -403,10 +385,13 @@ impl PanelModule for LayersPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+        self.rename_node.set(ctx.scoped_node(LAYER_RENAME_NODE_ID));
+        self.blend_anchor.set(None);
         let rename_geom = self.inline_rename.as_ref().map(|(id, e)| (*id, e.paint_geometry()));
         let state = LayersPaintState {
-            thumbnails: &self.thumbnails, swipe_offsets: &self.swipe_offsets,
+            thumbnails: &ctx.shared.layer_thumbnails, swipe_offsets: &self.swipe_offsets,
             drop_hint: self.drop_hint(), inline_rename: rename_geom.as_ref().map(|(id, g)| (*id, g)),
+            blend_anchor: &self.blend_anchor,
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
             .then(|| paint_layers_content(ctx, body, &state)).flatten();
@@ -415,38 +400,25 @@ impl PanelModule for LayersPanel {
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, part, hit_rect, ctx } =>
-                self.handle_pointer(event, part, hit_rect, ctx),
-            PanelEvent::SecondaryClick { event, part: Some(PanelPart::LayerRow { .. }), .. }
-                if self.inline_rename.is_none() =>
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => self.handle_pointer(event, part, hit_rect, ctx),
+            PanelEvent::SecondaryClick { event: ctk::SecondaryClickEvent { pos, .. }, part, .. }
+            | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, .. }
+                if matches!(part, Some(PanelPart::LayerRow { .. })) && self.inline_rename.is_none() =>
             {
-                let anchor = Rect::new(event.pos[0], event.pos[1], 1.0, 1.0);
                 Update::intent(AppIntent::OpenAppMenu {
-                    menu: layer_ui::ApplicationMenu::Layer, anchor, opener: None,
+                    menu: layer_ui::ApplicationMenu::Layer, anchor: Rect::new(pos[0], pos[1], 1.0, 1.0),
+                    opener: None,
                 })
             }
-            PanelEvent::LongPress { event, part: Some(PanelPart::LayerRow { .. }), .. }
-                if self.inline_rename.is_none() =>
-            {
-                let anchor = Rect::new(event.pos[0], event.pos[1], 1.0, 1.0);
-                Update::intent(AppIntent::OpenAppMenu {
-                    menu: layer_ui::ApplicationMenu::Layer, anchor, opener: None,
-                })
+            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } => {
+                self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx))
             }
-            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } =>
-                self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
             PanelEvent::Key { key, focused, ctx } => self.handle_key(key, focused, ctx),
             PanelEvent::Ime(i) => self.handle_ime(i),
-            PanelEvent::FocusLost(node) if node == LAYER_RENAME_NODE_ID => {
-                self.commit_rename_on_focus_lost()
-            }
-            PanelEvent::FocusLost(_) => Update::ignored(),
+            PanelEvent::FocusLost(node) if node == self.rename_node.get() => self.commit_rename_on_focus_lost(),
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile(s, scale); Update::ignored() }
-            PanelEvent::Host(h) => self.handle_host_event(h),
-            PanelEvent::Scroll { .. }
-            | PanelEvent::SecondaryClick { .. }
-            | PanelEvent::LongPress { .. } => Update::ignored(),
+            _ => Update::ignored(),
         }
     }
 }
@@ -454,6 +426,7 @@ impl PanelModule for LayersPanel {
 struct LayersPaintState<'a> {
     thumbnails: &'a HashMap<(u64, bool), (u64, u64)>, swipe_offsets: &'a HashMap<u64, f32>,
     drop_hint: Option<(u64, f32)>, inline_rename: Option<(u64, &'a InlineEditorGeometry)>,
+    blend_anchor: &'a Cell<Option<(u64, NodeId, Rect)>>,
 }
 
 fn layer_icon(ctx: &mut PanelContentContext<'_>, rect: Rect, icon: &'static str, tone: LayerIconTone) {
@@ -482,7 +455,7 @@ fn paint_layers_content(
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let (sp, pad) = (m.spacing, m.spacing.pad_compact);
     let header_r = place(body, Span::inset(pad, HEADER_MIN_WIDTH), Span::start(pad, HEADER_HEIGHT));
-    paint_layers_header(ctx, header_r);
+    paint_layers_header(ctx, header_r, state.blend_anchor);
 
     let show_footer = body.height >= HEADER_HEIGHT + FOOTER_HEIGHT + FOOTER_SHOW_MIN_LIST_HEIGHT;
     let footer_h = if show_footer { FOOTER_HEIGHT + pad } else { 0.0 };
@@ -491,14 +464,15 @@ fn paint_layers_content(
     let list_vp = Rect::new(body.x, list_y, body.width, list_h);
     let layers = &snapshot.document.layers;
     let list = VirtualList::new(layers.len(), m.layer_row_stride(), m.layer_row_height);
+    let list_node = ctx.scoped_node(LAYERS_LIST_NODE_ID);
     if ctx.interactive() {
-        ctx.declare(None, LAYERS_LIST_NODE_ID, || {
+        ctx.declare(None, list_node, || {
             let label = snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_LAYERS);
             labeled_node(Role::List, "layer-list", label.as_ref(), Some(list_vp))
         });
     }
     let mut rename_box = None;
-    ctx.with_scroll(scroll_keys::LAYERS, list_vp, list.height(), |ctx, scope| {
+    ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
         let rows = list.rows(-scope.offset_y, list_vp.height);
         paint_layer_connections(ctx, list_vp, rows.start, rows.end);
         for idx in rows {
@@ -507,7 +481,8 @@ fn paint_layers_content(
             let swipe_dx = state.swipe_offsets.get(&layer.id).copied().unwrap_or(0.0);
             let off_x = if swipe_dx.abs() > POLICY_SWIPE_OFFSET_EPSILON { swipe_dx } else { 0.0 };
             let row_tx = ctx.alloc_transform(
-                PropertyTarget::LayerRow(layer.id), Some(scope.transform), [off_x, 0.0], [1.0, 1.0],
+                PropertyTarget::LayerRow(ctx.panel_mount, layer.id),
+                Some(scope.transform), [off_x, 0.0], [1.0, 1.0],
             );
             if swipe_dx < -POLICY_SWIPE_TRAY_SHOW_THRESHOLD && !layer.swipe_actions.is_empty() {
                 let count = layer.swipe_actions.len().min(3);
@@ -517,17 +492,19 @@ fn paint_layers_content(
                         tray_x + ai as f32 * SWIPE_ACTION_WIDTH + sp.xs, row_r.y + sp.xs,
                         SWIPE_ACTION_WIDTH - sp.sm, row_r.height - sp.sm,
                     );
+                    let key = hash_key((1u8, layer.id, ai));
                     let act = UiAction::Layer { action: sa.action.clone() };
                     let s = if sa.enabled {
-                        ctx.interaction_for_action(&act, None)
+                        ctx.interaction_for_action(key, None)
                     } else { Interaction::DISABLED };
                     let del = sa.id == "delete";
                     paint_layer_swipe_action(&mut ctx.paint, ctx.theme, ar, sa.label.as_ref(), del, s);
-                    if sa.enabled { ctx.push_action_hit(ar, act); }
+                    if sa.enabled { ctx.push_action_hit(ar, key, act); }
                 }
             }
             let layout = LayerRowLayout {
-                idx, row_r, list_vp, row_tx, scroll_id: scope.scroll_id, scroll_y: scope.offset_y, swipe_dx,
+                idx, row_r, list_vp, row_tx, scroll_id: scope.scroll_id, scroll_y: scope.offset_y,
+                swipe_dx, list_node,
             };
             if let Some(b) = paint_layer_row(ctx, state, layer, layout) { rename_box = Some(b); }
             if let Some((target, frac)) = state.drop_hint && target == layer.id {
@@ -544,7 +521,9 @@ fn paint_layers_content(
     rename_box
 }
 
-fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
+fn paint_layers_header(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, blend_anchor: &Cell<Option<(u64, NodeId, Rect)>>,
+) {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let (tools, loc) = (&snapshot.document.layer_tools, &snapshot.settings.localization);
     let (ed, controls) = (tools.editing_layer.as_ref(), tools.controls);
@@ -557,27 +536,34 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let fb = ed.is_none().then(|| loc.text(MessageId::RESOURCES_BLEND_NORMAL));
     let blend_label = ed.map_or_else(|| fb.as_deref().unwrap_or_default(), |l| l.blend_label.as_str());
     let (layer_id, opacity) = ed.map_or((0, 1.0), |l| (l.id, l.opacity));
-    let blend_part = PanelPart::LayerBlendButton { layer_id, container_mount: ctx.container_mount };
+    let blend_node = ctx.scoped_node(LAYER_BLEND_NODE_ID);
+    let blend_part = PanelPart::LayerBlendButton { layer_id };
     let blend_enabled = controls.blend && ed.is_some() && tools.blend_menu.is_some();
-    let blend_state = ctx.interaction_for(&blend_part, Some(LAYER_BLEND_NODE_ID))
+    let blend_state = ctx.interaction_for(&blend_part, Some(blend_node))
         .with(Interaction::DISABLED, !blend_enabled);
     let bl = paint_blend_menu_button(&mut ctx.paint, ctx.theme, blend_r, blend_label, blend_state);
     ctx.record(ElementKind::MenuButton, blend_r, Some(blend_label));
     ctx.record(ElementKind::TextRun, bl.text_rect, Some(blend_label));
     ctx.record(ElementKind::Icon, bl.chevron_rect, Some("layer-chevron-down-symbolic"));
+    let owner = ctx.component_key();
     if blend_enabled {
         ctx.paint.register_focus_owned(
             FocusEntry {
-                node: LAYER_BLEND_NODE_ID, mount: ctx.container_mount,
-                part_key: blend_part.part_key(), scope: FocusScopeId::ROOT,
-                takes_text: false, takes_space: true,
+                node: blend_node, mount: ctx.panel_mount, part_key: blend_part.part_key(),
+                scope: FocusScopeId::ROOT, takes_text: false, takes_space: true,
             },
-            crate::hit::ComponentKey::Panel(Panel::Layers),
+            owner,
         );
     }
     let blend_cursor = if blend_enabled { CursorIcon::Pointer } else { CursorIcon::Default };
     if let Some(world_r) = ctx.push_part_cursor(blend_r, blend_cursor, blend_part) {
-        ctx.declare(None, LAYER_BLEND_NODE_ID, || {
+        if blend_enabled {
+            blend_anchor.set(Some((layer_id, blend_node, world_r)));
+            ctx.bind_a11y(blend_node, A11yBinding::LayerBlend {
+                layer_id, anchor: world_r, document_id: active_document_id(snapshot),
+            });
+        }
+        ctx.declare(None, blend_node, || {
             let mut b = labeled_node(Role::Button, "layer-blend", blend_label, Some(world_r));
             b.set_has_popup(HasPopup::Menu); b.add_action(Action::Focus);
             if blend_enabled { b.add_action(Action::Click); } else { b.set_disabled(); }
@@ -610,14 +596,16 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     for (idx, r) in row2.place(Rect::new(rect.x, row2_y, rect.width, btn_sz)) {
         let (tag, icon, active, enabled, action) = toggles[idx].clone();
         let icon_r = place(r, Span::Center { size: isz }, Span::Center { size: isz });
+        let key = hash_key((2u8, idx));
         let ui_action = action.map(|a| UiAction::Layer { action: a });
-        let live = ui_action.as_ref().filter(|_| enabled)
-            .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, None));
+        let live = if enabled && ui_action.is_some() {
+            ctx.interaction_for_action(key, None)
+        } else { Interaction::NONE };
         let state = live.with(Interaction::SELECTED, active).with(Interaction::DISABLED, !enabled);
         paint_layer_header_toggle(&mut ctx.paint, ctx.theme, r, icon_r, icon, state);
         ctx.record(ElementKind::Toggle, r, Some(tag));
         ctx.record(ElementKind::Icon, icon_r, Some(icon));
-        if enabled && let Some(ui_action) = ui_action { ctx.push_action_hit(r, ui_action); }
+        if enabled && let Some(ui_action) = ui_action { ctx.push_action_hit(r, key, ui_action); }
     }
 }
 
@@ -645,7 +633,7 @@ fn paint_layer_connections(ctx: &mut PanelContentContext<'_>, list_vp: Rect, sta
 
 struct LayerRowLayout {
     idx: usize, row_r: Rect, list_vp: Rect, row_tx: TransformId,
-    scroll_id: ScrollId, scroll_y: f32, swipe_dx: f32,
+    scroll_id: ScrollId, scroll_y: f32, swipe_dx: f32, list_node: NodeId,
 }
 
 fn paint_layer_row(
@@ -653,7 +641,7 @@ fn paint_layer_row(
     layer: &LayerState, layout: LayerRowLayout,
 ) -> Option<Rect> {
     use LayerIconTone as Tone;
-    let LayerRowLayout { idx, row_r, list_vp, row_tx, scroll_id, scroll_y, swipe_dx } = layout;
+    let LayerRowLayout { idx, row_r, list_vp, row_tx, scroll_id, scroll_y, swipe_dx, list_node } = layout;
     let (m, sp, ic) = (ctx.theme.metrics, ctx.theme.metrics.spacing, ctx.theme.metrics.icon);
     let opacity_override = ctx.slider_overrides.iter()
         .find_map(|(id, v)| (*id == SliderId::LayerOpacity(layer.id)).then_some(*v));
@@ -697,7 +685,8 @@ fn paint_layer_row(
         id: layer.id, tx: row_tx, row_offset_x: row_r.x - body_hit.x, row_width: row_r.width,
         can_swipe_left: !layer.swipe_actions.is_empty(), right_swipe: layer.right_swipe.clone(),
     };
-    let row_node = NodeId(LAYER_ROW_BASE + idx as u64);
+    let doc_id = active_document_id(ctx.snapshot);
+    let row_node = layer_row_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
     let row_state = ctx.interaction_for(&row_part, (idx < 512).then_some(row_node))
         .with(Interaction::SELECTED, layer.selected);
 
@@ -775,18 +764,17 @@ fn paint_layer_row(
     if let Some(geom) = active_rename {
         let box_h = RENAME_BOX_HEIGHT.min(row_r.height - sp.sm).max(RENAME_BOX_MIN_HEIGHT);
         let box_r = Rect::new(label_x, row_r.y + (row_r.height - box_h) * 0.5, label_w, box_h);
-        let rename_part = PanelPart::LayerRenameInput { id: layer.id };
-        let rename_state = ctx.interaction_for(&rename_part, Some(LAYER_RENAME_NODE_ID));
+        let (rename_part, rename_node) = (PanelPart::LayerRenameInput { id: layer.id }, ctx.scoped_node(LAYER_RENAME_NODE_ID));
+        let rename_state = ctx.interaction_for(&rename_part, Some(rename_node));
         ctx.record(ElementKind::TextRun, box_r, Some(geom.display_text.as_str()));
         paint_layer_inline_rename(&mut ctx.paint, ctx.theme, box_r, geom, rename_state);
-        ctx.paint.register_focus_owned(
-            FocusEntry {
-                node: LAYER_RENAME_NODE_ID, mount: ctx.container_mount,
-                part_key: rename_part.part_key(), scope: FocusScopeId::ROOT,
-                takes_text: true, takes_space: true,
-            },
-            crate::hit::ComponentKey::Panel(Panel::Layers),
-        );
+        ctx.paint.register_focus_owned(FocusEntry {
+            node: rename_node, mount: ctx.panel_mount, part_key: rename_part.part_key(),
+            scope: FocusScopeId::ROOT, takes_text: true, takes_space: true,
+        }, ctx.component_key());
+        ctx.bind_a11y(rename_node, A11yBinding::Layer {
+            kind: LayerA11yKind::RenameInput, document_id: doc_id.clone(), layer_id: layer.id,
+        });
         rename_box = Some(box_r.translate(swipe_dx, -ctx.paint.scroll_y()));
         rename_hit = Some((box_r, rename_part));
     } else {
@@ -807,41 +795,48 @@ fn paint_layer_row(
     ctx.push_part_raw_cursor(body_hit, CursorIcon::Grab, Some(scroll_id), row_part);
     if let Some((_, mask_r)) = mask_rs {
         let action = LayerAction::Select { id: layer.id, mask: true };
-        ctx.push_action_hit(mask_r.translate(swipe_dx, 0.0), UiAction::Layer { action });
+        ctx.push_action_hit(mask_r.translate(swipe_dx, 0.0), hash_key((3u8, layer.id)), UiAction::Layer { action });
     }
     if let Some((box_r, rename_part)) = rename_hit {
         ctx.push_part_cursor(box_r.translate(swipe_dx, 0.0), CursorIcon::Text, rename_part);
     }
     let vis = UiAction::Layer { action: LayerAction::Visibility { id: layer.id, value: !layer.visible } };
     let sel = UiAction::Layer { action: LayerAction::ToggleSelection { id: layer.id } };
-    let vis_hit = ctx.push_action_hit(eye_r.translate(swipe_dx, 0.0), vis);
-    let sel_hit = ctx.push_action_hit(sel_r.translate(swipe_dx, 0.0), sel);
+    let vis_hit = ctx.push_action_hit(eye_r.translate(swipe_dx, 0.0), hash_key((4u8, layer.id)), vis);
+    let sel_hit = ctx.push_action_hit(sel_r.translate(swipe_dx, 0.0), hash_key((5u8, layer.id)), sel);
     if idx < 512 {
-        let snapshot = ctx.snapshot;
-        let loc = &*snapshot.settings.localization;
-        ctx.declare(Some(LAYERS_LIST_NODE_ID), row_node, || {
+        let loc = &*ctx.snapshot.settings.localization;
+        let bind = |ctx: &mut PanelContentContext<'_>, node, kind| {
+            ctx.bind_a11y(node, A11yBinding::Layer { kind, document_id: doc_id.clone(), layer_id: layer.id });
+        };
+        bind(ctx, row_node, LayerA11yKind::Row);
+        ctx.declare(Some(list_node), row_node, || {
             let title = NativeCaption::LayerRow { title: layer.label.clone() }.message(loc);
-            let aid = format!("layer-row-{}", layer.id);
-            let mut row = labeled_node(Role::ListItem, aid, title, Some(row_hit));
-            row.add_action(Action::Click); row.add_action(Action::ScrollIntoView);
-            row.add_action(Action::Focus);
+            let mut row = labeled_node(Role::ListItem, format!("layer-row-{}", layer.id), title, Some(row_hit));
+            row.add_action(Action::Click); row.add_action(Action::ScrollIntoView); row.add_action(Action::Focus);
             row
         });
         if let Some(r) = vis_hit {
-            ctx.declare(Some(row_node), NodeId(LAYER_VISIBILITY_BASE + idx as u64), || {
-                let label = loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY);
-                labeled_button(format!("layer-{}-visibility", layer.id), label.as_ref(), r)
+            let n = layer_visibility_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+            bind(ctx, n, LayerA11yKind::Visibility);
+            ctx.declare(Some(row_node), n, || {
+                let lbl = loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY);
+                labeled_button(format!("layer-{}-visibility", layer.id), lbl.as_ref(), r)
             });
         }
         if let Some(r) = sel_hit {
-            ctx.declare(Some(row_node), NodeId(LAYER_SELECTION_BASE + idx as u64), || {
+            let n = layer_selection_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+            bind(ctx, n, LayerA11yKind::Selection);
+            ctx.declare(Some(row_node), n, || {
                 let selected = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
                 let mut sel = labeled_button(format!("layer-{}-selection", layer.id), selected.as_ref(), r);
                 if layer.selected { sel.set_state_description(selected.as_ref()); }
                 sel
             });
         }
-        ctx.declare(Some(row_node), NodeId(LAYER_NAME_BASE + idx as u64), || {
+        let name_node = layer_name_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+        bind(ctx, name_node, LayerA11yKind::Name);
+        ctx.declare(Some(row_node), name_node, || {
             labeled_button(format!("layer-{}-name", layer.id), layer.label.as_str(), body_hit)
         });
     }
@@ -853,49 +848,44 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let (loc, gap) = (&*snapshot.settings.localization, m.spacing.xs);
     let btn_sz = (rect.height - m.spacing.md).clamp(FOOTER_BTN_MIN_SIZE, FOOTER_BTN_MAX_SIZE);
     let more_r = place(rect, Span::End { inset: 0.0, size: btn_sz }, Span::Center { size: btn_sz });
-    let footer = &snapshot.document.layer_tools.footer;
-    let slots: Vec<_> = footer.iter().filter(|s| s.shown(rect.width)).collect();
+    let slots: Vec<_> = snapshot.document.layer_tools.footer.iter().filter(|s| s.shown(rect.width)).collect();
     let row = slots.iter().fold(Flex::row().gap(gap).overflow(0.5), |f, _| {
         f.slot(Main::Fixed(btn_sz), Span::Center { size: btn_sz })
     });
     let row_bounds = place(rect, Span::Fill { before: 0.0, after: btn_sz + gap, min: 0.0 }, Span::FILL);
-    let (mut new_declared, mut delete_declared) = (false, false);
+    let (new_node, del_node) = (ctx.scoped_node(LAYER_NEW_NODE_ID), ctx.scoped_node(LAYER_DELETE_NODE_ID));
+    let mut declared = [false; 2];
     for (idx, r) in row.place(row_bounds) {
         let slot = slots[idx];
         let icon_name = footer_button_icon(slot.button);
         let icon_r = place(r, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md });
-        let kind = if slot.button == LayerFooterButton::AddFilter {
-            ElementKind::MenuButton
-        } else { ElementKind::Button };
-        let a11y_node = slot.item.action.as_ref().and_then(|a| match a {
+        let kind = if slot.button == LayerFooterButton::AddFilter { ElementKind::MenuButton }
+            else { ElementKind::Button };
+        let a11y_info = slot.item.action.as_ref().and_then(|a| match a {
             UiAction::Layer { action: LayerAction::New { group: false, .. } }
-            | UiAction::Invoke { command: CommandId::AddLayer } => Some(LAYER_NEW_NODE_ID),
+            | UiAction::Invoke { command: CommandId::AddLayer } => Some((0, new_node, "layer-new", MessageId::COMMAND_ADD_LAYER)),
             UiAction::Layer { action: LayerAction::DeleteSelected }
-            | UiAction::Invoke { command: CommandId::DeleteLayer } => Some(LAYER_DELETE_NODE_ID),
+            | UiAction::Invoke { command: CommandId::DeleteLayer } => {
+                Some((1, del_node, "layer-delete", MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS))
+            }
             _ => None,
         });
-        let live = slot.item.action.as_ref().filter(|_| slot.item.enabled)
-            .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, a11y_node));
-        let btn_state = live.with(Interaction::DISABLED, !slot.item.enabled);
-        paint_layer_footer_button(&mut ctx.paint, ctx.theme, r, icon_r, icon_name, btn_state);
+        let key = hash_key((6u8, std::mem::discriminant(&slot.button), idx));
+        let live = if slot.item.enabled && slot.item.action.is_some() {
+            ctx.interaction_for_action(key, a11y_info.map(|(_, n, ..)| n))
+        } else { Interaction::NONE };
+        paint_layer_footer_button(&mut ctx.paint, ctx.theme, r, icon_r, icon_name, live.with(Interaction::DISABLED, !slot.item.enabled));
         ctx.record(kind, r, Some(icon_name));
         ctx.record(ElementKind::Icon, icon_r, Some(icon_name));
         if slot.item.enabled
             && let Some(action) = &slot.item.action
-            && let Some(hit) = ctx.push_action_hit(r, action.clone())
+            && let Some(hit) = ctx.push_action_hit(r, key, action.clone())
+            && let Some((di, node, aid, msg)) = a11y_info
+            && !declared[di]
         {
-            if a11y_node == Some(LAYER_NEW_NODE_ID) && !new_declared {
-                new_declared = true;
-                ctx.declare(None, LAYER_NEW_NODE_ID, || {
-                    labeled_button("layer-new", loc.text(MessageId::COMMAND_ADD_LAYER).as_ref(), hit)
-                });
-            } else if a11y_node == Some(LAYER_DELETE_NODE_ID) && !delete_declared {
-                delete_declared = true;
-                ctx.declare(None, LAYER_DELETE_NODE_ID, || {
-                    let label = loc.text(MessageId::RESOURCES_LAYER_MENU_DELETE_SELECTED_LAYERS);
-                    labeled_button("layer-delete", label.as_ref(), hit)
-                });
-            }
+            declared[di] = true;
+            ctx.bind_a11y(node, A11yBinding::Action(action.clone()));
+            ctx.declare(None, node, || labeled_button(aid, loc.text(msg).as_ref(), hit));
         }
     }
     let more_ir = place(more_r, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md });

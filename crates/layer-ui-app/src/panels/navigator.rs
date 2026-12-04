@@ -1,6 +1,6 @@
 use accesskit::Role;
 use ctk::a11y::focusable_node;
-use ctk::{Grid, PointerPhase, Span, Update, place};
+use ctk::{Grid, PointerPhase, Span, Update, hash_key, place};
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     CommandId, ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel,
@@ -38,6 +38,7 @@ fn nav_msg(phase: ContactPhase, rect: Rect, pos: [f32; 2]) -> AppIntent {
     })
 }
 
+impl Default for NavigatorPanel { fn default() -> Self { Self::new() } }
 impl NavigatorPanel {
     pub fn new() -> Self { Self { overview_drag: None, pending_release_seq: None } }
 
@@ -109,10 +110,11 @@ impl PanelModule for NavigatorPanel {
             let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
             let isz = (br.width.min(ctrl_h) - m.spacing.xl).clamp(m.icon.xs, m.icon.md);
             let action = UiAction::Invoke { command: cmd };
-            let state = ctx.interaction_for_action(&action, None);
+            let key = hash_key((1u8, idx));
+            let state = ctx.interaction_for_action(key, None);
             let icon = command_icon(cmd);
             ctx.icon_button(ElementKind::Button, br, m.radius.control, icon, isz, state, false);
-            ctx.push_action_hit(br, action);
+            ctx.push_action_hit(br, key, action);
         }
     }
 

@@ -45,7 +45,11 @@ impl<'a, C: Copy> Button<'a, C> {
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape_override = Some(shape); self }
     pub fn align(mut self, align: TextAlign) -> Self { self.text_align = align; self }
 
-    pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+    pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(
+        self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+    ) -> Option<Rect> {
         let style = theme.button_style(self.class, ctx.tone, self.state);
         let shape = self.shape_override.unwrap_or(style.shape);
         let radius = self
@@ -63,6 +67,7 @@ impl<'a, C: Copy> Button<'a, C> {
             (Some(icon), None) => {
                 let sz = style.icon_size.min(self.rect.width).min(self.rect.height);
                 ctx.declare(self.rect).icon(icon, style.icon_color, Some(sz)).finish();
+                None
             }
             (None, Some(label)) => {
                 let tr = Rect::new(
@@ -76,6 +81,7 @@ impl<'a, C: Copy> Button<'a, C> {
                     .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
+                Some(tr)
             }
             (Some(icon), Some(label)) => {
                 let sz = style.icon_size;
@@ -98,8 +104,9 @@ impl<'a, C: Copy> Button<'a, C> {
                     .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
+                Some(tr)
             }
-            (None, None) => {}
+            (None, None) => None,
         }
     }
 

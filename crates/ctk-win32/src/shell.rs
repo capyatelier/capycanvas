@@ -8,8 +8,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use ctk::{
-    ImeCursorState, KeyModifiers, MouseButton, PointerPhase, PointerSource, PressAuthority,
-    PressGrant, TiledEdges, WindowCapabilities,
+    ImeCursorState, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
+    PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect};
 use ctk_runtime::platform::{
@@ -996,8 +996,10 @@ impl ShellState {
     }
 
     fn client_point_logical(&self, x_phys: i32, y_phys: i32) -> [f32; 2] {
-        let s = self.scale.max(0.5) as f32;
-        [x_phys as f32 / s, y_phys as f32 / s]
+        let scale = OutputScale::new(self.scale.max(0.5) as f32);
+        Point::<PhysicalPx>::new(x_phys as f32, y_phys as f32)
+            .to_logical(scale)
+            .to_array()
     }
 
     fn screen_to_client_phys(&self, pt: POINT) -> [f32; 2] {
@@ -1009,17 +1011,17 @@ impl ShellState {
     fn popup_hit(&self, pos_logical: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
         if let Some(menu) = &self.menu_popup {
             let r = menu.rect_logical;
-            if pos_logical[0] >= r[0]
-                && pos_logical[0] <= r[0] + r[2]
-                && pos_logical[1] >= r[1]
-                && pos_logical[1] <= r[1] + r[3]
-            {
+            let rect = Rect::new(r[0], r[1], r[2], r[3]);
+            if rect.contains(pos_logical) {
+                let local = Point::<WindowLogical>::from_array(pos_logical)
+                    .to_popup_local(rect)
+                    .to_array();
                 return Some((
                     PopupSurface {
                         slot: PopupSlot::Menu,
                         generation: menu.generation,
                     },
-                    [pos_logical[0] - r[0], pos_logical[1] - r[1]],
+                    local,
                 ));
             }
         }

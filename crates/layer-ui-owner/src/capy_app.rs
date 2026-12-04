@@ -832,18 +832,18 @@ impl CtkApp for CapyCtkApp {
                 modifiers,
                 press_grant,
                 scene_seq,
-                input_ns,
+                input_ns: _,
                 now_ns,
             } => {
                 let ev = match source {
                     ctk::PointerSource::Mouse { button } => {
-                        PointerEvent::mouse(button, phase, pos, viewport, input_ns)
+                        PointerEvent::mouse(button, phase, pos, viewport, now_ns)
                     }
                     ctk::PointerSource::Touch { id } => {
-                        PointerEvent::touch(id, phase, pos, viewport, input_ns)
+                        PointerEvent::touch(id, phase, pos, viewport, now_ns)
                     }
                     ctk::PointerSource::Pen { tool_id } => {
-                        PointerEvent::pen(tool_id, phase, pos, viewport, input_ns)
+                        PointerEvent::pen(tool_id, phase, pos, viewport, now_ns)
                     }
                 }
                 .with_modifiers(modifiers)
@@ -856,7 +856,7 @@ impl CtkApp for CapyCtkApp {
                 pos,
                 modifiers,
                 scene_seq,
-                input_ns,
+                input_ns: _,
                 now_ns,
             } => {
                 let out = self.host.secondary_click_for_scene(
@@ -864,7 +864,7 @@ impl CtkApp for CapyCtkApp {
                         source,
                         pos,
                         modifiers,
-                        now_ns: input_ns,
+                        now_ns,
                     },
                     scene_seq,
                 );
@@ -881,21 +881,21 @@ impl CtkApp for CapyCtkApp {
                 viewport,
                 press_grant,
                 scene_seq,
-                input_ns,
+                input_ns: _,
                 now_ns,
             } => {
-                let ev = PointerEvent::touch(id, phase, pos, viewport, input_ns)
+                let ev = PointerEvent::touch(id, phase, pos, viewport, now_ns)
                     .with_press_grant(press_grant);
                 let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, modifiers: _, input_ns, now_ns } => {
-                let out = self.host.scroll_event(pos, delta, input_ns);
+            AppInput::Scroll { pos, delta, modifiers: _, input_ns: _, now_ns } => {
+                let out = self.host.scroll_event(pos, delta, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key, input_ns, now_ns } => {
                 let taken = self.host.control_takes_key(&key);
-                let out = self.host.key_event(&key, input_ns);
+                let out = self.host.key_event(&key, now_ns);
                 let consumed = out.consumed;
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if !consumed && !taken {
@@ -903,8 +903,8 @@ impl CtkApp for CapyCtkApp {
                 }
                 outcome
             }
-            AppInput::Ime { ime, input_ns, now_ns } => {
-                let out = self.host.ime_event(&ime, input_ns);
+            AppInput::Ime { ime, input_ns: _, now_ns } => {
+                let out = self.host.ime_event(&ime, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PopupMotion { slot, pos, .. } => {
@@ -1349,7 +1349,7 @@ mod tests {
             regions: regions::ALL,
             ..Default::default()
         };
-        let mut snap = UiSnapshot::from_state(session.state(), all_change.clone(), 0)
+        let mut snap = UiSnapshot::from_state(session.state(), all_change, 0)
             .publish_session(&mut session, all_change, seq);
         if let Ok(c) = session.dispatch(measure_header_action(&snap, 1.0)) {
             seq += 1;
@@ -1746,7 +1746,7 @@ mod tests {
             regions: regions::ALL,
             ..Default::default()
         };
-        let mut snap = UiSnapshot::from_state(session.state(), all_change.clone(), 0)
+        let mut snap = UiSnapshot::from_state(session.state(), all_change, 0)
             .publish_session(&mut session, all_change, seq);
         if let Ok(c) = session.dispatch(measure_header_action(&snap, 1.0)) {
             seq += 1;

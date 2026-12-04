@@ -1,24 +1,13 @@
-use std::hash::Hash;
-use std::sync::Arc;
-
+use std::{hash::Hash, sync::Arc};
 pub use ctk::rect_bits;
 use ctk::{DepGenerations, DepMask, LocalHit};
 use layer_ui::{CommandState, UiSnapshot};
+use crate::{hit::ComponentKey, panels::PanelDeps};
 
-use crate::hit::ComponentKey;
-use crate::panels::PanelDeps;
-
-const DEP_HEADER: u8 = 32;
-const DEP_LAYOUT: u8 = 33;
-const DEP_CUSTOMIZATION: u8 = 34;
-const DEP_BUBBLES: u8 = 35;
-const DEP_THEME: u8 = 36;
-const DEP_GLASS: u8 = 37;
-const DEP_HOST: u8 = 38;
-const DEP_COMMAND_SEARCH: u8 = 39;
-const DEP_CANVAS_BAR: u8 = 40;
-const DEP_WORKSPACE_UPDATE: u8 = 41;
-const DEP_BUBBLE_PLACEMENTS: u8 = 42;
+const DEP_HEADER: u8 = 32; const DEP_LAYOUT: u8 = 33; const DEP_CUSTOMIZATION: u8 = 34;
+const DEP_BUBBLES: u8 = 35; const DEP_THEME: u8 = 36; const DEP_GLASS: u8 = 37;
+const DEP_HOST: u8 = 38; const DEP_COMMAND_SEARCH: u8 = 39; const DEP_CANVAS_BAR: u8 = 40;
+const DEP_WORKSPACE_UPDATE: u8 = 41; const DEP_BUBBLE_PLACEMENTS: u8 = 42;
 const DEP_LOCALIZATION: u8 = 43;
 const POLICY_HEADROOM_EPSILON: f32 = 1e-4;
 
@@ -33,15 +22,12 @@ pub const CHROME_DEP_COMMAND_SEARCH: DepMask = DepMask::bit(DEP_COMMAND_SEARCH);
 pub const CHROME_DEP_CANVAS_BAR: DepMask = DepMask::bit(DEP_CANVAS_BAR);
 pub const CHROME_DEP_WORKSPACE_UPDATE: DepMask = DepMask::bit(DEP_WORKSPACE_UPDATE);
 pub const CHROME_DEP_LOCALIZATION: DepMask = DepMask::bit(DEP_LOCALIZATION);
-
 const PANEL_DEPS_MASK: DepMask = DepMask::from_bits((1u64 << PanelDeps::COUNT) - 1);
 
 pub const fn panel_deps_mask(mask: PanelDeps) -> DepMask { DepMask::from_bits(mask.bits() as u64) }
 
 #[derive(Clone, Debug, Default)]
-pub struct StateGenerations {
-    gens: DepGenerations,
-}
+pub struct StateGenerations { gens: DepGenerations }
 
 impl StateGenerations {
     pub fn new() -> Self { Self { gens: DepGenerations::new() } }
@@ -55,65 +41,42 @@ impl StateGenerations {
 
     pub fn update_from_snapshot(&mut self, prev: Option<&UiSnapshot>, next: &UiSnapshot) -> bool {
         let Some(prev) = prev else { self.gens.bump_all(); return true; };
-        let mut any = prev.acked_action_seq != next.acked_action_seq;
-        let mut deps = PanelDeps::NONE;
+        let (mut any, mut deps) = (prev.acked_action_seq != next.acked_action_seq, PanelDeps::NONE);
         let mut add = |cond: bool, d: PanelDeps| if cond { deps = deps.union(d); };
 
         if !Arc::ptr_eq(&prev.settings, &next.settings) {
             any = true;
-            if prev.settings.theme != next.settings.theme
-                || prev.settings.palette != next.settings.palette
+            if prev.settings.theme != next.settings.theme || prev.settings.palette != next.settings.palette
                 || prev.settings.platform != next.settings.platform
-            {
-                self.bump_theme_and_header();
-            }
+            { self.bump_theme_and_header(); }
             if !Arc::ptr_eq(&prev.settings.localization, &next.settings.localization) {
-                let loc_mask =
-                    PANEL_DEPS_MASK | CHROME_DEP_HEADER | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION;
-                self.gens.bump(loc_mask);
+                self.gens.bump(PANEL_DEPS_MASK | CHROME_DEP_HEADER | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION);
             }
-            add(
-                prev.settings.soft_proof != next.settings.soft_proof
-                    || prev.settings.preview_sdr != next.settings.preview_sdr
-                    || prev.settings.gamut_warning != next.settings.gamut_warning,
-                PanelDeps::PROOF,
-            );
+            add(prev.settings.soft_proof != next.settings.soft_proof
+                || prev.settings.preview_sdr != next.settings.preview_sdr
+                || prev.settings.gamut_warning != next.settings.gamut_warning, PanelDeps::PROOF);
             add(prev.settings.hdr_display_available != next.settings.hdr_display_available, PanelDeps::HDR);
         }
-        if !Arc::ptr_eq(&prev.layout, &next.layout)
-            || !Arc::ptr_eq(&prev.layout_input, &next.layout_input)
-        {
+        if !Arc::ptr_eq(&prev.layout, &next.layout) || !Arc::ptr_eq(&prev.layout_input, &next.layout_input) {
             any = true;
             self.gens.bump(CHROME_DEP_LAYOUT | CHROME_DEP_HEADER);
         }
         if self.gens.advance_arc_if(DEP_CUSTOMIZATION, &prev.customization, &next.customization) {
             any = true;
-            if prev.customization.header_editing != next.customization.header_editing {
-                self.gens.bump_bit(DEP_HEADER);
-            }
+            if prev.customization.header_editing != next.customization.header_editing { self.gens.bump_bit(DEP_HEADER); }
         }
-        any |= self.gens.advance_arc_if(
-            DEP_WORKSPACE_UPDATE, &prev.workspace_update, &next.workspace_update,
-        );
+        any |= self.gens.advance_arc_if(DEP_WORKSPACE_UPDATE, &prev.workspace_update, &next.workspace_update);
         any |= self.gens.advance_arc_if(DEP_HOST, &prev.host, &next.host);
         any |= self.gens.advance_arc_if(DEP_COMMAND_SEARCH, &prev.command_search, &next.command_search);
         any |= self.gens.advance_arc_if(DEP_CANVAS_BAR, &prev.canvas_bar, &next.canvas_bar);
         any |= self.gens.advance_arc_if(DEP_BUBBLES, &prev.bubbles, &next.bubbles);
-        any |= self.gens.advance_arc_if(
-            DEP_BUBBLE_PLACEMENTS, &prev.bubble_placements, &next.bubble_placements,
-        );
+        any |= self.gens.advance_arc_if(DEP_BUBBLE_PLACEMENTS, &prev.bubble_placements, &next.bubble_placements);
 
         if !Arc::ptr_eq(&prev.document, &next.document) {
             any = true;
-            add(
-                !Arc::ptr_eq(&prev.document.layers, &next.document.layers)
-                    || prev.document.layer_tools != next.document.layer_tools,
-                PanelDeps::DOCUMENT_LAYERS,
-            );
-            add(
-                prev.document.layer_properties != next.document.layer_properties,
-                PanelDeps::DOCUMENT_PROPERTIES,
-            );
+            add(!Arc::ptr_eq(&prev.document.layers, &next.document.layers)
+                || prev.document.layer_tools != next.document.layer_tools, PanelDeps::DOCUMENT_LAYERS);
+            add(prev.document.layer_properties != next.document.layer_properties, PanelDeps::DOCUMENT_PROPERTIES);
             if prev.document.tabs != next.document.tabs {
                 add(true, PanelDeps::DOCUMENT_TABS);
                 self.gens.bump_bit(DEP_HEADER);
@@ -121,69 +84,42 @@ impl StateGenerations {
             let f_diff = prev.filter_catalog_revision != next.filter_catalog_revision
                 || prev.document.filter_catalog_revision != next.document.filter_catalog_revision
                 || prev.document.filter_picker != next.document.filter_picker;
-            add(
-                f_diff || prev.document.adjustments.iter().map(|a| a.label.as_ref())
-                    .ne(next.document.adjustments.iter().map(|a| a.label.as_ref())),
-                PanelDeps::DOCUMENT_ADJUSTMENTS,
-            );
-            add(
-                f_diff || prev.document.filter_categories.iter().map(|c| c.label.as_ref())
-                    .ne(next.document.filter_categories.iter().map(|c| c.label.as_ref())),
-                PanelDeps::DOCUMENT_FILTERS,
-            );
+            add(f_diff || prev.document.adjustments.iter().map(|a| a.label.as_ref())
+                .ne(next.document.adjustments.iter().map(|a| a.label.as_ref())), PanelDeps::DOCUMENT_ADJUSTMENTS);
+            add(f_diff || prev.document.filter_categories.iter().map(|c| c.label.as_ref())
+                .ne(next.document.filter_categories.iter().map(|c| c.label.as_ref())), PanelDeps::DOCUMENT_FILTERS);
         }
         if !Arc::ptr_eq(&prev.brush, &next.brush) {
             any = true;
             add(prev.brush.brush != next.brush.brush, PanelDeps::BRUSH_STATE);
             add(prev.brush.colors != next.brush.colors, PanelDeps::BRUSH_COLORS);
             let (pl, nl) = (&prev.brush.color_library, &next.brush.color_library);
-            add(
-                pl.active != nl.active || pl.selected != nl.selected || pl.history != nl.history
-                    || pl.palettes.len() != nl.palettes.len()
-                    || pl.palettes.iter().zip(nl.palettes.iter()).any(|(a, b)| {
-                        a.id != b.id || a.name != b.name || a.swatches.len() != b.swatches.len()
-                    }),
-                PanelDeps::BRUSH_LIBRARY,
-            );
+            add(pl.active != nl.active || pl.selected != nl.selected || pl.history != nl.history
+                || pl.palettes.len() != nl.palettes.len() || pl.palettes.iter().zip(nl.palettes.iter())
+                    .any(|(a, b)| a.id != b.id || a.name != b.name || a.swatches.len() != b.swatches.len()),
+                PanelDeps::BRUSH_LIBRARY);
             add(prev.brush.tool_settings != next.brush.tool_settings, PanelDeps::BRUSH_TOOL_SETTINGS);
-            add(
-                prev.brush.tool_set != next.brush.tool_set
-                    || prev.brush.tool_panels != next.brush.tool_panels,
-                PanelDeps::BRUSH_TOOL_SET,
-            );
-            add(
-                prev.brush.tool_options != next.brush.tool_options
-                    || prev.brush.toolbar_context_generation != next.brush.toolbar_context_generation,
-                PanelDeps::BRUSH_TOOL_OPTIONS,
-            );
+            add(prev.brush.tool_set != next.brush.tool_set || prev.brush.tool_panels != next.brush.tool_panels,
+                PanelDeps::BRUSH_TOOL_SET);
+            add(prev.brush.tool_options != next.brush.tool_options
+                || prev.brush.toolbar_context_generation != next.brush.toolbar_context_generation,
+                PanelDeps::BRUSH_TOOL_OPTIONS);
         }
         if !Arc::ptr_eq(&prev.commands, &next.commands) {
             any = true;
             add(commands_selection_changed(&prev.commands, &next.commands), PanelDeps::COMMANDS);
         }
         if !Arc::ptr_eq(&prev.camera, &next.camera) { any = true; add(true, PanelDeps::CAMERA); }
-        if !Arc::ptr_eq(&prev.histograms, &next.histograms) {
-            any = true;
-            add(true, PanelDeps::HISTOGRAMS);
-        }
+        if !Arc::ptr_eq(&prev.histograms, &next.histograms) { any = true; add(true, PanelDeps::HISTOGRAMS); }
         if !Arc::ptr_eq(&prev.stats, &next.stats) { any = true; add(true, PanelDeps::STATS); }
 
         let headroom_diff = (prev.display_headroom - next.display_headroom).abs() > POLICY_HEADROOM_EPSILON;
-        if prev.sdr_rendition != next.sdr_rendition
-            || prev.preview_sdr != next.preview_sdr
-            || prev.soft_proof != next.soft_proof
-            || prev.gamut_warning != next.gamut_warning
-            || headroom_diff
-        {
-            any = true;
-            add(true, PanelDeps::PROOF);
-        }
+        if prev.sdr_rendition != next.sdr_rendition || prev.preview_sdr != next.preview_sdr
+            || prev.soft_proof != next.soft_proof || prev.gamut_warning != next.gamut_warning || headroom_diff
+        { any = true; add(true, PanelDeps::PROOF); }
         if prev.is_float_document != next.is_float_document
             || prev.hdr_display_available != next.hdr_display_available || headroom_diff
-        {
-            any = true;
-            add(true, PanelDeps::HDR);
-        }
+        { any = true; add(true, PanelDeps::HDR); }
         if deps != PanelDeps::NONE { self.bump_deps(deps); }
         any
     }
@@ -193,7 +129,6 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
     prev.len() != next.len()
         || prev.iter().zip(next.iter()).any(|(a, b)| a.id != b.id || a.selected != b.selected)
 }
-
 pub type RetainedSubtree = ctk::RetainedSubtree<LocalHit, ComponentKey>;
 pub type SubtreeBuilder = ctk::SubtreeBuilder<LocalHit, ComponentKey>;
 pub type CapyPaintCtx<'a> = ctk::PaintCtx<'a, LocalHit, ComponentKey>;

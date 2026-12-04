@@ -1,4 +1,4 @@
-use ctk::{Grid, Interaction, ScrollView, SliderGroup, Span, Update, place};
+use ctk::{Grid, Interaction, ScrollAreaKey, ScrollView, SliderGroup, Span, Update, hash_key, place};
 use ctk_scene::Rect;
 use layer_ui::{
     MessageId, NumericControl, Panel, PanelScrollMeasurement, TileStyle, UiAction,
@@ -9,7 +9,7 @@ use layer_ui_kit::metrics::sizes::*;
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, scroll_keys};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
@@ -23,10 +23,10 @@ pub struct SizesPanel {
 }
 
 impl SizesPanel {
-    pub fn new() -> Self {
+    pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting("size"))),
-            scroll: ScrollView::new(scroll_keys::SIZES),
+            scroll: ScrollView::new(scroll_key),
         }
     }
 }
@@ -62,7 +62,7 @@ impl PanelModule for SizesPanel {
         let size_label = ctx.snapshot.settings.localization.text(MessageId::TOOL_CONTROL_GROUP_SIZE);
         let content_h = grid_y_off + grid.height(presets.len());
 
-        ctx.with_scroll(scroll_keys::SIZES, viewport, content_h, |ctx, scope| {
+        ctx.with_scroll(viewport, content_h, |ctx, scope| {
             let slider_r = Rect::new(viewport.x, viewport.y, viewport.width, SLIDER_HEIGHT);
             ctx.numeric_slider(
                 SliderId::ToolSetting("size"), size_label.as_ref(),
@@ -76,7 +76,8 @@ impl PanelModule for SizesPanel {
                 }
                 let selected = (current - preset.value).abs() < POLICY_PRESET_MATCH_EPSILON;
                 let action = UiAction::SetBrushSize { value: preset.value };
-                let state = ctx.interaction_for_action(&action, None)
+                let key = hash_key((1u8, idx));
+                let state = ctx.interaction_for_action(key, None)
                     .with(Interaction::SELECTED, selected);
                 let label = preset.label.as_str();
                 let (dot_r, label_r) = paint_size_preset_tile(
@@ -85,7 +86,7 @@ impl PanelModule for SizesPanel {
                 ctx.record(ElementKind::Button, r, None);
                 ctx.record(ElementKind::CustomDrawing, dot_r, None);
                 ctx.record(ElementKind::TextRun, label_r, Some(label));
-                ctx.push_action_hit(r, action);
+                ctx.push_action_hit(r, key, action);
             }
         });
     }

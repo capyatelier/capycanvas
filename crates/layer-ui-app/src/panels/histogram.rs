@@ -1,4 +1,4 @@
-use ctk::{Checkbox, Grid, Interaction, Span, Update, place};
+use ctk::{Checkbox, Grid, Interaction, Span, Update, hash_key, place};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{HistogramAction, MessageId, Panel, PanelScrollMeasurement, UiAction};
 use layer_ui_kit::CapyCheckbox;
@@ -52,12 +52,16 @@ impl PanelModule for HistogramPanel {
         let src_label = view.sources.get(view.source as usize).map_or(&*fb_src, |s| s.as_ref());
         let ch_label = view.channels.get(view.channel as usize).map_or(&*fb_ch, |s| s.as_ref());
         let src_ui = hist(HistogramAction::Source { index: next_idx(view.source, view.sources.len()) });
-        ctx.menu_button(halves.cell(inner_w, 0).translate(content.x, y), None, src_label, Some(src_ui));
+        ctx.menu_button(
+            halves.cell(inner_w, 0).translate(content.x, y), None, src_label,
+            Some((hash_key(1u8), src_ui)),
+        );
         let next_ch = next_idx(view.channel, view.channels.len());
         let ch_action = if waveform { HistogramAction::WaveformChannel { index: next_ch } }
             else { HistogramAction::Channel { index: next_ch } };
         ctx.menu_button(
-            halves.cell(inner_w, 1).translate(content.x, y), None, ch_label, Some(hist(ch_action)),
+            halves.cell(inner_w, 1).translate(content.x, y), None, ch_label,
+            Some((hash_key(2u8), hist(ch_action))),
         );
         y += m.control_height + m.spacing.sm;
 
@@ -83,7 +87,8 @@ impl PanelModule for HistogramPanel {
         let log_ui = hist(if waveform {
             HistogramAction::WaveformLogarithmic { enabled: !view.logarithmic }
         } else { HistogramAction::Logarithmic { enabled: !view.logarithmic } });
-        let state = ctx.interaction_for_action(&log_ui, None);
+        let log_key = hash_key(3u8);
+        let state = ctx.interaction_for_action(log_key, None);
         let box_r = Checkbox {
             class: CapyCheckbox::Compact, rect: log_r, checked: view.logarithmic,
             label: Some(log_label), state,
@@ -94,7 +99,7 @@ impl PanelModule for HistogramPanel {
         );
         ctx.record(ElementKind::Toggle, log_r, None);
         ctx.record(ElementKind::TextRun, log_tr, Some(log_label));
-        ctx.push_action_hit(log_r, log_ui);
+        ctx.push_action_hit(log_r, log_key, log_ui);
         y += LOG_ROW_STEP;
 
         let status_r = Rect::new(
@@ -116,9 +121,10 @@ impl PanelModule for HistogramPanel {
             let x = body.max_x() - pad - TOGGLE_WIDTH * (2 - idx) as f32 - gap;
             let br = Rect::new(x, y, TOGGLE_WIDTH, m.control_height);
             let ui_action = hist(action);
-            let state = ctx.interaction_for_action(&ui_action, None).with(Interaction::SELECTED, active);
+            let key = hash_key((4u8, idx));
+            let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, active);
             ctx.icon_button(ElementKind::Toggle, br, m.radius.control, icon, m.icon.sm, state, false);
-            ctx.push_action_hit(br, ui_action);
+            ctx.push_action_hit(br, key, ui_action);
         }
     }
 

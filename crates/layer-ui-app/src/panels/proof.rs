@@ -14,7 +14,7 @@ use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelHostEvent, PanelMeasureContext,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext,
     PanelModule, PanelPart, cancel_slider_group, handle_action_button_pointer,
     handle_slider_group_pointer,
 };
@@ -56,14 +56,14 @@ pub struct ProofPanel {
     pub(crate) sliders: AppSliderGroup,
     dial_drag: Option<ProofDialDrag>,
     optimistic_sdr: Option<(SdrRendition, Option<u64>)>,
-    texture_ready: bool,
     revision: u64,
 }
 
+impl Default for ProofPanel { fn default() -> Self { Self::new() } }
 impl ProofPanel {
     pub fn new() -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
-        Self { sliders, dial_drag: None, optimistic_sdr: None, texture_ready: false, revision: 0 }
+        Self { sliders, dial_drag: None, optimistic_sdr: None, revision: 0 }
     }
 
     pub(crate) fn extra_revision(&self) -> u64 { self.revision }
@@ -122,7 +122,7 @@ impl PanelModule for ProofPanel {
         let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
         let recipe = effective_proof_recipe(ctx);
         let spec = ProofDialSpec {
-            dial_rect, texture_id: PROOF_DIAL_TEXTURE_ID, texture_ready: self.texture_ready,
+            dial_rect, texture_id: PROOF_DIAL_TEXTURE_ID, texture_ready: ctx.shared.proof_texture_ready,
             pad_fractions: sdr_tone_pad().fractions(sdr_pad_values(recipe)).map(|v| v as f32),
             arc_fractions: [
                 ((recipe.exposure + 2.0) * POLICY_EXPOSURE_NORM_SCALE).clamp(0.0, 1.0),
@@ -204,10 +204,6 @@ impl PanelModule for ProofPanel {
                     self.optimistic_sdr = None;
                     self.bump();
                 }
-                Update::ignored()
-            }
-            PanelEvent::Host(PanelHostEvent::SetProofTextureReady(ready)) => {
-                if self.texture_ready != ready { self.texture_ready = ready; self.bump(); }
                 Update::ignored()
             }
             _ => Update::ignored(),

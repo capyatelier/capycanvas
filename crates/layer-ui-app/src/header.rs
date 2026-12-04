@@ -3,7 +3,7 @@ use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, R
 use ctk::a11y::{TreeBuilder, ak_rect, container_node, index_in_range, labeled_button, toggle_button};
 use ctk::{
     DocumentTabBar, FocusEntry, FocusScopeId, Interaction, LocalHit, MenuBar, MountId,
-    MountRegistry, PartTable, PillStrip, PointerEvent, PointerPhase, TypeStyle, Update,
+    PartTable, PillStrip, PointerEvent, PointerPhase, TypeStyle, Update,
     WindowControlA11yIds, WindowControls, click_button_pointer, fit_strip, hash_key,
     strip_natural_width, with_shared_measurer,
 };
@@ -45,19 +45,13 @@ const MENU_IDS: [&str; 9] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderPart {
-    DragRegion,
-    WindowControl(WindowControlButton),
-    ZenButton,
-    MenuButton(ApplicationMenu),
-    Item { id: u32, item: HeaderItem },
-    DrawingTab { id: String },
-    WorkspaceSwitch { id: String },
+    DragRegion, WindowControl(WindowControlButton), ZenButton, MenuButton(ApplicationMenu),
+    Item { id: u32, item: HeaderItem }, DrawingTab { id: String }, WorkspaceSwitch { id: String },
 }
 impl HeaderPart {
     pub fn part_key(&self) -> u64 {
         match self {
-            Self::DragRegion => hash_key(1u8),
-            Self::WindowControl(b) => hash_key((2u8, *b)),
+            Self::DragRegion => hash_key(1u8), Self::WindowControl(b) => hash_key((2u8, *b)),
             Self::ZenButton => hash_key(3u8),
             Self::MenuButton(m) => hash_key((4u8, std::mem::discriminant(m))),
             Self::Item { id, .. } => hash_key((5u8, *id)),
@@ -70,9 +64,7 @@ impl HeaderPart {
 fn reg(parts: &mut PartTable<HeaderPart>, mount: MountId, part: HeaderPart) -> LocalHit {
     parts.register_hit(mount, part.part_key(), part)
 }
-pub(crate) fn menu_node_id(menu: ApplicationMenu) -> NodeId {
-    NodeId(HEADER_MENU_BASE + menu_idx(menu) as u64)
-}
+pub(crate) fn menu_node_id(menu: ApplicationMenu) -> NodeId { NodeId(HEADER_MENU_BASE + menu_idx(menu) as u64) }
 fn menu_idx(menu: ApplicationMenu) -> usize {
     ApplicationMenu::ALL.iter().position(|m| *m == menu).unwrap_or(8)
 }
@@ -91,13 +83,10 @@ fn push_menu_a11y(
     });
     push_a11y(out, ch, node, || {
         let mut b = labeled_button(MENU_IDS[idx], menu.localized_label(loc).as_ref(), rect);
-        b.set_has_popup(HasPopup::Menu);
-        b
+        b.set_has_popup(HasPopup::Menu); b
     });
 }
-
-pub(crate) fn window_control_probes() -> [LocalHit; 3] {
-    let mount = MountRegistry::initial_id(&ComponentKey::Header);
+pub(crate) fn window_control_probes(mount: MountId) -> [LocalHit; 3] {
     WindowControlButton::ALL.map(|b| LocalHit::probe(mount, HeaderPart::WindowControl(b).part_key()))
 }
 pub fn window_control_labels(loc: &Localizer) -> WindowControlLabels<Arc<str>> {
@@ -108,20 +97,16 @@ pub fn window_control_labels(loc: &Localizer) -> WindowControlLabels<Arc<str>> {
     }
 }
 pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
-    use HeaderSize as S;
     let icon_size = match size {
-        S::Small => WINDOW_CONTROL_ICON_SMALL, S::Medium => WINDOW_CONTROL_ICON_MEDIUM,
-        S::Large => WINDOW_CONTROL_ICON_LARGE,
+        HeaderSize::Small => WINDOW_CONTROL_ICON_SMALL,
+        HeaderSize::Medium => WINDOW_CONTROL_ICON_MEDIUM,
+        HeaderSize::Large => WINDOW_CONTROL_ICON_LARGE,
     };
-    WindowControlMetrics {
-        tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING,
-    }
+    WindowControlMetrics { tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING }
 }
 pub fn window_control_buttons(
     size: HeaderSize, viewport_width: f32, chrome: WindowChromeState,
-) -> Vec<(WindowControlButton, Rect)> {
-    window_control_metrics(size).buttons(viewport_width, chrome)
-}
+) -> Vec<(WindowControlButton, Rect)> { window_control_metrics(size).buttons(viewport_width, chrome) }
 #[allow(clippy::too_many_arguments)]
 fn paint_window_controls(
     out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, mount: MountId, f: &BuildFrameCtx<'_>,
@@ -156,9 +141,8 @@ impl HeaderComponent {
     }
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         let (f, s) = (ctx.frame(), ctx.state());
-        let (mount, mut parts, mut ch) =
-            (s.parts.mount_for(ComponentKey::Header), s.parts.header.borrow_mut(), Vec::new());
-        parts.clear();
+        let Some(mount) = out.mount_id(&ComponentKey::Header) else { return };
+        let (mut parts, mut ch) = (s.parts.take_header(mount), Vec::new());
         let bounds = if let (Some(snap), Some(geom)) = (f.snapshot, f.header_geometry) {
             paint_header_into(ctx, snap, geom, &mut parts, mount, out, &mut ch)
         } else {
@@ -175,6 +159,7 @@ impl HeaderComponent {
             let wc = paint_window_controls(out, &mut parts, mount, f, sz, true, loc.as_deref(), &mut ch);
             union_non_empty(fb, wc)
         };
+        s.parts.put_header(mount, parts);
         out.set_base_rect(bounds, false);
         if out.declares_a11y() && !ch.is_empty() {
             let h = f.header_geometry.map_or(A11Y_FALLBACK_HEIGHT, |g| g.size.height());
@@ -190,7 +175,7 @@ impl HeaderComponent {
         event: &PointerEvent, interaction: Interaction,
     ) -> Update<AppIntent> {
         use HeaderPart as P;
-        let part = hit.and_then(|h| ctx.state().parts.resolve_header(h));
+        let part = hit.and_then(|h| ctx.state().parts.header(h));
         let (down, hovered) = (event.phase == PointerPhase::Down, interaction.contains(Interaction::HOVER));
         if let Some(intent) = match part.as_ref() {
             Some(P::DrawingTab { id }) => Some(AppIntent::SelectDrawingTab(id.clone())),
@@ -203,11 +188,9 @@ impl HeaderComponent {
         if down {
             match part.as_ref() {
                 Some(P::MenuButton(menu)) => {
-                    let mount = ctx.state().parts.mount_for(ComponentKey::Header);
                     let node = Some(NodeId(HEADER_MENU_BASE + menu_idx(*menu) as u64));
-                    return Update::intent(AppIntent::OpenAppMenu {
-                        menu: *menu, anchor: hit_rect, opener: Some((mount, node)),
-                    });
+                    let opener = hit.map(|h| (h.mount, node));
+                    return Update::intent(AppIntent::OpenAppMenu { menu: *menu, anchor: hit_rect, opener });
                 }
                 Some(P::Item { id, item }) => return Update::intent(AppIntent::Ui(match item {
                     HeaderItem::Capy => UiAction::Invoke { command: CommandId::ZenMode },
@@ -503,9 +486,8 @@ pub(crate) fn accessibility_action(
         if let Some(menu) = menu
             && let Some(anchor) = s.find_header_rect(|p| matches!(p, P::MenuButton(m) if *m == menu))
         {
-            return Some(Update::intent(AppIntent::OpenAppMenu {
-                menu, anchor, opener: Some((s.parts.mount_for(ComponentKey::Header), Some(node))),
-            }));
+            let opener = s.parts.header_mount().map(|m| (m, Some(node)));
+            return Some(Update::intent(AppIntent::OpenAppMenu { menu, anchor, opener }));
         }
         return Some(Update::ignored());
     }
