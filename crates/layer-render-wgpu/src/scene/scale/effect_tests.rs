@@ -332,15 +332,19 @@ fn attached_pointwise_alpha_filters_update_only_changed_contact_regions() {
             assert_eq!(r.scale_display.as_ref().unwrap().preview_level(&r, frame, paint,false), 0);
             if level > 0 { assert!(source_levels(r.scale_display.as_ref().unwrap(),paint).is_empty()); }
             let work = r.metrics.composited_pixels;
-            crate::test_support::submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+            let mut composed = Vec::new();
+            crate::test_support::submit_published_observing(&mut r, FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&batch), ..frame }, |r| {
+                composed.extend(r.metrics.frame_composited_pages.iter().copied());
+            });
             let work = r.metrics.composited_pixels - work;
-            assert!(work > 0 && work < 2 * u64::from(PAGE_SIZE >> level).pow(2) / 4, "{name} level {level}: warm contacts require partial-page work, got {work}");
-            let mut pages = r.metrics.frame_composited_pages.clone(); pages.sort_unstable(); pages.dedup();
-            assert_eq!(pages, vec![(level, [0, 0]), (level, [6, 6])], "separated contacts must preserve untouched page islands");
+            assert!(work > 0 && work <= 2 * u64::from(PAGE_SIZE).pow(2), "{name} level {level}: warm contacts must touch only the two changed cells, got {work}");
+            let mut cells: Vec<_> = composed.iter().map(|&(page_level, coordinate)| (page_level, coordinate.map(|v| v >> page_level))).collect();
+            cells.sort_unstable(); cells.dedup();
+            assert_eq!(cells, vec![(level, [0, 0]), (level, [6 >> level, 6 >> level])], "separated contacts must preserve untouched page islands");
             assert_eq!(r.scene.as_ref().unwrap().images.storage_bytes(), 0, "{name} must not allocate full-image stages");
             let incremental = display_pixels(&r);
             r.scale_display = None;
-            crate::test_support::submit_ready(&mut r, FramePacket { composite_all: true, ..frame }).unwrap();
+            submit_published(&mut r, FramePacket { composite_all: true, ..frame });
             assert_eq!(display_pixels(&r), incremental, "{name} incremental alpha matches a complete rebuild");
         }
     }

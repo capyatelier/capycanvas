@@ -5579,7 +5579,7 @@ impl WgpuRasterizer {
         result?;
         if let Some(transforms)=&mut self.transforms {transforms.finish_frame();}
         let mut refined = false;
-        if navigator_revision == self.navigator.revision && dirty.is_empty() && !animated && original_batches.is_empty() && packet.dabs.is_empty()
+        if publications[0].is_empty() && navigator_revision == self.navigator.revision && dirty.is_empty() && !animated && original_batches.is_empty() && packet.dabs.is_empty()
             && self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             && self.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(self))
             && self.artwork_frame.as_ref().is_some_and(|old|
