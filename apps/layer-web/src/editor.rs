@@ -227,7 +227,9 @@ impl WebApp {
         let scale = self.viewport_scale;
         use layer_render_wgpu::BackdropRegion;
         self.glass = boxes
-            .chunks_exact(9)
+            .as_chunks::<9>()
+            .0
+            .iter()
             .map(|b| BackdropRegion::rounded(
                 [b[0], b[1], b[2], b[3]].map(|v| v * scale),
                 [b[4], b[5], b[6], b[7]].map(|v| v * scale),
@@ -239,7 +241,7 @@ impl WebApp {
                 shape: BackdropRegion::SQUIRCLE,
             }))
             .collect();
-        self.glass.extend(vectors.chunks_exact(7).filter(|t|t.iter().all(|v|v.is_finite()) && (0. ..=7.).contains(&t[6])).map(|t|
+        self.glass.extend(vectors.as_chunks::<7>().0.iter().filter(|t|t.iter().all(|v|v.is_finite()) && (0. ..=7.).contains(&t[6])).map(|t|
             BackdropRegion::triangle(std::array::from_fn(|i|t[i]*scale),t[6] as u32)));
         if !bubbles.is_null() && !bubbles.is_undefined() {
             #[derive(Deserialize)]

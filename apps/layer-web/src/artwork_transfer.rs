@@ -11,7 +11,12 @@ pub struct WebTransferLease {admission:CopyAdmission}
 impl WebTransferLease {pub fn release(&self) {self.admission.borrow_mut().take();}}
 pub(super) struct PackedArtwork {value:JsValue,admission:Option<CopyAdmission>,offer:Option<String>}
 impl std::ops::Deref for PackedArtwork {type Target=JsValue;fn deref(&self)->&JsValue {&self.value}}
-impl Drop for PackedArtwork {fn drop(&mut self) {if let Some(admission)=&self.admission {admission.borrow_mut().take();}if let Some(ticket)=&self.offer {crate::store_transport::cancel_sources(ticket);}}}
+impl Drop for PackedArtwork {
+    fn drop(&mut self) {
+        if let Some(admission)=&self.admission {admission.borrow_mut().take();}
+        if let Some(ticket)=&self.offer {crate::store_transport::cancel_sources(ticket);}
+    }
+}
 impl PackedArtwork {
     pub(super) fn empty()->Self {Self {value:js_sys::Object::new().into(),admission:None,offer:None}}
     pub(super) fn push_buffer(&mut self,bytes:&[u8])->Result<u32,JsValue> {
@@ -129,7 +134,7 @@ pub(super) async fn save(capture:ArtworkCapture)->Result<JsValue,JsValue>{let wi
 #[derive(Serialize,Deserialize)]
 pub(super) struct OpenOptions {pub dimension:u32,pub photo_policy:layer_ui::PhotoOpenPolicy,pub name:std::sync::Arc<str>,pub intent:layer_ui::ImportIntent,#[serde(default)]pub source_bytes:Option<usize>}
 pub(super) type Preserved = (layer_ui::PackagePresentation,Option<js_sys::Object>);
-pub(super) enum Opened {Editable {document:layer_ui::ImportedDocument,fallback:Option<Preserved>},Package {presentation:layer_ui::PackagePresentation,preview:Option<js_sys::Object>}}
+pub(super) enum Opened {Editable {document:Box<layer_ui::ImportedDocument>,fallback:Option<Preserved>},Package {presentation:layer_ui::PackagePresentation,preview:Option<js_sys::Object>}}
 pub(super) async fn open(file:web_sys::Blob,options:OpenOptions,cancelled:Option<js_sys::Function>)->Result<Opened,JsValue>{
     let source=crate::store_transport::register_blob(&file).await.map_err(js)?;
     let request=js_sys::Object::new();
@@ -156,7 +161,7 @@ pub(super) async fn open(file:web_sys::Blob,options:OpenOptions,cancelled:Option
         let preview=js_sys::Reflect::get(&wire,&js("preview"))?;
         Some((presentation,if preview.is_null()||preview.is_undefined(){None}else{Some(preview.dyn_into()?)}))
     };
-    Ok(Opened::Editable {document:layer_ui::ImportedDocument::new(document,source),fallback})
+    Ok(Opened::Editable {document:Box::new(layer_ui::ImportedDocument::new(document,source)),fallback})
 }
 #[wasm_bindgen]
 pub async fn raster_worker_read(options:&str,file:web_sys::Blob,source_key:Option<String>)->Result<JsValue,JsValue>{

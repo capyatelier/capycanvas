@@ -21,7 +21,7 @@ impl Drop for SessionOwner {
 }
 
 enum Work {
-    Capture {capture:Option<Box<SessionCapture>>,stamp:layer_ui::SessionStamp},
+    Capture {capture:Option<Box<SessionCapture>>,stamp:Box<layer_ui::SessionStamp>},
     Restore { environment: Box<OpenEnvironment>, candidates: Vec<(u64, Box<UiSession<Renderer>>)>, stamp: Box<layer_ui::SessionStamp>, pending: Option<Box<(SessionRestore,bool)>> },
     Retired { _renderers: Vec<Box<layer_render_wgpu::WgpuRasterizer>> },
 }
@@ -55,7 +55,7 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionCapture(mut env: JNIEnv
         if session.recovery_document().busy { return Ok(0); }
         crate::inspection::owned(Task {
             generation: a.gpu_generation,
-            work: Work::Capture {capture:Some(Box::new(session.capture_session()?)),stamp:session.session_stamp()},
+            work: Work::Capture {capture:Some(Box::new(session.capture_session()?)),stamp:Box::new(session.session_stamp())},
         })
     })();
     or_throw(&mut env, result, 0)
@@ -159,7 +159,7 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionCommit(mut env: JNIEnv,
     let result = crate::inspection::on_worker("capy-session-save", "Session worker failed", move || {
         let Work::Capture {capture,stamp} = &mut task.work else { return Err("Not a session capture".into()); };
         let capture=*capture.take().ok_or("Session capture already written")?;
-        if !stores.is_current(id as u64,stamp) {stores.checkpoint(id as u64,capture,stamp.clone(),true)?.wait_on_worker()?;}
+        if !stores.is_current(id as u64,stamp) {stores.checkpoint(id as u64,capture,(**stamp).clone(),true)?.wait_on_worker()?;}
         Ok(())
     });
     fail(&mut env, result)

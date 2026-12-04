@@ -137,10 +137,12 @@ pub(super) fn install(renderer: &mut WgpuRasterizer) {
                 let task = SnapshotTask::TransformPixels {target:plan.target, map:plan.map.clone(), source:plan.source};
                 additional.extend(plan.paint.map(layer_core::SourceTarget::Paint).into_iter().chain(plan.coverage.map(layer_core::SourceTarget::Coverage)));
                 transform = Some((plan.output, plan.paint, plan.coverage));
+                #[allow(clippy::arc_with_non_send_sync)]
                 let scene=std::sync::Arc::new((*plan.scene).clone().with_scope(layer_core::SceneScope::Raw(plan.target)));
                 (scene, None, task)
             }
             layer_render::SnapshotRequest::Image(capture) => {
+                #[allow(clippy::arc_with_non_send_sync)]
                 let scene = std::sync::Arc::new((*capture.scene).clone().with_scope(capture.scope.clone()));
                 let selection = capture.selection.as_deref().cloned();
                 (scene, selection, SnapshotTask::Image {offset:capture.offset, extent:capture.extent, window:capture.window, trim:capture.trim})
@@ -148,6 +150,7 @@ pub(super) fn install(renderer: &mut WgpuRasterizer) {
             layer_render::SnapshotRequest::Remap(plan) => {
                 additional.extend(plan.targets());
                 let first = *additional.first().ok_or("Missing moved layers")?;
+                #[allow(clippy::arc_with_non_send_sync)]
                 let scene = std::sync::Arc::new((*plan.scene).clone().with_scope(layer_core::SceneScope::Raw(first)));
                 (scene, None, SnapshotTask::Remap(plan.specs.to_vec()))
             }
@@ -354,6 +357,7 @@ fn query_scene(query: &layer_core::ArtworkQuery) -> Result<(std::sync::Arc<layer
         Source(target) => (normalized,SnapshotSource::Source(target)),
         Objects(target) => (normalized,SnapshotSource::Objects(target)),
         EffectInput(target) => (normalized,SnapshotSource::EffectInput(target)),
+        #[allow(clippy::arc_with_non_send_sync)]
         EffectChannels(target) => (std::sync::Arc::new((*query.snapshot).clone().with_scope(normalized.scope.clone())),SnapshotSource::EffectChannels(target)),
         Reference | EffectBaseline(_) => (normalized,SnapshotSource::Visible),
     })
@@ -404,6 +408,7 @@ impl FrozenScene {
             layer_core::EvaluationContext {elapsed:self.elapsed,phases:self.phases.into()});
         snapshot.scope = scope;
         snapshot.offset = self.offset;
+        #[allow(clippy::arc_with_non_send_sync)]
         Ok(std::sync::Arc::new(snapshot))
     }
 }

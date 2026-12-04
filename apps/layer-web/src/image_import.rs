@@ -143,7 +143,9 @@ impl WebApp {
                     let mut scene = document.snapshot();
                     Arc::make_mut(&mut scene).context = layers.scene.context.clone();
                     let mut layers = (**layers).clone(); layers.scene = scene;
-                    clip.layers = Some(Arc::new(layers));
+                    #[allow(clippy::arc_with_non_send_sync)]
+                    let layers = Arc::new(layers);
+                    clip.layers = Some(layers);
                 }
                 output::cancelled(&control)?;
                 writer.store_clip(&clip,&localization).await.map_err(js)?;

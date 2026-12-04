@@ -626,17 +626,17 @@ impl App {
         self.check_gpu()?;
         if self.host.session.rendering_suspended() || self.host.session.engine().backend().0.is_none() { return Ok(FrameDemand::Wait); }
         self.frame_cost.fill(0);
-        if let Some(surface) = &mut self.surface {
-            if let Some((target, launch)) = surface.pending_target.take() {
-                let clock = self.profiling.then(std::time::Instant::now);
-                if let Err(target) = self.host.session.engine().backend().0.as_ref().unwrap().queue().try_present(target) {
-                    surface.pending_target = Some((target, launch));
-                    return Ok(FrameDemand::Work);
-                }
-                surface.track_launch(self.host.session.engine().backend().0.as_ref().unwrap(), launch, self.host.wake_callback());
-                self.frame_cost[3] = clock.map_or(0, |clock| clock.elapsed().as_nanos() as i64);
-                self.host.session.renderer_mut().0.as_mut().unwrap().after_present();
+        if let Some(surface) = &mut self.surface
+            && let Some((target, launch)) = surface.pending_target.take()
+        {
+            let clock = self.profiling.then(std::time::Instant::now);
+            if let Err(target) = self.host.session.engine().backend().0.as_ref().unwrap().queue().try_present(target) {
+                surface.pending_target = Some((target, launch));
+                return Ok(FrameDemand::Work);
             }
+            surface.track_launch(self.host.session.engine().backend().0.as_ref().unwrap(), launch, self.host.wake_callback());
+            self.frame_cost[3] = clock.map_or(0, |clock| clock.elapsed().as_nanos() as i64);
+            self.host.session.renderer_mut().0.as_mut().unwrap().after_present();
         }
         let launch_needed = self.host.launch_frame().is_some_and(|frame|
             self.surface.as_ref().is_some_and(|surface| surface.launch_frame.ticket() != Some(frame)));
@@ -653,10 +653,10 @@ impl App {
             let gpu = self.host.session.engine().backend().0.as_ref().unwrap();
             let ink = if surface.last_view.is_some_and(|previous| previous != view) {
                 false
-            } else if paint_start != surface.last_paint_start {
-                true
-            } else if self.host.session.workspace_view_unchanged()
-                && surface.ink_present_mode==wgpu::PresentMode::SharedDemandRefresh {
+            } else if paint_start != surface.last_paint_start
+                || (self.host.session.workspace_view_unchanged()
+                    && surface.ink_present_mode == wgpu::PresentMode::SharedDemandRefresh)
+            {
                 true
             } else {
                 surface.ink
@@ -1475,7 +1475,7 @@ pub extern "system" fn Java_art_capycanvas_Native_glassRegions(
         if count>8192*8 || !count.is_multiple_of(8) {return Err("Invalid glass triangles".into());}
         let mut values=vec![0.;count];
         env.get_float_array_region(&triangles,0,&mut values).map_err(error)?;
-        if values.chunks_exact(8).any(|t|t.iter().any(|v|!v.is_finite())
+        if values.as_chunks::<8>().0.iter().any(|t|t.iter().any(|v|!v.is_finite())
             || !(0. ..=7.).contains(&t[6]) || t[6].fract()!=0. || !(0. ..=1.).contains(&t[7])) {return Err("Invalid glass triangles".into());}
         let squircle = layer_render_wgpu::BackdropRegion::SQUIRCLE;
         if glass.boxes.iter().any(|b| !(0.0..=1.0).contains(&b[8])) || glass.connections.iter().any(|c| !(0.0..=1.0).contains(&c.strength)) { return Err("Invalid glass strength".into()); }
@@ -1483,7 +1483,7 @@ pub extern "system" fn Java_art_capycanvas_Native_glassRegions(
             .boxes
             .iter()
             .map(|b| layer_render_wgpu::BackdropRegion::rounded([b[0], b[1], b[2], b[3]], [b[4], b[5], b[6], b[7]], squircle).with_strength(b[8]))
-            .chain(values.chunks_exact(8).map(|t| layer_render_wgpu::BackdropRegion::triangle(t[..6].try_into().unwrap(),t[6] as u32).with_strength(t[7])))
+            .chain(values.as_chunks::<8>().0.iter().map(|t| layer_render_wgpu::BackdropRegion::triangle(t[..6].try_into().unwrap(),t[6] as u32).with_strength(t[7])))
             .chain(glass.bubble_boxes.iter().map(|b| layer_render_wgpu::BackdropRegion::rounded(
                 [b[0], b[1], b[2], b[3]], [b[4], b[5], b[6], b[7]], if b[8] > 0. { squircle } else { layer_render_wgpu::BackdropRegion::CIRCULAR }).with_strength(b[9])))
             .chain(glass.bubble_colors.iter().map(|c| layer_render_wgpu::BackdropRegion::color_bubble([c[0], c[1]], c[2], c[3], c[4], c[5]).with_strength(c[6])))

@@ -139,7 +139,7 @@ impl WebApp {
             if preview {
                 let clipped = serde_wasm_bindgen::from_value::<u64>(js_sys::Reflect::get(&result, &js("clipped_channels"))?).map_err(js)? > 0;
                 js_sys::Reflect::set(&result, &js("range_exceeded"), &JsValue::from_bool(clipped && format.is_hdr() && !format.maps_hdr_range()))?;
-                js_sys::Reflect::set(&result, &js("status"), &js(&layer_ui::color_feature_copy::export_preview_status(&localization, format, clipped)))?;
+                js_sys::Reflect::set(&result, &js("status"), &js(layer_ui::color_feature_copy::export_preview_status(&localization, format, clipped)))?;
             }
             Ok(result)
         }))
@@ -407,7 +407,7 @@ pub async fn raster_worker_output(
                     return Err("Incomplete output source row".into());
                 }
                 data.copy_to(&mut bytes);
-                for (pixel, source) in pixels.iter_mut().zip(bytes.chunks_exact(16)) {
+                for (pixel, source) in pixels.iter_mut().zip(bytes.as_chunks::<16>().0) {
                     *pixel = std::array::from_fn(|c| {
                         f32::from_le_bytes(source[c * 4..c * 4 + 4].try_into().unwrap())
                     });
@@ -522,7 +522,7 @@ pub async fn raster_worker_output(
             for (i,p) in pixels.iter_mut().enumerate() {
                 let rgb=layer_core::color::rgb::apply(to_working,[p[0],p[1],p[2]].map(f64::from));
                 p[..3].copy_from_slice(&rgb.map(|v|v as f32));
-                *p=mapper.map_local_premultiplied(*p,std::array::from_fn(|c| (if c==0 { i as u32%size[0] } else { i as u32/size[0] }) as f32 * metadata.extent[c] as f32/size[c] as f32 + 0.5*metadata.extent[c] as f32/size[c] as f32),&guide);
+                *p=mapper.map_local_premultiplied(*p,std::array::from_fn(|c| (if c==0 { i as u32%size[0] } else { i as u32/size[0] }) as f32 * metadata.extent[c] as f32/size[c] as f32 + 0.5*metadata.extent[c] as f32/size[c] as f32),guide);
             }
             (Some(layer_render_wgpu::snapshot::SnapshotPreview {extent:size,pixels,space:layer_core::color::RgbSpace::Srgb}),stats)
         } else {
@@ -549,7 +549,8 @@ pub async fn raster_worker_output(
         write_sdr_rows(output,extent,&target,recipe,&delivery,&mut rows).await.map_err(js)?;
         0
     } else {
-    let write = |extent, target: &_, rows: &mut dyn FnMut(u32, &mut [u8]) -> Result<(), String>| {
+    type RowReader<'a> = &'a mut dyn FnMut(u32, &mut [u8]) -> Result<(), String>;
+    let write = |extent, target: &_, rows: RowReader<'_>| {
         if let Some(color) = metadata.flatten {
             flattened = Some(layer_color::flattened_document(
                 extent,

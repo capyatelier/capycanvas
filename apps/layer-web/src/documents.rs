@@ -17,8 +17,10 @@ pub(super) async fn yield_browser() -> Result<(), JsValue> {
 }
 
 pub(super) fn host_error_reason(error: &JsValue) -> Option<layer_ui::DocumentHostErrorCopy> {
-    if let Ok(reason) = js_sys::Reflect::get(error, &js("document_host_error")) {
-        if let Ok(reason) = serde_wasm_bindgen::from_value(reason) { return Some(reason); }
+    if let Ok(reason) = js_sys::Reflect::get(error, &js("document_host_error"))
+        && let Ok(reason) = serde_wasm_bindgen::from_value(reason)
+    {
+        return Some(reason);
     }
     js_sys::Reflect::has(error, &js("color_feature_error")).unwrap_or(false)
         .then(||layer_ui::DocumentHostErrorCopy::Color(color_preferences::color_feature_reason(error.clone())))
@@ -265,6 +267,7 @@ impl WebApp {
                 target: None, package: None, lost }.into())
         }))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_document(
         &self,
         id: u32,
@@ -331,7 +334,7 @@ impl WebApp {
         };
         Ok(future_to_promise(async move {
             let check_cancelled=||->Result<(),JsValue>{
-                if let Some(check)=&cancelled {if check.call0(&JsValue::NULL)?.as_bool()==Some(true){let error=js_sys::Error::new("Opening cancelled");error.set_name("AbortError");return Err(error.into());}}
+                if let Some(check)=&cancelled && check.call0(&JsValue::NULL)?.as_bool()==Some(true){let error=js_sys::Error::new("Opening cancelled");error.set_name("AbortError");return Err(error.into());}
                 Ok(())
             };
             check_cancelled()?;
@@ -359,12 +362,12 @@ impl WebApp {
                     let (texture, missing) = papers::texture(&order.paper, &retained, &localization).await;
                     let document = order.project(texture, &localization).map_err(js)?;
                     warning = missing;
-                    artwork_transfer::Opened::Editable {document:layer_ui::ImportedDocument::new(document,layer_ui::ImportSource::Master),fallback:None}
+                    artwork_transfer::Opened::Editable {document:Box::new(layer_ui::ImportedDocument::new(document,layer_ui::ImportSource::Master)),fallback:None}
                 }
             };
             check_cancelled()?;
             let (mut imported,fallback)=match imported {
-                artwork_transfer::Opened::Editable {document,fallback}=>(document,fallback),
+                artwork_transfer::Opened::Editable {document,fallback}=>(*document,fallback),
                 artwork_transfer::Opened::Package {presentation,preview}=>return Ok(WebProject{session:None,request:id,copy_owner:None,epoch,revision,source:layer_ui::ImportSource::Master,placed:None,source_name,target,lost,package:Some((presentation,preview))}.into()),
             };
             check_cancelled()?;
@@ -545,11 +548,11 @@ pub(super) async fn prepare_session(
             .map_err(js)?;
     }
     renderer
-        .prepare_startup(&project, &brush, false)
+        .prepare_startup(&project, brush, false)
         .map_err(js)?;
     let start = js_sys::Date::now();
     loop {
-        if let Some(check)=cancelled {if check.call0(&JsValue::NULL)?.as_bool()==Some(true){return Err(js("Opening cancelled"));}}
+        if let Some(check)=cancelled && check.call0(&JsValue::NULL)?.as_bool()==Some(true){return Err(js("Opening cancelled"));}
         renderer.compile_startup_step(false).await.map_err(js)?;
         if validating && let Some(result) = renderer.take_effect_validation() {
             result.result.map_err(js)?;

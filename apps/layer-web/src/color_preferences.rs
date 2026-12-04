@@ -73,8 +73,10 @@ impl WebApp {
         serialize(&serde_json::json!({"intents":layer_ui::proof_panel::proof_intents(self.session.localization()),"simulations":layer_ui::proof_panel::proof_simulations(self.session.localization())}))
     }
     pub fn color_feature_error_copy(&self, error: JsValue, profile: Option<bool>) -> String {
-        if js_sys::Reflect::has(&error, &js("document_host_error")).unwrap_or(false) {
-            if let Some(reason) = documents::host_error_reason(&error) { return reason.message(self.session.localization()); }
+        if js_sys::Reflect::has(&error, &js("document_host_error")).unwrap_or(false)
+            && let Some(reason) = documents::host_error_reason(&error)
+        {
+            return reason.message(self.session.localization());
         }
         if js_sys::Reflect::has(&error, &js("color_feature_error")).unwrap_or(false) {
             let reason = color_feature_reason(error);
