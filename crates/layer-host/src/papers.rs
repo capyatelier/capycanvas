@@ -125,7 +125,9 @@ pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name:
     Ok((id, tip_entries(directory, &index)))
 }
 
-pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, u32, u32, Vec<u8>, Vec<PaperEntry>), PaperLibraryError> {
+pub type ImportedTip = (String, u32, u32, Vec<u8>, Vec<PaperEntry>);
+
+pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled: &dyn Fn() -> bool) -> Result<ImportedTip, PaperLibraryError> {
     let (width, height, pixels) = layer_ui::paper_library::library_tip(source, cancelled)?;
     let (id, entries) = store_tip(directory, width, height, &pixels, name)?;
     Ok((id, width, height, pixels, entries))

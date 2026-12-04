@@ -234,8 +234,10 @@ pub(crate) struct PendingPaper {
     pub image: Option<Image>,
 }
 
-fn builtin_tip_previews() -> &'static [(&'static str, Arc<[u8]>)] {
-    static PREVIEWS: std::sync::OnceLock<Vec<(&'static str, Arc<[u8]>)>> = std::sync::OnceLock::new();
+type BuiltinTipPreview = (&'static str, Arc<[u8]>);
+
+fn builtin_tip_previews() -> &'static [BuiltinTipPreview] {
+    static PREVIEWS: std::sync::OnceLock<Vec<BuiltinTipPreview>> = std::sync::OnceLock::new();
     PREVIEWS.get_or_init(|| {
         layer_core::tip_masks::BUILTIN_TIPS
             .iter()

@@ -941,7 +941,7 @@ impl ToolMemory {
         for &id in self.overrides.keys().chain(self.colors.keys()).chain(self.curves.keys()).chain(self.tips.keys()).chain(self.brush_types.keys()) {
             self.brush(id)?;
         }
-        for (&id, _) in &self.brush_types {
+        for &id in self.brush_types.keys() {
             if crate::BrushType::of(&defaults(self.base(id)?)).is_none() {
                 return Err("This tool cannot change brush type".into());
             }
@@ -1219,6 +1219,7 @@ impl ToolMemory {
             Self::configured(self.base_id(id), defaults, values, colors, curves, tip, brush_type, layer_core::color::RgbSpace::Srgb)
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn configured(
         base_id: u32,
         brush: BrushSnapshot,

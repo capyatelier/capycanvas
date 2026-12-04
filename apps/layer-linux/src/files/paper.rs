@@ -53,7 +53,7 @@ async fn choose_tip_image(w: &Rc<Workspace>) -> Result<Option<PathBuf>, String> 
     }
 }
 
-fn import_tip(directory: PathBuf, path: PathBuf) -> Result<(String, u32, u32, Vec<u8>, Vec<layer_ui::paper_library::PaperEntry>), PaperLibraryError> {
+fn import_tip(directory: PathBuf, path: PathBuf) -> Result<layer_host::papers::ImportedTip, PaperLibraryError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());

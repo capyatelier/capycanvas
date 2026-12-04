@@ -510,7 +510,7 @@ fn a_long_pad_stroke_magnifies_the_pad_instead_of_losing_its_end() {
     let points: Vec<[f32; 3]> = (0..crate::MAX_PAD_POINTS).map(|i| {
         let t = i as f32 / (crate::MAX_PAD_POINTS - 1) as f32;
         let sweep = (t * 8.).fract();
-        [10. + 625. * if (t * 8.) as u32 % 2 == 0 { sweep } else { 1. - sweep }, 10. + 126. * t, 1.]
+        [10. + 625. * if ((t * 8.) as u32).is_multiple_of(2) { sweep } else { 1. - sweep }, 10. + 126. * t, 1.]
     }).collect();
     let last = *points.last().unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadStroke { points } }).unwrap();

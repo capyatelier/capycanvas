@@ -26,6 +26,8 @@ struct Row {
     eye: gtk::ToggleButton,
 }
 
+type TipEntry = (std::sync::Arc<str>, bool, Option<usize>);
+
 #[derive(Default, PartialEq)]
 struct Schema {
     preset: u32,
@@ -34,7 +36,7 @@ struct Schema {
     rows: Vec<(&'static str, layer_ui::NumericKind)>,
     choices: Vec<&'static str>,
     colors: Vec<&'static str>,
-    tip: Option<(layer_ui::BrushTipShape, Vec<(std::sync::Arc<str>, bool, Option<usize>)>, bool)>,
+    tip: Option<(layer_ui::BrushTipShape, Vec<TipEntry>, bool)>,
     pen: Vec<(layer_ui::PenInput, Vec<&'static str>, Vec<&'static str>)>,
     unused: Vec<layer_ui::PenInput>,
 }

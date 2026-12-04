@@ -547,7 +547,7 @@ mod tests {
         let mut rgba = SourceBuilder::new([16, 8], rgba_interp, 1 << 20).unwrap();
         for y in 0..8 {
             let row: Vec<u8> = (0..16)
-                .flat_map(|x| if x >= 4 && x < 12 && y >= 2 && y < 6 { [255, 255, 255, 255] } else { [0, 0, 0, 0] })
+                .flat_map(|x| if (4..12).contains(&x) && (2..6).contains(&y) { [255, 255, 255, 255] } else { [0, 0, 0, 0] })
                 .collect();
             rgba.push_row(&row).unwrap();
         }
