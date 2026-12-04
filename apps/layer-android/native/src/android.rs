@@ -1869,3 +1869,119 @@ pub extern "system" fn Java_art_capycanvas_Native_paperPreview(
     or_throw(&mut env, result, std::ptr::null_mut())
     })
 }
+
+fn pack_brush_stamp(env: &mut JNIEnv, mut stamp: layer_ui::BrushStamp) -> Result<jni::sys::jobjectArray, String> {
+    let alpha = std::mem::take(&mut stamp.alpha);
+    let mut metadata = serde_json::to_value(stamp).map_err(error)?;
+    metadata.as_object_mut().unwrap().remove("alpha");
+    let values = env.new_object_array(2, "java/lang/Object", JObject::null()).map_err(error)?;
+    let metadata = env.new_string(metadata.to_string()).map_err(error)?;
+    let alpha = env.byte_array_from_slice(&alpha).map_err(error)?;
+    env.set_object_array_element(&values, 0, metadata).map_err(error)?;
+    env.set_object_array_element(&values, 1, alpha).map_err(error)?;
+    Ok(values.into_raw())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_brushPadStamp(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    known_request: jlong,
+) -> jni::sys::jobjectArray {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = (|| {
+            capy_app.observe_gpu_failure();
+            let Some(stamp) = capy_app.host.session.brush_pad_stamp((known_request > 0).then_some(known_request as u64))? else {
+                return Ok(std::ptr::null_mut());
+            };
+            pack_brush_stamp(&mut env, stamp)
+        })();
+        or_throw(&mut env, result, std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_brushSwatch(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    id: jint,
+    known_request: jlong,
+) -> jni::sys::jobjectArray {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = (|| {
+            capy_app.observe_gpu_failure();
+            let Some(stamp) = capy_app.host.session.brush_swatch(id as u32, (known_request > 0).then_some(known_request as u64))? else {
+                return Ok(std::ptr::null_mut());
+            };
+            pack_brush_stamp(&mut env, stamp)
+        })();
+        or_throw(&mut env, result, std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_tipPreview(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    id: JString,
+) -> jni::sys::jbyteArray {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = read(&mut env, &id).and_then(|id| match capy_app.host.session.tip_preview(&id) {
+            Some(preview) => env.byte_array_from_slice(&preview).map(|a| a.into_raw()).map_err(error),
+            None => Ok(std::ptr::null_mut()),
+        });
+        or_throw(&mut env, result, std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_texturePreview(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    id: JString,
+) -> jni::sys::jbyteArray {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = read(&mut env, &id).and_then(|id| match capy_app.host.session.texture_preview(&id) {
+            Some(preview) => env.byte_array_from_slice(&preview).map(|a| a.into_raw()).map_err(error),
+            None => Ok(std::ptr::null_mut()),
+        });
+        or_throw(&mut env, result, std::ptr::null_mut())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_brushMenu(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    id: jint,
+) -> jstring {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = serde_json::to_string(&capy_app.host.session.brush_menu(id as u32)).map_err(error);
+        string(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_checkBrushName(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    id: jint,
+    name: JString,
+) -> jstring {
+    crate::jni_entry!(env, handle, capy_app, {
+        let result = u32::try_from(id)
+            .map_err(|_| "Unknown brush".to_string())
+            .and_then(|id| read(&mut env, &name).map(|name| (id, name)))
+            .and_then(|(id, name)| match capy_app.host.session.check_brush_name(id, &name) {
+                Ok(()) => Ok(std::ptr::null_mut()),
+                Err(message) => env.new_string(message).map(|s| s.into_raw()).map_err(error),
+            });
+        or_throw(&mut env, result, std::ptr::null_mut())
+    })
+}

@@ -55,6 +55,12 @@ internal object Native {
     @JvmStatic external fun panelVectors(handle: Long): IntArray
     @JvmStatic external fun strokeRecordingData(handle: Long): ByteArray
     @JvmStatic external fun paperPreview(handle: Long, id: String): ByteArray?
+    @JvmStatic external fun brushPadStamp(handle: Long, knownRequest: Long): Array<Any>?
+    @JvmStatic external fun brushSwatch(handle: Long, id: Int, knownRequest: Long): Array<Any>?
+    @JvmStatic external fun tipPreview(handle: Long, id: String): ByteArray?
+    @JvmStatic external fun texturePreview(handle: Long, id: String): ByteArray?
+    @JvmStatic external fun brushMenu(handle: Long, id: Int): String
+    @JvmStatic external fun checkBrushName(handle: Long, id: Int, name: String): String?
     @JvmStatic external fun query(handle: Long, query: String): String
     /** Stateless shared color forms/previews; safe without a session handle. */
     @JvmStatic external fun colorUi(request: String, language: String = ""): String
@@ -170,6 +176,7 @@ internal object Native {
     @JvmStatic external fun colorCopyFree(copy: Long)
     @JvmStatic external fun colorFree(task: Long)
     @JvmStatic external fun paperTask(handle: Long, request: Int, directory: String): Long
+    @JvmStatic external fun tipListTask(handle: Long, directory: String): Long
     @JvmStatic external fun paperImports(task: Long): Boolean
     @JvmStatic external fun paperWork(task: Long, fd: Int, name: String)
     @JvmStatic external fun paperApply(handle: Long, task: Long)

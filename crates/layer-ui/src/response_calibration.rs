@@ -44,18 +44,73 @@ pub(super) struct PointDrag<R> { baseline: R, index: Option<usize>, press: [f32;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ResponseArea { pub bounds: Bounds, pub caption_buttons: [Bounds; 2] }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FloatingFrame {
+    pub bounds: Option<Bounds>,
+    drag: Option<(Bounds, [f32; 2])>,
+}
+
+impl FloatingFrame {
+    pub fn dragging(&self) -> bool { self.drag.is_some() }
+    pub fn clamp(mut bounds: Bounds, area: ResponseArea) -> Bounds {
+        let ResponseArea { bounds: area, caption_buttons } = area;
+        if [bounds.width, bounds.height, area.width, area.height].iter().any(|v| !v.is_finite() || *v <= 0.) {
+            return bounds;
+        }
+        bounds.width = bounds.width.min(area.width);
+        bounds.height = bounds.height.min(area.height);
+        let inside = |b: Bounds| Bounds { x: b.x.clamp(area.x, area.x + (area.width - b.width)), y: b.y.clamp(area.y, area.y + (area.height - b.height)), ..b };
+        let clear = |b: Bounds| caption_buttons.iter().all(|c| b.intersection(*c).is_none());
+        let placed = inside(bounds);
+        let distance = |m: &Bounds| (m.x - placed.x).abs() + (m.y - placed.y).abs();
+        if clear(placed) {
+            placed
+        } else {
+            caption_buttons.iter().filter(|c| c.width > 0. && c.height > 0.)
+                .flat_map(|c| [Bounds { y: c.y + c.height, ..placed }, Bounds { x: c.x - placed.width, ..placed }, Bounds { x: c.x + c.width, ..placed }])
+                .filter(|m| inside(*m) == *m && clear(*m))
+                .min_by(|m, n| distance(m).total_cmp(&distance(n)))
+                .unwrap_or(placed)
+        }
+    }
+    pub fn fit(&mut self, extent: [f32; 2], area: ResponseArea) {
+        if extent.iter().chain(&[area.bounds.width, area.bounds.height]).any(|v| !v.is_finite() || *v <= 0.) { return; }
+        let b = self.bounds.unwrap_or_default();
+        self.bounds = Some(Self::clamp(Bounds { width: extent[0], height: extent[1], ..b }, area));
+    }
+    pub fn drag(&mut self, phase: ContactPhase, position: [f32; 2], area: ResponseArea) -> Option<Bounds> {
+        if position.iter().chain(&[area.bounds.x, area.bounds.y, area.bounds.width, area.bounds.height]).any(|v| !v.is_finite()) {
+            return None;
+        }
+        match phase {
+            ContactPhase::Down => { self.drag = self.bounds.map(|b| (b, position)); None }
+            ContactPhase::Move | ContactPhase::Up => {
+                let (mut b, press) = self.drag?;
+                b.x += position[0] - press[0];
+                b.y += position[1] - press[1];
+                let clamped = Self::clamp(b, area);
+                self.bounds = Some(clamped);
+                if phase == ContactPhase::Up { self.drag = None; Some(clamped) } else { None }
+            }
+            ContactPhase::Cancel => { self.cancel(); None }
+        }
+    }
+    pub fn cancel(&mut self) {
+        if let Some((b, _)) = self.drag.take() { self.bounds = Some(b); }
+    }
+}
+
 pub(crate) struct Calibration<R: EditableResponse> {
     pub(super) draft: Option<R>,
     pub(super) compiled: R::Compiled,
     pub(super) selected: Option<usize>,
     pub(super) epoch: u64,
     pub(super) point_drag: Option<PointDrag<R>>,
-    pub(super) placement: Option<Bounds>,
-    pub(super) frame_drag: Option<(Bounds, [f32; 2])>,
+    pub(super) frame: FloatingFrame,
 }
 
 impl<R: EditableResponse> Default for Calibration<R> {
-    fn default() -> Self { Self { draft:None, compiled:Default::default(), selected:None, epoch:0, point_drag:None, placement:None, frame_drag:None } }
+    fn default() -> Self { Self { draft:None, compiled:Default::default(), selected:None, epoch:0, point_drag:None, frame:FloatingFrame::default() } }
 }
 
 impl<R: EditableResponse> Calibration<R> {
@@ -63,21 +118,12 @@ impl<R: EditableResponse> Calibration<R> {
         if let Some(draft)=&mut self.draft { self.selected=Some(draft.sensitivity(more));self.compile(); }
     }
     pub fn drag(&mut self,phase:ContactPhase,position:[f32;2],area:ResponseArea) {
-        if position.iter().chain(&[area.bounds.x,area.bounds.y,area.bounds.width,area.bounds.height]).any(|v|!v.is_finite()) { return; }
-        match phase {
-            ContactPhase::Down=>self.frame_drag=self.placement.map(|b|(b,position)),
-            ContactPhase::Move|ContactPhase::Up=>if let Some((mut b,press))=self.frame_drag {
-                b.x+=position[0]-press[0];b.y+=position[1]-press[1];self.placement=Some(b);
-                self.fit([b.width,b.height],area);
-                if phase==ContactPhase::Up {self.frame_drag=None;}
-            },
-            ContactPhase::Cancel=>if let Some((b,_))=self.frame_drag.take() {self.placement=Some(b);},
-        }
+        self.frame.drag(phase, position, area);
     }
     pub fn view_as(&self,l:&Localizer,title:MessageId,less:MessageId,more:MessageId,domain:CurveDomain)->Option<PressureCalibrationView> {
         let draft=self.source()?;let points=draft.points();
         let axis=|id|CurveAxisView {label:l.text(id).to_string(),minimum:domain.axis_text(0.),maximum:domain.axis_text(1.),white:None};
-        Some(PressureCalibrationView {dialog:crate::DialogIntent::canvas_panel(false),bounds:self.placement.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),
+        Some(PressureCalibrationView {dialog:crate::DialogIntent::canvas_panel(false),bounds:self.frame.bounds.unwrap_or(Bounds{x:500.,y:64.,width:384.,height:360.}),
             axis_gutter:CurveDomain::Percent.axis_text(1.),
             graph_minimum:[CurveEditorView::MINIMUM[0].max(CurveEditorView::MINIMUM[1]);2],
             title:l.text(title).to_string(),close:l.text(MessageId::COMMON_CLOSE).to_string(),firmer:l.text(less).to_string(),lighter:l.text(more).to_string(),
@@ -88,13 +134,13 @@ impl<R: EditableResponse> Calibration<R> {
                 help:l.text(MessageId::PRESSURE_CURVE_HELP).to_string(),reset_label:l.text(MessageId::COMMON_RESET).to_string()},
                 points,plot:(0..=256).map(|i|{let x=i as f32/256.;[x,R::map(&self.compiled,x)]}).collect(),marker:None,modified:draft!=&R::default()}})
     }
-    pub fn input_busy(&self) -> bool { self.point_drag.is_some() || self.frame_drag.is_some() }
+    pub fn input_busy(&self) -> bool { self.point_drag.is_some() || self.frame.dragging() }
     pub fn source(&self) -> Option<&R> { self.draft.as_ref() }
     pub fn curve(&self) -> R::Compiled { self.compiled.clone() }
     pub fn open(&mut self, current: &R) {
         if self.draft.is_some() { return; }
         self.epoch = self.epoch.wrapping_add(1);
-        self.placement=None;
+        self.frame.bounds = None;
         self.replace_response(current);
     }
     pub fn replace_response(&mut self,current:&R) {
@@ -103,23 +149,11 @@ impl<R: EditableResponse> Calibration<R> {
     }
     pub fn close(&mut self) -> Option<R> {
         self.point_drag = None;
-        if let Some((bounds,_))=self.frame_drag.take() { self.placement=Some(bounds); }
+        self.frame.cancel();
         self.draft.take()
     }
     pub fn fit(&mut self, extent: [f32; 2], area: ResponseArea) {
-        let ResponseArea { bounds: area, caption_buttons } = area;
-        if extent.iter().chain(&[area.width,area.height]).any(|v| !v.is_finite() || *v <= 0.) { return; }
-        let mut b = self.placement.unwrap_or_default();
-        b.width = extent[0].min(area.width); b.height = extent[1].min(area.height);
-        let inside = |b: Bounds| Bounds { x: b.x.clamp(area.x, area.x + (area.width - b.width)), y: b.y.clamp(area.y, area.y + (area.height - b.height)), ..b };
-        let clear = |b: Bounds| caption_buttons.iter().all(|c| b.intersection(*c).is_none());
-        let placed = inside(b);
-        let distance = |m: &Bounds| (m.x - placed.x).abs() + (m.y - placed.y).abs();
-        self.placement = Some(if clear(placed) { placed } else {
-            caption_buttons.iter().filter(|c| c.width > 0. && c.height > 0.)
-                .flat_map(|c| [Bounds { y: c.y + c.height, ..placed }, Bounds { x: c.x - placed.width, ..placed }, Bounds { x: c.x + c.width, ..placed }])
-                .filter(|m| inside(*m) == *m && clear(*m)).min_by(|m, n| distance(m).total_cmp(&distance(n))).unwrap_or(placed)
-        });
+        self.frame.fit(extent, area);
     }
     pub fn action(&mut self, action: CurveEditorAction) -> bool {
         let Some(draft) = &mut self.draft else { return false; };
@@ -165,7 +199,7 @@ impl<R: EditableResponse> Calibration<R> {
                 if epoch != self.epoch || !pressed { return false; }
                 if key_event == "Escape" {
                     if let Some(drag) = self.point_drag.take() { *draft = drag.baseline; self.selected = None; cancelled=true; }
-                    else if let Some((bounds,_))=self.frame_drag.take() { self.placement=Some(bounds); }
+                    else if self.frame.dragging() { self.frame.cancel(); }
                 } else if let Some(index) = self.selected.filter(|i| *i < draft.points().len()) {
                     if key_event == "Delete" || key_event == "Backspace" { if draft.remove(index) { self.selected = None; } }
                     else {
@@ -239,10 +273,10 @@ mod placement_tests {
         fn fills<R:EditableResponse>(bounds:Bounds) {
             let mut calibration=Calibration::<R>::default();let area=ResponseArea{bounds,..Default::default()};
             calibration.fit([384.,360.],area);
-            assert_eq!(calibration.placement,Some(bounds));
+            assert_eq!(calibration.frame.bounds,Some(bounds));
             calibration.drag(ContactPhase::Down,[0.,0.],area);
             calibration.drag(ContactPhase::Up,[100.,100.],area);
-            assert_eq!(calibration.placement,Some(bounds));
+            assert_eq!(calibration.frame.bounds,Some(bounds));
         }
         for area in [Bounds{x:0.,y:47.333336,width:320.,height:225.33333},Bounds{x:47.333336,y:0.,width:225.33333,height:320.}] {
             fills::<PressureResponse>(area);

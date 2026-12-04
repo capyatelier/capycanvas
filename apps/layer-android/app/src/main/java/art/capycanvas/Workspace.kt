@@ -248,6 +248,7 @@ private val HiddenChromeShape=object:Shape {
                     Box(if (snapshot?.objectOrNull("preferences") != null) Modifier.clearAndSetSemantics {} else Modifier) {
                         Workspace(host, snapshot)
                     }
+                    if (state != null && snapshot?.objectOrNull("preferences") == null) BrushSettingsPanel(host, state)
                     host.dialogError?.takeIf { snapshot?.objectOrNull("preferences") == null }?.let { message ->
                         DialogShell(host,host.bootstrap!!.getJSONObject("file_error_dialog"),host.dialogErrorTitle ?: host.bootstrap!!.getString("action_failed"),onCancel=host::clearActionError,tag="action-error",
                             responses=listOf(DialogResponse(host.bootstrap!!.getJSONObject("common").getString("ok"),"action-error-ok",action=host::clearActionError)),body={Text(message)})
@@ -358,7 +359,7 @@ private val HiddenChromeShape=object:Shape {
         dock.viewport = JSONArray(listOf(maxWidth.value, maxHeight.value))
         AndroidView(factory = { CanvasSurfaceView(it, host) { x, y ->
             val point = androidx.compose.ui.geometry.Offset(x, y)
-            dock.chromeRegions.values.any { region -> region.bounds.contains(point) } || dock.regions.values.any { region -> region.bounds.contains(point) } || dock.bubbles?.pointerTarget(point) != null
+            host.brushSettingsBounds?.contains(point) == true || dock.chromeRegions.values.any { region -> region.bounds.contains(point) } || dock.regions.values.any { region -> region.bounds.contains(point) } || dock.bubbles?.pointerTarget(point) != null
         }.also { dock.canvas = it } }, modifier = Modifier.fillMaxSize(), update = { view ->
             view.contentDescription = host.bootstrap?.getString("drawing_canvas")
         })

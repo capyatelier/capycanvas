@@ -542,7 +542,7 @@ export function createDocuments({app,bootstrap,delivery,state,canvas,canvasReady
     return tabs.key(event);
   },allowNativePaste,select,close,openFiles,busy:()=>changing||batching||closing||active.size>0,
     interactionBusy:()=>changing||batching||closing||active.size>0&&app.state().requests.some(request=>active.has(request.id)),showSelector:tabs.showSelector,
-    mountProof:proof.mount,localize(){localizeProfileLibraries();for(const form of openDialogs)form.localize?.();newDrawing.localize();proof.sync();tabs.refresh(true);},handle,autosave:recovery.autosave,startRecovery:recovery.start,loadPapers:()=>runPaper(undefined),refresh(){
+    mountProof:proof.mount,localize(){localizeProfileLibraries();for(const form of openDialogs)form.localize?.();newDrawing.localize();proof.sync();tabs.refresh(true);},handle,autosave:recovery.autosave,startRecovery:recovery.start,loadPapers:async()=>{await runPaper(undefined);await runPaper(undefined,app.tip_library_list());},refresh(){
     proof.sync();tabs.refresh();newDrawing.refresh();
     const requests=new Set(app.state().requests.map(request=>request.id));
     if(nativePending&&!requests.has(nativePending.id))finishNativePaste();

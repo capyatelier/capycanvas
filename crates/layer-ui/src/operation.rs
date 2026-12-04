@@ -800,9 +800,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 group: localizer.text(group),
                 numeric,
                 value,
-                inputs: Vec::new(),
-                pen_tooltip: Arc::from(""),
-                pen_range: None,
+                details: Default::default(),
             },
         )
         .collect()
@@ -935,7 +933,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             segmented: true, labeled: false, columns: Some(3), beside: Some("transform_x"), before: None, heading: None, items: CanvasAnchor::ALL.into_iter().map(|reference| ToolSetItem { enabled: true, disabled_reason: None,
                 label: reference.localized_label(self.localization()),
                 icon: "ellipse-fill", preview: None, selected: t.reference == reference,
-                action: UiAction::TransformReference { reference }, changed: false,
+                action: UiAction::TransformReference { reference }, tap_action: None, changed: false,
             }).collect() }]
     }
     pub(super) fn transform_pen(&mut self, event: PenEvent, p: Point) -> Result<(), String> {

@@ -70,7 +70,7 @@ export function createNumberField({ control, label, labels: captions, resolve, e
     valueBox.append(measure);
     if (valueOnly) { root.classList.add('number-value-only'); entry.size = 1; }
   }
-  let value = control.min, display, presented, editing = false, disabled = false, errorReason = null,showUnits=true;
+  let value = control.min, display, presented, editing = false, disabled = false, errorReason = null,showUnits=true,band=null,hint="";
   let scrub = null, suppressClick = false, disposed = false;
   let gesture = false, cancelled = false, heldKey, releaseTimer, releasePointer;
   const finishGesture = (phase = 'up') => {
@@ -118,12 +118,37 @@ export function createNumberField({ control, label, labels: captions, resolve, e
   },true);
   root.addEventListener('keyup',e=>{if(e.key===heldKey)finishGesture();},true);
   root.addEventListener('focusout',e=>{if(gesture&&!root.contains(e.relatedTarget)){if(scrub)finishScrub(true);else finishGesture();}});
+  function paintBand(fill) {
+    if (!ranged) return;
+    if (!band) { slider.style.removeProperty?.("--track-bg"); return; }
+    const low = Math.max(0, Math.min(1, resolve({ control, value: band[0], operation: { type: "format" } }).fill));
+    const high = Math.max(low, Math.min(1, resolve({ control, value: band[1], operation: { type: "format" } }).fill));
+    const f = Math.max(0, Math.min(1, fill));
+    const solid = "var(--number-fill, var(--accent))";
+    const muted = "color-mix(in srgb, var(--number-fill, var(--accent)) 38%, var(--number-track, var(--input)))";
+    const trackBg = "var(--number-track, var(--input))";
+    const pct = v => `${(v * 100).toFixed(3)}%`;
+    const stops = [];
+    const seg = (a, b, color) => { if (b > a + 1e-4) stops.push(`${color} ${pct(a)}`, `${color} ${pct(b)}`); };
+    const a = Math.min(low, f);
+    seg(0, a, solid);
+    seg(a, low, trackBg);
+    seg(low, high, muted);
+    if (f > high) {
+      seg(high, f, solid);
+      seg(f, 1, trackBg);
+    } else {
+      seg(high, 1, trackBg);
+    }
+    slider.style.setProperty("--track-bg", stops.length ? `linear-gradient(to right, ${stops.join(", ")})` : trackBg);
+  }
   function show(next) {
     value = next.value; display = next; valueButton.textContent = next.text;
     if (valueOnly) valueBox.querySelector('.number-measure').textContent = next.text;
     if (!editing) entry.value = spin&&showUnits ? next.text : next.edit;
     entry.setAttribute("aria-valuenow", value * control.scale);
     slider.value = next.fill; slider.style.setProperty("--fill", `${next.fill * 100}%`);
+    paintBand(next.fill);
     slider.setAttribute("aria-valuetext", next.text);
     if (dial) { dial.style.setProperty("--angle", `${value * control.scale}deg`); dial.setAttribute("aria-valuenow", value * control.scale); dial.setAttribute("aria-valuetext", next.text); }
     minus.disabled = disabled || value <= control.min; plus.disabled = disabled || value >= control.max;
@@ -260,14 +285,36 @@ export function createNumberField({ control, label, labels: captions, resolve, e
   root.relabel = next => {
     label = next;
     const text = typeof captions === "function" ? captions(next) : captions;
-    title.textContent = title.title = next;
-    if (inline) root.title = next;
+    title.textContent = next;
+    title.title = hint || next;
+    slider.title = hint || next;
+    if (inline) root.title = hint || next;
     entry.setAttribute("aria-label", next); slider.setAttribute("aria-label", next);
-    if (dial) { dial.title = next; dial.setAttribute("aria-label", next); }
+    if (dial) { dial.title = hint || next; dial.setAttribute("aria-label", next); }
     valueButton.setAttribute("aria-label", text.edit);
     minus.setAttribute("aria-label", text.decrease); plus.setAttribute("aria-label", text.increase);
     if (errorReason != null && errorCaption) entry.title = errorCaption(errorReason);
   };
+  root.setBand = next => {
+    const same = !band && !next || (band && next && band[0] === next[0] && band[1] === next[1]);
+    if (same) return;
+    band = next ? [next[0], next[1]] : null;
+    if (display) paintBand(display.fill);
+  };
+  root.setHint = text => {
+    const next = text || "";
+    if (hint === next) return;
+    hint = next;
+    const tip = hint || label;
+    title.title = tip;
+    slider.title = tip;
+    if (inline) root.title = tip;
+    if (dial) dial.title = tip;
+  };
+  root.captionSuffix = suffix => { labels.append(suffix); };
+  root.trackSuffix = suffix => { root.classList.add("has-track-suffix"); root.append(suffix); };
+  root.labelsNode = labels;
+  root.titleNode = title;
   root.entry = entry;
   root.valueButton = valueButton;
   root.slider = slider;

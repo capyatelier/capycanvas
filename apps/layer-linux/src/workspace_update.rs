@@ -71,6 +71,7 @@ impl Workspace {
 
     fn present_workspace(self: &Rc<Self>) {
         self.pressure_calibration.present_motion(self);
+        self.brush_settings.present_motion(self);
         let Some(update) = self.publication.pending.borrow_mut().take() else {
             return;
         };

@@ -1915,7 +1915,7 @@ fn normalized_component_schema(component: &ToolbarComponentView) -> serde_json::
 fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs() {
     use layer_core::DefaultBrushPreset as P;
 
-    for platform in [Platform::Windows, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios] {
+    for platform in [Platform::Windows, Platform::Mac, Platform::Ios] {
         let mut s = session(platform);
         s.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(WorkspaceState {
@@ -1939,12 +1939,11 @@ fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs
             let slider_schema_before = normalized_component_schema(&slider_before);
 
             for setting in &s.state().tool_settings {
-                assert!(setting.inputs.is_empty(), "{platform:?} {preset:?} {}: inputs leaked", setting.id);
-                assert!(setting.pen_tooltip.is_empty(), "{platform:?} {preset:?} {}: pen_tooltip leaked", setting.id);
-                assert!(setting.pen_range.is_none(), "{platform:?} {preset:?} {}: pen_range leaked", setting.id);
+                assert_eq!(setting.details, crate::ToolSettingDetails::default(), "{platform:?} {preset:?} {}: Brush Settings details leaked", setting.id);
             }
+            assert!(!s.state().brush_changed, "{platform:?} {preset:?}: the Edit Brush mark belongs to Brush Settings hosts");
             let options_json = serde_json::to_string(&options_before).unwrap();
-            for forbidden in ["\"pen_range\"", "\"pen_tooltip\"", "\"inputs\"", "\"changed\""] {
+            for forbidden in ["\"pen_range\"", "\"pen_tooltip\"", "\"inputs\"", "\"changed\"", "\"description\"", "\"dynamics\""] {
                 assert!(!options_json.contains(forbidden), "{platform:?} {preset:?}: {forbidden} leaked into toolbar JSON");
             }
 
@@ -1997,9 +1996,20 @@ fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs
     let mut gtk = session(Platform::Gtk);
     gtk.dispatch(UiAction::SelectBrush { id: P::Paintbrush as u32 }).unwrap();
     let size = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
-    assert_eq!(size.inputs, [crate::PenInput::Pressure]);
-    assert_eq!(size.pen_tooltip.as_ref(), "Pressure");
-    assert!(size.pen_range.is_some());
+    assert_eq!(size.details.inputs, [crate::PenInput::Pressure]);
+    assert_eq!(size.details.pen_tooltip.as_ref(), "Pressure");
+    assert!(size.details.pen_range.is_some());
+    assert_eq!(size.details.description.as_ref(), "How wide each stroke is, in pixels.");
+    let hardness = gtk.state().tool_settings.iter().find(|setting| setting.id == "hardness").unwrap();
+    assert!(hardness.details.inputs.is_empty() && !hardness.details.dynamics.is_empty() && hardness.details.pen_tooltip.as_ref() == "Pen dynamics",
+        "a row that can follow the pen carries its pop-up amounts, so the Tool panel shows the pen-plus");
+    assert!(gtk.state().tool_settings.iter().find(|setting| setting.id == "smoothing_strength").is_some_and(|smoothing| smoothing.details.dynamics.is_empty()),
+        "a row that can't follow the pen offers no pen");
+    assert!(!gtk.state().brush_changed);
+    gtk.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
+    assert!(gtk.state().brush_changed, "Edit Brush… is marked while the brush has changes");
+    gtk.dispatch(UiAction::Invoke { command: CommandId::ResetBrush }).unwrap();
+    assert!(!gtk.state().brush_changed);
     assert!(gtk.state().key_settings.as_ref().is_some_and(|keys| keys.contains(&"smoothing_strength")));
     gtk.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 85.0 }).unwrap();
     assert!(gtk.state().tool_set.subtools.iter().all(|item| !item.changed));
@@ -2012,5 +2022,5 @@ fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs
     })
     .unwrap();
     let width = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
-    assert!(width.inputs.is_empty() && width.pen_range.is_none());
+    assert!(width.details.inputs.is_empty() && width.details.pen_range.is_none());
 }

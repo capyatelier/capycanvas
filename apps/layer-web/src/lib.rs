@@ -661,6 +661,9 @@ impl WebApp {
             color_library,
             color_picker,
             tool_settings,
+            key_settings,
+            brush_changed,
+            brush_settings,
             tool_extra,
             tool_actions,
             tool_set,
@@ -720,6 +723,9 @@ impl WebApp {
         field!(color_library);
         field!(color_picker);
         field!(tool_settings);
+        field!(key_settings);
+        field!(brush_changed);
+        field!(brush_settings);
         field!(tool_extra);
         field!(toolbar_context_generation);
         field!(phone);
@@ -872,6 +878,29 @@ impl WebApp {
     pub fn toolbar_stamp(&mut self, context: JsValue, known_request: Option<u64>) -> Result<JsValue, JsValue> {
         let context = serde_wasm_bindgen::from_value(context).map_err(js)?;
         serialize(&self.session.toolbar_stamp(context, known_request).map_err(js)?)
+    }
+    pub fn brush_pad_stamp(&mut self, known_request: Option<u64>) -> Result<JsValue, JsValue> {
+        serialize(&self.session.brush_pad_stamp(known_request).map_err(js)?)
+    }
+    pub fn brush_swatch(&mut self, id: u32, known_request: Option<u64>) -> Result<JsValue, JsValue> {
+        serialize(&self.session.brush_swatch(id, known_request).map_err(js)?)
+    }
+    pub fn brush_menu(&self, id: u32) -> Result<JsValue, JsValue> {
+        serialize(&self.session.brush_menu(id).map_err(js)?)
+    }
+    pub fn check_brush_name(&self, id: u32, name: &str) -> Option<String> {
+        self.session.check_brush_name(id, name).err()
+    }
+    pub fn tip_preview(&self, id: &str) -> Option<js_sys::Uint8Array> {
+        self.session.tip_preview(id).map(|bytes| js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+    pub fn texture_preview(&self, id: &str) -> Option<js_sys::Uint8Array> {
+        self.session.texture_preview(id).map(|bytes| js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+    pub fn tool_action_label(&self, command: JsValue) -> Result<Option<String>, JsValue> {
+        let id: layer_ui::CommandId = serde_wasm_bindgen::from_value(command).map_err(js)?;
+        Ok(self.session.state().commands.iter().find(|c| c.id == id)
+            .map(|c| layer_ui::tool_action_label(c, self.session.localization()).to_string()))
     }
     pub fn toolbar_component(&self, control: JsValue) -> Result<JsValue, JsValue> {
         let control = serde_wasm_bindgen::from_value(control).map_err(js)?;

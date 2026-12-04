@@ -96,13 +96,16 @@ mod color;
 mod tool_settings;
 mod brush_settings;
 pub use brush_settings::{
-    tool_action_label, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
+    tool_action_label, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
-    BrushSettingsAction, BrushSettingsButton, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup,
+    BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,
-    BrushTypeView, PadPoint, PenInput, SavedBrushTexture, SavedBrushTip, DOCUMENT_PAPER_TEXTURE,
+    BrushTypeView, PenInput, SavedBrushTexture, SavedBrushTip,
+    BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
+    BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
+    BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,
 };
 pub use layer_core::BrushTipOrder;
 mod toolbar_components;
@@ -124,7 +127,7 @@ pub use color::{
 };
 pub use tool_settings::{
     is_working_setting, ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView,
-    ToolSetting, ToolSettingAction, WORKING_SETTINGS,
+    ToolSetting, ToolSettingAction, ToolSettingDetails, WORKING_SETTINGS,
 };
 pub use tools::{
     Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
@@ -784,7 +787,7 @@ impl CommandId {
         match self {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
             Self::NewWindow => platform.native_windows(),
-            Self::EditBrush | Self::ResetBrush => platform == Platform::Gtk,
+            Self::EditBrush | Self::ResetBrush => matches!(platform, Platform::Gtk | Platform::Web | Platform::Android),
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,
         }
@@ -1564,6 +1567,8 @@ pub struct UiState {
     pub color_picker: ColorPickerState,
     pub tool_settings: Vec<ToolSetting>,
     pub key_settings: Option<Vec<&'static str>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub brush_changed: bool,
     pub brush_settings: Option<BrushSettingsView>,
     pub tool_extra: Vec<ToolOption>,
     pub toolbar_context_generation: u64,

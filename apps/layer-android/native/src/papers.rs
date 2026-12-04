@@ -8,6 +8,7 @@ use std::{os::fd::FromRawFd, sync::{Mutex, atomic::{AtomicBool, Ordering}}};
 
 struct Job {
     task: PaperTask,
+    tips_directory: Option<std::path::PathBuf>,
     cancelled: AtomicBool,
     result: Mutex<Option<Result<PaperResult, String>>>,
 }
@@ -18,7 +19,18 @@ pub extern "system" fn Java_art_capycanvas_Native_paperTask(mut env: JNIEnv, _: 
     let result = (|| {
         let directory = read(&mut env, &directory)?;
         let task = PaperTask::capture(&capy_app.host.session, u32::try_from(request).ok(), directory.into())?;
-        crate::inspection::shared_owned(Job { task, cancelled: AtomicBool::new(false), result: Mutex::new(None) })
+        crate::inspection::shared_owned(Job { task, tips_directory: None, cancelled: AtomicBool::new(false), result: Mutex::new(None) })
+    })();
+    or_throw(&mut env, result, 0)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_tipListTask(mut env: JNIEnv, _: JClass, handle: jlong, directory: JString) -> jlong {
+    crate::jni_entry!(env, handle, capy_app, {
+    let result = (|| {
+        let directory = std::path::PathBuf::from(read(&mut env, &directory)?);
+        let task = PaperTask::capture(&capy_app.host.session, None, directory.clone())?;
+        crate::inspection::shared_owned(Job { task, tips_directory: Some(directory), cancelled: AtomicBool::new(false), result: Mutex::new(None) })
     })();
     or_throw(&mut env, result, 0)
     })
@@ -35,8 +47,13 @@ pub extern "system" fn Java_art_capycanvas_Native_paperWork(mut env: JNIEnv, _: 
     let name = read(&mut env, &name).unwrap_or_default();
     let job = crate::inspection::shared::<Job>(job)?;
     let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
-    let result = crate::inspection::on_worker("capy-paper", "Paper library worker failed",
-        || job.task.work(file.as_ref().map(|file| (file, name.as_str())), &job.cancelled, crate::photo_reader::read));
+    let result = crate::inspection::on_worker("capy-paper", "Paper library worker failed", || {
+        if let Some(directory) = &job.tips_directory {
+            layer_host::papers::list_tips(directory).map(PaperResult::TipEntries)
+        } else {
+            job.task.work(file.as_ref().map(|file| (file, name.as_str())), &job.cancelled, crate::photo_reader::read)
+        }
+    });
     *job.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
     })
 }
@@ -70,7 +87,7 @@ pub extern "system" fn Java_art_capycanvas_Native_paperImportTask(mut env: JNIEn
     let result = (|| {
         let directory = read(&mut env, &directory)?;
         let task = PaperTask::library_import(&capy_app.host.session, directory.into());
-        crate::inspection::shared_owned(Job { task, cancelled: AtomicBool::new(false), result: Mutex::new(None) })
+        crate::inspection::shared_owned(Job { task, tips_directory: None, cancelled: AtomicBool::new(false), result: Mutex::new(None) })
     })();
     or_throw(&mut env, result, 0)
     })

@@ -134,9 +134,7 @@ impl SelectionOptions {
             group: localizer.text(MessageId::TOOL_CONTROL_GROUP_EDGES),
             value: self.feather,
             numeric: feather_control(),
-            inputs: Vec::new(),
-            pen_tooltip: std::sync::Arc::from(""),
-            pen_range: None,
+            details: Default::default(),
         }]
     }
     pub fn controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -164,9 +162,7 @@ impl SelectionOptions {
                 group: std::sync::Arc::from(""),
                 value: values[i],
                 numeric: numeric.clone(),
-                inputs: Vec::new(),
-                pen_tooltip: std::sync::Arc::from(""),
-                pen_range: None,
+                details: Default::default(),
             })
             .collect()
     }

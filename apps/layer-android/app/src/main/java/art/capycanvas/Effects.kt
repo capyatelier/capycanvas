@@ -155,13 +155,13 @@ private fun CanvasHost.effect(action: JSONObject, moving: Boolean = false) = dis
     }
 }
 
-@Composable internal fun PropertyChoice(label: String, options: List<String>, selected: Int, enabled: Boolean = true, onOpenChanged: (Boolean) -> Unit = {}, modifier: Modifier = Modifier, optionEnabled: (Int) -> Boolean = { true }, optionTag: (Int) -> String = { "" }, fill: Color = LocalPalette.current.input, select: (Int) -> Unit) {
+@Composable internal fun PropertyChoice(label: String, options: List<String>, selected: Int, enabled: Boolean = true, onOpenChanged: (Boolean) -> Unit = {}, modifier: Modifier = Modifier, optionEnabled: (Int) -> Boolean = { true }, optionTag: (Int) -> String = { "" }, fill: Color = LocalPalette.current.input, fontWeight: FontWeight? = null, select: (Int) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val openChanged by rememberUpdatedState(onOpenChanged)
     fun close() { open=false;openChanged(false) }
     DisposableEffect(Unit) { onDispose { if(open)openChanged(false) } }
     Box {
-        PanelChoiceButton(options.getOrNull(selected) ?: label, modifier, enabled, fill) { openChanged(true);open = true }
+        PanelChoiceButton(options.getOrNull(selected) ?: label, modifier, enabled, fill, fontWeight) { openChanged(true);open = true }
         DropdownMenu(open, ::close) {
             options.forEachIndexed { index, text -> DropdownMenuItem(text = { Text(text,maxLines=1,overflow=TextOverflow.Ellipsis) },
                 enabled=optionEnabled(index), modifier=Modifier.testTag(optionTag(index)), onClick = { close(); select(index) }) }
@@ -310,11 +310,11 @@ private data class CurveTap(val position: Offset, val time: Long, val epoch: Lon
 }
 
 @Composable internal fun SharedCurveControl(host: CanvasHost, state: JSONObject, control: JSONObject, label: String, target: JSONObject,
-    enabled: Boolean = true, histogram: Boolean = false, gutterLabel: String? = null, minimumSize: androidx.compose.ui.unit.DpSize = androidx.compose.ui.unit.DpSize(0.dp,200.dp), overlay: @Composable BoxScope.() -> Unit = {}) {
+    enabled: Boolean = true, histogram: Boolean = false, gutterLabel: String? = null, minimumSize: androidx.compose.ui.unit.DpSize = androidx.compose.ui.unit.DpSize(0.dp,200.dp), plotFill: Color = LocalPalette.current.input, overlay: @Composable BoxScope.() -> Unit = {}) {
     val colors = LocalPalette.current
     val density = LocalDensity.current.density
     val current by rememberUpdatedState(control)
-    val key = target.optString("key", target.getString("kind"))
+    val key = target.optString("key").ifEmpty { target.optString("input").ifEmpty { target.getString("kind") } }
     val measurer = rememberTextMeasurer()
     val style = LocalTextStyle.current
     val fontDensity = LocalDensity.current
@@ -353,7 +353,7 @@ private data class CurveTap(val position: Offset, val time: Long, val epoch: Lon
                 Text(axes[1].getString("minimum"), color = colors.secondary)
             }
             Column(Modifier.weight(1f).widthIn(min = minimumSize.width)) {
-                Box(Modifier.fillMaxWidth().height(graphHeight).onSizeChanged { graphWidth = it.width }.background(colors.input)) {
+                Box(Modifier.fillMaxWidth().height(graphHeight).onSizeChanged { graphWidth = it.width }.background(plotFill)) {
                     if (histogram) ScopeGraph(host, state, "tonal_histogram", Modifier.fillMaxSize())
                     Canvas(Modifier.fillMaxSize().testTag("effect-curve").semantics { contentDescription = label }
                         .onGloballyPositioned { origin = it.positionInRoot() }.focusRequester(focus)

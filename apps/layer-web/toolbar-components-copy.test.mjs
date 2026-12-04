@@ -291,3 +291,20 @@ test('brush preview header fade keeps the panel RGB at its transparent endpoint 
   }
   assert.deepEqual(h.actions,[]);
 });
+
+test('toolbar option faces survive pen_range detail updates without rebuilding mid-scrub',t=>{
+  const h=harness(t);
+  h.root.layoutComponent({width:100,height:300},'vertical');
+  const face=h.root.querySelector('.toolbar-number-face');
+  assert.ok(face);
+  const first=h.tile();
+  Object.assign(first.component.options[0].Numeric,{description:'Brush width',inputs:['pressure'],pen_tooltip:'Pressure',pen_range:[10,40],dynamics:[]});
+  h.root.updateComponent(first);
+  const retained=h.root.querySelector('.toolbar-number-face');
+  const second=h.tile();
+  second.component.options[0].Numeric.value=24;
+  Object.assign(second.component.options[0].Numeric,{description:'Brush width',inputs:['pressure'],pen_tooltip:'Pressure',pen_range:[12,80],dynamics:[]});
+  h.root.updateComponent(second);
+  assert.strictEqual(h.root.querySelector('.toolbar-number-face'),retained);
+  assert.deepEqual(h.actions,[]);
+});

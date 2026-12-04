@@ -45,6 +45,7 @@ mod imp {
         pub caption: OnceCell<gtk::Label>,
         pub inline_caption: OnceCell<gtk::Label>,
         pub caption_description: RefCell<String>,
+        pub hint: RefCell<String>,
         pub description: OnceCell<gtk::Label>,
         pub width_reserve: OnceCell<gtk::Widget>,
         pub popover: OnceCell<gtk::Popover>,
@@ -303,7 +304,11 @@ impl NumberControl {
             label.update_property(&[gtk::accessible::Property::Description(description)]);
         }
         self.update_property(&[gtk::accessible::Property::Label(title), gtk::accessible::Property::Description(description)]);
-        if let Some(label) = imp.caption.get() { label.set_text(title); label.set_tooltip_text(Some(title)); }
+        if let Some(label) = imp.caption.get() {
+            let hint = imp.hint.borrow();
+            label.set_text(title);
+            label.set_tooltip_text(Some(if hint.is_empty() { title } else { &hint }));
+        }
         if let Some(label) = imp.description.get() { label.set_text(description); }
         let captions = layer_ui::NumericLabels::new(title, &localization);
         if let Some(display) = imp.display.get() { display.set_tooltip_text(Some(&captions.edit)); }
@@ -314,6 +319,21 @@ impl NumberControl {
             }
         }
         self.update_localization(localization);
+    }
+
+    pub(crate) fn set_hint(&self, hint: &str) {
+        if *self.imp().hint.borrow() == hint { return; }
+        *self.imp().hint.borrow_mut() = hint.to_string();
+        if let Some(label) = self.imp().caption.get() {
+            let title = self.imp().editor_title.borrow();
+            label.set_tooltip_text(Some(if hint.is_empty() { &title } else { hint }));
+        }
+        self.update_property(&[gtk::accessible::Property::Description(hint)]);
+        self.refresh_feedback();
+    }
+
+    pub(crate) fn track_suffix(&self, suffix: &impl IsA<gtk::Widget>) {
+        if let Some(grid) = self.first_child().and_downcast::<gtk::Grid>() { grid.attach(suffix, 2, 1, 1, 1); }
     }
 
     pub(crate) fn update_localization(&self, localization: std::sync::Arc<layer_ui::Localizer>) {
@@ -1447,7 +1467,8 @@ impl NumberControl {
             self.set_tooltip_text(Some(&message));
         } else {
             self.remove_css_class("error");
-            self.set_tooltip_text(self.has_css_class("number-inline").then(|| self.imp().editor_title.borrow().clone()).as_deref());
+            let hint = self.imp().hint.borrow().clone();
+            self.set_tooltip_text(if self.has_css_class("number-inline") { Some(self.imp().editor_title.borrow().clone()) } else { (!hint.is_empty()).then_some(hint) }.as_deref());
         }
     }
     fn text_input(&self, text: &str) -> Result<layer_ui::NumericValue, ()> {

@@ -251,18 +251,10 @@ pub(crate) enum StampPurpose { Dab, Taper, Pad, Swatch(u32) }
 impl StampPurpose {
     fn kept(self, owner: ToolbarContext, context: ToolbarContext) -> bool { owner == context || matches!(self, Self::Swatch(_)) }
 }
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PadStroke {
-    pub points: std::sync::Arc<[crate::PadPoint]>,
-    pub is_pen: bool,
-    pub measured_tilt: bool,
-    pub barrel_twist: bool,
-    pub synthetic: bool,
-}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PadGeometry { pub size: [f32; 2], pub scale: f32 }
 impl PadGeometry {
-    fn tip_scale(self, tip: f32) -> f32 { (PAD_TIP_HEIGHT * self.size[1] / tip.max(0.01)).min(1.) }
+    fn tip_scale(self, tip: f32) -> f32 { PAD_TIP_HEIGHT * self.size[1] / tip.max(0.01) }
     fn frame(self, scale: f32) -> (Rect, [u32; 2]) {
         let [width, height] = self.size;
         let columns = ((width * self.scale / 4.).round() as u32 * 4).clamp(4, MAX_BRUSH_STAMP_SIDE);
@@ -270,9 +262,9 @@ impl PadGeometry {
         (Rect { min: Point { x: 0., y: 0. }, max: Point { x: width / scale, y: height / scale } }, [columns, rows])
     }
 }
-pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<(PadStroke, PadGeometry)>);
+pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<PadGeometry>);
 
-const PAD_TIP_HEIGHT: f32 = 0.45;
+const PAD_TIP_HEIGHT: f32 = 0.55;
 const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];
@@ -284,37 +276,52 @@ pub fn swatch_stroke() -> impl Iterator<Item = [f32; 3]> {
         [26. + 348. * t, 37. + 13. * (t * std::f32::consts::TAU).sin(), 0.16 + 0.84 * (t * std::f32::consts::PI).sin().max(0.).powf(0.65)]
     })
 }
-pub const MAX_PAD_POINTS: usize = 4096;
 
-pub(crate) fn sample_pad_stroke([width, height]: [f32; 2]) -> PadStroke {
-    let samples = 120;
-    let points: std::sync::Arc<[crate::PadPoint]> = (0..=samples).map(|i| {
+pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -> Vec<layer_engine::PenEvent> {
+    let samples = 120u32;
+    let flags = layer_engine::SampleFlags(
+        layer_engine::SampleFlags::PRIMARY.0
+            | layer_engine::SampleFlags::MEASURED_TILT.0
+            | layer_engine::SampleFlags::BARREL_TWIST.0,
+    );
+    (0..=samples).map(|i| {
         let t = i as f32 / samples as f32;
-        crate::PadPoint {
-            x: width * (0.08 + 0.84 * t),
-            y: height * (0.5 + 0.16 * (std::f32::consts::TAU * t).sin()),
-            pressure: 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.).powf(0.7),
-            tilt: [layer_core::BrushDryMedia::WRITING_TILT_RADIANS, 0.0],
-            twist: 0.35 * (std::f32::consts::PI * t).sin().max(0.),
-            elapsed_micros: i as u32 * PAD_SYNTHETIC_STEP_MICROS,
+        let x = width * (0.08 + 0.84 * t);
+        let y = height * (0.5 + 0.16 * (std::f32::consts::TAU * t).sin());
+        let pressure = 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.).powf(0.7);
+        let twist = 0.35 * (std::f32::consts::PI * t).sin().max(0.);
+        let phase = if i == 0 {
+            layer_engine::PenPhase::Down
+        } else if i == samples {
+            layer_engine::PenPhase::Up
+        } else {
+            layer_engine::PenPhase::Move
+        };
+        layer_engine::PenEvent {
+            device_id: 1,
+            sequence: u64::from(i),
+            timestamp_ns: u64::from(i * PAD_SYNTHETIC_STEP_MICROS) * 1_000,
+            view_revision: 0,
+            surface_position: Point { x: x * surface_scale, y: y * surface_scale },
+            pressure,
+            tilt_radians: [layer_core::BrushDryMedia::WRITING_TILT_RADIANS, 0.0],
+            twist_radians: twist,
+            distance: 0.0,
+            phase,
+            tool: layer_engine::ToolKind::Mouse,
+            flags,
         }
-    }).collect();
-    PadStroke { points, is_pen: false, measured_tilt: true, barrel_twist: true, synthetic: true }
+    }).collect()
 }
 
-fn pad_events(stroke: &PadStroke, surface_scale: f32) -> Vec<layer_engine::PenEvent> {
-    let timed = stroke.points.iter().any(|p| p.elapsed_micros > 0);
+fn swatch_events(tilt: f32) -> Vec<layer_engine::PenEvent> {
     let mut flags = layer_engine::SampleFlags::PRIMARY;
-    if stroke.measured_tilt {
+    if tilt != 0. {
         flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0;
     }
-    if stroke.barrel_twist {
-        flags.0 |= layer_engine::SampleFlags::BARREL_TWIST.0;
-    }
-    let tool = if stroke.is_pen { layer_engine::ToolKind::Pen } else { layer_engine::ToolKind::Mouse };
-    let last = stroke.points.len().saturating_sub(1);
-    stroke.points.iter().enumerate().map(|(i, p)| {
-        let elapsed_micros = if timed { p.elapsed_micros } else { i as u32 * PAD_SYNTHETIC_STEP_MICROS };
+    let points: Vec<[f32; 3]> = swatch_stroke().collect();
+    let last = points.len().saturating_sub(1);
+    points.into_iter().enumerate().map(|(i, [x, y, pressure])| {
         let phase = if i == 0 {
             layer_engine::PenPhase::Down
         } else if i == last {
@@ -325,15 +332,15 @@ fn pad_events(stroke: &PadStroke, surface_scale: f32) -> Vec<layer_engine::PenEv
         layer_engine::PenEvent {
             device_id: 1,
             sequence: i as u64,
-            timestamp_ns: u64::from(elapsed_micros) * 1_000,
+            timestamp_ns: (i as u64) * u64::from(PAD_SYNTHETIC_STEP_MICROS) * 1_000,
             view_revision: 0,
-            surface_position: Point { x: p.x * surface_scale, y: p.y * surface_scale },
-            pressure: p.pressure,
-            tilt_radians: p.tilt,
-            twist_radians: p.twist,
+            surface_position: Point { x, y },
+            pressure,
+            tilt_radians: [tilt, 0.0],
+            twist_radians: 0.0,
             distance: 0.0,
             phase,
-            tool,
+            tool: layer_engine::ToolKind::Mouse,
             flags,
         }
     }).collect()
@@ -361,7 +368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
         self.preview_key_with(purpose, self.engine().configured_brush().clone(), None)
     }
-    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<(PadStroke, PadGeometry)>) -> PreviewKey {
+    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<PadGeometry>) -> PreviewKey {
         let document = self.engine().document();
         let paper = brush.grain.is_some().then(|| std::sync::Arc::new(document.paper(document.working.target)));
         (purpose, brush, paper, pad)
@@ -416,16 +423,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Swatch(_) => {
                 brush.diameter = SWATCH_DIAMETER;
                 let swatch_tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) { std::f32::consts::FRAC_PI_4 } else { 0. };
-                let swatch = PadStroke {
-                    points: swatch_stroke().map(|[x, y, pressure]| crate::PadPoint {
-                        x, y, pressure, tilt: [swatch_tilt, 0.], twist: 0., elapsed_micros: 0,
-                    }).collect(),
-                    is_pen: false,
-                    measured_tilt: swatch_tilt != 0.,
-                    barrel_twist: false,
-                    synthetic: true,
-                };
-                let events = pad_events(&swatch, 1.);
+                let events = swatch_events(swatch_tilt);
                 let (resolved, points, mut dabs) = self
                     .engine()
                     .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
@@ -435,20 +433,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (points, dabs)
             }
             StampPurpose::Pad => {
-                let (stroke, pad) = pad.ok_or("The pad has no size")?;
-                let events = pad_events(&stroke, pad.scale);
-                let mut tip_brush = if !stroke.measured_tilt
-                    && stroke.points.first().is_none_or(|p| p.tilt == [0., 0.])
-                    && brush.contact.is_some_and(|c| c.dry.is_some())
-                {
-                    let mut b = brush.clone();
-                    if let Some(c) = &mut b.contact {
-                        c.dry = c.dry.map(layer_core::BrushDryMedia::without_tilt);
-                    }
-                    b
-                } else {
-                    brush.clone()
-                };
+                let pad = pad.ok_or("The pad has no size")?;
+                let events = sample_pad_events(pad.size, pad.scale);
+                let mut tip_brush = brush.clone();
                 tip_brush.taper.mode = TaperMode::Off;
                 let tip = resolve_single(&tip_brush, &[point(0., 0)])?
                     .iter()
@@ -464,7 +451,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             &events,
                             surface_to_document,
                             scale * pad.scale,
-                            !stroke.synthetic,
+                            false,
                         )
                         .map_err(|e| e.to_string())?;
                     if dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == PAD_FIT_ATTEMPTS {
@@ -538,6 +525,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn brush_pad_stamp(&mut self, known_request: Option<u64>) -> Result<Option<BrushStamp>, String> {
         if self.state().brush_settings.is_none() { return Err("Brush Settings is closed".into()); }
+        if !self.brush_editable() { return Ok(None); }
         let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
         let key = self.preview_key_with(StampPurpose::Pad, self.engine().configured_brush().clone(), Some(pad));
@@ -547,12 +535,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn stamp_for(&mut self, context: ToolbarContext, key: PreviewKey, known_request: Option<u64>, tool: Tool) -> Result<Option<BrushStamp>, String> {
         self.receive_brush_stamps();
         if let Some(failure) = self.brush_stamps.failure.take() { return Err(failure); }
+        let strict_key = matches!(key.0, StampPurpose::Pad | StampPurpose::Swatch(_));
         let slot = self.brush_stamps.ready.iter().position(|(_, ready, _)| ready.0 == key.0);
-        let delivered = slot.and_then(|slot| self.brush_stamps.ready.get_mut(slot)).filter(|(_, _, stamp)| !stamp.alpha.is_empty())
+        let delivered = slot
+            .and_then(|slot| self.brush_stamps.ready.get_mut(slot))
+            .filter(|(_, ready_key, stamp)| !stamp.alpha.is_empty() && (!strict_key || *ready_key == key))
             .map(|(_, _, stamp)| { let alpha = std::mem::take(&mut stamp.alpha); BrushStamp { alpha, ..stamp.clone() } });
         let ready = slot.and_then(|slot| self.brush_stamps.ready.get(slot));
-        let current = ready.is_some_and(|(_, k, stamp)|
-            *k == key &&
+        let matches_key = ready.is_some_and(|(_, k, _)| *k == key);
+        let current = ready.is_some_and(|(_, _, stamp)|
+            matches_key &&
             (known_request == Some(stamp.request_id) || delivered.as_ref().is_some_and(|d| d.request_id == stamp.request_id)));
         if self.brush_stamps.flight.is_none() && !current {
             let (request, extent) = self.stamp_request_for(key.clone(), tool)?;
@@ -562,7 +554,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.brush_stamps.flight = Some((id, context, key, extent));
             }
         }
-        Ok(delivered.or_else(|| slot.and_then(|slot| self.brush_stamps.ready.get(slot)).map(|(_, _, stamp)| stamp.clone()))
+        let fallback = slot
+            .and_then(|slot| self.brush_stamps.ready.get(slot))
+            .filter(|(_, _, stamp)| !strict_key || matches_key || known_request == Some(stamp.request_id))
+            .map(|(_, _, stamp)| stamp.clone());
+        Ok(delivered.or(fallback)
             .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.document_scale(); stamp }))
     }
 }

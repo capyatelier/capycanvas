@@ -9161,4 +9161,185 @@ fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
     }
 }
 
+#[test]
+fn paintbrush_preview_strip_matches_downsampled_canvas_stroke() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let pad_w = 536.0_f32;
+    let pad_h = 64.0_f32;
+    let mut req_id = 70_000u64;
+
+    let interior_metrics = |grid: &[f32], w: usize, h: usize| -> (f32, f32, f32) {
+        let inside = |x: usize, y: usize| -> bool {
+            if x < 2 || y < 2 || x + 2 >= w || y + 2 >= h {
+                return false;
+            }
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if grid[(y as i32 + dy) as usize * w + (x as i32 + dx) as usize] <= 0.60 {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        let mut sum = 0.0_f64;
+        let mut sum2 = 0.0_f64;
+        let mut n = 0usize;
+        let mut dx_sum = 0.0_f64;
+        let mut dx_n = 0usize;
+        for y in 2..h.saturating_sub(2) {
+            for x in 2..w.saturating_sub(2) {
+                if !inside(x, y) {
+                    continue;
+                }
+                let v = grid[y * w + x];
+                sum += f64::from(v);
+                sum2 += f64::from(v) * f64::from(v);
+                n += 1;
+                if inside(x + 1, y) {
+                    dx_sum += f64::from((v - grid[y * w + x + 1]).abs());
+                    dx_n += 1;
+                }
+            }
+        }
+        let mean = if n > 0 { sum / n as f64 } else { 0.0 };
+        let var = if n > 0 { (sum2 / n as f64 - mean * mean).max(0.0) } else { 0.0 };
+        let mean_dx = if dx_n > 0 { dx_sum / dx_n as f64 } else { 0.0 };
+        (mean as f32, var.sqrt() as f32, mean_dx as f32)
+    };
+
+    let downsample_canvas = |px: &[[f32; 4]], cw: usize, ch: usize, bw: f32, bh: f32, ow: usize, oh: usize| -> Vec<f32> {
+        let mut out = vec![0.0_f32; ow * oh];
+        for oy in 0..oh {
+            let y0 = ((oy as f32) * bh / oh as f32).floor().max(0.0) as usize;
+            let y1 = (((oy + 1) as f32) * bh / oh as f32).ceil().min(ch as f32) as usize;
+            for ox in 0..ow {
+                let x0 = ((ox as f32) * bw / ow as f32).floor().max(0.0) as usize;
+                let x1 = (((ox + 1) as f32) * bw / ow as f32).ceil().min(cw as f32) as usize;
+                let mut acc = 0.0_f64;
+                let mut cnt = 0usize;
+                for cy in y0..y1.max(y0 + 1).min(ch) {
+                    for cx in x0..x1.max(x0 + 1).min(cw) {
+                        acc += f64::from(px[cy * cw + cx][3]);
+                        cnt += 1;
+                    }
+                }
+                out[oy * ow + ox] = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
+            }
+        }
+        out
+    };
+
+    for (label, paper_name, ppi, diameter) in [
+        ("cold_press_236ppi_92px", "cold_press", 236.0_f64, 92.0_f32),
+        ("cold_press_144ppi_92px", "cold_press", 144.0_f64, 92.0_f32),
+        ("drawing_paper_300ppi_92px", "drawing_paper", 300.0_f64, 92.0_f32),
+        ("drawing_paper_300ppi_200px", "drawing_paper", 300.0_f64, 200.0_f32),
+    ] {
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = diameter;
+        let tip_scale = 0.55 * pad_h / diameter;
+        let bw = pad_w / tip_scale;
+        let bh = pad_h / tip_scale;
+        let extent = [bw.ceil() as u32, bh.ceil() as u32];
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let tid = target(&doc);
+
+        let paper_tex = layer_core::paper::built_in_paper(paper_name).unwrap().texture.clone().unwrap();
+        let px_per_mm = ppi / 25.4;
+        let paper_binding = layer_core::paper::PaperBinding {
+            surface: Arc::new(layer_core::paper::PaperSurface {
+                texture: paper_tex,
+                mapping: layer_core::Affine64([px_per_mm, 0.0, 0.0, px_per_mm, 0.0, 0.0]),
+            }),
+            target_offset: [0, 0],
+        };
+        r.prepare_paper_binding(&paper_binding, crate::startup::BRUSH).unwrap();
+        while !r.paper_ready(
+            &DabStyle { paper: Some(paper_binding.clone()), ..DabStyle::for_brush(&brush, StrokeTool::Brush) },
+            crate::startup::BRUSH,
+        ).unwrap() {
+            r.advance_papers(true, None).unwrap();
+        }
+
+        let samples = 120u32;
+        let points: Arc<[layer_core::StrokePoint]> = (0..=samples)
+            .map(|i| {
+                let t = i as f32 / samples as f32;
+                let x = bw * (0.08 + 0.84 * t);
+                let y = bh * (0.5 + 0.16 * (std::f32::consts::TAU * t).sin());
+                let pressure = 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.0).powf(0.7);
+                let twist = 0.35 * (std::f32::consts::PI * t).sin().max(0.0);
+                layer_core::StrokePoint {
+                    position: Point { x, y },
+                    pressure,
+                    tilt: [layer_core::BrushDryMedia::WRITING_TILT_RADIANS, 0.0],
+                    twist,
+                    elapsed_micros: i * 5_000,
+                }
+            })
+            .collect();
+        let mut stroke = layer_core::Stroke::new(StrokeId(req_id), tid, StrokeTool::Brush, brush.clone(), points).unwrap();
+        stroke.pen_up = true;
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, color.space, &mut dabs);
+        let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        style.paper = Some(paper_binding);
+
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, req_id, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let canvas_px = canonical_pixels(&mut r);
+
+        for (scale_label, ow, oh) in [("1x", 536u32, 64u32), ("2x", 1024u32, 122u32)] {
+            req_id += 1;
+            let req = BrushStampRequest {
+                style: style.clone(),
+                dabs: dabs.clone(),
+                bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: bw, y: bh } },
+                shape_strength: None,
+                size: [ow, oh],
+            };
+            loop {
+                if r.request_brush_stamp(req_id, &req).unwrap() {
+                    break;
+                }
+                r.advance_papers(true, None).unwrap();
+            }
+            let prev = loop {
+                if let Some(res) = r.take_brush_stamp() {
+                    break res.unwrap();
+                }
+                r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+            };
+            let prev_f: Vec<f32> = prev.bytes.iter().map(|&b| f32::from(b) / 255.0).collect();
+            let canvas_ds = downsample_canvas(&canvas_px, extent[0] as usize, extent[1] as usize, bw, bh, ow as usize, oh as usize);
+            let (cm, cstd, cdx) = interior_metrics(&canvas_ds, ow as usize, oh as usize);
+            let (pm, pstd, pdx) = interior_metrics(&prev_f, ow as usize, oh as usize);
+            let mut sq = 0.0_f64;
+            let mut n = 0usize;
+            for (&a, &b) in canvas_ds.iter().zip(&prev_f) {
+                if a > 0.35 || b > 0.35 {
+                    let d = f64::from(a - b);
+                    sq += d * d;
+                    n += 1;
+                }
+            }
+            let rms = (sq / n.max(1) as f64).sqrt();
+            assert!(
+                rms < 0.025 && (cm - pm).abs() < 0.015 && (cstd - pstd).abs() < 0.015,
+                "{label} {scale_label}: preview strip drifted from downsampled canvas stroke (canvas=({cm:.4},{cstd:.4},{cdx:.4}) preview=({pm:.4},{pstd:.4},{pdx:.4}) rms={rms:.4})"
+            );
+        }
+    }
+}
+
+
 

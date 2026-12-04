@@ -8,8 +8,10 @@ import { colorTouchInput } from './color-touch.js';
 import { createRangeControl } from './range-control.js';
 import { actionField, checklistField, choiceField } from './toolbar-components.js';
 import {gradientEditor} from './gradient.js';
-// DOM widgets for shared editor models. Rust owns tool/color/geometry policy.
-export function createEditorPanels({ selectionUi, app, wasmModule, state, element, button, icon, dropdown, numberField, dispatch, asset, wake, applyChange, contentChanged, showContext }) {
+import {createPenButton} from './brush-settings.js';
+const OWN_BRUSH_FIRST = 1 << 24;
+const brushSwatches = new Map();
+export function createEditorPanels({ selectionUi, app, wasmModule, state, element, button, icon, dropdown, numberField, dispatch, asset, wake, applyChange, contentChanged, showContext, rasterWorker }) {
   const catalog=liveCopy(app,"catalog"),copy=catalog.native_copy;
   const updates = new Map(), navigators = new Map(), pendingPaints = new Set();
   let positioning = 0, nextNavigator = 1;
@@ -35,13 +37,66 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
     return root;
   };
   function toolSet(root, panel, readView) {
-    let key = "", rows = [], view, dirty=true, layoutWidth=0;
+    let key = "", rows = [], view, dirty=true, layoutWidth=0, swatchFrame=0, lastChosen=null;
     root.style.setProperty('--tool-preview-height',`${catalog.tool_preview_metrics.preview_height}px`);
     root.style.setProperty('--tool-preview-minimum',`${catalog.tool_preview_metrics.minimum_height}px`);
     root.style.setProperty('--tool-caption-opacity',String(catalog.tool_preview_metrics.caption_opacity));
     const resize=new ResizeObserver(()=>{dirty=true;arrange();});resize.observe(root);
-    root.disposeView=()=>resize.disconnect();
+    root.disposeView=()=>{resize.disconnect();if(swatchFrame)cancelAnimationFrame(swatchFrame);swatchFrame=0;};
     root.arrangeEditor=arrange;
+    function drawSwatch(canvas, bitmap, theme) {
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width; canvas.height = bitmap.height;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(bitmap, 0, 0);
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.fillStyle = theme === 'dark' ? 'rgb(246, 245, 244)' : 'rgb(36, 31, 49)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.globalCompositeOperation = 'source-over';
+    }
+    let swatchBusy = false;
+    async function pollSwatches() {
+      swatchFrame = 0;
+      if (!root.isConnected || !view) return;
+      if (swatchBusy) return;
+      swatchBusy = true;
+      const theme = state().theme;
+      let pending = false;
+      try {
+        for (const row of rows) {
+          if (!row.ownCanvas) continue;
+          const item = view[row.kind]?.[row.index];
+          const id = item?.preview;
+          if (id == null || id < OWN_BRUSH_FIRST) continue;
+          const cached = brushSwatches.get(id);
+          const known = cached?.theme === theme ? cached.request_id : undefined;
+          const stamp = app.brush_swatch(id, known);
+          if (!stamp) { pending = true; continue; }
+          if (stamp.pending) pending = true;
+          if (stamp.alpha?.length && stamp.request_id !== cached?.request_id) {
+            const bitmap = await rasterWorker({ operation: 'alpha-image', metadata: { width: stamp.width, height: stamp.height }, buffers: [stamp.alpha] });
+            const prev = brushSwatches.get(id);
+            if (prev?.bitmap && prev.bitmap !== bitmap) prev.bitmap.close();
+            brushSwatches.set(id, { request_id: stamp.request_id, theme, bitmap });
+          } else if (cached && cached.theme !== theme) {
+            cached.theme = theme;
+          }
+          const ready = brushSwatches.get(id);
+          if (ready?.bitmap && row.ownCanvas.isConnected) {
+            drawSwatch(row.ownCanvas, ready.bitmap, theme);
+          }
+        }
+      } catch (error) {
+        console.error(error);
+      } finally {
+        swatchBusy = false;
+        if (pending && root.isConnected && !swatchFrame) swatchFrame = requestAnimationFrame(pollSwatches);
+      }
+    }
     function arrange(){
       const groups=root.querySelector('.tool-groups'),width=root.clientWidth;
       if(!width||!view||!dirty&&layoutWidth===width)return;
@@ -68,39 +123,73 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
       root.classList.toggle('tool-set-rows',view.groups_are_rows);
       for(const [name,value]of [['group-height',view.group_height],['group-min-width',view.group_min_width],['plain-height',view.plain_height],['gap',view.gap],['spacing',view.spacing]])root.style.setProperty(`--tool-${name}`,`${value}px`);
 
-      const next = JSON.stringify([view.groups, view.subtools].map(items => items.map(({label,selected,enabled,disabled_reason,...item})=>item)),(_,value)=>typeof value==='bigint'?String(value):value);
+      const next = JSON.stringify([view.groups, view.subtools].map(items => items.map(({label,selected,enabled,disabled_reason,changed,tap_action,...item})=>item)),(_,value)=>typeof value==='bigint'?String(value):value);
+      let rebuilt = false;
       if (next !== key) {
+        rebuilt = true;
         key = next; rows = []; dirty=true; resize.disconnect();resize.observe(root);root.replaceChildren();
         for (const [kind, items] of [["groups",view.groups], ["subtools",view.subtools]]) {
           if (!items.length) continue;
           if (kind === "subtools" && view.groups.length) root.append(element("div", "tool-set-divider"));
           const list = element("div", `tool-${kind}`); root.append(list);
           for (const [index,item] of items.entries()) {
-            const node = button("", () => dispatch(item.action), "tool-choice-button");
+            const isBrush = item.action.type === 'select_brush';
+            const node = button("", () => {
+              const latest = view?.[kind]?.[index];
+              dispatch(latest?.tap_action ?? latest?.action ?? item.action);
+            }, "tool-choice-button");
             node.bubbleChoice = item.action;
             if(app.bubble_grab({type:'choice',action:item.action}))node.dataset.bubbleSource='';
             if(item.action.type==='color_picker')node.dataset.pickerStyle='';
-            let image;
+            if (isBrush) {
+              node.dataset.brushId = String(item.action.id);
+              node.dataset.context = JSON.stringify({ kind: 'brush', id: item.action.id });
+              node.menuTarget = { kind: 'layer_row' };
+              node.menuModel = () => view?.edit ? app.brush_menu(item.action.id) : null;
+            }
+            let image, ownCanvas = null;
             if (item.preview != null) {
-              image = element("img", "brush-preview"); image.alt = ""; image.draggable = false;
+              if (item.preview >= OWN_BRUSH_FIRST) {
+                ownCanvas = element("canvas", "brush-preview");
+                image = ownCanvas;
+              } else {
+                image = element("img", "brush-preview"); image.alt = ""; image.draggable = false;
+              }
               node.append(image); node.dataset.brush = item.preview;
             }
             const label = element("span", "tool-choice-label");
             if(item.preview!=null){const slot=element('span','tool-caption-surface tool-caption-icon');slot.append(icon(item.icon));label.append(slot);}
             else {const glyph=element('span','tool-choice-icon');glyph.append(icon(item.icon));label.append(glyph);}
             const name=element("span", "tool-choice-name");
-            if(item.preview!=null){const surface=element('span','tool-caption-surface tool-caption-name');surface.append(name);label.append(surface);}else label.append(name);
+            let dot = null;
+            if(item.preview!=null){
+              const surface=element('span','tool-caption-surface tool-caption-name');
+              dot = element('span', 'brush-setting-dot tool-set-changed');
+              dot.dataset.toolSetChanged = '';
+              dot.hidden = true;
+              surface.append(dot, name);
+              label.append(surface);
+            }else label.append(name);
             resize.observe(name);
-            node.append(label); list.append(node); rows.push({node,name,image,kind,index});
+            node.append(label); list.append(node); rows.push({node,name,image,ownCanvas,dot,kind,index});
           }
         }
         contentChanged(panel);
       }
-      for (const {node,name,image,kind,index} of rows) {
+      let hasOwn = false, selectedBrushId = null, selectedNode = null;
+      for (const {node,name,image,ownCanvas,dot,kind,index} of rows) {
         const item=view[kind][index];if(name.textContent!==item.label){name.textContent=item.label;dirty=true;}node.disabled=item.enabled===false;node.classList.toggle('unavailable-tool',item.enabled!==false&&!!item.disabled_reason);node.dataset.toolChoice=item.label;node.setAttribute("aria-label",item.label);node.title=item.disabled_reason??app.action_tooltip(item.label,item.action);
-        if(image){const source=asset(`brush-previews/${item.preview}-${state().theme}.webp`);if(image.getAttribute('src')!==source)image.src=source;}
+        if(dot) dot.hidden = !item.changed;
+        if(ownCanvas){ hasOwn = true; }
+        else if(image){const source=asset(`brush-previews/${item.preview}-${state().theme}.webp`);if(image.getAttribute('src')!==source)image.src=source;}
         const pressed=String(item.selected);if(node.getAttribute("aria-pressed")!==pressed)node.setAttribute("aria-pressed",pressed);
+        if(item.selected && item.action.type === 'select_brush'){ selectedBrushId = item.action.id; selectedNode = node; }
       }
+      if (selectedNode && (rebuilt || selectedBrushId !== lastChosen)) {
+        lastChosen = selectedBrushId;
+        requestAnimationFrame(() => { if (selectedNode.isConnected) selectedNode.scrollIntoView({ block: 'nearest' }); });
+      }
+      if (hasOwn && !swatchFrame) swatchFrame = requestAnimationFrame(pollSwatches);
       arrange();
     };
   }
@@ -110,8 +199,8 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
     return ()=>{for(const [element,top] of scrolled)element.scrollTop=top;};
   }
   function toolSettings(root) {
-    let key = "", numbers = [], actions = [], actionGroups = [], range, choices = [], sampler, gradient;
-    root.disposeSettings = () => { gradient?.dispose();gradient=null; range?.dispose(); numbers.forEach(([,n])=>n.dispose()); };
+    let key = "", numbers = [], pens = [], actions = [], actionGroups = [], range, choices = [], sampler, gradient, editMark = null;
+    root.disposeSettings = () => { gradient?.dispose();gradient=null; range?.dispose(); numbers.forEach(([,n])=>n.dispose()); pens.forEach(([,p])=>p.dispose()); pens=[]; };
     return () => {
       const s = state(),editing=s.layer_tools.editing_layer;
       const owner=[String(s.document_file.epoch),String(s.toolbar_context_generation),s.brush.preset,String(editing?.id??''),editing?.mask_selected,String(editing?.mask_id??'')];
@@ -123,7 +212,7 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
         const picker=s.color_picker;
         const next=JSON.stringify([owner,picker.can_sample_layer,picker.sample_sizes]);
         if(key!==next){
-          key=next;root.disposeSettings();range=null;numbers=[];root.replaceChildren();
+          key=next;root.disposeSettings();range=null;numbers=[];editMark=null;root.replaceChildren();
           const choice=(id,label,values,select)=>{
             const row=element('label','picker-setting'),input=dropdown(label,select);row.append(element('span','',label),input);
             input.dataset.pickerSetting=id;input.update({choices:values.map(([value,label])=>({value,label}))});root.append(row);return input;
@@ -138,15 +227,16 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
         }
         sampler.source.update({value:picker.layer});sampler.size.update({value:picker.sample_width});return;
       }
-      const next = JSON.stringify([owner,s.tool_settings.map(f=>[f.id,compact?f.numeric:f.numeric.kind,f.group_id]),s.tool_actions.map(a=>[a.command,a.checkable]),s.tool_extra.map(o=>o.Choice?[o.Choice.id,o.Choice.items.map(i=>[i.icon,i.action])]:o.Checklist?[o.Checklist.id,o.Checklist.items.map(i=>i.action)]:["gradient",o.Gradient.gradient.destination])],(k,v)=>k==='endpoint_labels'?undefined:typeof v==='bigint'?String(v):v);
+      const controls = s.key_settings ? s.tool_settings.filter(f => s.key_settings.includes(f.id)) : s.tool_settings;
+      const next = JSON.stringify([owner,controls.map(f=>[f.id,compact?f.numeric:f.numeric.kind,f.group_id,(f.dynamics?.length??0)>0]),s.tool_actions.map(a=>[a.command,a.checkable]),s.tool_extra.map(o=>o.Choice?[o.Choice.id,o.Choice.items.map(i=>[i.icon,i.action])]:o.Checklist?[o.Checklist.id,o.Checklist.items.map(i=>i.action)]:["gradient",o.Gradient.gradient.destination])],(k,v)=>k==='endpoint_labels'?undefined:typeof v==='bigint'?String(v):v);
       if (next !== key) {
         const restoreScroll=holdScroll(root);
         const previousBody=root.querySelector('.tool-settings-body'),focused=document.activeElement;
         const retainedChoice=previousBody?.contains(focused)&&focused.matches('[data-tool-action-group]')?focused:null;
         const retainedRows=new Map();
-        key = next; root.disposeSettings(); range=null;
+        key = next; root.disposeSettings(); range=null; editMark=null;
         for(const child of [...root.children])if(child!==previousBody)child.remove();
-        numbers=[]; actions=[]; actionGroups=[]; choices=[]; let group="";
+        numbers=[]; pens=[]; actions=[]; actionGroups=[]; choices=[]; let group="";
         const modes=element('div','tool-mode-section'),body=element('div','tool-settings-body');
         const modeGroups=new Map();
         for(const spec of s.tool_actions.filter(a=>a.segmented)){
@@ -182,7 +272,7 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
           choices.push([spec.id,field]);
           if(spec.beside)beside.set(spec.beside,{spec,bar});else if(spec.before)before.set(spec.before,{spec,bar});else body.append(bar);
         }
-        for (const field of s.tool_settings) {
+        for (const field of controls) {
           if (compact && field.id==='tonal_upper') continue;
           if (compact && field.id==='tonal_lower') {
             const bounds=[field,s.tool_settings.find(f=>f.id==='tonal_upper')];
@@ -201,6 +291,12 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
           node.onReset=()=>{if(key===next)dispatch({type:'reset_tool_setting',id:field.id});};
           if(field.preview)node.onEditPhase=phase=>{if(key===next)dispatch({type:'tool_setting_contact',id:field.id,phase});};
           node.dataset.toolSetting=field.id;
+          if((field.dynamics?.length ?? 0) && !compact && !gridGroup){
+            const pen=createPenButton({app,element,button,icon,numberField,setting:field,room:2,dispatch});
+            pen.node.dataset.toolSettingInputs=field.id;
+            node.captionSuffix(pen.node);
+            pens.push([field.id,pen]);
+          }
           if(gridGroup)node.querySelector('.number-track').hidden=true;
           if(compact||gridGroup){const row=element('label','tonal-numeric-row');row.append(element('span','',()=>state().tool_settings.find(f=>f.id===field.id)?.label??''),node);(grouped??body).append(row);}else (grouped??body).append(node);
           numbers.push([field.id,node]);
@@ -218,7 +314,7 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
           if(spec.icon_only)node.classList.add('tool-icon-action');
           let parent=body;
           if(spec.row){
-            if(!rows.has(spec.row)){const row=element('div','tool-action-row');row.dataset.toolActionRow=spec.row;body.append(row);rows.set(spec.row,row);}
+            if(!rows.has(spec.row)){const row=element('div','tool-action-row');row.dataset.toolActionRow=spec.row;if(spec.row==='brush')row.classList.add('tool-brush-actions');body.append(row);rows.set(spec.row,row);}
             parent=rows.get(spec.row);
           }
           parent.append(node);
@@ -233,7 +329,18 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
         contentChanged("tool_settings");
         restoreScroll();
       }
-      for (const [id,node] of numbers) {const field=s.tool_settings.find(f=>f.id===id);node.setControl(field.numeric);node.update(field.value);}
+      for (const [id,node] of numbers) {
+        const field=s.tool_settings.find(f=>f.id===id);
+        if(!field)continue;
+        node.setControl(field.numeric);
+        node.setHint(field.description ?? "");
+        node.setBand(field.pen_range ?? null);
+        node.update(field.value);
+      }
+      for (const [id,pen] of pens) {
+        const field=s.tool_settings.find(f=>f.id===id);
+        if(field)pen.refresh(field);
+      }
       if(range) {range.relabel(['tonal_lower','tonal_upper'].map(id=>s.tool_settings.find(f=>f.id===id)),copy.tool_controls.range_hint);range.update(['tonal_lower','tonal_upper'].map(id=>s.tool_settings.find(f=>f.id===id).value));}
       for(const [id,field] of choices)field.update(s.tool_extra.find(o=>(o.Choice??o.Checklist)?.id===id));
       if(gradient)gradient.update(s.tool_extra.find(o=>o.Gradient).Gradient);
@@ -246,14 +353,22 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
         if (field) { field.update({Action:{state:c,checkable:spec.checkable}}); continue; }
         if(!node.firstChild) {
           node.append(icon(c.icon));
+          if (spec.command === 'edit_brush') {
+            editMark = element('span', 'brush-setting-dot');
+            editMark.dataset.toolActionEditChanged = '';
+            node.append(editMark);
+          }
           if (!spec.segmented&&!spec.icon_only) node.append(element("span","",c.label));
         }
-        const caption=s.canvas_bar?.completion.find(item=>item.option.Action?.state.id===spec.command)?.label??c.label;
-        const text=node.querySelector("span");if(text)text.textContent=caption;
+        const shortLabel = spec.command === 'reset_brush' ? copy.brush_settings.reset : null;
+        const caption=shortLabel ?? s.canvas_bar?.completion.find(item=>item.option.Action?.state.id===spec.command)?.label ?? c.label;
+        const text=node.querySelector("span:not(.brush-setting-dot)");if(text)text.textContent=caption;
         node.setAttribute("aria-label", c.label);
         node.disabled=!c.enabled; node.title=c.tooltip;
+        if (spec.row === 'brush') node.hidden = !c.enabled;
         if(spec.checkable) node.setAttribute("aria-pressed",String(c.selected));
       }
+      if (editMark) editMark.hidden = !s.brush_changed;
     };
   }
   function colorWheel(root) {

@@ -161,12 +161,22 @@ pub struct ToolSetting {
     pub group: Arc<str>,
     pub numeric: NumericControl,
     pub value: f32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(flatten)]
+    pub details: ToolSettingDetails,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ToolSettingDetails {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub description: Arc<str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<crate::PenInput>,
-    #[serde(default, skip_serializing_if = "str::is_empty")]
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub pen_tooltip: Arc<str>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pen_range: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dynamics: Vec<crate::BrushSettingDynamic>,
 }
 
 impl ToolSetting {
@@ -175,12 +185,8 @@ impl ToolSetting {
         self.group = "".into();
         self
     }
-    pub(crate) fn with_pen_dynamics(mut self, brush: &BrushSnapshot, localizer: &Localizer) -> Self {
-        let (inputs, pen_tooltip, pen_range) =
-            crate::brush_settings::pen_dynamics_for_setting(brush, self.id, &self.numeric, localizer);
-        self.inputs = inputs;
-        self.pen_tooltip = pen_tooltip;
-        self.pen_range = pen_range;
+    pub(crate) fn with_details(mut self, brush: &BrushSnapshot, defaults: &BrushSnapshot, localizer: &Localizer) -> Self {
+        self.details = crate::brush_settings::setting_details(brush, defaults, self.id, &self.numeric, localizer);
         self
     }
     pub fn tooltip_localized(&self, localizer: &Localizer) -> Arc<str> {
@@ -854,6 +860,104 @@ pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
     CHOICES.iter().find(|choice| choice.id == id)
 }
 
+pub(crate) fn about(id: &str) -> Option<MessageId> {
+    Some(match row(id) {
+        "size" => MessageId::TOOL_SETTING_ABOUT_SIZE,
+        "flow" => MessageId::TOOL_SETTING_ABOUT_FLOW,
+        "strength" => MessageId::TOOL_SETTING_ABOUT_STRENGTH,
+        "opacity" => MessageId::TOOL_SETTING_ABOUT_OPACITY,
+        "hardness" => MessageId::TOOL_SETTING_ABOUT_HARDNESS,
+        "roundness" => MessageId::TOOL_SETTING_ABOUT_ROUNDNESS,
+        "spacing" => MessageId::TOOL_SETTING_ABOUT_SPACING,
+        "spacing_jitter" => MessageId::TOOL_SETTING_ABOUT_SPACING_JITTER,
+        "count" => MessageId::TOOL_SETTING_ABOUT_COUNT,
+        "count_jitter" => MessageId::TOOL_SETTING_ABOUT_COUNT_JITTER,
+        "scatter_along" => MessageId::TOOL_SETTING_ABOUT_SCATTER_ALONG,
+        "scatter_across" => MessageId::TOOL_SETTING_ABOUT_SCATTER_ACROSS,
+        "scatter_bias" => MessageId::TOOL_SETTING_ABOUT_SCATTER_BIAS,
+        "timed_emission" => MessageId::TOOL_SETTING_ABOUT_TIMED_EMISSION,
+        "angle" => MessageId::TOOL_SETTING_ABOUT_ANGLE,
+        "taper_start" => MessageId::TOOL_SETTING_ABOUT_TAPER_START,
+        "taper_end" => MessageId::TOOL_SETTING_ABOUT_TAPER_END,
+        "taper_pointiness" => MessageId::TOOL_SETTING_ABOUT_TAPER_POINTINESS,
+        "size_jitter" => MessageId::TOOL_SETTING_ABOUT_SIZE_JITTER,
+        "rotation_jitter" => MessageId::TOOL_SETTING_ABOUT_ROTATION_JITTER,
+        "flip_x" => MessageId::TOOL_SETTING_ABOUT_FLIP_X,
+        "flip_y" => MessageId::TOOL_SETTING_ABOUT_FLIP_Y,
+        "material_hardness" => MessageId::TOOL_SETTING_ABOUT_MATERIAL_HARDNESS,
+        "grain_depth" => MessageId::TOOL_SETTING_ABOUT_GRAIN_DEPTH,
+        "grain_scale" => MessageId::TOOL_SETTING_ABOUT_GRAIN_SCALE,
+        "grain_rotation" => MessageId::TOOL_SETTING_ABOUT_GRAIN_ROTATION,
+        "grain_brightness" => MessageId::TOOL_SETTING_ABOUT_GRAIN_BRIGHTNESS,
+        "grain_contrast" => MessageId::TOOL_SETTING_ABOUT_GRAIN_CONTRAST,
+        "grain_grows" => MessageId::TOOL_SETTING_ABOUT_GRAIN_GROWS,
+        "grain_turns" => MessageId::TOOL_SETTING_ABOUT_GRAIN_TURNS,
+        "stamp_hue_jitter" => MessageId::TOOL_SETTING_ABOUT_STAMP_HUE_JITTER,
+        "stamp_saturation_jitter" => MessageId::TOOL_SETTING_ABOUT_STAMP_SATURATION_JITTER,
+        "stamp_lightness_jitter" => MessageId::TOOL_SETTING_ABOUT_STAMP_LIGHTNESS_JITTER,
+        "stamp_secondary_jitter" => MessageId::TOOL_SETTING_ABOUT_STAMP_SECONDARY_JITTER,
+        "stroke_hue_jitter" => MessageId::TOOL_SETTING_ABOUT_STROKE_HUE_JITTER,
+        "stroke_saturation_jitter" => MessageId::TOOL_SETTING_ABOUT_STROKE_SATURATION_JITTER,
+        "stroke_lightness_jitter" => MessageId::TOOL_SETTING_ABOUT_STROKE_LIGHTNESS_JITTER,
+        "stroke_secondary_jitter" => MessageId::TOOL_SETTING_ABOUT_STROKE_SECONDARY_JITTER,
+        "tilt_gradation" => MessageId::TOOL_SETTING_ABOUT_TILT_GRADATION,
+        "alpha_threshold" => MessageId::TOOL_SETTING_ABOUT_ALPHA_THRESHOLD,
+        "bristle_scale" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_SCALE,
+        "bristle_load" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_LOAD,
+        "paint" => MessageId::TOOL_SETTING_ABOUT_PAINT,
+        "pull" => MessageId::TOOL_SETTING_ABOUT_PULL,
+        "dilution" => MessageId::TOOL_SETTING_ABOUT_DILUTION,
+        "average_pickup" => MessageId::TOOL_SETTING_ABOUT_AVERAGE_PICKUP,
+        "persistence" => MessageId::TOOL_SETTING_ABOUT_PERSISTENCE,
+        "pressure_refill" => MessageId::TOOL_SETTING_ABOUT_PRESSURE_REFILL,
+        "spread" => MessageId::TOOL_SETTING_ABOUT_SPREAD,
+        "streaks" => MessageId::TOOL_SETTING_ABOUT_STREAKS,
+        "sharpness" => MessageId::TOOL_SETTING_ABOUT_SHARPNESS,
+        "texture_kept" => MessageId::TOOL_SETTING_ABOUT_TEXTURE_KEPT,
+        "blend_lightness" => MessageId::TOOL_SETTING_ABOUT_BLEND_LIGHTNESS,
+        "grit" => MessageId::TOOL_SETTING_ABOUT_GRIT,
+        "stretch" => MessageId::TOOL_SETTING_ABOUT_STRETCH,
+        "swirl" => MessageId::TOOL_SETTING_ABOUT_SWIRL,
+        "edge_keeping" => MessageId::TOOL_SETTING_ABOUT_EDGE_KEEPING,
+        "detail_size" => MessageId::TOOL_SETTING_ABOUT_DETAIL_SIZE,
+        "cell_size" => MessageId::TOOL_SETTING_ABOUT_CELL_SIZE,
+        "dither_cell_size" => MessageId::TOOL_SETTING_ABOUT_DITHER_CELL_SIZE,
+        "scatter_cell_size" => MessageId::TOOL_SETTING_ABOUT_SCATTER_CELL_SIZE,
+        "swirl_size" => MessageId::TOOL_SETTING_ABOUT_SWIRL_SIZE,
+        "wet_edge" => MessageId::TOOL_SETTING_ABOUT_WET_EDGE,
+        "edge_width" => MessageId::TOOL_SETTING_ABOUT_EDGE_WIDTH,
+        "wet_flow" => MessageId::TOOL_SETTING_ABOUT_WET_FLOW,
+        "dry_flow" => MessageId::TOOL_SETTING_ABOUT_DRY_FLOW,
+        "distance" => MessageId::TOOL_SETTING_ABOUT_DISTANCE,
+        "water_load" => MessageId::TOOL_SETTING_ABOUT_WATER_LOAD,
+        "distortion" => MessageId::TOOL_SETTING_ABOUT_DISTORTION,
+        "momentum" => MessageId::TOOL_SETTING_ABOUT_MOMENTUM,
+        "smoothing_strength" => MessageId::TOOL_SETTING_ABOUT_SMOOTHING_STRENGTH,
+        "fade_steps" => MessageId::TOOL_SETTING_ABOUT_FADE_STEPS,
+        "blend_mode" => MessageId::TOOL_SETTING_ABOUT_BLEND_MODE,
+        "overlap" => MessageId::TOOL_SETTING_ABOUT_OVERLAP,
+        "anti_aliasing" => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
+        "squash_direction" => MessageId::TOOL_SETTING_ABOUT_SQUASH_DIRECTION,
+        "angle_follow" => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
+        "initial_direction" => MessageId::TOOL_SETTING_ABOUT_INITIAL_DIRECTION,
+        "scatter_radial" => MessageId::TOOL_SETTING_ABOUT_SCATTER_RADIAL,
+        "grain_placement" => MessageId::TOOL_SETTING_ABOUT_GRAIN_PLACEMENT,
+        "grain_mode" => MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE,
+        "grain_invert" => MessageId::TOOL_SETTING_ABOUT_GRAIN_INVERT,
+        "grain_new_position" => MessageId::TOOL_SETTING_ABOUT_GRAIN_NEW_POSITION,
+        "grain_keep_size" => MessageId::TOOL_SETTING_ABOUT_GRAIN_KEEP_SIZE,
+        "taper" => MessageId::TOOL_SETTING_ABOUT_TAPER,
+        "color_mixing" => MessageId::TOOL_SETTING_ABOUT_COLOR_MIXING,
+        "tip_order" => MessageId::TOOL_SETTING_ABOUT_TIP_ORDER,
+        "secondary_color" => MessageId::TOOL_SETTING_ABOUT_SECONDARY_COLOR,
+        "tip_shape" => MessageId::TOOL_SETTING_ABOUT_TIP_SHAPE,
+        "tip_images" => MessageId::TOOL_SETTING_ABOUT_TIP_IMAGES,
+        "brush_type" => MessageId::TOOL_SETTING_ABOUT_BRUSH_TYPE,
+        "texture_image" => MessageId::TOOL_SETTING_ABOUT_TEXTURE_IMAGE,
+        _ => return None,
+    })
+}
+
 pub(crate) fn home_group(id: &str) -> Option<MessageId> {
     choice(id).map(|choice| choice.group).or_else(|| DEFINITIONS.iter().find(|d| d.id == id || row(d.id) == id).and_then(|d| d.group))
 }
@@ -1318,9 +1422,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
                 group: group.map(|id| localizer.text(id)).unwrap_or_else(|| Arc::from("")),
                 numeric,
                 value,
-                inputs: Vec::new(),
-                pen_tooltip: Arc::from(""),
-                pen_range: None,
+                details: ToolSettingDetails::default(),
             }))
         })
         .collect::<Vec<_>>();
@@ -1422,6 +1524,22 @@ mod tests {
         assert_eq!(metrics.control_radius,metrics.control_height/2.);
         assert!(metrics.compound_spacing<metrics.control_spacing && metrics.control_spacing<metrics.group_spacing);
         assert!(2.*metrics.field_padding<metrics.control_height);
+    }
+
+    #[test]
+    fn every_brush_setting_and_choice_has_a_short_description_in_every_language() {
+        let ids = DEFINITIONS.iter().map(|d| row(d.id)).chain(CHOICES.iter().map(|c| c.id))
+            .chain([TAPER, COLOR_MIXING, "tip_order", "secondary_color", "tip_shape", "tip_images", "brush_type", "texture_image"]);
+        for id in ids {
+            let about = about(id).unwrap_or_else(|| panic!("{id} has no description"));
+            let english = Localizer::shared(UiLanguage::English).text(about);
+            assert!(english.split_whitespace().count() <= 12, "{id}: {english}");
+            for language in UiLanguage::ALL {
+                let text = Localizer::shared(language).text(about);
+                assert!(!text.is_empty() && text.as_ref() != about.key(), "{language:?} {id}");
+                assert!(language == UiLanguage::English || text != english, "{language:?} {id} is untranslated");
+            }
+        }
     }
 
     #[test]

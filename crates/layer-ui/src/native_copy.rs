@@ -379,8 +379,41 @@ impl PaperCopy {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct BrushSettingsCopy {
+    pub title: Arc<str>,
+    pub search: Arc<str>,
+    pub no_match: Arc<str>,
+    pub pen_dynamics: Arc<str>,
+    pub undo: Arc<str>,
+    pub undo_tooltip: Arc<str>,
+    pub redo: Arc<str>,
+    pub redo_tooltip: Arc<str>,
+    pub more: Arc<str>,
+    pub close: Arc<str>,
+    pub reset: Arc<str>,
+}
+impl BrushSettingsCopy {
+    pub fn new(l: &Localizer) -> Self {
+        Self {
+            title: l.text(MessageId::BRUSH_SETTINGS_TITLE),
+            search: l.text(MessageId::BRUSH_SETTINGS_SEARCH),
+            no_match: l.text(MessageId::BRUSH_SETTINGS_NO_MATCH),
+            pen_dynamics: l.text(MessageId::BRUSH_SETTINGS_PEN_DYNAMICS),
+            undo: l.text(MessageId::COMMAND_UNDO),
+            undo_tooltip: l.text(MessageId::BRUSH_SETTINGS_UNDO),
+            redo: l.text(MessageId::COMMAND_REDO),
+            redo_tooltip: l.text(MessageId::BRUSH_SETTINGS_REDO),
+            more: l.text(MessageId::COMMON_MORE),
+            close: l.text(MessageId::COMMON_CLOSE),
+            reset: l.text(MessageId::BRUSH_SETTINGS_RESET),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct NativeCopy {
     pub paper: PaperCopy,
+    pub brush_settings: BrushSettingsCopy,
     pub tool_controls: ToolControlCopy,
     pub sampler: SamplerCopy,
     pub search: SearchCopy,
@@ -394,6 +427,7 @@ impl NativeCopy {
     pub fn new(l: &Localizer) -> Self {
         Self {
             paper: PaperCopy::new(l),
+            brush_settings: BrushSettingsCopy::new(l),
             tool_controls: ToolControlCopy::new(l),
             sampler: SamplerCopy::new(l),
             search: SearchCopy::new(l),

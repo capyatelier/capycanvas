@@ -466,11 +466,18 @@ pub struct ToolSetItem {
     pub label: Arc<str>,
     pub icon: &'static str,
     pub action: UiAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tap_action: Option<UiAction>,
     pub selected: bool,
     /// Shared cached stroke preview, absent for non-painting tools.
     pub preview: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed: bool,
+}
+impl ToolSetItem {
+    pub fn tap_action(&self) -> &UiAction {
+        self.tap_action.as_ref().unwrap_or(&self.action)
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ToolSetView {
@@ -520,6 +527,7 @@ fn tool_set_columns_align_wrapped_rows_instead_of_greedily_packing_the_first_row
 pub struct ToolSetPresentation<'a> {
     pub groups: &'a [ToolSetItem],
     pub subtools: &'a [ToolSetItem],
+    pub edit: Option<&'a UiAction>,
     #[serde(flatten)]
     pub metrics: ToolSetPresentationMetrics,
 }
@@ -543,7 +551,8 @@ impl ToolSetView {
         let metrics = ToolSetPresentationMetrics::new(panel, sets_column, self.subtools.iter().map(|item| &item.action));
         ToolSetPresentation { metrics,
             groups: if metrics.groups_visible { &self.groups } else { &[] },
-            subtools: if metrics.subtools_visible { &self.subtools } else { &[] } }
+            subtools: if metrics.subtools_visible { &self.subtools } else { &[] },
+            edit: self.edit.as_ref() }
     }
 }
 impl ToolSetPresentationMetrics {
@@ -620,6 +629,7 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
             action: UiAction::Layer {
                 action: LayerAction::Tool { tool: canvas_tool },
             },
+            tap_action: None,
         };
         return ToolSetView { edit: None,
             groups: vec![item.clone()],
@@ -627,6 +637,17 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
         };
     }
     let active = group(brush.base);
+    let item = |id: u32, label: Arc<str>| ToolSetItem { enabled: true, disabled_reason: None,
+        label,
+        icon: icon(memory.base_id(id)),
+        action: UiAction::SelectBrush { id },
+        tap_action: None,
+        selected: id == brush.preset,
+        preview: Some(id),
+        changed: show_changed && memory.has_changes(id),
+    };
+    let mut subtools = PRESETS.iter().filter(|p| p.2 == active).map(|&(preset, label, _)| item(preset as u32, localizer.text(label))).collect();
+    memory.place_own(&mut subtools, memory.own_in(active).map(|(id, own)| item(id, Arc::from(own.name.as_str()))));
     ToolSetView { edit: None,
         groups: ToolGroup::ALL
             .into_iter()
@@ -635,25 +656,13 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
                 label: g.localized_label(localizer),
                 icon: g.icon(),
                 action: UiAction::SelectToolGroup { group: g },
+                tap_action: None,
                 selected: g == active,
                 preview: None,
                 changed: false,
             })
             .collect(),
-        subtools: PRESETS
-            .iter()
-            .filter(|p| p.2 == active)
-            .map(|&(preset, label, _)| (preset as u32, localizer.text(label)))
-            .chain(memory.own_in(active).map(|(id, own)| (id, Arc::from(own.name.as_str()))))
-            .map(|(id, label)| ToolSetItem { enabled: true, disabled_reason: None,
-                label,
-                icon: icon(memory.base_id(id)),
-                action: UiAction::SelectBrush { id },
-                selected: id == brush.preset,
-                preview: Some(id),
-                changed: show_changed && memory.has_changes(id),
-            })
-            .collect(),
+        subtools,
     }
 }
 
@@ -672,6 +681,8 @@ pub(crate) struct OwnBrush {
     pub texture: Option<crate::SavedBrushTexture>,
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub brush_type: Option<crate::BrushType>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    pub original: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1098,7 +1109,7 @@ impl ToolMemory {
         let after_last = self.brushes.keys().next_back().map_or(Some(OWN_BRUSH_FIRST), |last| last.checked_add(1));
         let copy = after_last.zip(self.next_brush).map_or(after_last, |(after, next)| Some(after.max(next))).ok_or("There is no room for another brush")?;
         self.next_brush = copy.checked_add(1);
-        self.brushes.insert(copy, OwnBrush { base, name, settings, colors, curves, tip, texture, brush_type });
+        self.brushes.insert(copy, OwnBrush { base, name, settings, colors, curves, tip, texture, brush_type, original: Some(id) });
         if let Some(panel) = self.panel.get(&id).cloned() { self.panel.insert(copy, panel); }
         Ok(copy)
     }
@@ -1187,7 +1198,11 @@ impl ToolMemory {
         if let Some(brush_type) = values.brush_type { self.brush_types.insert(id, brush_type); } else { self.brush_types.remove(&id); }
     }
     pub(crate) fn delete(&mut self, id: u32) -> Option<u32> {
-        let base = self.brushes.remove(&id)?.base;
+        let base = self.brushes.get(&id)?.base;
+        self.delete_into(id, base).then_some(base)
+    }
+    pub(crate) fn delete_into(&mut self, id: u32, into: u32) -> bool {
+        if self.brushes.remove(&id).is_none() { return false; }
         self.overrides.remove(&id);
         self.colors.remove(&id);
         self.curves.remove(&id);
@@ -1196,9 +1211,19 @@ impl ToolMemory {
         self.brush_types.remove(&id);
         self.panel.remove(&id);
         for remembered in self.tools.values_mut().chain(self.groups.values_mut()).chain(self.drawing.iter_mut()).chain(self.sculpt.iter_mut()) {
-            if *remembered == id { *remembered = base; }
+            if *remembered == id { *remembered = into; }
         }
-        Some(base)
+        true
+    }
+    pub(crate) fn place_own(&self, items: &mut Vec<ToolSetItem>, own: impl IntoIterator<Item = ToolSetItem>) {
+        let mut own = own.into_iter().filter_map(|item| match item.action { UiAction::SelectBrush { id } => Some((id, item)), _ => None }).collect::<Vec<_>>();
+        own.sort_by_key(|(id, _)| *id);
+        for (id, item) in own {
+            let at = self.brushes.get(&id).and_then(|own| own.original)
+                .and_then(|original| items.iter().position(|placed| placed.action == UiAction::SelectBrush { id: original }))
+                .map_or(items.len(), |index| index + 1);
+            items.insert(at, item);
+        }
     }
     pub(crate) fn restore(&mut self, id: u32, before: &Self) -> Result<(), String> {
         let own = before.brushes.get(&id).filter(|_| !self.brushes.contains_key(&id)).ok_or("This brush can't be restored")?;

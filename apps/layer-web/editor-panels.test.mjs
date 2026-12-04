@@ -230,3 +230,67 @@ test('Keymap import presents the shared preview text without rebuilding its entr
   assert.equal(h.importBody.children.length,1);
   preview.body='No changes';h.context.refreshKeymap({keymap});assert.equal(h.importBody.textContent,preview.body);
 });
+
+test('Brush Settings Web formSchema updates on language change and Canvas paper preview_key change',()=>{
+  const bs=readFileSync(new URL('brush-settings.js',import.meta.url),'utf8');
+  const begin=bs.indexOf('  function formSchema('),end=bs.indexOf('  function makeImageWell(',begin);
+  const context={};
+  runInNewContext(bs.slice(begin,end)+'\nglobalThis.formSchema=formSchema;',context);
+  const base=()=>({
+    preset:4,available:true,query:'',
+    shown:[{section:'tip',label:'Tip',leading_rows:2,rows:[{setting:{id:'size',label:'Size',numeric:{kind:'px'}}}],choices:[],colors:[]}],
+    tip_well:null,
+    texture_well:{label:'Texture',tiles:[{id:'paper://document',preview_key:'paper://document#drawing_paper',selected:true}],import:null},
+    pen:{note:'',active:[],unused:[]},
+  });
+  const en=base(),ja=base(),rough=base(),bigint=base();
+  ja.shown[0].label='先端';
+  rough.texture_well.tiles[0].preview_key='paper://document#rough';
+  bigint.shown[0].leading_rows=2n;
+  assert.equal(context.formSchema(en,false),context.formSchema(bigint,false),'BigInt leading_rows serializes identically');
+  assert.notEqual(context.formSchema(en,false),context.formSchema(ja,false),'language change invalidates Web section headings');
+  assert.notEqual(context.formSchema(en,false),context.formSchema(rough,false),'Canvas paper change invalidates Web texture well');
+  assert.doesNotMatch(bs,/dataset\.padRequest/,'padRequest DOM probe is removed');
+  assert.doesNotMatch(source,/dataset\.swatchRequest/,'swatchRequest DOM probe is removed');
+});
+
+test('Brush Settings Web discards stale strip bitmap after brush switch and Esc closes empty search',async()=>{
+  const bs=readFileSync(new URL('brush-settings.js',import.meta.url),'utf8');
+  let closed=0,painted=0;
+  let currentView={preset:4,available:true};
+  const pending=Promise.withResolvers();
+  const context={
+    padFrame:0,padBusy:false,padDirty:false,padToken:1,padRequest:undefined,padBitmap:null,
+    panel:{id:'p1'},
+    state:()=>({brush_settings:currentView}),
+    app:{brush_pad_stamp:()=>({request_id:10,width:8,height:4,alpha:new Uint8Array(32),pending:false})},
+    rasterWorker:()=>pending.promise,
+    paintPad:()=>{painted++;},
+    requestAnimationFrame:()=>1,
+    console,
+  };
+  const begin=bs.indexOf('  async function pollPad()'),end=bs.indexOf('  function queuePad()',begin);
+  runInNewContext(bs.slice(begin,end)+'\nglobalThis.pollPad=pollPad;',context);
+  const running=context.pollPad();
+  currentView={preset:8,available:true};
+  pending.resolve({width:8,height:4,close(){closed++;}});
+  await running;
+  assert.equal(closed,1,'stale bitmap for previous brush is closed');
+  assert.equal(painted,0,'stale bitmap is never painted on new brush');
+
+  const sent=[];
+  const listeners={};
+  const searchInput={value:'grain',addEventListener(type,fn){listeners[type]=fn;}};
+  const keyStart=bs.indexOf('    searchInput.addEventListener("keydown"');
+  const keyEnd=bs.indexOf('    searchClear =',keyStart);
+  runInNewContext(bs.slice(keyStart,keyEnd),{searchInput,send:a=>sent.push(a)});
+  let prevented=0,stopped=0;
+  const esc=()=>({key:'Escape',preventDefault(){prevented++;},stopPropagation(){stopped++;}});
+  listeners.keydown(esc());
+  assert.equal(searchInput.value,'');
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{type:'search',query:''}]);
+  listeners.keydown(esc());
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)),[{type:'search',query:''},{type:'close'}]);
+  assert.equal(prevented,2);
+  assert.equal(stopped,2);
+});

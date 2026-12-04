@@ -4724,7 +4724,8 @@ class AndroidHostTest {
             for ((context, command) in listOf("painting" to "brush", "fill" to "fill", "zoom" to "zoom", "eyedropper" to "eyedropper", "gradient" to "gradient", "crop" to "crop")) {
                 action(obj("type" to "invoke", "command" to command))
                 inspect(context, "tool_settings", theme, width)
-                val fields = state().array("tool_settings").objects()
+                val keyIds = state().optJSONArray("key_settings")?.values()?.map { it.toString() }?.toSet()
+                val fields = state().array("tool_settings").objects().filter { keyIds == null || it.getString("id") in keyIds }
                 val compound = state().array("tool_extra").objects().mapNotNull { it.optJSONObject("Choice")?.optString("beside")?.takeIf(String::isNotEmpty) }.toSet()
                 fields.filter { it.getJSONObject("numeric").getString("kind") == "slider" && it.getString("id") !in compound }.forEach { field ->
                     val id = field.getString("id")

@@ -21,14 +21,14 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     assert_eq!(shown(&s), [BrushSettingsSection::Tip], "without a query the page shows the chosen section");
     let order = view.sections.iter().map(|group| BrushSettingsSection::ALL.iter().position(|s| *s == group.section)).collect::<Vec<_>>();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
-    let listed = view.pinned.iter().chain(view.sections.iter().flat_map(|group| &group.rows)).map(|row| row.setting.id).collect::<Vec<_>>();
+    let listed = view.sections.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect::<Vec<_>>();
     assert_eq!(listed.len(), s.state.tool_settings.len());
     assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
     let size = view.row("size").unwrap();
-    assert_eq!((size.inputs.as_slice(), size.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 34 px. Click to reset."));
-    let [low, high] = size.pen_range.expect("pressure sweeps size");
+    assert_eq!((size.setting.details.inputs.as_slice(), size.setting.details.pen_tooltip.as_ref(), size.default_tooltip.as_ref()), ([crate::PenInput::Pressure].as_slice(), "Pressure", "Default: 34 px. Click to reset."));
+    let [low, high] = size.setting.details.pen_range.expect("pressure sweeps size");
     assert!(low < size.setting.value && (high - size.setting.value).abs() < 1e-3, "{low} {high}");
-    assert!(view.row("hardness").unwrap().pen_range.is_none());
+    assert!(view.row("hardness").unwrap().setting.details.pen_range.is_none());
     let stroke = view.group(BrushSettingsSection::Stroke).expect("stroke");
     let spacing = stroke.rows.iter().find(|row| row.setting.id == "spacing").expect("spacing");
     assert!(!spacing.changed);
@@ -83,14 +83,15 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
 
 #[test]
 fn tapping_the_selected_brush_opens_brush_settings_where_the_editor_exists() {
-    for platform in [Platform::Gtk, Platform::Web] {
+    for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows] {
         let mut s = session(platform);
         let (spray, eraser) = (UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }, UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 });
         s.dispatch(spray.clone()).unwrap();
         assert!(s.state.tool_set.subtools.iter().all(|item| matches!(item.action, UiAction::SelectBrush { .. })));
         assert_eq!(s.state.tool_set.tap(&eraser), eraser, "tapping another brush chooses it");
         let edit = s.state.tool_set.edit.clone();
-        if platform == Platform::Gtk {
+        assert_eq!(s.state.tool_panel_presentation(Panel::Brushes, None).edit, edit.as_ref());
+        if CommandId::EditBrush.available_on(platform) {
             assert_eq!(edit, Some(UiAction::Invoke { command: CommandId::EditBrush }));
             assert_eq!(s.state.tool_set.tap(&spray), edit.clone().unwrap(), "tapping the selected brush edits it");
             assert_eq!(s.state.tool_panel(Panel::Tools).tap(&spray), spray, "lists without Edit Brush only choose");
@@ -99,7 +100,12 @@ fn tapping_the_selected_brush_opens_brush_settings_where_the_editor_exists() {
             s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
             assert_eq!(s.state.brush_settings.as_ref().unwrap().preset, DefaultBrushPreset::Eraser as u32);
             s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
-            assert!(s.state.brush_settings.is_none());
+            let shrunk = s.state.brush_settings.as_ref().expect("panel stays open in its shrunk state");
+            assert!(!shrunk.available);
+            assert_eq!(shrunk.empty_message.as_ref(), "Choose a brush to edit");
+            assert!(shrunk.sections.is_empty());
+            s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
+            assert!(s.state.brush_settings.as_ref().unwrap().available);
         } else {
             assert_eq!((edit, s.state.tool_set.tap(&spray)), (None, spray));
             assert!(s.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).is_err() || s.state.brush_settings.is_none());
@@ -114,28 +120,28 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
     let spray = DefaultBrushPreset::Spray as u32;
     let row = |s: &UiSession<Recorder>, id: &str| s.state.brush_settings.as_ref().unwrap().row(id).unwrap().clone();
     let size = row(&s, "size");
-    let pressure = size.dynamics.iter().find(|d| d.input == PenInput::Pressure).unwrap();
+    let pressure = size.setting.details.dynamics.iter().find(|d| d.input == PenInput::Pressure).unwrap();
     assert!((pressure.setting.value - 0.85).abs() < 1e-6 && !pressure.changed);
-    assert_eq!(size.dynamics.iter().map(|d| d.input).collect::<Vec<_>>(), PenInput::ALL);
+    assert_eq!(size.setting.details.dynamics.iter().map(|d| d.input).collect::<Vec<_>>(), PenInput::ALL);
 
     s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 0.5 }).unwrap();
     let size = row(&s, "size");
-    assert!(size.changed && size.dynamics[0].changed && (size.dynamics[0].setting.value - 0.5).abs() < 1e-6);
+    assert!(size.changed && size.setting.details.dynamics[0].changed && (size.setting.details.dynamics[0].setting.value - 0.5).abs() < 1e-6);
     let mapping = s.engine.configured_brush().mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter).copied().unwrap();
     assert!((mapping.output_bias - 0.5).abs() < 1e-6 && (mapping.output_scale - 0.5).abs() < 1e-6);
 
     s.dispatch(UiAction::SetToolSetting { id: "spacing@tilt".into(), value: 0.4 }).unwrap();
     let spacing = row(&s, "spacing");
-    assert_eq!(spacing.inputs, [PenInput::Tilt]);
-    assert!(spacing.pen_range.is_some());
+    assert_eq!(spacing.setting.details.inputs, [PenInput::Tilt]);
+    assert!(spacing.setting.details.pen_range.is_some());
     assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 2);
     s.dispatch(UiAction::SetToolSetting { id: "spacing@tilt".into(), value: 0. }).unwrap();
-    assert!(row(&s, "spacing").inputs.is_empty() && !row(&s, "spacing").changed);
+    assert!(row(&s, "spacing").setting.details.inputs.is_empty() && !row(&s, "spacing").changed);
 
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 60. }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } }).unwrap();
     let size = row(&s, "size");
-    assert!(!size.changed && size.dynamics.iter().all(|d| !d.changed));
+    assert!(!size.changed && size.setting.details.dynamics.iter().all(|d| !d.changed));
     assert!(!s.tools.overrides.contains_key(&spray));
     assert!(s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 1.5 }).is_err());
     assert_eq!(s.state.brush_settings.as_ref().unwrap().section, BrushSettingsSection::Tip);
@@ -166,7 +172,7 @@ fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     let view = s.state.brush_settings.as_ref().unwrap();
     assert_eq!(view.changes, 0);
     assert!(view.changes_text.is_empty());
-    assert!(view.pinned.iter().all(|row| !row.changed));
+    assert!(!view.row("size").unwrap().changed && !view.row("flow").unwrap().changed);
     assert!(view.sections.iter().all(|group| !group.changed));
     assert!(!tool_set_changed(&s, pb));
     assert!(!reset_enabled(&s));
@@ -222,7 +228,7 @@ fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     s.dispatch(UiAction::SetToolSetting { id: "strength".into(), value: 0.35 }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
     assert_eq!(view.changes, 0);
-    assert!(view.pinned.iter().all(|row| !row.changed));
+    assert!(!view.row("size").unwrap().changed && !view.row("strength").unwrap().changed);
     assert!(!reset_enabled(&s));
 }
 
@@ -288,29 +294,64 @@ fn brush_settings_undo_steps_back_through_edits_and_a_slider_drag_is_one_step() 
 }
 
 #[test]
-fn undo_keys_step_brush_settings_while_it_is_open_and_other_shortcuts_wait() {
+fn undo_escape_f5_and_canvas_shortcuts_follow_focus_with_floating_brush_settings() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
     let spray = DefaultBrushPreset::Spray as u32;
     s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
-    let key = |s: &mut UiSession<Recorder>, key: &str, shift: bool| {
-        let modifiers = Modifiers { command: key != "b", shift, ..Default::default() };
-        let reply = s.input(UiInput::Key { latin: None, key: key.into(), pressed: true, repeat: false, modifiers, editing: true, divider: None }).unwrap();
-        s.input(UiInput::Key { latin: None, key: key.into(), pressed: false, repeat: false, modifiers, editing: true, divider: None }).unwrap();
+    let key = |s: &mut UiSession<Recorder>, key: &str, command: bool, shift: bool, editing: bool| {
+        let modifiers = Modifiers { command, shift, ..Default::default() };
+        let reply = s.input(UiInput::Key { latin: None, key: key.into(), pressed: true, repeat: false, modifiers, editing, divider: None }).unwrap();
+        s.input(UiInput::Key { latin: None, key: key.into(), pressed: false, repeat: false, modifiers, editing, divider: None }).unwrap();
         reply.handled
     };
+    assert!(key(&mut s, "f5", false, false, false), "F5 opens Brush Settings");
+    assert!(s.state.brush_settings.is_some());
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
     let revision = s.engine.document().revision;
-    assert!(key(&mut s, "z", false), "a focused slider still lets Undo reach Brush Settings");
+    assert!(key(&mut s, "z", true, false, true), "a focused slider still lets Undo reach Brush Settings");
     assert!(!s.tools.overrides.contains_key(&spray));
-    assert!(key(&mut s, "z", true));
+    assert!(key(&mut s, "z", true, true, true));
     assert_eq!(s.engine.configured_brush().spacing, 0.5);
-    assert_eq!(s.engine.document().revision, revision, "the drawing's history is untouched");
-    let tool = s.state.brush.tool;
-    assert!(!key(&mut s, "b", false));
-    assert_eq!(s.state.brush.tool, tool, "canvas shortcuts wait while Brush Settings is open");
+    assert_eq!(s.engine.document().revision, revision, "the drawing's history is untouched while panel has undo focus");
+
+    assert!(key(&mut s, "b", false, false, false), "canvas shortcuts keep working while Brush Settings is open");
+    assert_eq!(s.state.brush.tool, Tool::Brush);
+
+    s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.6 }).unwrap();
+    s.input(UiInput::Pointer {
+        id: 1,
+        kind: PointerKind::Mouse,
+        phase: ContactPhase::Down,
+        button: PointerButton::Primary,
+        position: [200., 200.],
+        time_ns: 1,
+    }).unwrap();
+    s.input(UiInput::Pointer {
+        id: 1,
+        kind: PointerKind::Mouse,
+        phase: ContactPhase::Up,
+        button: PointerButton::Primary,
+        position: [200., 200.],
+        time_ns: 2,
+    }).unwrap();
+    assert!(key(&mut s, "z", true, false, false), "Ctrl+Z undoes the drawing after touching the canvas");
+    assert_ne!(s.engine.document().revision, revision, "document undo ran");
+    assert_eq!(s.engine.configured_brush().spacing, 0.6, "brush edit stayed intact");
+
+    key(&mut s, "escape", false, false, false);
+    assert!(s.state.brush_settings.is_some(), "Esc does not close Brush Settings without panel focus");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }).unwrap();
+    assert!(key(&mut s, "escape", false, false, false), "Esc closes Brush Settings when focused");
+    assert!(s.state.brush_settings.is_none());
+
+    assert!(key(&mut s, "f5", false, false, false));
+    assert!(s.state.brush_settings.is_some());
+    assert!(key(&mut s, "f5", false, false, false), "F5 closes Brush Settings");
+    assert!(s.state.brush_settings.is_none());
 }
 
 #[test]
@@ -377,7 +418,7 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
     restored.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     assert_eq!(panel(&restored), chosen);
 
-    let mut other = session(Platform::Android);
+    let mut other = session(Platform::Windows);
     other.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     assert!(other.state.key_settings.is_none());
     assert_eq!(panel(&other).len(), other.state.tool_settings.len(), "without Brush Settings the panel keeps every setting");
@@ -408,34 +449,34 @@ fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
 }
 
 #[test]
-fn a_brush_settings_page_shows_size_and_strength_above_one_section_in_the_designed_order() {
+fn a_brush_settings_page_leads_tip_with_size_and_strength_in_the_designed_order() {
     use crate::BrushSettingsSection as S;
     assert_eq!(S::ALL, [S::Tip, S::Stroke, S::Texture, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Color, S::Blending, S::Blender, S::Mixing, S::Smoothing, S::Pen]);
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     let view = s.state.brush_settings.clone().unwrap();
-    let pinned = |view: &crate::BrushSettingsView| view.pinned.iter().map(|row| row.setting.id).collect::<Vec<_>>();
-    assert_eq!(pinned(&view), ["size", "flow"]);
-    assert!(view.sections.iter().flat_map(|group| &group.rows).all(|row| !["size", "flow"].contains(&row.setting.id)), "pinned rows leave Tip and Stroke");
+    let tip_head = |view: &crate::BrushSettingsView| view.group(S::Tip).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
+    assert_eq!(tip_head(&view), ["size", "flow"]);
+    assert!(view.sections.iter().filter(|g| g.section != S::Tip).flat_map(|group| &group.rows).all(|row| !["size", "flow", "strength"].contains(&row.setting.id)), "working rows live only at the top of Tip");
     assert_eq!((view.section, view.shown.len()), (S::Tip, 1));
     assert!(view.more.is_some(), "Tip hides unused advanced settings behind More");
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::More { section: S::Tip } }).unwrap();
     let expanded = s.state.brush_settings.clone().unwrap();
-    assert_eq!(expanded.more.as_deref(), None);
+    let fewer = expanded.more.clone().expect("an opened page offers Fewer settings");
+    assert_eq!((fewer.label.as_ref(), fewer.open, fewer.tooltip.as_ref()), ("Fewer settings", true, view.more.as_ref().unwrap().tooltip.as_ref()));
     assert_eq!(expanded.shown[0], *expanded.group(S::Tip).unwrap(), "an opened page holds every row of its section");
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80. }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
-    assert!(!view.pinned[0].changed && view.changes == 0 && view.sections.iter().all(|group| !group.changed));
+    assert!(!view.row("size").unwrap().changed && view.changes == 0 && view.sections.iter().all(|group| !group.changed));
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Search { query: "size".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
-    assert_eq!(view.pinned.len(), 2, "search keeps the pinned rows");
-    assert!(view.shown.iter().flat_map(|group| &group.rows).all(|row| row.setting.id != "size"));
+    assert!(view.shown.iter().flat_map(|group| &group.rows).any(|row| row.setting.id == "size"));
     let order = |preset| {
         let s = open_brush_settings(preset);
         s.state.brush_settings.unwrap().sections.iter().map(|group| group.section).collect::<Vec<_>>()
     };
     let wash = order(DefaultBrushPreset::WatercolorWash);
     assert!(wash.contains(&S::Watercolor) && wash.iter().position(|section| *section == S::Watercolor) < wash.iter().position(|section| *section == S::Smoothing));
-    assert_eq!(pinned(&open_brush_settings(DefaultBrushPreset::LiquifyPush).state.brush_settings.unwrap()), ["size", "strength"]);
+    assert_eq!(tip_head(&open_brush_settings(DefaultBrushPreset::LiquifyPush).state.brush_settings.unwrap()), ["size", "strength"]);
     for preset in [DefaultBrushPreset::Spray, DefaultBrushPreset::LoadedOil, DefaultBrushPreset::LiquifyPush, DefaultBrushPreset::Pencil] {
         let sections = order(preset);
         let ranks = sections.iter().map(|section| S::ALL.iter().position(|all| all == section)).collect::<Vec<_>>();
@@ -444,30 +485,40 @@ fn a_brush_settings_page_shows_size_and_strength_above_one_section_in_the_design
 }
 
 #[test]
-fn brush_settings_header_and_menu_offer_what_built_in_and_own_brushes_allow() {
+fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     use crate::BrushSettingsAction as A;
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    let header = |s: &UiSession<Recorder>| {
+    let menu = |s: &UiSession<Recorder>| {
         let view = s.state.brush_settings.as_ref().unwrap();
-        (view.actions.iter().map(|button| (button.icon, button.label.to_string(), button.action.clone())).collect::<Vec<_>>(),
-            view.menu.sections.iter().map(|items| items.iter().map(|item| (item.label.clone(), item.enabled)).collect::<Vec<_>>()).collect::<Vec<_>>())
+        view.menu.sections.iter().map(|items| items.iter().map(|item| (item.label.clone(), item.enabled)).collect::<Vec<_>>()).collect::<Vec<_>>()
     };
-    let (actions, menu) = header(&s);
-    assert_eq!(actions, [("copy", "Duplicate Brush".into(), A::Duplicate)]);
-    assert_eq!(menu, [vec![("Save Changes as New Brush".into(), false)], vec![("Reset All Changes".into(), false)]]);
+    assert_eq!(menu(&s), [
+        vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), false)],
+        vec![("Reset All Changes".into(), false)],
+    ]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
-    let (actions, menu) = header(&s);
-    assert_eq!(actions, [("copy", "Duplicate Brush".into(), A::Duplicate), ("delete", "Delete Brush".into(), A::Delete)]);
-    assert_eq!(menu, [vec![("Save Changes as New Brush".into(), true), ("Update Default".into(), true)], vec![("Rename Brush…".into(), true)], vec![("Reset All Changes".into(), true)]]);
+    assert_eq!(menu(&s), [
+        vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), true)],
+        vec![("Rename…".into(), true), ("Update Default".into(), true), ("Delete".into(), true)],
+        vec![("Reset All Changes".into(), true)],
+    ]);
 }
 
 #[test]
 fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
-    let s = open_brush_settings(DefaultBrushPreset::Spray);
+    use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
+    let mut s = open_brush_settings(DefaultBrushPreset::Spray);
     let localization = s.state.localization.clone();
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().more.as_deref(), Some("More: Size variation, Flip horizontal, Flip vertical, Tilt gradation, Angle from first direction"),
-        "the line names hidden rows in page order, switches last");
+    let more = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
+    assert_eq!((more.label.as_ref(), more.tooltip.as_ref(), more.open, &more.action),
+        ("More settings (5)", "Size variation, Flip horizontal, Flip vertical, Tilt gradation, Angle from first direction", false, &A::More { section: S::Tip }),
+        "the row counts the hidden rows and its tooltip names them in page order, switches last");
+    s.dispatch(UiAction::BrushSettings { action: more.action.clone() }).unwrap();
+    let fewer = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
+    assert_eq!((fewer.label.as_ref(), fewer.open), ("Fewer settings", true));
+    s.dispatch(UiAction::BrushSettings { action: fewer.action }).unwrap();
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().more, Some(more), "Fewer settings folds the page again");
     let mut tip = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Tip).unwrap().clone();
     assert!(tip.rows.len() >= 3);
     for choice in &mut tip.choices { choice.basic = true; }
@@ -476,9 +527,10 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let hidden = tip.rows.iter().enumerate().filter(|(index, _)| *index != 0 && *index != 2).map(|(_, row)| row.setting.label.to_string()).collect::<Vec<_>>();
     let (page, more) = tip.page(false, &localization);
     assert_eq!(page.rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), [tip.rows[0].setting.id, tip.rows[2].setting.id], "basic and used rows stay");
-    assert_eq!(more.as_deref(), Some(format!("More: {}", hidden.join(", ")).as_str()));
+    let more = more.unwrap();
+    assert_eq!((more.label.to_string(), more.tooltip.to_string()), (format!("More settings ({})", hidden.len()), hidden.join(", ")));
     let (open, more) = tip.page(true, &localization);
-    assert_eq!((open.rows.len(), more), (tip.rows.len(), None), "an opened page lists every row");
+    assert_eq!((open.rows.len(), more.map(|more| more.open)), (tip.rows.len(), Some(true)), "an opened page lists every row and offers Fewer settings");
 }
 
 #[test]
@@ -497,7 +549,8 @@ fn opening_more_keeps_a_section_open_for_the_session() {
     use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Stroke } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
     assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
     s.dispatch(UiAction::BrushSettings { action: A::Close }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Open }).unwrap();
@@ -508,29 +561,29 @@ fn opening_more_keeps_a_section_open_for_the_session() {
 fn opening_more_closes_when_the_selected_brush_changes() {
     use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_some());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
     s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
     assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_none());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| more.open));
 
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Stroke } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
     assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_none());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| more.open));
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_some());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_some());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
 
     s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
     assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
     assert!(s.brush_settings.as_ref().unwrap().more.is_empty());
-    assert!(s.state.brush_settings.as_ref().unwrap().more.is_some());
+    assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
 }
 
 fn pad_session(preset: DefaultBrushPreset) -> UiSession<StampRecorder> {
@@ -552,87 +605,59 @@ fn pad_tip_pixels(request: &layer_render::BrushStampRequest) -> f32 {
 }
 
 #[test]
-fn the_brush_pad_shows_canvas_pixels_at_true_size_up_to_its_cap() {
+fn the_preview_strip_scales_the_standard_s_stroke_to_fit_from_2px_to_2000px() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::GPen);
-    assert!(s.brush_pad_stamp(None).unwrap().is_none() && s.renderer_mut().requests.is_empty(), "the pad waits for its size");
-    assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 146.], scale: 1. } }).is_err());
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadStroke {
-        points: vec![[20., 30., 1.].into(), [300., 90., 1.].into()],
-        is_pen: false,
-        measured_tilt: false,
-        barrel_twist: false,
-    } }).unwrap();
-    let view = s.state().brush_settings.as_ref().unwrap();
-    assert!(view.pad_drawn && !view.can_undo, "a pad stroke never enters the brush's history");
-    let tip = |s: &mut UiSession<StampRecorder>, size: f32| {
-        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: size }).unwrap();
-        let request = pad_request(s);
-        (pad_tip_pixels(&request), request)
-    };
-    let (small, request) = tip(&mut s, 20.);
-    assert_eq!(request.bounds, layer_core::Rect { min: Point { x: 0., y: 0. }, max: Point { x: 645., y: 146. } }, "the pad shows its own rectangle");
-    assert_eq!(request.size, [644, 146]);
-    let (double, _) = tip(&mut s, 40.);
-    assert!((double / small - 2.).abs() < 0.02, "a bigger brush draws bigger: {small} -> {double}");
-    let cap = 0.45 * 146.;
-    let (capped, request) = tip(&mut s, 200.);
-    assert!(capped <= cap * 1.01 && capped > cap * 0.9, "a brush taller than the cap draws at the cap: {capped}");
-    assert!((request.bounds.max.y - 146. * 200. / cap).abs() < 1e-3, "{:?}", request.bounds);
-    let (larger, _) = tip(&mut s, 400.);
-    assert!((larger - capped).abs() < 0.01 * cap, "{capped} -> {larger}");
+    assert!(s.brush_pad_stamp(None).unwrap().is_none() && s.renderer_mut().requests.is_empty(), "the strip waits for its size");
+    assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 64.], scale: 1. } }).is_err());
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+    let target = 0.55 * 64.;
+    for diameter in [2., 20., 40., 200., 2000.] {
+        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: diameter }).unwrap();
+        let request = pad_request(&mut s);
+        assert_eq!(request.size, [536, 64]);
+        let px = pad_tip_pixels(&request);
+        assert!(px <= target * 1.05 && px >= target * 0.75, "diameter {diameter} fills ~55% of strip height: {px} vs {target}");
+    }
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Marker as u32 }).unwrap();
     let chisel = pad_tip_pixels(&pad_request(&mut s));
-    assert!(chisel <= cap * 1.01 && chisel > cap * 0.9, "a long tip fits the cap by its longest side: {chisel}");
+    assert!(chisel <= target * 1.05 && chisel >= target * 0.75, "a chisel tip fits by its longest side: {chisel}");
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [700., 146.], scale: 2. } }).unwrap();
-    assert_eq!(pad_request(&mut s).size, [layer_render::MAX_BRUSH_STAMP_SIDE, 214], "a sharp pad stops at the renderer's largest image");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [700., 64.], scale: 2. } }).unwrap();
+    assert_eq!(pad_request(&mut s).size, [layer_render::MAX_BRUSH_STAMP_SIDE, 94], "a sharp strip stops at the renderer's largest image");
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
+    assert!(s.brush_pad_stamp(None).unwrap().is_none(), "non-brush tools emit no preview strip");
 }
 
 #[test]
-fn a_long_pad_stroke_magnifies_the_pad_instead_of_losing_its_end() {
+fn a_dense_preview_strip_stays_within_the_dab_budget() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 12. }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
-    let points: Vec<crate::PadPoint> = (0..crate::MAX_PAD_POINTS).map(|i| {
-        let t = i as f32 / (crate::MAX_PAD_POINTS - 1) as f32;
-        let sweep = (t * 8.).fract();
-        [10. + 625. * if ((t * 8.) as u32).is_multiple_of(2) { sweep } else { 1. - sweep }, 10. + 126. * t, 1.].into()
-    }).collect();
-    let last = *points.last().unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadStroke {
-        points,
-        is_pen: false,
-        measured_tilt: false,
-        barrel_twist: false,
-    } }).unwrap();
     let request = pad_request(&mut s);
-    let scale = 645. / request.bounds.max.x;
-    assert!(scale > 1. && request.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS, "{} dabs at {scale}x", request.dabs.len());
-    let end = request.dabs.last().unwrap().center;
-    assert!((end.x * scale - last.x).hypot(end.y * scale - last.y) < 4., "the stroke keeps its end: {end:?} at {scale}x, drawn {last:?}");
+    assert!(!request.dabs.is_empty() && request.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS);
 }
 
 #[test]
 fn the_liquify_pad_follows_the_stroke() {
     let mut s = pad_session(DefaultBrushPreset::LiquifyPush);
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
     let request = pad_request(&mut s);
-    let scale = 645. / request.bounds.max.x;
+    let scale = 536. / request.bounds.max.x;
     let xs = request.dabs.iter().map(|dab| dab.center.x * scale).collect::<Vec<_>>();
     let span = xs.iter().copied().fold(f32::MIN, f32::max) - xs.iter().copied().fold(f32::MAX, f32::min);
-    assert!(span > 0.8 * 645., "the liquify pad sweeps the sample stroke, not one footprint: {span}");
+    assert!(span > 0.8 * 536., "the liquify strip sweeps the sample stroke, not one footprint: {span}");
 }
 
 #[test]
 fn the_sample_pad_stroke_is_one_s_without_a_loop() {
-    let stroke = crate::toolbar_preview::sample_pad_stroke([645., 146.]);
-    assert!(stroke.points.windows(2).all(|pair| pair[1].x > pair[0].x), "the sample never turns back");
-    assert!(stroke.points.iter().all(|p| (0.08 * 645. - 0.01..=0.92 * 645. + 0.01).contains(&p.x)
-        && (0.34 * 146. - 0.01..=0.66 * 146. + 0.01).contains(&p.y) && (0.2 - 1e-6..=1.).contains(&p.pressure)));
+    let events = crate::toolbar_preview::sample_pad_events([536., 64.], 1.);
+    assert!(events.windows(2).all(|pair| pair[1].surface_position.x > pair[0].surface_position.x), "the sample never turns back");
+    assert!(events.iter().all(|p| (0.08 * 536. - 0.01..=0.92 * 536. + 0.01).contains(&p.surface_position.x)
+        && (0.34 * 64. - 0.01..=0.66 * 64. + 0.01).contains(&p.surface_position.y) && (0.35 - 1e-6..=1.).contains(&p.pressure)));
 }
 
 #[test]
@@ -662,9 +687,9 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
 
     assert!(s.state.tool_panel_settings().any(|t| t.id == "smoothing_strength"));
     let size_panel = s.state.tool_panel_settings().find(|t| t.id == "size").unwrap();
-    assert_eq!(size_panel.inputs, [PenInput::Pressure]);
-    assert_eq!(size_panel.pen_tooltip.as_ref(), "Pressure");
-    assert!(size_panel.pen_range.is_some());
+    assert_eq!(size_panel.details.inputs, [PenInput::Pressure]);
+    assert_eq!(size_panel.details.pen_tooltip.as_ref(), "Pressure");
+    assert!(size_panel.details.pen_range.is_some());
 
     let subtool_changed = |s: &UiSession<Recorder>| s.state.tool_set.subtools.iter().find(|i| i.selected).unwrap().changed;
     assert!(!subtool_changed(&s));
@@ -708,7 +733,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
     assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Color).is_none());
 
-    for platform in [Platform::Web, Platform::Android] {
+    for platform in [Platform::Windows, Platform::Mac, Platform::Ios] {
         let mut host = session(platform);
         host.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
         assert!(host.state.tool_settings.iter().all(|t| !tool_settings::editor_only(t.id)), "{platform:?} must hide editor-only controls");
@@ -1084,11 +1109,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             layer_core::StrokeTool::Brush
         };
 
-        let rows: Vec<_> = view
-            .pinned
-            .iter()
-            .chain(view.sections.iter().flat_map(|g| &g.rows))
-            .collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).collect();
         for row in rows {
             let id = row.setting.id;
             let mut setup = base_brush.clone();
@@ -1373,152 +1394,22 @@ fn taper_visibly_narrows_pad_stroke_ends_for_pencil_gpen_and_paintbrush() {
 }
 
 #[test]
-fn drawn_pad_stroke_honours_real_pressure_tilt_twist_time_and_timed_emission() {
-    use crate::{BrushSettingsAction, PadPoint};
-
-    let legacy: PadPoint = serde_json::from_str("[12.5, 24.0, 0.6]").unwrap();
-    assert_eq!(legacy, PadPoint::new(12.5, 24.0, 0.6));
-    let full: PadPoint = serde_json::from_str(
-        r#"{"x":12.5,"y":24.0,"pressure":0.6,"tilt":[0.3,-0.2],"twist":1.1,"elapsed_micros":42000}"#,
-    )
-    .unwrap();
-    assert_eq!(full.tilt, [0.3, -0.2]);
-    assert_eq!(full.twist, 1.1);
-    assert_eq!(full.elapsed_micros, 42_000);
-
-    let mut air = pad_session(DefaultBrushPreset::Airbrush);
-    air.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. },
-    })
-    .unwrap();
-    air.dispatch(UiAction::Invoke { command: CommandId::TaperOff }).unwrap();
-    let held_points = vec![
-        PadPoint { x: 120., y: 73., pressure: 0.8, tilt: [0., 0.], twist: 0., elapsed_micros: 0 },
-        PadPoint { x: 120., y: 73., pressure: 0.8, tilt: [0., 0.], twist: 0., elapsed_micros: 280_000 },
-    ];
-    air.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadStroke {
-            points: held_points,
-            is_pen: true,
-            measured_tilt: false,
-            barrel_twist: false,
-        },
-    })
-    .unwrap();
-    let with_timed = pad_request(&mut air);
-    air.dispatch(UiAction::SetToolSetting { id: "timed_emission".into(), value: 0.0 }).unwrap();
-    let without_timed = pad_request(&mut air);
-    assert!(
-        with_timed.dabs.len() > without_timed.dabs.len() + 3,
-        "held pad stroke must emit timed dabs: with={} without={}",
-        with_timed.dabs.len(),
-        without_timed.dabs.len()
-    );
-
-    let mut pen = pad_session(DefaultBrushPreset::GPen);
-    pen.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. },
-    })
-    .unwrap();
-    let flat_stroke = |is_pen: bool| BrushSettingsAction::PadStroke {
-        points: (0..=40)
-            .map(|i| PadPoint {
-                x: 60. + i as f32 * 12.,
-                y: 73.,
-                pressure: 0.85,
-                tilt: [0.4, 0.1],
-                twist: i as f32 * 0.05,
-                elapsed_micros: i * 5_000,
-            })
-            .collect(),
-        is_pen,
-        measured_tilt: true,
-        barrel_twist: true,
-    };
-    pen.dispatch(UiAction::BrushSettings { action: flat_stroke(false) }).unwrap();
-    let mouse_auto = pad_request(&mut pen);
-    pen.dispatch(UiAction::BrushSettings { action: flat_stroke(true) }).unwrap();
-    let pen_auto = pad_request(&mut pen);
-    assert!(
-        mouse_auto.dabs[0].radii[0] < pen_auto.dabs[0].radii[0] * 0.5,
-        "Auto taper tapers mouse pad strokes and yields to pen pressure: mouse={} pen={}",
-        mouse_auto.dabs[0].radii[0],
-        pen_auto.dabs[0].radii[0]
-    );
-
-    let mut tilt_brush = pad_session(DefaultBrushPreset::Paintbrush);
-    tilt_brush.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. },
-    })
-    .unwrap();
-    tilt_brush.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 3.0 }).unwrap();
-    let twist_stroke = |twist: f32| BrushSettingsAction::PadStroke {
-        points: vec![
-            PadPoint { x: 80., y: 73., pressure: 0.8, tilt: [0.5, 0.2], twist, elapsed_micros: 0 },
-            PadPoint { x: 320., y: 73., pressure: 0.8, tilt: [0.5, 0.2], twist, elapsed_micros: 40_000 },
-        ],
-        is_pen: true,
-        measured_tilt: true,
-        barrel_twist: true,
-    };
-    tilt_brush.dispatch(UiAction::BrushSettings { action: twist_stroke(0.0) }).unwrap();
-    let rot_a = pad_request(&mut tilt_brush).dabs[2].rotation;
-    tilt_brush.dispatch(UiAction::BrushSettings { action: twist_stroke(1.2) }).unwrap();
-    let rot_b = pad_request(&mut tilt_brush).dabs[2].rotation;
-    assert_ne!(rot_a, rot_b, "real barrel twist must rotate pad dabs");
-}
-
-#[test]
 fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
     use crate::BrushSettingsAction;
     use layer_core::DefaultBrushPreset;
-    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 
-    let sample = crate::toolbar_preview::sample_pad_stroke([645., 146.]);
-    let pad_events = |stroke: &crate::toolbar_preview::PadStroke| -> Vec<PenEvent> {
-        let mut flags = SampleFlags::PRIMARY;
-        if stroke.measured_tilt {
-            flags.0 |= SampleFlags::MEASURED_TILT.0;
-        }
-        if stroke.barrel_twist {
-            flags.0 |= SampleFlags::BARREL_TWIST.0;
-        }
-        let tool = if stroke.is_pen { ToolKind::Pen } else { ToolKind::Mouse };
-        let last = stroke.points.len() - 1;
-        stroke
-            .points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| PenEvent {
-                device_id: 1,
-                sequence: i as u64,
-                timestamp_ns: u64::from(p.elapsed_micros) * 1_000,
-                view_revision: 0,
-                surface_position: Point { x: p.x, y: p.y },
-                pressure: p.pressure,
-                tilt_radians: p.tilt,
-                twist_radians: p.twist,
-                distance: 0.0,
-                phase: if i == 0 { PenPhase::Down } else if i == last { PenPhase::Up } else { PenPhase::Move },
-                tool,
-                flags,
-            })
-            .collect()
-    };
-
+    let sample = crate::toolbar_preview::sample_pad_events([536., 64.], 1.);
     let mut canvas = pad_session(DefaultBrushPreset::Paintbrush);
     let mut canvas_dabs_for = |brush: &layer_core::BrushSnapshot,
-                               stroke: &crate::toolbar_preview::PadStroke,
                                bounds_max_x: f32|
      -> Vec<layer_render::Dab> {
         canvas.engine.set_brush(brush.clone()).unwrap();
-        let events = pad_events(stroke);
-        let doc_per_surface = bounds_max_x / 645.0;
-        let input_scale = 645.0 / bounds_max_x;
+        let doc_per_surface = bounds_max_x / 536.0;
+        let input_scale = 536.0 / bounds_max_x;
         let transform = [doc_per_surface, 0.0, 0.0, doc_per_surface, 0.0, 0.0];
         let (_, _, mut dabs) = canvas
             .engine
-            .resolve_preview_stroke(brush, &events, transform, input_scale, !stroke.synthetic)
+            .resolve_preview_stroke(brush, &sample, transform, input_scale, false)
             .unwrap();
         dabs.truncate(layer_render::MAX_BRUSH_PAD_DABS);
         dabs
@@ -1543,28 +1434,20 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
 
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);
     s.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. },
+        action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. },
     })
     .unwrap();
     let mut failures = Vec::new();
     for preset in DefaultBrushPreset::ALL {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
         let view = s.state.brush_settings.clone().unwrap();
-        let rows: Vec<_> = view
-            .pinned
-            .iter()
-            .chain(view.sections.iter().flat_map(|g| &g.rows))
-            .cloned()
-            .collect();
+        let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).cloned().collect();
         let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).cloned().collect();
         let colors: Vec<_> = view.sections.iter().flat_map(|g| &g.colors).cloned().collect();
 
         let reset_preset = |s: &mut UiSession<StampRecorder>| {
             s.tools.clear_all_changes();
             s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
-            if let Some(bs) = s.brush_settings.as_mut() {
-                bs.pad = None;
-            }
             s.dispatch(UiAction::SetColor { rgba: [0.75, 0.25, 0.15, 1.0] }).unwrap();
             if !colors.is_empty() {
                 s.dispatch(UiAction::BrushSettings {
@@ -1584,7 +1467,6 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         for row in rows {
             let id = row.setting.id;
             reset_preset(&mut s);
-            let mut active_stroke = sample.clone();
             match id {
                 "count_jitter" => {
                     s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 8.0 }).unwrap();
@@ -1597,26 +1479,6 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
                     if layer_engine::can_taper(s.engine.configured_brush()) {
                         s.dispatch(UiAction::Invoke { command: CommandId::TaperOff }).unwrap();
                     }
-                    let held = vec![
-                        crate::PadPoint { x: 100., y: 73., pressure: 0.8, tilt: [0.5, 0.], twist: 0., elapsed_micros: 0 },
-                        crate::PadPoint { x: 100., y: 73., pressure: 0.8, tilt: [0.5, 0.], twist: 0., elapsed_micros: 260_000 },
-                    ];
-                    active_stroke = crate::toolbar_preview::PadStroke {
-                        points: held.clone().into(),
-                        is_pen: false,
-                        measured_tilt: true,
-                        barrel_twist: true,
-                        synthetic: false,
-                    };
-                    s.dispatch(UiAction::BrushSettings {
-                        action: BrushSettingsAction::PadStroke {
-                            points: held,
-                            is_pen: false,
-                            measured_tilt: true,
-                            barrel_twist: true,
-                        },
-                    })
-                    .unwrap();
                 }
                 "fade_steps" => {
                     s.dispatch(UiAction::SetToolSetting { id: "size@fade".into(), value: 0.8 }).unwrap();
@@ -1635,10 +1497,10 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);
             let before_bounds_x = before_pad.bounds.max.x;
-            let before_canvas = canvas_dabs_for(&before_brush, &active_stroke, before_bounds_x);
+            let before_canvas = canvas_dabs_for(&before_brush, before_bounds_x);
             assert!(
                 dabs_close(&before_pad.dabs, &before_canvas),
-                "{preset:?} row {id}: pad dabs diverged from canvas dabs before edit (len {} vs {})",
+                "{preset:?} row {id}: strip dabs diverged from canvas dabs before edit (len {} vs {})",
                 before_pad.dabs.len(),
                 before_canvas.len()
             );
@@ -1655,16 +1517,16 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let after_bounds_x = after_pad.bounds.max.x;
-            let after_canvas = canvas_dabs_for(&after_brush, &active_stroke, after_bounds_x);
+            let after_canvas = canvas_dabs_for(&after_brush, after_bounds_x);
             if !dabs_close(&after_pad.dabs, &after_canvas) {
-                failures.push(format!("{preset:?} row {id}: pad dabs diverged from canvas dabs after edit"));
+                failures.push(format!("{preset:?} row {id}: strip dabs diverged from canvas dabs after edit"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, &active_stroke, before_bounds_x)
-                != canvas_dabs_for(&after_brush, &active_stroke, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
+                != canvas_dabs_for(&after_brush, before_bounds_x);
             if pad_changed != canvas_changed && id != "size" {
                 failures.push(format!(
-                    "{preset:?} row {id} ({current} -> {target}): pad_changed={pad_changed} != canvas_changed={canvas_changed}"
+                    "{preset:?} row {id} ({current} -> {target}): strip_changed={pad_changed} != canvas_changed={canvas_changed}"
                 ));
             }
         }
@@ -1700,16 +1562,16 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let after_bounds_x = after_pad.bounds.max.x;
-            let after_canvas = canvas_dabs_for(&after_brush, &sample, after_bounds_x);
+            let after_canvas = canvas_dabs_for(&after_brush, after_bounds_x);
             if !dabs_close(&after_pad.dabs, &after_canvas) {
-                failures.push(format!("{preset:?} choice {id}: pad dabs diverged from canvas dabs"));
+                failures.push(format!("{preset:?} choice {id}: strip dabs diverged from canvas dabs"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, &sample, before_bounds_x)
-                != canvas_dabs_for(&after_brush, &sample, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
+                != canvas_dabs_for(&after_brush, before_bounds_x);
             if pad_changed != canvas_changed {
                 failures.push(format!(
-                    "{preset:?} choice {id} (from {current}): pad_changed={pad_changed} != canvas_changed={canvas_changed}"
+                    "{preset:?} choice {id} (from {current}): strip_changed={pad_changed} != canvas_changed={canvas_changed}"
                 ));
             }
         }
@@ -1735,16 +1597,16 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, &sample, before_bounds_x)
-                != canvas_dabs_for(&after_brush, &sample, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
+                != canvas_dabs_for(&after_brush, before_bounds_x);
             if pad_changed != canvas_changed {
                 failures.push(format!(
-                    "{preset:?} secondary_color: pad_changed={pad_changed} != canvas_changed={canvas_changed}"
+                    "{preset:?} secondary_color: strip_changed={pad_changed} != canvas_changed={canvas_changed}"
                 ));
             }
         }
     }
-    assert!(failures.is_empty(), "pad vs canvas parity failures:\n{}", failures.join("\n"));
+    assert!(failures.is_empty(), "strip vs canvas parity failures:\n{}", failures.join("\n"));
 }
 
 #[test]
@@ -1894,6 +1756,91 @@ fn texture_well_selects_imports_persists_and_gates_by_brush_support() {
         })
         .is_err());
 }
+
+#[test]
+fn every_row_choice_and_colour_in_brush_settings_carries_its_description() {
+    for preset in DefaultBrushPreset::ALL {
+        let s = open_brush_settings(preset);
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let mut missing = view.sections.iter().flat_map(|group| &group.rows)
+            .filter(|row| row.setting.details.description.is_empty()).map(|row| row.setting.id).collect::<Vec<_>>();
+        missing.extend(view.sections.iter().flat_map(|group| &group.choices).filter(|choice| choice.description.is_empty()).filter_map(crate::BrushSettingsChoice::id));
+        missing.extend(view.sections.iter().flat_map(|group| &group.colors).filter(|color| color.description.is_empty()).map(|color| color.id));
+        missing.extend(view.sections.iter().filter(|group| group.description.is_empty()).map(|_| "section"));
+        missing.extend(view.brush_type.iter().filter(|kind| kind.description.is_empty()).map(|_| "brush_type"));
+        missing.extend(view.tip_well.iter().filter(|tip| tip.shape_description.is_empty() || tip.images_description.is_empty()
+            || tip.shape_options.iter().any(|option| option.tooltip.is_empty())).map(|_| "tip"));
+        assert!(missing.is_empty(), "{preset:?}: {missing:?}");
+        assert!(view.pen.active.iter().all(|input| !input.description.is_empty() && !input.add_tooltip.is_empty()
+            && input.bindings.iter().all(|binding| !binding.remove_tooltip.is_empty())) && view.pen.unused.iter().all(|input| !input.description.is_empty()));
+    }
+    let s = open_brush_settings(DefaultBrushPreset::Spray);
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let pressure = view.pen.active.iter().find(|input| input.input == crate::PenInput::Pressure).unwrap();
+    assert_eq!((pressure.add_tooltip.as_ref(), pressure.bindings[0].remove_tooltip.as_ref()),
+        ("Choose a setting for Pressure to change", "Stop Pressure from changing Brush size"));
+    assert_eq!(view.row("scatter_across").unwrap().setting.details.description.as_ref(), "Spreads dabs to the sides of the stroke.");
+}
+
+#[test]
+fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_narrow_phone_and_non_brush_tools() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    s.state.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    s.set_viewport([1440., 900.], [1440, 900]).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let initial = s.state.brush_settings.clone().unwrap();
+    assert_eq!(initial.dialog, crate::DialogIntent::canvas_panel(false));
+    assert!(initial.available && !initial.narrow && !initial.phone);
+    assert_eq!((initial.bounds.width, initial.bounds.height), (crate::BRUSH_SETTINGS_WIDTH, crate::BRUSH_SETTINGS_HEIGHT));
+    let work_area = s.layout([1440., 900.]).work_area;
+    assert!(initial.bounds.y >= work_area.y, "opens below header bar: {:?} vs {:?}", initial.bounds, work_area);
+
+    let start = [initial.bounds.x + 80., initial.bounds.y + 18.];
+    let target = [start[0] + 120., start[1] + 90.];
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: start, viewport: [1440., 900.] } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [target[0] + 2000., target[1] + 2000.], viewport: [1440., 900.] } }).unwrap();
+    let clamped = s.state.brush_settings.as_ref().unwrap().bounds;
+    assert!(clamped.x + clamped.width <= 1440. + 0.5 && clamped.y + clamped.height <= 900. + 0.5, "stays inside window: {clamped:?}");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Drag { phase: ContactPhase::Up, position: target, viewport: [1440., 900.] } }).unwrap();
+    let moved = s.state.brush_settings.as_ref().unwrap().bounds;
+    assert_eq!(s.state.workspace.layout.brush_settings_position, Some([moved.x.round(), moved.y.round()]));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let reopened = s.state.brush_settings.as_ref().unwrap().bounds;
+    assert!((reopened.x - moved.x).abs() <= 1. && (reopened.y - moved.y).abs() <= 1., "reopen keeps position: {reopened:?} vs {moved:?}");
+
+    let saved = serde_json::to_string(&s.state.workspace).unwrap();
+    let restored_ws: WorkspaceState = serde_json::from_str(&saved).unwrap();
+    assert_eq!(restored_ws.layout.brush_settings_position, s.state.workspace.layout.brush_settings_position);
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
+    let shrunk = s.state.brush_settings.as_ref().unwrap();
+    assert!(!shrunk.available && shrunk.bounds.height <= 96. && shrunk.empty_message.as_ref() == "Choose a brush to edit");
+    assert!(s.command(CommandId::EditBrush).enabled, "F5 can still close the shrunk panel");
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    let expanded = s.state.brush_settings.as_ref().unwrap();
+    assert!(expanded.available && (expanded.bounds.height - crate::BRUSH_SETTINGS_HEIGHT).abs() <= 1.);
+
+    s.set_viewport([580., 800.], [580, 800]).unwrap();
+    let narrow = s.state.brush_settings.as_ref().unwrap();
+    assert!(narrow.narrow && !narrow.phone, "narrow free width switches sidebar to chip row: {narrow:?}");
+
+    s.set_viewport([412., 880.], [412, 880]).unwrap();
+    let phone = s.state.brush_settings.as_ref().unwrap();
+    assert!(phone.phone && phone.narrow, "phone viewport uses bottom sheet: {phone:?}");
+    let phone_area = s.phone_layout().unwrap().work_area;
+    assert!((phone.bounds.height / phone_area.height - crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION).abs() < 0.03);
+    assert!(phone.bounds.y > phone_area.y + phone_area.height * 0.45, "canvas remains drawable above the phone sheet");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "phone Tool Settings opens its drawer");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    assert!(s.state.customization.drawer.is_none(), "opening Brush Settings on a phone dismisses an open drawer");
+}
+
 fn gray_texture_source(seed: u8) -> layer_core::color::source::SourceImage {
     let mut builder = layer_core::color::source::SourceBuilder::new(
         [16, 16],
@@ -2209,4 +2156,127 @@ fn working_settings_stay_out_of_brush_history_and_update_default() {
     assert_eq!(s.tools.brushes[&own].settings.get("spacing").copied(), Some(new_spacing));
     assert!((s.state.brush.diameter - 210.).abs() < 0.01, "working Size remains active after Update Default");
     assert!(!s.tools.has_changes(own));
+}
+
+#[test]
+fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
+    use crate::BrushSettingsAction;
+    let mut s = UiSession::blank(StampRecorder::default(), [1000, 1000], Platform::Gtk).unwrap();
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+
+    assert!(s.brush_pad_stamp(None).unwrap().is_none());
+    let first = s.renderer_mut().requests.last().unwrap().0;
+    s.renderer_mut().complete(first, 77);
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.7 }).unwrap();
+    let stale_check = s.brush_pad_stamp(None).unwrap();
+    assert!(stale_check.is_none(), "mismatched brush key never delivers stale pad pixels");
+    let second = s.renderer_mut().requests.last().unwrap().0;
+    assert_ne!(first, second);
+    s.renderer_mut().complete(second, 144);
+    let fresh = s.brush_pad_stamp(None).unwrap().unwrap();
+    assert_eq!(fresh.request_id, second);
+    assert_eq!(fresh.alpha, vec![144; 4]);
+
+    let tile_key = |s: &UiSession<StampRecorder>| {
+        s.state.brush_settings.as_ref().unwrap().texture_well.as_ref().unwrap().tiles[0].preview_key.clone()
+    };
+    let key_before = tile_key(&s);
+    let preview_before = s.texture_preview(&key_before).unwrap();
+    let paper = crate::occurrence_token(s.engine.document().bottom_paper().unwrap());
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::Set {
+            layer: paper,
+            key: "texture".into(),
+            value: layer_core::EffectValue::Choice(3),
+        },
+    })
+    .unwrap();
+    let key_after = tile_key(&s);
+    let preview_after = s.texture_preview(&key_after).unwrap();
+    assert_ne!(key_before, key_after, "Canvas paper tile preview_key changes with drawing paper");
+    assert_ne!(preview_before, preview_after, "Canvas paper thumbnail pixels change with drawing paper");
+}
+
+#[test]
+fn escape_closes_focused_panel_between_pen_pressure_and_brush_settings() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    invoke(&mut s, CommandId::PenPressure);
+    assert!(s.state.brush_settings.is_some() && s.state.pressure_calibration.is_some());
+
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.state.pressure_calibration.is_none(), "Esc closes Pen Pressure when it was opened last");
+    assert!(s.state.brush_settings.is_some(), "Brush Settings stays open");
+
+    invoke(&mut s, CommandId::PenPressure);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }).unwrap();
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.state.brush_settings.is_none(), "Esc closes Brush Settings when focused over Pen Pressure");
+    assert!(s.state.pressure_calibration.is_some(), "Pen Pressure stays open");
+
+    key(&mut s, "Escape", true, false, false);
+    assert!(s.state.pressure_calibration.is_none(), "second Esc closes remaining Pen Pressure");
+}
+
+#[test]
+fn short_multiwindow_viewport_fits_brush_settings_inside_work_area() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Android);
+    s.set_viewport([800., 140.], [800, 140]).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Measure { extent: [560., 620.], viewport: [800., 140.] },
+    })
+    .unwrap();
+    let bounds = s.state.brush_settings.as_ref().unwrap().bounds;
+    assert!(bounds.height < 120., "short multiwindow fits below 120 dp: {bounds:?}");
+    assert!(bounds.y >= 0. && bounds.y + bounds.height <= 140. + 0.5, "stays inside viewport: {bounds:?}");
+}
+
+#[test]
+fn tool_set_exposes_shared_tap_action_and_tip_leading_rows() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    let pb = DefaultBrushPreset::Paintbrush as u32;
+    s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    let selected = s.state.tool_set.subtools.iter().find(|item| item.selected).unwrap();
+    assert_eq!(selected.tap_action, Some(UiAction::Invoke { command: CommandId::EditBrush }));
+    assert!(s.state.tool_set.subtools.iter().filter(|item| !item.selected).all(|item| item.tap_action.is_none()));
+    assert_eq!(
+        s.state.tool_panels.tools.subtools.iter().find(|item| item.selected).unwrap().tap_action,
+        Some(UiAction::Invoke { command: CommandId::EditBrush })
+    );
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let tip = s.state.brush_settings.as_ref().unwrap().shown.iter().find(|g| g.section == crate::BrushSettingsSection::Tip).unwrap();
+    assert_eq!(tip.leading_rows, 2, "Tip exposes Size and Strength as leading_rows before Tip well");
+    assert_eq!(
+        tip.rows[..tip.leading_rows as usize].iter().map(|r| r.setting.id).collect::<Vec<_>>(),
+        vec!["size", "flow"]
+    );
+}
+
+#[test]
+fn floating_brush_settings_drag_avoids_caption_buttons_via_shared_frame() {
+    use crate::BrushSettingsAction;
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1440., 900.], [1440, 900]).unwrap();
+    s.state.workspace.layout.titlebar_insets = [0., 120., 48.];
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let start = s.state.brush_settings.as_ref().unwrap().bounds;
+    s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Drag { phase: ContactPhase::Down, position: [start.x + 20., start.y + 20.], viewport: [1440., 900.] },
+    })
+    .unwrap();
+    s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::Drag { phase: ContactPhase::Move, position: [1400., 10.], viewport: [1440., 900.] },
+    })
+    .unwrap();
+    let placed = s.state.brush_settings.as_ref().unwrap().bounds;
+    let caption = Bounds { x: 1440. - 120., y: 0., width: 120., height: 48. };
+    assert!(placed.intersection(caption).is_none(), "shared FloatingFrame keeps panel clear of caption buttons: {placed:?}");
 }

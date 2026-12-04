@@ -685,6 +685,9 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
 
 .launch-splash { background-color: var(--capy-launch-surround, var(--capy-view)); color: var(--capy-text); }
 
+.brush-settings-panel button.brush-setting-changed,
+.brush-settings-panel button.brush-setting-changed:hover,
+.brush-settings-panel button.brush-setting-changed:active,
 .brush-setting-changed, .brush-setting-changed:hover, .brush-setting-changed:active {
   min-width: 20px;
   min-height: 20px;
@@ -702,7 +705,11 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
   background: var(--accent-color);
 }
 
-.brush-setting-eye, .brush-setting-eye:hover, .brush-setting-eye:active, .brush-setting-eye:checked, .brush-setting-eye:disabled {
+.brush-settings-panel button.brush-setting-eye,
+.brush-settings-panel button.brush-setting-eye:hover,
+.brush-settings-panel button.brush-setting-eye:active,
+.brush-settings-panel button.brush-setting-eye:checked,
+.brush-settings-panel button.brush-setting-eye:disabled {
   min-width: 28px;
   min-height: var(--panel-control-height);
   padding: 0;
@@ -711,49 +718,122 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
   filter: none;
 }
 
-.brush-setting-eye:not(:checked) image, .brush-setting-eye:disabled image {
+.brush-settings-panel button.brush-setting-eye:not(:checked) image,
+.brush-settings-panel button.brush-setting-eye:disabled image {
   opacity: 0.35;
 }
 
-.brush-setting-eye:not(:checked):not(:disabled):hover image {
+.brush-settings-panel button.brush-setting-eye:not(:checked):not(:disabled):hover image {
   opacity: 0.7;
 }
 
+.brush-settings-panel {
+  border-radius: 12px;
+}
+
+.brush-settings-panel.brush-settings-phone {
+  border-radius: 16px 16px 0 0;
+}
+
+.brush-settings-header {
+  padding: 10px 10px 8px 14px;
+}
+
+.brush-settings-panel button.brush-settings-header-button,
+.brush-settings-panel menubutton.brush-settings-header-button > button {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.brush-settings-panel .linked > button {
+  border-radius: 0;
+}
+
+.brush-settings-panel .linked > button:first-child {
+  border-top-left-radius: var(--control-radius);
+  border-bottom-left-radius: var(--control-radius);
+}
+
+.brush-settings-panel .linked > button:last-child {
+  border-top-right-radius: var(--control-radius);
+  border-bottom-right-radius: var(--control-radius);
+}
+
+.brush-settings-name {
+  font-size: 14px;
+  font-weight: bold;
+}
+
+.brush-settings-type-label {
+  font-size: 12.5px;
+}
+
 .brush-settings-pad {
-  border: 1px solid alpha(currentColor, 0.12);
-  border-radius: 10px;
+  border: 1px solid alpha(black, 0.10);
+  border-radius: 8px;
   background-color: #faf9f6;
 }
 
-.brush-settings-pad-hint {
-  color: rgba(0, 0, 0, 0.5);
-  background-color: rgba(255, 255, 255, 0.8);
-  border-radius: 5px;
-  padding: 1px 6px;
-}
-
 .brush-settings-eyebrow {
-  font-size: 0.75em;
+  font-size: 10.5px;
   opacity: 0.6;
 }
 
 .brush-settings-header-rule {
-  margin: 10px 2px;
+  min-height: 18px;
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+.brush-settings-name-error {
+  padding: 4px 8px;
+  border-radius: 6px;
+  color: var(--error-color);
+  background-color: var(--popover-bg-color);
+  box-shadow: 0 1px 5px 1px alpha(black, 0.09), 0 2px 14px 3px alpha(black, 0.05), 0 0 0 1px alpha(black, 0.12);
+}
+
+.brush-settings-name-entry {
+  min-height: 24px;
+  padding-top: 0;
+  padding-bottom: 0;
+  font-weight: bold;
+}
+
+.brush-settings-panel button.brush-pen-remove {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  margin-top: -6px;
 }
 
 .brush-settings-rail {
-  padding: 8px 6px;
+  padding: 10px 6px;
 }
 
 .brush-settings-rail.pane {
   background-color: var(--sidebar-bg-color);
 }
 
+.brush-settings-rail list.navigation-sidebar {
+  padding: 0;
+  background: transparent;
+}
+
+.brush-settings-rail list.navigation-sidebar > row {
+  margin: 0 0 2px 0;
+  padding: 6px 6px;
+  min-height: 0;
+  border-radius: 6px;
+}
+
 .brush-settings-chip-row {
   padding: 0 10px 6px;
 }
 
-.brush-settings-chip {
+.brush-settings-panel button.brush-settings-chip {
   min-height: 24px;
   padding: 0 10px;
   font-weight: normal;
@@ -762,20 +842,20 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
   box-shadow: none;
 }
 
-.brush-settings-chip.selected {
+.brush-settings-panel button.brush-settings-chip.selected {
   background: var(--accent-bg-color);
   color: var(--accent-fg-color);
 }
 
-.brush-tip-tile {
+.brush-settings-panel button.brush-tip-tile {
   min-width: 42px;
   min-height: 42px;
   padding: 2px;
   border-radius: 6px;
 }
 
-.brush-tip-tile.selected {
-  box-shadow: inset 0 0 0 2px var(--accent-color);
+.brush-settings-panel button.brush-tip-tile.selected {
+  box-shadow: inset 0 0 0 2px var(--accent-bg-color);
 }
 
 .brush-tip-order {
@@ -785,18 +865,21 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
   color: var(--accent-color);
 }
 
-.brush-settings-more-line {
-  padding: 2px 0;
-  min-height: 0;
-  color: var(--accent-color);
-  font-weight: 600;
-  background: none;
+.brush-settings-panel button.brush-settings-more-line {
+  padding-left: 6px;
+  padding-right: 6px;
+  font-weight: normal;
 }
 
 .brush-setting-pen > button {
   min-width: 16px;
   min-height: 24px;
   padding: 0 4px;
+}
+
+.tool-settings .brush-setting-pen > button {
+  min-height: 0;
+  padding: 0 2px;
 }
 
 .brush-setting-suffix {

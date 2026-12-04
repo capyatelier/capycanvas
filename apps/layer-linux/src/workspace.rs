@@ -200,6 +200,7 @@ mod allocation {
             if let Some(owner) = self.owner.borrow().upgrade() {
                 owner.present_toolbars();
                 owner.pressure_calibration.measure(&owner);
+                owner.brush_settings.measure(&owner);
                 owner.bubbles.measure_cards(&owner);
             }
             let mut resolved = self.layout.borrow().resolve([width as f32, height as f32]).with_panel_bridges();
@@ -238,7 +239,7 @@ mod allocation {
             for (slot, child) in self.children.borrow().iter() {
                 if matches!(
                     slot,
-                    Slot::Drawer(0) | Slot::DrawerConnection(0) | Slot::DrawerShadow(0) | Slot::CanvasBar | Slot::PressureCalibration | Slot::ZenCapy
+                    Slot::Drawer(0) | Slot::DrawerConnection(0) | Slot::DrawerShadow(0) | Slot::CanvasBar | Slot::PressureCalibration | Slot::BrushSettings | Slot::ZenCapy
                 ) {
                     continue; // Allocate parents before measuring child origins.
                 }
@@ -313,7 +314,7 @@ mod allocation {
                         .find(|g| g.id == *group && expansion.is_none_or(|e| e.group != *group))
                         .and_then(|g| g.resize_handles.iter().find(|h| h.edge == *edge))
                         .map(|h| h.bounds),
-                    Slot::CanvasBar | Slot::PressureCalibration | Slot::ZenCapy => unreachable!("allocated after its owner"),
+                    Slot::CanvasBar | Slot::PressureCalibration | Slot::BrushSettings | Slot::ZenCapy => unreachable!("allocated after its owner"),
                 };
                 child.set_child_visible(bounds.is_some());
                 if let Some(b) = bounds {
@@ -335,6 +336,7 @@ mod allocation {
                             .and_then(|p| p.connection().map(|c| c.bounds)),
                         Slot::CanvasBar => owner.canvas_bar.bounds(),
                         Slot::PressureCalibration => owner.pressure_calibration.bounds(),
+                        Slot::BrushSettings => owner.brush_settings.bounds(),
                         Slot::ZenCapy => Some(resolved.phone.as_ref().map_or_else(|| owner.header.zen_button_bounds(), |p| p.capy_target)),
                         _ => continue,
                     };
@@ -445,7 +447,7 @@ mod allocation {
                     continue;
                 };
                 if matches!(slot, Slot::CommandSearch) { continue; }
-                if matches!(slot, Slot::Canvas | Slot::PressureCalibration) {
+                if matches!(slot, Slot::Canvas | Slot::PressureCalibration | Slot::BrushSettings) {
                     snapshot.append_node(node);
                 } else {
                     let bridge = matches!(slot, Slot::DrawerConnection(_));
@@ -628,6 +630,7 @@ enum Slot {
     Column(u32),
     CanvasBar,
     PressureCalibration,
+    BrushSettings,
     CommandSearch,
     Bubbles,
 }
@@ -674,7 +677,7 @@ impl DockSurface {
         if children
             .iter()
             .rev()
-            .filter(|(slot,_)|!matches!(slot, Slot::PressureCalibration | Slot::CommandSearch))
+            .filter(|(slot,_)|!matches!(slot, Slot::PressureCalibration | Slot::BrushSettings | Slot::CommandSearch))
             .take(2)
             .map(|(slot, _)| *slot)
             .eq([Slot::DrawerConnection(id), Slot::Drawer(id)])
@@ -732,7 +735,7 @@ impl DockSurface {
                 None => { overlay.1.insert_after(self, children.last().map(|(_, w)| w)); children.push(overlay); }
             }
         }
-        for slot in [Slot::PressureCalibration, Slot::CommandSearch] {
+        for slot in [Slot::PressureCalibration, Slot::BrushSettings, Slot::CommandSearch] {
             if let Some(index)=children.iter().position(|(s,_)|*s==slot) && index+1!=children.len() {
                 let utility=children.remove(index);
                 utility.1.insert_after(self,children.last().map(|(_,w)|w));children.push(utility);
@@ -1028,7 +1031,7 @@ pub struct Workspace {
     selection_refine: crate::preview_dialog::PreviewDialog,
     frequency_separation: crate::preview_dialog::PreviewDialog,
     pub(crate) canvas_size: Rc<crate::canvas_size::CanvasSizeDialog>,
-    pub(crate) brush_settings: Rc<crate::brush_settings::BrushSettingsDialog>,
+    pub(crate) brush_settings: Rc<crate::brush_settings::BrushSettingsPanel>,
     pub(crate) image_size: Rc<crate::image_size::ImageSizeDialog>,
     color_panel: crate::tool_panels::ColorPanel,
     palette_panel: Rc<crate::color_library::PalettePanel>,
@@ -1270,6 +1273,8 @@ impl Workspace {
         surface.add(Slot::Bubbles, &bubbles.layer);
         let pressure_calibration = crate::pressure_calibration::PressurePanel::new();
         surface.add(Slot::PressureCalibration, &pressure_calibration.root);
+        let brush_settings = Rc::new(crate::brush_settings::BrushSettingsPanel::new());
+        surface.add(Slot::BrushSettings, &brush_settings.root);
         let toolbar = TileStrip::new();
         toolbar.add_css_class("toolbar-controls");
         let brushes = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -1437,7 +1442,7 @@ impl Workspace {
                 |radius| UiAction::FrequencySeparation { action: layer_ui::FrequencySeparationAction::Radius { radius: radius as f32 } },
             ),
             canvas_size: Rc::new(crate::canvas_size::CanvasSizeDialog::new()),
-            brush_settings: Rc::new(crate::brush_settings::BrushSettingsDialog::new()),
+            brush_settings,
             image_size: Rc::new(crate::image_size::ImageSizeDialog::new()),
             color_panel,
             palette_panel,
@@ -2154,7 +2159,7 @@ impl Workspace {
     pub fn interact(self: &Rc<Self>, input: UiInput) -> InputReply {
         if let Some(dialog) = self.visible_dialog()
             && (matches!(input, UiInput::Pointer { phase: ContactPhase::Down | ContactPhase::Move, .. } | UiInput::ColorPickerHold { .. })
-                || (dialog != self.preferences.dialog && dialog != self.brush_settings.dialog && !self.preferences.recording() && matches!(input, UiInput::Key { pressed: true, .. }))) {
+                || (dialog != self.preferences.dialog && !self.preferences.recording() && matches!(input, UiInput::Key { pressed: true, .. }))) {
             return InputReply { handled: true, ..Default::default() };
         }
         let navigation = matches!(input, UiInput::Pointer { phase: ContactPhase::Move, .. });

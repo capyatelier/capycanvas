@@ -65,9 +65,7 @@ impl SelectionBrushOptions {
             numeric,
             group_id: "",
             group: std::sync::Arc::from(""),
-            inputs: Vec::new(),
-            pen_tooltip: std::sync::Arc::from(""),
-            pen_range: None,
+            details: Default::default(),
         })
         .collect()
     }

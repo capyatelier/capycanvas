@@ -61,6 +61,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(view) = &mut self.state.pressure_calibration { view.editor.marker = marker.map(|p| [p[0], self.pressure_calibration.compiled.map(p[0])]); }
     }
     pub(crate) fn pressure_curve_action(&mut self, action: CurveEditorAction) {
+        if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
         if matches!(&action, CurveEditorAction::Key { epoch, key_event, pressed: true, .. } if key_event == "Escape" && *epoch==self.pressure_calibration.epoch)
             && !self.pressure_calibration.input_busy() {
             self.pressure_action(PressureCalibrationAction::Cancel); return;
@@ -76,6 +77,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.pressure_calibration.source().is_none() { return false; }
         let save = matches!(action, PressureCalibrationAction::Apply);
         let placement_only = matches!(action, PressureCalibrationAction::Measure { .. } | PressureCalibrationAction::Drag { .. });
+        if !matches!(action, PressureCalibrationAction::Measure { .. })
+            && let Some(session) = self.brush_settings.as_mut()
+        {
+            session.focused = false;
+        }
         match action {
             PressureCalibrationAction::Apply | PressureCalibrationAction::Cancel => {
                 let draft = self.pressure_calibration.close().unwrap();
@@ -86,13 +92,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.pressure_calibration.sensitivity(lighter); self.engine.set_pressure_curve(self.pressure_calibration.curve());
             }
             PressureCalibrationAction::Measure { extent, viewport } => {
-                if self.pressure_calibration.placement.is_none() {self.pressure_calibration.placement=self.response_calibration_placement(extent,viewport);}
+                if self.pressure_calibration.frame.bounds.is_none() {self.pressure_calibration.frame.bounds=self.response_calibration_placement(extent,viewport);}
                 let area = self.response_calibration_area(viewport); self.pressure_calibration.fit(extent, area);
             },
             PressureCalibrationAction::Drag { phase, position, viewport } => { let area = self.response_calibration_area(viewport); self.pressure_calibration.drag(phase,position,area); },
         }
         if placement_only {
-            if let (Some(view), Some(bounds)) = (&mut self.state.pressure_calibration, self.pressure_calibration.placement) { view.bounds = bounds; }
+            if let (Some(view), Some(bounds)) = (&mut self.state.pressure_calibration, self.pressure_calibration.frame.bounds) { view.bounds = bounds; }
         } else { self.refresh_pressure_calibration(); }
         save
     }

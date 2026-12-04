@@ -79,14 +79,20 @@ class AndroidFeatureParityTest {
             for (item in tools.array("groups").objects()) compose.onNodeWithTag("tool-group-${item.getString("label")}").assertExists()
             val subtools = tools.array("subtools").objects()
             subtools.forEach { compose.onNodeWithTag("subtool-${it.getString("label")}").assertExists() }
-            subtools.firstOrNull()?.let { item ->
+            (subtools.firstOrNull { !it.optBoolean("selected") } ?: subtools.firstOrNull())?.let { item ->
                 compose.onNodeWithTag("subtool-${item.getString("label")}").performScrollTo().performClick()
                 compose.waitForIdle()
             }
-            state().array("tool_settings").objects().forEach { field ->
+            if (state().objectOrNull("brush_settings") != null) {
+                action(obj("type" to "brush_settings", "action" to obj("type" to "close")))
+            }
+            val keyIds = state().optJSONArray("key_settings")?.values()?.map { it.toString() }?.toSet()
+            state().array("tool_settings").objects().filter { keyIds == null || it.getString("id") in keyIds }.forEach { field ->
                 compose.onNodeWithTag("tool-setting-${field.getString("id")}").assertExists()
             }
+            val commands = state().array("commands").objects().associateBy { it.getString("id") }
             state().array("tool_actions").objects().forEach { item ->
+                if (item.optString("row") == "brush" && !commands.getValue(item.getString("command")).optBoolean("enabled")) return@forEach
                 val tag = if (!item.isNull("group") && !item.optBoolean("segmented")) "tool-action-group-${item.getString("group")}" else "tool-action-${item.getString("command")}"
                 compose.onNodeWithTag(tag).assertExists()
             }

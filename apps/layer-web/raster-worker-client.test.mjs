@@ -371,7 +371,7 @@ test('paperLibrary lists papers and tips in one transaction and drops damaged en
   }},wasm:{},self:{postMessage(){}}};
   const source=readFileSync(new URL('./raster-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
   runInNewContext(source+'\nglobalThis.runPaperLibrary=paperLibrary;',scope);
-  const listed=await scope.runPaperLibrary({operation:'list'},[],null);
+  const listed=await scope.runPaperLibrary({operation:'list_tips'},[],null);
   assert.equal(transactions,1,'listing opens a single readonly transaction');
   assert.deepEqual(JSON.parse(JSON.stringify(listed.entries)),[{id:goodId,name:'Cotton',bytes:3}]);
   assert.equal(listed.previews.length,1);

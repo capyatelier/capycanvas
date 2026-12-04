@@ -5,7 +5,7 @@ import {gradientButton} from './gradient.js';
 const key = value => JSON.stringify(value, (_, v) => typeof v === 'bigint' ? String(v) : v);
 const rectangle = ({x,y,width,height}) => ({x,y,width,height});
 const semantic = ({label, tooltip, disabled_reason, ...value}) => value;
-const fieldSemantic = ({group, numeric, ...value}) => {
+export const fieldSemantic = ({group, numeric, description, inputs, pen_tooltip, pen_range, dynamics, ...value}) => {
   const {endpoint_labels, ...rules} = numeric;
   return {...semantic(value), numeric: rules};
 };

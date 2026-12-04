@@ -16,6 +16,7 @@ pub(crate) fn modes(shape: FigureShape, paint: FigurePaint, localizer: &crate::l
                 tool: LayerCanvasTool::Figure { shape, paint },
             },
         },
+        tap_action: None,
     };
     let icon = ToolVariant::Figure { shape }.icon();
     [
@@ -75,7 +76,7 @@ impl FigureOptions {
         };
         FIGURE_SETTINGS.iter().filter(|(id, _)| ids.contains(id)).map(|&(id, label)| ToolSetting { preview: false,
             id, label: localizer.text(label), label_id: label, group_id: "", group: Arc::from(""),
-            numeric: Self::numeric(id), value: self.value(id), inputs: Vec::new(), pen_tooltip: Arc::from(""), pen_range: None,
+            numeric: Self::numeric(id), value: self.value(id), details: Default::default(),
         }).collect()
     }
     pub(crate) fn edit(&mut self, id: &str, value: f32, localizer: &crate::localization::Localizer) -> Result<(), String> {

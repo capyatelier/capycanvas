@@ -520,6 +520,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 label: variant.label(self.localization()).into(),
                 icon: variant.icon_in(&self.state),
                 action: anchor.map_or_else(|| self.variant_action(variant), |anchor| UiAction::ChooseToolVariant { anchor, variant }),
+                tap_action: None,
                 selected: variant.is_active(&self.state),
                 preview: if let ToolVariant::BrushPreset { id } = variant { Some(id) } else { None },
                 changed: CommandId::EditBrush.available_on(self.state.platform)
@@ -585,7 +586,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 else {
                     let own = std::mem::take(&mut view.subtools).into_iter().filter(|item| matches!(item.action,
                         UiAction::SelectBrush { id } if self.tools.brushes.contains_key(&id) && self.tools.tool_of(id) == Some(tool)));
-                    let choices: Vec<_> = choices.into_iter().chain(own).collect();
+                    let mut choices = choices;
+                    self.tools.place_own(&mut choices, own);
                     view.subtools = if choices.len() > 1 { choices } else { Vec::new() };
                 }
             },

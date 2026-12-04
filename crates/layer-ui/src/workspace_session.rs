@@ -507,6 +507,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.color_picker.preview = None;
         self.cursor.hover.reset();
         self.interaction.keep_chrome_until_contact = working.zen_mode;
+        if let Some(session) = self.brush_settings.as_mut() {
+            session.frame.bounds = None;
+        }
         self.refresh_tools();
         let (_, followed) = self.sync_work_area();
         self.refresh_commands();

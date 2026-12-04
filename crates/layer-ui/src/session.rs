@@ -522,6 +522,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_new_drawing();
         self.refresh_pressure_calibration();
         self.refresh_tilt_calibration();
+        self.refresh_brush_settings();
         self.state.preferences.set_localization(&self.state.settings, self.state.platform, &self.state.localization);
         self.state.customization.set_localization(&self.state.localization);
         self.state.filter_load.set_localization(&self.state.localization);
@@ -714,6 +715,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 color_picker: Default::default(),
                 tool_settings: Vec::new(),
                 key_settings: None,
+                brush_changed: false,
                 brush_settings: None,
                 tool_extra: Vec::new(),
                 toolbar_context_generation: 0,
@@ -1253,7 +1255,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn input(&mut self, input: UiInput) -> Result<InputReply, String> {
         self.storage_activity.touch();
         self.release_switch_contacts();
-        if matches!(input, UiInput::Pointer { phase: ContactPhase::Down, .. }) { self.finish_launch_reveal(); }
+        if matches!(input, UiInput::Pointer { phase: ContactPhase::Down, .. }) {
+            self.finish_launch_reveal();
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.focused = false;
+                session.undo_focus = false;
+            }
+        }
         let mut reply = match self.hold_switch_input(&input) {
             Some(reply) => reply,
             None => self.route_input(input)?,
@@ -1638,17 +1646,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                     // Native search entry/list owns text, IME and navigation.
                     return Ok(reply);
                 }
-                if self.brush_settings.is_some() {
-                    if pressed && (modifiers.command || !editing) {
+                if self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) && self.brush_editable() {
+                    let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming);
+                    if pressed && (!editing || (modifiers.command && !naming)) {
                         let chord = KeyChord::new(&key, modifiers);
-                        let step = [(CommandId::Undo, BrushSettingsAction::Undo), (CommandId::Redo, BrushSettingsAction::Redo)].into_iter()
-                            .find(|(command, _)| self.state.settings.action_keys(&UiAction::Invoke { command: *command }, self.state.platform).contains(&chord));
-                        if let Some((_, action)) = step {
-                            reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action })?);
+                        let step = [(CommandId::Undo, BrushSettingsAction::Undo, false), (CommandId::Redo, BrushSettingsAction::Redo, true)]
+                            .into_iter()
+                            .find(|(command, _, _)| self.state.settings.action_keys(&UiAction::Invoke { command: *command }, self.state.platform).contains(&chord));
+                        if let Some((_, action, redo)) = step {
+                            if self.brush_settings.as_ref().is_some_and(|session| session.history.can(redo)) {
+                                reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action })?);
+                            }
                             reply.handled = true;
+                            return Ok(reply);
                         }
                     }
-                    return Ok(reply);
                 }
                 if pressed && !editing && key == "escape" && self.cancel_warp_split() {
                     reply.change = merge_change(reply.change, self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true));
@@ -1672,6 +1684,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                             );
                         }
                         reply.change = merge_change(reply.change, self.changed(regions::SETTINGS, false));
+                        reply.handled = true;
+                        return Ok(reply);
+                    }
+                    if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open
+                        && self.brush_settings.as_ref().is_some_and(|session| session.focused)
+                    {
+                        if let Some((input, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().map(|drag| (drag.input, session.curve_epoch))) {
+                            self.brush_input_curve_action(input, CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers })?;
+                            reply.change = merge_change(reply.change, self.changed(regions::BRUSH, false));
+                        } else if self.brush_settings.as_ref().is_some_and(|session| session.naming) {
+                            reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?);
+                        } else {
+                            reply.change = merge_change(reply.change, self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close })?);
+                        }
                         reply.handled = true;
                         return Ok(reply);
                     }
@@ -2748,7 +2774,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::SearchCommands => idle && !self.state.settings_open && !self.state.customization.blocks_shortcuts() && !self.state.customization.header_editing,
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || self.engine.liquify_context().is_some()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
-            CommandId::EditBrush => self.brush_editable(),
+            CommandId::EditBrush => self.brush_editable() || self.brush_settings.is_some(),
             CommandId::ResetBrush => self.brush_editable() && self.tools.has_changes(self.state.brush.preset),
             CommandId::SaveSelectionLayer => idle && self.has_selection(),
             CommandId::ReturnToArtwork | CommandId::ResetMaskColors | CommandId::SwapMaskColors => idle && self.selection_masks.target().is_some(),
@@ -5001,6 +5027,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if event.phase == PenPhase::Down {
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.focused = false;
+                session.undo_focus = false;
+            }
             self.notify_stroke_refusal(&event);
         }
         self.pen.push(event)?;
@@ -5154,13 +5184,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             event.surface_position.y *= new_scale / old_scale;
         }
         let (bounds_changed, followed) = self.sync_work_area();
+        let brush_resized = self.brush_settings.is_some();
+        if brush_resized {
+            self.refresh_brush_settings();
+        }
         let fit = self.fit_initial_view();
         if resized || fit {
             self.sync_camera();
         }
         self.automatic_camera_revision=self.state.camera.revision.checked_sub(navigation).ok_or("Camera revision moved backwards")?;
         Ok(self.changed(
-            (if resized || fit || bounds_changed { regions::CAMERA } else { 0 }) | transition,
+            (if resized || fit || bounds_changed { regions::CAMERA } else { 0 })
+                | if brush_resized { regions::BRUSH } else { 0 }
+                | transition,
             resized || fit || followed,
         ))
     }
@@ -6253,8 +6289,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.navigate_command(command)?;
                 Ok((CAMERA, true))
             }
-            CommandId::PenTilt => { self.open_tilt_calibration(); Ok((SETTINGS|PRESSURE_CALIBRATION|TILT_CALIBRATION,false)) }
+            CommandId::PenTilt => {
+                if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
+                self.open_tilt_calibration();
+                Ok((SETTINGS|PRESSURE_CALIBRATION|TILT_CALIBRATION,false))
+            }
             CommandId::PenPressure => {
+                if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
                 if self.tilt_calibration.editor.source().is_some() {self.tilt_action(TiltCalibrationAction::Panel{action:PressureCalibrationAction::Cancel});}
                 self.state.settings_open = false;
                 self.state.preferences = PreferencesState::default();
@@ -6267,7 +6308,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((change.regions, change.canvas_wake))
             }
             CommandId::EditBrush => {
-                let change = self.brush_settings_action(crate::BrushSettingsAction::Open)?;
+                let action = if self.brush_settings.is_some() {
+                    crate::BrushSettingsAction::Close
+                } else {
+                    crate::BrushSettingsAction::Open
+                };
+                let change = self.brush_settings_action(action)?;
                 Ok((change.regions, false))
             }
             CommandId::ResetBrush => {
@@ -6340,7 +6386,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .workspace
                     .layout
                     .reset_docking(self.state.platform)?;
-                Ok((LAYOUT, false))
+                let mut changed = LAYOUT;
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.frame.bounds = None;
+                    self.refresh_brush_settings();
+                    changed |= BRUSH;
+                }
+                Ok((changed, false))
             }
             CommandId::UndoWorkspace | CommandId::RedoWorkspace => {
                 let header_editing = self.state.customization.header_editing;
@@ -6365,7 +6417,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.workspace_drag = None;
                 self.workspace_tab_drag = None;
                 self.interaction.keep_chrome_until_contact = self.state.workspace.zen_mode;
-                Ok((LAYOUT | CUSTOMIZATION, false))
+                let mut changed = LAYOUT | CUSTOMIZATION;
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.frame.bounds = None;
+                    self.refresh_brush_settings();
+                    changed |= BRUSH;
+                }
+                Ok((changed, false))
             }
             CommandId::CustomizeWorkspaceUi => {
                 self.state
@@ -6543,6 +6601,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.brush.opacity = brush.opacity;
             self.engine.set_brush(brush).map_err(error)?;
         }
+        if let Some(session) = self.brush_settings.as_mut() {
+            session.undo_focus = true;
+        }
         self.apply_brush()
     }
 
@@ -6570,12 +6631,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (MessageId::COMMAND_EYEDROPPER, "eyedropper", ColorPickerStyle::Eyedropper),
             ].into_iter().map(|(label, icon, style)| ToolSetItem { enabled: true, disabled_reason: None,
                 label: self.state.localization.text(label), icon, selected: self.state.color_picker.style == style,
-                action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, preview: None, changed: false,
+                action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, tap_action: None, preview: None, changed: false,
             }).collect();
         }
-        view.edit = (self.command_flags(CommandId::EditBrush).0
+        view.edit = (self.brush_editable()
+            && CommandId::EditBrush.available_on(self.state.platform)
             && view.subtools.iter().any(|item| matches!(item.action, UiAction::SelectBrush { .. })))
             .then_some(UiAction::Invoke { command: CommandId::EditBrush });
+        if let Some(edit) = view.edit.clone() {
+            for item in &mut view.subtools {
+                if item.selected && matches!(item.action, UiAction::SelectBrush { .. }) {
+                    item.tap_action = Some(edit.clone());
+                }
+            }
+        }
         let sets = |group| ToolSetView { edit: None,
             groups: self.group_choices(group, None).into_iter().map(|(_, item)| item).collect(),
             subtools: Vec::new(),
@@ -6722,12 +6791,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
-            let editor = CommandId::EditBrush.available_on(self.state.platform);
+            let defaults = CommandId::EditBrush.available_on(self.state.platform).then(|| self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()).flatten();
             let brush = self.engine.configured_brush();
             tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
                 .into_iter()
-                .filter(|control| (editor || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
-                .map(|control| if editor { control.with_pen_dynamics(brush, &self.state.localization) } else { control })
+                .filter(|control| (defaults.is_some() || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
+                .map(|control| match &defaults { Some(defaults) => control.with_details(brush, defaults, &self.state.localization), None => control })
                 .collect()
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
@@ -6779,6 +6848,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.key_settings.is_some() {
             self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction { command, checkable: false }));
         }
+        self.state.brush_changed = self.state.key_settings.is_some() && self.tools.has_changes(self.state.brush.preset);
         if self.layer_interaction.tool.selection_tool().is_some() && !self.selection_brush_active() {
             let mut edges=self.selection_tools.options.edge_controls(&self.state.localization)
                 .into_iter().map(ToolSetting::ungrouped).collect::<Vec<_>>();
@@ -7459,6 +7529,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.end_dry_mask_session(drawing_target);
         let _ = self.follow_layer_brush();
         self.refresh_layer_presentation();
+        if self.brush_settings.is_some() {
+            self.refresh_brush_settings();
+        }
     }
 
     fn refresh_layer_presentation(&mut self) {

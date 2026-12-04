@@ -69,7 +69,7 @@ export function createCustomization({ app, catalog, state, paintPair, workspace,
   const menuKey = model => JSON.stringify(model, (_, value) => typeof value === "bigint" ? String(value) : value);
   // The same recursive Rust menu drives both the header and contextual menus.
   // Submenus replace their parent page, as in GTK's sliding popover menus.
-  const menuStructure = (model, depth) => JSON.stringify([depth,model], (key,value) => ["enabled","selected","action","command"].includes(key) ? undefined : value);
+  const menuStructure = (model, depth) => JSON.stringify([depth,model], (key,value) => ["enabled","selected","action","command","onSelect"].includes(key) ? undefined : value);
   function menuRow(item, activate, {checks=true, submenu=false, detail=item.hint??''}={}) {
     const row=button('',()=>activate(row.menuItem));
     const mark=checks?element('span','menu-check'):null,label=element('span','menu-label'),caption=element('span','menu-caption'),hint=element('span','shortcut-hint');
@@ -121,7 +121,7 @@ export function createCustomization({ app, catalog, state, paintPair, workspace,
           if (item.sections?.some(section => section.length)) renderMenu(container, { title: item.label, sections: item.sections }, close, [...parents, model], [...path,[index,itemIndex]]);
           else {
             if (!item.keep_open) close();
-            if (item.action) dispatch(item.action); else if (item.command != null) menuCommand?.(item.command, item);
+            if (item.action) dispatch(item.action); else if (item.onSelect) item.onSelect(); else if (item.command != null) menuCommand?.(item.command, item);
             if (item.keep_open) refreshContextMenu();
           }
         }, {checks,submenu});

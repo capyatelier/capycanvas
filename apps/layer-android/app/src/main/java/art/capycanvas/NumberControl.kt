@@ -67,11 +67,17 @@ internal fun numericFailureCopy(error: Exception, language: String, fallback: St
     onReset: (() -> Unit)? = null,
     onPositionChange: ((Float) -> Unit)? = null,
     fieldFill: Color = LocalPalette.current.input,
+    band: Pair<Double, Double>? = null,
+    sliderStartPadding: androidx.compose.ui.unit.Dp = 36.dp,
+    captionSuffix: (@Composable RowScope.() -> Unit)? = null,
+    trackSuffix: (@Composable BoxScope.() -> Unit)? = null,
     onChange: (Float) -> Unit) {
     NumericSetting(label, value.toDouble(), control, modifier, enabled, description, settings, id, inline,
         toolbar, showUnits, showSlider, valueOnly, limits?.let { it.start.toDouble()..it.endInclusive.toDouble() },
         onTyping, onText, registerCommit, onEditPhase = onEditPhase, onReset = onReset,
-        onPositionChange = onPositionChange?.let { change -> { change(it.toFloat()) } }, fieldFill = fieldFill, onChange = { onChange(it.toFloat()) })
+        onPositionChange = onPositionChange?.let { change -> { change(it.toFloat()) } }, fieldFill = fieldFill,
+        band = band, sliderStartPadding = sliderStartPadding, captionSuffix = captionSuffix, trackSuffix = trackSuffix,
+        onChange = { onChange(it.toFloat()) })
 }
 
 @Composable internal fun NumericSetting(label: String, value: Double, control: JSONObject,
@@ -84,6 +90,10 @@ internal fun numericFailureCopy(error: Exception, language: String, fallback: St
     onReset: (() -> Unit)? = null,
     onPositionChange: ((Double) -> Unit)? = null,
     fieldFill: Color = LocalPalette.current.input,
+    band: Pair<Double, Double>? = null,
+    sliderStartPadding: androidx.compose.ui.unit.Dp = 36.dp,
+    captionSuffix: (@Composable RowScope.() -> Unit)? = null,
+    trackSuffix: (@Composable BoxScope.() -> Unit)? = null,
     onChange: (Double) -> Unit) {
     val host = LocalCanvasHost.current
     val captions = remember(label, host.languageTag) { JSONObject(Native.numericLabels(label, host.languageTag)) }
@@ -331,43 +341,67 @@ internal fun numericFailureCopy(error: Exception, language: String, fallback: St
             finish(cancel = true)
             if (onReset != null) onReset() else if (!control.isNull("default_value")) apply(obj("type" to "expression", "text" to ""))
         }
-        Column(modifier.fillMaxWidth()) {
-            Box(Modifier.fillMaxWidth().height(36.dp)) {
-                Text(label, Modifier.fillMaxWidth().padding(start = if(compact)0.dp else 6.dp, end = 76.dp).align(Alignment.TopStart)
-                    .pointerInput(enabled, onReset, control.toString()) { if (enabled) detectTapGestures(onDoubleTap = { reset() }) },
-                    color = if (enabled) colors.text else colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Box(Modifier.align(Alignment.BottomEnd)) { valueControl() }
-                if (dial) AngleDial(shown.getDouble("value") * control.getDouble("scale"), enabled, fieldFill, colors.sliderFill,
-                    Modifier.align(Alignment.CenterEnd).padding(end = 76.dp).size(metrics.sliderHeight - metrics.spacing * 2).then(contact)
-                        .semantics { contentDescription = label; stateDescription = shown.getString("text") }
-                        .onPreviewKeyEvent { event ->
-                            if (!enabled || event.type != KeyEventType.KeyDown) false else {
-                                val steps = when (event.key) {
-                                    Key.DirectionLeft, Key.DirectionDown -> if (event.isShiftPressed) -15 else -1
-                                    Key.DirectionRight, Key.DirectionUp -> if (event.isShiftPressed) 15 else 1
-                                    Key.PageUp -> 45
-                                    Key.PageDown -> -45
-                                    else -> 0
-                                }
-                                if (event.key == Key.MoveHome) { reset(); true }
-                                else if (steps != 0 && finish()) { apply(obj("type" to "step", "steps" to steps)); true } else false
-                            }
-                        }.focusable(enabled)
-                        .edgeControl().pointerInput(enabled) { if (enabled) awaitPointerEventScope { while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.type == PointerEventType.Scroll && completeText()) {
-                                val delta = event.changes.sumOf { it.scrollDelta.y.toDouble() }
-                                if (delta != 0.0) { numericOperation(obj("type" to "step", "steps" to -delta)); event.changes.forEach { it.consume() } }
-                            }
-                        } } }.testTag("number-dial-$id"),
-                    onDoubleTap = reset) { position, radius -> if (finish()) apply(obj("type" to "dial", "x" to position.x.toDouble(), "y" to position.y.toDouble(), "radius" to radius.toDouble())) }
-                else EditorSlider(shown.number("fill"), { if (finish()) apply(obj("type" to "position", "position" to it)) },
-                    Modifier.fillMaxWidth().padding(start = 36.dp, end = 76.dp).align(Alignment.BottomStart).then(contact).testTag("number-slider-$label"),
-                    enabled = enabled, label = label, height = 16.dp, inactiveTrackColor = fieldFill, showThumb = false, activeTrackColor = colors.sliderFill,
-                    onPress = pressSlider, onCancel = cancelSlider)
+        val fillBand = remember(band, control.toString(), host.languageTag) {
+            band?.let { (low, high) ->
+                val lo = resolve(low, obj("type" to "format")).number("fill").coerceIn(0f, 1f)
+                val hi = resolve(high, obj("type" to "format")).number("fill").coerceIn(lo, 1f)
+                lo to hi
             }
-            errorCaption?.let { Text(it, Modifier.testTag("number-error-$id"), color = colors.accent, fontSize = 12.sp) }
         }
+        val endReserve = if (trackSuffix != null) 104.dp else 76.dp
+        val labelStart = if (compact || sliderStartPadding == 0.dp) 0.dp else 6.dp
+        val body: @Composable () -> Unit = {
+            Column(modifier.fillMaxWidth()) {
+                Box(Modifier.fillMaxWidth().height(if (trackSuffix != null) 44.dp else 36.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 24.dp).padding(start = labelStart, end = endReserve).align(Alignment.TopStart),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(label, Modifier.weight(1f, fill = false)
+                            .pointerInput(enabled, onReset, control.toString()) { if (enabled) detectTapGestures(onDoubleTap = { reset() }) },
+                            color = if (enabled) colors.text else colors.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        captionSuffix?.invoke(this)
+                    }
+                    Box(Modifier.align(Alignment.BottomEnd).padding(end = if (trackSuffix != null) 28.dp else 0.dp)) { valueControl() }
+                    if (trackSuffix != null) {
+                        Box(Modifier.align(Alignment.BottomEnd).width(24.dp).height(height), contentAlignment = Alignment.Center) {
+                            trackSuffix()
+                        }
+                    }
+                    if (dial) AngleDial(shown.getDouble("value") * control.getDouble("scale"), enabled, fieldFill, colors.sliderFill,
+                        Modifier.align(Alignment.CenterEnd).padding(end = endReserve).size(metrics.sliderHeight - metrics.spacing * 2).then(contact)
+                            .semantics { contentDescription = label; stateDescription = shown.getString("text") }
+                            .onPreviewKeyEvent { event ->
+                                if (!enabled || event.type != KeyEventType.KeyDown) false else {
+                                    val steps = when (event.key) {
+                                        Key.DirectionLeft, Key.DirectionDown -> if (event.isShiftPressed) -15 else -1
+                                        Key.DirectionRight, Key.DirectionUp -> if (event.isShiftPressed) 15 else 1
+                                        Key.PageUp -> 45
+                                        Key.PageDown -> -45
+                                        else -> 0
+                                    }
+                                    if (event.key == Key.MoveHome) { reset(); true }
+                                    else if (steps != 0 && finish()) { apply(obj("type" to "step", "steps" to steps)); true } else false
+                                }
+                            }.focusable(enabled)
+                            .edgeControl().pointerInput(enabled) { if (enabled) awaitPointerEventScope { while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Scroll && completeText()) {
+                                    val delta = event.changes.sumOf { it.scrollDelta.y.toDouble() }
+                                    if (delta != 0.0) { numericOperation(obj("type" to "step", "steps" to -delta)); event.changes.forEach { it.consume() } }
+                                }
+                            } } }.testTag("number-dial-$id"),
+                        onDoubleTap = reset) { position, radius -> if (finish()) apply(obj("type" to "dial", "x" to position.x.toDouble(), "y" to position.y.toDouble(), "radius" to radius.toDouble())) }
+                    else EditorSlider(shown.number("fill"), { if (finish()) apply(obj("type" to "position", "position" to it)) },
+                        Modifier.fillMaxWidth().padding(start = sliderStartPadding, end = endReserve, bottom = if (trackSuffix != null) 4.dp else 0.dp).align(Alignment.BottomStart).then(contact).testTag("number-slider-$label"),
+                        enabled = enabled, label = label, height = 16.dp, inactiveTrackColor = fieldFill, showThumb = false, activeTrackColor = colors.sliderFill,
+                        band = fillBand, onPress = pressSlider, onCancel = cancelSlider)
+                }
+                errorCaption?.let { Text(it, Modifier.testTag("number-error-$id"), color = colors.accent, fontSize = 12.sp) }
+            }
+        }
+        if (description.isNotEmpty()) HoverTip(description) { body() } else body()
         return
     }
     if (inline) {

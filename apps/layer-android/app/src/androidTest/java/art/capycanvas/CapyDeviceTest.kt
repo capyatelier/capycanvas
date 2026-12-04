@@ -192,7 +192,7 @@ fun documentRequest(handle: Long, command: String): Pair<Int, JSONObject> {
 }
 
 /** Chooses a [width] × [height] px sheet of white paper in the pending New request's dialog, then creates it. */
-fun orderDrawing(handle: Long, width: Int, height: Int, space: String = "Srgb", depth: String = "U8", create: Boolean = true) {
+fun orderDrawing(handle: Long, width: Int, height: Int, space: String = "Srgb", depth: String = "U8", create: Boolean = true, paper: String? = null) {
     fun act(op: String, vararg fields: Pair<String, Any?>) = Native.dispatch(handle, obj("type" to "new_drawing", "action" to obj("op" to op, *fields)).toString())
     act("open", "screen" to null, "untitled" to 1)
     act("unit", "unit" to "px")
@@ -203,6 +203,7 @@ fun orderDrawing(handle: Long, width: Int, height: Int, space: String = "Srgb", 
     act("depth", "depth" to depth)
     act("blending", "blending" to "Perceptual")
     act("paper")
+    if (paper != null) act("pick_paper", "id" to paper)
     act("paper_relief", "value" to 0)
     act("use_paper")
     act("paper_color")
@@ -212,13 +213,13 @@ fun orderDrawing(handle: Long, width: Int, height: Int, space: String = "Srgb", 
 }
 
 /** Creates a [width] × [height] px drawing through the project worker while the host's own document jobs stand aside. */
-fun CanvasHost.createDrawing(width: Int, height: Int, space: String = "Srgb", depth: String = "U8") {
+fun CanvasHost.createDrawing(width: Int, height: Int, space: String = "Srgb", depth: String = "U8", paper: String? = null) {
     val hostFileJobs = DocumentController.nativeFileJobsForTest
     DocumentController.nativeFileJobsForTest = true
     try {
         val task = runBlocking { withNative { h ->
             val (id, file) = documentRequest(h, "new_document")
-            orderDrawing(h, width, height, space, depth)
+            orderDrawing(h, width, height, space, depth, paper = paper)
             Native.projectTask(h, id, "null", file.getLong("epoch"), file.getLong("revision"))
         } }
         try {

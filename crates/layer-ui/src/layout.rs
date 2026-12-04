@@ -1131,6 +1131,8 @@ pub struct DockLayout {
     pub bottom_inset: f32,
     #[serde(default, skip_serializing_if = "BubbleLayout::is_empty", deserialize_with = "crate::lenient::fields")]
     pub bubbles: BubbleLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    pub brush_settings_position: Option<[f32; 2]>,
     next_tile_id: u32,
     next_id: u32,
 }
@@ -1932,6 +1934,7 @@ impl Default for DockLayout {
             titlebar_insets: [0.0; 3],
             bottom_inset: 0.0,
             bubbles: BubbleLayout::default(),
+            brush_settings_position: None,
             next_tile_id: initial_tile_id(),
             bands: vec![
                 DockBand {
@@ -2049,6 +2052,9 @@ impl DockLayout {
         }
         self.header.retain_admitted();
         self.bubbles.retain_admitted();
+        if self.brush_settings_position.is_some_and(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            self.brush_settings_position = None;
+        }
     }
     /// Visible panels occur exactly once; hidden panels retain their registry entry.
     /// globally unique IDs, finite dimensions, and valid active tabs/ratios.
@@ -2183,6 +2189,9 @@ impl DockLayout {
             return Err("Invalid toolbar tile ID allocator".into());
         }
         self.bubbles.validate(&mut ids)?;
+        if self.brush_settings_position.is_some_and(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return Err("Brush settings position must be finite".into());
+        }
         if ids.last().is_some_and(|id| self.next_id <= *id) {
             return Err("Invalid workspace ID allocator".into());
         }
@@ -2619,6 +2628,7 @@ impl DockLayout {
         let defaults = Self::for_platform(platform);
         next.bands = defaults.bands;
         next.floating.clear();
+        next.brush_settings_position = None;
         next.bubbles.put_back(|_| true);
         next.collapsed.clear();
         next.column_stacks.clear();

@@ -9,6 +9,7 @@ import {checkNativeWriteback,installNativeWritebackTrace} from './native-writeba
 import {installHealPortabilityTrace} from './heal-portability.test.mjs';
 import {checkInputStability} from './input-stability.test.mjs';
 import {checkPressureCalibration} from './pressure-calibration.test.mjs';
+import {checkBrushSettings} from './brush-settings-journey.test.mjs';
 import {checkTiltCalibration} from './tilt-calibration.test.mjs';
 import {checkScopes,checkScopesSmoke} from './scopes.test.mjs';
 import {checkTonalControls} from './tonal-controls.test.mjs';
@@ -157,7 +158,7 @@ const cdp = await launchChrome(
     "--window-size=1440,1000",
   ],
   {
-    timeout: process.argv.includes('--transform-footprint')?60000:process.argv.some(x=>['--capture-readiness','--hdr-bubbles','--color-undo','--vector-edges','--vector-files','--layer-properties-drawer','--drawing-tabs-recovery','--scopes','--tonal-controls','--gradients','--panel-controls'].includes(x))?300000:process.argv.some(x=>["--saved-data-ux","--fill-areas","--flat-all-areas","--enclose-fill","--vector-tools","--vector-fill","--vector-milestone","--selection-tools","--color-mixing","--contact-brushes","--layer-properties-drawer","--filter-drawer","--artistic-filters","--filter-previews","--spatial-filter-windows","--lookup-transport","--local-adjustments","--drawing-tabs","--shared-workflows","--photo-paint","--profile-library","--live-language-color","--live-language-proof","--live-language-delivery","--live-language-surfaces","--live-language-toolbar","--live-language-effects","--hdr","--export-hdr","--hdr-performance","--proof","--portable-photo","--image-object-fixture","--image-rows","--image-layers","--package-view","--export-metadata","--filter-investigation","--paper-texture-readiness","--pipeline-readiness","--tip-resize-readiness","--gpu-failure-lifecycle","--callback-boundaries","--blending","--editor","--new-drawing"].includes(x)) ? 180000 : 30000,
+    timeout: process.argv.includes('--transform-footprint')?60000:process.argv.some(x=>['--capture-readiness','--hdr-bubbles','--color-undo','--vector-edges','--vector-files','--layer-properties-drawer','--drawing-tabs-recovery','--scopes','--tonal-controls','--gradients','--panel-controls','--brush-settings'].includes(x))?300000:process.argv.some(x=>["--saved-data-ux","--fill-areas","--flat-all-areas","--enclose-fill","--vector-tools","--vector-fill","--vector-milestone","--selection-tools","--color-mixing","--contact-brushes","--layer-properties-drawer","--filter-drawer","--artistic-filters","--filter-previews","--spatial-filter-windows","--lookup-transport","--local-adjustments","--drawing-tabs","--shared-workflows","--photo-paint","--profile-library","--live-language-color","--live-language-proof","--live-language-delivery","--live-language-surfaces","--live-language-toolbar","--live-language-effects","--hdr","--export-hdr","--hdr-performance","--proof","--portable-photo","--image-object-fixture","--image-rows","--image-layers","--package-view","--export-metadata","--filter-investigation","--paper-texture-readiness","--pipeline-readiness","--tip-resize-readiness","--gpu-failure-lifecycle","--callback-boundaries","--blending","--editor","--new-drawing"].includes(x)) ? 180000 : 30000,
     onEvent: (event) => {
       if (
         event.method === "Runtime.consoleAPICalled" &&
@@ -265,6 +266,7 @@ try {
   const checkErrors = () => assert.deepEqual(errors, []);
   if (!await runJourney([
     [process.argv.includes('--fps'), () => checkFrameRate({evaluate,settle}), checkErrors],
+    [process.argv.includes('--brush-settings'), () => checkBrushSettings({call,evaluate,settle}), checkErrors],
     [process.argv.includes('--bubble-release'), () => checkBubbleRelease({call,evaluate,settle}), checkErrors],
     [process.argv.includes('--bubble-release-cold'), () => checkBubbleReleaseColdStartup({call,evaluate,settle}), checkErrors],
     [process.argv.includes('--bubble-release-localization'), async () => (await import('./bubble-release-localization-journey.test.mjs')).checkBubbleReleaseLocalization({call,evaluate,settle}), checkErrors],

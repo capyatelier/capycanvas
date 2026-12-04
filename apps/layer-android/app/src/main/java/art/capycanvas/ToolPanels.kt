@@ -7,11 +7,15 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -23,7 +27,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
@@ -42,7 +49,13 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 import org.json.JSONArray
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+private const val OwnBrushFirst = 1 shl 24
 
 /** The selected tool determines groups, subtools and settings in Rust. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -84,15 +97,54 @@ import kotlinx.coroutines.withContext
         }
         if (groups.isNotEmpty() && view.array("subtools").length() > 0 && (!shared || view.getBoolean("subtools_visible")))
             ToolbarDivider(Modifier.fillMaxWidth().height(1.dp).padding(horizontal = 4.dp).testTag("tool-set-divider"),horizontal = true,length = null)
-        if (!shared || view.getBoolean("subtools_visible")) Column(verticalArrangement = Arrangement.spacedBy(if (shared) view.number("spacing").dp else 2.dp)) {
-            view.array("subtools").objects().forEach { item -> ToolChoice(host,item,"subtool",Modifier.fillMaxWidth().testTag("subtool-${item.getString("label")}"),compact,
-                height = if (shared) view.number("plain_height") else null,previewGap = if (shared) view.number("gap") else null) }
+        if (!shared || view.getBoolean("subtools_visible")) {
+            val editAction = view.objectOrNull("edit")
+            Column(verticalArrangement = Arrangement.spacedBy(if (shared) view.number("spacing").dp else 2.dp)) {
+                view.array("subtools").objects().forEach { item -> ToolChoice(host,item,"subtool",Modifier.fillMaxWidth().testTag("subtool-${item.getString("label")}"),compact,
+                    height = if (shared) view.number("plain_height") else null,previewGap = if (shared) view.number("gap") else null,editAction = editAction) }
+            }
         }
     }
 }
 
-@Composable internal fun BrushPreview(host: CanvasHost, id: Int, modifier: Modifier) =
-    BundledPreview(host, "$id-${if (LocalPalette.current.dark) "dark" else "light"}.webp", "brush-preview-$id", ContentScale.FillBounds, modifier)
+@Composable internal fun BrushPreview(host: CanvasHost, id: Int, modifier: Modifier) {
+    if (id >= OwnBrushFirst) OwnBrushPreview(host, id, modifier)
+    else BundledPreview(host, "$id-${if (LocalPalette.current.dark) "dark" else "light"}.webp", "brush-preview-$id", ContentScale.FillBounds, modifier)
+}
+
+@Composable private fun OwnBrushPreview(host: CanvasHost, id: Int, modifier: Modifier) {
+    val dark = LocalPalette.current.dark
+    val tint = if (dark) Color(0xFFF6F5F4) else Color(0xFF241F31)
+    val revision = host.snapshot?.objectOrNull("state")?.optLong("revision") ?: -1L
+    var cached by remember(host, id) { mutableStateOf(host.brushSwatches.get(id)) }
+    LaunchedEffect(host, id, revision) {
+        while (isActive) {
+            val reply = suspendCancellableCoroutine<Array<Any>?> { continuation ->
+                host.brushSwatch(id, cached?.first ?: 0L) { if (continuation.isActive) continuation.resume(it) }
+            }
+            if (reply != null) {
+                val meta = JSONObject(reply[0] as String)
+                val alpha = reply[1] as ByteArray
+                val reqId = meta.optLong("request_id")
+                if (alpha.isNotEmpty() && reqId != cached?.first) {
+                    val bmp = withContext(Dispatchers.Default) {
+                        alphaBitmap(meta.getInt("width"), meta.getInt("height"), alpha)
+                    }
+                    val next = reqId to bmp
+                    host.brushSwatches.put(id, next)
+                    cached = next
+                }
+                if (!meta.optBoolean("pending")) break
+            }
+            withFrameNanos {}
+        }
+    }
+    Box(modifier) {
+        cached?.second?.let { bmp ->
+            Image(bmp, null, Modifier.fillMaxSize().testTag("brush-preview-$id"), contentScale = ContentScale.FillBounds, colorFilter = ColorFilter.tint(tint))
+        }
+    }
+}
 
 @Composable internal fun BundledPreview(host: CanvasHost, name: String, tag: String, scale: ContentScale, modifier: Modifier) {
     val context = LocalContext.current
@@ -106,49 +158,92 @@ import kotlinx.coroutines.withContext
     Box(modifier) { image?.let { Image(it, null, Modifier.fillMaxSize().testTag(tag), contentScale = scale) } }
 }
 
-@Composable private fun ToolChoice(host: CanvasHost, item: JSONObject, kind: String, modifier: Modifier, compact: Boolean = false, height: Float? = null, previewGap: Float? = null) {
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun ToolChoice(host: CanvasHost, item: JSONObject, kind: String, modifier: Modifier, compact: Boolean = false, height: Float? = null, previewGap: Float? = null, editAction: JSONObject? = null) {
     val colors = LocalPalette.current
+    val scope = rememberCoroutineScope()
     val label = item.getString("label")
     val action = item.getJSONObject("action")
     val enabled = item.optBoolean("enabled", true)
+    val selected = item.optBoolean("selected")
+    val changed = item.optBoolean("changed")
     val reason = item.nullableString("disabled_reason")
     val preview = item.opt("preview").takeIf { it is Number } as? Number
+    val isBrush = action.optString("type") == "select_brush"
+    val brushId = if (isBrush) action.getInt("id") else -1
     var reveal by remember { mutableIntStateOf(0) }
+    var brushMenu by remember(brushId) { mutableStateOf<JSONObject?>(null) }
+    val bringIntoView = remember { BringIntoViewRequester() }
+    LaunchedEffect(selected, brushId) {
+        if (selected && brushId >= OwnBrushFirst) bringIntoView.bringIntoView()
+    }
+    fun activate() {
+        if (!enabled) { reveal++; return }
+        host.dispatch(item.objectOrNull("tap_action") ?: action)
+    }
+    fun openBrushMenu() {
+        if (!isBrush || editAction == null) return
+        scope.launch { brushMenu = host.brushMenu(brushId) }
+    }
     val row = @Composable {
-        Column(Modifier.fillMaxWidth().clip(ControlShape).alpha(if (enabled) 1f else .4f)
-            .background(if (item.optBoolean("selected")) colors.active else Color.Transparent)
-            .clickable(enabled = enabled || reason != null) { if (enabled) host.dispatch(action) else reveal++ }
-            .semantics { if (!enabled) disabled() }
-            .alpha(if (enabled && reason != null) .4f else 1f).then(if (previewGap != null && preview != null) Modifier else Modifier.padding(horizontal = 6.dp, vertical = 3.dp))) {
-            if (previewGap != null && preview != null) {
-                val density = LocalDensity.current.density
-                Layout({
-                    BrushPreview(host,preview.toInt(),Modifier)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),verticalAlignment = Alignment.CenterVertically) {
-                        SharedIcon(item.getString("icon"),null,Modifier.testTag("tool-$kind-icon-$label"))
-                        Text(label,Modifier.weight(1f),textAlign = TextAlign.End,fontWeight = FontWeight.Bold)
+        Box {
+            Column(Modifier.fillMaxWidth().bringIntoViewRequester(bringIntoView).clip(ControlShape).alpha(if (enabled) 1f else .4f)
+                .background(if (selected) colors.active else Color.Transparent)
+                .combinedClickable(
+                    enabled = enabled || reason != null,
+                    onClick = ::activate,
+                    onLongClick = if (isBrush && editAction != null) ::openBrushMenu else null,
+                )
+                .then(if (isBrush && editAction != null) Modifier.pointerInput(brushId) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (currentEvent.buttons.isSecondaryPressed) {
+                            down.consume()
+                            openBrushMenu()
+                        }
                     }
-                },Modifier.fillMaxWidth()) { measurables,constraints ->
-                    val inset = (previewGap*density).roundToInt()
-                    val width = (constraints.maxWidth-2*inset).coerceAtLeast(0)
-                    val caption = measurables[1].maxIntrinsicHeight(width)/density
-                    val geometry = toolbarUi(host.languageTag,obj("type" to "tool_preview","width" to width/density,"caption" to caption)) as JSONObject
-                    val bounds = geometry.array("bounds").objects()
-                    val children = measurables.mapIndexed { index,child -> child.measure(Constraints.fixed(width,(bounds[index].number("height")*density).roundToInt())) }
-                    layout(constraints.maxWidth,(geometry.array("heights").getDouble(1)*density).roundToInt()) {
-                        children.forEachIndexed { index,child -> child.place(inset,(bounds[index].number("y")*density).roundToInt()) }
+                } else Modifier)
+                .semantics { if (!enabled) disabled() }
+                .alpha(if (enabled && reason != null) .4f else 1f).then(if (previewGap != null && preview != null) Modifier else Modifier.padding(horizontal = 6.dp, vertical = 3.dp))) {
+                if (previewGap != null && preview != null) {
+                    val density = LocalDensity.current.density
+                    Layout({
+                        BrushPreview(host,preview.toInt(),Modifier)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp),verticalAlignment = Alignment.CenterVertically) {
+                            SharedIcon(item.getString("icon"),null,Modifier.testTag("tool-$kind-icon-$label"))
+                            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                                BrushSettingsDot(changed, testTag = "tool-set-changed-$brushId")
+                                Text(label, textAlign = TextAlign.End, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    },Modifier.fillMaxWidth()) { measurables,constraints ->
+                        val inset = (previewGap*density).roundToInt()
+                        val width = (constraints.maxWidth-2*inset).coerceAtLeast(0)
+                        val caption = measurables[1].maxIntrinsicHeight(width)/density
+                        val geometry = toolbarUi(host.languageTag,obj("type" to "tool_preview","width" to width/density,"caption" to caption)) as JSONObject
+                        val bounds = geometry.array("bounds").objects()
+                        val children = measurables.mapIndexed { index,child -> child.measure(Constraints.fixed(width,(bounds[index].number("height")*density).roundToInt())) }
+                        layout(constraints.maxWidth,(geometry.array("heights").getDouble(1)*density).roundToInt()) {
+                            children.forEachIndexed { index,child -> child.place(inset,(bounds[index].number("y")*density).roundToInt()) }
+                        }
                     }
-                }
-            } else if (preview != null) {
-                BrushPreview(host, preview.toInt(), Modifier.fillMaxWidth().height(40.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                } else if (preview != null) {
+                    BrushPreview(host, preview.toInt(), Modifier.fillMaxWidth().height(40.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        SharedIcon(item.getString("icon"), null, Modifier.testTag("tool-$kind-icon-$label"))
+                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                            BrushSettingsDot(changed, testTag = "tool-set-changed-$brushId")
+                            Text(label, textAlign = TextAlign.End, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                } else Row(Modifier.heightIn(min = height?.let { (it-6f).coerceAtLeast(0f).dp } ?: if (compact) 30.dp else 42.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     SharedIcon(item.getString("icon"), null, Modifier.testTag("tool-$kind-icon-$label"))
-                    Text(label, Modifier.weight(1f), textAlign = TextAlign.End, fontWeight = FontWeight.Bold)
+                    Text(label, fontWeight = FontWeight.Bold, maxLines = if (kind == "set") 1 else 2, overflow = TextOverflow.Ellipsis)
                 }
-            } else Row(Modifier.heightIn(min = height?.let { (it-6f).coerceAtLeast(0f).dp } ?: if (compact) 30.dp else 42.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                SharedIcon(item.getString("icon"), null, Modifier.testTag("tool-$kind-icon-$label"))
-                Text(label, fontWeight = FontWeight.Bold, maxLines = if (kind == "set") 1 else 2, overflow = TextOverflow.Ellipsis)
+            }
+            brushMenu?.let { menu ->
+                WorkspaceMenu(host, menu, showTitle = false, dismiss = { brushMenu = null })
             }
         }
     }
@@ -240,13 +335,23 @@ import kotlinx.coroutines.withContext
                     NumericSetting(field.getString("label"), field.number("value"), field.getJSONObject("numeric"), id = id, inline = true, showSlider = false, onEditPhase = phase) {
                         host.dispatch(obj("type" to "set_tool_setting", "id" to id, "value" to it))
                     }
-                } else NumericSetting(field.getString("label"), field.number("value"), field.getJSONObject("numeric"), id = id, onEditPhase = phase,
+                } else NumericSetting(field.getString("label"), field.number("value"), field.getJSONObject("numeric"), id = id,
+                    description = field.optString("description"),
+                    band = field.optJSONArray("pen_range")?.takeIf { it.length() == 2 }?.let { it.getDouble(0) to it.getDouble(1) },
+                    captionSuffix = if ((field.optJSONArray("dynamics")?.length() ?: 0) > 0) {
+                        { BrushPenButton(host, field, room = 2, testTagPrefix = "tool-setting-inputs") }
+                    } else null,
+                    onEditPhase = phase,
                     onReset = { if (host.snapshot?.getJSONObject("state")?.optLong("toolbar_context_generation") == generation) host.dispatch(obj("type" to "reset_tool_setting", "id" to id)) }) {
                     if (host.snapshot?.getJSONObject("state")?.optLong("toolbar_context_generation") == generation) host.dispatch(obj("type" to "set_tool_setting", "id" to id, "value" to it))
                 }
             }
         }
-        state.array("tool_settings").objects().fold(mutableListOf<MutableList<JSONObject>>()) { groups, field ->
+        val keySettings = state.optJSONArray("key_settings")?.values()?.map { it.toString() }?.toSet()
+        val shownSettings = state.array("tool_settings").objects().let { all ->
+            if (keySettings != null) all.filter { it.getString("id") in keySettings } else all
+        }
+        shownSettings.fold(mutableListOf<MutableList<JSONObject>>()) { groups, field ->
             if (groups.lastOrNull()?.last()?.getString("group_id") == field.getString("group_id")) groups.last().add(field)
             else groups.add(mutableListOf(field))
             groups
@@ -296,7 +401,11 @@ import kotlinx.coroutines.withContext
             }
         } else if(row.isNotEmpty()) {
             if(completed.add(row)) Row(Modifier.fillMaxWidth().testTag("tool-action-row-$row"),horizontalArrangement=Arrangement.spacedBy(metrics.spacing)) {
-                actions.filter {it.optString("row")==row}.forEach {spec -> ToolActionButton(host,state,spec,commands.getValue(spec.getString("command")),if(spec.optBoolean("icon_only"))Modifier else Modifier.weight(1f))}
+                actions.filter {it.optString("row")==row}.forEach {spec ->
+                    val cmd = commands.getValue(spec.getString("command"))
+                    if (row == "brush" && !cmd.getBoolean("enabled")) return@forEach
+                    ToolActionButton(host,state,spec,cmd,if(spec.optBoolean("icon_only") || row == "brush")Modifier else Modifier.weight(1f))
+                }
             }
         } else ToolActionButton(host,state,action,commands.getValue(action.getString("command")),Modifier.fillMaxWidth())
     }
@@ -304,22 +413,25 @@ import kotlinx.coroutines.withContext
 
 @Composable private fun ToolActionButton(host:CanvasHost,state:JSONObject,action:JSONObject,command:JSONObject,modifier:Modifier) {
     val metrics=panelMetrics()
+    val brushCopy=remember(host.catalog) { host.catalog.getJSONObject("native_copy").getJSONObject("brush_settings") }
     val id=command.getString("id")
     val enabled=command.getBoolean("enabled")
     val selected=command.getBoolean("selected")
     val label=command.getString("label")
     val iconOnly=action.optBoolean("icon_only")
-    val caption=state.objectOrNull("canvas_bar")?.array("completion")?.objects()?.firstOrNull {it.objectOrNull("option")?.objectOrNull("Action")?.getJSONObject("state")?.getString("id")==id}?.getString("label")?:label
+    val shortLabel=if(id=="reset_brush") brushCopy.getString("reset") else null
+    val caption=shortLabel ?: state.objectOrNull("canvas_bar")?.array("completion")?.objects()?.firstOrNull {it.objectOrNull("option")?.objectOrNull("Action")?.getJSONObject("state")?.getString("id")==id}?.getString("label")?:label
     HoverTip(command.getString("tooltip"),modifier) {
         if(action.optBoolean("checkable")) Row(Modifier.fillMaxWidth().heightIn(min=metrics.height).testTag("tool-action-$id")
             .toggleable(selected,enabled=enabled,role=Role.Checkbox){host.invoke(id)},verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(metrics.spacing)) {
             EditorCheck(selected,label,Modifier.clearAndSetSemantics{},enabled){host.invoke(id)}
             Text(label,maxLines=1,overflow=TextOverflow.Ellipsis)
-        } else Row((if(iconOnly)Modifier.size(metrics.height)else Modifier.fillMaxWidth().heightIn(min=metrics.height)).clip(ControlShape)
+        } else Row((if(iconOnly)Modifier.size(metrics.height)else if(action.optString("row")=="brush")Modifier.heightIn(min=metrics.height)else Modifier.fillMaxWidth().heightIn(min=metrics.height)).clip(ControlShape)
             .background(if(selected)LocalPalette.current.active else LocalPalette.current.button).alpha(if(enabled)1f else .4f)
             .clickable(enabled=enabled){host.invoke(id)}.padding(horizontal=if(iconOnly)0.dp else metrics.padding).testTag("tool-action-$id"),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=if(iconOnly)Arrangement.Center else Arrangement.spacedBy(metrics.spacing)) {
             if(!command.isNull("icon")) SharedIcon(command.getString("icon"),if(iconOnly)label else null,Modifier.size(metrics.icon))
+            if(id=="edit_brush") BrushSettingsDot(state.optBoolean("brush_changed"), testTag = "tool-action-edit-changed")
             if(!iconOnly)Text(caption,maxLines=1,overflow=TextOverflow.Ellipsis)
         }
     }

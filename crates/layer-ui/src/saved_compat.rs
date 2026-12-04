@@ -550,6 +550,7 @@ fn complete_layout(english:&Localizer)->DockLayout {
     let mut settings=tool_setting_ids(english).into_iter();
     let rings:Vec<_>=brush_ids().map_while(|brush|{let ring:Vec<_>=settings.by_ref().take(crate::MAX_RING_SETTINGS).collect();(!ring.is_empty()).then(||json!({"brush":brush,"settings":ring}))}).collect();
     layout["bubbles"]=json!({"show_sliders":false,"bubbles":bubbles,"rings":rings,"kept":[]});
+    layout["brush_settings_position"]=json!([280.,72.]);
     layout["next_id"]=json!(next);layout["next_tile_id"]=json!(tile);
     let layout:DockLayout=serde_json::from_value(layout).unwrap();
     layout.validate().unwrap();

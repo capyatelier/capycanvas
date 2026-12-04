@@ -237,6 +237,7 @@ impl CommandState {
             label,
             icon: self.icon.unwrap_or("select"),
             action: UiAction::Invoke { command: self.id },
+            tap_action: None,
             selected: self.selected,
             preview: None,
             changed: false,
@@ -386,12 +387,13 @@ impl UiState {
                     .filter(|(_, layer)| !layer || self.color_picker.can_sample_layer)
                     .map(|(label, layer)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: if layer { "layers" } else { "eye" },
                         action: UiAction::ColorPicker { action: crate::ColorPickerAction::Source { layer } },
+                        tap_action: None,
                         selected: self.color_picker.layer == layer, preview: None, changed: false }).collect();
                 if !self.color_picker.calibrating { options.extend(choice("variant", self.localization.text(MessageId::TOOLBAR_SOURCE), false, sources)); }
                 let sizes = [(MessageId::TOOLBAR_SINGLE_PIXEL,1),(MessageId::TOOLBAR_5_PX_CIRCLE,5),(MessageId::TOOLBAR_15_PX_CIRCLE,15),(MessageId::TOOLBAR_51_PX_CIRCLE,51),(MessageId::TOOLBAR_101_PX_CIRCLE,101)].into_iter()
                     .filter(|(_,width)|self.color_picker.sample_sizes.contains(width))
                     .map(|(label,width)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: "eyedropper", action: UiAction::SetColorSampleSize { width },
-                        selected: self.color_picker.sample_width == width, preview: None, changed: false }).collect();
+                        tap_action: None, selected: self.color_picker.sample_width == width, preview: None, changed: false }).collect();
                 options.extend(choice("sample-size", self.localization.text(MessageId::TOOLBAR_SAMPLE_SIZE), false, sizes));
             } else {
                 options.extend(choice("variant", label, false, variants));

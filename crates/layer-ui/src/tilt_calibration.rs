@@ -136,7 +136,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let editor=&self.tilt_calibration.editor;let l=&self.state.localization;
         let Some(mut panel)=editor.view_as(l,MessageId::TILT_TITLE,MessageId::TILT_LESS_SENSITIVE,MessageId::TILT_MORE_SENSITIVE,CurveDomain::Degrees) else{return};
         let device=self.tilt_calibration.target.as_ref();
-        if editor.placement.is_none() {panel.bounds.height=440.;}
+        if editor.frame.bounds.is_none() {panel.bounds.height=440.;}
         let mut view=TiltCalibrationView {panel,device:device.map_or_else(||l.text(MessageId::TILT_USE_PEN).to_string(),|d|if d.label.is_empty(){l.text(MessageId::COMMAND_PEN).to_string()}else{d.label.clone()}),ready:device.is_some(),
             axes:device.map_or(self.tilt_calibration.axes,|device|self.tilt_calibration.axes.in_frame(device.native_to_surface)),
             sensitivity:l.text(MessageId::TILT_SENSITIVITY).to_string(),
@@ -155,6 +155,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.state.tilt_calibration=Some(Box::new(view));self.tilt_meter_changed=true;
     }
     pub(crate) fn tilt_curve_action(&mut self,action:CurveEditorAction) {
+        if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
         if matches!(&action,CurveEditorAction::Key{epoch,key_event,pressed:true,..}if key_event=="Escape"&&*epoch==self.tilt_calibration.editor.epoch)
             && !self.tilt_calibration.editor.input_busy() {
             self.tilt_action(TiltCalibrationAction::Panel{action:PressureCalibrationAction::Cancel});return;
@@ -181,6 +182,11 @@ impl<R:CanvasRenderer> UiSession<R> {
         if self.tilt_calibration.editor.source().is_none(){return false;}
         let mut save=false;
         let placement_only=matches!(&action,TiltCalibrationAction::Panel{action:PressureCalibrationAction::Measure{..}|PressureCalibrationAction::Drag{..}});
+        if !matches!(&action, TiltCalibrationAction::Panel { action: PressureCalibrationAction::Measure { .. } })
+            && let Some(session) = self.brush_settings.as_mut()
+        {
+            session.focused = false;
+        }
         match action {
             TiltCalibrationAction::Axes{axes}=>{
                 let frame=self.tilt_calibration.target.as_ref().map_or_default(|device|device.native_to_surface);
@@ -203,14 +209,14 @@ impl<R:CanvasRenderer> UiSession<R> {
                     self.tilt_calibration.editor.sensitivity(lighter);self.sync_tilt_curves();
                 },
                 PressureCalibrationAction::Measure{extent,viewport}=>{
-                    if self.tilt_calibration.editor.placement.is_none() {self.tilt_calibration.editor.placement=self.response_calibration_placement(extent,viewport);}
+                    if self.tilt_calibration.editor.frame.bounds.is_none() {self.tilt_calibration.editor.frame.bounds=self.response_calibration_placement(extent,viewport);}
                     let area = self.response_calibration_area(viewport); self.tilt_calibration.editor.fit(extent,area);
                 },
                 PressureCalibrationAction::Drag{phase,position,viewport}=>{let area = self.response_calibration_area(viewport);self.tilt_calibration.editor.drag(phase,position,area);},
             },
         }
         if placement_only {
-            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.placement){view.panel.bounds=bounds;}
+            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.frame.bounds){view.panel.bounds=bounds;}
         } else {self.refresh_tilt_calibration();}save
     }
 }

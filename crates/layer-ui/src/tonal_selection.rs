@@ -94,9 +94,7 @@ impl TonalOptions {
             group: std::sync::Arc::from(""),
             value: self.softness,
             numeric: Self::softness_numeric(),
-            inputs: Vec::new(),
-            pen_tooltip: std::sync::Arc::from(""),
-            pen_range: None,
+            details: Default::default(),
         }
     }
     pub fn controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -119,9 +117,7 @@ impl TonalOptions {
                     group_id: "",
                     group: std::sync::Arc::from(""),
                     numeric: numeric.clone(),
-                    inputs: Vec::new(),
-                    pen_tooltip: std::sync::Arc::from(""),
-                    pen_range: None,
+                    details: Default::default(),
                 });
             }
         }
@@ -388,6 +384,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     action: UiAction::Tonal {
                         action: TonalAction::Preset { index },
                     },
+                    tap_action: None,
                     selected: self.tonal_tools.draft.is_some()
                         && self.selection_tools.options.tonal.tone == index,
                     preview: None,

@@ -114,8 +114,9 @@ impl WgpuRasterizer {
         output: &wgpu::Buffer,
     ) -> (wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>) {
         let size = u64::from(width * height);
+        let readback_label = format!("{label} readback");
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
+            label: Some(&readback_label),
             size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,

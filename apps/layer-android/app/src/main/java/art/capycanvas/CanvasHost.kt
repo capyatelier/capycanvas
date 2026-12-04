@@ -65,6 +65,12 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
     }
     internal val strokeRecording = StrokeRecording(this)
     internal var calibrationPenBounds: androidx.compose.ui.geometry.Rect? = null
+    internal var brushSettingsBounds: androidx.compose.ui.geometry.Rect? = null
+    internal var brushSettingsKeyHandler: ((android.view.KeyEvent) -> Boolean)? = null
+    internal var brushSettingsFocused = false
+    internal val brushSwatches = androidx.collection.LruCache<Int, Pair<Long, androidx.compose.ui.graphics.ImageBitmap>>(64)
+    internal val tipPreviews = androidx.collection.LruCache<String, ByteArray>(64)
+    internal val texturePreviews = androidx.collection.LruCache<String, ByteArray>(64)
     private var calibrationPenContact: Long? = null
     private val calibrationContacts = mutableSetOf<Long>()
     private var calibrationPenHover = false
@@ -739,6 +745,31 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
         if (Native.renderingPending(handle)) wake()
         main.post { reply(response) }
     }
+    internal fun brushPadStamp(knownRequest: Long, reply: (Array<Any>?) -> Unit) = post {
+        val response = runCatching { Native.brushPadStamp(handle, knownRequest) }.getOrNull()
+        if (Native.renderingPending(handle)) wake()
+        main.post { reply(response) }
+    }
+    internal fun brushSwatch(id: Int, knownRequest: Long, reply: (Array<Any>?) -> Unit) = post {
+        val response = runCatching { Native.brushSwatch(handle, id, knownRequest) }.getOrNull()
+        if (Native.renderingPending(handle)) wake()
+        main.post { reply(response) }
+    }
+    internal suspend fun tipPreview(id: String): ByteArray? =
+        tipPreviews.get(id) ?: runCatching { withNative { Native.tipPreview(it, id) } }.getOrNull()?.also { tipPreviews.put(id, it) }
+    internal suspend fun texturePreview(id: String): ByteArray? =
+        texturePreviews.get(id) ?: runCatching { withNative { Native.texturePreview(it, id) } }.getOrNull()?.also { texturePreviews.put(id, it) }
+    internal suspend fun brushMenu(id: Int): JSONObject? =
+        runCatching { withNative { JSONObject(Native.brushMenu(it, id)) } }.getOrNull()
+    internal suspend fun checkBrushName(id: Int, name: String): String? =
+        runCatching { withNative { Native.checkBrushName(it, id, name) } }.getOrNull()
+    internal fun setBrushSettingsFocus(focused: Boolean) {
+        if (brushSettingsFocused == focused) return
+        brushSettingsFocused = focused
+        if (snapshot?.objectOrNull("state")?.objectOrNull("brush_settings") != null) {
+            dispatch(obj("type" to "brush_settings", "action" to obj("type" to "focus", "focused" to focused)))
+        }
+    }
     fun input(input: JSONObject, reply: ((JSONObject) -> Unit)? = null) = post {
         if(documentInputBlocked && input.optString("type") in listOf("key_down", "scroll")) return@post
         val value = JSONObject(Native.input(handle, input.toString()))
@@ -1163,7 +1194,7 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
             colorPreview = next.objectOrNull("color_preview")
             commandSearch = state.objectOrNull("command_search")
             (snapshot as? ObservedModel ?: ObservedModel(listOf("layout", "state", "state.workspace", "state.workspace.layout", "state.document_file", "state.layer_tools", "state.brush",
-                "state.tool_set", "state.tool_panels.brush_sets", "state.tool_panels.sculpt_sets", "state.tool_panels.tools")).also { snapshot = it }).assign(next)
+                "state.brush_settings", "state.tool_set", "state.tool_panels.brush_sets", "state.tool_panels.sculpt_sets", "state.tool_panels.tools")).also { snapshot = it }).assign(next)
             publishNotice(state.optJSONObject("notice"))
             publishHostError(state.optString("host_error").takeUnless { state.isNull("host_error") })
             drawingTabs.refresh()

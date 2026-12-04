@@ -13,6 +13,7 @@ import { workspaceStore, modulePromise, setWorkspaceWake } from "./workspace-pre
 import { createWorkspaceManager } from "./workspace-manager.js";
 import { createPreferences } from "./preferences.js";
 import {createPenResponse} from "./pen-response.js";
+import {createBrushSettings} from "./brush-settings.js";
 import {observePenInput,paintToolKind,browserDeviceClass} from "./pen-input.js";
 import { createCommandBar } from "./command-bar.js";
 import { createLaunchCover, showGpuNotice } from "./gpu.js";
@@ -82,7 +83,7 @@ let app,
   statusTimer,
   statusError = null,
   shownHostError = null;
-let penResponse, refreshPreferences, customization, layerPanel, effectPanels, palettes, editor, selectionUi, frequencySeparationUi, canvasSizeUi, imageSizeUi, workspaceChrome, panelVectors, glass, documents, systemStatus, header, canvasBar, notice, zoomReadout, screenStatus;
+let penResponse, brushSettings, refreshPreferences, customization, layerPanel, effectPanels, palettes, editor, selectionUi, frequencySeparationUi, canvasSizeUi, imageSizeUi, workspaceChrome, panelVectors, glass, documents, systemStatus, header, canvasBar, notice, zoomReadout, screenStatus;
 let commandBar, paintPairView, fillGesture, phone;
 let bubbles;
 observeButtonFeedback(window);
@@ -933,6 +934,7 @@ function update(regions) {
   const themeChanged = !!(regions & 16) && document.body.dataset.theme !== state.theme;
   document.body.toggleAttribute("data-workspace-ready", state.workspace_ready);
   if(regions & (4096 | 16384 | 16)) penResponse?.refresh();
+  if(regions & (1 | 2 | 4 | 8 | 16 | 128)) brushSettings?.refresh();
   commandBar?.refresh(state.command_search);
   if (regions & (1 | 2 | 4 | 8 | 16 | 128)) paintPairView = app.paint_pair();
   // Canvas-based controls read these colors while refreshing their pixels.
@@ -1799,6 +1801,11 @@ window.addEventListener(
 function keyInput(e, pressed, divider = null, fromDialog = false) {
   if (pressed && (e.defaultPrevented || hasModalDialog() && !fromDialog)) return;
   updateZen();
+  const rangeKey =
+    e.target instanceof Element &&
+    !!e.target.closest('input[type="range"]') &&
+    !(e.ctrlKey || e.metaKey || e.altKey) &&
+    ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key);
   const reply = input({
     type: "key",
     key: e.key,
@@ -1813,8 +1820,9 @@ function keyInput(e, pressed, divider = null, fromDialog = false) {
     editing:
       composingKey(e) ||
       (e.target instanceof Element &&
-        (!!e.target.closest("input,select,textarea,[contenteditable]:not([contenteditable=false])") ||
-          (!!e.target.closest("button,summary") && app.control_takes_key(e.key, e.ctrlKey || e.metaKey, e.altKey, keyboardFocused.has(e.target))))),
+        (!!e.target.closest('input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]),textarea,[contenteditable]:not([contenteditable=false])') ||
+          rangeKey ||
+          (!!e.target.closest('button,summary,select,input[type="checkbox"],input[type="radio"]') && app.control_takes_key(e.key, e.ctrlKey || e.metaKey, e.altKey, keyboardFocused.has(e.target))))),
     divider,
   });
   if (reply.handled && !composingKey(e)) {
@@ -1831,6 +1839,7 @@ window.addEventListener("keydown", e => {
   if (!composingKey(e) && e.key === "Escape" && workspaceGesture) { endWorkspaceGesture(null, true); e.preventDefault(); e.stopPropagation(); }
 }, {capture:true});
 window.addEventListener("keydown", (e) => {
+  if(brushSettings?.handleKey(e))return;
   if(documents?.key(e,()=>keyInput(e,true)))return;
   keyInput(e, true);
 });
@@ -2011,7 +2020,7 @@ try {
   canvasSizeUi = createCanvasSizeUi({app,state:()=>state,element,button,dropdown,icon,numberField,resolve:request=>app.number_input(request),dispatch});
   imageSizeUi = createImageSizeUi({app,state:()=>state,element,button,dropdown,icon,numberField,resolve:request=>app.number_input(request),dispatch});
   configureColorEditor({dispatch,icon,wasmModule});
-  editor = createEditorPanels({selectionUi,app,wasmModule,state:()=>state,workspace,canvas,element,button,icon,dropdown,numberField,dispatch,asset,wake,applyChange,contentChanged:panelContentChanged,showContext:(node,point)=>customization.showContext(node,point)});
+  editor = createEditorPanels({selectionUi,app,wasmModule,state:()=>state,workspace,canvas,element,button,icon,dropdown,numberField,dispatch,asset,wake,applyChange,contentChanged:panelContentChanged,showContext:(node,point)=>customization.showContext(node,point),rasterWorker});
   palettes = createPalettes({ app, state: () => state, workspace, element, button, icon, panelFrame, applyChange, rasterWorker,
     dismissContext: () => customization?.dismissContext(), contentChanged: panelContentChanged });
   buildHeader();
@@ -2020,6 +2029,7 @@ try {
   customization = createCustomization({ app, rasterWorker, catalog, state: () => state, paintPair: () => paintPairView, workspace, panels, groups,
     element, button, icon,dropdown, numberField, panelFrame,
     dispatch, draggable, grip, place, updateZen, editor });
+  brushSettings = createBrushSettings({ app, state: () => state, workspace, element, button, icon, dropdown, numberField, dispatch, openMenu: node => customization.openMenu(node), showContext: (node, point) => customization.showContext(node, point), rasterWorker });
   workspaceChrome = createWorkspaceChrome({app,frameInterval:()=>displayInterval,state:()=>state,workspace,element,button,icon,place,dispatch,customization,editor,panelFrame,panels,draggable,grip,contentPanel,tabLabel,releaseTabs,queueGlass:()=>glass?.queue()});
   bubbles = createBubbles({app,workspace,element,button,icon,state:()=>state,dispatch,applyChange,wake,glassChanged:()=>glass?.queueBubbles(),customization,contentPanel,rasterWorker,asset,cancelWorkspace:()=>endWorkspaceGesture(null,true),viewport:()=>workspaceViewport,leaveCanvas:()=>cursorInput(null)});
   panelVectors=createPanelVectors({workspace,groups,place,

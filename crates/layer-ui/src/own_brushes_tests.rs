@@ -63,7 +63,10 @@ fn save_as_new_moves_the_changes_into_a_new_brush() {
 fn rename_keeps_names_short_and_distinct_within_the_brush_set() {
     use crate::BrushSettingsAction;
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    let rename = |s: &mut UiSession<Recorder>, name: &str| brush_settings(s, BrushSettingsAction::Rename { name: name.into() });
+    let rename = |s: &mut UiSession<Recorder>, name: &str| {
+        let id = s.state.brush.preset;
+        brush_settings(s, BrushSettingsAction::Rename { id, name: name.into() })
+    };
     assert!(rename(&mut s, "Mist").is_err(), "built-in brushes keep their names");
     assert!(!s.state.brush_settings.as_ref().unwrap().own);
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
@@ -80,6 +83,27 @@ fn rename_keeps_names_short_and_distinct_within_the_brush_set() {
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     rename(&mut s, "Mist").unwrap();
+}
+
+#[test]
+fn rename_targets_bound_brush_id_even_after_selecting_another_brush() {
+    use crate::BrushSettingsAction;
+    let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let brush_a = s.state.brush.preset;
+    let name_a_before = s.tools.label(brush_a, &s.state.localization).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let brush_b = s.state.brush.preset;
+    let name_b_before = s.tools.label(brush_b, &s.state.localization).unwrap();
+    assert_ne!(brush_a, brush_b);
+    assert_eq!(s.state.brush.preset, brush_b);
+
+    assert!(s.check_brush_name(brush_a, "Bound Mist").is_ok());
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: brush_a, name: "Bound Mist".into() }).unwrap();
+    assert_eq!(s.tools.label(brush_a, &s.state.localization).unwrap().as_ref(), "Bound Mist");
+    assert_eq!(s.tools.label(brush_b, &s.state.localization).unwrap(), name_b_before);
+    assert_ne!(name_a_before.as_ref(), "Bound Mist");
+    assert!(brush_settings(&mut s, BrushSettingsAction::Rename { id: DefaultBrushPreset::Spray as u32, name: "Nope".into() }).is_err());
 }
 
 #[test]
@@ -133,7 +157,8 @@ fn own_brushes_survive_saving_and_restoring_the_editing_state() {
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: spacing(&s) * 2. }).unwrap();
     brush_settings(&mut s, BrushSettingsAction::SaveAsNew).unwrap();
-    brush_settings(&mut s, BrushSettingsAction::Rename { name: "Mist".into() }).unwrap();
+    let saved_id = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: saved_id, name: "Mist".into() }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.3 }).unwrap();
     let configured = s.engine.configured_brush().clone();
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
@@ -250,9 +275,9 @@ fn update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them() {
     brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let copy = s.state.brush.preset;
-    let own = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().menu.sections[0].iter()
+    let own = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().menu.sections[1].iter()
         .map(|item| (item.label.clone(), item.enabled)).collect::<Vec<_>>();
-    assert_eq!(own(&s), [("Save Changes as New Brush".into(), false), ("Update Default".into(), false)]);
+    assert_eq!(own(&s), [("Rename…".into(), true), ("Update Default".into(), false), ("Delete".into(), true)]);
     assert!(brush_settings(&mut s, BrushSettingsAction::UpdateDefault).is_err(), "a brush without changes has nothing to keep");
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: original * 3. }).unwrap();
     assert!(own(&s)[1].1);
@@ -272,4 +297,122 @@ fn update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them() {
     assert_eq!((s.state.brush_settings.as_ref().unwrap().changes, spacing(&s)), (1, original * 3.), "Undo returns the change and the earlier default");
     brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
     assert_eq!(spacing(&s), original);
+}
+
+fn listed(s: &UiSession<Recorder>) -> Vec<u32> {
+    s.state.tool_set.subtools.iter().filter_map(|item| match item.action { UiAction::SelectBrush { id } => Some(id), _ => None }).collect()
+}
+
+#[test]
+fn duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it() {
+    use crate::BrushSettingsAction as A;
+    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let paintbrush = DefaultBrushPreset::Paintbrush as u32;
+    let original = spacing(&s);
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: original * 2. }).unwrap();
+    brush_settings(&mut s, A::Duplicate).unwrap();
+    let first = s.state.brush.preset;
+    let view = s.state.brush_settings.clone().unwrap();
+    assert!(view.naming && view.can_undo && !view.can_redo, "the copy's name opens in place and Undo can take the copy back");
+    let after = |s: &UiSession<Recorder>, id: u32| listed(s).iter().position(|listed| *listed == id).map(|index| listed(s)[index + 1]);
+    assert_eq!(after(&s, paintbrush), Some(first), "the copy follows its original in the Tool Set");
+    assert!(s.state.tool_set.subtools.iter().any(|item| item.selected && item.action == UiAction::SelectBrush { id: first }));
+
+    brush_settings(&mut s, A::Rename { id: first, name: "Wide".into() }).unwrap();
+    assert!(!s.state.brush_settings.as_ref().unwrap().naming);
+    brush_settings(&mut s, A::Duplicate).unwrap();
+    let copy_of_copy = s.state.brush.preset;
+    assert_eq!(after(&s, first), Some(copy_of_copy), "a copy of a copy follows that copy");
+    s.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
+    brush_settings(&mut s, A::Duplicate).unwrap();
+    let newest = s.state.brush.preset;
+    assert_eq!(listed(&s).iter().skip_while(|id| **id != paintbrush).take(4).copied().collect::<Vec<_>>(), [paintbrush, newest, first, copy_of_copy]);
+
+    brush_settings(&mut s, A::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, paintbrush, "Undo removes the copy and returns to its original");
+    assert!(!s.tools.brushes.contains_key(&newest) && !listed(&s).contains(&newest));
+    assert_eq!(spacing(&s), original * 2., "the original keeps its changes");
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_redo);
+
+    brush_settings(&mut s, A::SaveAsNew).unwrap();
+    let saved = s.state.brush.preset;
+    assert_eq!((s.state.brush_settings.as_ref().unwrap().naming, after(&s, paintbrush)), (true, Some(saved)));
+    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
+    brush_settings(&mut s, A::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, saved, "Undo first steps back through the copy's own edits");
+    brush_settings(&mut s, A::Undo).unwrap();
+    assert_eq!((s.state.brush.preset, spacing(&s)), (paintbrush, original * 2.), "undoing Save Changes as New Brush gives the original its changes back");
+    assert!(!s.tools.brushes.contains_key(&saved));
+    assert_eq!(s.tools.tool(Tool::Brush), paintbrush, "the tool remembers the original again");
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
+    restored.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
+    assert_eq!(listed(&restored), listed(&s), "copies keep their place after a restart");
+}
+
+#[test]
+fn renaming_in_place_belongs_to_own_brushes_and_ends_with_the_brush() {
+    use crate::BrushSettingsAction as A;
+    let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    let view = s.state.brush_settings.clone().unwrap();
+    assert_eq!(view.name_tooltip.as_ref(), "Built-in brushes keep their name. Duplicate this one to make your own.");
+    assert!(brush_settings(&mut s, A::BeginRename).is_err() && !s.state.brush_settings.as_ref().unwrap().naming);
+    brush_settings(&mut s, A::Duplicate).unwrap();
+    brush_settings(&mut s, A::CancelRename).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert_eq!((view.naming, view.name_tooltip.as_ref(), view.title.as_ref()), (false, "Click to rename", "Spray Copy"), "Esc keeps the copy's name");
+    brush_settings(&mut s, A::BeginRename).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().naming);
+    let own_id = s.state.brush.preset;
+    assert_eq!(s.check_brush_name(own_id, "Airbrush").unwrap_err(), "Another Airbrush brush has this name", "the field shows the name rules as you type");
+    assert!(s.check_brush_name(own_id, "Mist").is_ok());
+    brush_settings(&mut s, A::Rename { id: own_id, name: "Mist".into() }).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert_eq!((view.naming, view.title.as_ref()), (false, "Mist"));
+    brush_settings(&mut s, A::BeginRename).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
+    assert!(!s.state.brush_settings.as_ref().unwrap().naming, "choosing another brush ends the name field");
+}
+
+#[test]
+fn the_tool_set_brush_menu_offers_what_each_brush_allows_and_acts_on_that_brush() {
+    use crate::BrushMenuAction as M;
+    let mut s = session(Platform::Gtk);
+    let (spray, pencil) = (DefaultBrushPreset::Spray as u32, DefaultBrushPreset::Pencil as u32);
+    s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
+    let menu = |s: &UiSession<Recorder>, id: u32| s.brush_menu(id).unwrap().sections.iter()
+        .map(|items| items.iter().map(|item| item.label.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let open = |s: &mut UiSession<Recorder>, id: u32, action: M| s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action } });
+    assert_eq!(menu(&s, spray), [vec!["Edit Brush…"], vec!["Duplicate"]]);
+    assert_eq!(s.brush_menu(spray).unwrap().title, "Spray");
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: spacing(&s) * 2. }).unwrap();
+    assert_eq!(menu(&s, spray), [vec!["Edit Brush…"], vec!["Duplicate", "Save Changes as New Brush"], vec!["Reset"]]);
+
+    open(&mut s, spray, M::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    let view = s.state.brush_settings.clone().expect("Duplicate opens the editor on the copy");
+    assert!(view.preset == copy && view.naming);
+    assert_eq!(menu(&s, copy), [vec!["Edit Brush…"], vec!["Duplicate", "Rename…"], vec!["Delete"]]);
+    brush_settings(&mut s, crate::BrushSettingsAction::Close).unwrap();
+
+    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    open(&mut s, spray, M::Reset).unwrap();
+    assert_eq!(s.state.brush.preset, pencil, "Reset leaves the chosen brush alone");
+    assert!(!s.tools.has_changes(spray) && s.state.brush_settings.is_none());
+    open(&mut s, copy, M::Delete).unwrap();
+    assert_eq!(s.state.brush.preset, pencil, "Delete leaves the chosen brush alone");
+    assert!(!s.tools.brushes.contains_key(&copy));
+    let notice = s.state.notice.clone().expect("the deletion explains itself");
+    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(crate::NoticeActionId::Undo) }).unwrap();
+    assert!(s.tools.brushes.contains_key(&copy));
+
+    open(&mut s, copy, M::Rename).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert!(view.preset == copy && view.naming, "Rename… opens the editor with the name in place");
+    open(&mut s, spray, M::Edit).unwrap();
+    let view = s.state.brush_settings.clone().unwrap();
+    assert!(view.preset == spray && !view.naming && s.state.brush.preset == spray, "Edit Brush… chooses the brush and opens its editor");
+    assert!(s.brush_menu(u32::MAX).is_err() && open(&mut s, u32::MAX, M::Edit).is_err());
 }

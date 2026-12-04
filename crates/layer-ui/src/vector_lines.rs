@@ -75,7 +75,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.vector_erasing_layer(false).is_none() { return Vec::new(); }
         [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection].into_iter().map(|command| ToolSetItem {
             enabled: true, disabled_reason: None, label: command.localized_label(self.localization()), icon: command.icon().unwrap_or("eraser"),
-            action: UiAction::Invoke { command }, selected: super::vector_eraser(command) == Some(self.state.settings.vector_eraser), preview: None, changed: false,
+            action: UiAction::Invoke { command }, tap_action: None, selected: super::vector_eraser(command) == Some(self.state.settings.vector_eraser), preview: None, changed: false,
         }).collect()
     }
     pub(super) fn vector_path_tools(&self) -> Vec<ToolSetItem> {
@@ -86,7 +86,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .into_iter().map(|(command, tool, label)| {
                 let state = self.command(command);
                 ToolSetItem { enabled: state.enabled, disabled_reason: state.disabled_reason, label, icon: command.icon().unwrap_or("move"),
-                action: UiAction::Invoke { command }, selected: self.layer_interaction.tool == tool, preview: None, changed: false,
+                action: UiAction::Invoke { command }, tap_action: None, selected: self.layer_interaction.tool == tool, preview: None, changed: false,
             }}).collect()
     }
     pub(super) fn applies_to_paths(&self, setting: &str) -> bool {

@@ -83,6 +83,7 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.node.DrawModifierNode
@@ -327,7 +328,8 @@ private tailrec fun inputActivity(context: android.content.Context): android.app
 @Composable internal fun EditorSlider(value: Float, onChange: (Float) -> Unit,
     modifier: Modifier = Modifier, enabled: Boolean = true, label: String = "", height: Dp = 28.dp,
     inactiveTrackColor: Color = LocalPalette.current.input, showThumb: Boolean = true,
-    activeTrackColor: Color = LocalPalette.current.accent, onPress: () -> Unit = {}, onCancel: () -> Unit = {}) {
+    activeTrackColor: Color = LocalPalette.current.accent, band: Pair<Float, Float>? = null,
+    onPress: () -> Unit = {}, onCancel: () -> Unit = {}) {
     val colors = LocalPalette.current
     val endEntry = rememberEndTextEntry()
     val fill = value.coerceIn(0f, 1f)
@@ -381,7 +383,7 @@ private tailrec fun inputActivity(context: android.content.Context): android.app
         }.drawBehind {
             val track = 4.dp.roundToPx(); val knob = thumb.roundToPx(); val top = ((size.height.roundToInt() - track) / 2).toFloat()
             inset((knob / 2).toFloat(), top, (knob - knob / 2).toFloat(), size.height - top - track) {
-                editorSliderTrack(inactiveTrackColor, activeTrackColor.copy(alpha = if (enabled) 1f else .4f), size.width * fill)
+                editorSliderTrack(inactiveTrackColor, activeTrackColor.copy(alpha = if (enabled) 1f else .4f), size.width * fill, band)
             }
         }) { measurables, constraints ->
         val width = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
@@ -392,10 +394,26 @@ private tailrec fun inputActivity(context: android.content.Context): android.app
     }
 }
 
-internal fun DrawScope.editorSliderTrack(inactive: Color, active: Color, fillWidth: Float) {
+internal fun DrawScope.editorSliderTrack(inactive: Color, active: Color, fillWidth: Float, band: Pair<Float, Float>? = null) {
     val radius = CornerRadius(size.height / 2f)
     drawRoundRect(inactive, cornerRadius = radius)
-    if (fillWidth > 0f) drawRoundRect(active, size = Size(fillWidth, size.height), cornerRadius = radius)
+    if (band == null) {
+        if (fillWidth > 0f) drawRoundRect(active, size = Size(fillWidth, size.height), cornerRadius = radius)
+        return
+    }
+    val low = band.first.coerceIn(0f, 1f) * size.width
+    val high = band.second.coerceIn(band.first.coerceIn(0f, 1f), 1f) * size.width
+    val fill = fillWidth.coerceIn(0f, size.width)
+    val muted = androidx.compose.ui.graphics.lerp(inactive, active, 0.38f)
+    val path = androidx.compose.ui.graphics.Path().apply {
+        addRoundRect(androidx.compose.ui.geometry.RoundRect(0f, 0f, size.width, size.height, radius))
+    }
+    clipPath(path) {
+        val solidStart = minOf(low, fill)
+        if (solidStart > 0f) drawRect(active, Offset.Zero, Size(solidStart, size.height))
+        if (high > low) drawRect(muted, Offset(low, 0f), Size(high - low, size.height))
+        if (fill > high) drawRect(active, Offset(high, 0f), Size(fill - high, size.height))
+    }
 }
 
 internal val LocalCompactPanel = staticCompositionLocalOf { false }
@@ -580,12 +598,12 @@ private class TileTooltipPositionProvider(private val gap: Int) : PopupPositionP
 }
 
 /** Compact GTK panel choice: input surface, ellipsized value and trailing arrow. */
-@Composable internal fun PanelChoiceButton(label:String,modifier:Modifier=Modifier,enabled:Boolean=true,fill:Color=LocalPalette.current.input,onClick:()->Unit) {
+@Composable internal fun PanelChoiceButton(label:String,modifier:Modifier=Modifier,enabled:Boolean=true,fill:Color=LocalPalette.current.input,fontWeight:androidx.compose.ui.text.font.FontWeight?=null,onClick:()->Unit) {
     val colors=LocalPalette.current
     Row(modifier.fillMaxWidth().heightIn(min=panelMetrics().height).clip(ControlShape).background(fill)
         .clickable(enabled=enabled,role=Role.Button,onClick=onClick).padding(horizontal=6.dp),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-        Text(label,Modifier.weight(1f),color=colors.text.copy(alpha=if(enabled)1f else .5f),maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Text(label,Modifier.weight(1f),color=colors.text.copy(alpha=if(enabled)1f else .5f),fontWeight=fontWeight,maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         SharedIcon("chevron-down",null,Modifier.size(12.dp),tint=colors.text.copy(alpha=if(enabled)1f else .5f))
     }
 }

@@ -13,7 +13,7 @@ async function execute({id,request,storagePort:receivedPort}) {
   try {
     if (request.operation === 'alpha-image') {
       const {width,height}=request.metadata, alpha=request.buffers[0];
-      if (![width,height].every(side=>Number.isInteger(side) && side>=1 && side<=512) || alpha.length!==width*height) throw Error('Invalid brush preview');
+      if (![width,height].every(side=>Number.isInteger(side) && side>=1 && side<=2048) || alpha.length!==width*height) throw Error('Invalid brush preview');
       const pixels=new ImageData(width,height);
       for(let i=0;i<alpha.length;i++) {
         pixels.data[i*4]=pixels.data[i*4+1]=pixels.data[i*4+2]=255; pixels.data[i*4+3]=alpha[i];
@@ -168,21 +168,24 @@ async function exportPresets(metadata,buffers) {
   return writing?true:result;
 }
 
-async function paperStore(mode,operation) {
+async function paperStore(mode,operation,storeName="papers") {
   const database=await new Promise((resolve,reject)=>{
-    const request=indexedDB.open("capy-paper-library",1);
-    request.onupgradeneeded=()=>request.result.createObjectStore("papers");
+    const request=indexedDB.open("capy-paper-library",2);
+    request.onupgradeneeded=()=>{
+      const db=request.result;
+      for(const name of ["papers","tips"])if(!db.objectStoreNames.contains(name))db.createObjectStore(name);
+    };
     request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);
   });
   try{return await new Promise((resolve,reject)=>{
-    const transaction=database.transaction("papers",mode,{durability:"strict"}),request=operation(transaction.objectStore("papers"));
+    const transaction=database.transaction(storeName,mode,{durability:"strict"}),request=operation(transaction.objectStore(storeName));
     transaction.oncomplete=()=>resolve(request.result);transaction.onabort=()=>reject(transaction.error||request.error||new Error("The paper library was not saved"));transaction.onerror=()=>{};
   });}finally{database.close();}
 }
 
 async function paperLibrary(request,buffers,file) {
   const policy=(action,data=[])=>wasm.raster_worker_paper(JSON.stringify(action),data,file);
-  const listed=async()=>{
+  const listed=async(storeName="papers")=>{
     const entries=[],previews=[];
     await paperStore("readonly",store=>{
       const cursorRequest=store.openCursor();
@@ -198,15 +201,29 @@ async function paperLibrary(request,buffers,file) {
         cursor.continue();
       };
       return cursorRequest;
-    });
+    },storeName);
     return {entries,previews};
   };
-  const record=async id=>{
-    const found=await paperStore("readonly",store=>store.get(id));
+  const record=async(id,storeName="papers")=>{
+    const found=await paperStore("readonly",store=>store.get(id),storeName);
     if(!found || !(found.png instanceof Uint8Array))throw new Error("Unknown paper");
     return found;
   };
   if(request.operation==="list")return await listed();
+  if(request.operation==="list_tips")return await listed("tips");
+  if(request.operation==="load_tip"){
+    const prepared=policy({operation:"load_tip",id:request.id},[(await record(request.id,"tips")).png]);
+    return {metadata:prepared.metadata,pixels:prepared.buffers[0]};
+  }
+  if(request.operation==="import_tip"){
+    const prepared=policy({...request,stored:(await listed("tips")).entries},buffers);
+    let rest=prepared.buffers;
+    if(!prepared.metadata.exists){
+      const [png,preview,...tail]=rest;rest=tail;
+      await paperStore("readwrite",store=>store.put({name:prepared.metadata.name,png,preview},prepared.metadata.id),"tips");
+    }
+    return {...await listed("tips"),metadata:prepared.metadata,pixels:rest[0]};
+  }
   if(request.operation==="rename"){
     const {name}=policy({operation:"name",name:request.name}).metadata,found=await record(request.id);
     await paperStore("readwrite",store=>store.put({...found,name},request.id));return await listed();

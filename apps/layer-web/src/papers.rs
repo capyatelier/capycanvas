@@ -48,6 +48,8 @@ enum WorkerPaper {
     Store { name: String, stored: Vec<serde_json::Value>, paper: Transfer },
     Load { id: String, retained: Option<Transfer> },
     Name { name: String },
+    ImportTip { name: String, stored: Vec<serde_json::Value> },
+    LoadTip { id: String },
 }
 
 fn parse_stored_entries(items: Vec<serde_json::Value>) -> Vec<PaperEntry> {
@@ -106,6 +108,36 @@ pub fn raster_worker_paper(metadata: &str, buffers: js_sys::Array,file:Option<we
             (serde_json::json!({"id": id, "retained": kept.is_some(), "paper": paper, "mask": mask}), out)
         }
         WorkerPaper::Name { name } => (serde_json::json!({"name": layer_ui::paper_library::paper_name(&name).ok_or_else(|| js("Name the paper"))?}), js_sys::Array::new()),
+        WorkerPaper::ImportTip { name, stored } => {
+            let stored = parse_stored_entries(stored);
+            let input = blob::Backing::new(file.ok_or_else(|| js(UNSUPPORTED))?)?;
+            if input.source.byte_len() > MAX_IMAGE_BYTES as u64 { return Err(js(UNSUPPORTED)); }
+            let cancelled = Default::default();
+            let reader = layer_core::package::transport::BackingReader::new(&input.source, &cancelled);
+            let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_color::photo::DecodeLimits::from_memory_budget(artwork_transfer::photo_memory_budget()));
+            images.read(reader, &name, &cancelled).map_err(js)?;
+            let sources = images.take_sources(false).map_err(js)?;
+            let (_, source) = sources.first().ok_or_else(|| js(UNSUPPORTED))?;
+            let (width, height, pixels) = layer_ui::paper_library::library_tip(source, &|| false).map_err(library_error)?;
+            let id = layer_core::tip_masks::tip_identity(width, height, &pixels);
+            let exists = stored.iter().any(|entry| entry.id == id);
+            let buffers = js_sys::Array::new();
+            let named = if exists { None } else {
+                let stored = layer_ui::paper_library::prepare_tip(&id, width, height, &pixels, &name, &stored).map_err(library_error)?;
+                buffers.push(&js_sys::Uint8Array::from(stored.png.as_slice()));
+                buffers.push(&js_sys::Uint8Array::from(stored.preview.as_slice()));
+                Some(stored.name)
+            };
+            buffers.push(&js_sys::Uint8Array::from(pixels.as_slice()));
+            (serde_json::json!({"id": id, "exists": exists, "name": named, "width": width, "height": height}), buffers)
+        }
+        WorkerPaper::LoadTip { id } => {
+            let png = buffers.get(0).dyn_into::<js_sys::Uint8Array>()?.to_vec();
+            let (width, height, pixels) = layer_ui::paper_library::stored_tip(&id, &png).map_err(js)?;
+            let out = js_sys::Array::new();
+            out.push(&js_sys::Uint8Array::from(pixels.as_slice()));
+            (serde_json::json!({"id": id, "width": width, "height": height}), out)
+        }
     };
     let result = js_sys::Object::new();
     js_sys::Reflect::set(&result, &js("metadata"), &js_sys::JSON::parse(&metadata.to_string())?)?;
@@ -136,10 +168,11 @@ fn prepared(paper: &SourceImage, name: &str, stored: &[PaperEntry]) -> Result<(s
 pub struct WebPaperTask {
     capture: Rc<PaperCapture>,
     localization: Arc<layer_ui::Localizer>,
+    tips: bool,
 }
 #[wasm_bindgen]
 impl WebPaperTask {
-    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. })) }
+    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. } | PaperRequest::ImportTip)) }
 }
 #[wasm_bindgen]
 pub struct WebPaperResult {
@@ -174,6 +207,10 @@ fn entries_sized(reply: &JsValue, side: usize) -> Result<Vec<PaperEntry>, String
 
 fn entries(reply: &JsValue) -> Result<Vec<PaperEntry>, String> {
     entries_sized(reply, layer_core::paper::PREVIEW_SIZE)
+}
+
+fn tip_entries(reply: &JsValue) -> Result<Vec<PaperEntry>, String> {
+    entries_sized(reply, layer_core::tip_masks::TIP_PREVIEW_SIZE as usize)
 }
 
 fn mask_at(metadata: &JsValue, tiles: &js_sys::Array, index: u32) -> Option<layer_ui::paper_library::TextureMask> {
@@ -238,9 +275,10 @@ pub(super) async fn texture(material: &PaperMaterial, retained: &[layer_core::Im
     }
 }
 
-async fn run(capture: &PaperCapture, file: JsValue, localization: &layer_ui::Localizer) -> Result<PaperResult, String> {
+async fn run(capture: &PaperCapture, tips: bool, file: JsValue, localization: &layer_ui::Localizer) -> Result<PaperResult, String> {
     let none = js_sys::Array::new;
     Ok(match &capture.action {
+        None if tips => PaperResult::TipEntries(tip_entries(&library(serde_json::json!({"operation": "list_tips"}), none(), None, localization).await?)?),
         None => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "list"}), none(),None, localization).await?)?),
         Some(PaperRequest::Load { id }) => {
             let (source, mask) = load(id, &capture.retained, localization).await?;
@@ -268,26 +306,52 @@ async fn run(capture: &PaperCapture, file: JsValue, localization: &layer_ui::Loc
         }
         Some(PaperRequest::Rename { id, name }) => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "rename", "id": id, "name": name}), none(),None, localization).await?)?),
         Some(PaperRequest::Delete { id }) => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "delete", "id": id}), none(),None, localization).await?)?),
-        Some(PaperRequest::ImportTip | PaperRequest::LoadTip { .. }) => return Err(PaperLibraryError::Unsupported.message(localization)),
+        Some(PaperRequest::ImportTip) => {
+            let failed = || PaperLibraryError::Unsupported.message(localization);
+            if file.is_null() || file.is_undefined() { return Err(failed()); }
+            let name = js_sys::Reflect::get(&file, &js("name")).ok().and_then(|n| n.as_string()).unwrap_or_default();
+            let name = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).to_string();
+            let file = file.dyn_into::<web_sys::Blob>().map_err(|_| failed())?;
+            let size = file.size();
+            if !size.is_finite() || size < 0. || size > MAX_IMAGE_BYTES { return Err(failed()); }
+            let reply = library(serde_json::json!({"operation": "import_tip", "name": name}), none(), Some(file), localization).await?;
+            let metadata = js_sys::Reflect::get(&reply, &js("metadata")).map_err(|_| failed())?;
+            let id = js_sys::Reflect::get(&metadata, &js("id")).ok().and_then(|v| v.as_string()).ok_or_else(failed)?;
+            let width = js_sys::Reflect::get(&metadata, &js("width")).ok().and_then(|v| v.as_f64()).ok_or_else(failed)? as u32;
+            let height = js_sys::Reflect::get(&metadata, &js("height")).ok().and_then(|v| v.as_f64()).ok_or_else(failed)? as u32;
+            let pixels = js_sys::Reflect::get(&reply, &js("pixels")).map_err(|_| failed())?.dyn_into::<js_sys::Uint8Array>().map_err(|_| failed())?.to_vec();
+            PaperResult::TipImported(id, width, height, pixels, tip_entries(&reply)?)
+        }
+        Some(PaperRequest::LoadTip { id }) => {
+            let failed = || PaperLibraryError::Unsupported.message(localization);
+            let reply = library(serde_json::json!({"operation": "load_tip", "id": id}), none(), None, localization).await?;
+            let metadata = js_sys::Reflect::get(&reply, &js("metadata")).map_err(|_| failed())?;
+            let width = js_sys::Reflect::get(&metadata, &js("width")).ok().and_then(|v| v.as_f64()).ok_or_else(failed)? as u32;
+            let height = js_sys::Reflect::get(&metadata, &js("height")).ok().and_then(|v| v.as_f64()).ok_or_else(failed)? as u32;
+            let pixels = js_sys::Reflect::get(&reply, &js("pixels")).map_err(|_| failed())?.dyn_into::<js_sys::Uint8Array>().map_err(|_| failed())?.to_vec();
+            PaperResult::TipLoaded(id.clone(), width, height, pixels)
+        }
     })
 }
 
 #[wasm_bindgen]
 impl WebApp {
     pub fn paper_task(&self, request: Option<u32>) -> Result<WebPaperTask, JsValue> {
-        Ok(WebPaperTask { capture: Rc::new(self.session.capture_paper(request).map_err(js)?), localization: self.session.localization().clone() })
+        Ok(WebPaperTask { capture: Rc::new(self.session.capture_paper(request).map_err(js)?), localization: self.session.localization().clone(), tips: false })
+    }
+    pub fn tip_library_list(&self) -> Result<WebPaperTask, JsValue> {
+        Ok(WebPaperTask { capture: Rc::new(self.session.capture_paper(None).map_err(js)?), localization: self.session.localization().clone(), tips: true })
     }
     pub fn paper_run(&self, task: &WebPaperTask, file: JsValue) -> js_sys::Promise {
-        let (capture, localization) = (task.capture.clone(), task.localization.clone());
-        future_to_promise(async move { Ok(WebPaperResult { result: Some(run(&capture, file, &localization).await) }.into()) })
+        let (capture, tips, localization) = (task.capture.clone(), task.tips, task.localization.clone());
+        future_to_promise(async move { Ok(WebPaperResult { result: Some(run(&capture, tips, file, &localization).await) }.into()) })
     }
     pub fn paper_adopt(&mut self, task: &WebPaperTask, result: &mut WebPaperResult, cancelled: bool) -> Result<JsValue, JsValue> {
         let result = result.result.take().ok_or_else(|| js("This paper request already finished"))?;
         let change = self.session.adopt_paper(&task.capture, result, cancelled).map_err(js)?;
         change.map_or(Ok(JsValue::NULL), |change| serialize(&change))
     }
-    /// Imports a paper into the library alone, for New drawing.
     pub fn paper_library_import(&self) -> WebPaperTask {
-        WebPaperTask { capture: Rc::new(self.session.capture_library_import()), localization: self.session.localization().clone() }
+        WebPaperTask { capture: Rc::new(self.session.capture_library_import()), localization: self.session.localization().clone(), tips: false }
     }
 }

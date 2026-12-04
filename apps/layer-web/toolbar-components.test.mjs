@@ -148,9 +148,10 @@ export async function checkToolbarComponents({ call, evaluate, settle }) {
   await capture('photo-options');
   await send({ type: 'set_tool_setting', id: 'size', value: 12 });
   const canvas = await rect('#canvas');
+  const beforeRev = await evaluate('Number(layerApp.state().document_file.revision)');
   await gesture({ x: canvas.x + canvas.width * .4, y: canvas.y + canvas.height * .5 },
     { x: canvas.x + canvas.width * .6, y: canvas.y + canvas.height * .5 }, 'mouse');
-  await wait("layerApp.state().commands.find(command=>command.id==='scale_rotate').enabled");
+  await wait(`Number(layerApp.state().document_file.revision)>${beforeRev}&&layerApp.state().commands.find(command=>command.id==='scale_rotate').enabled`);
   for (const theme of ['light', 'dark']) {
     await send({ type: 'set_theme', theme });
     for (const command of ['cancel_transform', 'apply_transform']) {
@@ -368,7 +369,7 @@ export async function checkToolbarStrengthPreviews({call,evaluate,settle}) {
     for(const theme of ['light','dark']) {
       await send({type:'set_theme',theme});
       for(const spec of [{id:2,name:'Pencil',loading:.7,flow:.7},{id:25,name:'Pointy',loading:.75,flow:.7},{id:26,name:'ShadingPencil',loading:.65,flow:.63},{id:27,name:'Charcoal',loading:.55,flow:.85},{id:6,name:'Chalk',loading:.15,flow:.75},{id:17,name:'Pastel',loading:.6,flow:.85},{id:43,name:'Crayon',loading:.9,flow:.7}]) {
-        await send({type:'select_brush',id:spec.id});const fields=await evaluate('layerApp.state().tool_settings');assert.deepEqual(fields.map(f=>f.id),['size','flow','grain_depth','material_hardness','smoothing_strength','angle','opacity']);const smoothing=fields.find(f=>f.id==='smoothing_strength');assert.equal(smoothing.group_id,'');assert.equal(smoothing.label,'Smoothing');assert.deepEqual([smoothing.numeric.min,smoothing.numeric.max,smoothing.numeric.scale],[0,1,100]);assert.ok(Math.abs(fields.find(f=>f.id==='flow').value-spec.flow)<1e-6,spec.name+' authored Strength');const material=fields.find(f=>f.id==='material_hardness');assert.equal(material.label,'Material hardness');assert.equal(material.numeric.max,1);assert.equal(material.numeric.scale,100);assert.ok(Math.abs(material.value-spec.loading)<1e-6,spec.name+' authoredMaterial hardness');defaults.push({theme,...spec,fields});await capture('default-'+spec.name+'-'+theme);
+        await send({type:'select_brush',id:spec.id});const fields=await evaluate('layerApp.state().tool_settings');const core=['size','flow','grain_depth','material_hardness','smoothing_strength','angle','opacity'];assert.deepEqual(fields.map(f=>f.id).filter(id=>core.includes(id)),core);assert.deepEqual(await evaluate('layerApp.state().key_settings'),['size','flow','grain_depth','material_hardness','smoothing_strength']);const smoothing=fields.find(f=>f.id==='smoothing_strength');assert.equal(smoothing.group_id,'');assert.equal(smoothing.label,'Smoothing');assert.deepEqual([smoothing.numeric.min,smoothing.numeric.max,smoothing.numeric.scale],[0,1,100]);assert.ok(Math.abs(fields.find(f=>f.id==='flow').value-spec.flow)<1e-6,spec.name+' authored Strength');const material=fields.find(f=>f.id==='material_hardness');assert.equal(material.label,'Material hardness');assert.equal(material.numeric.max,1);assert.equal(material.numeric.scale,100);assert.ok(Math.abs(material.value-spec.loading)<1e-6,spec.name+' authoredMaterial hardness');defaults.push({theme,...spec,fields});await capture('default-'+spec.name+'-'+theme);
       }
       await writeFile(dir+'/dry-defaults.json',JSON.stringify(defaults,null,2));
     }

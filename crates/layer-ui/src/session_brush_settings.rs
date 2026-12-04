@@ -5,16 +5,36 @@ const PAD_SHAPE_COLOR: [f32; 4] = [0.36, 0.36, 0.38, 1.];
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> Result<UiChange, String> {
-        use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, PadStroke, Search, Section};
-        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | PadStroke { .. } | BeginRename | CancelRename | OpenPenInput { .. });
+        use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, Search, Section};
+        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. }
+            | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
+        let touches_panel = !matches!(
+            action,
+            Close
+                | BrushSettingsAction::PadSize { .. }
+                | BrushSettingsAction::Measure { .. }
+                | BrushSettingsAction::Focus { focused: false }
+        );
+        let mut extra_regions = 0;
         match action {
             BrushSettingsAction::Open => {
-                if self.layer_interaction.tool != LayerCanvasTool::Paint {
+                if !self.brush_editable() {
                     return Err(self.localization().text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH).to_string());
                 }
-                self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                session.focused = true;
+                session.undo_focus = true;
+                if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                    extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                }
+                self.refresh_commands();
+                extra_regions |= crate::regions::COMMANDS;
             }
-            BrushSettingsAction::Close => self.brush_settings = None,
+            BrushSettingsAction::Close => {
+                self.brush_settings = None;
+                self.refresh_commands();
+                extra_regions |= crate::regions::COMMANDS;
+            }
             BrushSettingsAction::Section { section } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.section = section;
@@ -22,31 +42,91 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             BrushSettingsAction::More { section } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
-                if !session.more.contains(&section) { session.more.push(section); }
+                match session.more.iter().position(|open| *open == section) {
+                    Some(index) => { session.more.remove(index); }
+                    None => session.more.push(section),
+                }
             }
             BrushSettingsAction::Search { query } => {
                 self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.query = query;
-            }
-            BrushSettingsAction::PadStroke { points, is_pen, measured_tilt, barrel_twist } => {
-                if points.len() < 2
-                    || points.len() > crate::toolbar_preview::MAX_PAD_POINTS
-                    || !points.iter().all(|point| point.is_valid())
-                {
-                    return Err("Draw a longer stroke on the pad".into());
-                }
-                self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.pad = Some(crate::toolbar_preview::PadStroke {
-                    points: points.into(),
-                    is_pen,
-                    measured_tilt,
-                    barrel_twist,
-                    synthetic: false,
-                });
             }
             BrushSettingsAction::PadSize { size, scale } => {
                 if !size.into_iter().chain([scale]).all(|value| value.is_finite() && value > 0.) {
                     return Err("The pad has no size".into());
                 }
                 self.brush_pad = Some(crate::toolbar_preview::PadGeometry { size, scale });
+            }
+            BrushSettingsAction::Measure { extent, viewport } => {
+                if self.brush_settings.is_none() {
+                    return Ok(UiChange::default());
+                }
+                if viewport.iter().chain(&extent).any(|v| !v.is_finite()) || viewport[0] <= 0. || viewport[1] <= 0. {
+                    return Ok(UiChange::default());
+                }
+                let available = self.brush_editable();
+                let (bounds, narrow, phone) = self.compute_brush_settings_bounds(extent, viewport, available);
+                let session = self.brush_settings.as_mut().unwrap();
+                let changed_layout = session.frame.bounds != Some(bounds) || session.narrow != narrow || session.phone != phone;
+                session.frame.bounds = Some(bounds);
+                session.last_viewport = Some(viewport);
+                if !available && extent[1] > 0. {
+                    session.collapsed_height = Some(extent[1]);
+                }
+                session.narrow = narrow;
+                session.phone = phone;
+                if let Some(view) = self.state.brush_settings.as_mut() {
+                    view.bounds = bounds;
+                    view.narrow = narrow;
+                    view.phone = phone;
+                }
+                return Ok(if changed_layout {
+                    self.changed(crate::regions::BRUSH, false)
+                } else {
+                    UiChange::default()
+                });
+            }
+            BrushSettingsAction::Drag { phase, position, viewport } => {
+                if self.brush_settings.is_none() {
+                    return Ok(UiChange::default());
+                }
+                if position.iter().chain(&viewport).any(|v| !v.is_finite()) || viewport[0] <= 0. || viewport[1] <= 0. {
+                    return Ok(UiChange::default());
+                }
+                if self.phone_layout().is_some() {
+                    return Ok(UiChange::default());
+                }
+                let area = self.brush_settings_drag_area(viewport);
+                let committed = {
+                    let session = self.brush_settings.as_mut().unwrap();
+                    session.last_viewport = Some(viewport);
+                    session.focused = true;
+                    session.undo_focus = true;
+                    session.frame.drag(phase, position, area).map(|b| [b.x.round(), b.y.round()])
+                };
+                if let Some(bounds) = self.brush_settings.as_ref().and_then(|s| s.frame.bounds)
+                    && let Some(view) = self.state.brush_settings.as_mut()
+                {
+                    view.bounds = bounds;
+                }
+                if let Some(pos) = committed
+                    && self.state.workspace.layout.brush_settings_position != Some(pos)
+                {
+                    let before = self.state.workspace.clone();
+                    self.state.workspace.layout.brush_settings_position = Some(pos);
+                    self.workspace_history.record(before, &self.state.workspace);
+                    self.refresh_commands();
+                    return Ok(self.changed(crate::regions::BRUSH | crate::regions::LAYOUT | crate::regions::COMMANDS, false));
+                }
+                return Ok(self.changed(crate::regions::BRUSH, false));
+            }
+            BrushSettingsAction::Focus { focused } => {
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.focused = focused;
+                    if focused {
+                        session.undo_focus = true;
+                    }
+                }
+                return Ok(UiChange::default());
             }
             BrushSettingsAction::ResetSetting { id } => {
                 let preset = self.state.brush.preset;
@@ -106,12 +186,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let redo = matches!(action, BrushSettingsAction::Redo);
                 let preset = self.state.brush.preset;
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
-                let target = session.history.step(redo)
+                let step = session.history.step(redo)
                     .ok_or("There is nothing to undo in this brush")?;
                 session.curve_drag = None;
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
-                self.tools.set_values(preset, target);
-                self.select_brush(preset)?;
+                match step {
+                    brush_settings::BrushStep::Values(target) => {
+                        self.tools.set_values(preset, target);
+                        self.select_brush(preset)?;
+                    }
+                    brush_settings::BrushStep::Uncreate(origin) => {
+                        self.tools.delete_into(preset, origin.original);
+                        if let Some(values) = origin.values { self.tools.set_values(origin.original, values); }
+                        self.forget_bookmarks(preset)?;
+                        self.select_brush(origin.original)?;
+                    }
+                }
             }
             BrushSettingsAction::ShowInToolPanel { setting } => {
                 let preset = self.state.brush.preset;
@@ -136,17 +226,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preset = self.state.brush.preset;
                 let save = action == BrushSettingsAction::SaveAsNew;
                 if save && !self.tools.has_changes(preset) { return Err("This brush has no changes to save".into()); }
+                let values = save.then(|| self.tools.values(preset));
                 let copy = self.tools.duplicate(preset, &self.state.localization)?;
                 if save { self.tools.clear_changes(preset); }
                 self.select_brush(copy)?;
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.naming = true;
+                    session.history.created(brush_settings::BrushOrigin { original: preset, values });
+                }
             }
             BeginRename | CancelRename => {
                 if action == BeginRename && !self.tools.brushes.contains_key(&self.state.brush.preset) { return Err("Only your own brushes can be renamed".into()); }
                 self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.naming = action == BeginRename;
             }
-            BrushSettingsAction::Rename { name } => {
-                self.tools.rename(self.state.brush.preset, &name, &self.state.localization)?;
-                self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.naming = false;
+            BrushSettingsAction::Rename { id, name } => {
+                self.tools.rename(id, &name, &self.state.localization)?;
+                if id == self.state.brush.preset
+                    && let Some(session) = self.brush_settings.as_mut()
+                {
+                    session.naming = false;
+                }
                 self.refresh_tools();
             }
             BrushSettingsAction::UpdateDefault => {
@@ -154,15 +253,28 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.tools.update_default(preset)?;
                 self.select_brush(preset)?;
             }
-            BrushSettingsAction::Delete => {
-                let preset = self.state.brush.preset;
-                let before = self.tools.clone();
-                let name = self.tools.label(preset, &self.state.localization).unwrap_or_default();
-                let base = self.tools.delete(preset).ok_or("Only your own brushes can be deleted")?;
-                let bookmarks = self.state.settings.slider_bookmarks.remove(&preset.to_string());
-                if bookmarks.is_some() { self.request_settings_save()?; }
-                self.select_brush(base)?;
-                self.notify_deleted_brush(preset, name, before, bookmarks);
+            BrushSettingsAction::Delete => self.delete_brush(self.state.brush.preset)?,
+            BrushSettingsAction::Menu { id, action } => {
+                self.tools.tool_of(id).ok_or("Unknown brush")?;
+                match action {
+                    brush_settings::BrushMenuAction::Reset => {
+                        if self.tools.clear_changes(id) {
+                            if id == self.state.brush.preset { self.select_brush(id)?; } else { self.refresh_tools(); }
+                        }
+                    }
+                    brush_settings::BrushMenuAction::Delete => self.delete_brush(id)?,
+                    _ => {
+                        if id != self.state.brush.preset || self.layer_interaction.tool != LayerCanvasTool::Paint { self.select_brush(id)?; }
+                        self.brush_settings_action(Open)?;
+                        let next = match action {
+                            brush_settings::BrushMenuAction::Duplicate => BrushSettingsAction::Duplicate,
+                            brush_settings::BrushMenuAction::SaveAsNew => BrushSettingsAction::SaveAsNew,
+                            brush_settings::BrushMenuAction::Rename => BeginRename,
+                            _ => return Ok(self.changed(crate::regions::BRUSH, false)),
+                        };
+                        return self.brush_settings_action(next);
+                    }
+                }
             }
             BrushSettingsAction::SetColor { id, color } => {
                 let preset = self.state.brush.preset;
@@ -349,20 +461,76 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
         }
+        if touches_panel && let Some(session) = self.brush_settings.as_mut() {
+            session.focused = true;
+            session.undo_focus = true;
+        }
         if refresh { self.refresh_brush_settings(); }
-        Ok(self.changed(crate::regions::BRUSH, false))
+        Ok(self.changed(crate::regions::BRUSH | extra_regions, false))
     }
 
-    pub fn check_brush_name(&self, name: &str) -> Result<(), String> {
-        self.tools.check_name(self.state.brush.preset, name, &self.state.localization)
+    pub fn check_brush_name(&self, id: u32, name: &str) -> Result<(), String> {
+        self.tools.check_name(id, name, &self.state.localization)
+    }
+
+    pub fn brush_menu(&self, id: u32) -> Result<crate::ContextMenu, String> {
+        let localization = &self.state.localization;
+        let title = self.tools.label(id, localization).ok_or("Unknown brush")?;
+        let (own, changed) = (self.tools.brushes.contains_key(&id), self.tools.has_changes(id));
+        let item = |label: std::sync::Arc<str>, action| crate::ContextMenuItem::command(label.to_string(), UiAction::BrushSettings { action: BrushSettingsAction::Menu { id, action } });
+        let text = |message| localization.text(message);
+        use brush_settings::BrushMenuAction as A;
+        let sections = [
+            vec![Some(item(CommandId::EditBrush.localized_label(localization), A::Edit))],
+            vec![Some(item(text(MessageId::BRUSH_MENU_DUPLICATE), A::Duplicate)),
+                changed.then(|| item(text(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW), A::SaveAsNew)),
+                own.then(|| item(text(MessageId::BRUSH_MENU_RENAME), A::Rename))],
+            vec![changed.then(|| item(text(MessageId::BRUSH_SETTINGS_RESET), A::Reset)), own.then(|| item(text(MessageId::BRUSH_MENU_DELETE), A::Delete))],
+        ].into_iter().map(|items| items.into_iter().flatten().collect::<Vec<_>>()).filter(|items| !items.is_empty()).collect();
+        Ok(crate::ContextMenu { title: title.to_string(), sections })
+    }
+
+    fn delete_brush(&mut self, id: u32) -> Result<(), String> {
+        let before = self.tools.clone();
+        let name = self.tools.label(id, &self.state.localization).unwrap_or_default();
+        let base = self.tools.delete(id).ok_or("Only your own brushes can be deleted")?;
+        let bookmarks = self.forget_bookmarks(id)?;
+        if id == self.state.brush.preset { self.select_brush(base)?; } else { self.refresh_tools(); }
+        self.notify_deleted_brush(id, name, before, bookmarks);
+        Ok(())
+    }
+
+    fn forget_bookmarks(&mut self, id: u32) -> Result<Option<crate::toolbar_preview::SliderBookmarks>, String> {
+        let bookmarks = self.state.settings.slider_bookmarks.remove(&id.to_string());
+        if bookmarks.is_some() { self.request_settings_save()?; }
+        Ok(bookmarks)
     }
 
     pub fn tip_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
         self.papers.tip_preview(id)
     }
 
+    fn active_document_paper_key(&self) -> String {
+        let document = self.engine.document();
+        let paper = document.paper(document.working.target);
+        match &paper.texture {
+            layer_core::TextureSource::Image(image) => self
+                .papers
+                .entry_of(image)
+                .map(|entry| entry.id.clone())
+                .unwrap_or_else(|| format!("image:{:?}", image.id())),
+            texture => layer_core::paper::built_in_papers()
+                .iter()
+                .find(|built_in| built_in.texture.as_ref() == Some(texture))
+                .map(|built_in| built_in.id.to_string())
+                .unwrap_or_else(|| layer_core::paper::DEFAULT_PAPER.to_string()),
+        }
+    }
+
     pub fn texture_preview(&self, id: &str) -> Option<std::sync::Arc<[u8]>> {
-        if id == crate::DOCUMENT_PAPER_TEXTURE {
+        if id == crate::DOCUMENT_PAPER_TEXTURE
+            || id.strip_prefix(crate::DOCUMENT_PAPER_TEXTURE).is_some_and(|rest| rest.starts_with('#'))
+        {
             let document = self.engine.document();
             let paper = document.paper(document.working.target);
             let current_id = match &paper.texture {
@@ -575,6 +743,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(session) = self.brush_settings.as_mut() else {
             return Err("Brush Settings is closed".into());
         };
+        session.focused = true;
+        session.undo_focus = true;
         session.open_inputs.insert(input);
         let mut points = self.tools.curve_points(preset, input)?;
         let epoch = session.curve_epoch;
@@ -769,7 +939,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn brush_editable(&self) -> bool {
+    pub(crate) fn brush_editable(&self) -> bool {
         self.layer_interaction.tool == LayerCanvasTool::Paint && !self.operation.active() && !self.cropping()
     }
 
@@ -778,10 +948,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.layer_interaction.tool == LayerCanvasTool::Paint && tool_settings::choice(id).is_some_and(|choice| choice.applies(self.engine.configured_brush()))
     }
 
-    pub(crate) fn brush_pad(&self) -> Option<(crate::toolbar_preview::PadStroke, crate::toolbar_preview::PadGeometry)> {
-        let pad = self.brush_pad?;
-        let stroke = self.brush_settings.as_ref().and_then(|session| session.pad.clone());
-        Some((stroke.unwrap_or_else(|| crate::toolbar_preview::sample_pad_stroke(pad.size)), pad))
+    pub(crate) fn brush_pad(&self) -> Option<crate::toolbar_preview::PadGeometry> {
+        self.brush_pad
     }
 
     pub fn brush_swatch(&mut self, id: u32, known_request: Option<u64>) -> Result<Option<crate::BrushStamp>, String> {
@@ -805,21 +973,149 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.request(HostRequestKind::SaveSettings { settings: Box::new(self.state.settings.clone()) })
     }
 
-    pub(super) fn refresh_brush_settings(&mut self) {
-        if !self.brush_editable() {
-            self.brush_settings = None;
+    fn brush_settings_drag_area(&self, viewport: [f32; 2]) -> crate::session::response_calibration::ResponseArea {
+        let [left, right, titlebar] = self.state.workspace.layout.titlebar_insets;
+        let layout = self.layout(viewport);
+        let top = layout.work_area.y.max(titlebar);
+        let bottom = if layout.status.height > 0. { layout.status.y } else { viewport[1] };
+        let bounds = Bounds {
+            x: 0.,
+            y: top,
+            width: viewport[0],
+            height: (bottom - top).max(0.),
+        };
+        crate::session::response_calibration::ResponseArea {
+            bounds,
+            caption_buttons: [
+                Bounds { x: 0., y: 0., width: left, height: titlebar },
+                Bounds { x: viewport[0] - right, y: 0., width: right, height: titlebar },
+            ],
         }
-        let preset = self.state.brush.preset;
-        let Some(session) = self.brush_settings.as_mut() else {
+    }
+
+    fn compute_brush_settings_bounds(&self, extent: [f32; 2], viewport: [f32; 2], available: bool) -> (Bounds, bool, bool) {
+        if let Some(phone) = self.state.phone_presentation(viewport) {
+            let area = phone.work_area;
+            let height = if available {
+                (area.height * brush_settings::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION)
+                    .round()
+                    .clamp(160.0_f32.min(area.height), area.height)
+            } else {
+                extent[1].clamp(48.0, 96.0).min(area.height)
+            };
+            let bounds = Bounds {
+                x: area.x,
+                y: area.y + area.height - height,
+                width: area.width,
+                height,
+            };
+            return (bounds, true, true);
+        }
+        let layout = self.layout(viewport);
+        let area = self.brush_settings_drag_area(viewport);
+        let free_width = layout.work_area.width;
+        let narrow = free_width < brush_settings::BRUSH_SETTINGS_WIDTH;
+        let width = if narrow {
+            let target = if viewport[0] < brush_settings::BRUSH_SETTINGS_WIDTH {
+                (viewport[0] - 16.0).max(320.0)
+            } else {
+                free_width.max(brush_settings::BRUSH_SETTINGS_COLUMN_WIDTH)
+            };
+            target.min(brush_settings::BRUSH_SETTINGS_WIDTH).min(viewport[0])
+        } else {
+            brush_settings::BRUSH_SETTINGS_WIDTH.min(viewport[0])
+        };
+        let height = if available {
+            brush_settings::BRUSH_SETTINGS_HEIGHT
+                .min((area.bounds.height - 24.0).max(200.0))
+                .min(area.bounds.height)
+        } else {
+            let measured = if extent[1] > 0. { extent[1] } else { 56.0 };
+            measured.clamp(44.0, 96.0).min(area.bounds.height)
+        };
+        let origin = self
+            .brush_settings
+            .as_ref()
+            .and_then(|s| (!s.phone).then_some(s.frame.bounds).flatten())
+            .map(|b| [b.x, b.y])
+            .or(self.state.workspace.layout.brush_settings_position)
+            .unwrap_or_else(|| {
+                let margin = 12.0;
+                let tool_group = [Panel::ToolSettings, Panel::Brushes, Panel::Tools]
+                    .into_iter()
+                    .find_map(|panel| {
+                        let gid = self.state.workspace.layout.panel_group(panel)?;
+                        layout.groups.iter().find(|g| g.id == gid).map(|g| g.bounds)
+                    });
+                let x = match tool_group {
+                    Some(tool) if tool.x + tool.width * 0.5 < viewport[0] * 0.5 => {
+                        tool.x + tool.width + margin
+                    }
+                    Some(tool) => tool.x - width - margin,
+                    None => area.bounds.x + area.bounds.width - width - 16.0,
+                };
+                let y = area.bounds.y + margin;
+                [x, y]
+            });
+        let placed = crate::session::response_calibration::FloatingFrame::clamp(
+            Bounds { x: origin[0], y: origin[1], width, height },
+            area,
+        );
+        (placed, narrow, false)
+    }
+
+    pub(super) fn refresh_brush_settings(&mut self) {
+        let Some((last_viewport, dragging, collapsed_height)) = self
+            .brush_settings
+            .as_ref()
+            .map(|session| (session.last_viewport, session.frame.dragging(), session.collapsed_height.unwrap_or(0.)))
+        else {
             self.state.brush_settings = None;
             return;
         };
+        let available = self.brush_editable();
+        let viewport = self.logical_viewport.or(last_viewport);
+        if !dragging && let Some(viewport) = viewport {
+            let (bounds, narrow, phone) = self.compute_brush_settings_bounds([0., collapsed_height], viewport, available);
+            let session = self.brush_settings.as_mut().unwrap();
+            session.frame.bounds = Some(bounds);
+            session.narrow = narrow;
+            session.phone = phone;
+        }
+        let default_bounds = Bounds {
+            x: 280.,
+            y: 64.,
+            width: brush_settings::BRUSH_SETTINGS_WIDTH,
+            height: if available { brush_settings::BRUSH_SETTINGS_HEIGHT } else { 56. },
+        };
+        if !available {
+            let session = self.brush_settings.as_mut().unwrap();
+            session.naming = false;
+            let mut bounds = session.frame.bounds.unwrap_or(default_bounds);
+            if viewport.is_none() {
+                bounds.height = collapsed_height.clamp(44., 96.).max(if collapsed_height > 0. { 0. } else { 56. });
+            }
+            self.state.brush_settings = Some(brush_settings::unavailable_view(
+                bounds,
+                session.narrow,
+                session.phone,
+                &self.state.localization,
+            ));
+            return;
+        }
+        let preset = self.state.brush.preset;
+        let session = self.brush_settings.as_mut().unwrap();
         if session.history.observe(preset, &self.tools.values(preset)) {
+            session.naming = false;
             session.more.clear();
             session.open_inputs.clear();
             session.curve_selected.clear();
             session.curve_drag = None;
             session.curve_epoch = session.curve_epoch.wrapping_add(1);
+        }
+        let mut bounds = session.frame.bounds.unwrap_or(default_bounds);
+        if viewport.is_none() && bounds.height <= 96. {
+            bounds.height = brush_settings::BRUSH_SETTINGS_HEIGHT;
         }
         let Some(session) = self.brush_settings.as_ref() else { return };
         let space = self.engine.document().composition().color.space;
@@ -839,7 +1135,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let localization = &self.state.localization;
         let dropdown = |id, label, items| ToolOption::Choice { id, label, segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, items };
         let item = |id: &'static str, label, value: u8, selected| crate::ToolSetItem { enabled: true, disabled_reason: None, label: localization.text(label), icon: "",
-            action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, selected, preview: None, changed: false };
+            action: UiAction::SetToolSetting { id: id.into(), value: f32::from(value) }, tap_action: None, selected, preview: None, changed: false };
         for choice in tool_settings::CHOICES.iter().filter(|choice| {
             choice.applies(brush)
                 && (choice.id != "squash_direction"
@@ -879,6 +1175,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|_| !self.tools.brush_types.contains_key(&preset));
         let tip_library = self.papers.tip_entries.as_deref().unwrap_or(&[]);
         let paper_library = self.papers.entries.as_deref().unwrap_or(&[]);
+        let document_paper_key = self.active_document_paper_key();
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
@@ -900,7 +1197,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             default_brush_type,
             tip_library,
             paper_library,
+            document_paper_key,
             pad_color: if crate::toolbar_preview::shape_only(self.state.brush.tool, brush) { PAD_SHAPE_COLOR } else { self.state.brush.color },
+            bounds,
         };
         self.state.brush_settings = Some(brush_settings::view(input, session, &self.state.localization));
     }

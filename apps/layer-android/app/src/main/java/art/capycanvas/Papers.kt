@@ -12,13 +12,18 @@ import org.json.JSONObject
 
 @Composable internal fun PaperRequests(host: CanvasHost, state: JSONObject) {
     val ready = host.snapshot?.optBoolean("canvas_ready") == true
-    LaunchedEffect(ready) { if (ready) host.viewModelScope.launch { runPaper(host, -1, null) } }
+    LaunchedEffect(ready) {
+        if (ready) {
+            host.viewModelScope.launch { runPaper(host, -1, null) }
+            host.viewModelScope.launch { runPaper(host, -1, null) { Native.tipListTask(it, host.storage.papers.path) } }
+        }
+    }
     val request = state.array("requests").objects().firstOrNull { it.getJSONObject("kind").getString("type") == "paper" }
     var chosen by remember { mutableStateOf<CompletableDeferred<Uri?>?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> chosen?.complete(uri); chosen = null }
     LaunchedEffect(request?.getInt("id")) {
         val id = request?.getInt("id") ?: return@LaunchedEffect
-        val imports = request.getJSONObject("kind").getJSONObject("request").getString("type") == "import"
+        val imports = request.getJSONObject("kind").getJSONObject("request").getString("type") in listOf("import", "import_tip")
         val file = CompletableDeferred<Uri?>()
         if (imports) {
             chosen = file

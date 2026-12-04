@@ -125,6 +125,7 @@ class MainActivity : ComponentActivity() {
         if (host.numberKeyHandler?.invoke(event) == true) return true
         host.dialogKeyHandler?.let { return it(event) || super.dispatchKeyEvent(event) }
         if (host.headerKeyHandler?.invoke(event) == true) return true
+        if (host.brushSettingsKeyHandler?.invoke(event) == true) return true
         host.menuKeyHandler?.let { return it(event) || super.dispatchKeyEvent(event) }
         if (host.dividerFocus != null && event.keyCode in listOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) { host.key(event); return true }
         if (host.drawingTabs.key(event)) return true
@@ -143,6 +144,10 @@ class MainActivity : ComponentActivity() {
     }
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         host.shaderInput()
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && host.brushSettingsFocused && host.colorEditor == null) {
+            val pt = androidx.compose.ui.geometry.Offset(event.x, event.y)
+            if (host.brushSettingsBounds?.contains(pt) != true) host.setBrushSettingsFocus(false)
+        }
         host.observePen(event, window.decorView.display?.rotation ?: 0)
         PointerScrollbars.input(event)
         return try { super.dispatchTouchEvent(event) } finally {
