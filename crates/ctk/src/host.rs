@@ -117,6 +117,7 @@ pub struct WindowShell<PK, PM, G, T, O> {
     capture_cursor: Option<CursorIcon>,
     last_hover_source: Option<PointerSource>,
     last_hover_modifiers: KeyModifiers,
+    last_tooltip_key: Option<(T, u64)>,
     header_key: O,
     popup_key: O,
     window_controls: [T; 3],
@@ -153,6 +154,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             capture_cursor: None,
             last_hover_source: None,
             last_hover_modifiers: KeyModifiers::default(),
+            last_tooltip_key: None,
             header_key,
             popup_key,
             window_controls,
@@ -328,6 +330,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             self.hovered_cursor = None;
         }
         if changed {
+            self.last_tooltip_key = None;
             self.epochs.bump_popup();
         }
         changed
@@ -340,6 +343,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             self.hovered_cursor = None;
         }
         if menu || tip {
+            self.last_tooltip_key = None;
             self.epochs.bump_popup();
         }
         menu || tip
@@ -450,6 +454,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         source: Option<PointerSource>,
         modifiers: KeyModifiers,
         scrolls: &[ScrollHitOffset],
+        tooltip_epoch: u64,
         now_ns: u64,
         tooltip_for: impl FnOnce(&T) -> Option<String>,
     ) -> WindowOutcome<Msg>
@@ -497,6 +502,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
         let Some(pt) = effective_pos.filter(|_| self.popups.top_menu().is_none() && !has_active_drag)
         else {
+            self.last_tooltip_key = None;
             if self.popups.close_tooltip() {
                 out.popup_changed = true;
                 out.a11y_changed = true;
@@ -504,13 +510,27 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             }
             return out;
         };
-        let tip = self
-            .hits
-            .hit_test_scrolled(pt, scrolls)
-            .and_then(|(_, target, rect)| tooltip_for(target).map(|text| (text, rect)));
-        let changed = match tip {
-            Some((text, rect)) => self.popups.arm_tooltip(text, rect, now_ns),
-            None => self.popups.close_tooltip(),
+        let hit = self.hits.hit_test_scrolled(pt, scrolls);
+        let changed = match hit {
+            Some((_, target, rect)) => {
+                let same = self
+                    .last_tooltip_key
+                    .as_ref()
+                    .is_some_and(|(prev, ep)| prev == target && *ep == tooltip_epoch);
+                if same {
+                    false
+                } else {
+                    self.last_tooltip_key = Some((target.clone(), tooltip_epoch));
+                    match tooltip_for(target) {
+                        Some(text) => self.popups.arm_tooltip(text, rect, now_ns),
+                        None => self.popups.close_tooltip(),
+                    }
+                }
+            }
+            None => {
+                self.last_tooltip_key = None;
+                self.popups.close_tooltip()
+            }
         };
         if changed {
             out.popup_changed = true;
@@ -613,6 +633,7 @@ where
     let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
     shell.popups.set_opener(opener);
+    shell.last_tooltip_key = None;
     if !had_menu {
         let scope_opener = opener.and_then(|(m, n)| n.map(|id| (m, id)));
         components.push_focus_scope(FocusScopeKind::MenuCascade, scope_opener);

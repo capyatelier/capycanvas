@@ -2163,6 +2163,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     }));
     shell.hits.push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let mut tooltip_calls = 0usize;
     let hover = shell.dispatch_hover::<ToyComponent, ToyMsg>(
         &mut comps,
         false,
@@ -2170,10 +2171,48 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         Some(PointerSource::Mouse { button: MouseButton::Primary }),
         crate::KeyModifiers::default(),
         &[],
+        1,
         10,
-        |_| Some("Tip".into()),
+        |_| {
+            tooltip_calls += 1;
+            Some("Tip".into())
+        },
     );
     assert!(!hover.popup_changed && shell.popups.tooltip().is_none());
+    assert_eq!(tooltip_calls, 1);
+    for step in 1..=50u64 {
+        let steady = shell.dispatch_hover::<ToyComponent, ToyMsg>(
+            &mut comps,
+            false,
+            Some([20.0 + (step % 5) as f32, 20.0]),
+            Some(PointerSource::Mouse { button: MouseButton::Primary }),
+            crate::KeyModifiers::default(),
+            &[],
+            1,
+            10 + step,
+            |_| {
+                tooltip_calls += 1;
+                Some("Tip".into())
+            },
+        );
+        assert!(!steady.popup_changed && !steady.needs_rebuild);
+    }
+    assert_eq!(tooltip_calls, 1);
+    let _locale_changed = shell.dispatch_hover::<ToyComponent, ToyMsg>(
+        &mut comps,
+        false,
+        Some([20.0, 20.0]),
+        Some(PointerSource::Mouse { button: MouseButton::Primary }),
+        crate::KeyModifiers::default(),
+        &[],
+        2,
+        100,
+        |_| {
+            tooltip_calls += 1;
+            Some("Tip".into())
+        },
+    );
+    assert_eq!(tooltip_calls, 2);
     assert_eq!(shell.next_timer_ns(&comps), Some(10 + TOOLTIP_DELAY_NS));
     let timer_out = crate::dispatch_timers(
         &mut comps,

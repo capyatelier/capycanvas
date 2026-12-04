@@ -48,7 +48,7 @@ pub use focus::{
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,
-    in_scroll_hit_range, live_scroll_hit_offsets, select_scrollable_index,
+    fill_scroll_hit_offsets, in_scroll_hit_range, live_scroll_hit_offsets, select_scrollable_index,
 };
 pub use host::{
     WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,

@@ -217,6 +217,11 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         }.paint(out, theme);
         painted = true;
     }
+    if let Some(menu) = s.popups.top_menu() {
+        for index in 0..menu.items.len() {
+            let _ = reg(OverlayPart::PopupItem { index });
+        }
+    }
     if painted { out.set_base_rect(Rect::new(0.0, 0.0, f.viewport[0], f.viewport[1]), false); }
 }
 
@@ -256,6 +261,24 @@ pub(crate) fn handle_popups_pointer(
     }
 }
 
+fn default_menu_style() -> ctk::MenuStyle {
+    static STYLE: std::sync::LazyLock<ctk::MenuStyle> = std::sync::LazyLock::new(|| {
+        CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE)
+    });
+    *STYLE
+}
+
+fn sync_popup_item_parts(state: &HostState) {
+    let mount = state.parts.mount_for(ComponentKey::Popups);
+    let mut table = state.parts.popups.borrow_mut();
+    table.clear();
+    let count = state.popups.top_menu().map_or(0, |m| m.items.len());
+    for index in 0..count {
+        let p = OverlayPart::PopupItem { index };
+        let _ = table.register_hit(mount, p.part_key(), p);
+    }
+}
+
 pub(crate) fn handle_popups_key(
     ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
 ) -> Update<AppIntent> {
@@ -271,17 +294,22 @@ pub(crate) fn handle_popups_key(
         return Update::intent(AppIntent::CloseConfirm(id, dec));
     }
     if s.popups.top_menu().is_some() {
-        let style = CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE);
+        let style = default_menu_style();
         let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
-            MenuKeyOutcome::Moved(_)
-            | MenuKeyOutcome::OpenedSubmenu
+            MenuKeyOutcome::Moved(_) => {
+                s.epochs.bump_popup();
+                Update::consumed()
+            }
+            MenuKeyOutcome::OpenedSubmenu
             | MenuKeyOutcome::ClosedSubmenu
             | MenuKeyOutcome::ClosedAll => {
+                sync_popup_item_parts(s);
                 s.epochs.bump_popup();
                 Update::consumed()
             }
             MenuKeyOutcome::Activated { action, .. } => {
+                sync_popup_item_parts(s);
                 s.epochs.bump_popup();
                 let mut upd = Update::consumed();
                 if let Some(a) = action { upd.push_intent(AppIntent::Ui(a)); }
@@ -355,11 +383,12 @@ fn open_context_menu(
     model: &ContextMenu, anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
-    let style = CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE);
+    let style = default_menu_style();
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
+    if opened { sync_popup_item_parts(state); }
     if out.glass_changed { state.generations.bump_glass(); }
     opened
 }

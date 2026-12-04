@@ -14,7 +14,7 @@ use ctk::{
     TooltipCatalog, UpdateOp, WindowChromeState, WindowCommand, WindowControlLabels, WindowOutcome,
     WindowShell, build_popup_scene, dispatch_accessibility_action, dispatch_component_input,
     dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers,
-    live_scroll_hit_offsets, popup_pointer_click, toast_banner_rect,
+    fill_scroll_hit_offsets, live_scroll_hit_offsets, popup_pointer_click, toast_banner_rect,
 };
 pub use ctk::{DirectGestureBinding, DirectScrollTarget};
 use ctk_scene::{CursorIcon, EffectId, Rect, SceneTransaction, TransformId};
@@ -42,7 +42,7 @@ use crate::panels::{
 };
 use crate::popup::{AppPopupKey, AppPopupModel};
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
-use crate::retained::StateGenerations;
+use crate::retained::{CHROME_DEP_LOCALIZATION, StateGenerations};
 use crate::scene::{self, CapyComponent};
 use crate::targets::{
     ScenePartTables, hit_probe, hit_test_scroll, target_rect, tooltip_for,
@@ -343,6 +343,7 @@ pub struct WorkspaceHost {
     latest_submitted_seq: u64,
     presented_scene_seq: u64,
     captured_input_seq: Option<u64>,
+    scroll_offsets: Vec<ScrollHitOffset>,
 }
 
 impl Default for WorkspaceHost {
@@ -361,7 +362,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             submitted_inputs: VecDeque::new(), latest_submitted_seq: 0,
-            presented_scene_seq: 0, captured_input_seq: None,
+            presented_scene_seq: 0, captured_input_seq: None, scroll_offsets: Vec::new(),
         }
     }
 
@@ -431,7 +432,7 @@ impl WorkspaceHost {
     pub fn scroll_layer_into_view(&mut self, id: u64) -> bool { self.state.scroll_layer_into_view(id) }
     pub fn canvas_view_info_rect(&self) -> Rect { self.state.canvas_view_info_rect() }
     pub fn host_banner_rect(&self) -> Rect {
-        let style = CapyTheme::dark_default().toast_style(CapyToast::Info, SurfaceTone::Opaque);
+        let style = self.resolved_theme(None).toast_style(CapyToast::Info, SurfaceTone::Opaque);
         toast_banner_rect(self.state.last_viewport, &style)
     }
     pub fn workspace_close_recovery_open(&self) -> bool { self.state.workspace_close_recovery_open }
@@ -570,6 +571,15 @@ impl WorkspaceHost {
         ws.or_else(|| self.state.bubbles.active_direct_gesture())
             .or_else(|| self.state.panels.active_direct_gesture())
     }
+    fn fill_live_scroll_hit_offsets(&mut self) {
+        let state = &self.state;
+        fill_scroll_hit_offsets(
+            &state.property_nodes.scrolls,
+            |k| state.panels.built_scroll_offset(k),
+            |k| state.panels.scroll_offset(k),
+            &mut self.scroll_offsets,
+        );
+    }
     fn live_scroll_hit_offsets(&self) -> Vec<ScrollHitOffset> {
         live_scroll_hit_offsets(
             &self.state.property_nodes.scrolls,
@@ -617,10 +627,11 @@ impl WorkspaceHost {
     }
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
         let mount = self.state.parts.mount_for(ComponentKey::Popups);
-        let mut table = self.state.parts.popups.borrow_mut();
+        let table = self.state.parts.popups.borrow();
         self.state.shell.popup_pointer_motion(&mut self.components, |index| {
             let p = OverlayPart::PopupItem { index };
-            table.register_hit(mount, p.part_key(), p)
+            let key = p.part_key();
+            table.lookup_hit(mount, key).unwrap_or_else(|| LocalHit::probe(mount, key))
         }, pos)
     }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
@@ -652,10 +663,10 @@ impl WorkspaceHost {
         })
     }
     pub fn secondary_click_with(&mut self, event: SecondaryClickEvent) -> UiEventOutcome {
-        let scrolls = self.live_scroll_hit_offsets();
+        self.fill_live_scroll_hit_offsets();
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let win = dispatch_secondary_click(
-            &mut self.components, &mut self.state, &scrolls, event,
+            &mut self.components, &mut self.state, &self.scroll_offsets, event,
             |s, h| matches!(s.parts.resolve_header(*h), Some(HeaderPart::DragRegion)),
             |s, sc| CapyEventCtx::new(s, sc, focused, now_ns),
         );
@@ -671,14 +682,18 @@ impl WorkspaceHost {
         &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>,
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
-        let (max, loc, scrolls, drag) = (
-            self.state.window_chrome.chrome().maximized, self.state.localizer(),
-            self.live_scroll_hit_offsets(), self.has_active_drag(),
-        );
+        self.fill_live_scroll_hit_offsets();
+        let (max, drag) = (self.state.window_chrome.chrome().maximized, self.has_active_drag());
+        let tooltip_epoch = self.state.generations.stamp_with(CHROME_DEP_LOCALIZATION, max);
         let (parts, snap) = (&self.state.parts, self.state.snapshot.as_deref());
         let win = self.state.shell.dispatch_hover(
-            &mut self.components, drag, pos, source, modifiers, &scrolls, now_ns,
-            |h| tooltip_for(parts, snap, *h, &loc, max),
+            &mut self.components, drag, pos, source, modifiers, &self.scroll_offsets,
+            tooltip_epoch, now_ns,
+            |h| {
+                let loc = snap.map(|s| s.settings.localization.clone())
+                    .unwrap_or_else(|| Localizer::shared(UiLanguage::English));
+                tooltip_for(parts, snap, *h, &loc, max)
+            },
         );
         self.finish_outcome(win, now_ns)
     }
@@ -892,11 +907,11 @@ impl WorkspaceHost {
     }
 
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {
-        let (now_ns, scrolls, focused) =
-            (event.now_ns, self.live_scroll_hit_offsets(), self.components.focused_node());
+        self.fill_live_scroll_hit_offsets();
+        let (now_ns, focused) = (event.now_ns, self.components.focused_node());
         let before_glass = self.state.generations.glass();
         let mut win = dispatch_pointer_event(
-            &mut self.components, &mut self.state, &scrolls, event,
+            &mut self.components, &mut self.state, &self.scroll_offsets, event,
             |components, state, ev, hit, out| {
                 if let Some(prev) = state.popups.open_menu_key().cloned() {
                     close_menu_in(components, state, ev.now_ns, out);

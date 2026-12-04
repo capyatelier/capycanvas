@@ -5101,3 +5101,42 @@ fn slider_move_without_value_change_triggers_zero_rebuilds() {
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, shifted, viewport, 22_000_000);
     assert!(up.consumed && up.needs_rebuild && !up.actions().is_empty());
 }
+
+#[test]
+fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transition() {
+    let mut session = test_session();
+    let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
+    let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
+    let viewport = [1280.0, 860.0];
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let blend = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let bc = [blend.x + blend.width * 0.5, blend.y + blend.height * 0.5];
+    let open = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 10_000_000);
+    assert!(open.popup_changed);
+    let menu = host.active_menu_popup().expect("blend menu open").clone();
+    let expected_len = menu.items.len();
+    assert!(expected_len > 1);
+    assert_eq!(host.parts().popups.borrow().len(), expected_len);
+
+    let item = menu.items.iter().find(|it| it.is_interactive()).expect("interactive menu item");
+    let pt = [item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5];
+    let first = host.popup_pointer_motion(pt);
+    assert!(first);
+    let mut changes = 0usize;
+    for i in 0..10_000usize {
+        let jitter = [pt[0] + (i % 3) as f32 * 0.5, pt[1]];
+        if host.popup_pointer_motion(jitter) {
+            changes += 1;
+        }
+    }
+    assert_eq!(changes, 0, "steady hover over same popup item must not request redraws");
+    assert_eq!(
+        host.parts().popups.borrow().len(),
+        expected_len,
+        "steady popup hover must not grow popup part table"
+    );
+}

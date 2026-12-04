@@ -174,6 +174,12 @@ impl<P> PartTable<P> {
         LocalHit::new(mount, local, key)
     }
 
+    pub fn lookup_hit(&self, mount: MountId, key: u64) -> Option<LocalHit> {
+        self.by_key
+            .get(&key)
+            .map(|&idx| LocalHit::new(mount, LocalHitId(idx as u32), key))
+    }
+
     pub fn resolve_hit(&self, hit: LocalHit) -> Option<&P> {
         self.resolve(hit.local, hit.part_key)
     }

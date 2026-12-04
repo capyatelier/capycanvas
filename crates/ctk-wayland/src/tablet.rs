@@ -27,7 +27,7 @@ impl TabletSurface {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TabletMetadata {
     pub(crate) name: String,
     pub(crate) vid: Option<u32>,
@@ -102,13 +102,13 @@ impl ToolState {
 
     fn ensure_descriptor(&mut self, tablet: Option<&TabletMetadata>) -> Arc<PenDeviceDescriptor> {
         if let Some(desc) = &self.descriptor {
-            return desc.clone();
+            return Arc::clone(desc);
         }
         let vendor_hex = tablet.and_then(|t| t.vid).map(|v| format!("{v:04x}"));
         let product_hex = tablet.and_then(|t| t.pid).map(|p| format!("{p:04x}"));
         let name = tablet
+            .filter(|t| !t.name.is_empty())
             .map(|t| t.name.clone())
-            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Wayland Tablet".to_owned());
         let indirect_pointer = tablet.is_some_and(|t| t.indirect_pointer);
         let desc = Arc::new(PenDeviceDescriptor {
@@ -120,7 +120,7 @@ impl ToolState {
             hardware_id_wacom: self.hardware_id_wacom,
             indirect_pointer,
         });
-        self.descriptor = Some(desc.clone());
+        self.descriptor = Some(Arc::clone(&desc));
         desc
     }
 }
@@ -176,12 +176,15 @@ impl TabletRegistry {
     ) -> Option<CommittedPenFrame> {
         let tool = self.tools.get_mut(tool_id)?;
         let device_id = tool.device_id;
-        let tablet = tool
-            .active_tablet
-            .as_ref()
-            .and_then(|tid| self.tablets.get(tid))
-            .cloned();
-        let device = tool.ensure_descriptor(tablet.as_ref());
+        let device = if let Some(desc) = &tool.descriptor {
+            Arc::clone(desc)
+        } else {
+            let tablet = tool
+                .active_tablet
+                .as_ref()
+                .and_then(|tid| self.tablets.get(tid));
+            tool.ensure_descriptor(tablet)
+        };
         let buttons = std::mem::take(&mut tool.buttons);
         let button_serials = std::mem::take(&mut tool.button_serials);
         let down_serial = tool.pending_down_serial.take();
@@ -307,6 +310,81 @@ fn tablet_is_indirect_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use wayland_client::protocol::wl_callback::{self, WlCallback};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+    struct CountingAlloc;
+
+    thread_local! {
+        static ALLOC_TRACKING: Cell<bool> = const { Cell::new(false) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn record_alloc() {
+        let _ = ALLOC_TRACKING.try_with(|active| {
+            if active.get() {
+                let _ = ALLOC_COUNT.try_with(|count| count.set(count.get() + 1));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record_alloc();
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record_alloc();
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record_alloc();
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static TEST_ALLOC: CountingAlloc = CountingAlloc;
+
+    struct AllocGuard;
+
+    impl Drop for AllocGuard {
+        fn drop(&mut self) {
+            ALLOC_TRACKING.with(|active| active.set(false));
+        }
+    }
+
+    fn count_heap_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        ALLOC_COUNT.with(|count| count.set(0));
+        ALLOC_TRACKING.with(|active| active.set(true));
+        let guard = AllocGuard;
+        let result = f();
+        drop(guard);
+        let count = ALLOC_COUNT.with(Cell::get);
+        (result, count)
+    }
+
+    struct DummyWaylandState;
+
+    impl Dispatch<WlCallback, ()> for DummyWaylandState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &WlCallback,
+            _event: wl_callback::Event,
+            _data: &(),
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
 
     #[test]
     fn tablet_flags_detects_indirect_pointer_property() {
@@ -319,8 +397,109 @@ mod tests {
         std::fs::write(input0.join("id/product"), "abcd\n").unwrap();
         std::fs::write(input0.join("capabilities/key"), "1 0 0 0 0 0\n").unwrap();
         std::fs::write(input0.join("properties"), "1\n").unwrap();
-        let indirect = tablet_is_indirect_pointer(&root, Some("056a"), Some("abcd"), "Test Indirect Pen");
+        let indirect = tablet_is_indirect_pointer(
+            &root,
+            Some("056a"),
+            Some("abcd"),
+            "Test Indirect Pen",
+        );
         let _ = std::fs::remove_dir_all(&root);
         assert!(indirect);
+    }
+
+    #[test]
+    fn warmed_native_tablet_sample_path_performs_zero_heap_allocations() {
+        let (probe, probe_allocs) = count_heap_allocs(|| String::from("Wacom Intuos Pro"));
+        assert_eq!(probe, "Wacom Intuos Pro");
+        assert!(probe_allocs > 0);
+
+        let (socket, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<DummyWaylandState>();
+        let qh = queue.handle();
+        let tablet_proxy = conn.display().sync(&qh, ());
+        let tool_proxy = conn.display().sync(&qh, ());
+        let tablet_id = tablet_proxy.id();
+        let tool_id = tool_proxy.id();
+        assert_ne!(tablet_id, tool_id);
+
+        let mut registry = TabletRegistry::default();
+        registry.register_tablet(tablet_id.clone());
+        let meta = registry.tablets.get_mut(&tablet_id).unwrap();
+        meta.name = "Wacom Intuos Pro".to_owned();
+        meta.vid = Some(0x056a);
+        meta.pid = Some(0x0357);
+
+        registry.register_tool(tool_id.clone());
+        {
+            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            tool.active_tablet = Some(tablet_id);
+            tool.surface = TabletSurface::Toplevel;
+            tool.has_pressure = true;
+            tool.has_tilt = true;
+            tool.has_rotation = true;
+            tool.pending_down = true;
+            tool.pending_down_serial = Some(7);
+            tool.logical_position = [120.0, 240.0];
+            tool.pressure = 0.5;
+        }
+
+        let warm = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000).unwrap();
+        let warm_sample = warm.sample.unwrap();
+        assert_eq!(warm_sample.phase, PenContactPhase::Down);
+        assert_eq!(warm_sample.device.name, "Wacom Intuos Pro");
+        assert_eq!(warm_sample.device.vendor_hex.as_deref(), Some("056a"));
+        assert_eq!(warm_sample.device.product_hex.as_deref(), Some("0357"));
+        let warm_device = Arc::clone(&warm_sample.device);
+
+        let (samples_emitted, allocs) = count_heap_allocs(|| {
+            let mut emitted = 0usize;
+            for step in 1..=64u32 {
+                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                tool.logical_position = [120.0 + step as f32, 240.0 + step as f32 * 0.5];
+                tool.pressure = 0.5 + (step as f32) * 0.005;
+                tool.tilt_deg = [12.0, -8.0];
+                tool.rotation_deg = step as f32;
+                tool.pending_motion = true;
+
+                let frame = registry
+                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000 + u64::from(step) * 4_000)
+                    .unwrap();
+                assert!(frame.button_serials.is_empty());
+                let sample = frame.sample.unwrap();
+                assert_eq!(sample.phase, PenContactPhase::Move);
+                assert!(sample.buttons.is_empty());
+                assert!(Arc::ptr_eq(&sample.device, &warm_device));
+                emitted += 1;
+            }
+
+            {
+                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                tool.pending_up = true;
+                tool.pressure = 0.0;
+            }
+            let up = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000).unwrap();
+            let up_sample = up.sample.unwrap();
+            assert_eq!(up_sample.phase, PenContactPhase::Up);
+            assert!(Arc::ptr_eq(&up_sample.device, &warm_device));
+            emitted += 1;
+
+            for step in 1..=16u32 {
+                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                tool.logical_position = [200.0 + step as f32, 260.0];
+                tool.pending_motion = true;
+                let hover = registry
+                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000 + u64::from(step) * 4_000)
+                    .unwrap();
+                let sample = hover.sample.unwrap();
+                assert_eq!(sample.phase, PenContactPhase::Hover);
+                assert!(Arc::ptr_eq(&sample.device, &warm_device));
+                emitted += 1;
+            }
+            emitted
+        });
+
+        assert_eq!(samples_emitted, 81);
+        assert_eq!(allocs, 0);
     }
 }

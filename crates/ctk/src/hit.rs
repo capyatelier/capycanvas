@@ -51,23 +51,32 @@ pub struct ScrollHitOffset {
     pub delta_y: f32,
 }
 
-pub fn live_scroll_hit_offsets<'a>(
+pub fn fill_scroll_hit_offsets<'a>(
     scrolls: impl IntoIterator<Item = (&'a ScrollAreaKey, &'a ScrollBinding)>,
     mut built_offset: impl FnMut(ScrollAreaKey) -> f32,
     mut current_offset: impl FnMut(ScrollAreaKey) -> f32,
+    out: &mut Vec<ScrollHitOffset>,
+) {
+    out.clear();
+    out.extend(scrolls.into_iter().map(|(&key, binding)| {
+        let built = built_offset(key);
+        let current = current_offset(key).clamp(0.0, binding.max_scroll_y);
+        ScrollHitOffset {
+            scroll_id: binding.scroll_id,
+            viewport_rect: binding.viewport_rect,
+            delta_y: built - current,
+        }
+    }));
+}
+
+pub fn live_scroll_hit_offsets<'a>(
+    scrolls: impl IntoIterator<Item = (&'a ScrollAreaKey, &'a ScrollBinding)>,
+    built_offset: impl FnMut(ScrollAreaKey) -> f32,
+    current_offset: impl FnMut(ScrollAreaKey) -> f32,
 ) -> Vec<ScrollHitOffset> {
-    scrolls
-        .into_iter()
-        .map(|(&key, binding)| {
-            let built = built_offset(key);
-            let current = current_offset(key).clamp(0.0, binding.max_scroll_y);
-            ScrollHitOffset {
-                scroll_id: binding.scroll_id,
-                viewport_rect: binding.viewport_rect,
-                delta_y: built - current,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    fill_scroll_hit_offsets(scrolls, built_offset, current_offset, &mut out);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
