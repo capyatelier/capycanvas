@@ -25,12 +25,15 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
 use std::collections::HashMap;
+use std::io::Write;
+use std::os::fd::{AsFd, FromRawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
@@ -38,14 +41,20 @@ use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape as CursorShape, WpCursorShapeDeviceV1,
 };
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::{
+    WpCursorShapeManagerV1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
+    WpFractionalScaleManagerV1,
+};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
 };
@@ -279,12 +288,628 @@ pub(crate) fn resolve_effective_cursor(
     }
 }
 
+const FALLBACK_CURSOR_SIZE: u32 = 24;
+const FALLBACK_CURSOR_DARK: u32 = 0xFF14_1418;
+const FALLBACK_CURSOR_LIGHT: u32 = 0xFFFF_FFFF;
+
+const VISIBLE_CURSOR_ICONS: [CursorIcon; 24] = [
+    CursorIcon::Default,
+    CursorIcon::Pointer,
+    CursorIcon::Text,
+    CursorIcon::Crosshair,
+    CursorIcon::Grab,
+    CursorIcon::Grabbing,
+    CursorIcon::Move,
+    CursorIcon::ZoomIn,
+    CursorIcon::ZoomOut,
+    CursorIcon::ColResize,
+    CursorIcon::RowResize,
+    CursorIcon::EwResize,
+    CursorIcon::NsResize,
+    CursorIcon::NwseResize,
+    CursorIcon::NeswResize,
+    CursorIcon::NResize,
+    CursorIcon::SResize,
+    CursorIcon::EResize,
+    CursorIcon::WResize,
+    CursorIcon::NeResize,
+    CursorIcon::NwResize,
+    CursorIcon::SeResize,
+    CursorIcon::SwResize,
+    CursorIcon::NotAllowed,
+];
+
+fn visible_cursor_index(icon: CursorIcon) -> Option<usize> {
+    VISIBLE_CURSOR_ICONS.iter().position(|&candidate| candidate == icon)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CursorImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) hotspot: [i32; 2],
+    pub(crate) argb8888: Vec<u32>,
+}
+
+struct CursorCanvas {
+    fill: [bool; (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE) as usize],
+}
+
+impl CursorCanvas {
+    fn new() -> Self {
+        Self {
+            fill: [false; (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE) as usize],
+        }
+    }
+
+    fn set(&mut self, x: i32, y: i32) {
+        let size = FALLBACK_CURSOR_SIZE as i32;
+        if x >= 0 && y >= 0 && x < size && y < size {
+            self.fill[(y * size + x) as usize] = true;
+        }
+    }
+
+    fn rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                self.set(x, y);
+            }
+        }
+    }
+
+    fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set(x0, y0);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = err * 2;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    fn thick_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        self.line(x0, y0, x1, y1);
+        self.line(x0 + 1, y0, x1 + 1, y1);
+        self.line(x0, y0 + 1, x1, y1 + 1);
+    }
+
+    fn ring(&mut self, cx: i32, cy: i32, r_inner_sq: i32, r_outer_sq: i32) {
+        let size = FALLBACK_CURSOR_SIZE as i32;
+        for y in 1..size - 1 {
+            for x in 1..size - 1 {
+                let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if d2 >= r_inner_sq && d2 <= r_outer_sq {
+                    self.set(x, y);
+                }
+            }
+        }
+    }
+
+    fn arrow_left(&mut self, tip_x: i32, cy: i32) {
+        for step in 0..=4 {
+            self.rect(tip_x + step, cy - step, tip_x + step, cy + step + 1);
+        }
+    }
+
+    fn arrow_right(&mut self, tip_x: i32, cy: i32) {
+        for step in 0..=4 {
+            self.rect(tip_x - step, cy - step, tip_x - step, cy + step + 1);
+        }
+    }
+
+    fn arrow_up(&mut self, cx: i32, tip_y: i32) {
+        for step in 0..=4 {
+            self.rect(cx - step, tip_y + step, cx + step + 1, tip_y + step);
+        }
+    }
+
+    fn arrow_down(&mut self, cx: i32, tip_y: i32) {
+        for step in 0..=4 {
+            self.rect(cx - step, tip_y - step, cx + step + 1, tip_y - step);
+        }
+    }
+
+    fn corner_head(&mut self, tip_x: i32, tip_y: i32, sx: i32, sy: i32) {
+        for step in 0..=5 {
+            let x_end = tip_x + sx * (5 - step);
+            let y = tip_y + sy * step;
+            self.rect(tip_x.min(x_end), y, tip_x.max(x_end), y);
+        }
+    }
+
+    fn into_image(self, hotspot: [i32; 2]) -> CursorImage {
+        let size = FALLBACK_CURSOR_SIZE as i32;
+        let mut argb8888 = vec![0u32; self.fill.len()];
+        for y in 0..size {
+            for x in 0..size {
+                let idx = (y * size + x) as usize;
+                if self.fill[idx] {
+                    argb8888[idx] = FALLBACK_CURSOR_DARK;
+                    continue;
+                }
+                let mut border = false;
+                for ny in (y - 1).max(0)..=(y + 1).min(size - 1) {
+                    for nx in (x - 1).max(0)..=(x + 1).min(size - 1) {
+                        if self.fill[(ny * size + nx) as usize] {
+                            border = true;
+                            break;
+                        }
+                    }
+                    if border {
+                        break;
+                    }
+                }
+                if border {
+                    argb8888[idx] = FALLBACK_CURSOR_LIGHT;
+                }
+            }
+        }
+        CursorImage {
+            width: FALLBACK_CURSOR_SIZE,
+            height: FALLBACK_CURSOR_SIZE,
+            hotspot,
+            argb8888,
+        }
+    }
+}
+
+pub(crate) fn fallback_cursor_image(icon: CursorIcon) -> Option<CursorImage> {
+    if icon == CursorIcon::Hidden {
+        return None;
+    }
+    let mut canvas = CursorCanvas::new();
+    let hotspot = match icon {
+        CursorIcon::Hidden => return None,
+        CursorIcon::Default => {
+            for dy in 0..=11 {
+                canvas.rect(2, 2 + dy, 2 + dy, 2 + dy);
+            }
+            canvas.rect(2, 14, 11, 14);
+            canvas.rect(2, 15, 6, 15);
+            canvas.rect(2, 16, 5, 16);
+            canvas.rect(2, 17, 3, 17);
+            canvas.rect(8, 15, 10, 15);
+            canvas.rect(9, 16, 11, 17);
+            canvas.rect(10, 18, 12, 19);
+            canvas.rect(11, 20, 12, 20);
+            [2, 2]
+        }
+        CursorIcon::Pointer => {
+            canvas.rect(8, 2, 10, 12);
+            canvas.rect(11, 8, 13, 12);
+            canvas.rect(14, 9, 16, 13);
+            canvas.rect(17, 10, 18, 15);
+            canvas.line(5, 11, 8, 15);
+            canvas.line(6, 11, 8, 14);
+            canvas.rect(7, 12, 17, 19);
+            canvas.rect(8, 20, 16, 21);
+            [9, 2]
+        }
+        CursorIcon::Text => {
+            canvas.rect(8, 2, 15, 3);
+            canvas.rect(11, 4, 12, 19);
+            canvas.rect(8, 20, 15, 21);
+            [12, 12]
+        }
+        CursorIcon::Crosshair => {
+            canvas.rect(3, 11, 20, 12);
+            canvas.rect(11, 3, 12, 20);
+            [12, 12]
+        }
+        CursorIcon::Grab => {
+            canvas.rect(6, 5, 7, 12);
+            canvas.rect(9, 3, 10, 12);
+            canvas.rect(12, 3, 13, 12);
+            canvas.rect(15, 5, 16, 12);
+            canvas.rect(4, 11, 6, 15);
+            canvas.rect(6, 12, 16, 19);
+            canvas.rect(8, 20, 15, 20);
+            [11, 12]
+        }
+        CursorIcon::Grabbing => {
+            canvas.rect(7, 8, 16, 9);
+            canvas.rect(6, 10, 17, 18);
+            canvas.rect(8, 19, 15, 20);
+            [11, 13]
+        }
+        CursorIcon::Move => {
+            canvas.rect(5, 11, 18, 12);
+            canvas.rect(11, 5, 12, 18);
+            canvas.arrow_left(2, 11);
+            canvas.arrow_right(21, 11);
+            canvas.arrow_up(11, 2);
+            canvas.arrow_down(11, 21);
+            [12, 12]
+        }
+        CursorIcon::ZoomIn => {
+            canvas.ring(10, 10, 20, 40);
+            canvas.thick_line(14, 14, 20, 20);
+            canvas.rect(8, 10, 12, 10);
+            canvas.rect(10, 8, 10, 12);
+            [10, 10]
+        }
+        CursorIcon::ZoomOut => {
+            canvas.ring(10, 10, 20, 40);
+            canvas.thick_line(14, 14, 20, 20);
+            canvas.rect(8, 10, 12, 10);
+            [10, 10]
+        }
+        CursorIcon::ColResize => {
+            canvas.rect(11, 4, 12, 19);
+            canvas.rect(5, 11, 9, 12);
+            canvas.rect(14, 11, 18, 12);
+            canvas.arrow_left(2, 11);
+            canvas.arrow_right(21, 11);
+            [12, 12]
+        }
+        CursorIcon::RowResize => {
+            canvas.rect(4, 11, 19, 12);
+            canvas.rect(11, 5, 12, 9);
+            canvas.rect(11, 14, 12, 18);
+            canvas.arrow_up(11, 2);
+            canvas.arrow_down(11, 21);
+            [12, 12]
+        }
+        CursorIcon::EwResize => {
+            canvas.rect(5, 11, 18, 12);
+            canvas.arrow_left(2, 11);
+            canvas.arrow_right(21, 11);
+            [12, 12]
+        }
+        CursorIcon::EResize => {
+            canvas.rect(6, 11, 18, 12);
+            canvas.rect(5, 8, 6, 15);
+            canvas.arrow_right(21, 11);
+            [12, 12]
+        }
+        CursorIcon::WResize => {
+            canvas.rect(5, 11, 17, 12);
+            canvas.rect(17, 8, 18, 15);
+            canvas.arrow_left(2, 11);
+            [12, 12]
+        }
+        CursorIcon::NsResize => {
+            canvas.rect(11, 5, 12, 18);
+            canvas.arrow_up(11, 2);
+            canvas.arrow_down(11, 21);
+            [12, 12]
+        }
+        CursorIcon::NResize => {
+            canvas.rect(11, 5, 12, 17);
+            canvas.rect(8, 17, 15, 18);
+            canvas.arrow_up(11, 2);
+            [12, 12]
+        }
+        CursorIcon::SResize => {
+            canvas.rect(11, 6, 12, 18);
+            canvas.rect(8, 5, 15, 6);
+            canvas.arrow_down(11, 21);
+            [12, 12]
+        }
+        CursorIcon::NwseResize => {
+            canvas.thick_line(5, 5, 18, 18);
+            canvas.corner_head(3, 3, 1, 1);
+            canvas.corner_head(20, 20, -1, -1);
+            [12, 12]
+        }
+        CursorIcon::NwResize => {
+            canvas.thick_line(5, 5, 17, 17);
+            canvas.corner_head(3, 3, 1, 1);
+            [12, 12]
+        }
+        CursorIcon::SeResize => {
+            canvas.thick_line(6, 6, 18, 18);
+            canvas.corner_head(20, 20, -1, -1);
+            [12, 12]
+        }
+        CursorIcon::NeswResize => {
+            canvas.thick_line(18, 5, 5, 18);
+            canvas.corner_head(20, 3, -1, 1);
+            canvas.corner_head(3, 20, 1, -1);
+            [12, 12]
+        }
+        CursorIcon::NeResize => {
+            canvas.thick_line(18, 5, 6, 17);
+            canvas.corner_head(20, 3, -1, 1);
+            [12, 12]
+        }
+        CursorIcon::SwResize => {
+            canvas.thick_line(17, 6, 5, 18);
+            canvas.corner_head(3, 20, 1, -1);
+            [12, 12]
+        }
+        CursorIcon::NotAllowed => {
+            canvas.ring(12, 12, 36, 64);
+            canvas.thick_line(7, 7, 17, 17);
+            [12, 12]
+        }
+    };
+    Some(canvas.into_image(hotspot))
+}
+
+fn create_cursor_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
+    let raw_fd = unsafe { libc::memfd_create(c"ctk-wayland-cursor".as_ptr(), libc::MFD_CLOEXEC) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    file.write_all(bytes).ok()?;
+    Some(file)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CursorSurfaceTag;
+
+struct ShmCursorPool {
+    pool: WlShmPool,
+    buffers: [Option<WlBuffer>; VISIBLE_CURSOR_ICONS.len()],
+    hotspots: [[i32; 2]; VISIBLE_CURSOR_ICONS.len()],
+}
+
+impl ShmCursorPool {
+    fn new(shm: &WlShm, qh: &QueueHandle<ShellState>) -> Option<Self> {
+        let slot_bytes = (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE * 4) as usize;
+        let mut packed = Vec::with_capacity(slot_bytes * VISIBLE_CURSOR_ICONS.len());
+        let mut hotspots = [[0i32; 2]; VISIBLE_CURSOR_ICONS.len()];
+        for (idx, &icon) in VISIBLE_CURSOR_ICONS.iter().enumerate() {
+            let image = fallback_cursor_image(icon)?;
+            hotspots[idx] = image.hotspot;
+            for pixel in image.argb8888 {
+                packed.extend_from_slice(&pixel.to_ne_bytes());
+            }
+        }
+        let file = create_cursor_shm_file(&packed)?;
+        let pool = shm.create_pool(file.as_fd(), packed.len() as i32, qh, ());
+        Some(Self {
+            pool,
+            buffers: [const { None }; VISIBLE_CURSOR_ICONS.len()],
+            hotspots,
+        })
+    }
+
+    fn buffer_for(
+        &mut self,
+        icon: CursorIcon,
+        qh: &QueueHandle<ShellState>,
+    ) -> Option<(&WlBuffer, [i32; 2])> {
+        let idx = visible_cursor_index(icon)?;
+        let size = FALLBACK_CURSOR_SIZE as i32;
+        let stride = size * 4;
+        let offset = (idx * (size as usize) * (stride as usize)) as i32;
+        let buffer = self.buffers[idx].get_or_insert_with(|| {
+            self.pool
+                .create_buffer(offset, size, size, stride, wl_shm::Format::Argb8888, qh, ())
+        });
+        Some((buffer, self.hotspots[idx]))
+    }
+
+    fn destroy(mut self) {
+        for buffer in &mut self.buffers {
+            if let Some(buf) = buffer.take() {
+                buf.destroy();
+            }
+        }
+        self.pool.destroy();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppliedCursorBackend {
+    Hidden,
+    ShapeProtocol(CursorShape),
+    ShmSurface {
+        width: u32,
+        height: u32,
+        hotspot: [i32; 2],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AppliedCursorReceipt {
+    pub(crate) icon: CursorIcon,
+    pub(crate) serial: u32,
+    pub(crate) backend: AppliedCursorBackend,
+}
+
+pub(crate) trait CursorTarget {
+    fn hide(&mut self, serial: u32) -> bool;
+    fn set_shape(&mut self, serial: u32, shape: CursorShape) -> bool;
+    fn set_fallback_surface(
+        &mut self,
+        serial: u32,
+        icon: CursorIcon,
+    ) -> Option<AppliedCursorBackend>;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CursorApplyTracker {
+    enter_serial: Option<u32>,
+    applied: Option<AppliedCursorReceipt>,
+}
+
+impl CursorApplyTracker {
+    pub(crate) fn on_enter(&mut self, serial: u32) {
+        self.enter_serial = (serial != 0).then_some(serial);
+        self.applied = None;
+    }
+
+    pub(crate) fn on_leave(&mut self) {
+        self.enter_serial = None;
+        self.applied = None;
+    }
+
+    pub(crate) fn applied(&self) -> Option<AppliedCursorReceipt> {
+        self.applied
+    }
+
+    pub(crate) fn apply(
+        &mut self,
+        next: CursorIcon,
+        target: &mut impl CursorTarget,
+    ) -> Option<AppliedCursorReceipt> {
+        let serial = self.enter_serial?;
+        if self
+            .applied()
+            .is_some_and(|receipt| receipt.icon == next && receipt.serial == serial)
+        {
+            return None;
+        }
+        let backend = match cursor_shape_for_icon(next) {
+            None => target.hide(serial).then_some(AppliedCursorBackend::Hidden),
+            Some(shape) => {
+                if target.set_shape(serial, shape) {
+                    Some(AppliedCursorBackend::ShapeProtocol(shape))
+                } else {
+                    target.set_fallback_surface(serial, next)
+                }
+            }
+        }?;
+        let receipt = AppliedCursorReceipt {
+            icon: next,
+            serial,
+            backend,
+        };
+        self.applied = Some(receipt);
+        Some(receipt)
+    }
+}
+
+fn apply_shm_cursor_surface(
+    compositor: &WlCompositor,
+    shm: Option<&WlShm>,
+    shm_pool: &mut Option<ShmCursorPool>,
+    cursor_surface: &mut Option<WlSurface>,
+    qh: &QueueHandle<ShellState>,
+    icon: CursorIcon,
+    attach_to_device: impl FnOnce(&WlSurface, [i32; 2]),
+) -> Option<AppliedCursorBackend> {
+    if shm_pool.is_none() {
+        let shm = shm?;
+        *shm_pool = ShmCursorPool::new(shm, qh);
+    }
+    let pool = shm_pool.as_mut()?;
+    let (buffer, hotspot) = pool.buffer_for(icon, qh)?;
+    let surface =
+        cursor_surface.get_or_insert_with(|| compositor.create_surface(qh, CursorSurfaceTag));
+    let size = FALLBACK_CURSOR_SIZE as i32;
+    surface.attach(Some(buffer), 0, 0);
+    surface.damage(0, 0, size, size);
+    surface.commit();
+    attach_to_device(surface, hotspot);
+    Some(AppliedCursorBackend::ShmSurface {
+        width: FALLBACK_CURSOR_SIZE,
+        height: FALLBACK_CURSOR_SIZE,
+        hotspot,
+    })
+}
+
+struct WaylandPointerCursorTarget<'a> {
+    pointer: &'a WlPointer,
+    shape_device: Option<&'a WpCursorShapeDeviceV1>,
+    compositor: &'a WlCompositor,
+    shm: Option<&'a WlShm>,
+    shm_pool: &'a mut Option<ShmCursorPool>,
+    cursor_surface: &'a mut Option<WlSurface>,
+    qh: &'a QueueHandle<ShellState>,
+}
+
+impl CursorTarget for WaylandPointerCursorTarget<'_> {
+    fn hide(&mut self, serial: u32) -> bool {
+        self.pointer.set_cursor(serial, None, 0, 0);
+        true
+    }
+
+    fn set_shape(&mut self, serial: u32, shape: CursorShape) -> bool {
+        let Some(device) = self.shape_device else {
+            return false;
+        };
+        device.set_shape(serial, shape);
+        true
+    }
+
+    fn set_fallback_surface(
+        &mut self,
+        serial: u32,
+        icon: CursorIcon,
+    ) -> Option<AppliedCursorBackend> {
+        let pointer = self.pointer;
+        apply_shm_cursor_surface(
+            self.compositor,
+            self.shm,
+            self.shm_pool,
+            self.cursor_surface,
+            self.qh,
+            icon,
+            |surface, hotspot| {
+                pointer.set_cursor(serial, Some(surface), hotspot[0], hotspot[1]);
+            },
+        )
+    }
+}
+
+struct WaylandTabletCursorTarget<'a> {
+    tool: &'a ZwpTabletToolV2,
+    shape_device: Option<&'a WpCursorShapeDeviceV1>,
+    compositor: &'a WlCompositor,
+    shm: Option<&'a WlShm>,
+    shm_pool: &'a mut Option<ShmCursorPool>,
+    cursor_surface: &'a mut Option<WlSurface>,
+    qh: &'a QueueHandle<ShellState>,
+}
+
+impl CursorTarget for WaylandTabletCursorTarget<'_> {
+    fn hide(&mut self, serial: u32) -> bool {
+        self.tool.set_cursor(serial, None, 0, 0);
+        true
+    }
+
+    fn set_shape(&mut self, serial: u32, shape: CursorShape) -> bool {
+        let Some(device) = self.shape_device else {
+            return false;
+        };
+        device.set_shape(serial, shape);
+        true
+    }
+
+    fn set_fallback_surface(
+        &mut self,
+        serial: u32,
+        icon: CursorIcon,
+    ) -> Option<AppliedCursorBackend> {
+        let tool = self.tool;
+        apply_shm_cursor_surface(
+            self.compositor,
+            self.shm,
+            self.shm_pool,
+            self.cursor_surface,
+            self.qh,
+            icon,
+            |surface, hotspot| {
+                tool.set_cursor(serial, Some(surface), hotspot[0], hotspot[1]);
+            },
+        )
+    }
+}
+
 struct TabletToolCursor {
     proxy: ZwpTabletToolV2,
     shape_device: Option<WpCursorShapeDeviceV1>,
-    proximity_serial: Option<u32>,
+    cursor_surface: Option<WlSurface>,
+    tracker: CursorApplyTracker,
     surface: TabletSurface,
-    applied: Option<CursorIcon>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -746,6 +1371,9 @@ struct ShellState {
     router: InputRouter,
     content_sink: Option<Arc<dyn ContentEventSink>>,
     qh: QueueHandle<ShellState>,
+    wl_compositor: WlCompositor,
+    shm: Option<WlShm>,
+    shm_cursor_pool: Option<ShmCursorPool>,
     wm_base: XdgWmBase,
     surface: WlSurface,
     xdg_surface: XdgSurface,
@@ -774,14 +1402,15 @@ struct ShellState {
     tablet: TabletRegistry,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
+    cached_modifiers: KeyModifiers,
     ime_entered: bool,
     ime_enabled_sent: bool,
     ime_desired: ImeCursorState,
     pending_ime: PendingImeBuffer,
     serials: InputSerials,
-    pointer_enter_serial: Option<u32>,
     desired_cursor: CursorIcon,
-    applied_pointer_cursor: Option<CursorIcon>,
+    pointer_cursor: CursorApplyTracker,
+    pointer_cursor_surface: Option<WlSurface>,
     tablet_cursors: HashMap<ObjectId, TabletToolCursor>,
     logical_size: [u32; 2],
     floating_logical_size: [u32; 2],
@@ -808,20 +1437,24 @@ impl ShellState {
         resize_edge_for_layout(&self.shared.shell.layout.load(), pos)
     }
 
-    fn current_modifiers(&self) -> KeyModifiers {
-        let Some(kb) = self.xkb_state.as_ref() else {
-            return KeyModifiers::default();
+    fn refresh_modifiers(&mut self) {
+        self.cached_modifiers = match self.xkb_state.as_ref() {
+            Some(kb) => KeyModifiers {
+                ctrl: kb.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+                shift: kb.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
+                alt: kb.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
+                logo: kb.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+            },
+            None => KeyModifiers::default(),
         };
-        KeyModifiers {
-            ctrl: kb.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
-            shift: kb.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
-            alt: kb.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
-            logo: kb.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
-        }
+    }
+
+    fn current_modifiers(&self) -> KeyModifiers {
+        self.cached_modifiers
     }
 
     fn apply_pointer_cursor(&mut self, conn: &Connection) {
-        let Some(serial) = self.pointer_enter_serial else {
+        let Some(pointer) = self.pointer.as_ref() else {
             return;
         };
         let on_popup = self.router.pointer_surface().is_some();
@@ -831,29 +1464,17 @@ impl ShellState {
             self.resize_edge_at(self.router.pointer_logical())
         };
         let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
-        if self.applied_pointer_cursor == Some(next) {
-            return;
-        }
-        let applied = match cursor_shape_for_icon(next) {
-            None => {
-                if let Some(pointer) = &self.pointer {
-                    pointer.set_cursor(serial, None, 0, 0);
-                    true
-                } else {
-                    false
-                }
-            }
-            Some(shape) => {
-                if let Some(device) = &self.cursor_shape_device {
-                    device.set_shape(serial, shape);
-                    true
-                } else {
-                    false
-                }
-            }
+        let mut target = WaylandPointerCursorTarget {
+            pointer,
+            shape_device: self.cursor_shape_device.as_ref(),
+            compositor: &self.wl_compositor,
+            shm: self.shm.as_ref(),
+            shm_pool: &mut self.shm_cursor_pool,
+            cursor_surface: &mut self.pointer_cursor_surface,
+            qh: &self.qh,
         };
-        if applied {
-            self.applied_pointer_cursor = Some(next);
+        if let Some(receipt) = self.pointer_cursor.apply(next, &mut target) {
+            *self.shared.telemetry.current_cursor.lock().unwrap() = receipt.icon;
             let _ = conn.flush();
         }
     }
@@ -880,11 +1501,8 @@ impl ShellState {
 
     fn apply_tablet_cursors(&mut self, conn: &Connection) {
         let layout = self.shared.shell.layout.load();
-        let mut changed = false;
+        let mut last_applied = None;
         for (id, tc) in &mut self.tablet_cursors {
-            let Some(serial) = tc.proximity_serial else {
-                continue;
-            };
             if !tc.surface.is_active() {
                 continue;
             }
@@ -898,29 +1516,21 @@ impl ShellState {
                     .and_then(|tool| resize_edge_for_layout(&layout, tool.logical_position))
             };
             let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
-            if tc.applied == Some(next) {
-                continue;
-            }
-            let applied = match cursor_shape_for_icon(next) {
-                None => {
-                    tc.proxy.set_cursor(serial, None, 0, 0);
-                    true
-                }
-                Some(shape) => {
-                    if let Some(dev) = &tc.shape_device {
-                        dev.set_shape(serial, shape);
-                        true
-                    } else {
-                        false
-                    }
-                }
+            let mut target = WaylandTabletCursorTarget {
+                tool: &tc.proxy,
+                shape_device: tc.shape_device.as_ref(),
+                compositor: &self.wl_compositor,
+                shm: self.shm.as_ref(),
+                shm_pool: &mut self.shm_cursor_pool,
+                cursor_surface: &mut tc.cursor_surface,
+                qh: &self.qh,
             };
-            if applied {
-                tc.applied = Some(next);
-                changed = true;
+            if let Some(receipt) = tc.tracker.apply(next, &mut target) {
+                last_applied = Some(receipt.icon);
             }
         }
-        if changed {
+        if let Some(icon) = last_applied {
+            *self.shared.telemetry.current_cursor.lock().unwrap() = icon;
             let _ = conn.flush();
         }
     }
@@ -1370,10 +1980,14 @@ fn run_shell(
     let (globals, event_queue) = registry_queue_init::<ShellState>(&conn).map_err(|e| e.to_string())?;
     let qh = event_queue.handle();
 
-    let compositor: WlCompositor = globals
+    let wl_compositor: WlCompositor = globals
         .bind(&qh, 4..=6, ())
         .or_else(|_| globals.bind(&qh, 1..=3, ()))
         .map_err(|e| e.to_string())?;
+    let shm: Option<WlShm> = globals
+        .bind(&qh, 1..=2, ())
+        .or_else(|_| globals.bind(&qh, 1..=1, ()))
+        .ok();
     let wm_base: XdgWmBase = globals
         .bind(&qh, 1..=6, ())
         .map_err(|e| e.to_string())?;
@@ -1400,9 +2014,9 @@ fn run_shell(
     });
 
     let mut event_queue = event_queue;
-    let surface = compositor.create_surface(&qh, ());
-    let menu_surface = compositor.create_surface(&qh, PopupSlot::Menu);
-    let tooltip_surface = compositor.create_surface(&qh, PopupSlot::Tooltip);
+    let surface = wl_compositor.create_surface(&qh, ());
+    let menu_surface = wl_compositor.create_surface(&qh, PopupSlot::Menu);
+    let tooltip_surface = wl_compositor.create_surface(&qh, PopupSlot::Tooltip);
     let viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
     let menu_viewport = viewporter
         .as_ref()
@@ -1468,6 +2082,9 @@ fn run_shell(
         router,
         content_sink: None,
         qh: qh.clone(),
+        wl_compositor,
+        shm,
+        shm_cursor_pool: None,
         wm_base,
         surface: surface.clone(),
         xdg_surface,
@@ -1496,14 +2113,15 @@ fn run_shell(
         tablet: TabletRegistry::default(),
         xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb_state: None,
+        cached_modifiers: KeyModifiers::default(),
         ime_entered: false,
         ime_enabled_sent: false,
         ime_desired: ImeCursorState::default(),
         pending_ime: PendingImeBuffer::default(),
         serials: InputSerials::default(),
-        pointer_enter_serial: None,
         desired_cursor: CursorIcon::Default,
-        applied_pointer_cursor: None,
+        pointer_cursor: CursorApplyTracker::default(),
+        pointer_cursor_surface: None,
         tablet_cursors: HashMap::new(),
         logical_size: initial_size,
         floating_logical_size: [initial_size[0].max(280), initial_size[1].max(280)],
@@ -1575,6 +2193,15 @@ fn run_shell(
         if let Some(dev) = tc.shape_device {
             dev.destroy();
         }
+        if let Some(surf) = tc.cursor_surface {
+            surf.destroy();
+        }
+    }
+    if let Some(surf) = state.pointer_cursor_surface.take() {
+        surf.destroy();
+    }
+    if let Some(pool) = state.shm_cursor_pool.take() {
+        pool.destroy();
     }
     if let Some(dev) = state.cursor_shape_device.take() {
         dev.destroy();
@@ -1604,6 +2231,9 @@ fn run_shell(
 }
 
 delegate_noop!(ShellState: ignore WlCompositor);
+delegate_noop!(ShellState: ignore WlShm);
+delegate_noop!(ShellState: ignore WlShmPool);
+delegate_noop!(ShellState: ignore WlBuffer);
 delegate_noop!(ShellState: ignore WpViewporter);
 delegate_noop!(ShellState: ignore WpViewport);
 delegate_noop!(ShellState: ignore WpFractionalScaleManagerV1);
@@ -1615,6 +2245,18 @@ delegate_noop!(ShellState: ignore ZwpTextInputManagerV3);
 delegate_noop!(ShellState: ignore WpCursorShapeManagerV1);
 delegate_noop!(ShellState: ignore WpCursorShapeDeviceV1);
 delegate_noop!(ShellState: ignore XdgPositioner);
+
+impl Dispatch<WlSurface, CursorSurfaceTag> for ShellState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlSurface,
+        _event: wl_surface::Event,
+        _data: &CursorSurfaceTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
 
 impl Dispatch<WlSurface, PopupSlot> for ShellState {
     fn event(
@@ -2128,8 +2770,14 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 surface_x,
                 surface_y,
             } => {
-                state.pointer_enter_serial = Some(serial);
-                state.applied_pointer_cursor = None;
+                let is_known_surface = surface == state.surface
+                    || surface == state.menu_surface
+                    || surface == state.tooltip_surface;
+                if is_known_surface {
+                    state.pointer_cursor.on_enter(serial);
+                } else {
+                    state.pointer_cursor.on_leave();
+                }
                 let surface = state.classify_popup_surface(&surface);
                 state.route_input(
                     RouterInput::PointerEnter {
@@ -2169,8 +2817,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                state.pointer_enter_serial = None;
-                state.applied_pointer_cursor = None;
+                state.pointer_cursor.on_leave();
                 if !state.router.pointer_captured_by_ui() {
                     state.serials.clear_pointer_primary();
                 }
@@ -2388,6 +3035,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                     )
                 } {
                     state.xkb_state = Some(xkb::State::new(&keymap));
+                    state.refresh_modifiers();
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -2399,6 +3047,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
             } => {
                 if let Some(kb) = state.xkb_state.as_mut() {
                     kb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                    state.refresh_modifiers();
                 }
             }
             wl_keyboard::Event::Key {
@@ -2572,9 +3221,9 @@ impl Dispatch<ZwpTabletSeatV2, ()> for ShellState {
                     TabletToolCursor {
                         proxy: id,
                         shape_device,
-                        proximity_serial: None,
+                        cursor_surface: None,
+                        tracker: CursorApplyTracker::default(),
                         surface: TabletSurface::None,
-                        applied: None,
                     },
                 );
             }
@@ -2724,9 +3373,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     t.surface = target_surface;
                 }
                 if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
-                    tc.proximity_serial = Some(serial);
+                    if target_surface.is_active() {
+                        tc.tracker.on_enter(serial);
+                    } else {
+                        tc.tracker.on_leave();
+                    }
                     tc.surface = target_surface;
-                    tc.applied = None;
                 }
                 if target_surface.is_active() {
                     state.apply_tablet_cursors(conn);
@@ -2738,9 +3390,8 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     t.pending_leave = true;
                 }
                 if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
-                    tc.proximity_serial = None;
+                    tc.tracker.on_leave();
                     tc.surface = TabletSurface::None;
-                    tc.applied = None;
                 }
             }
             zwp_tablet_tool_v2::Event::Down { serial } => {
@@ -2904,10 +3555,13 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::Removed => {
-                if let Some(tc) = state.tablet_cursors.remove(&tid)
-                    && let Some(dev) = tc.shape_device
-                {
-                    dev.destroy();
+                if let Some(tc) = state.tablet_cursors.remove(&tid) {
+                    if let Some(dev) = tc.shape_device {
+                        dev.destroy();
+                    }
+                    if let Some(surf) = tc.cursor_surface {
+                        surf.destroy();
+                    }
                 }
                 if let Some(removed) = state.tablet.tools.remove(&tid) {
                     state.serials.clear_pen_down(removed.device_id);
@@ -2937,8 +3591,14 @@ mod tests {
         ] {
             <ShellState as Dispatch<ZwpTabletSeatV2, ()>>::event_created_child(opcode, &qh);
         }
-        <ShellState as Dispatch<ZwpTabletPadV2, ()>>::event_created_child(zwp_tablet_pad_v2::EVT_GROUP_OPCODE, &qh);
-        for opcode in [zwp_tablet_pad_group_v2::EVT_RING_OPCODE, zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE] {
+        <ShellState as Dispatch<ZwpTabletPadV2, ()>>::event_created_child(
+            zwp_tablet_pad_v2::EVT_GROUP_OPCODE,
+            &qh,
+        );
+        for opcode in [
+            zwp_tablet_pad_group_v2::EVT_RING_OPCODE,
+            zwp_tablet_pad_group_v2::EVT_STRIP_OPCODE,
+        ] {
             <ShellState as Dispatch<ZwpTabletPadGroupV2, ()>>::event_created_child(opcode, &qh);
         }
     }
@@ -3241,5 +3901,258 @@ mod tests {
         assert_eq!(cursor_icon_for_edge(ResizeEdge::TopRight), CursorIcon::NeResize);
         assert_eq!(cursor_icon_for_edge(ResizeEdge::BottomLeft), CursorIcon::SwResize);
         assert_eq!(cursor_icon_for_edge(ResizeEdge::BottomRight), CursorIcon::SeResize);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedCursorOp {
+        Hide {
+            serial: u32,
+        },
+        Shape {
+            serial: u32,
+            shape: CursorShape,
+        },
+        ShmSurface {
+            serial: u32,
+            icon: CursorIcon,
+            width: u32,
+            height: u32,
+            hotspot: [i32; 2],
+            opaque_pixels: usize,
+        },
+    }
+
+    struct RecordingCursorTarget {
+        has_shape_device: bool,
+        has_shm_fallback: bool,
+        ops: Vec<RecordedCursorOp>,
+    }
+
+    impl RecordingCursorTarget {
+        fn new(has_shape_device: bool, has_shm_fallback: bool) -> Self {
+            Self {
+                has_shape_device,
+                has_shm_fallback,
+                ops: Vec::new(),
+            }
+        }
+    }
+
+    impl CursorTarget for RecordingCursorTarget {
+        fn hide(&mut self, serial: u32) -> bool {
+            self.ops.push(RecordedCursorOp::Hide { serial });
+            true
+        }
+
+        fn set_shape(&mut self, serial: u32, shape: CursorShape) -> bool {
+            if !self.has_shape_device {
+                return false;
+            }
+            self.ops.push(RecordedCursorOp::Shape { serial, shape });
+            true
+        }
+
+        fn set_fallback_surface(
+            &mut self,
+            serial: u32,
+            icon: CursorIcon,
+        ) -> Option<AppliedCursorBackend> {
+            if !self.has_shm_fallback {
+                return None;
+            }
+            let image = fallback_cursor_image(icon)?;
+            let opaque_pixels = image
+                .argb8888
+                .iter()
+                .filter(|&&pixel| (pixel >> 24) == 0xFF)
+                .count();
+            self.ops.push(RecordedCursorOp::ShmSurface {
+                serial,
+                icon,
+                width: image.width,
+                height: image.height,
+                hotspot: image.hotspot,
+                opaque_pixels,
+            });
+            Some(AppliedCursorBackend::ShmSurface {
+                width: image.width,
+                height: image.height,
+                hotspot: image.hotspot,
+            })
+        }
+    }
+
+    #[test]
+    fn fallback_cursor_images_cover_every_visible_icon_with_valid_hotspots() {
+        assert_eq!(fallback_cursor_image(CursorIcon::Hidden), None);
+        let mut packed = Vec::new();
+        for icon in VISIBLE_CURSOR_ICONS {
+            let image = fallback_cursor_image(icon).expect("visible icon image");
+            assert_eq!(image.width, FALLBACK_CURSOR_SIZE);
+            assert_eq!(image.height, FALLBACK_CURSOR_SIZE);
+            assert_eq!(
+                image.argb8888.len(),
+                (FALLBACK_CURSOR_SIZE * FALLBACK_CURSOR_SIZE) as usize
+            );
+            assert!(
+                image.hotspot[0] >= 0 && image.hotspot[0] < FALLBACK_CURSOR_SIZE as i32,
+                "invalid x hotspot for {icon:?}"
+            );
+            assert!(
+                image.hotspot[1] >= 0 && image.hotspot[1] < FALLBACK_CURSOR_SIZE as i32,
+                "invalid y hotspot for {icon:?}"
+            );
+            assert!(image.argb8888.contains(&FALLBACK_CURSOR_DARK));
+            assert!(image.argb8888.contains(&FALLBACK_CURSOR_LIGHT));
+            for pixel in &image.argb8888 {
+                packed.extend_from_slice(&pixel.to_ne_bytes());
+            }
+        }
+        for (i, &a) in VISIBLE_CURSOR_ICONS.iter().enumerate() {
+            for &b in &VISIBLE_CURSOR_ICONS[i + 1..] {
+                assert_ne!(
+                    fallback_cursor_image(a).unwrap().argb8888,
+                    fallback_cursor_image(b).unwrap().argb8888,
+                    "expected distinct fallback pixels for {a:?} vs {b:?}"
+                );
+            }
+        }
+        let file = create_cursor_shm_file(&packed).expect("memfd shm file");
+        assert_eq!(file.metadata().unwrap().len() as usize, packed.len());
+    }
+
+    #[test]
+    fn cursor_fallback_restores_visible_shapes_and_tracks_receipts_without_shape_protocol() {
+        let shared = RuntimeCore::default();
+        let mut pointer_tracker = CursorApplyTracker::default();
+        let mut tablet_tracker = CursorApplyTracker::default();
+        let mut pointer_target = RecordingCursorTarget::new(false, true);
+        let mut tablet_target = RecordingCursorTarget::new(false, true);
+
+        assert_eq!(pointer_tracker.apply(CursorIcon::Pointer, &mut pointer_target), None);
+        assert_eq!(pointer_tracker.applied(), None);
+        assert!(pointer_target.ops.is_empty());
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+
+        pointer_tracker.on_enter(0);
+        assert_eq!(pointer_tracker.apply(CursorIcon::Pointer, &mut pointer_target), None);
+        assert_eq!(pointer_tracker.applied(), None);
+        assert!(pointer_target.ops.is_empty());
+
+        tablet_tracker.on_enter(0);
+        assert_eq!(tablet_tracker.apply(CursorIcon::Hidden, &mut tablet_target), None);
+        assert_eq!(tablet_tracker.applied(), None);
+        assert!(tablet_target.ops.is_empty());
+
+        let pointer_serial = 41;
+        let tablet_serial = 77;
+        pointer_tracker.on_enter(pointer_serial);
+        tablet_tracker.on_enter(tablet_serial);
+
+        let sequence = [
+            resolve_effective_cursor(false, None, CursorIcon::Hidden),
+            resolve_effective_cursor(false, None, CursorIcon::Pointer),
+            resolve_effective_cursor(false, None, CursorIcon::ColResize),
+            resolve_effective_cursor(false, None, CursorIcon::EwResize),
+            resolve_effective_cursor(false, Some(ResizeEdge::Right), CursorIcon::Hidden),
+            resolve_effective_cursor(false, None, CursorIcon::Hidden),
+        ];
+
+        for &expected_icon in &sequence {
+            for (tracker, target, serial) in [
+                (&mut pointer_tracker, &mut pointer_target, pointer_serial),
+                (&mut tablet_tracker, &mut tablet_target, tablet_serial),
+            ] {
+                let receipt = tracker
+                    .apply(expected_icon, target)
+                    .expect("expected cursor transition to apply");
+                *shared.telemetry.current_cursor.lock().unwrap() = receipt.icon;
+                assert_eq!(receipt.icon, expected_icon);
+                assert_eq!(receipt.serial, serial);
+                assert_eq!(tracker.applied(), Some(receipt));
+                assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), expected_icon);
+                if expected_icon == CursorIcon::Hidden {
+                    assert_eq!(receipt.backend, AppliedCursorBackend::Hidden);
+                    assert_eq!(target.ops.last(), Some(&RecordedCursorOp::Hide { serial }));
+                } else {
+                    let expected_image = fallback_cursor_image(expected_icon).unwrap();
+                    assert_eq!(
+                        receipt.backend,
+                        AppliedCursorBackend::ShmSurface {
+                            width: FALLBACK_CURSOR_SIZE,
+                            height: FALLBACK_CURSOR_SIZE,
+                            hotspot: expected_image.hotspot,
+                        }
+                    );
+                    match target.ops.last().unwrap() {
+                        RecordedCursorOp::ShmSurface {
+                            serial: op_serial,
+                            icon,
+                            width,
+                            height,
+                            hotspot,
+                            opaque_pixels,
+                        } => {
+                            assert_eq!(*op_serial, serial);
+                            assert_eq!(*icon, expected_icon);
+                            assert_eq!((*width, *height), (FALLBACK_CURSOR_SIZE, FALLBACK_CURSOR_SIZE));
+                            assert_eq!(*hotspot, expected_image.hotspot);
+                            assert!(*opaque_pixels > 0);
+                        }
+                        other => panic!("expected ShmSurface op, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        let op_count_before_repeat = pointer_target.ops.len();
+        assert_eq!(pointer_tracker.apply(CursorIcon::Hidden, &mut pointer_target), None);
+        assert_eq!(pointer_target.ops.len(), op_count_before_repeat);
+        assert_eq!(
+            pointer_tracker.applied(),
+            Some(AppliedCursorReceipt {
+                icon: CursorIcon::Hidden,
+                serial: pointer_serial,
+                backend: AppliedCursorBackend::Hidden,
+            })
+        );
+
+        pointer_tracker.on_leave();
+        assert_eq!(pointer_tracker.applied(), None);
+        assert_eq!(pointer_tracker.apply(CursorIcon::Pointer, &mut pointer_target), None);
+        assert_eq!(pointer_tracker.applied(), None);
+        assert_eq!(
+            tablet_tracker.applied(),
+            Some(AppliedCursorReceipt {
+                icon: CursorIcon::Hidden,
+                serial: tablet_serial,
+                backend: AppliedCursorBackend::Hidden,
+            })
+        );
+
+        let mut unavailable_target = RecordingCursorTarget::new(false, false);
+        let mut unavailable_tracker = CursorApplyTracker::default();
+        unavailable_tracker.on_enter(99);
+        assert_eq!(
+            unavailable_tracker.apply(CursorIcon::Pointer, &mut unavailable_target),
+            None
+        );
+        assert_eq!(unavailable_tracker.applied(), None);
+        assert!(unavailable_target.ops.is_empty());
+
+        let mut shape_target = RecordingCursorTarget::new(true, true);
+        let mut shape_tracker = CursorApplyTracker::default();
+        shape_tracker.on_enter(105);
+        let shape_receipt = shape_tracker
+            .apply(CursorIcon::ColResize, &mut shape_target)
+            .expect("shape protocol applies");
+        assert_eq!(
+            shape_receipt,
+            AppliedCursorReceipt {
+                icon: CursorIcon::ColResize,
+                serial: 105,
+                backend: AppliedCursorBackend::ShapeProtocol(CursorShape::ColResize),
+            }
+        );
     }
 }

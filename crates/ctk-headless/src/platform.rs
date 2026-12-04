@@ -808,6 +808,7 @@ impl ShellBridge {
             ShellCmd::SetCursor(icon) => {
                 self.window.cursor = icon;
                 *self.cursor.lock().unwrap() = icon;
+                *self.shared.telemetry.current_cursor.lock().unwrap() = icon;
             }
             ShellCmd::Maximize => {
                 let serial = self.window.maximize();

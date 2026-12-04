@@ -8,10 +8,10 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use ctk::{
-    KeyModifiers, MouseButton, PointerPhase, PointerSource, PressAuthority, PressGrant, TiledEdges,
-    WindowCapabilities,
+    ImeCursorState, KeyModifiers, MouseButton, PointerPhase, PointerSource, PressAuthority,
+    PressGrant, TiledEdges, WindowCapabilities,
 };
-use ctk_scene::CursorIcon;
+use ctk_scene::{CursorIcon, Rect};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady,
@@ -64,11 +64,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -86,7 +86,89 @@ use crate::protocol::{
     rotation_deg_to_rad, tilt_deg_to_rad,
 };
 
-type SpawnedShell = (ShellReady<Win32EmbeddedSurface>, mpsc::Sender<Arc<dyn ContentEventSink>>, JoinHandle<()>);
+type SpawnedShell = (
+    ShellReady<Win32EmbeddedSurface>,
+    mpsc::Sender<Arc<dyn ContentEventSink>>,
+    JoinHandle<()>,
+);
+
+const IACE_DEFAULT: u32 = 0x0010;
+const CFS_FORCE_POSITION: u32 = 0x0020;
+const CFS_EXCLUDE: u32 = 0x0080;
+
+#[repr(C)]
+struct CompositionForm {
+    dw_style: u32,
+    pt_current_pos: POINT,
+    rc_area: RECT,
+}
+
+#[repr(C)]
+struct CandidateForm {
+    dw_index: u32,
+    dw_style: u32,
+    pt_current_pos: POINT,
+    rc_area: RECT,
+}
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, flags: u32) -> i32;
+    fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+    fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
+    fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
+    fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
+}
+
+pub(crate) fn ime_cursor_rect_physical(
+    cursor_rect: Rect,
+    scale: f64,
+    client_logical_size: [u32; 2],
+) -> RECT {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    let max_w = (f64::from(client_logical_size[0].max(1)) * safe_scale)
+        .round()
+        .max(1.0) as i32;
+    let max_h = (f64::from(client_logical_size[1].max(1)) * safe_scale)
+        .round()
+        .max(1.0) as i32;
+    let x = if cursor_rect.x.is_finite() {
+        f64::from(cursor_rect.x)
+    } else {
+        0.0
+    };
+    let y = if cursor_rect.y.is_finite() {
+        f64::from(cursor_rect.y)
+    } else {
+        0.0
+    };
+    let w = if cursor_rect.width.is_finite() {
+        f64::from(cursor_rect.width).max(0.0)
+    } else {
+        0.0
+    };
+    let h = if cursor_rect.height.is_finite() {
+        f64::from(cursor_rect.height).max(0.0)
+    } else {
+        0.0
+    };
+    let left = (x * safe_scale).round().clamp(0.0, f64::from(max_w - 1)) as i32;
+    let top = (y * safe_scale).round().clamp(0.0, f64::from(max_h - 1)) as i32;
+    let phys_w = (w * safe_scale).round().max(1.0) as i32;
+    let phys_h = (h * safe_scale).round().max(1.0) as i32;
+    let right = left.saturating_add(phys_w).clamp(left + 1, max_w);
+    let bottom = top.saturating_add(phys_h).clamp(top + 1, max_h);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
 
 const WM_APP_SHELL_CMD: u32 = WM_APP + 1;
 const WM_APP_BIND_CONTENT: u32 = WM_APP + 3;
@@ -708,6 +790,10 @@ struct ShellState {
     configure_serial: u32,
     cursors: Win32CursorCache,
     desired_cursor: CursorIcon,
+    applied_cursor: Option<CursorIcon>,
+    cached_modifiers: KeyModifiers,
+    ime_desired: ImeCursorState,
+    ime_enabled_applied: Option<bool>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -767,9 +853,64 @@ impl ShellState {
             self.active_win32_grants.remove(&press_gen);
         }
     }
-    fn apply_cursor(&self) {
+    fn apply_cursor(&mut self) {
         unsafe {
             SetCursor(self.cursors.handle(self.desired_cursor));
+        }
+        if self.applied_cursor != Some(self.desired_cursor) {
+            self.applied_cursor = Some(self.desired_cursor);
+            *self.shared.telemetry.current_cursor.lock().unwrap() = self.desired_cursor;
+        }
+    }
+
+    fn refresh_modifiers(&mut self) -> KeyModifiers {
+        let mods = current_modifiers();
+        self.cached_modifiers = mods;
+        mods
+    }
+
+    fn apply_ime_state(&mut self) {
+        let enabled = self.ime_desired.enabled;
+        if self.ime_enabled_applied != Some(enabled) {
+            let flags = if enabled { IACE_DEFAULT } else { 0 };
+            unsafe {
+                ImmAssociateContextEx(self.hwnd.0, std::ptr::null_mut(), flags);
+            }
+            self.ime_enabled_applied = Some(enabled);
+        }
+        if !enabled {
+            return;
+        }
+        let himc = unsafe { ImmGetContext(self.hwnd.0) };
+        if himc.is_null() {
+            return;
+        }
+        let rect = ime_cursor_rect_physical(
+            self.ime_desired.cursor_rect,
+            self.scale,
+            self.logical_size,
+        );
+        let comp = CompositionForm {
+            dw_style: CFS_FORCE_POSITION,
+            pt_current_pos: POINT {
+                x: rect.left,
+                y: rect.top,
+            },
+            rc_area: rect,
+        };
+        let cand = CandidateForm {
+            dw_index: 0,
+            dw_style: CFS_EXCLUDE,
+            pt_current_pos: POINT {
+                x: rect.left,
+                y: rect.bottom,
+            },
+            rc_area: rect,
+        };
+        unsafe {
+            ImmSetCompositionWindow(himc, &comp);
+            ImmSetCandidateWindow(himc, &cand);
+            ImmReleaseContext(self.hwnd.0, himc);
         }
     }
 
@@ -1097,7 +1238,10 @@ impl ShellState {
                 ShellCmd::ClosePopup { slot, generation } => {
                     self.close_popup_if_generation(slot, Some(generation), false);
                 }
-                ShellCmd::SetImeState(_) => {}
+                ShellCmd::SetImeState(ime) => {
+                    self.ime_desired = ime;
+                    self.apply_ime_state();
+                }
                 ShellCmd::RequestClose => {
                     self.sync_content_sink();
                     if let Some(sink) = &self.content_sink {
@@ -1167,7 +1311,7 @@ impl ShellState {
         let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
         let scale = self.scale.max(0.5) as f32;
-        let modifiers = current_modifiers();
+        let modifiers = self.cached_modifiers;
         let device = self.pen_device_for(base.sourceDevice);
         let device_id = device.device_id;
         let mut actions = Vec::new();
@@ -1369,7 +1513,7 @@ impl ShellState {
         let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
-        let modifiers = current_modifiers();
+        let modifiers = self.cached_modifiers;
         self.pointer_in_client = true;
         if let Some((ps, local)) = self.popup_hit(pos_logical) {
             self.route_input(RouterInput::PopupPointerMotion {
@@ -1391,7 +1535,7 @@ impl ShellState {
         let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
-        let modifiers = current_modifiers();
+        let modifiers = self.refresh_modifiers();
         let mut press_grant = None;
         if pressed {
             if self.mouse_buttons_down == 0 {
@@ -1476,7 +1620,7 @@ impl ShellState {
         } else {
             [0.0, -delta]
         };
-        let modifiers = current_modifiers();
+        let modifiers = self.refresh_modifiers();
         self.route_input(RouterInput::Scroll {
             position_logical: Some(pos_logical),
             delta_logical,
@@ -1489,7 +1633,7 @@ impl ShellState {
         let vk = (wparam.0 & 0xFFFF) as u16;
         let scan_code = ((lparam.0 >> 16) & 0xFF) as u32;
         let extended = ((lparam.0 >> 24) & 1) != 0;
-        let modifiers = current_modifiers();
+        let modifiers = self.refresh_modifiers();
         let utf8 = translate_vk_utf8(u32::from(vk), scan_code);
         let key = make_key_press(vk, extended, modifiers, utf8);
         self.route_input(RouterInput::Key {
@@ -1683,6 +1827,9 @@ unsafe extern "system" fn wnd_proc(
                             (h / new_scale).round().max(1.0) as u32,
                         ];
                     }
+                    if state.ime_desired.enabled {
+                        state.apply_ime_state();
+                    }
                     state.publish_layout(qpc_now_ns());
                     state.a11y.update_scale(new_scale)
                 } else {
@@ -1734,6 +1881,7 @@ unsafe extern "system" fn wnd_proc(
             let active = (wparam.0 & 0xFFFF) != 0;
             let events = {
                 if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.refresh_modifiers();
                     state.sync_content_sink();
                     let mut layout = (*state.shared.shell.layout.load_full()).clone();
                     layout.activated = active;
@@ -1836,6 +1984,11 @@ unsafe extern "system" fn wnd_proc(
                 state.handle_key_down(wparam, lparam);
             }
             return LRESULT(0);
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.refresh_modifiers();
+            }
         }
         WM_CLOSE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
@@ -2029,6 +2182,10 @@ fn spawn_win32_shell_thread(
                     configure_serial: 0,
                     cursors,
                     desired_cursor: CursorIcon::Default,
+                    applied_cursor: None,
+                    cached_modifiers: KeyModifiers::default(),
+                    ime_desired: ImeCursorState::default(),
+                    ime_enabled_applied: None,
                     shared,
                     comp_tx,
                     ui_tx,
@@ -2115,4 +2272,40 @@ fn spawn_win32_shell_thread(
         .recv()
         .map_err(|_| "ctk-win32-shell exited before initialization".to_string())??;
     Ok((ready, content_bind_tx, thread))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_cursor_rect_scales_and_clamps_to_physical_client_bounds() {
+        let scaled = ime_cursor_rect_physical(Rect::new(100.0, 50.0, 2.0, 18.0), 1.5, [1200, 800]);
+        assert_eq!(
+            (scaled.left, scaled.top, scaled.right, scaled.bottom),
+            (150, 75, 153, 102)
+        );
+
+        let negative = ime_cursor_rect_physical(Rect::new(-20.0, -10.0, 0.0, 16.0), 2.0, [800, 600]);
+        assert_eq!(
+            (negative.left, negative.top, negative.right, negative.bottom),
+            (0, 0, 1, 32)
+        );
+
+        let overflow = ime_cursor_rect_physical(Rect::new(900.0, 700.0, 200.0, 50.0), 1.0, [800, 600]);
+        assert_eq!(
+            (overflow.left, overflow.top, overflow.right, overflow.bottom),
+            (799, 599, 800, 600)
+        );
+
+        let invalid = ime_cursor_rect_physical(
+            Rect::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0),
+            f64::NAN,
+            [800, 600],
+        );
+        assert_eq!(
+            (invalid.left, invalid.top, invalid.right, invalid.bottom),
+            (0, 0, 1, 1)
+        );
+    }
 }

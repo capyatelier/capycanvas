@@ -1097,7 +1097,6 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         }
 
         if let Some(next_cursor) = diff.cursor {
-            *self.shared.telemetry.current_cursor.lock().unwrap() = next_cursor;
             self.shell.send(ShellCmd::SetCursor(next_cursor));
         }
 
@@ -2050,7 +2049,7 @@ mod tests {
             *shell.cursors.lock().unwrap(),
             vec![CursorIcon::Default, CursorIcon::Grab]
         );
-        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Grab);
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
 
         ui_tx
             .send(UiMsg::App(ToyQuery::SetCursor(CursorIcon::Hidden), Delivery::Inline))
@@ -2060,7 +2059,7 @@ mod tests {
             *shell.cursors.lock().unwrap(),
             vec![CursorIcon::Default, CursorIcon::Grab, CursorIcon::Hidden]
         );
-        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Hidden);
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join().unwrap();
