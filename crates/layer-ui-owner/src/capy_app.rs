@@ -754,8 +754,6 @@ impl CapyCtkApp {
             window_command: out.window_command,
             dirty: AppDirty {
                 rebuild: out.needs_rebuild || out.glass_changed,
-                popup: out.popup_changed,
-                ime: out.ime_changed,
                 a11y: out.a11y_changed,
             },
             consumed: out.consumed,
@@ -835,19 +833,23 @@ impl CtkApp for CapyCtkApp {
                 pos,
                 viewport,
                 modifiers,
-                press_serial,
+                press_grant,
                 input_ns,
                 now_ns,
             } => {
-                let ev = PointerEvent {
-                    source,
-                    phase,
-                    pos,
-                    viewport,
-                    modifiers,
-                    press_serial,
-                    now_ns: input_ns,
-                };
+                let ev = match source {
+                    ctk::PointerSource::Mouse { button } => {
+                        PointerEvent::mouse(button, phase, pos, viewport, input_ns)
+                    }
+                    ctk::PointerSource::Touch { id } => {
+                        PointerEvent::touch(id, phase, pos, viewport, input_ns)
+                    }
+                    ctk::PointerSource::Pen { tool_id } => {
+                        PointerEvent::pen(tool_id, phase, pos, viewport, input_ns)
+                    }
+                }
+                .with_modifiers(modifiers)
+                .with_press_grant(press_grant);
                 let out = self.host.dispatch_pointer(ev);
                 self.convert_outcome(out, now_ns)
             }
@@ -859,8 +861,9 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.pointer_hover(pos, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Touch { id, phase, pos, viewport, input_ns, now_ns } => {
-                let ev = PointerEvent::touch(id, phase, pos, viewport, input_ns);
+            AppInput::Touch { id, phase, pos, viewport, press_grant, input_ns, now_ns } => {
+                let ev = PointerEvent::touch(id, phase, pos, viewport, input_ns)
+                    .with_press_grant(press_grant);
                 let out = self.host.dispatch_pointer(ev);
                 self.convert_outcome(out, now_ns)
             }
@@ -882,12 +885,13 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.ime_event(&ime, input_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupMotion { slot, pos } => AppDirty {
-                popup: slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos),
-                ..Default::default()
+            AppInput::PopupMotion { slot, pos, .. } => {
+                if slot == PopupSlot::Menu {
+                    let _ = self.host.popup_pointer_motion(pos);
+                }
+                InputOutcome::default()
             }
-            .into(),
-            AppInput::PopupClick { slot, pos, now_ns } => {
+            AppInput::PopupClick { slot, pos, now_ns, .. } => {
                 if slot == PopupSlot::Menu {
                     let out = self.host.popup_pointer_click(pos);
                     self.convert_outcome(out, now_ns)
@@ -895,16 +899,16 @@ impl CtkApp for CapyCtkApp {
                     InputOutcome::default()
                 }
             }
-            AppInput::PopupDismissed { slot } => {
+            AppInput::PopupDismissed { slot, .. } => {
                 let changed = match slot {
                     PopupSlot::Menu => self.host.close_menu_popup(),
                     PopupSlot::Tooltip => self.host.close_tooltip_popup(),
                 };
-                AppDirty { popup: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { a11y: changed, ..Default::default() }.into()
             }
             AppInput::WindowFocus(focused) => {
                 let changed = !focused && self.host.dismiss_all_popups();
-                AppDirty { popup: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { a11y: changed, ..Default::default() }.into()
             }
             AppInput::AccessibilityAction { request, now_ns } => {
                 let out = self.host.apply_accessibility_action(request, now_ns);
@@ -919,7 +923,7 @@ impl CtkApp for CapyCtkApp {
                 let was_renaming = self.host.is_renaming_layer();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
                 let ime = self.host.is_renaming_layer() != was_renaming;
-                AppDirty { rebuild, popup: false, ime, a11y: rebuild || ime }.into()
+                AppDirty { rebuild, a11y: rebuild || ime }.into()
             }
             AppEvent::WindowChrome(chrome) => {
                 let changed = self.host.set_window_chrome(chrome);
@@ -957,8 +961,6 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.tick_timers(now_ns);
                 AppDirty {
                     rebuild: out.needs_rebuild,
-                    popup: out.popup_changed,
-                    ime: out.ime_changed,
                     a11y: out.a11y_changed,
                 }
                 .into()
@@ -1074,10 +1076,7 @@ impl CtkApp for CapyCtkApp {
             logical_size: popup.logical_size,
             grab: popup.grab,
             opened_input_ns: popup.opened_input_ns,
-            hovered_item: match slot {
-                PopupSlot::Menu => self.host.hovered_popup_item(),
-                PopupSlot::Tooltip => None,
-            },
+            content_rev: self.host.popup_content_rev(dark_theme_override_from_env()),
         })
     }
 

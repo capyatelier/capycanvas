@@ -1,9 +1,10 @@
+use std::cell::Cell;
 use ctk_scene::TransformId;
 
 use crate::motion::ScrollFlingAnim;
 use crate::pointer::allows_drag_scroll;
 use crate::text_edit::KeyModifiers;
-use crate::update::Update;
+use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
 
 pub const DEFAULT_DRAG_SLOP: f32 = 6.0;
@@ -60,15 +61,27 @@ pub enum PointerPhase {
     Leave,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerEvent {
     pub source: PointerSource,
     pub phase: PointerPhase,
     pub pos: [f32; 2],
     pub viewport: [f32; 2],
     pub modifiers: KeyModifiers,
-    pub press_serial: Option<u32>,
+    press_grant: Cell<Option<PressGrant>>,
     pub now_ns: u64,
+}
+
+impl std::fmt::Debug for PointerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PointerEvent")
+            .field("source", &self.source)
+            .field("phase", &self.phase)
+            .field("pos", &self.pos)
+            .field("viewport", &self.viewport)
+            .field("modifiers", &self.modifiers)
+            .field("now_ns", &self.now_ns)
+            .finish()
+    }
 }
 
 impl PointerEvent {
@@ -85,7 +98,7 @@ impl PointerEvent {
             pos,
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
-            press_serial: None,
+            press_grant: Cell::new(None),
             now_ns,
         }
     }
@@ -103,7 +116,7 @@ impl PointerEvent {
             pos,
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
-            press_serial: None,
+            press_grant: Cell::new(None),
             now_ns,
         }
     }
@@ -121,7 +134,7 @@ impl PointerEvent {
             pos,
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
-            press_serial: None,
+            press_grant: Cell::new(None),
             now_ns,
         }
     }
@@ -139,9 +152,25 @@ impl PointerEvent {
         self
     }
 
-    pub const fn with_serial(mut self, press_serial: Option<u32>) -> Self {
-        self.press_serial = press_serial;
+    pub fn with_press_grant(self, grant: Option<PressGrant>) -> Self {
+        self.press_grant.set(grant);
         self
+    }
+
+    pub fn take_press_grant(&self) -> Option<PressGrant> {
+        self.press_grant.take()
+    }
+
+    pub fn with_phase(&self, phase: PointerPhase) -> Self {
+        Self {
+            source: self.source,
+            phase,
+            pos: self.pos,
+            viewport: self.viewport,
+            modifiers: self.modifiers,
+            press_grant: Cell::new(None),
+            now_ns: self.now_ns,
+        }
     }
 }
 
@@ -487,7 +516,10 @@ impl<K> InputDispatcher<K> {
                 }
                 let mut combined = Update::ignored();
                 if let Some(stale) = self.active_capture.take() {
-                    let cancel_ev = PointerEvent { phase: PointerPhase::Cancel, ..event };
+                    let cancel_ev = PointerEvent {
+                        source: stale.source,
+                        ..event.with_phase(PointerPhase::Cancel)
+                    };
                     combined.merge(route_fn(stale.owner, &cancel_ev));
                 }
                 let Some(owner) = hit_fn(event.pos) else {

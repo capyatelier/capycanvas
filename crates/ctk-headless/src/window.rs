@@ -150,7 +150,6 @@ impl HeadlessWindowState {
         self.next_serial()
     }
 
-    #[cfg(test)]
     pub(crate) fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
         match slot {
             PopupSlot::Menu => self.active_menu,

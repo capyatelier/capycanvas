@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
-use ctk::{KeyModifiers, MouseButton, PointerPhase, TiledEdges, WindowCapabilities};
+use ctk::{
+    KeyModifiers, MouseButton, PointerPhase, PointerSource, PressAuthority, PressGrant, TiledEdges,
+    WindowCapabilities,
+};
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
@@ -18,8 +21,8 @@ use ctk_runtime::router::{
     PenToolKind, RoutedContentEvent, RouterAction, RouterInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, PopupFrameSample, PopupOpenSpec, PopupSlot, RuntimeCore, ShellCmd,
-    ShellLayout, ShellUiMsg, ShellUiSender,
+    CompMsg, CompSender, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use windows::Win32::Foundation::{
     HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -721,9 +724,49 @@ struct ShellState {
     pen_sequence: u64,
     pen_down_ids: HashMap<u32, bool>,
     pen_barrel_ids: HashMap<u32, bool>,
+    next_press_gen: u64,
+    active_win32_grants: HashMap<u64, (u64, bool)>,
+    mouse_primary_grant_gen: Option<u64>,
+    pointer_grant_gens: HashMap<u32, u64>,
 }
 
 impl ShellState {
+    fn issue_win32_grant(&mut self, contact_id: u64) -> (u64, PressGrant) {
+        self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
+        let press_gen = self.next_press_gen;
+        self.active_win32_grants.insert(press_gen, (contact_id, false));
+        (
+            press_gen,
+            PressGrant::from_native_boundary(PressAuthority::Win32 {
+                contact_id,
+                press_gen,
+            }),
+        )
+    }
+
+    fn consume_win32_grant(&mut self, grant: PressGrant) -> bool {
+        let PressAuthority::Win32 {
+            contact_id,
+            press_gen,
+        } = grant.into_authority()
+        else {
+            return false;
+        };
+        let Some((stored_contact, consumed)) = self.active_win32_grants.get_mut(&press_gen) else {
+            return false;
+        };
+        if *consumed || *stored_contact != contact_id {
+            return false;
+        }
+        *consumed = true;
+        true
+    }
+
+    fn clear_pointer_grant(&mut self, pointer_id: u32) {
+        if let Some(press_gen) = self.pointer_grant_gens.remove(&pointer_id) {
+            self.active_win32_grants.remove(&press_gen);
+        }
+    }
     fn apply_cursor(&self) {
         unsafe {
             SetCursor(self.cursors.handle(self.desired_cursor));
@@ -796,8 +839,8 @@ impl ShellState {
                     });
                 }
             }
-            RouterAction::DismissPopup(slot) => {
-                self.close_popup(slot, false);
+            RouterAction::DismissPopup { slot, generation } => {
+                self.close_popup_if_generation(slot, Some(generation), false);
             }
         }
     }
@@ -822,7 +865,7 @@ impl ShellState {
         [local.x as f32, local.y as f32]
     }
 
-    fn popup_hit(&self, pos_logical: [f32; 2]) -> Option<(PopupSlot, [f32; 2])> {
+    fn popup_hit(&self, pos_logical: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
         if let Some(menu) = &self.menu_popup {
             let r = menu.rect_logical;
             if pos_logical[0] >= r[0]
@@ -830,7 +873,13 @@ impl ShellState {
                 && pos_logical[1] >= r[1]
                 && pos_logical[1] <= r[1] + r[3]
             {
-                return Some((PopupSlot::Menu, [pos_logical[0] - r[0], pos_logical[1] - r[1]]));
+                return Some((
+                    PopupSurface {
+                        slot: PopupSlot::Menu,
+                        generation: menu.generation,
+                    },
+                    [pos_logical[0] - r[0], pos_logical[1] - r[1]],
+                ));
             }
         }
         None
@@ -905,7 +954,8 @@ impl ShellState {
             PopupSlot::Menu => self.menu_popup = Some(active),
             PopupSlot::Tooltip => self.tooltip_popup = Some(active),
         }
-        self.router.set_popup_open(spec.slot, true);
+        self.router
+            .set_popup_generation(spec.slot, Some(spec.generation));
         let _ = self.comp_tx.send(CompMsg::PopupConfigure {
             slot: spec.slot,
             generation: spec.generation,
@@ -917,12 +967,26 @@ impl ShellState {
         });
     }
 
-    fn close_popup(&mut self, slot: PopupSlot, notify_ui: bool) {
+    fn close_popup_if_generation(
+        &mut self,
+        slot: PopupSlot,
+        expected_generation: Option<u64>,
+        notify_ui: bool,
+    ) {
+        if let Some(expected) = expected_generation {
+            let active_gen = match slot {
+                PopupSlot::Menu => self.menu_popup.as_ref().map(|p| p.generation),
+                PopupSlot::Tooltip => self.tooltip_popup.as_ref().map(|p| p.generation),
+            };
+            if active_gen != Some(expected) {
+                return;
+            }
+        }
         let prev = match slot {
             PopupSlot::Menu => self.menu_popup.take(),
             PopupSlot::Tooltip => self.tooltip_popup.take(),
         };
-        self.router.set_popup_open(slot, false);
+        self.router.set_popup_generation(slot, None);
         {
             let mut tree = self.dcomp.lock().unwrap();
             let _ = tree.set_popup_placement(slot, [0.0, 0.0], [0.0, 0.0], false);
@@ -946,7 +1010,10 @@ impl ShellState {
                 generation: active.generation,
             });
             if notify_ui {
-                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot });
+                self.ui_tx.send(ShellUiMsg::PopupDismissed {
+                    slot,
+                    generation: active.generation,
+                });
             }
         }
     }
@@ -973,16 +1040,18 @@ impl ShellState {
                         ShowWindow(self.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE })
                     };
                 }
-                ShellCmd::StartMove => {
-                    let _ = unsafe { ReleaseCapture() };
-                    let _ = unsafe {
-                        SendMessageW(
-                            self.hwnd,
-                            WM_NCLBUTTONDOWN,
-                            Some(WPARAM(HTCAPTION as usize)),
-                            Some(LPARAM(0)),
-                        )
-                    };
+                ShellCmd::StartMove(grant) => {
+                    if self.consume_win32_grant(grant) {
+                        let _ = unsafe { ReleaseCapture() };
+                        let _ = unsafe {
+                            SendMessageW(
+                                self.hwnd,
+                                WM_NCLBUTTONDOWN,
+                                Some(WPARAM(HTCAPTION as usize)),
+                                Some(LPARAM(0)),
+                            )
+                        };
+                    }
                 }
                 ShellCmd::ShowWindowMenu(_) => {
                     let _ = unsafe {
@@ -1025,8 +1094,8 @@ impl ShellState {
                 ShellCmd::OpenPopup(spec) => {
                     self.open_popup(spec);
                 }
-                ShellCmd::ClosePopup(slot) => {
-                    self.close_popup(slot, false);
+                ShellCmd::ClosePopup { slot, generation } => {
+                    self.close_popup_if_generation(slot, Some(generation), false);
                 }
                 ShellCmd::SetImeState(_) => {}
                 ShellCmd::RequestClose => {
@@ -1146,12 +1215,28 @@ impl ShellState {
                 PenContactPhase::Hover
             };
 
+            let (popup_surface, routed_pos) = match self.popup_hit(pos_logical) {
+                Some((ps, local)) => (Some(ps), local),
+                None => (None, pos_logical),
+            };
+            let press_grant = if phase == PenContactPhase::Down && popup_surface.is_none() {
+                self.clear_pointer_grant(pointer_id);
+                let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
+                self.pointer_grant_gens.insert(pointer_id, press_gen);
+                Some(grant)
+            } else {
+                if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                    self.clear_pointer_grant(pointer_id);
+                }
+                None
+            };
             let deliver_to_content = self.router.route_pen(
                 device_id,
+                popup_surface,
                 phase,
-                pos_logical,
+                routed_pos,
                 modifiers,
-                None,
+                press_grant,
                 ts,
                 |act| actions.push(act),
             );
@@ -1239,13 +1324,24 @@ impl ShellState {
             phase
         };
         let (surface, routed_pos) = if phase == PointerPhase::Down {
-            if let Some((slot, local)) = self.popup_hit(pos_logical) {
-                (Some(slot), Some(local))
+            if let Some((ps, local)) = self.popup_hit(pos_logical) {
+                (Some(ps), Some(local))
             } else {
                 (None, Some(pos_logical))
             }
         } else {
             (None, Some(pos_logical))
+        };
+        let press_grant = if phase == PointerPhase::Down && surface.is_none() {
+            self.clear_pointer_grant(pointer_id);
+            let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
+            self.pointer_grant_gens.insert(pointer_id, press_gen);
+            Some(grant)
+        } else {
+            if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+                self.clear_pointer_grant(pointer_id);
+            }
+            None
         };
         self.route_input(RouterInput::Touch {
             slot: pointer_id as i32,
@@ -1253,6 +1349,7 @@ impl ShellState {
             phase,
             position_logical: routed_pos,
             scale,
+            press_grant,
             time: InputTimestamp::same(ts),
         });
     }
@@ -1274,9 +1371,10 @@ impl ShellState {
         let scale = self.scale.max(0.5) as f32;
         let modifiers = current_modifiers();
         self.pointer_in_client = true;
-        if let Some((slot, local)) = self.popup_hit(pos_logical) {
+        if let Some((ps, local)) = self.popup_hit(pos_logical) {
             self.route_input(RouterInput::PopupPointerMotion {
-                slot,
+                slot: ps.slot,
+                generation: ps.generation,
                 position_logical: local,
             });
             return;
@@ -1294,23 +1392,39 @@ impl ShellState {
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = current_modifiers();
+        let mut press_grant = None;
         if pressed {
             if self.mouse_buttons_down == 0 {
                 unsafe { SetCapture(self.hwnd) };
             }
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_add(1);
-            if let Some((slot, local)) = self.popup_hit(pos_logical) {
+            if let Some((ps, local)) = self.popup_hit(pos_logical) {
                 self.route_input(RouterInput::PopupPointerClick {
-                    slot,
+                    slot: ps.slot,
+                    generation: ps.generation,
+                    source: PointerSource::Mouse { button },
                     position_logical: local,
                     time_ns: now,
                 });
                 return;
             }
+            if button == MouseButton::Primary {
+                if let Some(prev) = self.mouse_primary_grant_gen.take() {
+                    self.active_win32_grants.remove(&prev);
+                }
+                let (press_gen, grant) = self.issue_win32_grant(1);
+                self.mouse_primary_grant_gen = Some(press_gen);
+                press_grant = Some(grant);
+            }
         } else {
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_sub(1);
             if self.mouse_buttons_down == 0 {
                 let _ = unsafe { ReleaseCapture() };
+            }
+            if button == MouseButton::Primary
+                && let Some(prev) = self.mouse_primary_grant_gen.take()
+            {
+                self.active_win32_grants.remove(&prev);
             }
         }
         self.route_input(RouterInput::PointerMove {
@@ -1324,7 +1438,7 @@ impl ShellState {
             pressed,
             scale,
             modifiers,
-            press_serial: None,
+            press_grant,
             time: InputTimestamp::same(now),
         });
     }
@@ -1915,6 +2029,10 @@ fn spawn_win32_shell_thread(
                     pen_sequence: 0,
                     pen_down_ids: HashMap::new(),
                     pen_barrel_ids: HashMap::new(),
+                    next_press_gen: 0,
+                    active_win32_grants: HashMap::new(),
+                    mouse_primary_grant_gen: None,
+                    pointer_grant_gens: HashMap::new(),
                 }));
 
                 unsafe {

@@ -10,8 +10,8 @@ use crate::dispatch::{CaptureAction, Effect, InputDispatcher};
 use crate::hit::{HitEntry, HitShape};
 use crate::retained::SubtreeCache;
 use crate::{
-    CompositorMotionState, KeyModifiers, MouseButton, OwnedHits, PointerEvent, PointerPhase,
-    PointerSource, RetainedSubtree, RoutedHit, ScrollAreaKey, ScrollController,
+    CompositorMotionState, MouseButton, OwnedHits, PointerEvent, PointerPhase, RetainedSubtree,
+    RoutedHit, ScrollAreaKey, ScrollController,
     ScrollHitOffset, ScrollView, SliderController, SliderGroup, SliderHit, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, TOOLTIP_DELAY_NS, Tokens, Update, rect_bits,
     slider_thumb_offset,
@@ -28,15 +28,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let mut disp: InputDispatcher<Owner> = InputDispatcher::new();
     let mut cancelled = Vec::new();
 
-    let down_a = PointerEvent {
-        source: PointerSource::Touch { id: 1 },
-        phase: PointerPhase::Down,
-        pos: [20.0, 20.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 1_000_000,
-    };
+    let down_a = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [800.0, 600.0], 1_000_000);
     let r1 = disp.dispatch_pointer::<&str, _, _>(
         down_a,
         |_| Some(Owner::PanelA),
@@ -50,15 +42,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert!(disp.has_capture());
     assert_eq!(disp.captured_owner(), Some(Owner::PanelA));
 
-    let second_touch = PointerEvent {
-        source: PointerSource::Touch { id: 2 },
-        phase: PointerPhase::Down,
-        pos: [200.0, 20.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 2_000_000,
-    };
+    let second_touch =
+        PointerEvent::touch(2, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 2_000_000);
     let r_ignored = disp.dispatch_pointer::<&str, _, _>(
         second_touch,
         |_| Some(Owner::PanelB),
@@ -67,15 +52,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert!(!r_ignored.consumed);
     assert_eq!(disp.captured_owner(), Some(Owner::PanelA));
 
-    let cancel_a = PointerEvent {
-        source: PointerSource::Touch { id: 1 },
-        phase: PointerPhase::Cancel,
-        pos: [30.0, 20.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 3_000_000,
-    };
+    let cancel_a =
+        PointerEvent::touch(1, PointerPhase::Cancel, [30.0, 20.0], [800.0, 600.0], 3_000_000);
     let _ = disp.dispatch_pointer::<&str, _, _>(
         cancel_a,
         |_| None,
@@ -87,15 +65,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert!(!disp.has_capture());
     assert_eq!(cancelled, vec![(Owner::PanelA, PointerPhase::Cancel)]);
 
-    let down_b = PointerEvent {
-        source: PointerSource::Touch { id: 3 },
-        phase: PointerPhase::Down,
-        pos: [200.0, 20.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 4_000_000,
-    };
+    let down_b = PointerEvent::touch(3, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 4_000_000);
     let r_b = disp.dispatch_pointer::<&str, _, _>(
         down_b,
         |_| Some(Owner::PanelB),
@@ -107,17 +77,13 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert!(r_b.consumed);
     assert_eq!(disp.captured_owner(), Some(Owner::PanelB));
 
-    let leave = PointerEvent {
-        source: PointerSource::Mouse {
-            button: MouseButton::Primary,
-        },
-        phase: PointerPhase::Leave,
-        pos: [0.0, 0.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 5_000_000,
-    };
+    let leave = PointerEvent::mouse(
+        MouseButton::Primary,
+        PointerPhase::Leave,
+        [0.0, 0.0],
+        [800.0, 600.0],
+        5_000_000,
+    );
     let _ = disp.dispatch_pointer::<&str, _, _>(
         leave,
         |_| None,
@@ -129,17 +95,13 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert!(!disp.has_capture());
     assert_eq!(cancelled.last(), Some(&(Owner::PanelB, PointerPhase::Leave)));
 
-    let down_mouse = PointerEvent {
-        source: PointerSource::Mouse {
-            button: MouseButton::Primary,
-        },
-        phase: PointerPhase::Down,
-        pos: [20.0, 20.0],
-        viewport: [800.0, 600.0],
-        modifiers: KeyModifiers::default(),
-        press_serial: None,
-        now_ns: 6_000_000,
-    };
+    let down_mouse = PointerEvent::mouse(
+        MouseButton::Primary,
+        PointerPhase::Down,
+        [20.0, 20.0],
+        [800.0, 600.0],
+        6_000_000,
+    );
     let _ = disp.dispatch_pointer::<&str, _, _>(
         down_mouse,
         |_| Some(Owner::PanelA),
@@ -343,7 +305,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
             if transform_id == tx
     ));
 
-    let cancel_ev = PointerEvent { phase: PointerPhase::Cancel, ..down_ev };
+    let cancel_ev = down_ev.with_phase(PointerPhase::Cancel);
     let cancel = group
         .handle_pointer(
             &cancel_ev,
@@ -373,10 +335,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert_eq!(mouse_tap.intents, vec![42]);
     assert!(!scroll.has_active_drag());
 
-    let pen_down = PointerEvent {
-        source: PointerSource::Pen { tool_id: 7 },
-        ..down_ev
-    };
+    let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
     let tap_down = scroll.handle_pointer(&pen_down, Some((scroll_id, scroll_tx, 200.0)), Some(42));
     assert_eq!(tap_down.capture, CaptureAction::Request);
     assert!(matches!(
@@ -384,7 +343,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         Some(crate::DirectGestureBinding::Scroll { key, transform_id, slop_cleared: false, .. })
             if key == ScrollAreaKey(9) && transform_id == scroll_tx
     ));
-    let tap_up = scroll.handle_pointer(&PointerEvent { phase: PointerPhase::Up, ..pen_down }, None, None);
+    let tap_up = scroll.handle_pointer(&pen_down.with_phase(PointerPhase::Up), None, None);
     assert_eq!(tap_up.capture, CaptureAction::Release);
     assert_eq!(tap_up.intents, vec![42]);
 }

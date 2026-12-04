@@ -115,6 +115,26 @@ pub struct PopupSurfaceSpec {
     pub anchor_rect: Rect,
     pub logical_size: [u32; 2],
     pub grab: bool,
+    pub opened_input_ns: u64,
+    pub content_rev: u64,
+    pub scale_bits: u32,
+}
+
+impl PopupSurfaceSpec {
+    pub fn surface_changed(&self, prev: &Self) -> bool {
+        self.id != prev.id
+            || self.anchor_rect != prev.anchor_rect
+            || self.logical_size != prev.logical_size
+            || self.grab != prev.grab
+            || self.scale_bits != prev.scale_bits
+    }
+
+    pub fn content_changed(&self, prev: &Self) -> bool {
+        self.id != prev.id
+            || self.content_rev != prev.content_rev
+            || self.logical_size != prev.logical_size
+            || self.scale_bits != prev.scale_bits
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,6 +173,10 @@ pub struct PlatformReconciler {
 impl PlatformReconciler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn applied(&self) -> Option<&DesiredPlatformState> {
+        self.applied.as_ref()
     }
 
     pub fn reconcile(&mut self, desired: &DesiredPlatformState) -> PlatformDiff {

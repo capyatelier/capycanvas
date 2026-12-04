@@ -1,12 +1,12 @@
 use crate::a11y::AccessibilityBridge;
 use crate::clock::{EventFdLoopWaker, LinuxClock, monotonic_ns, thread_cpu_ms, wayland_event_bucket_ns};
-use crate::tablet::TabletRegistry;
+use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use ctk::{
-    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, TiledEdges,
-    WindowCapabilities,
+    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PressAuthority,
+    PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
@@ -18,8 +18,8 @@ use ctk_runtime::router::{
     RouterInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, RuntimeCore,
-    ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface,
+    RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
@@ -283,7 +283,7 @@ struct TabletToolCursor {
     proxy: ZwpTabletToolV2,
     shape_device: Option<WpCursorShapeDeviceV1>,
     proximity_serial: Option<u32>,
-    on_toplevel: bool,
+    surface: TabletSurface,
     applied: Option<CursorIcon>,
 }
 
@@ -314,30 +314,81 @@ pub(crate) enum ActiveMoveDevice {
     Pen(u64),
 }
 
+impl ActiveMoveDevice {
+    const fn contact_id(self) -> u64 {
+        match self {
+            Self::Pointer => 1,
+            Self::Touch(slot) => (1u64 << 62) | (slot as u32 as u64),
+            Self::Pen(device_id) => (1u64 << 63) | (device_id & ((1u64 << 62) - 1)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuSerialSource {
     Pointer,
     Pen,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LivePressEntry {
+    seat_id: u32,
+    device: ActiveMoveDevice,
+    serial: u32,
+    consumed: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InputSerials {
-    pointer_primary: Option<u32>,
+    next_press_gen: u64,
+    active_grants: HashMap<u64, LivePressEntry>,
+    pointer_primary_gen: Option<u64>,
     pointer_secondary: Option<u32>,
-    touch_down: HashMap<i32, u32>,
-    pen_down: HashMap<u64, u32>,
+    touch_down_gens: HashMap<i32, u64>,
+    pen_down_gens: HashMap<u64, u64>,
     pen_secondary: Option<u32>,
     keyboard: Option<u32>,
-    last_move_source: Option<ActiveMoveDevice>,
     last_menu_source: Option<MenuSerialSource>,
     last_popup_grab: Option<(u32, PopupGrabSource)>,
 }
 
 impl InputSerials {
-    pub(crate) fn record_pointer_primary(&mut self, serial: u32) {
-        self.pointer_primary = Some(serial);
-        self.last_move_source = Some(ActiveMoveDevice::Pointer);
+    fn issue_grant(
+        &mut self,
+        seat_id: u32,
+        device: ActiveMoveDevice,
+        serial: u32,
+    ) -> (u64, PressGrant) {
+        self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
+        let press_gen = self.next_press_gen;
+        self.active_grants.insert(
+            press_gen,
+            LivePressEntry {
+                seat_id,
+                device,
+                serial,
+                consumed: false,
+            },
+        );
+        (
+            press_gen,
+            PressGrant::from_native_boundary(PressAuthority::Wayland {
+                seat_id,
+                contact_id: device.contact_id(),
+                press_gen,
+                serial,
+            }),
+        )
+    }
+
+    pub(crate) fn record_pointer_primary(&mut self, seat_id: u32, serial: u32) -> PressGrant {
+        if let Some(prev) = self.pointer_primary_gen.take() {
+            self.active_grants.remove(&prev);
+        }
+        let (press_gen, grant) = self.issue_grant(seat_id, ActiveMoveDevice::Pointer, serial);
+        self.pointer_primary_gen = Some(press_gen);
         self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
+        grant
     }
 
     pub(crate) fn record_pointer_popup_grab(&mut self, serial: u32) {
@@ -345,9 +396,8 @@ impl InputSerials {
     }
 
     pub(crate) fn clear_pointer_primary(&mut self) {
-        self.pointer_primary = None;
-        if self.last_move_source == Some(ActiveMoveDevice::Pointer) {
-            self.last_move_source = None;
+        if let Some(prev) = self.pointer_primary_gen.take() {
+            self.active_grants.remove(&prev);
         }
     }
 
@@ -357,16 +407,19 @@ impl InputSerials {
         self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
     }
 
-    pub(crate) fn record_touch_down(&mut self, slot: i32, serial: u32) {
-        self.touch_down.insert(slot, serial);
-        self.last_move_source = Some(ActiveMoveDevice::Touch(slot));
+    pub(crate) fn record_touch_down(&mut self, seat_id: u32, slot: i32, serial: u32) -> PressGrant {
+        if let Some(prev) = self.touch_down_gens.remove(&slot) {
+            self.active_grants.remove(&prev);
+        }
+        let (press_gen, grant) = self.issue_grant(seat_id, ActiveMoveDevice::Touch(slot), serial);
+        self.touch_down_gens.insert(slot, press_gen);
         self.last_popup_grab = Some((serial, PopupGrabSource::Touch(slot)));
+        grant
     }
 
     pub(crate) fn clear_touch_down(&mut self, slot: i32) {
-        self.touch_down.remove(&slot);
-        if self.last_move_source == Some(ActiveMoveDevice::Touch(slot)) {
-            self.last_move_source = None;
+        if let Some(prev) = self.touch_down_gens.remove(&slot) {
+            self.active_grants.remove(&prev);
         }
         if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(id))) if id == slot) {
             self.last_popup_grab = None;
@@ -374,25 +427,33 @@ impl InputSerials {
     }
 
     pub(crate) fn clear_all_touches(&mut self) {
-        self.touch_down.clear();
-        if matches!(self.last_move_source, Some(ActiveMoveDevice::Touch(_))) {
-            self.last_move_source = None;
+        for (_, prev) in self.touch_down_gens.drain() {
+            self.active_grants.remove(&prev);
         }
         if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(_)))) {
             self.last_popup_grab = None;
         }
     }
 
-    pub(crate) fn record_pen_down(&mut self, device_id: u64, serial: u32) {
-        self.pen_down.insert(device_id, serial);
-        self.last_move_source = Some(ActiveMoveDevice::Pen(device_id));
+    pub(crate) fn record_pen_down(
+        &mut self,
+        seat_id: u32,
+        device_id: u64,
+        serial: u32,
+    ) -> PressGrant {
+        if let Some(prev) = self.pen_down_gens.remove(&device_id) {
+            self.active_grants.remove(&prev);
+        }
+        let (press_gen, grant) =
+            self.issue_grant(seat_id, ActiveMoveDevice::Pen(device_id), serial);
+        self.pen_down_gens.insert(device_id, press_gen);
         self.last_popup_grab = Some((serial, PopupGrabSource::Pen(device_id)));
+        grant
     }
 
     pub(crate) fn clear_pen_down(&mut self, device_id: u64) {
-        self.pen_down.remove(&device_id);
-        if self.last_move_source == Some(ActiveMoveDevice::Pen(device_id)) {
-            self.last_move_source = None;
+        if let Some(prev) = self.pen_down_gens.remove(&device_id) {
+            self.active_grants.remove(&prev);
         }
         if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Pen(id))) if id == device_id) {
             self.last_popup_grab = None;
@@ -410,17 +471,29 @@ impl InputSerials {
         self.last_popup_grab = Some((serial, PopupGrabSource::Keyboard));
     }
 
-    pub(crate) fn move_serial(&self) -> Option<u32> {
-        let preferred = match self.last_move_source {
-            Some(ActiveMoveDevice::Pointer) => self.pointer_primary,
-            Some(ActiveMoveDevice::Touch(slot)) => self.touch_down.get(&slot).copied(),
-            Some(ActiveMoveDevice::Pen(device_id)) => self.pen_down.get(&device_id).copied(),
-            None => None,
+    pub(crate) fn consume_move_grant(&mut self, seat_id: u32, grant: PressGrant) -> Option<u32> {
+        let PressAuthority::Wayland {
+            seat_id: grant_seat,
+            contact_id,
+            press_gen,
+            serial,
+        } = grant.into_authority()
+        else {
+            return None;
         };
-        preferred
-            .or(self.pointer_primary)
-            .or_else(|| self.touch_down.values().next().copied())
-            .or_else(|| self.pen_down.values().next().copied())
+        if grant_seat != seat_id {
+            return None;
+        }
+        let entry = self.active_grants.get_mut(&press_gen)?;
+        if entry.consumed
+            || entry.seat_id != seat_id
+            || entry.device.contact_id() != contact_id
+            || entry.serial != serial
+        {
+            return None;
+        }
+        entry.consumed = true;
+        Some(entry.serial)
     }
 
     pub(crate) fn window_menu_serial(&self) -> Option<u32> {
@@ -785,6 +858,26 @@ impl ShellState {
         }
     }
 
+    fn seat_id(&self) -> u32 {
+        self.seat.as_ref().map_or(0, |s| s.id().protocol_id())
+    }
+
+    fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
+        if *surface == self.menu_surface {
+            self.active_menu.as_ref().map(|a| PopupSurface {
+                slot: PopupSlot::Menu,
+                generation: a.generation,
+            })
+        } else if *surface == self.tooltip_surface {
+            self.active_tooltip.as_ref().map(|a| PopupSurface {
+                slot: PopupSlot::Tooltip,
+                generation: a.generation,
+            })
+        } else {
+            None
+        }
+    }
+
     fn apply_tablet_cursors(&mut self, conn: &Connection) {
         let layout = self.shared.shell.layout.load();
         let mut changed = false;
@@ -792,15 +885,19 @@ impl ShellState {
             let Some(serial) = tc.proximity_serial else {
                 continue;
             };
-            if !tc.on_toplevel {
+            if !tc.surface.is_active() {
                 continue;
             }
-            let resize_edge = self
-                .tablet
-                .tools
-                .get(id)
-                .and_then(|tool| resize_edge_for_layout(&layout, tool.logical_position));
-            let next = resolve_effective_cursor(false, resize_edge, self.desired_cursor);
+            let on_popup = tc.surface.popup().is_some();
+            let resize_edge = if on_popup {
+                None
+            } else {
+                self.tablet
+                    .tools
+                    .get(id)
+                    .and_then(|tool| resize_edge_for_layout(&layout, tool.logical_position))
+            };
+            let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
             if tc.applied == Some(next) {
                 continue;
             }
@@ -893,12 +990,12 @@ impl ShellState {
         let mut dismiss = None;
         let sink = self.content_sink.as_ref();
         self.router.handle(input, |action| {
-            if let Some(slot) = dispatch_content_action(sink, action) {
-                dismiss = Some(slot);
+            if let Some(surface) = dispatch_content_action(sink, action) {
+                dismiss = Some(surface);
             }
         });
-        if let Some(slot) = dismiss {
-            self.close_popup(slot, conn, false);
+        if let Some(surface) = dismiss {
+            self.close_popup_if_generation(surface.slot, Some(surface.generation), conn, false);
         }
     }
 
@@ -914,12 +1011,12 @@ impl ShellState {
         let handled = self
             .router
             .try_secondary_click(position_logical, modifiers, input_ns, |action| {
-                if let Some(slot) = dispatch_content_action(sink, action) {
-                    dismiss = Some(slot);
+                if let Some(surface) = dispatch_content_action(sink, action) {
+                    dismiss = Some(surface);
                 }
             });
-        if let Some(slot) = dismiss {
-            self.close_popup(slot, conn, false);
+        if let Some(surface) = dismiss {
+            self.close_popup_if_generation(surface.slot, Some(surface.generation), conn, false);
         }
         handled
     }
@@ -968,9 +1065,27 @@ impl ShellState {
     }
 
     fn close_popup(&mut self, slot: PopupSlot, conn: &Connection, notify_ui: bool) {
+        self.close_popup_if_generation(slot, None, conn, notify_ui);
+    }
+
+    fn close_popup_if_generation(
+        &mut self,
+        slot: PopupSlot,
+        expected_generation: Option<u64>,
+        conn: &Connection,
+        notify_ui: bool,
+    ) {
+        if let Some(expected) = expected_generation
+            && self
+                .popup_slot_mut(slot)
+                .as_ref()
+                .is_none_or(|active| active.generation != expected)
+        {
+            return;
+        }
         let removed = self.popup_slot_mut(slot).take();
         self.set_popup_mapped_flag(slot, false);
-        self.router.set_popup_open(slot, false);
+        self.router.set_popup_generation(slot, None);
         if let Some(active) = removed {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot,
@@ -983,7 +1098,10 @@ impl ShellState {
             surf.commit();
             let _ = conn.flush();
             if notify_ui {
-                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot });
+                self.ui_tx.send(ShellUiMsg::PopupDismissed {
+                    slot,
+                    generation: active.generation,
+                });
             }
         }
     }
@@ -1045,7 +1163,8 @@ impl ShellState {
             logical_size: [w as u32, h as u32],
             opened_input_ns: spec.opened_input_ns,
         });
-        self.router.set_popup_open(spec.slot, true);
+        self.router
+            .set_popup_generation(spec.slot, Some(spec.generation));
     }
 
     fn sync_text_input(&mut self, conn: &Connection) {
@@ -1120,9 +1239,12 @@ impl ShellState {
                     let _ = conn.flush();
                 }
             }
-            ShellCmd::StartMove => {
-                let grab_serial = self.serials.move_serial();
-                if let (Some(seat), Some(serial)) = (self.seat.clone(), grab_serial) {
+            ShellCmd::StartMove(grant) => {
+                let seat_id = self.seat_id();
+                if let (Some(seat), Some(serial)) = (
+                    self.seat.clone(),
+                    self.serials.consume_move_grant(seat_id, grant),
+                ) {
                     let now = monotonic_ns();
                     self.cancel_ui_captures(now);
                     self.xdg_toplevel._move(&seat, serial);
@@ -1180,8 +1302,8 @@ impl ShellState {
             ShellCmd::OpenPopup(spec) => {
                 self.open_popup(spec, conn);
             }
-            ShellCmd::ClosePopup(slot) => {
-                self.close_popup(slot, conn, false);
+            ShellCmd::ClosePopup { slot, generation } => {
+                self.close_popup_if_generation(slot, Some(generation), conn, false);
             }
             ShellCmd::SetImeState(ime) => {
                 self.ime_desired = ime;
@@ -2007,13 +2129,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
             } => {
                 state.pointer_enter_serial = Some(serial);
                 state.applied_pointer_cursor = None;
-                let surface = if surface == state.menu_surface {
-                    Some(PopupSlot::Menu)
-                } else if surface == state.tooltip_surface {
-                    Some(PopupSlot::Tooltip)
-                } else {
-                    None
-                };
+                let surface = state.classify_popup_surface(&surface);
                 state.route_input(
                     RouterInput::PointerEnter {
                         surface,
@@ -2079,6 +2195,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 } else if button == 272 {
                     state.serials.clear_pointer_primary();
                 }
+                let mut press_grant = None;
                 if state.router.pointer_surface().is_none() && pressed {
                     if button == 272 {
                         if let Some(edge) = state.resize_edge_at(state.router.pointer_logical()) {
@@ -2089,8 +2206,11 @@ impl Dispatch<WlPointer, ()> for ShellState {
                                 return;
                             }
                         }
-                        if state.router.hits_ui(state.router.pointer_logical()) {
-                            state.serials.record_pointer_primary(serial);
+                        if state.router.hits_ui(state.router.pointer_logical())
+                            && state.active_menu.is_none()
+                        {
+                            let seat_id = state.seat_id();
+                            press_grant = Some(state.serials.record_pointer_primary(seat_id, serial));
                         }
                     } else if button == 273
                         && state.try_secondary_click(None, modifiers, event_ns, conn)
@@ -2112,7 +2232,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                         pressed,
                         scale,
                         modifiers,
-                        press_serial: pressed.then_some(serial),
+                        press_grant,
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
@@ -2164,8 +2284,9 @@ impl Dispatch<WlTouch, ()> for ShellState {
             wl_touch::Event::Down { serial, time, surface, id, x, y } => {
                 let event_ns = wayland_event_bucket_ns(now, time);
                 let pos = [x as f32, y as f32];
-                let surface = (surface == state.menu_surface).then_some(PopupSlot::Menu);
-                if surface.is_none() {
+                let popup_surface = state.classify_popup_surface(&surface);
+                let mut press_grant = None;
+                if popup_surface.is_none() {
                     if let Some(edge) = state.resize_edge_at(pos) {
                         if state.active_menu.is_some() {
                             state.close_popup(PopupSlot::Menu, conn, true);
@@ -2174,17 +2295,19 @@ impl Dispatch<WlTouch, ()> for ShellState {
                             return;
                         }
                     }
-                    if state.router.hits_ui(pos) {
-                        state.serials.record_touch_down(id, serial);
+                    if state.router.hits_ui(pos) && state.active_menu.is_none() {
+                        let seat_id = state.seat_id();
+                        press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                     }
                 }
                 state.route_input(
                     RouterInput::Touch {
                         slot: id,
-                        surface,
+                        surface: popup_surface,
                         phase: PointerPhase::Down,
                         position_logical: Some(pos),
                         scale,
+                        press_grant,
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
@@ -2199,6 +2322,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                         phase: PointerPhase::Move,
                         position_logical: Some([x as f32, y as f32]),
                         scale,
+                        press_grant: None,
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
@@ -2214,6 +2338,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                         phase: PointerPhase::Up,
                         position_logical: None,
                         scale,
+                        press_grant: None,
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
@@ -2441,7 +2566,7 @@ impl Dispatch<ZwpTabletSeatV2, ()> for ShellState {
                         proxy: id,
                         shape_device,
                         proximity_serial: None,
-                        on_toplevel: false,
+                        surface: TabletSurface::None,
                         applied: None,
                     },
                 );
@@ -2580,28 +2705,34 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 tablet,
                 surface,
             } => {
-                let on_toplevel = surface == state.surface;
+                let target_surface = if let Some(popup) = state.classify_popup_surface(&surface) {
+                    TabletSurface::Popup(popup)
+                } else if surface == state.surface {
+                    TabletSurface::Toplevel
+                } else {
+                    TabletSurface::None
+                };
                 if let Some(t) = state.tablet.tools.get_mut(&tid) {
                     t.active_tablet = Some(tablet.id());
-                    t.on_toplevel = on_toplevel;
+                    t.surface = target_surface;
                 }
                 if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
                     tc.proximity_serial = Some(serial);
-                    tc.on_toplevel = on_toplevel;
+                    tc.surface = target_surface;
                     tc.applied = None;
                 }
-                if on_toplevel {
+                if target_surface.is_active() {
                     state.apply_tablet_cursors(conn);
                 }
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
                 if let Some(t) = state.tablet.tools.get_mut(&tid) {
-                    t.on_toplevel = false;
+                    t.surface = TabletSurface::None;
                     t.pending_leave = true;
                 }
                 if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
                     tc.proximity_serial = None;
-                    tc.on_toplevel = false;
+                    tc.surface = TabletSurface::None;
                     tc.applied = None;
                 }
             }
@@ -2671,38 +2802,55 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         });
                     if let Some(sample) = committed.sample {
                         let phase = sample.phase;
-                        if phase == PenContactPhase::Down {
-                            if state.active_menu.is_some() {
-                                state.close_popup(PopupSlot::Menu, conn, true);
-                            }
-                            if let (Some(edge), Some(serial)) = (
+                        let popup_surface = committed.surface.popup();
+                        if phase == PenContactPhase::Down
+                            && popup_surface.is_none()
+                            && state.active_menu.is_none()
+                            && let (Some(edge), Some(serial)) = (
                                 state.resize_edge_at(committed.logical_position),
                                 committed.down_serial,
-                            ) {
-                                if state.start_interactive_resize(edge, serial, now, conn) {
-                                    state.router.capture_pen_for_ui(tool_id);
-                                    return;
-                                }
-                            }
+                            )
+                            && state.start_interactive_resize(edge, serial, now, conn)
+                        {
+                            state.router.capture_pen_for_ui(tool_id);
+                            return;
                         }
+                        let seat_id = state.seat_id();
+                        let press_grant = if phase == PenContactPhase::Down
+                            && popup_surface.is_none()
+                            && state.active_menu.is_none()
+                            && state.router.hits_ui(committed.logical_position)
+                        {
+                            committed
+                                .down_serial
+                                .map(|s| state.serials.record_pen_down(seat_id, tool_id, s))
+                        } else {
+                            None
+                        };
                         let mut dismiss = None;
                         let modifiers = state.current_modifiers();
                         let sink = state.content_sink.as_ref();
                         let deliver_to_content = state.router.route_pen(
                             tool_id,
+                            popup_surface,
                             phase,
                             committed.logical_position,
                             modifiers,
-                            committed.down_serial,
+                            press_grant,
                             now,
                             |action| {
-                                if let Some(slot) = dispatch_content_action(sink, action) {
-                                    dismiss = Some(slot);
+                                if let Some(surface) = dispatch_content_action(sink, action) {
+                                    dismiss = Some(surface);
                                 }
                             },
                         );
-                        if let Some(slot) = dismiss {
-                            state.close_popup(slot, conn, false);
+                        if let Some(surface) = dismiss {
+                            state.close_popup_if_generation(
+                                surface.slot,
+                                Some(surface.generation),
+                                conn,
+                                false,
+                            );
                         }
                         if phase == PenContactPhase::Hover {
                             state.apply_tablet_cursors(conn);
@@ -2713,6 +2861,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             }
                         } else {
                             if let Some(serial) = pen_secondary_serial
+                                && popup_surface.is_none()
                                 && state.try_secondary_click(
                                     Some(committed.logical_position),
                                     modifiers,
@@ -2722,16 +2871,8 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             {
                                 state.serials.record_pen_secondary(tool_id, serial);
                             }
-                            match phase {
-                                PenContactPhase::Down => {
-                                    if let Some(serial) = committed.down_serial {
-                                        state.serials.record_pen_down(tool_id, serial);
-                                    }
-                                }
-                                PenContactPhase::Up | PenContactPhase::Cancel => {
-                                    state.serials.clear_pen_down(tool_id);
-                                }
-                                PenContactPhase::Move | PenContactPhase::Hover => {}
+                            if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                                state.serials.clear_pen_down(tool_id);
                             }
                         }
                     } else if committed.left {
@@ -2989,32 +3130,37 @@ mod tests {
     }
 
     #[test]
-    fn input_serials_are_isolated_per_device_and_preserve_pen_and_touch_presses() {
+    fn input_serials_validate_originating_one_use_grants_and_reject_stale_or_released() {
+        let seat = 7;
         let mut serials = InputSerials::default();
-        serials.record_touch_down(3, 101);
+
+        let touch_grant = serials.record_touch_down(seat, 3, 101);
         serials.record_keyboard(102);
-        assert_eq!(serials.move_serial(), Some(101));
         assert_eq!(serials.popup_grab_serial(), Some(102));
+        let pen_grant = serials.record_pen_down(seat, 7, 201);
+        assert_eq!(serials.consume_move_grant(seat, touch_grant), Some(101));
 
-        serials.clear_touch_down(3);
-        assert_eq!(serials.move_serial(), None);
+        let pointer_grant = serials.record_pointer_primary(seat, 401);
+        let duplicate = PressGrant::from_native_boundary(pointer_grant.authority());
+        assert_eq!(serials.consume_move_grant(seat, pointer_grant), Some(401));
+        assert_eq!(serials.consume_move_grant(seat, duplicate), None);
 
-        serials.record_pen_down(7, 201);
-        serials.record_keyboard(202);
-        assert_eq!(serials.move_serial(), Some(201));
+        let wrong_seat = serials.record_pointer_primary(seat, 402);
+        assert_eq!(serials.consume_move_grant(seat + 1, wrong_seat), None);
+
+        serials.clear_pen_down(7);
+        assert_eq!(serials.consume_move_grant(seat, pen_grant), None);
+
+        let touch_a = serials.record_touch_down(seat, 4, 501);
+        let touch_b = serials.record_touch_down(seat, 4, 502);
+        assert_eq!(serials.consume_move_grant(seat, touch_a), None);
+        assert_eq!(serials.consume_move_grant(seat, touch_b), Some(502));
 
         serials.record_pen_secondary(7, 203);
         serials.record_keyboard(204);
         assert_eq!(serials.window_menu_serial(), Some(203));
-
         serials.record_pointer_secondary(301);
         assert_eq!(serials.window_menu_serial(), Some(301));
-
-        serials.clear_pen_down(7);
-        assert_eq!(serials.move_serial(), None);
-        serials.record_pointer_primary(401);
-        serials.record_keyboard(402);
-        assert_eq!(serials.move_serial(), Some(401));
     }
 
     #[test]

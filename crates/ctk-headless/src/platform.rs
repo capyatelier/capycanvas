@@ -9,8 +9,8 @@ use crate::{
 use accesskit::{ActionRequest, TreeUpdate};
 use ctk::{
     ImeCursorState, ImeEvent as WidgetImeEvent, KeyModifiers as WidgetKeyModifiers,
-    KeyPress as WidgetKeyPress, MouseButton as CtkMouseButton, PointerPhase, TiledEdges,
-    WindowCapabilities,
+    KeyPress as WidgetKeyPress, MouseButton as CtkMouseButton, PointerPhase, PointerSource,
+    PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
@@ -23,8 +23,9 @@ use ctk_runtime::router::{
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot as RuntimePopupSlot,
-    RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+    PopupSurface, RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -615,26 +616,61 @@ struct ShellBridge {
     cursor: Arc<Mutex<CursorIcon>>,
     modifiers: WidgetKeyModifiers,
     next_press_serial: u32,
+    next_press_gen: u64,
+    active_grants: HashMap<u64, (u64, u32, bool)>,
     pen_sequence: u64,
     pen_device: Arc<PenDeviceDescriptor>,
 }
 
 impl ShellBridge {
-    fn alloc_press_serial(&mut self) -> u32 {
+    fn issue_grant(&mut self, contact_id: u64) -> PressGrant {
         self.next_press_serial = self.next_press_serial.wrapping_add(1).max(1);
-        self.next_press_serial
+        self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
+        let serial = self.next_press_serial;
+        let press_gen = self.next_press_gen;
+        self.active_grants.insert(press_gen, (contact_id, serial, false));
+        PressGrant::from_native_boundary(PressAuthority::Headless {
+            contact_id,
+            press_gen,
+            serial,
+        })
+    }
+
+    fn consume_grant(&mut self, grant: PressGrant) -> Option<u32> {
+        let PressAuthority::Headless {
+            contact_id,
+            press_gen,
+            serial,
+        } = grant.into_authority()
+        else {
+            return None;
+        };
+        let (stored_contact, stored_serial, consumed) = self.active_grants.get_mut(&press_gen)?;
+        if *consumed || *stored_contact != contact_id || *stored_serial != serial {
+            return None;
+        }
+        *consumed = true;
+        Some(serial)
+    }
+
+    fn clear_contact_grants(&mut self, contact_id: u64) {
+        self.active_grants.retain(|_, (cid, _, _)| *cid != contact_id);
     }
 
     fn route_input(&mut self, input: RouterInput) {
         let mut dismiss = None;
         let sink = self.content_sink.as_ref();
         self.router.handle(input, |action| {
-            if let Some(slot) = dispatch_content_action(sink, action) {
-                dismiss = Some(slot);
+            if let Some(surface) = dispatch_content_action(sink, action) {
+                dismiss = Some(surface);
             }
         });
-        if let Some(slot) = dismiss {
-            self.close_popup(to_headless_slot(slot), false);
+        if let Some(surface) = dismiss {
+            self.close_popup_if_generation(
+                to_headless_slot(surface.slot),
+                Some(surface.generation),
+                false,
+            );
         }
     }
 
@@ -713,17 +749,34 @@ impl ShellBridge {
     }
 
     fn close_popup(&mut self, slot: HeadlessPopupSlot, notify_ui: bool) {
+        self.close_popup_if_generation(slot, None, notify_ui);
+    }
+
+    fn close_popup_if_generation(
+        &mut self,
+        slot: HeadlessPopupSlot,
+        expected_generation: Option<u64>,
+        notify_ui: bool,
+    ) {
+        if let Some(expected) = expected_generation
+            && self.window.popup(slot).is_none_or(|p| p.generation != expected)
+        {
+            return;
+        }
         let removed = self.window.close_popup(slot);
         let rt_slot = to_runtime_slot(slot);
         self.set_popup_mapped_flag(slot, false);
-        self.router.set_popup_open(rt_slot, false);
+        self.router.set_popup_generation(rt_slot, None);
         if let Some(active) = removed {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot: rt_slot,
                 generation: active.generation,
             });
             if notify_ui {
-                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot: rt_slot });
+                self.ui_tx.send(ShellUiMsg::PopupDismissed {
+                    slot: rt_slot,
+                    generation: active.generation,
+                });
             }
         }
     }
@@ -732,23 +785,26 @@ impl ShellBridge {
         for (slot, active) in self.window.close_all_popups() {
             let rt_slot = to_runtime_slot(slot);
             self.set_popup_mapped_flag(slot, false);
-            self.router.set_popup_open(rt_slot, false);
+            self.router.set_popup_generation(rt_slot, None);
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot: rt_slot,
                 generation: active.generation,
             });
             if notify_ui {
-                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot: rt_slot });
+                self.ui_tx.send(ShellUiMsg::PopupDismissed {
+                    slot: rt_slot,
+                    generation: active.generation,
+                });
             }
         }
     }
 
     fn handle_cmd(&mut self, cmd: ShellCmd) {
         match cmd {
-            ShellCmd::Minimize
-            | ShellCmd::StartMove
-            | ShellCmd::ShowWindowMenu(_)
-            | ShellCmd::SetTitle(_) => {}
+            ShellCmd::Minimize | ShellCmd::ShowWindowMenu(_) | ShellCmd::SetTitle(_) => {}
+            ShellCmd::StartMove(grant) => {
+                let _ = self.consume_grant(grant);
+            }
             ShellCmd::SetCursor(icon) => {
                 self.window.cursor = icon;
                 *self.cursor.lock().unwrap() = icon;
@@ -793,13 +849,14 @@ impl ShellBridge {
                 for (closed_slot, generation) in closed {
                     let rt_slot = to_runtime_slot(closed_slot);
                     self.set_popup_mapped_flag(closed_slot, false);
-                    self.router.set_popup_open(rt_slot, false);
+                    self.router.set_popup_generation(rt_slot, None);
                     let _ = self.comp_tx.send(CompMsg::PopupClose {
                         slot: rt_slot,
                         generation,
                     });
                 }
-                self.router.set_popup_open(spec.slot, true);
+                self.router
+                    .set_popup_generation(spec.slot, Some(spec.generation));
                 let _ = self.comp_tx.send(CompMsg::PopupConfigure {
                     slot: spec.slot,
                     generation: spec.generation,
@@ -813,8 +870,8 @@ impl ShellBridge {
                     opened_input_ns: spec.opened_input_ns,
                 });
             }
-            ShellCmd::ClosePopup(slot) => {
-                self.close_popup(to_headless_slot(slot), false);
+            ShellCmd::ClosePopup { slot, generation } => {
+                self.close_popup_if_generation(to_headless_slot(slot), Some(generation), false);
             }
             ShellCmd::SetImeState(ime) => {
                 let state = to_headless_ime_state(&ime);
@@ -850,23 +907,34 @@ impl ShellBridge {
                     let mut dismiss = None;
                     let sink = self.content_sink.as_ref();
                     if self.router.try_secondary_click(None, self.modifiers, now, |action| {
-                        if let Some(slot) = dispatch_content_action(sink, action) {
-                            dismiss = Some(slot);
+                        if let Some(surface) = dispatch_content_action(sink, action) {
+                            dismiss = Some(surface);
                         }
                     }) {
-                        if let Some(slot) = dismiss {
-                            self.close_popup(to_headless_slot(slot), false);
+                        if let Some(surface) = dismiss {
+                            self.close_popup_if_generation(
+                                to_headless_slot(surface.slot),
+                                Some(surface.generation),
+                                false,
+                            );
                         }
                         return;
                     }
                 }
-                let press_serial = pressed.then(|| self.alloc_press_serial());
+                let press_grant = if pressed && button == HeadlessMouseButton::Primary {
+                    Some(self.issue_grant(1))
+                } else {
+                    if !pressed && button == HeadlessMouseButton::Primary {
+                        self.clear_contact_grants(1);
+                    }
+                    None
+                };
                 self.route_input(RouterInput::PointerButton {
                     button: to_ctk_button(button),
                     pressed,
                     scale,
                     modifiers: self.modifiers,
-                    press_serial,
+                    press_grant,
                     time,
                 });
             }
@@ -877,20 +945,63 @@ impl ShellBridge {
                 slot,
                 position_logical,
             } => {
-                self.route_input(RouterInput::PopupPointerMotion {
-                    slot: to_runtime_slot(slot),
-                    position_logical,
-                });
+                if let Some(active) = self.window.popup(slot) {
+                    self.route_input(RouterInput::PopupPointerMotion {
+                        slot: to_runtime_slot(slot),
+                        generation: active.generation,
+                        position_logical,
+                    });
+                }
             }
             HeadlessEvent::PopupPointerClick {
                 slot,
                 position_logical,
             } => {
-                self.route_input(RouterInput::PopupPointerClick {
+                if let Some(active) = self.window.popup(slot) {
+                    self.route_input(RouterInput::PopupPointerClick {
+                        slot: to_runtime_slot(slot),
+                        generation: active.generation,
+                        source: PointerSource::Mouse {
+                            button: CtkMouseButton::Primary,
+                        },
+                        position_logical,
+                        time_ns: now,
+                    });
+                }
+            }
+            HeadlessEvent::PopupPen {
+                slot,
+                phase,
+                position_logical,
+            } => {
+                let pen_phase = to_pen_contact_phase(phase);
+                let popup_surface = self.window.popup(slot).map(|active| PopupSurface {
                     slot: to_runtime_slot(slot),
-                    position_logical,
-                    time_ns: now,
+                    generation: active.generation,
                 });
+                let mut dismiss = None;
+                let sink = self.content_sink.as_ref();
+                let _ = self.router.route_pen(
+                    self.pen_device.device_id,
+                    popup_surface,
+                    pen_phase,
+                    position_logical,
+                    self.modifiers,
+                    None,
+                    now,
+                    |action| {
+                        if let Some(surface) = dispatch_content_action(sink, action) {
+                            dismiss = Some(surface);
+                        }
+                    },
+                );
+                if let Some(surface) = dismiss {
+                    self.close_popup_if_generation(
+                        to_headless_slot(surface.slot),
+                        Some(surface.generation),
+                        false,
+                    );
+                }
             }
             HeadlessEvent::PopupConfigure { slot, logical_size } => {
                 let serial = self.window.next_serial();
@@ -921,12 +1032,23 @@ impl ShellBridge {
                 phase,
                 position_logical,
             } => {
+                let p = to_pointer_phase(phase);
+                let contact_id = (1u64 << 62) | (slot as u32 as u64);
+                let press_grant = if p == PointerPhase::Down {
+                    Some(self.issue_grant(contact_id))
+                } else {
+                    if matches!(p, PointerPhase::Up | PointerPhase::Cancel) {
+                        self.clear_contact_grants(contact_id);
+                    }
+                    None
+                };
                 self.route_input(RouterInput::Touch {
                     slot,
                     surface: None,
-                    phase: to_pointer_phase(phase),
+                    phase: p,
                     position_logical: Some(position_logical),
                     scale,
+                    press_grant,
                     time,
                 });
             }
@@ -940,25 +1062,37 @@ impl ShellBridge {
                 tool,
             } => {
                 let pen_phase = to_pen_contact_phase(phase);
-                let press_serial = (pen_phase == PenContactPhase::Down)
-                    .then(|| self.alloc_press_serial());
+                let contact_id = (1u64 << 63) | self.pen_device.device_id;
+                let press_grant = if pen_phase == PenContactPhase::Down {
+                    Some(self.issue_grant(contact_id))
+                } else {
+                    if matches!(pen_phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                        self.clear_contact_grants(contact_id);
+                    }
+                    None
+                };
                 let mut dismiss = None;
                 let sink = self.content_sink.as_ref();
                 let deliver_to_content = self.router.route_pen(
                     self.pen_device.device_id,
+                    None,
                     pen_phase,
                     position_logical,
                     self.modifiers,
-                    press_serial,
+                    press_grant,
                     now,
                     |action| {
-                        if let Some(slot) = dispatch_content_action(sink, action) {
-                            dismiss = Some(slot);
+                        if let Some(surface) = dispatch_content_action(sink, action) {
+                            dismiss = Some(surface);
                         }
                     },
                 );
-                if let Some(slot) = dismiss {
-                    self.close_popup(to_headless_slot(slot), false);
+                if let Some(surface) = dismiss {
+                    self.close_popup_if_generation(
+                        to_headless_slot(surface.slot),
+                        Some(surface.generation),
+                        false,
+                    );
                 }
                 if deliver_to_content {
                     self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
@@ -1098,6 +1232,8 @@ fn run_headless_shell(
         cursor,
         modifiers: WidgetKeyModifiers::default(),
         next_press_serial: 0,
+        next_press_gen: 0,
+        active_grants: HashMap::new(),
         pen_sequence: 0,
         pen_device,
     };

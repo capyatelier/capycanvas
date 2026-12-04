@@ -4,18 +4,36 @@ use ctk_scene::TransformId;
 use crate::dispatch::{CaptureAction, Effect};
 use crate::window_chrome::WindowCommand;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct PressGrant {
-    serial: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressAuthority {
+    Wayland { seat_id: u32, contact_id: u64, press_gen: u64, serial: u32 },
+    Win32 { contact_id: u64, press_gen: u64 },
+    Headless { contact_id: u64, press_gen: u64, serial: u32 },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct PressGrant(PressAuthority);
+
 impl PressGrant {
-    pub fn issue(serial: u32) -> Self {
-        Self { serial }
+    pub const fn from_native_boundary(authority: PressAuthority) -> Self {
+        Self(authority)
     }
 
-    pub const fn serial(&self) -> u32 {
-        self.serial
+    pub const fn authority(&self) -> PressAuthority {
+        self.0
+    }
+
+    pub const fn into_authority(self) -> PressAuthority {
+        self.0
+    }
+
+    pub const fn serial(&self) -> Option<u32> {
+        match self.0 {
+            PressAuthority::Wayland { serial, .. } | PressAuthority::Headless { serial, .. } => {
+                Some(serial)
+            }
+            PressAuthority::Win32 { .. } => None,
+        }
     }
 }
 

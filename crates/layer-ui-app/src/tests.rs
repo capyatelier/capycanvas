@@ -2817,7 +2817,42 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
             })
         })
         .expect("empty header drag point");
-    let d1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 10_000_000);
+    let grant = |serial| {
+        ctk::PressGrant::from_native_boundary(ctk::PressAuthority::Headless {
+            contact_id: 1,
+            press_gen: u64::from(serial),
+            serial,
+        })
+    };
+    let no_grant_down =
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 5_000_000);
+    assert!(no_grant_down.consumed);
+    let no_grant_move = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [drag_pt[0] + 10.0, drag_pt[1]],
+        viewport,
+        6_000_000,
+    );
+    assert_eq!(no_grant_move.window_command, None);
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [drag_pt[0] + 10.0, drag_pt[1]],
+        viewport,
+        7_000_000,
+    );
+
+    let d1 = host.dispatch_pointer(
+        ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            drag_pt,
+            viewport,
+            500_000_000,
+        )
+        .with_press_grant(Some(grant(11))),
+    );
     assert!(d1.consumed);
     assert_eq!(d1.window_command, None);
     let m1 = host.pointer_event(
@@ -2825,47 +2860,50 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         PointerButton::Primary,
         [drag_pt[0] + 10.0, drag_pt[1]],
         viewport,
-        15_000_000,
+        515_000_000,
     );
-    assert!(matches!(m1.window_command, Some(ctk::WindowCommand::StartMove(_))));
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 20_000_000);
+    assert!(matches!(m1.window_command, Some(ctk::WindowCommand::StartMove(ref g)) if g.serial() == Some(11)));
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 520_000_000);
 
-    let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 100_000_000);
+    let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_000_000_000);
     assert_eq!(c1.window_command, None);
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 110_000_000);
-    let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 200_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_010_000_000);
+    let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_100_000_000);
     assert_eq!(
         c2.window_command,
         Some(ctk::WindowCommand::ToggleMaximize)
     );
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 210_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_110_000_000);
 
-    let menu_out = host.secondary_click(drag_pt, 300_000_000);
+    let menu_out = host.secondary_click(drag_pt, 1_300_000_000);
     assert!(menu_out.consumed);
     assert_eq!(
         menu_out.window_command,
         Some(ctk::WindowCommand::ShowWindowMenu { position: drag_pt })
     );
 
-    let on_button_secondary = host.secondary_click(close_c, 310_000_000);
+    let on_button_secondary = host.secondary_click(close_c, 1_310_000_000);
     assert_eq!(on_button_secondary.window_command, None);
 
-    let a11y_close = a11y_click(&mut host, crate::a11y::WINDOW_CLOSE_NODE_ID, 320_000_000);
+    let a11y_close = a11y_click(&mut host, crate::a11y::WINDOW_CLOSE_NODE_ID, 1_320_000_000);
     assert_eq!(
         a11y_close.window_command,
         Some(ctk::WindowCommand::Close)
     );
 
-    let td = host.touch_event(10, ContactPhase::Down, drag_pt, viewport, 400_000_000);
+    let td = host.dispatch_pointer(
+        ctk::PointerEvent::touch(10, ctk::PointerPhase::Down, drag_pt, viewport, 1_800_000_000)
+            .with_press_grant(Some(grant(12))),
+    );
     assert!(td.consumed);
     let tm = host.touch_event(
         10,
         ContactPhase::Move,
         [drag_pt[0] + 12.0, drag_pt[1]],
         viewport,
-        410_000_000,
+        1_810_000_000,
     );
-    assert!(matches!(tm.window_command, Some(ctk::WindowCommand::StartMove(_))));
+    assert!(matches!(tm.window_command, Some(ctk::WindowCommand::StartMove(ref g)) if g.serial() == Some(12)));
     let next_down = host.touch_event(11, ContactPhase::Down, close_c, viewport, 420_000_000);
     assert!(next_down.consumed);
     let next_up = host.touch_event(11, ContactPhase::Up, close_c, viewport, 430_000_000);

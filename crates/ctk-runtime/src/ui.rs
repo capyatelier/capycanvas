@@ -5,9 +5,9 @@ use crate::state::{
     PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg,
 };
 use ctk::{
-    CompositorMotionState, DirectGestureBinding, DirectScrollTarget, Effect, ImeCursorState,
-    ImeEvent, KeyModifiers, KeyPress, PointerPhase, PointerSource, ScrollAreaKey,
-    WindowChromeState, WindowCommand,
+    CompositorMotionState, DesiredPlatformState, DirectGestureBinding, DirectScrollTarget, Effect,
+    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, PlatformReconciler, PointerPhase,
+    PointerSource, PopupSurfaceSpec, PressGrant, ScrollAreaKey, WindowChromeState, WindowCommand,
 };
 use ctk_render::UiRenderer;
 use ctk_scene::{CursorIcon, Rect, SceneTransaction, Size};
@@ -20,16 +20,12 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppDirty {
     pub rebuild: bool,
-    pub popup: bool,
-    pub ime: bool,
     pub a11y: bool,
 }
 
 impl AppDirty {
     fn merge(&mut self, other: Self) {
         self.rebuild |= other.rebuild;
-        self.popup |= other.popup;
-        self.ime |= other.ime;
         self.a11y |= other.a11y;
     }
 }
@@ -41,7 +37,21 @@ pub struct AppPopupDescriptor {
     pub logical_size: [u32; 2],
     pub grab: bool,
     pub opened_input_ns: u64,
-    pub hovered_item: Option<usize>,
+    pub content_rev: u64,
+}
+
+impl AppPopupDescriptor {
+    fn to_surface_spec(self, scale: f32) -> PopupSurfaceSpec {
+        PopupSurfaceSpec {
+            id: self.id,
+            anchor_rect: self.anchor_rect,
+            logical_size: self.logical_size,
+            grab: self.grab,
+            opened_input_ns: self.opened_input_ns,
+            content_rev: self.content_rev,
+            scale_bits: scale.to_bits(),
+        }
+    }
 }
 
 pub struct BuiltAppScene<A> {
@@ -74,7 +84,7 @@ pub enum AppInput {
         pos: [f32; 2],
         viewport: [f32; 2],
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         now_ns: u64,
     },
@@ -96,6 +106,7 @@ pub enum AppInput {
         phase: PointerPhase,
         pos: [f32; 2],
         viewport: [f32; 2],
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         now_ns: u64,
     },
@@ -118,15 +129,19 @@ pub enum AppInput {
     },
     PopupMotion {
         slot: PopupSlot,
+        generation: u64,
         pos: [f32; 2],
     },
     PopupClick {
         slot: PopupSlot,
+        generation: u64,
+        source: PointerSource,
         pos: [f32; 2],
         now_ns: u64,
     },
     PopupDismissed {
         slot: PopupSlot,
+        generation: u64,
     },
     WindowFocus(bool),
     AccessibilityAction {
@@ -360,7 +375,7 @@ pub enum UiCoalesceKey {
     Viewport,
     PointerMove(PointerSource),
     PointerHover,
-    PopupMotion(PopupSlot),
+    PopupMotion(PopupSlot, u64),
     TouchMove(u64),
     Scroll(u8),
     ScrollSync(ScrollAreaKey),
@@ -381,7 +396,9 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
                 UiCoalesceKey::PointerMove(*source)
             }
             UiMsg::PointerHover { .. } => UiCoalesceKey::PointerHover,
-            UiMsg::PopupPointerMotion { slot, .. } => UiCoalesceKey::PopupMotion(*slot),
+            UiMsg::PopupPointerMotion { slot, generation, .. } => {
+                UiCoalesceKey::PopupMotion(*slot, *generation)
+            }
             UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
             UiMsg::Scroll { modifiers, .. } => UiCoalesceKey::Scroll(modifier_bits(*modifiers)),
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
@@ -520,11 +537,7 @@ pub(crate) fn spawn_ui_thread<App: CtkApp>(
                 scene_seq: 0,
                 active_direct_contact: None,
                 last_direct_gesture: None,
-                last_menu_id: None,
-                last_menu_hover: None,
-                last_tooltip_id: None,
-                last_ime: ImeCursorState::default(),
-                applied_cursor: None,
+                reconciler: PlatformReconciler::new(),
                 dirty: AppDirty::default(),
                 a11y_activated: false,
                 latest_input_ns: 0,
@@ -551,11 +564,7 @@ struct UiLoop<App: CtkApp> {
     scene_seq: u64,
     active_direct_contact: Option<DirectContact>,
     last_direct_gesture: Option<DirectGestureState>,
-    last_menu_id: Option<u64>,
-    last_menu_hover: Option<usize>,
-    last_tooltip_id: Option<u64>,
-    last_ime: ImeCursorState,
-    applied_cursor: Option<CursorIcon>,
+    reconciler: PlatformReconciler,
     dirty: AppDirty,
     a11y_activated: bool,
     latest_input_ns: u64,
@@ -565,6 +574,15 @@ struct UiLoop<App: CtkApp> {
 }
 
 impl<App: CtkApp> UiLoop<App> {
+    fn popup_generation_live(&self, slot: PopupSlot, generation: u64) -> bool {
+        let applied = self.reconciler.applied().and_then(|s| match slot {
+            PopupSlot::Menu => s.menu_popup.map(|p| p.id),
+            PopupSlot::Tooltip => s.tooltip_popup.map(|p| p.id),
+        });
+        let desired = self.app.active_popup(slot).map(|p| p.id);
+        applied == Some(generation) && desired == Some(generation)
+    }
+
     fn process(&mut self, m: UiMsg<App::Snapshot, App::Query>) {
         let now = self.shared.now_ns();
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
@@ -625,7 +643,7 @@ impl<App: CtkApp> UiLoop<App> {
                 source,
                 position_logical: pos,
                 modifiers,
-                press_serial,
+                press_grant,
                 input_ns,
                 input_seq,
             } => {
@@ -642,7 +660,7 @@ impl<App: CtkApp> UiLoop<App> {
                         pos,
                         viewport: vp,
                         modifiers,
-                        press_serial,
+                        press_grant,
                         input_ns,
                         now_ns: now,
                     },
@@ -664,15 +682,33 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                 )
             }
-            UiMsg::PopupPointerMotion { slot, position_logical: pos } => {
-                DispatchedMsg::input(AppInput::PopupMotion { slot, pos }, 0)
+            UiMsg::PopupPointerMotion { slot, generation, position_logical: pos } => {
+                if !self.popup_generation_live(slot, generation) {
+                    return;
+                }
+                DispatchedMsg::input(AppInput::PopupMotion { slot, generation, pos }, 0)
             }
-            UiMsg::PopupPointerClick { slot, position_logical: pos, input_ns } => {
+            UiMsg::PopupPointerClick {
+                slot,
+                generation,
+                source,
+                position_logical: pos,
+                input_ns,
+            } => {
+                if !self.popup_generation_live(slot, generation) {
+                    return;
+                }
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::PopupClick { slot, pos, now_ns: now }, input_ns)
+                DispatchedMsg::input(
+                    AppInput::PopupClick { slot, generation, source, pos, now_ns: now },
+                    input_ns,
+                )
             }
-            UiMsg::PopupDismissed { slot } => {
-                DispatchedMsg::input(AppInput::PopupDismissed { slot }, 0)
+            UiMsg::PopupDismissed { slot, generation } => {
+                if !self.popup_generation_live(slot, generation) {
+                    return;
+                }
+                DispatchedMsg::input(AppInput::PopupDismissed { slot, generation }, 0)
             }
             UiMsg::Key { key, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -689,10 +725,18 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::AccessibilityAction(request) => {
                 DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
             }
-            UiMsg::Touch { id, phase, position_logical: pos, input_ns, input_seq } => {
+            UiMsg::Touch { id, phase, position_logical: pos, press_grant, input_ns, input_seq } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
-                    input: AppInput::Touch { id, phase, pos, viewport: vp, input_ns, now_ns: now },
+                    input: AppInput::Touch {
+                        id,
+                        phase,
+                        pos,
+                        viewport: vp,
+                        press_grant,
+                        input_ns,
+                        now_ns: now,
+                    },
                     input_ns,
                     input_seq,
                     contact: Some((DirectContact::Touch(id), phase)),
@@ -732,14 +776,9 @@ impl<App: CtkApp> UiLoop<App> {
             }
             DispatchedMsg::Event { event, is_snapshot } => {
                 let out = self.app.notify(event);
-                if is_snapshot {
-                    if out.dirty.rebuild || !self.initialized {
-                        self.dirty.rebuild = true;
-                        self.dirty.a11y = true;
-                    }
-                    if out.dirty.ime {
-                        self.dirty.a11y = true;
-                    }
+                if is_snapshot && (out.dirty.rebuild || !self.initialized) {
+                    self.dirty.rebuild = true;
+                    self.dirty.a11y = true;
                 }
                 self.apply_notify_outcome(out);
             }
@@ -769,7 +808,7 @@ impl<App: CtkApp> UiLoop<App> {
                 WindowCommand::Close => self.action_sink.on_request_close(),
                 WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
                 WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
-                WindowCommand::StartMove(_) => self.shell.send(ShellCmd::StartMove),
+                WindowCommand::StartMove(grant) => self.shell.send(ShellCmd::StartMove(grant)),
                 WindowCommand::ShowWindowMenu { position } => {
                     self.shell.send(ShellCmd::ShowWindowMenu(position));
                 }
@@ -892,9 +931,6 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                 self.initialized = true;
                 dirty.a11y = true;
             }
-            if built.ime_active {
-                dirty.ime = true;
-            }
             if built.a11y_changed {
                 dirty.a11y = true;
             }
@@ -910,84 +946,74 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.shared.ui.direct_gesture.store(Arc::new(next_direct_gesture));
         }
 
-        if dirty.popup {
-            let sc = self.scale.max(0.5) as f32;
-            match self.app.active_popup(PopupSlot::Menu) {
-                Some(popup) => {
-                    let id_changed = self.last_menu_id != Some(popup.id);
-                    let hover_changed = self.last_menu_hover != popup.hovered_item;
-                    if id_changed {
+        let sc = self.scale.max(0.5) as f32;
+        let prev_menu = self.reconciler.applied().and_then(|s| s.menu_popup);
+        let prev_tip = self.reconciler.applied().and_then(|s| s.tooltip_popup);
+        let had_applied = self.reconciler.applied().is_some();
+        let next_ime = self.app.ime_state();
+        let desired_platform = DesiredPlatformState {
+            cursor: self.app.desired_cursor(),
+            ime: next_ime.enabled.then_some(next_ime),
+            menu_popup: self.app.active_popup(PopupSlot::Menu).map(|p| p.to_surface_spec(sc)),
+            tooltip_popup: self
+                .app
+                .active_popup(PopupSlot::Tooltip)
+                .map(|p| p.to_surface_spec(sc)),
+            a11y_epoch: ctk::Epoch::ZERO,
+        };
+        let diff = self.reconciler.reconcile(&desired_platform);
+
+        for (slot, prev, changed) in [
+            (PopupSlot::Menu, prev_menu, diff.menu_popup),
+            (PopupSlot::Tooltip, prev_tip, diff.tooltip_popup),
+        ] {
+            let Some(next) = changed else { continue };
+            match next {
+                Some(spec) => {
+                    let open_surface = prev.is_none_or(|p| spec.surface_changed(&p));
+                    let rebuild_scene = open_surface || prev.is_none_or(|p| spec.content_changed(&p));
+                    if open_surface {
                         self.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                            slot: PopupSlot::Menu,
-                            generation: popup.id,
-                            anchor_rect: popup.anchor_rect,
-                            logical_size: popup.logical_size,
-                            grab: popup.grab,
-                            opened_input_ns: popup.opened_input_ns,
+                            slot,
+                            generation: spec.id,
+                            anchor_rect: spec.anchor_rect,
+                            logical_size: spec.logical_size,
+                            grab: spec.grab,
+                            opened_input_ns: spec.opened_input_ns,
                         }));
-                        self.last_menu_id = Some(popup.id);
-                        self.last_menu_hover = popup.hovered_item;
                     }
-                    if id_changed || hover_changed {
-                        if let Some(scene) = self.app.build_popup_scene(PopupSlot::Menu, sc) {
-                            let _ = self.comp_tx.send(CompMsg::PopupScene {
-                                slot: PopupSlot::Menu,
-                                generation: popup.id,
-                                scene: Arc::new(scene),
-                                opened_input_ns: popup.opened_input_ns,
-                            });
-                        }
-                        self.last_menu_hover = popup.hovered_item;
+                    if rebuild_scene
+                        && let Some(scene) = self.app.build_popup_scene(slot, sc)
+                    {
+                        let _ = self.comp_tx.send(CompMsg::PopupScene {
+                            slot,
+                            generation: spec.id,
+                            scene: Arc::new(scene),
+                            opened_input_ns: spec.opened_input_ns,
+                        });
                     }
+                    dirty.a11y = true;
                 }
                 None => {
-                    if self.last_menu_id.take().is_some() {
-                        self.last_menu_hover = None;
-                        self.shell.send(ShellCmd::ClosePopup(PopupSlot::Menu));
-                    }
-                }
-            }
-            match self.app.active_popup(PopupSlot::Tooltip) {
-                Some(tip) => {
-                    if self.last_tooltip_id != Some(tip.id) {
-                        self.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                            slot: PopupSlot::Tooltip,
-                            generation: tip.id,
-                            anchor_rect: tip.anchor_rect,
-                            logical_size: tip.logical_size,
-                            grab: false,
-                            opened_input_ns: tip.opened_input_ns,
-                        }));
-                        if let Some(scene) = self.app.build_popup_scene(PopupSlot::Tooltip, sc) {
-                            let _ = self.comp_tx.send(CompMsg::PopupScene {
-                                slot: PopupSlot::Tooltip,
-                                generation: tip.id,
-                                scene: Arc::new(scene),
-                                opened_input_ns: tip.opened_input_ns,
-                            });
-                        }
-                        self.last_tooltip_id = Some(tip.id);
-                    }
-                }
-                None => {
-                    if self.last_tooltip_id.take().is_some() {
-                        self.shell.send(ShellCmd::ClosePopup(PopupSlot::Tooltip));
+                    if let Some(prev_spec) = prev {
+                        self.shell.send(ShellCmd::ClosePopup {
+                            slot,
+                            generation: prev_spec.id,
+                        });
+                        dirty.a11y = true;
                     }
                 }
             }
         }
 
-        if dirty.ime {
-            let next_ime = self.app.ime_state();
-            if next_ime != self.last_ime {
-                self.last_ime = next_ime.clone();
-                self.shell.send(ShellCmd::SetImeState(next_ime));
-            }
+        if let Some(ime_opt) = diff.ime
+            && (had_applied || ime_opt.is_some())
+        {
+            self.shell.send(ShellCmd::SetImeState(ime_opt.unwrap_or_default()));
+            dirty.a11y = true;
         }
 
-        let next_cursor = self.app.desired_cursor();
-        if self.applied_cursor != Some(next_cursor) {
-            self.applied_cursor = Some(next_cursor);
+        if let Some(next_cursor) = diff.cursor {
             *self.shared.telemetry.current_cursor.lock().unwrap() = next_cursor;
             self.shell.send(ShellCmd::SetCursor(next_cursor));
         }
@@ -1072,10 +1098,10 @@ mod tests {
             UiMsg::PointerHover { position_logical, input_ns, .. } => {
                 format!("hover {position_logical:?} {input_ns}")
             }
-            UiMsg::PopupPointerMotion { slot, position_logical } => {
-                format!("popup {slot:?} {position_logical:?}")
+            UiMsg::PopupPointerMotion { slot, generation, position_logical } => {
+                format!("popup {slot:?} {generation} {position_logical:?}")
             }
-            UiMsg::Touch { id, phase, position_logical, input_ns, input_seq } => {
+            UiMsg::Touch { id, phase, position_logical, input_ns, input_seq, .. } => {
                 format!("touch {id} {phase:?} {position_logical:?} {input_ns} {input_seq}")
             }
             UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq, .. } => {
@@ -1094,7 +1120,7 @@ mod tests {
             source,
             position_logical: [x, 0.0],
             modifiers: KeyModifiers::default(),
-            press_serial: None,
+            press_grant: None,
             input_ns: ns,
             input_seq: ns,
         };
@@ -1102,6 +1128,7 @@ mod tests {
             id,
             phase: PointerPhase::Move,
             position_logical: [x, 0.0],
+            press_grant: None,
             input_ns: ns,
             input_seq: ns,
         };
@@ -1142,8 +1169,9 @@ mod tests {
                 modifiers: KeyModifiers::default(),
                 input_ns: 19,
             },
-            UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, position_logical: [1.0, 1.0] },
-            UiMsg::PopupPointerMotion { slot: PopupSlot::Tooltip, position_logical: [2.0, 2.0] },
+            UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 1, position_logical: [1.0, 1.0] },
+            UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 2, position_logical: [3.0, 3.0] },
+            UiMsg::PopupPointerMotion { slot: PopupSlot::Tooltip, generation: 1, position_logical: [2.0, 2.0] },
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 1.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 2.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(2), offset_y: 3.0 },
@@ -1168,8 +1196,9 @@ mod tests {
                 "touch 2 Move [2.0, 0.0] 11 11",
                 "touch 1 Move [4.0, 0.0] 12 12",
                 "hover None 20",
-                "popup Menu [1.0, 1.0]",
-                "popup Tooltip [2.0, 2.0]",
+                "popup Menu 1 [1.0, 1.0]",
+                "popup Menu 2 [3.0, 3.0]",
+                "popup Tooltip 1 [2.0, 2.0]",
                 "sync 1 2",
                 "sync 2 3",
                 "settled",
@@ -1331,14 +1360,23 @@ mod tests {
     struct RecordingShell {
         cmds: std::sync::Mutex<Vec<&'static str>>,
         cursors: std::sync::Mutex<Vec<CursorIcon>>,
+        closed_popups: std::sync::Mutex<Vec<(PopupSlot, u64)>>,
+        opened_popups: std::sync::Mutex<Vec<PopupOpenSpec>>,
     }
 
     impl ShellHandle for RecordingShell {
         fn send(&self, cmd: ShellCmd) {
             let tag = match cmd {
                 ShellCmd::Minimize => "minimize",
-                ShellCmd::OpenPopup(s) if s.slot == PopupSlot::Menu => "open_menu",
-                ShellCmd::ClosePopup(PopupSlot::Menu) => "close_menu",
+                ShellCmd::OpenPopup(s) => {
+                    let is_menu = s.slot == PopupSlot::Menu;
+                    self.opened_popups.lock().unwrap().push(s);
+                    if is_menu { "open_menu" } else { "open_tooltip" }
+                }
+                ShellCmd::ClosePopup { slot, generation } => {
+                    self.closed_popups.lock().unwrap().push((slot, generation));
+                    if slot == PopupSlot::Menu { "close_menu" } else { "close_tooltip" }
+                }
                 ShellCmd::SetImeState(_) => "ime",
                 ShellCmd::SetCursor(icon) => {
                     self.cursors.lock().unwrap().push(icon);
@@ -1357,6 +1395,8 @@ mod tests {
         SetCursor(CursorIcon),
         ArmTimer(Option<u64>),
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
+        RelayoutMenu(Rect),
+        ReplaceMenu(u64),
     }
 
     struct ToyApp {
@@ -1365,8 +1405,10 @@ mod tests {
         timer_ticks: Arc<std::sync::Mutex<Vec<u64>>>,
         scroll_tx: TransformId,
         drag: DragState,
-        popup_open: bool,
-        popup_hover: Option<usize>,
+        popup_id: Option<u64>,
+        popup_anchor: Rect,
+        popup_content_rev: u64,
+        close_popup_on_snapshot: Option<u32>,
         ime_enabled: bool,
         scroll_offset: f32,
         animating: bool,
@@ -1383,8 +1425,10 @@ mod tests {
                 timer_ticks: Default::default(),
                 scroll_tx,
                 drag: DragState::Idle,
-                popup_open: false,
-                popup_hover: None,
+                popup_id: None,
+                popup_anchor: Rect::new(0.0, 0.0, 40.0, 20.0),
+                popup_content_rev: 1,
+                close_popup_on_snapshot: None,
                 ime_enabled: false,
                 scroll_offset: 0.0,
                 animating: false,
@@ -1437,8 +1481,9 @@ mod tests {
                     )
                 }
                 AppInput::PointerSecondary { .. } => {
-                    self.popup_open = true;
-                    ("secondary", AppDirty { popup: true, ..Default::default() }.into())
+                    self.popup_id = Some(1);
+                    self.popup_content_rev += 1;
+                    ("secondary", InputOutcome::default())
                 }
                 AppInput::PointerHover { .. } => ("hover", InputOutcome::default()),
                 AppInput::Touch { .. } => ("touch", InputOutcome::default()),
@@ -1458,22 +1503,19 @@ mod tests {
                 ),
                 AppInput::Ime { .. } => {
                     self.ime_enabled = true;
-                    ("ime", AppDirty { ime: true, ..Default::default() }.into())
+                    ("ime", InputOutcome::default())
                 }
                 AppInput::PopupMotion { .. } => {
-                    self.popup_hover = Some(1);
-                    ("popup_motion", AppDirty { popup: true, ..Default::default() }.into())
+                    self.popup_content_rev += 1;
+                    ("popup_motion", InputOutcome::default())
                 }
                 AppInput::PopupClick { .. } => (
                     "popup_click",
                     InputOutcome { actions: vec!["popup_click"], ..Default::default() },
                 ),
                 AppInput::PopupDismissed { .. } => {
-                    self.popup_open = false;
-                    (
-                        "popup_dismissed",
-                        AppDirty { popup: true, a11y: true, ..Default::default() }.into(),
-                    )
+                    self.popup_id = None;
+                    ("popup_dismissed", AppDirty { a11y: true, ..Default::default() }.into())
                 }
                 AppInput::WindowFocus(_) => ("window_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (
@@ -1487,8 +1529,11 @@ mod tests {
 
         fn notify(&mut self, event: AppEvent<u32, ToyQuery>) -> NotifyOutcome {
             let (tag, out) = match event {
-                AppEvent::Snapshot { .. } => {
+                AppEvent::Snapshot { snapshot, .. } => {
                     self.animating = true;
+                    if self.close_popup_on_snapshot == Some(*snapshot) {
+                        self.popup_id = None;
+                    }
                     ("snapshot", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::WindowChrome(_) => ("window_chrome", NotifyOutcome::rebuild(true)),
@@ -1535,6 +1580,15 @@ mod tests {
                     let _ = reply.send(Some([1.0, 2.0, 3.0, 4.0]));
                     return NotifyOutcome::default();
                 }
+                AppEvent::Custom { query: ToyQuery::RelayoutMenu(rect), .. } => {
+                    self.popup_anchor = rect;
+                    ("relayout_menu", NotifyOutcome::default())
+                }
+                AppEvent::Custom { query: ToyQuery::ReplaceMenu(id), .. } => {
+                    self.popup_id = Some(id);
+                    self.popup_content_rev += 1;
+                    ("replace_menu", NotifyOutcome::default())
+                }
             };
             self.events.lock().unwrap().push(tag);
             out
@@ -1563,18 +1617,21 @@ mod tests {
         }
 
         fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
-            (slot == PopupSlot::Menu && self.popup_open).then_some(AppPopupDescriptor {
-                id: 1,
-                anchor_rect: Rect::new(0.0, 0.0, 40.0, 20.0),
-                logical_size: [100, 80],
-                grab: true,
-                opened_input_ns: 10,
-                hovered_item: self.popup_hover,
-            })
+            (slot == PopupSlot::Menu)
+                .then_some(self.popup_id)
+                .flatten()
+                .map(|id| AppPopupDescriptor {
+                    id,
+                    anchor_rect: self.popup_anchor,
+                    logical_size: [100, 80],
+                    grab: true,
+                    opened_input_ns: 10,
+                    content_rev: self.popup_content_rev,
+                })
         }
 
         fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
-            (slot == PopupSlot::Menu && self.popup_open)
+            (slot == PopupSlot::Menu && self.popup_id.is_some())
                 .then(|| SceneTransaction::empty(Size::new(100.0, 80.0), scale))
         }
 
@@ -1633,7 +1690,7 @@ mod tests {
             source: PointerSource::Mouse { button: MouseButton::Primary },
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
-            press_serial: Some(1),
+            press_grant: None,
             input_ns: 100,
             input_seq: 1,
         }).unwrap();
@@ -1645,7 +1702,7 @@ mod tests {
             source: PointerSource::Mouse { button: MouseButton::Primary },
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
-            press_serial: None,
+            press_grant: None,
             input_ns: 110,
             input_seq: 2,
         }).unwrap();
@@ -1658,21 +1715,38 @@ mod tests {
                 modifiers: KeyModifiers::default(),
                 input_ns: 120,
             },
-            UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, position_logical: [20.0, 30.0] },
+            UiMsg::PopupPointerMotion {
+                slot: PopupSlot::Menu,
+                generation: 1,
+                position_logical: [20.0, 30.0],
+            },
         ] {
             ui_tx.send(msg).unwrap();
             let _ = sync_ui_barrier(&ui_tx);
         }
         for msg in [
-            UiMsg::PopupPointerClick { slot: PopupSlot::Menu, position_logical: [20.0, 30.0], input_ns: 130 },
-            UiMsg::PopupDismissed { slot: PopupSlot::Menu },
+            UiMsg::PopupPointerClick {
+                slot: PopupSlot::Menu,
+                generation: 1,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                position_logical: [20.0, 30.0],
+                input_ns: 130,
+            },
+            UiMsg::PopupDismissed { slot: PopupSlot::Menu, generation: 1 },
             UiMsg::PointerHover {
                 position_logical: Some([5.0, 6.0]),
                 source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
                 modifiers: KeyModifiers::default(),
                 input_ns: 140,
             },
-            UiMsg::Touch { id: 7, phase: PointerPhase::Down, position_logical: [15.0, 25.0], input_ns: 150, input_seq: 3 },
+            UiMsg::Touch {
+                id: 7,
+                phase: PointerPhase::Down,
+                position_logical: [15.0, 25.0],
+                press_grant: None,
+                input_ns: 150,
+                input_seq: 3,
+            },
             UiMsg::Scroll {
                 position_logical: [15.0, 25.0],
                 delta_logical: [0.0, 24.0],
@@ -1933,6 +2007,79 @@ mod tests {
         let _ = sync_ui_barrier(&ui_tx);
         assert!(tick_rx.recv_timeout(Duration::from_millis(90)).is_err());
         assert_eq!(timer_ticks.lock().unwrap().len(), 1);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn popup_reconciler_closes_on_snapshot_relayouts_same_gen_and_rejects_stale_callbacks() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let sink = Arc::new(RecordingSink::default());
+        let shell = Arc::new(RecordingShell::default());
+        let mut app = ToyApp::new(TransformId::ROOT);
+        app.close_popup_on_snapshot = Some(99);
+        let inputs = Arc::clone(&app.inputs);
+        let handle = spawn_ui_thread(
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            sink.clone(),
+            shell.clone(),
+        );
+
+        ui_tx.send(UiMsg::App(ToyQuery::ReplaceMenu(10), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(shell.opened_popups.lock().unwrap().len(), 1);
+        assert_eq!(shell.opened_popups.lock().unwrap()[0].generation, 10);
+
+        ui_tx
+            .send(UiMsg::App(
+                ToyQuery::RelayoutMenu(Rect::new(40.0, 60.0, 40.0, 20.0)),
+                Delivery::Inline,
+            ))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(shell.opened_popups.lock().unwrap().len(), 2);
+        assert_eq!(shell.opened_popups.lock().unwrap()[1].generation, 10);
+        assert_eq!(
+            shell.opened_popups.lock().unwrap()[1].anchor_rect,
+            Rect::new(40.0, 60.0, 40.0, 20.0)
+        );
+
+        ui_tx.send(UiMsg::App(ToyQuery::ReplaceMenu(11), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(shell.opened_popups.lock().unwrap().last().unwrap().generation, 11);
+
+        ui_tx
+            .send(UiMsg::PopupPointerClick {
+                slot: PopupSlot::Menu,
+                generation: 10,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                position_logical: [10.0, 10.0],
+                input_ns: 200,
+            })
+            .unwrap();
+        ui_tx
+            .send(UiMsg::PopupDismissed { slot: PopupSlot::Menu, generation: 10 })
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(!inputs.lock().unwrap().contains(&"popup_click"));
+        assert!(!inputs.lock().unwrap().contains(&"popup_dismissed"));
+        assert!(shell.closed_popups.lock().unwrap().is_empty());
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(99))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.closed_popups.lock().unwrap(), vec![(PopupSlot::Menu, 11)]);
+        assert!(comp_rx.try_iter().any(|m| matches!(
+            m,
+            CompMsg::PopupScene { slot: PopupSlot::Menu, generation: 11, .. }
+        )));
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join().unwrap();

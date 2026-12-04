@@ -337,14 +337,14 @@ impl WindowChromeInteraction {
         &mut self,
         pos: [f32; 2],
         now_ns: u64,
-        grant: PressGrant,
+        grant: Option<PressGrant>,
     ) -> Option<WindowCommand> {
         if self.drag_click.record((), pos, now_ns) {
             self.pending_move = None;
             (!self.chrome.fullscreen && self.chrome.capabilities.maximize)
                 .then_some(WindowCommand::ToggleMaximize)
         } else {
-            self.pending_move = Some((pos, grant));
+            self.pending_move = grant.map(|g| (pos, g));
             None
         }
     }
@@ -380,10 +380,12 @@ impl WindowChromeInteraction {
     ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
-                let grant = PressGrant::issue(event.press_serial.unwrap_or(0));
+                let grant = event.take_press_grant();
+                let has_grant = grant.is_some();
                 Some(match self.drag_region_down(event.pos, event.now_ns, grant) {
                     Some(cmd) => Update::intent(make_msg(cmd)),
-                    None => Update::consumed().with_capture(),
+                    None if has_grant => Update::consumed().with_capture(),
+                    None => Update::consumed(),
                 })
             }
             PointerPhase::Down if control.is_some() => {
@@ -615,20 +617,32 @@ mod tests {
 
     #[test]
     fn interaction_handles_drag_double_click_right_click_capabilities_and_button_cancel() {
+        use crate::update::PressAuthority;
+        let grant = |serial| {
+            PressGrant::from_native_boundary(PressAuthority::Headless {
+                contact_id: 1,
+                press_gen: u64::from(serial),
+                serial,
+            })
+        };
         let mut chrome = WindowChromeInteraction::new();
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000, PressGrant::issue(7)), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000, Some(grant(7))), None);
         assert_eq!(chrome.drag_region_move([402.0, 20.0]), Some(None));
         assert_eq!(
             chrome.drag_region_move([406.0, 20.0]),
-            Some(Some(WindowCommand::StartMove(PressGrant::issue(7))))
+            Some(Some(WindowCommand::StartMove(grant(7))))
         );
         assert!(!chrome.drag_region_up());
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 10_000_000, PressGrant::issue(8)), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 2_000_000, None), None);
+        assert_eq!(chrome.drag_region_move([420.0, 20.0]), None);
+        assert!(!chrome.drag_region_up());
+
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 400_000_000, Some(grant(8))), None);
         assert!(chrome.drag_region_up());
         assert_eq!(
-            chrome.drag_region_down([401.0, 21.0], 120_000_000, PressGrant::issue(9)),
+            chrome.drag_region_down([401.0, 21.0], 500_000_000, Some(grant(9))),
             Some(WindowCommand::ToggleMaximize)
         );
 
@@ -650,10 +664,10 @@ mod tests {
             },
         ));
         assert_eq!(chrome.drag_region_secondary_click([420.0, 18.0]), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000, PressGrant::issue(10)), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000, Some(grant(10))), None);
         assert!(chrome.drag_region_up());
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000, PressGrant::issue(11)), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000, PressGrant::issue(12)), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000, Some(grant(11))), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000, Some(grant(12))), None);
         assert!(chrome.cancel());
         assert!(!chrome.cancel());
     }

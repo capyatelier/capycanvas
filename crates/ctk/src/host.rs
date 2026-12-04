@@ -660,6 +660,7 @@ where
             ),
         )
     };
+    let (source, phase) = (event.source, event.phase);
     let upd = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_with_hit(&mut ctx, event, hit_for_event)
@@ -669,9 +670,11 @@ where
     let shell = state.as_mut();
     if requests_capture {
         shell.set_capture_cursor(down_cursor.or(shell.hovered_cursor));
-    } else if releases_capture || matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
+    } else if releases_capture
+        || matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
+    {
         shell.set_capture_cursor(None);
-        shell.pointer.on_end(event.source, event.phase);
+        shell.pointer.on_end(source, phase);
     }
     if shell.window_control_states(components) != prev_wc {
         out.needs_rebuild = true;
@@ -681,7 +684,7 @@ where
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
-    if matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
+    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
         && shell.settle_moving_glass()
     {
         out.glass_changed = true;

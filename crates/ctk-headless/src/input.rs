@@ -92,6 +92,11 @@ pub enum HeadlessEvent {
         slot: PopupSlot,
         position_logical: [f32; 2],
     },
+    PopupPen {
+        slot: PopupSlot,
+        phase: PenPhase,
+        position_logical: [f32; 2],
+    },
     PopupConfigure {
         slot: PopupSlot,
         logical_size: [u32; 2],

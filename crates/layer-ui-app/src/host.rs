@@ -315,6 +315,11 @@ impl WorkspaceHost {
     }
     pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
     pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
+    pub fn popup_content_rev(&self, dark: Option<bool>) -> u64 {
+        let hover = self.hovered_popup_item().map_or(u64::MAX, |i| i as u64);
+        let colors = self.resolved_theme(dark).colors_fingerprint();
+        ctk::hash_key((self.state.popups.content_rev(), hover, colors))
+    }
     pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
         self.state.panels.inline_rename_editor().map(|(_, e)| e)
     }

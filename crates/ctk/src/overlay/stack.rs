@@ -306,6 +306,7 @@ pub struct PopupStack<M, A> {
     opener: Option<(MountId, Option<NodeId>)>,
     tooltip: TooltipPhase<M, A>,
     next_id: u64,
+    content_rev: u64,
 }
 
 impl<M, A> Default for PopupStack<M, A> {
@@ -316,6 +317,7 @@ impl<M, A> Default for PopupStack<M, A> {
             opener: None,
             tooltip: TooltipPhase::Idle,
             next_id: 1,
+            content_rev: 1,
         }
     }
 }
@@ -323,6 +325,14 @@ impl<M, A> Default for PopupStack<M, A> {
 impl<M, A> PopupStack<M, A> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn content_rev(&self) -> u64 {
+        self.content_rev
+    }
+
+    fn bump_content_rev(&mut self) {
+        self.content_rev = self.content_rev.wrapping_add(1).max(1);
     }
 
     pub fn menu(&self) -> Option<&PopupModel<M, A>> {
@@ -357,6 +367,7 @@ impl<M, A> PopupStack<M, A> {
             return false;
         }
         *slot = index;
+        self.bump_content_rev();
         true
     }
 
@@ -413,6 +424,7 @@ impl<M, A> PopupStack<M, A> {
         self.menus.push(model);
         self.highlighted.push(initial_hi);
         self.opener = None;
+        self.bump_content_rev();
         self.menus.first().unwrap()
     }
 
@@ -457,6 +469,7 @@ impl<M, A> PopupStack<M, A> {
         let first = model.first_interactive();
         self.menus.push(model);
         self.highlighted.push(first);
+        self.bump_content_rev();
         true
     }
 
@@ -466,6 +479,7 @@ impl<M, A> PopupStack<M, A> {
         }
         self.menus.pop();
         self.highlighted.pop();
+        self.bump_content_rev();
         true
     }
 
@@ -517,6 +531,7 @@ impl<M, A> PopupStack<M, A> {
         };
         let id = self.alloc_id();
         self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, now_ns));
+        self.bump_content_rev();
         true
     }
 
@@ -540,6 +555,7 @@ impl<M, A> PopupStack<M, A> {
         }
         let id = self.alloc_id();
         self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, input_ns));
+        self.bump_content_rev();
         true
     }
 
@@ -550,12 +566,16 @@ impl<M, A> PopupStack<M, A> {
         self.menus.clear();
         self.highlighted.clear();
         self.opener = None;
+        self.bump_content_rev();
         true
     }
 
     pub fn close_tooltip(&mut self) -> bool {
         let was_visible = matches!(self.tooltip, TooltipPhase::Visible(_));
         self.tooltip = TooltipPhase::Idle;
+        if was_visible {
+            self.bump_content_rev();
+        }
         was_visible
     }
 

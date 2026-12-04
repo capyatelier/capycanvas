@@ -1,9 +1,31 @@
 use ctk_runtime::router::{PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind};
+use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use wayland_client::backend::ObjectId;
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TabletSurface {
+    #[default]
+    None,
+    Toplevel,
+    Popup(PopupSurface),
+}
+
+impl TabletSurface {
+    pub(crate) fn popup(self) -> Option<PopupSurface> {
+        match self {
+            Self::Popup(ps) => Some(ps),
+            Self::None | Self::Toplevel => None,
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TabletMetadata {
@@ -24,7 +46,7 @@ pub(crate) struct ToolState {
     pub(crate) has_rotation: bool,
     pub(crate) has_distance: bool,
     pub(crate) active_tablet: Option<ObjectId>,
-    pub(crate) on_toplevel: bool,
+    pub(crate) surface: TabletSurface,
     is_down: bool,
     pub(crate) pending_down: bool,
     pub(crate) pending_down_serial: Option<u32>,
@@ -53,7 +75,7 @@ impl ToolState {
             has_rotation: false,
             has_distance: false,
             active_tablet: None,
-            on_toplevel: false,
+            surface: TabletSurface::None,
             is_down: false,
             pending_down: false,
             pending_down_serial: None,
@@ -113,6 +135,7 @@ pub(crate) struct TabletRegistry {
 
 pub(crate) struct CommittedPenFrame {
     pub(crate) device_id: u64,
+    pub(crate) surface: TabletSurface,
     pub(crate) logical_position: [f32; 2],
     pub(crate) sample: Option<PenSample>,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
@@ -178,12 +201,13 @@ impl TabletRegistry {
             }
         } else if tool.is_down {
             Some(PenContactPhase::Move)
-        } else if tool.pending_motion || tool.on_toplevel {
+        } else if tool.pending_motion || tool.surface.is_active() {
             Some(PenContactPhase::Hover)
         } else {
             None
         };
 
+        let surface = tool.surface;
         tool.pending_down = false;
         tool.pending_up = false;
         tool.pending_leave = false;
@@ -223,6 +247,7 @@ impl TabletRegistry {
 
         Some(CommittedPenFrame {
             device_id,
+            surface,
             logical_position,
             sample,
             button_serials,

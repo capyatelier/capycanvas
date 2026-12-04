@@ -1,8 +1,8 @@
 use crate::state::{
-    CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, RuntimeCore, ShellUiMsg,
-    ShellUiSender,
+    CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, PopupSurface, RuntimeCore,
+    ShellUiMsg, ShellUiSender,
 };
-use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource};
+use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource, PressGrant};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -39,18 +39,6 @@ pub enum PenContactPhase {
     Move,
     Up,
     Cancel,
-}
-
-impl PenContactPhase {
-    const fn to_pointer_phase(self) -> Option<PointerPhase> {
-        match self {
-            Self::Down => Some(PointerPhase::Down),
-            Self::Move => Some(PointerPhase::Move),
-            Self::Up => Some(PointerPhase::Up),
-            Self::Cancel => Some(PointerPhase::Cancel),
-            Self::Hover => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,12 +108,14 @@ pub trait ContentEventSink: Send + Sync + 'static {
 enum CaptureTarget {
     Ui,
     Content,
+    Popup(PopupSurface),
+    PopupDismissal,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum RouterInput {
     PointerEnter {
-        surface: Option<PopupSlot>,
+        surface: Option<PopupSurface>,
         position_logical: [f32; 2],
     },
     PointerMove {
@@ -142,15 +132,18 @@ pub enum RouterInput {
         pressed: bool,
         scale: f32,
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         time: InputTimestamp,
     },
     PopupPointerMotion {
         slot: PopupSlot,
+        generation: u64,
         position_logical: [f32; 2],
     },
     PopupPointerClick {
         slot: PopupSlot,
+        generation: u64,
+        source: PointerSource,
         position_logical: [f32; 2],
         time_ns: u64,
     },
@@ -162,10 +155,11 @@ pub enum RouterInput {
     },
     Touch {
         slot: i32,
-        surface: Option<PopupSlot>,
+        surface: Option<PopupSurface>,
         phase: PointerPhase,
         position_logical: Option<[f32; 2]>,
         scale: f32,
+        press_grant: Option<PressGrant>,
         time: InputTimestamp,
     },
     TouchCancelAll {
@@ -192,7 +186,10 @@ pub enum RouterInput {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RouterAction {
-    DismissPopup(PopupSlot),
+    DismissPopup {
+        slot: PopupSlot,
+        generation: u64,
+    },
     ContentPointer {
         id: u64,
         phase: PointerPhase,
@@ -220,17 +217,17 @@ pub struct InputRouter {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
-    pointer_surface: Option<PopupSlot>,
+    pointer_surface: Option<PopupSurface>,
     pointer_logical: [f32; 2],
     pointer_capture: Option<(CaptureTarget, MouseButton)>,
     pointer_over_chrome: bool,
     touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
     next_touch_id: u64,
-    pen_captured_by_ui: HashMap<u64, [f32; 2]>,
+    pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
     pinch_scale: f32,
-    menu_open: bool,
-    tooltip_open: bool,
+    menu_generation: Option<u64>,
+    tooltip_generation: Option<u64>,
 }
 
 impl InputRouter {
@@ -249,11 +246,11 @@ impl InputRouter {
             pointer_over_chrome: false,
             touch_contacts: HashMap::new(),
             next_touch_id: 1,
-            pen_captured_by_ui: HashMap::new(),
+            pen_captures: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: 1.0,
-            menu_open: false,
-            tooltip_open: false,
+            menu_generation: None,
+            tooltip_generation: None,
         }
     }
 
@@ -261,7 +258,7 @@ impl InputRouter {
         self.pointer_logical
     }
 
-    pub fn pointer_surface(&self) -> Option<PopupSlot> {
+    pub fn pointer_surface(&self) -> Option<PopupSurface> {
         self.pointer_surface
     }
 
@@ -278,7 +275,19 @@ impl InputRouter {
     }
 
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
-        self.pen_captured_by_ui.insert(tool_id, self.pointer_logical);
+        self.pen_captures
+            .insert(tool_id, (self.pointer_logical, CaptureTarget::Ui));
+    }
+
+    pub fn popup_generation(&self, slot: PopupSlot) -> Option<u64> {
+        match slot {
+            PopupSlot::Menu => self.menu_generation,
+            PopupSlot::Tooltip => self.tooltip_generation,
+        }
+    }
+
+    fn matches_popup(&self, surface: PopupSurface) -> bool {
+        self.popup_generation(surface.slot) == Some(surface.generation)
     }
 
     pub fn try_secondary_click(
@@ -292,7 +301,7 @@ impl InputRouter {
         if !self.hits_ui(pos) {
             return false;
         }
-        if self.menu_open {
+        if self.menu_generation.is_some() {
             self.dismiss_popup(PopupSlot::Menu, &mut emit);
         }
         self.note_ui_input(input_ns);
@@ -329,14 +338,22 @@ impl InputRouter {
                     id: contact_id,
                     phase: PointerPhase::Cancel,
                     position_logical: pos,
+                    press_grant: None,
                     input_ns,
                     input_seq,
                 });
             }
         }
-        let pen_entries: Vec<(u64, [f32; 2])> = self.pen_captured_by_ui.drain().collect();
+        let pen_entries: Vec<(u64, [f32; 2])> = self
+            .pen_captures
+            .iter()
+            .filter_map(|(&tool_id, &(pos, target))| {
+                (target == CaptureTarget::Ui).then_some((tool_id, pos))
+            })
+            .collect();
         let mut pen_tools = Vec::with_capacity(pen_entries.len());
         for (tool_id, pos) in pen_entries {
+            self.pen_captures.remove(&tool_id);
             pen_tools.push(tool_id);
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,
@@ -350,12 +367,15 @@ impl InputRouter {
         (ui_touch_slots, pen_tools)
     }
 
-    pub fn set_popup_open(&mut self, slot: PopupSlot, open: bool) {
+    pub fn set_popup_generation(&mut self, slot: PopupSlot, generation: Option<u64>) {
         match slot {
-            PopupSlot::Menu => self.menu_open = open,
-            PopupSlot::Tooltip => self.tooltip_open = open,
+            PopupSlot::Menu => self.menu_generation = generation,
+            PopupSlot::Tooltip => self.tooltip_generation = generation,
         }
-        if !open && self.pointer_surface == Some(slot) {
+        if let Some(ps) = self.pointer_surface
+            && ps.slot == slot
+            && Some(ps.generation) != generation
+        {
             self.pointer_surface = None;
         }
     }
@@ -403,9 +423,12 @@ impl InputRouter {
     }
 
     fn dismiss_popup(&mut self, slot: PopupSlot, emit: &mut impl FnMut(RouterAction)) {
-        self.set_popup_open(slot, false);
-        self.ui_tx.send(ShellUiMsg::PopupDismissed { slot });
-        emit(RouterAction::DismissPopup(slot));
+        let Some(generation) = self.popup_generation(slot) else {
+            return;
+        };
+        self.set_popup_generation(slot, None);
+        self.ui_tx.send(ShellUiMsg::PopupDismissed { slot, generation });
+        emit(RouterAction::DismissPopup { slot, generation });
     }
 
     fn deliver_ui_pointer(
@@ -414,7 +437,7 @@ impl InputRouter {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         input_ns: u64,
     ) {
         self.note_ui_input(input_ns);
@@ -438,7 +461,7 @@ impl InputRouter {
             source,
             position_logical,
             modifiers,
-            press_serial,
+            press_grant,
             input_ns,
             input_seq,
         });
@@ -452,6 +475,7 @@ impl InputRouter {
         phase: PointerPhase,
         position_logical: [f32; 2],
         scale: f32,
+        press_grant: Option<PressGrant>,
         time: InputTimestamp,
         emit: &mut impl FnMut(RouterAction),
     ) {
@@ -475,6 +499,7 @@ impl InputRouter {
                     id,
                     phase,
                     position_logical,
+                    press_grant,
                     input_ns: time.ui_ns,
                     input_seq,
                 });
@@ -485,6 +510,7 @@ impl InputRouter {
                 position_physical: [position_logical[0] * scale, position_logical[1] * scale],
                 time_ns: time.content_ns,
             }),
+            CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
         }
     }
 
@@ -496,11 +522,14 @@ impl InputRouter {
             } => {
                 self.pointer_surface = surface;
                 self.pointer_logical = position_logical;
-                if let Some(slot) = surface {
-                    self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                        slot,
-                        position_logical,
-                    });
+                if let Some(ps) = surface {
+                    if self.matches_popup(ps) {
+                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            position_logical,
+                        });
+                    }
                 } else {
                     *self.shared.telemetry.observed_pointer.lock().unwrap() =
                         Some(position_logical);
@@ -513,11 +542,27 @@ impl InputRouter {
                 time,
             } => {
                 self.pointer_logical = position_logical;
-                if let Some(slot) = self.pointer_surface {
-                    self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                        slot,
-                        position_logical,
-                    });
+                if let Some((CaptureTarget::Popup(ps), _)) = self.pointer_capture {
+                    if self.pointer_surface == Some(ps) && self.matches_popup(ps) {
+                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            position_logical,
+                        });
+                    }
+                    return;
+                }
+                if matches!(self.pointer_capture, Some((CaptureTarget::PopupDismissal, _))) {
+                    return;
+                }
+                if let Some(ps) = self.pointer_surface {
+                    if self.matches_popup(ps) {
+                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            position_logical,
+                        });
+                    }
                     return;
                 }
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
@@ -542,6 +587,7 @@ impl InputRouter {
                         ],
                         time_ns: time.content_ns,
                     }),
+                    Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _)) => {}
                     None if self.hits_ui(position_logical) => {
                         self.pointer_over_chrome = true;
                         self.note_ui_input(time.ui_ns);
@@ -555,7 +601,7 @@ impl InputRouter {
                         });
                     }
                     None => {
-                        if self.pointer_over_chrome || self.tooltip_open {
+                        if self.pointer_over_chrome || self.tooltip_generation.is_some() {
                             self.pointer_over_chrome = false;
                             self.ui_tx.send(ShellUiMsg::PointerHover {
                                 position_logical: None,
@@ -588,22 +634,43 @@ impl InputRouter {
                 pressed,
                 scale,
                 modifiers,
-                press_serial,
+                press_grant,
                 time,
             } => {
-                if let Some(slot) = self.pointer_surface {
-                    if pressed && button == MouseButton::Primary {
-                        self.note_ui_input(time.ui_ns);
-                        self.ui_tx.send(ShellUiMsg::PopupPointerClick {
-                            slot,
-                            position_logical: self.pointer_logical,
-                            input_ns: time.ui_ns,
-                        });
+                if let Some(ps) = self.pointer_surface {
+                    if pressed {
+                        if button == MouseButton::Primary && self.matches_popup(ps) {
+                            self.pointer_capture = Some((CaptureTarget::Popup(ps), button));
+                            self.note_ui_input(time.ui_ns);
+                            self.ui_tx.send(ShellUiMsg::PopupPointerClick {
+                                slot: ps.slot,
+                                generation: ps.generation,
+                                source: PointerSource::Mouse { button },
+                                position_logical: self.pointer_logical,
+                                input_ns: time.ui_ns,
+                            });
+                        }
+                    } else if matches!(
+                        self.pointer_capture,
+                        Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _))
+                    ) {
+                        self.pointer_capture = None;
                     }
                     return;
                 }
-                if pressed && self.menu_open {
+                if pressed && self.menu_generation.is_some() {
                     self.dismiss_popup(PopupSlot::Menu, &mut emit);
+                    self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
+                    return;
+                }
+                if !pressed
+                    && matches!(
+                        self.pointer_capture,
+                        Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _))
+                    )
+                {
+                    self.pointer_capture = None;
+                    return;
                 }
                 let pos = self.pointer_logical;
                 let target = if pressed {
@@ -631,7 +698,7 @@ impl InputRouter {
                         PointerSource::Mouse { button },
                         pos,
                         modifiers,
-                        pressed.then_some(press_serial).flatten(),
+                        if pressed { press_grant } else { None },
                         time.ui_ns,
                     ),
                     CaptureTarget::Content => emit(RouterAction::ContentPointer {
@@ -641,28 +708,39 @@ impl InputRouter {
                         position_physical: [pos[0] * scale, pos[1] * scale],
                         time_ns: time.content_ns,
                     }),
+                    CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
                 }
             }
             RouterInput::PopupPointerMotion {
                 slot,
+                generation,
                 position_logical,
             } => {
-                self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                    slot,
-                    position_logical,
-                });
+                if self.matches_popup(PopupSurface { slot, generation }) {
+                    self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                        slot,
+                        generation,
+                        position_logical,
+                    });
+                }
             }
             RouterInput::PopupPointerClick {
                 slot,
+                generation,
+                source,
                 position_logical,
                 time_ns,
             } => {
-                self.note_ui_input(time_ns);
-                self.ui_tx.send(ShellUiMsg::PopupPointerClick {
-                    slot,
-                    position_logical,
-                    input_ns: time_ns,
-                });
+                if self.matches_popup(PopupSurface { slot, generation }) {
+                    self.note_ui_input(time_ns);
+                    self.ui_tx.send(ShellUiMsg::PopupPointerClick {
+                        slot,
+                        generation,
+                        source,
+                        position_logical,
+                        input_ns: time_ns,
+                    });
+                }
             }
             RouterInput::Scroll {
                 position_logical,
@@ -711,29 +789,41 @@ impl InputRouter {
                 phase,
                 position_logical,
                 scale,
+                press_grant,
                 time,
             } => match phase {
                 PointerPhase::Down => {
                     let pos = position_logical.unwrap_or([0.0, 0.0]);
-                    if surface == Some(PopupSlot::Menu) {
-                        self.note_ui_input(time.ui_ns);
-                        self.ui_tx.send(ShellUiMsg::PopupPointerClick {
-                            slot: PopupSlot::Menu,
-                            position_logical: pos,
-                            input_ns: time.ui_ns,
-                        });
+                    let contact_id = self.next_touch_id;
+                    self.next_touch_id += 1;
+                    if let Some(ps) = surface {
+                        let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) {
+                            self.note_ui_input(time.ui_ns);
+                            self.ui_tx.send(ShellUiMsg::PopupPointerClick {
+                                slot: ps.slot,
+                                generation: ps.generation,
+                                source: PointerSource::Touch { id: contact_id },
+                                position_logical: pos,
+                                input_ns: time.ui_ns,
+                            });
+                            CaptureTarget::Popup(ps)
+                        } else {
+                            CaptureTarget::PopupDismissal
+                        };
+                        self.touch_contacts.insert(slot, (contact_id, pos, target));
                         return;
                     }
-                    if self.menu_open {
+                    if self.menu_generation.is_some() {
                         self.dismiss_popup(PopupSlot::Menu, &mut emit);
+                        self.touch_contacts
+                            .insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal));
+                        return;
                     }
                     let target = if self.hits_ui(pos) {
                         CaptureTarget::Ui
                     } else {
                         CaptureTarget::Content
                     };
-                    let contact_id = self.next_touch_id;
-                    self.next_touch_id += 1;
                     if let Some((stale_id, stale_pos, stale_target)) =
                         self.touch_contacts.insert(slot, (contact_id, pos, target))
                     {
@@ -743,6 +833,7 @@ impl InputRouter {
                             PointerPhase::Cancel,
                             stale_pos,
                             scale,
+                            None,
                             time,
                             &mut emit,
                         );
@@ -753,6 +844,7 @@ impl InputRouter {
                         PointerPhase::Down,
                         pos,
                         scale,
+                        press_grant,
                         time,
                         &mut emit,
                     );
@@ -771,6 +863,7 @@ impl InputRouter {
                         PointerPhase::Move,
                         pos,
                         scale,
+                        None,
                         time,
                         &mut emit,
                     );
@@ -784,7 +877,7 @@ impl InputRouter {
                         Some(p) if p[0].is_finite() && p[1].is_finite() => p,
                         _ => last_pos,
                     };
-                    self.deliver_touch(target, contact_id, phase, pos, scale, time, &mut emit);
+                    self.deliver_touch(target, contact_id, phase, pos, scale, None, time, &mut emit);
                 }
             },
             RouterInput::TouchCancelAll { scale, time } => {
@@ -797,6 +890,7 @@ impl InputRouter {
                         PointerPhase::Cancel,
                         pos,
                         scale,
+                        None,
                         time,
                         &mut emit,
                     );
@@ -840,9 +934,9 @@ impl InputRouter {
             }
             RouterInput::Key { key, time_ns } => {
                 if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
-                    && (self.menu_open || self.tooltip_open)
+                    && (self.menu_generation.is_some() || self.tooltip_generation.is_some())
                 {
-                    let slot = if self.menu_open {
+                    let slot = if self.menu_generation.is_some() {
                         PopupSlot::Menu
                     } else {
                         PopupSlot::Tooltip
@@ -870,71 +964,133 @@ impl InputRouter {
     pub fn route_pen(
         &mut self,
         tool_id: u64,
+        surface: Option<PopupSurface>,
         phase: PenContactPhase,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> bool {
-        if phase == PenContactPhase::Down && self.menu_open {
-            self.dismiss_popup(PopupSlot::Menu, &mut emit);
-        }
-        let hits_ui = matches!(phase, PenContactPhase::Down | PenContactPhase::Hover)
-            && self.hits_ui(position_logical);
-        let deliver_to_content = match phase {
-            PenContactPhase::Down => {
-                if hits_ui {
-                    self.pen_captured_by_ui.insert(tool_id, position_logical);
-                    false
-                } else {
-                    self.pen_captured_by_ui.remove(&tool_id);
-                    true
-                }
-            }
+        match phase {
             PenContactPhase::Move => {
-                if let Some(pos) = self.pen_captured_by_ui.get_mut(&tool_id) {
-                    *pos = position_logical;
-                    false
-                } else {
-                    true
+                let Some((pos, target)) = self.pen_captures.get_mut(&tool_id) else {
+                    return true;
+                };
+                *pos = position_logical;
+                match *target {
+                    CaptureTarget::Ui => {
+                        self.deliver_ui_pointer(
+                            PointerPhase::Move,
+                            PointerSource::Pen { tool_id },
+                            position_logical,
+                            modifiers,
+                            None,
+                            input_ns,
+                        );
+                    }
+                    CaptureTarget::Popup(ps) => {
+                        if surface == Some(ps) && self.matches_popup(ps) {
+                            self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                                slot: ps.slot,
+                                generation: ps.generation,
+                                position_logical,
+                            });
+                        }
+                    }
+                    CaptureTarget::PopupDismissal | CaptureTarget::Content => {}
                 }
+                false
             }
             PenContactPhase::Up | PenContactPhase::Cancel => {
-                self.pen_captured_by_ui.remove(&tool_id).is_none()
-            }
-            PenContactPhase::Hover => !self.pen_captured_by_ui.contains_key(&tool_id) && !hits_ui,
-        };
-        if deliver_to_content {
-            if self.pen_over_chrome {
-                self.pen_over_chrome = false;
-                self.ui_tx.send(ShellUiMsg::PointerHover {
-                    position_logical: None,
-                    source: None,
-                    modifiers,
-                    input_ns,
-                });
-            }
-            return true;
-        }
-        match phase.to_pointer_phase() {
-            Some(contact_phase) => {
-                if contact_phase == PointerPhase::Cancel {
-                    self.pen_over_chrome = false;
+                let Some((_, target)) = self.pen_captures.remove(&tool_id) else {
+                    return true;
+                };
+                if target == CaptureTarget::Ui {
+                    let contact_phase = if phase == PenContactPhase::Cancel {
+                        self.pen_over_chrome = false;
+                        PointerPhase::Cancel
+                    } else {
+                        PointerPhase::Up
+                    };
+                    self.deliver_ui_pointer(
+                        contact_phase,
+                        PointerSource::Pen { tool_id },
+                        position_logical,
+                        modifiers,
+                        None,
+                        input_ns,
+                    );
                 }
-                self.deliver_ui_pointer(
-                    contact_phase,
-                    PointerSource::Pen { tool_id },
-                    position_logical,
-                    modifiers,
-                    (contact_phase == PointerPhase::Down)
-                        .then_some(press_serial)
-                        .flatten(),
-                    input_ns,
-                );
+                false
             }
-            None => {
-                if hits_ui {
+            PenContactPhase::Down => {
+                if let Some(ps) = surface {
+                    if self.matches_popup(ps) {
+                        self.pen_captures
+                            .insert(tool_id, (position_logical, CaptureTarget::Popup(ps)));
+                        self.note_ui_input(input_ns);
+                        self.ui_tx.send(ShellUiMsg::PopupPointerClick {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            source: PointerSource::Pen { tool_id },
+                            position_logical,
+                            input_ns,
+                        });
+                    } else {
+                        self.pen_captures
+                            .insert(tool_id, (position_logical, CaptureTarget::PopupDismissal));
+                    }
+                    return false;
+                }
+                if self.menu_generation.is_some() {
+                    self.dismiss_popup(PopupSlot::Menu, &mut emit);
+                    self.pen_captures
+                        .insert(tool_id, (position_logical, CaptureTarget::PopupDismissal));
+                    return false;
+                }
+                if self.hits_ui(position_logical) {
+                    self.pen_captures
+                        .insert(tool_id, (position_logical, CaptureTarget::Ui));
+                    self.deliver_ui_pointer(
+                        PointerPhase::Down,
+                        PointerSource::Pen { tool_id },
+                        position_logical,
+                        modifiers,
+                        press_grant,
+                        input_ns,
+                    );
+                    return false;
+                }
+                self.pen_captures.remove(&tool_id);
+                if self.pen_over_chrome {
+                    self.pen_over_chrome = false;
+                    self.ui_tx.send(ShellUiMsg::PointerHover {
+                        position_logical: None,
+                        source: None,
+                        modifiers,
+                        input_ns,
+                    });
+                }
+                true
+            }
+            PenContactPhase::Hover => {
+                if self.pen_captures.contains_key(&tool_id) {
+                    emit(RouterAction::ContentPointerHover(None));
+                    return false;
+                }
+                if let Some(ps) = surface {
+                    if self.matches_popup(ps) {
+                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            position_logical,
+                        });
+                    }
+                    emit(RouterAction::ContentPointerHover(None));
+                    return false;
+                }
+                if self.hits_ui(position_logical) {
                     self.pen_over_chrome = true;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: Some(position_logical),
@@ -942,15 +1098,25 @@ impl InputRouter {
                         modifiers,
                         input_ns,
                     });
+                    emit(RouterAction::ContentPointerHover(None));
+                    return false;
                 }
-                emit(RouterAction::ContentPointerHover(None));
+                if self.pen_over_chrome {
+                    self.pen_over_chrome = false;
+                    self.ui_tx.send(ShellUiMsg::PointerHover {
+                        position_logical: None,
+                        source: None,
+                        modifiers,
+                        input_ns,
+                    });
+                }
+                true
             }
         }
-        false
     }
 
     pub fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
-        if self.pen_captured_by_ui.remove(&tool_id).is_some() {
+        if self.pen_captures.remove(&tool_id).is_some() {
             self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
         }
         if self.pen_over_chrome {
@@ -966,7 +1132,7 @@ impl InputRouter {
     }
 
     pub fn pen_removed(&mut self, tool_id: u64) {
-        if self.pen_captured_by_ui.remove(&tool_id).is_some() {
+        if self.pen_captures.remove(&tool_id).is_some() {
             self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
         }
     }
@@ -975,9 +1141,11 @@ impl InputRouter {
 pub fn dispatch_content_action(
     sink: Option<&Arc<dyn ContentEventSink>>,
     action: RouterAction,
-) -> Option<PopupSlot> {
+) -> Option<PopupSurface> {
     let event = match action {
-        RouterAction::DismissPopup(slot) => return Some(slot),
+        RouterAction::DismissPopup { slot, generation } => {
+            return Some(PopupSurface { slot, generation });
+        }
         RouterAction::ContentPointer {
             id,
             phase,
@@ -1080,6 +1248,7 @@ mod tests {
             let mut actions = Vec::new();
             let to_content = self.router.route_pen(
                 tool,
+                None,
                 phase,
                 pos,
                 KeyModifiers::default(),
@@ -1089,6 +1258,14 @@ mod tests {
             );
             (to_content, actions)
         }
+    }
+
+    fn test_grant(serial: u32) -> PressGrant {
+        PressGrant::from_native_boundary(ctk::PressAuthority::Headless {
+            contact_id: 1,
+            press_gen: u64::from(serial),
+            serial,
+        })
     }
 
     #[test]
@@ -1131,7 +1308,7 @@ mod tests {
                 pressed: true,
                 scale: 2.0,
                 modifiers: mods,
-                press_serial: Some(42),
+                press_grant: Some(test_grant(42)),
                 time: InputTimestamp::same(20),
             })
             .is_empty()
@@ -1143,9 +1320,9 @@ mod tests {
                 source: PointerSource::Mouse {
                     button: MouseButton::Primary
                 },
-                press_serial: Some(42),
+                press_grant: Some(ref g),
                 ..
-            }
+            } if g.serial() == Some(42)
         ));
 
         assert!(
@@ -1165,7 +1342,7 @@ mod tests {
                     button: MouseButton::Primary
                 },
                 position_logical: [500.0, 400.0],
-                press_serial: None,
+                press_grant: None,
                 ..
             }
         ));
@@ -1176,7 +1353,7 @@ mod tests {
                 pressed: false,
                 scale: 2.0,
                 modifiers: mods,
-                press_serial: None,
+                press_grant: None,
                 time: InputTimestamp::same(40),
             })
             .is_empty()
@@ -1197,7 +1374,7 @@ mod tests {
             pressed: true,
             scale: 2.0,
             modifiers: mods,
-            press_serial: Some(43),
+            press_grant: Some(test_grant(43)),
             time: InputTimestamp::new(50, 55),
         });
         assert_eq!(
@@ -1232,7 +1409,7 @@ mod tests {
             pressed: false,
             scale: 2.0,
             modifiers: mods,
-            press_serial: None,
+            press_grant: None,
             time: InputTimestamp::new(70, 75),
         });
         assert_eq!(
@@ -1265,6 +1442,7 @@ mod tests {
                 phase: PointerPhase::Down,
                 position_logical: Some([50.0, 50.0]),
                 scale: 1.0,
+                press_grant: Some(test_grant(51)),
                 time: InputTimestamp::same(100),
             })
             .is_empty()
@@ -1273,9 +1451,10 @@ mod tests {
             ShellUiMsg::Touch {
                 id,
                 phase: PointerPhase::Down,
+                press_grant: Some(ref g),
                 ..
-            } => id,
-            _ => panic!("expected ShellUiMsg::Touch Down"),
+            } if g.serial() == Some(51) => id,
+            _ => panic!("expected ShellUiMsg::Touch Down with grant"),
         };
         let content_down = f.send(RouterInput::Touch {
             slot: 1,
@@ -1283,6 +1462,7 @@ mod tests {
             phase: PointerPhase::Down,
             position_logical: Some([500.0, 500.0]),
             scale: 1.5,
+            press_grant: None,
             time: InputTimestamp::same(105),
         });
         let content_touch_id = match content_down.as_slice() {
@@ -1305,6 +1485,7 @@ mod tests {
                 phase: PointerPhase::Move,
                 position_logical: Some([600.0, 600.0]),
                 scale: 1.0,
+                press_grant: None,
                 time: InputTimestamp::same(110),
             })
             .is_empty()
@@ -1404,7 +1585,7 @@ mod tests {
             pressed: true,
             scale: 1.0,
             modifiers: mods,
-            press_serial: None,
+            press_grant: None,
             time: InputTimestamp::same(20),
         });
         while f.ui_rx.try_recv().is_ok() {}
@@ -1461,7 +1642,7 @@ mod tests {
             pressed: false,
             scale: 1.0,
             modifiers: mods,
-            press_serial: None,
+            press_grant: None,
             time: InputTimestamp::same(40),
         });
         assert!(f.shared.ui.direct_gesture.load().is_none());
@@ -1523,6 +1704,7 @@ mod tests {
             phase: PointerPhase::Down,
             position_logical: Some([100.0, 200.0]),
             scale: 1.0,
+            press_grant: None,
             time: InputTimestamp::same(60),
         });
         let touch_id = match f.ui_rx.try_recv().unwrap() {
@@ -1551,6 +1733,7 @@ mod tests {
             phase: PointerPhase::Move,
             position_logical: Some([100.0, 230.0]),
             scale: 1.0,
+            press_grant: None,
             time: InputTimestamp::same(70),
         });
         let seq3 = match f.comp_rx.try_recv().unwrap() {
@@ -1583,17 +1766,18 @@ mod tests {
             phase: PointerPhase::Up,
             position_logical: None,
             scale: 1.0,
+            press_grant: None,
             time: InputTimestamp::same(80),
         });
         assert!(f.shared.ui.direct_gesture.load().is_none());
     }
 
     #[test]
-    fn popup_dismiss_on_escape_and_outside_press_and_tooltip_hover_suppression() {
+    fn popup_routes_pen_and_mouse_with_generation_and_outside_press_owns_sequence() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
 
-        f.router.set_popup_open(PopupSlot::Tooltip, true);
+        f.router.set_popup_generation(PopupSlot::Tooltip, Some(10));
         let actions = f.send(RouterInput::PointerMove {
             position_logical: [500.0, 300.0],
             scale: 1.0,
@@ -1623,38 +1807,36 @@ mod tests {
             key: esc.clone(),
             time_ns: 20,
         });
-        assert_eq!(actions, vec![RouterAction::DismissPopup(PopupSlot::Tooltip)]);
+        assert_eq!(
+            actions,
+            vec![RouterAction::DismissPopup {
+                slot: PopupSlot::Tooltip,
+                generation: 10
+            }]
+        );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PopupDismissed {
-                slot: PopupSlot::Tooltip
+                slot: PopupSlot::Tooltip,
+                generation: 10
             }
         ));
         assert!(f.ui_rx.try_recv().is_err());
 
-        f.router.set_popup_open(PopupSlot::Menu, true);
-        f.router.set_popup_open(PopupSlot::Tooltip, true);
-        let actions = f.send(RouterInput::Key {
-            key: esc,
-            time_ns: 30,
-        });
-        assert_eq!(actions, vec![RouterAction::DismissPopup(PopupSlot::Menu)]);
-        assert!(matches!(
-            f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::PopupDismissed {
-                slot: PopupSlot::Menu
-            }
-        ));
-
-        f.router.set_popup_open(PopupSlot::Menu, true);
+        let menu_surf = PopupSurface {
+            slot: PopupSlot::Menu,
+            generation: 21,
+        };
+        f.router.set_popup_generation(PopupSlot::Menu, Some(21));
         f.send(RouterInput::PointerEnter {
-            surface: Some(PopupSlot::Menu),
+            surface: Some(menu_surf),
             position_logical: [40.0, 20.0],
         });
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PopupPointerMotion {
                 slot: PopupSlot::Menu,
+                generation: 21,
                 position_logical: [40.0, 20.0]
             }
         ));
@@ -1664,7 +1846,7 @@ mod tests {
                 pressed: true,
                 scale: 1.0,
                 modifiers: mods,
-                press_serial: None,
+                press_grant: None,
                 time: InputTimestamp::same(35),
             })
             .is_empty()
@@ -1673,38 +1855,150 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PopupPointerClick {
                 slot: PopupSlot::Menu,
+                generation: 21,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
                 position_logical: [40.0, 20.0],
                 input_ns: 35
             }
         ));
+        assert!(
+            f.send(RouterInput::PointerButton {
+                button: MouseButton::Primary,
+                pressed: false,
+                scale: 1.0,
+                modifiers: mods,
+                press_grant: None,
+                time: InputTimestamp::same(36),
+            })
+            .is_empty()
+        );
+        assert!(f.ui_rx.try_recv().is_err());
+
+        let mut pen_actions = Vec::new();
+        let to_content = f.router.route_pen(
+            77,
+            Some(menu_surf),
+            PenContactPhase::Hover,
+            [32.0, 64.0],
+            mods,
+            None,
+            40,
+            |a| pen_actions.push(a),
+        );
+        assert!(!to_content);
+        assert_eq!(pen_actions, vec![RouterAction::ContentPointerHover(None)]);
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PopupPointerMotion {
+                slot: PopupSlot::Menu,
+                generation: 21,
+                position_logical: [32.0, 64.0]
+            }
+        ));
+        pen_actions.clear();
+        let to_content = f.router.route_pen(
+            77,
+            Some(menu_surf),
+            PenContactPhase::Down,
+            [32.0, 64.0],
+            mods,
+            None,
+            41,
+            |a| pen_actions.push(a),
+        );
+        assert!(!to_content && pen_actions.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PopupPointerClick {
+                slot: PopupSlot::Menu,
+                generation: 21,
+                source: PointerSource::Pen { tool_id: 77 },
+                position_logical: [32.0, 64.0],
+                input_ns: 41
+            }
+        ));
+        let to_content = f.router.route_pen(
+            77,
+            Some(menu_surf),
+            PenContactPhase::Up,
+            [32.0, 64.0],
+            mods,
+            None,
+            42,
+            |_| {},
+        );
+        assert!(!to_content);
+        assert!(f.ui_rx.try_recv().is_err());
 
         f.send(RouterInput::PointerEnter {
             surface: None,
-            position_logical: [50.0, 50.0],
+            position_logical: [450.0, 80.0],
         });
         let actions = f.send(RouterInput::PointerButton {
             button: MouseButton::Primary,
             pressed: true,
             scale: 1.0,
             modifiers: mods,
-            press_serial: None,
+            press_grant: None,
             time: InputTimestamp::same(50),
         });
-        assert_eq!(actions, vec![RouterAction::DismissPopup(PopupSlot::Menu)]);
+        assert_eq!(
+            actions,
+            vec![RouterAction::DismissPopup {
+                slot: PopupSlot::Menu,
+                generation: 21
+            }]
+        );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PopupDismissed {
-                slot: PopupSlot::Menu
+                slot: PopupSlot::Menu,
+                generation: 21
             }
         ));
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(
+            f.send(RouterInput::PointerMove {
+                position_logical: [460.0, 85.0],
+                scale: 1.0,
+                modifiers: mods,
+                time: InputTimestamp::same(51),
+            })
+            .is_empty()
+        );
+        assert!(
+            f.send(RouterInput::PointerButton {
+                button: MouseButton::Primary,
+                pressed: false,
+                scale: 1.0,
+                modifiers: mods,
+                press_grant: None,
+                time: InputTimestamp::same(52),
+            })
+            .is_empty()
+        );
+        assert!(f.ui_rx.try_recv().is_err());
+
+        f.router.set_popup_generation(PopupSlot::Menu, Some(22));
+        let (to_content, pen_out) = f.pen(88, PenContactPhase::Down, [450.0, 80.0], 60);
+        assert!(!to_content);
+        assert_eq!(
+            pen_out,
+            vec![RouterAction::DismissPopup {
+                slot: PopupSlot::Menu,
+                generation: 22
+            }]
+        );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::Pointer {
-                phase: PointerPhase::Down,
-                position_logical: [50.0, 50.0],
-                ..
+            ShellUiMsg::PopupDismissed {
+                slot: PopupSlot::Menu,
+                generation: 22
             }
         ));
+        assert_eq!(f.pen(88, PenContactPhase::Move, [460.0, 90.0], 61), (false, vec![]));
+        assert_eq!(f.pen(88, PenContactPhase::Up, [460.0, 90.0], 62), (false, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
     }
 
     #[test]
@@ -1737,10 +2031,11 @@ mod tests {
         let mut actions = Vec::new();
         let to_content = f.router.route_pen(
             99,
+            None,
             PenContactPhase::Down,
             [120.0, 80.0],
             shift,
-            Some(777),
+            Some(test_grant(777)),
             10,
             |a| actions.push(a),
         );
@@ -1752,14 +2047,15 @@ mod tests {
                 source: PointerSource::Pen { tool_id: 99 },
                 position_logical: [120.0, 80.0],
                 modifiers,
-                press_serial: Some(777),
+                press_grant: Some(ref g),
                 input_ns: 10,
                 ..
-            } if modifiers == shift
+            } if modifiers == shift && g.serial() == Some(777)
         ));
 
         let to_content = f.router.route_pen(
             99,
+            None,
             PenContactPhase::Move,
             [420.0, 80.0],
             shift,
@@ -1775,7 +2071,7 @@ mod tests {
                 source: PointerSource::Pen { tool_id: 99 },
                 position_logical: [420.0, 80.0],
                 modifiers,
-                press_serial: None,
+                press_grant: None,
                 input_ns: 20,
                 ..
             } if modifiers == shift
@@ -1825,7 +2121,7 @@ mod tests {
             pressed: true,
             scale: 1.0,
             modifiers: mods,
-            press_serial: Some(1),
+            press_grant: Some(test_grant(1)),
             time: InputTimestamp::same(20),
         });
         assert!(matches!(
@@ -1843,7 +2139,7 @@ mod tests {
             pressed: false,
             scale: 1.0,
             modifiers: mods,
-            press_serial: None,
+            press_grant: None,
             time: InputTimestamp::same(25),
         });
 
@@ -1865,7 +2161,7 @@ mod tests {
             pressed: true,
             scale: 1.0,
             modifiers: mods,
-            press_serial: Some(2),
+            press_grant: Some(test_grant(2)),
             time: InputTimestamp::same(40),
         });
         assert!(center_down.is_empty());

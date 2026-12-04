@@ -4,8 +4,8 @@ use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMono
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyModifiers, KeyPress, PointerPhase, PointerSource, ScrollAreaKey, ScrollFlingAnim,
-    TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
+    KeyModifiers, KeyPress, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
+    ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
@@ -23,6 +23,12 @@ pub enum GesturePhase {
 pub enum PopupSlot {
     Menu,
     Tooltip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PopupSurface {
+    pub slot: PopupSlot,
+    pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -545,7 +551,7 @@ pub enum ShellUiMsg {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -562,15 +568,19 @@ pub enum ShellUiMsg {
     },
     PopupPointerMotion {
         slot: PopupSlot,
+        generation: u64,
         position_logical: [f32; 2],
     },
     PopupPointerClick {
         slot: PopupSlot,
+        generation: u64,
+        source: PointerSource,
         position_logical: [f32; 2],
         input_ns: u64,
     },
     PopupDismissed {
         slot: PopupSlot,
+        generation: u64,
     },
     Key {
         key: KeyPress,
@@ -585,6 +595,7 @@ pub enum ShellUiMsg {
         id: u64,
         phase: PointerPhase,
         position_logical: [f32; 2],
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -639,7 +650,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 source,
                 position_logical,
                 modifiers,
-                press_serial,
+                press_grant,
                 input_ns,
                 input_seq,
             } => UiMsg::Pointer {
@@ -647,7 +658,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 source,
                 position_logical,
                 modifiers,
-                press_serial,
+                press_grant,
                 input_ns,
                 input_seq,
             },
@@ -673,21 +684,29 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
             },
             ShellUiMsg::PopupPointerMotion {
                 slot,
+                generation,
                 position_logical,
             } => UiMsg::PopupPointerMotion {
                 slot,
+                generation,
                 position_logical,
             },
             ShellUiMsg::PopupPointerClick {
                 slot,
+                generation,
+                source,
                 position_logical,
                 input_ns,
             } => UiMsg::PopupPointerClick {
                 slot,
+                generation,
+                source,
                 position_logical,
                 input_ns,
             },
-            ShellUiMsg::PopupDismissed { slot } => UiMsg::PopupDismissed { slot },
+            ShellUiMsg::PopupDismissed { slot, generation } => {
+                UiMsg::PopupDismissed { slot, generation }
+            }
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
@@ -695,12 +714,14 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 id,
                 phase,
                 position_logical,
+                press_grant,
                 input_ns,
                 input_seq,
             } => UiMsg::Touch {
                 id,
                 phase,
                 position_logical,
+                press_grant,
                 input_ns,
                 input_seq,
             },
@@ -733,7 +754,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        press_serial: Option<u32>,
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -750,15 +771,19 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     },
     PopupPointerMotion {
         slot: PopupSlot,
+        generation: u64,
         position_logical: [f32; 2],
     },
     PopupPointerClick {
         slot: PopupSlot,
+        generation: u64,
+        source: PointerSource,
         position_logical: [f32; 2],
         input_ns: u64,
     },
     PopupDismissed {
         slot: PopupSlot,
+        generation: u64,
     },
     Key {
         key: KeyPress,
@@ -775,6 +800,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         id: u64,
         phase: PointerPhase,
         position_logical: [f32; 2],
+        press_grant: Option<PressGrant>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -813,13 +839,13 @@ pub enum ShellCmd {
     Maximize,
     Unmaximize,
     ToggleMaximize,
-    StartMove,
+    StartMove(PressGrant),
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),
     SetTitle(String),
     SetCursor(CursorIcon),
     OpenPopup(PopupOpenSpec),
-    ClosePopup(PopupSlot),
+    ClosePopup { slot: PopupSlot, generation: u64 },
     SetImeState(ImeCursorState),
     RequestClose,
     CloseWindow,

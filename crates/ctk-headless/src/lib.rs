@@ -297,7 +297,7 @@ mod tests {
                 source: PointerSource::Pen { tool_id: 2 },
                 position_logical: [50.0, 50.0],
                 modifiers,
-                press_serial: Some(_),
+                press_grant: Some(_),
                 ..
             } if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.logo
         ));

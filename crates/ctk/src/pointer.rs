@@ -129,7 +129,7 @@ impl PointerSession {
         cursor: Option<CursorIcon>,
         pos: [f32; 2],
         now_ns: u64,
-        serial: Option<u32>,
+        grant: Option<PressGrant>,
     ) -> (DownRecognition, Option<PressGrant>) {
         self.active_source = Some(source);
         self.down_pos = pos;
@@ -158,7 +158,6 @@ impl PointerSession {
             self.capture_cursor = cursor;
             let _ = target;
         }
-        let grant = serial.map(PressGrant::issue);
         (DownRecognition { is_double_click, is_secondary }, grant)
     }
 
@@ -269,9 +268,11 @@ mod tests {
             Some(CursorIcon::Pointer),
             [10.0, 20.0],
             1_000,
-            Some(99),
+            Some(PressGrant::from_native_boundary(
+                crate::update::PressAuthority::Headless { contact_id: 1, press_gen: 1, serial: 99 },
+            )),
         );
-        assert_eq!(grant.map(|g| g.serial()), Some(99));
+        assert_eq!(grant.and_then(|g| g.serial()), Some(99));
         assert_eq!(session.next_timer_ns(), None);
 
         let _ = session.on_down(
