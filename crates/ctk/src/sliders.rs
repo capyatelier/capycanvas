@@ -571,7 +571,7 @@ pub fn emit_dock_tab_bar<T, O, S: AsRef<str>>(
         Rect::new(grip_r.max_x() - 22.0, grip_r.y, 18.0, grip_r.height),
         false, colors.secondary_text.with_alpha(grip_dot_alpha), grip_dot_radius, grip_dot_spacing,
     );
-    crate::tree::paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, clip, effect);
+    crate::tree::paint_widget(&mut dots, crate::Interaction::NONE, &mut out.list, &mut out.clips, tx, clip, effect);
     if interactive { out.hits.push(grip_r, true, None, make_grip_hit()); }
     (grip_r, tab_rects)
 }

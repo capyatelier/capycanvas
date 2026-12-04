@@ -188,7 +188,7 @@ impl<M, A> PopupView<'_, M, A> {
         let mut clips = ClipTree::new();
         let mut effects = EffectTree::new();
         let mut list = DisplayList::new(Size::new(w, h), self.scale.max(0.5));
-        paint_widget(self, &mut list, &mut clips, TransformId::ROOT, None, EffectId::ROOT);
+        paint_widget(self, Interaction::NONE, &mut list, &mut clips, TransformId::ROOT, None, EffectId::ROOT);
         transforms.resolve();
         effects.resolve();
         let mut hits = HitRegionBuilder::new();
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn paint_modal_dialog_emits_scrim_hits_and_alert_dialog_a11y() {
         let tokens = Tokens::dark();
-        let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty());
         let buttons = [
             ModalDialogButton { label: "Cancel", fill: tokens.color.control_fill.0, text_color: tokens.color.text.0, target: 1, a11y_id: NodeId(11) },
             ModalDialogButton { label: "Save", fill: tokens.color.accent.0, text_color: tokens.color.accent_fg.0, target: 2, a11y_id: NodeId(12) },
@@ -791,7 +791,7 @@ mod tests {
         let subtree = out.finish_owned(1, 7);
         assert!(subtree.has_declared_a11y());
 
-        let mut bar_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let mut bar_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty());
         let banner = toast_banner_rect([800.0, 600.0]);
         paint_toast_banner(banner, "Saved", false, &tokens.color, &mut bar_out);
         let bar_rect = paint_action_bar(
@@ -801,7 +801,7 @@ mod tests {
         assert!(bar_rect.is_some());
         assert_eq!(bar_out.hits.iter().count(), 1);
 
-        let mut search_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let mut search_out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty());
         paint_search_dialog(
             SearchDialogProps {
                 viewport: [800.0, 600.0], card_w: 360.0, card_y: 48.0, radius: 12.0, inset: 12.0,

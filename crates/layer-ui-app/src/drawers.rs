@@ -3,10 +3,10 @@ use layer_ui::{
     ColumnDrawerMeasurement, ContentDrawer, DockLayout, DrawerAnchor, DrawerPlacement, Panel,
     UiAction, UiSnapshot,
 };
-use ctk_scene::{GlassMode, Radii, Rect};
+use ctk_scene::{ClipNode, GlassMode, Radii, Rect, TransformId};
 use ctk::a11y::labeled_node;
 use ctk::{
-    EventResponse, PointerEvent, PointerPhase, SubtreePainter, connected_radii,
+    AnimTarget, EventResponse, PointerEvent, PointerPhase, SubtreePainter, connected_radii,
     emit_equal_tab_strip, emit_sheet_column,
 };
 
@@ -112,23 +112,25 @@ struct ResolvedDrawerFrame<'a> {
     animating: bool,
 }
 
+pub fn drawer_slide_offset(placement: &DrawerPlacement) -> [f32; 2] {
+    match placement.direction {
+        layer_ui::Edge::Bottom => [0.0, -placement.bounds.height],
+        layer_ui::Edge::Top => [0.0, placement.bounds.height],
+        layer_ui::Edge::Right => [-placement.bounds.width, 0.0],
+        layer_ui::Edge::Left => [placement.bounds.width, 0.0],
+    }
+}
+
 fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDrawerFrame<'a>> {
     let f = ctx.frame();
     let (snapshot, layout) = (f.snapshot?, f.effective_layout?);
     let drawer = find_drawer(snapshot, key)?;
     let theme = &f.tokens;
-    let target_placement = resolve_drawer_placement(drawer, layout, f.viewport, theme)?;
-    let target_rect = bounds_to_rect(target_placement.bounds);
-    let progress = ctx.state().drawers.progress(key).clamp(0.0, 1.0);
-    let animating = progress < 0.999;
-    let placement = if animating {
-        let closed = target_placement.closed();
-        target_placement.interpolate_from(&closed, progress)
-    } else {
-        target_placement
-    };
+    let placement = resolve_drawer_placement(drawer, layout, f.viewport, theme)?;
     let rect = bounds_to_rect(placement.bounds);
     if rect.width < 1.0 || rect.height < 1.0 { return None; }
+    let tx = ctx.state().allocator.id_for(PropertyTarget::Drawer(key));
+    let animating = ctx.state().motion.has_active_target(AnimTarget::Transform(tx));
     let (glass_mode, include_in_backdrops) = ctx.state().glass.surface_state(GlassSurfaceId::Drawer(key), animating);
     let (radii, conn_rect) = match placement.connection() {
         Some(conn) => {
@@ -138,7 +140,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
         None => (Radii::uniform(theme.radius.surface), None),
     };
     Some(ResolvedDrawerFrame {
-        snapshot, drawer, placement, target_rect, rect, conn_rect, radii,
+        snapshot, drawer, placement, target_rect: rect, rect, conn_rect, radii,
         glass_mode, include_in_backdrops, animating,
     })
 }
@@ -183,7 +185,11 @@ impl DrawerComponent {
         let tx = s.allocator.id_for(PropertyTarget::Drawer(self.key));
         out.set_root_transform(tx);
 
-        let clip = out.push_sheet_surface(df.rect, df.conn_rect, df.radii, df.glass_mode, df.include_in_backdrops, theme, tx, f.zen_effect);
+        let reveal_clip = df.animating.then(|| {
+            let bounds = df.conn_rect.map_or(df.rect, |cr| df.rect.union(cr));
+            out.clips.push(ClipNode { parent: None, rect: bounds, radii: Radii::ZERO, transform: TransformId::ROOT })
+        });
+        let clip = out.push_sheet_surface_clipped(df.rect, df.conn_rect, df.radii, df.glass_mode, df.include_in_backdrops, reveal_clip, theme, tx, f.zen_effect);
         out.hits.push(df.rect, true, None, HitTarget::DrawerBody { drawer_key: self.key, transform_id: tx });
         out.stamp_owner(ComponentKey::Drawer(self.key));
         let drawer_a11y = PanelA11y::drawer(df.snapshot, df.drawer, df.target_rect);

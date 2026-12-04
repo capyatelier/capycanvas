@@ -16,7 +16,7 @@ use ctk::a11y::{TreeBuilder, labeled_node};
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
 use ctk::{
     ActionBarItem, AnimProp, AnimTarget, Animation, Component, ComponentInput, Components,
-    CompositorMotionState, Effect, EntranceTweens, EventResponse, ImeCursorState, ImeEvent,
+    CompositorMotionState, Effect, EventResponse, ImeCursorState, ImeEvent,
     InlineTextEditor, Interaction, KeyPress, KeyedGenerations, ModalDialogButton, ModalDialogProps,
     MouseButton, PodDamageTracker, PointerEvent, PointerPhase, PopupStyle, RoutedHit,
     SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput, SearchDialogIds,
@@ -31,7 +31,10 @@ use crate::SliderId;
 
 use crate::a11y;
 use crate::bubbles::{self, BubblesController};
-use crate::drawers::{DrawerComponent, all_drawers, drawer_column_group, drawer_key};
+use crate::drawers::{
+    DrawerComponent, all_drawers, drawer_column_group, drawer_key, drawer_slide_offset,
+    resolve_drawer_placement,
+};
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_chrome, window_control_labels};
 use crate::hit::{ComponentKey, HitTarget, SceneHits, TargetQuery, hit_test_scroll};
 use crate::inventory::WorkspaceInventory;
@@ -96,7 +99,7 @@ pub(crate) struct HostState {
     pub(crate) header_geometry: Option<HeaderGeometry>,
     pub(crate) panels: PanelRegistry,
     pub(crate) workspace: WorkspaceController,
-    pub(crate) drawers: EntranceTweens<u32>,
+    pub(crate) open_drawers: Vec<u32>,
     pub(crate) bubbles: BubblesController,
     pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
@@ -144,7 +147,7 @@ impl HostState {
             header_geometry: None,
             panels: PanelRegistry::new(),
             workspace: WorkspaceController::new(),
-            drawers: EntranceTweens::new(DRAWER_ANIM_DURATION_NS, CAPY_TOKENS.motion.ease_out),
+            open_drawers: Vec::new(),
             bubbles: BubblesController::new(),
             panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
@@ -596,7 +599,13 @@ impl WorkspaceHost {
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool { self.state.sync_scroll_offset(key, offset_y) }
     pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { self.state.target_rect(target) }
-    pub fn has_animating_drawers(&self) -> bool { self.state.drawers.has_active() }
+    pub fn has_animating_drawers(&self) -> bool {
+        self.state.open_drawers.iter().any(|&key| {
+            self.state.allocator.lookup(&PropertyTarget::Drawer(key))
+                .is_some_and(|tx| self.state.motion.has_active_target(AnimTarget::Transform(tx)))
+        })
+    }
+    pub fn set_reduced_motion(&mut self, reduced: bool) { self.state.motion.set_reduced_motion(reduced); }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
 
     pub fn focus_canvas(&mut self) -> bool {
@@ -821,7 +830,7 @@ impl WorkspaceHost {
 
     pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
         let motion_cleared = self.state.motion.clear_active();
-        let glass_settled = !self.has_active_drag() && !self.state.drawers.has_active() && self.state.settle_moving_glass();
+        let glass_settled = !self.has_active_drag() && self.state.settle_moving_glass();
         if glass_settled { self.state.generations.bump_glass(); }
         glass_settled || motion_cleared
     }
@@ -866,12 +875,42 @@ impl WorkspaceHost {
         }
         self.state.last_zen_mode = zen_now;
 
-        self.state.drawers.sync_glass(
-            all_drawers(&next).map(|d| drawer_key(d.anchor)),
-            now_ns,
-            &mut self.state.shell.glass,
-            GlassSurfaceId::Drawer,
+        let next_drawer_keys: Vec<u32> = all_drawers(&next).map(|d| drawer_key(d.anchor)).collect();
+        for &old_key in &self.state.open_drawers {
+            if !next_drawer_keys.contains(&old_key)
+                && let Some(tx) = self.state.allocator.lookup(&PropertyTarget::Drawer(old_key))
+            {
+                self.state.shell.motion.cancel_target(AnimTarget::Transform(tx));
+            }
+        }
+        let slide_transition = Transition::new(
+            AnimProp::Translation,
+            CAPY_TOKENS.motion.ease_out,
+            Duration::from_nanos(DRAWER_ANIM_DURATION_NS),
         );
+        for drawer in all_drawers(&next) {
+            let key = drawer_key(drawer.anchor);
+            if !self.state.open_drawers.contains(&key) {
+                let tx = self.state.allocator.id_for(PropertyTarget::Drawer(key));
+                let slide_from = resolve_drawer_placement(
+                    drawer,
+                    &next.layout.workspace.layout,
+                    self.state.last_viewport,
+                    &CAPY_TOKENS,
+                )
+                .map_or([0.0, 0.0], |p| drawer_slide_offset(&p));
+                self.state.shell.motion.start(Animation::tween(
+                    AnimTarget::Transform(tx),
+                    slide_transition,
+                    slide_from,
+                    [0.0, 0.0],
+                    now_ns,
+                ));
+                self.state.shell.glass.mark_moving(GlassSurfaceId::Drawer(key));
+                self.state.generations.bump_glass();
+            }
+        }
+        self.state.open_drawers = next_drawer_keys;
 
         for drawer in all_drawers(&next) {
             let key = ComponentKey::Drawer(drawer_key(drawer.anchor));
@@ -1077,7 +1116,16 @@ impl WorkspaceHost {
                 inv.work_area = [resolved.work_area.x, resolved.work_area.y, resolved.work_area.width, resolved.work_area.height];
             }
 
-            if self.state.shell.step_entrance_glass(&mut self.state.drawers, now_ns, GlassSurfaceId::Drawer) {
+            let open_drawers = &self.state.open_drawers;
+            let allocator = &self.state.allocator;
+            if self.state.shell.settle_elapsed_motion(now_ns, |target| {
+                let AnimTarget::Transform(tx) = target else { return None };
+                open_drawers
+                    .iter()
+                    .copied()
+                    .find(|&k| allocator.lookup(&PropertyTarget::Drawer(k)) == Some(tx))
+                    .map(GlassSurfaceId::Drawer)
+            }) {
                 self.state.generations.bump_glass();
             }
 
@@ -1238,7 +1286,7 @@ impl WorkspaceHost {
         BuiltScene {
             scene,
             still_backdrops,
-            need_full_cache: self.state.glass.need_full_cache() || self.state.drawers.has_active() || self.state.motion.is_active(),
+            need_full_cache: self.state.glass.need_full_cache() || self.state.motion.is_active(),
             need_subsurface_sync: self.state.glass.need_embedded_sync(self.state.canvas_camera_moving),
             motion: self.state.motion.clone(),
             zen_effect,
@@ -1256,6 +1304,11 @@ impl WorkspaceHost {
     #[cfg(test)]
     pub(crate) fn group_revision(&self, group_id: u32) -> Option<u64> {
         self.components.revision(&ComponentKey::Group(group_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawer_revision(&self, drawer_key: u32) -> Option<u64> {
+        self.components.revision(&ComponentKey::Drawer(drawer_key))
     }
 
     #[cfg(test)]

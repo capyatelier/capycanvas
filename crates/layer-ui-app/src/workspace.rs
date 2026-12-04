@@ -563,7 +563,7 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
     let grip_rect = bounds_to_rect(column.grip);
     if !grip_rect.is_empty() {
         let mut dots = GripDots::new(grip_rect, false, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing);
-        paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, None, f.zen_effect);
+        paint_widget(&mut dots, ctk::Interaction::NONE, &mut out.list, &mut out.clips, tx, None, f.zen_effect);
         if !cf.zen_mode {
             out.hits.push(grip_rect, true, None, HitTarget::CollapsedColumnGrip { column: column.id, transform_id: tx });
             out.stamp_owner(ComponentKey::Workspace);
@@ -806,7 +806,7 @@ impl GroupComponent {
             let local_grip = Rect::new(body_rect.x + footer_grip.x, body_rect.y + footer_grip.y, footer_grip.width, footer_grip.height);
             if !local_grip.is_empty() {
                 let mut dots = GripDots::new(local_grip, gf.group.axis == Axis::Vertical, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing);
-                paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, Some(group_clip), gf.effect);
+                paint_widget(&mut dots, ctk::Interaction::NONE, &mut out.list, &mut out.clips, tx, Some(group_clip), gf.effect);
                 if gf.interactive {
                     out.hits.push(local_grip, true, None, HitTarget::GroupGrip { group: gf.group.id, panel: gf.group.active, transform_id: tx });
                 }

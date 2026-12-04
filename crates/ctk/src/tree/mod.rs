@@ -324,6 +324,7 @@ pub trait Widget {
 
 pub fn paint_widget(
     widget: &mut dyn Widget,
+    interaction: Interaction,
     list: &mut DisplayList,
     clips: &mut ClipTree,
     transform: TransformId,
@@ -332,7 +333,7 @@ pub fn paint_widget(
 ) {
     let mut ctx = PaintCtx {
         origin: [0.0, 0.0],
-        interaction: Interaction::NONE,
+        interaction,
         transform,
         clip,
         effect,
@@ -374,7 +375,7 @@ mod tests {
 
         let mut list = DisplayList::new(Size::new(200.0, 100.0), 1.0);
         let mut clips = ClipTree::new();
-        paint_widget(&mut DemoButton("Apply"), &mut list, &mut clips, tx, None, EffectId::ROOT);
+        paint_widget(&mut DemoButton("Apply"), Interaction::NONE, &mut list, &mut clips, tx, None, EffectId::ROOT);
         assert_eq!(list.commands.len(), 2);
     }
 }

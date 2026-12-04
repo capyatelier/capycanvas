@@ -12,6 +12,7 @@ use crate::a11y::{FocusPriority, TreeBuilder};
 use crate::sliders::{ScrollAreaKey, ScrollBinding};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
+use crate::interaction::InteractionSnapshot;
 use crate::motion::CompositorMotionState;
 use crate::style::Tokens;
 use crate::tree::PodDamageTracker;
@@ -52,10 +53,12 @@ pub struct RetainedSubtree<T, O> {
     transforms: Vec<SubtreeTransform>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
+    distinct_hit_owners: Vec<O>,
     still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     declares_a11y: bool,
+    used_interaction: bool,
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
     pub elevated: bool,
@@ -73,10 +76,12 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             transforms: Vec::new(),
             hits: Vec::new(),
             hit_owners: Vec::new(),
+            distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(),
             a11y_nodes: Vec::new(),
             a11y_focus: None,
             declares_a11y: false,
+            used_interaction: false,
             base_rect: Rect::ZERO,
             content_damage_base: Vec::new(),
             elevated: false,
@@ -126,11 +131,13 @@ pub struct SubtreeBuilder<T, O> {
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<O>,
+    pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
     pub still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     declares_a11y: bool,
+    used_interaction: bool,
     pub content_damage_base: Vec<Rect>,
     root_transform: Option<TransformId>,
     pub base_rect: Rect,
@@ -138,18 +145,25 @@ pub struct SubtreeBuilder<T, O> {
 }
 
 impl<T, O> SubtreeBuilder<T, O> {
-    pub(crate) fn new(viewport: [f32; 2], scale: f32, declares_a11y: bool) -> Self {
+    pub(crate) fn new(
+        viewport: [f32; 2],
+        scale: f32,
+        declares_a11y: bool,
+        interaction: InteractionSnapshot<O, T>,
+    ) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(),
             scrolls: ScrollTree::new(),
             hits: HitRegistry::new(),
             hit_owners: Vec::new(),
+            interaction,
             transforms: Vec::new(),
             still_backdrops: Vec::new(),
             a11y_nodes: Vec::new(),
             a11y_focus: None,
             declares_a11y,
+            used_interaction: false,
             content_damage_base: Vec::new(),
             root_transform: None,
             base_rect: Rect::ZERO,
@@ -159,6 +173,28 @@ impl<T, O> SubtreeBuilder<T, O> {
 
     pub fn declares_a11y(&self) -> bool {
         self.declares_a11y
+    }
+
+    pub fn interaction_for(&mut self, target: &T, node: Option<accesskit::NodeId>) -> crate::Interaction
+    where
+        T: PartialEq,
+    {
+        self.used_interaction = true;
+        self.interaction.for_target(target, node)
+    }
+
+    pub fn interaction_for_owned(&mut self, owner: &O, target: &T, node: Option<accesskit::NodeId>) -> crate::Interaction
+    where
+        O: PartialEq,
+        T: PartialEq,
+    {
+        self.used_interaction = true;
+        self.interaction.for_owned_target(owner, target, node)
+    }
+
+    pub fn interaction_for_node(&mut self, node: accesskit::NodeId) -> crate::Interaction {
+        self.used_interaction = true;
+        self.interaction.for_node(node)
     }
 
     pub fn push_a11y(
@@ -252,22 +288,54 @@ impl<T, O> SubtreeBuilder<T, O> {
         &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii, mode: GlassMode,
         include_in_backdrops: bool, tokens: &Tokens, tx: TransformId, effect: EffectId,
     ) -> ClipId {
+        self.push_sheet_surface_clipped(rect, conn_rect, radii, mode, include_in_backdrops, None, tokens, tx, effect)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sheet_surface_clipped(
+        &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii, mode: GlassMode,
+        include_in_backdrops: bool, parent_clip: Option<ClipId>, tokens: &Tokens, tx: TransformId, effect: EffectId,
+    ) -> ClipId {
         let colors = &tokens.color;
         let mut outer_bounds = rect;
         if let Some(cr) = conn_rect {
             outer_bounds = outer_bounds.union(cr);
             self.list.push(DrawCmd::GlassPanel {
                 rect: cr, radii: Radii::ZERO, tint: colors.surface.0, border_color: [0.0; 4],
-                border_width: 0.0, mode, transform: tx, clip: None, effect,
+                border_width: 0.0, mode, transform: tx, clip: parent_clip, effect,
             });
             if include_in_backdrops {
                 self.still_backdrops.push(StillBackdropRect { rect: cr, radii: Radii::ZERO });
             }
         }
-        self.push_glass_surface(rect, radii, ShapeKind::Squircle, colors.surface.0, colors.border.0, tokens.border.standard, true, mode, include_in_backdrops, tokens, tx, effect);
+        if include_in_backdrops {
+            self.still_backdrops.push(StillBackdropRect { rect, radii });
+        }
+        self.list.push(DrawCmd::ShadowSdf {
+            rect,
+            radii,
+            shape: ShapeKind::Squircle,
+            color: tokens.color.expanded_shadow.0,
+            offset: [0.0, tokens.elevation.expanded_offset],
+            blur_radius: tokens.elevation.expanded_blur,
+            transform: tx,
+            clip: parent_clip,
+            effect,
+        });
+        self.list.push(DrawCmd::GlassPanel {
+            rect,
+            radii,
+            tint: colors.surface.0,
+            border_color: colors.border.0,
+            border_width: tokens.border.standard,
+            mode,
+            transform: tx,
+            clip: parent_clip,
+            effect,
+        });
         self.base_rect = outer_bounds;
         self.elevated = true;
-        self.clips.push(ClipNode { parent: None, rect, radii, transform: tx })
+        self.clips.push(ClipNode { parent: parent_clip, rect, radii, transform: tx })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -354,7 +422,7 @@ impl<T, O> SubtreeBuilder<T, O> {
 
     pub(crate) fn finish_owned(mut self, revision: u64, default_owner: O) -> RetainedSubtree<T, O>
     where
-        O: Clone,
+        O: Clone + PartialEq,
     {
         self.stamp_owner(default_owner);
         let root_transform = self.root_transform;
@@ -370,7 +438,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         base_rect: Rect,
         elevated: bool,
         default_owner: impl Fn(&T) -> O,
-    ) -> RetainedSubtree<T, O> {
+    ) -> RetainedSubtree<T, O>
+    where
+        O: Clone + PartialEq,
+    {
         self.stamp_hit_owners(default_owner);
         self.into_retained(revision, root_transform, base_rect, elevated)
     }
@@ -381,7 +452,16 @@ impl<T, O> SubtreeBuilder<T, O> {
         root_transform: Option<TransformId>,
         base_rect: Rect,
         elevated: bool,
-    ) -> RetainedSubtree<T, O> {
+    ) -> RetainedSubtree<T, O>
+    where
+        O: Clone + PartialEq,
+    {
+        let mut distinct_hit_owners = Vec::new();
+        for owner in &self.hit_owners {
+            if !distinct_hit_owners.contains(owner) {
+                distinct_hit_owners.push(owner.clone());
+            }
+        }
         RetainedSubtree {
             revision,
             root_transform,
@@ -391,10 +471,12 @@ impl<T, O> SubtreeBuilder<T, O> {
             transforms: self.transforms,
             hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners,
+            distinct_hit_owners,
             still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes,
             a11y_focus: self.a11y_focus,
             declares_a11y: self.declares_a11y,
+            used_interaction: self.used_interaction,
             base_rect,
             content_damage_base: self.content_damage_base,
             elevated,
@@ -511,6 +593,14 @@ impl<T, O> RetainedSubtree<T, O> {
 
     pub(crate) fn declares_a11y(&self) -> bool {
         self.declares_a11y
+    }
+
+    pub(crate) fn distinct_hit_owners(&self) -> &[O] {
+        &self.distinct_hit_owners
+    }
+
+    pub(crate) fn used_interaction(&self) -> bool {
+        self.used_interaction
     }
 
     pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>)

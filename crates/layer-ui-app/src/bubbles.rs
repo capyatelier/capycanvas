@@ -179,7 +179,7 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder)
         bubble, theme: &f.tokens, stamp_texture: s.bubbles.stamp_textures.get(&id).copied(),
         lifted, mode, tx, hits: &mut out.hits, bounds: Rect::ZERO,
     };
-    ctk::paint_widget(&mut view, &mut out.list, &mut out.clips, tx, None, EffectId::ROOT);
+    ctk::paint_widget(&mut view, ctk::Interaction::NONE, &mut out.list, &mut out.clips, tx, None, EffectId::ROOT);
     let (face_rect, face_radii) = view.face();
     if include_in_backdrops {
         out.still_backdrops.push(StillBackdropRect { rect: face_rect, radii: face_radii });

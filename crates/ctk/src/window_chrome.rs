@@ -329,7 +329,7 @@ impl WindowControls<'_> {
         let layout = metrics.layout(viewport_width, chrome);
         let buttons = layout.as_slice();
         let mut controls = WindowControls { buttons, metrics, maximized: chrome.maximized, states, colors, icons };
-        paint_widget(&mut controls, &mut out.list, &mut out.clips, TransformId::ROOT, None, effect);
+        paint_widget(&mut controls, Interaction::NONE, &mut out.list, &mut out.clips, TransformId::ROOT, None, effect);
         let mut bounds = Rect::ZERO;
         for &(button, rect) in buttons {
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
@@ -608,7 +608,7 @@ mod tests {
                 colors,
                 icons: IconNames::GENERIC,
             };
-            crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
+            crate::paint_widget(&mut controls, Interaction::NONE, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
             list
         };
         let dark_list = paint(
@@ -749,7 +749,7 @@ mod tests {
         assert_eq!(states[1], Interaction::HOVER);
         assert_eq!(states[2], Interaction::PRESSED | Interaction::HOVER);
 
-        let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true);
+        let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true, crate::InteractionSnapshot::empty());
         let bounds = WindowControls::emit_into(
             SMALL_METRICS,
             1200.0,

@@ -33,11 +33,11 @@ impl PointerSource {
         }
     }
 
-    fn is_touch(self) -> bool {
+    pub fn is_touch(self) -> bool {
         matches!(self, Self::Touch { .. })
     }
 
-    fn is_pen(self) -> bool {
+    pub fn is_pen(self) -> bool {
         matches!(self, Self::Pen)
     }
 }

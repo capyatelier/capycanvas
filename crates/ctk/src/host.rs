@@ -5,13 +5,12 @@ use std::hash::Hash;
 use accesskit::ActionRequest;
 use ctk_scene::Rect;
 
-use crate::anim::EntranceTweens;
 use crate::component::{Component, ComponentInput, Components};
 use crate::dispatch::{Effect, EventResponse, PointerEvent, PointerPhase};
 use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
 use crate::interaction::Interaction;
-use crate::motion::{CompositorMotionState, DirectScrollTarget};
+use crate::motion::{AnimTarget, CompositorMotionState, DirectScrollTarget};
 use crate::popup::{PopupItemSpec, PopupStack};
 use crate::sliders::{ScrollAreaKey, ScrollBinding};
 use crate::style::PopupStyle;
@@ -90,13 +89,20 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         self.glass.mark_all_moving_settled(handoff)
     }
 
-    pub fn step_entrance_glass<K: Copy + Eq + Hash>(
-        &mut self, tweens: &mut EntranceTweens<K>, now_ns: u64, map: impl Fn(K) -> G,
-    ) -> bool where G: Copy + Eq + Hash {
-        let prev = self.chrome_rev_counter;
-        let mut next = self.chrome_rev_counter.max(self.glass.chrome_presented() + 1);
-        tweens.step_glass(now_ns, &mut self.glass, map, || { let r = next; next += 1; r });
-        if next != prev { self.chrome_rev_counter = next; true } else { false }
+    pub fn settle_elapsed_motion(&mut self, now_ns: u64, map: impl Fn(AnimTarget) -> Option<G>) -> bool
+    where
+        G: Copy + Eq + Hash,
+    {
+        let finished = self.motion.settle_elapsed_tweens(now_ns);
+        let mut settled_any = false;
+        for target in finished {
+            if let Some(surface) = map(target) {
+                let rev = self.next_chrome_rev();
+                self.glass.mark_settled(surface, rev);
+                settled_any = true;
+            }
+        }
+        settled_any
     }
 
     pub fn window_control_states<C: Component<Key = O, Target = T>>(&self, components: &Components<C>) -> [Interaction; 3]
@@ -187,16 +193,18 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     ) -> WindowOutcome<Msg> where O: Clone + PartialEq, T: Clone + PartialEq {
         let mut out = WindowOutcome::default();
         let prev_wc = self.window_control_states(components);
-        if self.popups.menu().is_none() {
+        let hover_changed = if self.popups.menu().is_none() {
             let next_hover = pos.filter(|_| !has_active_drag)
                 .and_then(|pt| self.hits.hit_test_owned(pt).map(|(_, o, t, _)| (o, t.clone())));
-            components.route_hover(next_hover);
+            components.route_hover(next_hover)
         } else {
-            components.clear_hover_if(|k, _| k != &self.popup_key);
-        }
+            components.clear_hover_if(|k, _| k != &self.popup_key)
+        };
         if self.window_control_states(components) != prev_wc {
             out.needs_rebuild = true;
             self.pending_full_redraw = true;
+        } else if hover_changed {
+            out.needs_rebuild = true;
         }
         let Some(pt) = pos.filter(|_| self.popups.menu().is_none() && !has_active_drag) else {
             if self.popups.close_tooltip() { out.popup_changed = true; out.a11y_changed = true; }

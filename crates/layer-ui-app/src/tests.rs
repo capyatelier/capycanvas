@@ -501,16 +501,21 @@ fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
     let measure = crate::measure_column_drawers_action(&snap1, [1600.0, 1000.0]);
     session.dispatch(measure).unwrap();
+    let drawer_k = crate::drawers::drawer_key(snap1.customization.column_drawers[0].anchor);
     host.update_snapshot(snap1, 10_000_000);
 
-    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
-    assert_eq!(
-        host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)),
-        None
-    );
+    let mid0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
+    assert!(host.has_animating_drawers());
+    let rev0 = host.drawer_revision(drawer_k).expect("drawer built once");
+    assert!(mid0.motion.is_active());
+    let grip0 = host
+        .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
+        .expect("drawer grip at start");
+    assert_ne!(grip0, collapsed);
 
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
     assert!(host.has_animating_drawers());
+    assert_eq!(host.drawer_revision(drawer_k), Some(rev0));
     let animating_grip = host
         .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
         .expect("mid-animation drawer grip");

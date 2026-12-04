@@ -937,10 +937,7 @@ impl CtkApp for CapyCtkApp {
             AppEvent::CompositorSettled { now_ns } => {
                 NotifyOutcome::rebuild(self.host.on_compositor_settled(now_ns))
             }
-            AppEvent::AnimationTick => {
-                let animating = self.host.has_animating_drawers();
-                AppDirty { rebuild: animating, a11y: animating, ..Default::default() }.into()
-            }
+            AppEvent::AnimationTick => AppDirty::default().into(),
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
@@ -1031,7 +1028,7 @@ impl CtkApp for CapyCtkApp {
             motion: built.motion,
             actions,
             direct_scroll_targets: self.host.direct_scroll_targets(),
-            animating: self.host.has_animating_drawers(),
+            animating: false,
             ime_active: self.host.is_renaming_layer(),
         }
     }

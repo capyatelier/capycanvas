@@ -21,7 +21,7 @@ pub mod tree;
 pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
-pub use anim::{AnimProp, Curve, EntranceTweens, Transition};
+pub use anim::{AnimProp, Curve, Transition};
 pub use component::{
     Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, cancel_controls, controls_active, controls_direct_gesture,
@@ -42,7 +42,7 @@ pub use host::{
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
     dispatch_pointer_event, open_menu_popup, popup_pointer_click,
 };
-pub use interaction::Interaction;
+pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
     Flex, Grid, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
     place, resize_rect_by_edges, strip_natural_width, visible_rows,

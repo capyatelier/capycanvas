@@ -179,8 +179,24 @@ impl Animation {
     }
 
     pub fn is_settled(&self) -> bool {
+        let (pos_eps, vel_eps) = self.prop.settle_tolerance();
         let d = [0, 1].map(|i| (self.value[i] - self.to[i]).abs());
-        d[0] < 0.25 && d[1] < 0.25 && self.velocity[0].abs() < 2.0 && self.velocity[1].abs() < 2.0
+        d[0] < pos_eps && d[1] < pos_eps && self.velocity[0].abs() < vel_eps && self.velocity[1].abs() < vel_eps
+    }
+
+    pub fn is_elapsed_tween(&self, now_ns: u64) -> bool {
+        !self.is_spring() && (self.duration_ns == 0 || now_ns >= self.start_ns.saturating_add(self.duration_ns))
+    }
+
+    fn as_cut(self) -> Self {
+        Self {
+            curve: Curve::Smoothstep,
+            from: self.to,
+            value: self.to,
+            velocity: [0.0, 0.0],
+            duration_ns: 0,
+            ..self
+        }
     }
 
     fn is_spring(&self) -> bool {
@@ -255,6 +271,7 @@ pub struct CompositorMotionState {
     pub local_offsets: HashMap<TransformId, [f32; 2]>,
     pub last_bounds: HashMap<TransformId, Rect>,
     last_effect_bounds: HashMap<EffectId, Rect>,
+    reduced_motion: bool,
 }
 
 impl CompositorMotionState {
@@ -262,8 +279,45 @@ impl CompositorMotionState {
         Self::default()
     }
 
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            for anim in &mut self.animations {
+                *anim = anim.as_cut();
+            }
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         !self.animations.is_empty() || !self.scroll_flings.is_empty()
+    }
+
+    pub fn has_active_target(&self, target: AnimTarget) -> bool {
+        self.animations.iter().any(|a| a.target == target)
+    }
+
+    pub fn cancel_target(&mut self, target: AnimTarget) -> bool {
+        let before = self.animations.len();
+        self.animations.retain(|a| a.target != target);
+        self.animations.len() != before
+    }
+
+    pub fn settle_elapsed_tweens(&mut self, now_ns: u64) -> Vec<AnimTarget> {
+        let mut finished = Vec::new();
+        self.animations.retain(|anim| {
+            if anim.is_elapsed_tween(now_ns) {
+                self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
+                finished.push(anim.target);
+                false
+            } else {
+                true
+            }
+        });
+        finished
     }
 
     pub fn clear_active(&mut self) -> bool {
@@ -279,15 +333,21 @@ impl CompositorMotionState {
 
     pub fn start(&mut self, anim: Animation) {
         self.animations.retain(|a| !a.same_slot(&anim));
-        self.animations.push(anim);
+        self.animations.push(if self.reduced_motion { anim.as_cut() } else { anim });
     }
 
     pub fn retarget(&mut self, anim: Animation) -> bool {
+        if self.reduced_motion {
+            self.start(anim);
+            return true;
+        }
+        let (pos_eps, _) = anim.prop.settle_tolerance();
+        let threshold = pos_eps * 2.0;
         if let Some(existing) = self.animations.iter_mut().find(|a| a.same_slot(&anim)) {
             existing.to = anim.to;
             existing.last_ns = anim.last_ns;
             true
-        } else if (anim.from[0] - anim.to[0]).abs() > 0.5 || (anim.from[1] - anim.to[1]).abs() > 0.5 {
+        } else if (anim.from[0] - anim.to[0]).abs() > threshold || (anim.from[1] - anim.to[1]).abs() > threshold {
             self.animations.push(anim);
             true
         } else {
@@ -348,6 +408,7 @@ impl CompositorMotionState {
     }
 
     pub fn sync_from(&mut self, other: &CompositorMotionState) {
+        self.reduced_motion = other.reduced_motion;
         let prev = std::mem::take(&mut self.animations);
         for next in &other.animations {
             if let Some(existing) = prev.iter().find(|a| a.same_instance(next)) {
@@ -711,5 +772,48 @@ mod tests {
         ui.start(next_spring);
         comp.sync_from(&ui);
         assert!(comp.is_active());
+    }
+
+    #[test]
+    fn settle_tolerance_is_per_property_and_reduced_motion_cuts_immediately() {
+        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
+        let scale = Animation::spring(
+            AnimTarget::Transform(TransformId::ROOT),
+            AnimProp::Scale,
+            spring_curve,
+            [0.85, 0.85],
+            [1.0, 1.0],
+            0,
+        );
+        assert!(!scale.is_settled());
+
+        let opacity = Animation::spring(
+            AnimTarget::Effect(EffectId::ROOT),
+            AnimProp::Opacity,
+            spring_curve,
+            [0.85, 0.0],
+            [1.0, 0.0],
+            0,
+        );
+        assert!(!opacity.is_settled());
+
+        let near_translation = Animation::spring(
+            AnimTarget::Transform(TransformId::ROOT),
+            AnimProp::Translation,
+            spring_curve,
+            [99.9, 50.1],
+            [100.0, 50.0],
+            0,
+        );
+        assert!(near_translation.is_settled());
+
+        let mut motion = CompositorMotionState::new();
+        motion.set_reduced_motion(true);
+        let tr = Transition::new(AnimProp::Translation, Curve::Smoothstep, Duration::from_millis(200));
+        motion.start(Animation::tween(AnimTarget::Transform(TransformId::ROOT), tr, [-200.0, 0.0], [0.0, 0.0], 10));
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 200.0), 1.0);
+        let outcome = motion.apply_and_step(11, &mut scene);
+        assert!(!outcome.any_active);
+        assert_eq!(scene.transforms.world_offset(TransformId::ROOT), [0.0, 0.0]);
     }
 }

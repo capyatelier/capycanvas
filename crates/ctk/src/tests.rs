@@ -528,7 +528,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let tokens = Tokens::dark();
 
     let make_subtree = |rev: u64| -> RetainedSubtree<ToyHit, Owner> {
-        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0, true, crate::InteractionSnapshot::empty());
         builder.push_root_transform(root_tx);
         builder.transforms.push(SubtreeTransform {
             id: child_tx,
@@ -1341,7 +1341,7 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     let mut list;
     let paint = |widget: &mut dyn crate::Widget, clips: &mut ClipTree| {
         let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-        crate::paint_widget(widget, &mut list, clips, tx, clip, effect);
+        crate::paint_widget(widget, crate::Interaction::NONE, &mut list, clips, tx, clip, effect);
         list
     };
 
@@ -1394,7 +1394,7 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
         thumb_transform: thumb_tx,
     };
     let mut compact_list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-    crate::paint_widget(&mut compact, &mut compact_list, &mut compact_clips, tx, Some(parent_clip), effect);
+    crate::paint_widget(&mut compact, crate::Interaction::NONE, &mut compact_list, &mut compact_clips, tx, Some(parent_clip), effect);
     let clip_ids: Vec<ClipId> = compact_clips.ids().collect();
     assert_eq!(clip_ids.len(), 2);
     let fill_clip = clip_ids[1];
@@ -1529,7 +1529,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
             colors: wc_colors,
             icons: crate::IconNames::GENERIC,
         };
-        crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
+        crate::paint_widget(&mut controls, crate::Interaction::NONE, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
         (buttons, list)
     };
     let (buttons, list) = paint_controls(crate::WindowChromeState::default());
@@ -1893,7 +1893,11 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         )
         .expect("focus action handled");
     assert!(focus_resp.consumed && focus_resp.a11y_changed);
-    assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
+    assert_eq!(
+        host.interaction(&ToyKey::Button),
+        crate::Interaction::FOCUSED | crate::Interaction::FOCUS_VISIBLE
+    );
+    assert!(host.focus_visible());
     assert_eq!(host.focused_node(), Some(NodeId(10)));
     let tree = host.build_accessibility(
         &ctx,
@@ -1905,8 +1909,23 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [30.0, 20.0]));
     assert_eq!(
         host.interaction(&ToyKey::Button),
+        crate::Interaction::HOVER | crate::Interaction::FOCUSED | crate::Interaction::FOCUS_VISIBLE
+    );
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Down, [30.0, 20.0]));
+    assert!(!host.focus_visible());
+    assert_eq!(
+        host.interaction(&ToyKey::Button),
         crate::Interaction::HOVER | crate::Interaction::FOCUSED
     );
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Up, [30.0, 20.0]));
+
+    let touch_down = PointerEvent::touch(1, PointerPhase::Down, [150.0, 20.0], [300.0, 100.0], 10);
+    let _ = host.route_pointer(&mut ctx, &hits, touch_down);
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::PRESSED);
+    let touch_up = PointerEvent::touch(1, PointerPhase::Up, [150.0, 20.0], [300.0, 100.0], 11);
+    let _ = host.route_pointer(&mut ctx, &hits, touch_up);
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::NONE);
+
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Leave, [0.0, 0.0]));
     assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
 }
@@ -1917,7 +1936,7 @@ fn subtree_painter_emits_widgets_scroll_and_hits() {
 
     let tokens = Tokens::dark();
     let pool = crate::StableTransformPool::<u32>::new();
-    let mut out: crate::SubtreeBuilder<u32, u8> = crate::SubtreeBuilder::new([300.0, 200.0], 1.0, true);
+    let mut out: crate::SubtreeBuilder<u32, u8> = crate::SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
     let root_clip = out.clips.push(ctk_scene::ClipNode {
         parent: None,
         rect: Rect::new(0.0, 0.0, 300.0, 200.0),
@@ -2101,7 +2120,7 @@ fn double_click_tracker_matches_target_interval_and_distance() {
 fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     let tokens = Tokens::dark();
     assert_eq!(crate::strip_natural_width(5.0, 2.0, 100.0, [40.0, 50.0]), 102.0);
-    let mut out: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 48.0], 1.0, false);
+    let mut out: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 48.0], 1.0, false, crate::InteractionSnapshot::empty());
     crate::emit_menu_bar(
         Rect::new(0.0, 0.0, 200.0, 36.0), false, 16.0, 5.0, 2.0,
         &["File", "Edit"], &[50.0, 50.0], &tokens, EffectId::ROOT, true, &mut out,
@@ -2136,7 +2155,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     );
     let sr = crate::connected_radii(12.0, [true, false, false, true]);
     assert_eq!(sr.0, [0.0, 12.0, 12.0, 0.0]);
-    let mut sheet: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 400.0], 1.0, false);
+    let mut sheet: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty());
     let clip = sheet.push_sheet_surface(
         Rect::new(20.0, 40.0, 200.0, 160.0),
         Some(Rect::new(0.0, 40.0, 20.0, 40.0)),
@@ -2176,4 +2195,52 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     );
     assert_eq!(down.messages, vec![ToyMsg::Pressed(7)]);
     assert!(shell.popups.tooltip().is_none());
+}
+
+#[test]
+fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum HoverKey { Left, Right }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct HoverTarget(u8);
+    struct HoverComp { key: HoverKey, rect: Rect, target: HoverTarget, builds: usize }
+    impl crate::Component for HoverComp {
+        type Key = HoverKey;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = HoverTarget;
+        type Msg = ();
+        fn key(&self) -> HoverKey { self.key }
+        fn fingerprint(&self, _: &()) -> u64 { 1 }
+        fn build(&mut self, _: &(), out: &mut crate::SubtreeBuilder<HoverTarget, HoverKey>) {
+            self.builds += 1;
+            let state = out.interaction_for_owned(&self.key, &self.target, None);
+            let fill = if state.contains(crate::Interaction::HOVER) { [1.0; 4] } else { [0.2; 4] };
+            out.push_quad(self.rect, Radii::ZERO, ShapeKind::Squircle, fill, [0.0; 4], 0.0, TransformId::ROOT, None, EffectId::ROOT);
+            out.hits.push(self.rect, true, None, self.target);
+        }
+    }
+    let mut comps = crate::Components::new();
+    comps.push(HoverComp { key: HoverKey::Left, rect: Rect::new(0.0, 0.0, 40.0, 40.0), target: HoverTarget(1), builds: 0 });
+    comps.push(HoverComp { key: HoverKey::Right, rect: Rect::new(60.0, 0.0, 40.0, 40.0), target: HoverTarget(2), builds: 0 });
+    let build = |c: &mut crate::Components<HoverComp>| {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        let mut splice = assembly.splice_target();
+        c.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
+        assembly.hits
+    };
+    let hits = build(&mut comps);
+    assert_eq!((comps.get(&HoverKey::Left).unwrap().builds, comps.get(&HoverKey::Right).unwrap().builds), (1, 1));
+
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Move, [150.0, 50.0], [200.0, 100.0], 1));
+    let _ = build(&mut comps);
+    assert_eq!((comps.get(&HoverKey::Left).unwrap().builds, comps.get(&HoverKey::Right).unwrap().builds), (1, 1));
+
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Move, [20.0, 20.0], [200.0, 100.0], 2));
+    let _ = build(&mut comps);
+    assert_eq!((comps.get(&HoverKey::Left).unwrap().builds, comps.get(&HoverKey::Right).unwrap().builds), (2, 1));
+
+    let _ = comps.route_pointer(&mut (), &hits, PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Move, [22.0, 22.0], [200.0, 100.0], 3));
+    let _ = build(&mut comps);
+    assert_eq!((comps.get(&HoverKey::Left).unwrap().builds, comps.get(&HoverKey::Right).unwrap().builds), (2, 1));
 }

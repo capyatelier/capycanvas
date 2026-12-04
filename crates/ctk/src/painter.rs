@@ -73,7 +73,7 @@ pub trait SubtreePaint<'a>: 'a {
 
     fn paint_widget(&mut self, widget: &mut dyn Widget, tx: TransformId, clip: ClipId) {
         let p = self.painter_mut();
-        paint_widget(widget, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
+        paint_widget(widget, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
     }
 
     fn quad(&mut self, rect: Rect, radius: f32, fill: [f32; 4], tx: TransformId, clip: ClipId) {
@@ -141,7 +141,7 @@ pub trait SubtreePaint<'a>: 'a {
 
     fn separator(&mut self, rect: Rect, tx: TransformId, clip: ClipId) {
         let p = self.painter_mut();
-        paint_widget(&mut Separator { colors: p.colors, rect }, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
+        paint_widget(&mut Separator { colors: p.colors, rect }, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
     }
 
     fn push_hit(&mut self, rect: Rect, scroll_id: Option<ScrollId>, target: Self::Hit) -> Option<Rect> {
@@ -176,7 +176,7 @@ pub trait SubtreePaint<'a>: 'a {
         let style = WidgetStyle::new(p.tokens);
         let mut button = MenuButton { colors: p.colors, style: &style, rect, icon, label };
         let layout = button.geometry();
-        paint_widget(&mut button, &mut p.out.list, &mut p.out.clips, target.tx, Some(target.clip), p.effect);
+        paint_widget(&mut button, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, target.tx, Some(target.clip), p.effect);
         if p.interactive && let Some(hit) = hit_target {
             let sy = rect.y - target.scroll_y;
             if in_scroll_hit_range(sy, rect.height, viewport) {
@@ -195,7 +195,7 @@ pub trait SubtreePaint<'a>: 'a {
         let thumb_tx = self.slider_thumb(pool, thumb_key, target.tx, layout.track_rect, false, fill);
         let p = self.painter_mut();
         let mut slider = LabeledSlider { colors: p.colors, style: &style, label, readout, fill, rect, thumb_transform: thumb_tx };
-        paint_widget(&mut slider, &mut p.out.list, &mut p.out.clips, target.tx, Some(target.clip), p.effect);
+        paint_widget(&mut slider, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, target.tx, Some(target.clip), p.effect);
         (layout, thumb_tx)
     }
 
@@ -209,7 +209,7 @@ pub trait SubtreePaint<'a>: 'a {
         let p = self.painter_mut();
         let mut slider = CompactSlider { colors: p.colors, style: &style, readout, fill, enabled, rect, thumb_transform: thumb_tx };
         let text_rect = slider.text_rect();
-        paint_widget(&mut slider, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
+        paint_widget(&mut slider, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
         (text_rect, thumb_tx)
     }
 
@@ -223,7 +223,7 @@ pub trait SubtreePaint<'a>: 'a {
         let thumb_tx = self.slider_thumb(pool, thumb_key, tx, track_rect, vertical, fill);
         let p = self.painter_mut();
         let mut slider = AxisSlider { colors: p.colors, style: &style, readout, fill, vertical, rect, radius, thumb_transform: thumb_tx };
-        paint_widget(&mut slider, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
+        paint_widget(&mut slider, crate::Interaction::NONE, &mut p.out.list, &mut p.out.clips, tx, Some(clip), p.effect);
         (track_rect, thumb_tx)
     }
 
