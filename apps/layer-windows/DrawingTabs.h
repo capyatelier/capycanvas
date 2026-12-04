@@ -153,7 +153,7 @@ struct DrawingTabs:std::enable_shared_from_this<DrawingTabs>{
     void move(PointerRoutedEventArgs const& e){if(pointer!=e.Pointer().PointerId())return;position=e.GetCurrentPoint(root).Position();
         if(moving){moving.Move();e.Handled(true);return;}
         if(recognizing)hold.Move(root,e);
-        if(!dragging&&!held&&hold.Moved()&&tabs.contains(source)&&movesWindow()&&moving.Begin(root.XamlRoot(),e.Pointer(),origin,position)){
+        if(!dragging&&!held&&hold.Moved()&&tabs.contains(source)&&movesWindow()&&moving.Begin(root,e.Pointer(),origin)){
             if(!claim())return;
             if(recognizing){recognizing=false;hold.CompleteGesture();}
             tabs.at(source).menu.Hide();moving.Move();e.Handled(true);return;

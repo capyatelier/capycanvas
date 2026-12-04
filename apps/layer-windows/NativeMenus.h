@@ -83,16 +83,18 @@ inline HWND OwnerWindow(winrt::Microsoft::UI::Xaml::XamlRoot const& xaml){
 struct WindowDrag {
     winrt::Microsoft::UI::Windowing::AppWindow window{nullptr};
     POINT start{},press{};
-    bool Begin(winrt::Microsoft::UI::Xaml::XamlRoot const& xaml,winrt::Microsoft::UI::Xaml::Input::Pointer const& contact,
-        winrt::Windows::Foundation::Point origin,winrt::Windows::Foundation::Point at){
+    bool Begin(winrt::Microsoft::UI::Xaml::UIElement const& source,winrt::Microsoft::UI::Xaml::Input::Pointer const& contact,
+        winrt::Windows::Foundation::Point origin){
         namespace W=winrt::Microsoft::UI::Windowing;
-        if(contact.PointerDeviceType()!=winrt::Microsoft::UI::Input::PointerDeviceType::Mouse)return false;
-        auto next=xaml?W::AppWindow::GetFromWindowId(xaml.ContentIslandEnvironment().AppWindowId()):nullptr;
+        auto xaml=source.XamlRoot();
+        if(contact.PointerDeviceType()!=winrt::Microsoft::UI::Input::PointerDeviceType::Mouse||!xaml)return false;
+        auto next=W::AppWindow::GetFromWindowId(xaml.ContentIslandEnvironment().AppWindowId());
         auto overlapped=next?next.Presenter().try_as<W::OverlappedPresenter>():nullptr;
-        POINT now{};
-        if(!overlapped||overlapped.State()!=W::OverlappedPresenterState::Restored||!GetCursorPos(&now))return false;
-        auto scale=xaml.RasterizationScale();auto position=next.Position();
-        press={now.x-LONG(std::lround((at.X-origin.X)*scale)),now.y-LONG(std::lround((at.Y-origin.Y)*scale))};
+        auto converter=xaml.CoordinateConverter();
+        if(!overlapped||overlapped.State()!=W::OverlappedPresenterState::Restored||!converter)return false;
+        auto screen=converter.ConvertLocalToScreen(source.TransformToVisual(nullptr).TransformPoint(origin));
+        auto position=next.Position();
+        press={screen.X,screen.Y};
         start={position.X,position.Y};window=next;return true;
     }
     void Move(){

@@ -271,7 +271,7 @@ struct HeaderInput::Impl:std::enable_shared_from_this<Impl>{
             if(moving){moving.Move();e.Handled(true);return;}
             if(!moved)return;
             stopRecognition();
-            if(!held&&movesWindow()&&moving.Begin(root.XamlRoot(),e.Pointer(),origin,next)){
+            if(!held&&movesWindow()&&moving.Begin(root,e.Pointer(),origin)){
                 if(!claim())return;
                 hideMenu();moving.Move();e.Handled(true);
             }
