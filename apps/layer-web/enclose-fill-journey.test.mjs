@@ -485,9 +485,8 @@ export async function checkEncloseFill({call,evaluate,settle,fillAreasOnly=false
       await send({type:'layer',action:{op:'select',id:targetBeforeEdit,mask:false}});await chooseToolActionGroup({call,evaluate,settle},'close-gaps','close_gaps_off');
       console.log(`PASS ${theme}: press preview, Close gaps hold, drag-through, neighbouring seal guard and single Undo`);
 
-      const paperLayer=await evaluate('Number(layerApp.state().layers.find(l=>l.content_icon==="layer-paper-symbolic")?.id)');assert.ok(Number.isFinite(paperLayer),'Imported drawing supplies its default Paper');
-      await send({type:'layer',action:{op:'delete',id:paperLayer}});
-      assert.ok(await evaluate('!!layerApp.state().layer_tools.add_paper'),'No Paper fixture removes its Paper');
+      assert.equal(await evaluate('layerApp.state().layers.find(l=>l.content_icon==="layer-paper-symbolic")??null'),null,'Imported PNG starts without Paper');
+      assert.ok(await evaluate('!!layerApp.state().layer_tools.add_paper'),'Imported PNG exposes Add Paper');
       const target=await evaluate('Number(layerApp.state().layers.find(l=>l.editing).id)');
       for(const paper of [false,true]) {
         if(paper) {
@@ -552,7 +551,7 @@ export async function checkEncloseFill({call,evaluate,settle,fillAreasOnly=false
       assert.equal(await evaluate('layerApp.state().new_drawing.setup.paper.texture'),'none','Digital Full HD uses Texture None');
       await wait(`(()=>{const n=document.querySelector('#new-drawing-create'),r=n.getBoundingClientRect();return !layerApp.state().new_drawing.drawer&&n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))})()`);
       await contact('#new-drawing-create');await wait('!layerApp.state().new_drawing');await idle();
-      assert.equal(await evaluate('layerApp.state().layer_tools.add_paper'),null,'Digital drawing has a Paper layer');
+      assert.equal(await evaluate('layerApp.state().layer_tools.add_paper??null'),null,'Digital drawing has a Paper layer');
       assert.equal(await evaluate('layerApp.state().layers.at(-1).paper.id'),'none');
       await edgePlates(theme);
       for(const paper of ['cold_press','rough'])await scribblePaper(theme,paper);
