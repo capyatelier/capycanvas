@@ -13,7 +13,7 @@ pub type StoreExecutor=Arc<dyn Fn(StoreWork)+Send+Sync>;
 #[cfg(target_arch="wasm32")]
 pub type StoreExecutor=Arc<dyn Fn(StoreWork)>;
 
-pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<layer_ui::SessionRestore>,recovered_previous:bool},RetirementPrepared,Retired,Superseded}
+pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool},RetirementPrepared,Retired,Superseded}
 #[derive(Default)]
 struct ReplyState {result:Option<Result<StoreResult,String>>,waker:Option<Waker>,completion:Option<StoreCompletion>}
 #[derive(Clone,Default)]
@@ -22,7 +22,8 @@ impl StoreReply {
     fn finish(&self,result:Result<StoreResult,String>) {
         let mut state=self.0.0.lock().unwrap();state.result=Some(result);let wake=state.waker.take();let completion=state.completion.take();
         let status=state.result.as_ref().unwrap().as_ref().map(|_|()).map_err(Clone::clone);self.0.1.notify_all();drop(state);
-        if let Some(wake)=wake {wake.wake();}if let Some(completion)=completion {completion(status);}
+        if let Some(wake)=wake {wake.wake();}
+        if let Some(completion)=completion {completion(status);}
     }
     fn on_finished(&self,completion:StoreCompletion) {
         let mut state=self.0.0.lock().unwrap();
@@ -44,7 +45,7 @@ impl std::future::Future for StoreReply {
     }
 }
 pub type CapturePreparation=Box<dyn FnOnce(&mut SessionCapture)->Result<(),String>+Send>;
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:SessionCapture,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,Retire}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,Retire}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -91,8 +92,9 @@ impl Pending {
     }
 }
 use layer_core::package::storage_budget::StorageRefusal;
+type PendingPackage=(Arc<RetainedTiles>,Result<Option<layer_core::package::session_store::PackageCopy>,String>);
 struct Drawing {
-    memory:Option<layer_core::DocumentMemory>,package:Option<(Arc<RetainedTiles>,Result<Option<layer_core::package::session_store::PackageCopy>,String>)>,package_replies:Vec<StoreReply>,binding:DrawingStore,observed:Option<SessionStamp>,committed:Option<SessionStamp>,committed_at:Option<u64>,due:Option<u64>,deferred_since:Option<u64>,
+    memory:Option<layer_core::DocumentMemory>,package:Option<PendingPackage>,package_replies:Vec<StoreReply>,binding:DrawingStore,observed:Option<SessionStamp>,committed:Option<SessionStamp>,committed_at:Option<u64>,due:Option<u64>,deferred_since:Option<u64>,
     storage_error:Option<StorageRefusal>,next_storage_sample:u64,next_compaction:u64,sequence:u64,running:bool,inflight:Option<SessionStamp>,retiring:bool,pending:Pending,
 }
 struct State {drawings:BTreeMap<String,Drawing>,aliases:BTreeMap<u64,String>,next_compaction:u64}
@@ -259,10 +261,10 @@ impl SessionStores {
         let state=self.0.state.lock().unwrap();state.aliases.get(&id).and_then(|key|state.drawings.get(key)).is_some_and(|drawing|drawing.current(stamp))
     }
     pub fn checkpoint(&self,id:u64,capture:SessionCapture,stamp:SessionStamp,forced:bool)->Result<StoreReply,String> {
-        self.request(id,Work::Checkpoint {capture,stamp,forced,prepare:None})
+        self.request(id,Work::Checkpoint {capture:Box::new(capture),stamp,forced,prepare:None})
     }
     pub fn checkpoint_bound(&self,binding:&DrawingStore,capture:SessionCapture,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>)->Result<StoreReply,String> {
-        self.request_key(binding.key(),Work::Checkpoint {capture,stamp,forced,prepare})
+        self.request_key(binding.key(),Work::Checkpoint {capture:Box::new(capture),stamp,forced,prepare})
     }
     pub fn pressure_bound(&self,binding:&DrawingStore,tiles:RetainedTiles)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Pressure(vec![tiles]))}
     pub fn restore_bound(&self,binding:&DrawingStore,limits:ProjectLimits)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Restore(limits))}
@@ -318,7 +320,7 @@ impl SessionStores {
     fn start(&self,drawing:&mut Drawing,request:Request)->StoreWork {
         drawing.sequence=drawing.sequence.wrapping_add(1);drawing.running=true;drawing.retiring=matches!(request.work,Work::Retire);
         drawing.inflight=match &request.work {Work::Checkpoint {stamp,..}=>Some(stamp.clone()),_=>None};
-        StoreWork(Some(StoreTask::Drawing(DrawingWork {stores:self.clone(),key:drawing.binding.key().to_owned(),sequence:drawing.sequence,binding:drawing.binding.clone(),request:Some(request)})))
+        StoreWork(Some(StoreTask::Drawing(Box::new(DrawingWork {stores:self.clone(),key:drawing.binding.key().to_owned(),sequence:drawing.sequence,binding:drawing.binding.clone(),request:Some(request)}))))
     }
     pub fn watch_pressure(&self,source:layer_ui::StoragePressure) {
         let mut watched=self.0.pressure.lock().unwrap();
@@ -416,7 +418,7 @@ impl Drawing {
 }
 impl Drop for Drawing {fn drop(&mut self) {self.finish_package(Err("Drawing storage owner closed".into()));}}
 pub struct StoreWork(Option<StoreTask>);
-enum StoreTask {Drawing(DrawingWork),Trim(PressureTrim)}
+enum StoreTask {Drawing(Box<DrawingWork>),Trim(PressureTrim)}
 impl StoreWork {
     #[cfg(not(target_arch="wasm32"))]
     pub fn run(self) {pollster::block_on(self.run_async());}
@@ -470,11 +472,11 @@ impl DrawingWork {
                     let weak=Arc::downgrade(&self.stores.0);let key=self.key.clone();
                     let restored=store.load(*limits,&cancelled).await?;
                     if let Some(restored)=&restored {restored.editor.document().memory().bind_storage(self.binding.clone())?;}
-                    let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|restore.on_adopted(Box::new(move |stamp:SessionStamp| {
+                    let session=restored.map(layer_ui::SessionRestore::from_core).transpose()?.map(|restore|Box::new(restore.on_adopted(Box::new(move |stamp:SessionStamp| {
                         if let Some(inner)=weak.upgrade() && let Some(drawing)=inner.state.lock().unwrap().drawings.get_mut(&key) {
                             drawing.observed=Some(stamp.clone());drawing.committed=Some(stamp);drawing.committed_at=Some((inner.clock)());drawing.due=None;
                         }
-                    })));
+                    }))));
                     Ok(StoreResult::Restored {session,recovered_previous:store.recovered_previous()})
                 },
                 Work::PrepareRetirement=>store.prepare_retirement().await.map(|()|StoreResult::RetirementPrepared),
@@ -498,10 +500,9 @@ impl DrawingWork {
             let epoch=layer_core::package::storage_budget::StorageBudget::process().event_epoch();
             Some(StorageRefusal {facts:self.binding.storage_facts().await.ok(),epoch})
         }else {None};
-        if let Err(error)=&result && let Work::Package {inventory,..}=&request.work {
-            if let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {
-                drawing.fail_package(inventory,error);
-            }
+        if let Err(error)=&result && let Work::Package {inventory,..}=&request.work
+            && let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {
+            drawing.fail_package(inventory,error);
         }
         let continue_package=match &mut result {Ok(StoreResult::PackageCopy {inventory,copy,progress})=>{
             if let Some(drawing)=self.stores.0.state.lock().unwrap().drawings.get_mut(&self.key) {

@@ -241,7 +241,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             current.timestamp_ms = edit.unsaved.get(&current.id).map(|revision| revision.timestamp_ms)
                 .or_else(|| known(&current.id)).unwrap_or(now);
         }
-        *head = edit.head;
+        **head = edit.head;
         state.unsaved = edit.unsaved;
         entity.working = Some(capture.working);
     }
@@ -690,7 +690,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 } else {
                     let (content, layout) = match &latest.content {
                         HeadContent::Workspace { head, baseline } if saved.entity.content != latest.content => {
-                            let mut edit = LayoutEdit { head: head.clone(), unsaved: s.unsaved.clone() };
+                            let mut edit = LayoutEdit { head: head.as_ref().clone(), unsaved: s.unsaved.clone() };
                             if saved.replaced {
                                 if let HeadContent::Workspace { head: original, .. } = &saved.entity.content {
                                     edit.unsaved.entry(original.current.id.clone()).or_insert_with(|| original.current.clone());
@@ -943,7 +943,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             let state = self.state.borrow();
             match state.latest.clone() {
                 Some(EntityHead { content: HeadContent::Workspace { head, baseline }, id, metadata, working }) => {
-                    (id, metadata, working, LayoutEdit { head, unsaved: state.unsaved.clone() }, baseline)
+                    (id, metadata, working, LayoutEdit { head: *head, unsaved: state.unsaved.clone() }, baseline)
                 }
                 _ => return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive)),
             }
@@ -992,7 +992,7 @@ fn update(
             .fence,
         metadata,
         content,
-        layout,
+        layout: layout.map(Box::new),
         working,
         name_policy: NamePolicy::Exact,
     })

@@ -34,7 +34,7 @@ impl WebApp {
             let Some(_ownership)=store_transport::transport(&format!("drawings/{key}")).await.map_err(js)? else {return Ok(JsValue::NULL);};
             let reply=binding.stores.restore(id,layer_core::ProjectLimits::for_import()).map_err(js)?;
             let StoreResult::Restored {session,recovered_previous}=reply.await.map_err(js)? else {return Err(js("Invalid restore completion"));};
-            let restore=session.ok_or_else(||js("The saved drawing is missing"))?;
+            let restore=*session.ok_or_else(||js("The saved drawing is missing"))?;
             let observed=observe.call1(&JsValue::NULL,&serialize(&restore.state.location)?)?;
             let observed:Option<layer_ui::DestinationFingerprint>=serde_wasm_bindgen::from_value(JsFuture::from(js_sys::Promise::resolve(&observed)).await?).map_err(js)?;
             admission.admit(restore.document()).map_err(|reason|js(reason.message(&localization)))?;

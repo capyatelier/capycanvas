@@ -440,7 +440,7 @@ fn restored_stamp_is_committed_at_ui_adoption() {
             None,[256;2],layer_ui::Platform::Gtk).unwrap();
         window.set_viewport([1706.6666,1018.6667],[2560,1528]).unwrap();
         let observed = restore.state.destination.clone();
-        session.restore_session(restore, false, observed).unwrap();
+        session.restore_session(*restore, false, observed).unwrap();
         session.inherit_restored_window_state(&window).unwrap();
         session.set_viewport([1706.6666,1018.6667],[2560,1528]).unwrap();
         assert!(fixture.stores.0.state.lock().unwrap().drawings[binding.key()].committed.is_some());
@@ -1236,7 +1236,7 @@ fn compaction_yields_its_queue_position_to_restore_pressure_and_checkpoint() {
     let (capture,stamp,_,_)=capture();let mut pending=Pending::default();
     let request=|work|Request {work,replies:Vec::new()};
     assert!(pending.push(request(Work::Compact)).is_empty());
-    assert!(pending.push(request(Work::Checkpoint {capture,stamp,forced:false,prepare:None})).is_empty());
+    assert!(pending.push(request(Work::Checkpoint {capture:Box::new(capture),stamp,forced:false,prepare:None})).is_empty());
     assert!(pending.push(request(Work::Pressure(Vec::new()))).is_empty());
     assert!(pending.push(request(Work::Restore(ProjectLimits::default()))).is_empty());
     assert!(matches!(pending.take().unwrap().work,Work::Restore(_)));

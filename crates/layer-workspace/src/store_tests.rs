@@ -633,7 +633,7 @@ fn change(
 }
 fn relayout(stored: &StoredEntity, metadata: Option<Metadata>, edit: &layer_ui::LayoutEdit, working: Option<layer_ui::WorkspaceWorkingState>) -> Mutation {
     let Mutation::Update { id, generations, fence, metadata, working, name_policy, .. } = change(stored, metadata, None, working) else { unreachable!() };
-    Mutation::Update { id, generations, fence, metadata, content: None, layout: Some(edit.clone()), working, name_policy }
+    Mutation::Update { id, generations, fence, metadata, content: None, layout: Some(Box::new(edit.clone())), working, name_policy }
 }
 fn shifted(edit: &mut layer_ui::LayoutEdit, extent: f32) {
     let mut layout = edit.layout().clone();

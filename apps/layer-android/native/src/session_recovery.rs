@@ -233,7 +233,7 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionRead(mut env: JNIEnv, _
         stores.adopt(id as u64,&key)?;
         environment.use_store(&stores,id as u64)?;
         let StoreResult::Restored {session,recovered_previous}=stores.restore(id as u64,environment.limits())?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
-        let restored = session.ok_or("The drawing has no complete session copy")?;
+        let restored = *session.ok_or("The drawing has no complete session copy")?;
         let location = serde_json::to_string(&restored.state.location.as_ref().filter(|_|restored.state.destination.is_some())).map_err(error)?;
         *pending = Some(Box::new((restored,recovered != 0 || recovered_previous)));
         Ok(location)

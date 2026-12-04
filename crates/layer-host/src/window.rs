@@ -1302,7 +1302,7 @@ mod tests {
         let mut window = Window::default();
         for _ in 0..3 { open(&mut window, &mut host); }
         let cap = host.session.engine().backend().0.as_ref().unwrap().warm_tab_bytes();
-        assert!(host.warm.0.len() >= 1 && host.warm.bytes() <= cap, "{} warm bytes over the {cap} cap", host.warm.bytes());
+        assert!(!host.warm.0.is_empty() && host.warm.bytes() <= cap, "{} warm bytes over the {cap} cap", host.warm.bytes());
         assert!(host.warm.0.iter().all(|(id, _)| window.documents.contains_parked(*id)));
         finish(host, window);
     }

@@ -432,10 +432,8 @@ mod tests {
         let hi=c.anchors.iter().fold(c.bounds[1]+c.bounds[3],|y,a|y.max(a[1])).min(c.clip[1])+1.;
         for row in (lo*4.).floor() as i32..=(hi*4.).ceil() as i32 {
             let y=row as f32/4.+0.017;
-            let crossings: Vec<_>=edges.iter().filter_map(|(a,b)| {
-                ((a[1]<=y && b[1]>y)||(b[1]<=y && a[1]>y)).then(||
-                    (a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]),if b[1]>a[1] {1} else {-1}))
-            }).collect();
+            let crossings: Vec<_>=edges.iter().filter(|&&(a,b)| (a[1]<=y && b[1]>y)||(b[1]<=y && a[1]>y))
+                .map(|&(a,b)| (a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]),if b[1]>a[1] {1} else {-1})).collect();
             for column in -28..=80 {
                 let p=[column as f32/4.+0.031,y];
                 let field=evaluator.field(p);

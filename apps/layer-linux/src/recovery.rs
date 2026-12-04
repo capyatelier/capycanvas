@@ -108,7 +108,7 @@ impl Recovery {
     #[cfg(test)]
     pub async fn read_snapshot(&self)->Result<SessionRestore,String> {
         let StoreResult::Restored {session,..}=self.coordinator()?.restore_bound(&self.binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
-        Ok(session.ok_or("No saved checkpoint")?)
+        Ok(*session.ok_or("No saved checkpoint")?)
     }
     #[cfg(test)]
     pub fn writer_store(&self) -> DrawingStore { self.binding.clone() }
@@ -392,7 +392,7 @@ async fn restore_window(w:&Rc<Workspace>,claim:ClaimedWindow,startup:Option<laye
         let binding=w.restart.stores.adopt(drawing.id,&drawing.key)?;
         let result=async {
             let StoreResult::Restored {session,recovered_previous}=w.restart.stores.restore_bound(&binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
-            let restored=session.ok_or("Saved drawing has no complete checkpoint")?;
+            let restored=*session.ok_or("Saved drawing has no complete checkpoint")?;
             let (restored,observed)=gio::spawn_blocking(move || {let observed=observed_destination(&restored);(restored,observed)}).await.map_err(|error|format!("Destination reader stopped: {error:?}"))?;
             Ok::<_,String>((restored,observed,recovered_previous))
         }.await;
@@ -480,7 +480,7 @@ async fn failed_drawings(w:&Rc<Workspace>)->Result<(),String> {
             let binding=w.restart.stores.adopt(drawing.id,&drawing.key)?;
             let result=async {
                 let StoreResult::Restored {session,..}=w.restart.stores.restore_bound(&binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
-                let restored=session.ok_or("No complete drawing checkpoint")?;
+                let restored=*session.ok_or("No complete drawing checkpoint")?;
                 gio::spawn_blocking(move || {let observed=observed_destination(&restored);(restored,observed)}).await.map_err(|error|format!("Destination reader stopped: {error:?}"))
             }.await;
             let result=match result {

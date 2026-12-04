@@ -162,7 +162,7 @@ impl SessionJob {
             let result = (|| -> Result<_, String> {
                 disk.stores.adopt(drawing.id,&drawing.key)?;
                 let StoreResult::Restored {session,recovered_previous}=disk.stores.restore(drawing.id,environment.limits())?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
-                let restore = session.ok_or("A saved drawing is missing; its editing session has been preserved")?;
+                let restore = *session.ok_or("A saved drawing is missing; its editing session has been preserved")?;
                 environment.admit_sessions(restored.iter().map(|(_, restore, _): &(_, SessionRestore, _)| &restore.editor).chain(std::iter::once(&restore.editor)))?;
                 let recovered = recovered || recovered_previous;
                 Ok((drawing.id, restore, recovered))

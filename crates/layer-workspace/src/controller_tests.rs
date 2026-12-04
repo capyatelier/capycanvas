@@ -2890,7 +2890,7 @@ fn spawned_release_and_queued_switch_progress_without_double_tick() {
             now,
         )
         .unwrap();
-    assert_eq!(f.backend.claims.borrow().as_slice(), &[photo.clone()]);
+    assert_eq!(f.backend.claims.borrow().as_slice(), std::slice::from_ref(&photo));
 
     let (send_release, recv_release) = async_channel::bounded(1);
     *f.backend.release_gate.borrow_mut() = Some(recv_release);
@@ -2911,7 +2911,7 @@ fn spawned_release_and_queued_switch_progress_without_double_tick() {
             now,
         )
         .unwrap();
-    assert_eq!(f.backend.claims.borrow().as_slice(), &[photo.clone()]);
+    assert_eq!(f.backend.claims.borrow().as_slice(), std::slice::from_ref(&photo));
 
     send_release.try_send(()).unwrap();
     assert!(wakes.load(Ordering::Acquire) > 0);

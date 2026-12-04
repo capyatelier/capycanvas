@@ -72,7 +72,7 @@ pub enum Mutation {
         fence: u64,
         metadata: Option<Metadata>,
         content: Option<ItemContent>,
-        layout: Option<layer_ui::LayoutEdit>,
+        layout: Option<Box<layer_ui::LayoutEdit>>,
         working: Option<layer_ui::WorkspaceWorkingState>,
         name_policy: NamePolicy,
     },

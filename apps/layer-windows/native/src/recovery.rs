@@ -174,7 +174,7 @@ impl Storage {
         self.store(drawing.id,&drawing.key)?;
         if cancel.load(Ordering::Acquire) {return Err("Session operation cancelled".into());}
         let StoreResult::Restored {session,recovered_previous}=self.stores.restore(drawing.id,limits)?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
-        Ok((session.ok_or("Session drawing is missing")?,recovered_previous))
+        Ok((*session.ok_or("Session drawing is missing")?,recovered_previous))
     }
     fn discard(&mut self,id:u64,cancel:&AtomicBool)->Result<(),String>{
         let Some(drawing)=self.manifest.drawings.iter().find(|drawing|drawing.id==id).cloned() else {return Ok(())};

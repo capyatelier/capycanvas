@@ -847,7 +847,7 @@ impl NativeHost {
             ProofCopy,
             ProofStatus,
             BeginExportDialog { id: u32, presets: Vec<u8>, capabilities: layer_ui::ExportDialogCapabilities },
-            ExportDialogAction { id: u32, action: layer_ui::ExportDialogAction },
+            ExportDialogAction { id: u32, action: Box<layer_ui::ExportDialogAction> },
             ExportDialogView { id: u32 },
             ExportDialogProfile { id: u32, index: usize },
             ProfileChannels { profile: layer_core::color::ColorProfile },
@@ -1063,7 +1063,7 @@ impl NativeHost {
             Query::DocumentColor => json!(self.session.engine().document().composition().color),
             Query::Requests => json!(self.session.state().requests),
             Query::BeginExportDialog { id, presets, capabilities } => json!(self.session.begin_export_dialog_for(id,capabilities,&presets)?),
-            Query::ExportDialogAction { id, action } => json!(self.session.export_dialog_action(id,action)?),
+            Query::ExportDialogAction { id, action } => json!(self.session.export_dialog_action(id,*action)?),
             Query::ExportDialogView { id } => json!(self.session.export_dialog_view(id)?),
             Query::ProfileChannels { profile } => json!(layer_color::profile_channels(&profile).map_err(|e|e.to_string())?),
             Query::ExportDialogProfile { id, index } => json!(self.session.export_dialog_profile(id,index)?),
@@ -3839,7 +3839,7 @@ mod tests {
             host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Panel { panel:layer_ui::Panel::Color } }).unwrap();
             let value = host.query(json!({"type":"drawer_measure"})).unwrap();
             assert_eq!(value["scrolls_together"],true);
-            assert!(value["minimums"].as_array().unwrap().len() > 0);
+            assert!(!value["minimums"].as_array().unwrap().is_empty());
             assert!(value["content_sized"].is_array());
             let heights = vec![2000.;value["measure"]["placement"]["columns"].as_array().unwrap().len()];
             let column = host.session.state().customization.drawer.as_ref().unwrap().columns.iter().position(|panels| panels.contains(&layer_ui::Panel::Color)).unwrap();

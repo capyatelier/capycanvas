@@ -464,7 +464,7 @@ impl ItemContent {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HeadContent {
     Workspace {
-        head: LayoutHead,
+        head: Box<LayoutHead>,
         baseline: Box<DockLayout>,
     },
     Toolbar {
@@ -488,13 +488,13 @@ impl HeadContent {
         }
     }
     fn starting(layout: DockLayout) -> Self {
-        Self::Workspace { head: LayoutHead::new(&layout), baseline: Box::new(layout) }
+        Self::Workspace { head: Box::new(LayoutHead::new(&layout)), baseline: Box::new(layout) }
     }
 }
 impl From<ItemContent> for HeadContent {
     fn from(content: ItemContent) -> Self {
         match content {
-            ItemContent::Workspace { history, baseline } => Self::Workspace { head: history.head(), baseline },
+            ItemContent::Workspace { history, baseline } => Self::Workspace { head: Box::new(history.head()), baseline },
             ItemContent::Toolbar { definition } => Self::Toolbar { definition },
         }
     }
@@ -502,7 +502,7 @@ impl From<ItemContent> for HeadContent {
 impl From<HeadContent> for ItemContent {
     fn from(content: HeadContent) -> Self {
         match content {
-            HeadContent::Workspace { head, baseline } => Self::Workspace { history: LayoutEdit::new(head).into_history(), baseline },
+            HeadContent::Workspace { head, baseline } => Self::Workspace { history: LayoutEdit::new(*head).into_history(), baseline },
             HeadContent::Toolbar { definition } => Self::Toolbar { definition },
         }
     }
@@ -681,7 +681,7 @@ impl EntityHead {
     pub fn capture(&self) -> Result<WorkspaceCapture, StoreError> {
         match (&self.content, &self.working) {
             (HeadContent::Workspace { head, .. }, Some(working)) => Ok(WorkspaceCapture {
-                history: LayoutEdit::new(head.clone()),
+                history: LayoutEdit::new(head.as_ref().clone()),
                 working: working.clone(),
             }),
             _ => Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ChooseAWorkspace)),
@@ -748,7 +748,7 @@ impl StoredEntity {
         let stored = match metadata.kind {
             ItemKind::Workspace => StoredWorkspace::parse(content)
                 .and_then(|stored| stored.head(&mut read))
-                .map(|(head, baseline)| HeadContent::Workspace { head, baseline: Box::new(baseline) }),
+                .map(|(head, baseline)| HeadContent::Workspace { head: Box::new(head), baseline: Box::new(baseline) }),
             ItemKind::Toolbar => protocol::unpack(content, &mut read).map(HeadContent::from),
         };
         let fallback = match metadata.kind {
