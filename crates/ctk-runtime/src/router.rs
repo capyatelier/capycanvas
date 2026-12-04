@@ -105,7 +105,7 @@ pub enum RoutedContentEvent {
         rotation: f32,
     },
     Pen(PenSample),
-    CanvasGeometry {
+    ContentGeometry {
         logical_size: [u32; 2],
         scale: f64,
     },
@@ -270,7 +270,7 @@ impl InputRouter {
     }
 
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
-        self.shared.hit_regions.load().blocks_canvas(pos)
+        self.shared.ui.hit_regions.load().opaque_at(pos)
     }
 
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
@@ -316,7 +316,7 @@ impl InputRouter {
         for &slot in &ui_touch_slots {
             if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
                 self.clear_direct_gesture(Some(DirectContact::Touch(contact_id)));
-                let input_seq = self.shared.alloc_input_seq();
+                let input_seq = self.shared.shell.alloc_input_seq();
                 self.ui_tx.send(ShellUiMsg::Touch {
                     id: contact_id,
                     phase: PointerPhase::Cancel,
@@ -362,7 +362,7 @@ impl InputRouter {
         input_ns: u64,
         input_seq: u64,
     ) {
-        let guard = self.shared.direct_gesture.load();
+        let guard = self.shared.ui.direct_gesture.load();
         if let Some(gesture) = guard.as_ref() {
             if let Some((scene_seq, updates)) = gesture.evaluate(contact, pos) {
                 for (id, offset) in updates {
@@ -379,14 +379,14 @@ impl InputRouter {
     }
 
     fn clear_direct_gesture(&self, contact: Option<DirectContact>) {
-        let guard = self.shared.direct_gesture.load();
+        let guard = self.shared.ui.direct_gesture.load();
         let matches = match (guard.as_ref(), contact) {
             (Some(_), None) => true,
             (Some(g), Some(c)) => g.contact == c,
             (None, _) => false,
         };
         if matches {
-            self.shared.direct_gesture.store(Arc::new(None));
+            self.shared.ui.direct_gesture.store(Arc::new(None));
         }
     }
 
@@ -404,7 +404,7 @@ impl InputRouter {
         input_ns: u64,
     ) {
         self.note_ui_input(input_ns);
-        let input_seq = self.shared.alloc_input_seq();
+        let input_seq = self.shared.shell.alloc_input_seq();
         match phase {
             PointerPhase::Move => {
                 self.forward_direct_gesture(
@@ -442,7 +442,7 @@ impl InputRouter {
         match target {
             CaptureTarget::Ui => {
                 self.note_ui_input(time.ui_ns);
-                let input_seq = self.shared.alloc_input_seq();
+                let input_seq = self.shared.shell.alloc_input_seq();
                 match phase {
                     PointerPhase::Move => self.forward_direct_gesture(
                         DirectContact::Touch(id),
@@ -640,10 +640,11 @@ impl InputRouter {
                     return;
                 }
                 self.note_ui_input(time_ns);
-                let input_seq = self.shared.alloc_input_seq();
+                let input_seq = self.shared.shell.alloc_input_seq();
                 if delta_logical[1].abs() > 1e-4 {
                     let direct = self
                         .shared
+                        .ui
                         .direct_scrolls
                         .lock()
                         .unwrap()
@@ -990,7 +991,7 @@ mod tests {
             let shared = Arc::new(RuntimeCore::default());
             let mut hit_builder = HitRegionBuilder::new();
             hit_builder.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
-            shared.hit_regions.store(Arc::new(hit_builder.build()));
+            shared.ui.hit_regions.store(Arc::new(hit_builder.build()));
             let (comp_tx, comp_rx) = mpsc::channel();
             let (ui_tx, ui_rx) = mpsc::channel();
             let comp_sender = CompSender::new(comp_tx, Arc::new(NoopWaker));
@@ -1180,7 +1181,7 @@ mod tests {
             } => id,
             _ => panic!("expected ShellUiMsg::Touch Down"),
         };
-        let canvas_down = f.send(RouterInput::Touch {
+        let content_down = f.send(RouterInput::Touch {
             slot: 1,
             surface: None,
             phase: PointerPhase::Down,
@@ -1188,7 +1189,7 @@ mod tests {
             scale: 1.5,
             time: InputTimestamp::same(105),
         });
-        let canvas_touch_id = match canvas_down.as_slice() {
+        let content_touch_id = match content_down.as_slice() {
             [RouterAction::ContentTouch {
                 id,
                 phase: PointerPhase::Down,
@@ -1229,7 +1230,7 @@ mod tests {
         assert_eq!(
             cancelled,
             vec![RouterAction::ContentTouch {
-                id: canvas_touch_id,
+                id: content_touch_id,
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time_ns: 120,
@@ -1303,7 +1304,7 @@ mod tests {
         let tx19 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
         let tx21 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
 
-        f.shared.direct_gesture.store(Arc::new(Some(DirectGestureState {
+        f.shared.ui.direct_gesture.store(Arc::new(Some(DirectGestureState {
             scene_seq: 7,
             contact: DirectContact::Pointer,
             binding: DirectGestureBinding::Translate {
@@ -1350,10 +1351,10 @@ mod tests {
             scale: 1.0,
             time: InputTimestamp::same(40),
         });
-        assert!(f.shared.direct_gesture.load().is_none());
+        assert!(f.shared.ui.direct_gesture.load().is_none());
         let _ = f.ui_rx.try_recv();
 
-        f.shared.direct_scrolls.lock().unwrap().update(
+        f.shared.ui.direct_scrolls.lock().unwrap().update(
             8,
             vec![DirectScrollTarget {
                 key: ScrollAreaKey(4),
@@ -1408,7 +1409,7 @@ mod tests {
             } => id,
             _ => panic!("expected ShellUiMsg::Touch Down"),
         };
-        f.shared.direct_gesture.store(Arc::new(Some(DirectGestureState {
+        f.shared.ui.direct_gesture.store(Arc::new(Some(DirectGestureState {
             scene_seq: 9,
             contact: DirectContact::Touch(touch_id),
             binding: DirectGestureBinding::Translate {
@@ -1460,7 +1461,7 @@ mod tests {
             scale: 1.0,
             time: InputTimestamp::same(80),
         });
-        assert!(f.shared.direct_gesture.load().is_none());
+        assert!(f.shared.ui.direct_gesture.load().is_none());
     }
 
     #[test]

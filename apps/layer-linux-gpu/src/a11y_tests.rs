@@ -11,13 +11,13 @@ use layer_core::AssetId;
 use layer_core::color::{DocumentColor, SampleDepth};
 use layer_render::{CanvasRenderer, FramePacket, HostImage};
 use layer_ui::{
-    ApplicationMenu, LayerAction, Localizer, NewDocumentOptions, Platform, UiAction, UiChange,
-    UiLanguage, UiSession, UiSnapshot, regions,
+    ApplicationMenu, LayerAction, Localizer, NewDocumentOptions, Panel, Platform, UiAction,
+    UiChange, UiLanguage, UiSession, UiSnapshot, regions,
 };
-use layer_ui_app::WorkspaceHost;
+use layer_ui_app::{SliderId, WorkspaceHost};
 use layer_ui_app::a11y::{
     HEADER_MENU_BASE, LAYER_RENAME_NODE_ID, LAYERS_LIST_NODE_ID, POPUP_MENU_NODE_ID, ROOT_NODE_ID,
-    SLIDER_BASE, ZEN_NODE_ID,
+    ZEN_NODE_ID, slider_node_id,
 };
 use ctk::ImeEvent;
 
@@ -120,7 +120,8 @@ fn build_l1_host() -> (WorkspaceHost, u64) {
 
 #[test]
 fn accesskit_tree_covers_l1_widgets_and_actions() {
-    let (mut host, _layer_id) = build_l1_host();
+    let (mut host, layer_id) = build_l1_host();
+    let opacity_slider = slider_node_id(Panel::Layers, &SliderId::LayerOpacity(layer_id));
     let tree = host.build_accessibility_tree();
     assert_eq!(tree.tree.as_ref().unwrap().root, ROOT_NODE_ID);
     let by_id: std::collections::HashMap<_, _> = tree.nodes.iter().cloned().collect();
@@ -135,8 +136,8 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
     assert_eq!(by_id[&LAYER_RENAME_NODE_ID].value(), Some("日本語レイヤー"));
     assert_eq!(by_id[&POPUP_MENU_NODE_ID].role(), Role::Menu);
     assert_eq!(by_id[&POPUP_MENU_NODE_ID].is_expanded(), Some(true));
-    assert!(by_id.contains_key(&accesskit::NodeId(SLIDER_BASE)));
-    assert_eq!(by_id[&accesskit::NodeId(SLIDER_BASE)].role(), Role::Slider);
+    assert_eq!(by_id[&opacity_slider].role(), Role::Slider);
+    assert_eq!(by_id[&opacity_slider].author_id(), Some("layer-opacity-slider"));
 
     let zen_out = host.apply_accessibility_action(
         ActionRequest {
@@ -158,7 +159,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         ActionRequest {
             action: Action::SetValue,
             target_tree: accesskit::TreeId::ROOT,
-            target_node: accesskit::NodeId(SLIDER_BASE),
+            target_node: opacity_slider,
             data: Some(ActionData::NumericValue(0.5)),
         },
         5_000_000,

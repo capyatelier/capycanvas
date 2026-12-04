@@ -1,28 +1,32 @@
 use std::hash::{Hash, Hasher};
 
+use accesskit::{Action, Node, NodeId, Rect as AkRect, Role};
 use layer_ui::{
     Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
-    DockLayout, DrawerDismissal, Edge, GroupPlacement, Panel, ResizeEdge, ResolvedLayout, TabHit,
-    ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
+    DockLayout, DrawerDismissal, Edge, GroupPlacement, MessageId, Panel, ResizeEdge,
+    ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use ctk_scene::{
     ClipId, ClipNode, Color, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind,
     TextAlign, TransformId,
 };
+use ctk::a11y::{ak_rect, labeled_button};
 use ctk::{
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, EventResponse, PointerEvent, PointerPhase,
+    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, Effect, EventResponse, PointerEvent, PointerPhase,
     StillBackdropRect,
 };
 pub use ctk::concentric_window_radii;
 
+use crate::a11y;
 use crate::hit::{ComponentKey, HitTarget};
 use crate::host::{CapyCtx, DirectGestureBinding, HostState};
 use crate::inventory::PanelInventory;
-use crate::panel_ctx::{PanelContentContext, PanelRenderOutput};
+use crate::panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput};
 use crate::panels::AppMsg;
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
-use crate::retained::{GlassSurfaceId, SubtreeBuilder, bounds_bits, rect_bits};
-use crate::theme::{UiTheme, bounds_to_rect, rect_to_bounds};
+use crate::glass::GlassSurfaceId;
+use crate::retained::{CHROME_DEP_LOCALIZATION, SubtreeBuilder, bounds_bits, rect_bits};
+use crate::theme::{CapyTokens, bounds_to_rect, rect_to_bounds};
 
 #[derive(Clone, Debug)]
 enum WorkspaceChromeDrag {
@@ -374,7 +378,7 @@ impl WorkspaceController {
                         resp.messages.push(AppMsg::Ui(UiAction::DragWorkspace {
                             item: *item, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport, tabs: all_tabs(),
                         }));
-                        resp.compositor_override = transform_id.map(|tx| (tx, delta));
+                        resp.effects.extend(transform_id.map(|tx| Effect::OverrideTransform(tx, delta)));
                         resp
                     }
                     WorkspaceChromeDrag::FloatingResize { group, edge, current, .. } => {
@@ -506,7 +510,7 @@ pub(crate) fn build_bridges(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
             out.still_backdrops.push(StillBackdropRect { rect, radii: Radii::ZERO });
         }
         out.list.push(DrawCmd::GlassPanel {
-            rect, radii: Radii::ZERO, tint: f.colors.panel_glass, border_color: [0.0; 4],
+            rect, radii: Radii::ZERO, tint: f.tokens.color.surface.0, border_color: [0.0; 4],
             border_width: 0.0, mode, transform: TransformId::ROOT, clip: None, effect: f.zen_effect,
         });
     }
@@ -557,19 +561,32 @@ fn collapsed_column_items_fingerprint(snapshot: &UiSnapshot, column: &CollapsedC
     h.finish()
 }
 
+fn collapsed_icon_base_seq(resolved: &ResolvedLayout, column_id: u32) -> u64 {
+    resolved
+        .collapsed
+        .iter()
+        .take_while(|c| c.id != column_id)
+        .filter(|c| !bounds_to_rect(c.bounds).is_empty())
+        .flat_map(|c| c.groups.iter().flat_map(|g| g.icons.iter()))
+        .filter(|ic| !bounds_to_rect(ic.bounds).is_empty())
+        .count() as u64
+}
+
 pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     resolve_collapsed_frame(ctx, id).is_some()
 }
 
 pub(crate) fn collapsed_column_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     let Some(cf) = resolve_collapsed_frame(ctx, id) else { return 0; };
-    let f = ctx.frame();
+    let (f, s) = (ctx.frame(), ctx.state());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bounds_bits(cf.column.bounds).hash(&mut h);
     bounds_bits(cf.column.content).hash(&mut h);
     bounds_bits(cf.column.grip).hash(&mut h);
     cf.radii.0.map(f32::to_bits).hash(&mut h);
     collapsed_column_items_fingerprint(cf.snapshot, cf.column).hash(&mut h);
+    f.resolved.map(|r| collapsed_icon_base_seq(r, id)).hash(&mut h);
+    s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
     std::mem::discriminant(&cf.mode).hash(&mut h);
     cf.include_in_backdrops.hash(&mut h);
     cf.zen_mode.hash(&mut h);
@@ -581,20 +598,21 @@ pub(crate) fn collapsed_column_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
 pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     let Some(cf) = resolve_collapsed_frame(ctx, id) else { return; };
     let (f, s) = (ctx.frame(), ctx.state());
-    let (colors, theme, column) = (&f.colors, &s.theme, cf.column);
+    let (colors, theme, column) = (&f.tokens.color, &f.tokens, cf.column);
     let tx = s.allocator.id_for(PropertyTarget::CollapsedColumn(column.id));
     out.set_root_transform(tx);
-    out.push_glass_surface(cf.rect, cf.radii, ShapeKind::Squircle, colors.source_glass, colors.border, theme.border_standard, false, cf.mode, cf.include_in_backdrops, colors, theme, tx, f.zen_effect);
+    out.push_glass_surface(cf.rect, cf.radii, ShapeKind::Squircle, theme.capy_color.source_glass.0, colors.border.0, theme.border.standard, false, cf.mode, cf.include_in_backdrops, theme, tx, f.zen_effect);
 
     if !cf.zen_mode {
         out.hits.push(cf.rect, true, None, HitTarget::CollapsedColumnBody { column: column.id, transform_id: tx });
     }
     let clip = out.clips.push(ClipNode { parent: None, rect: bounds_to_rect(column.content), radii: cf.radii, transform: tx });
+    let mut icon_seq = f.resolved.map_or(0, |r| collapsed_icon_base_seq(r, column.id));
 
     for group in &column.groups {
         let div = bounds_to_rect(group.divider);
         if !div.is_empty() {
-            out.push_quad(div, Radii::ZERO, ShapeKind::Squircle, colors.divider_line, [0.0; 4], 0.0, tx, Some(clip), f.zen_effect);
+            out.push_quad(div, Radii::ZERO, ShapeKind::Squircle, colors.divider.0, [0.0; 4], 0.0, tx, Some(clip), f.zen_effect);
         }
         for icon in &group.icons {
             let ir = bounds_to_rect(icon.bounds);
@@ -603,15 +621,24 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
                 matches!(d.anchor, layer_ui::DrawerAnchor::Column { column: c, group: g, origin } if c == column.id && g == group.group && origin == icon.panel)
             });
             if open {
-                out.push_quad(ir, Radii(icon.corner_radii), ShapeKind::Squircle, colors.selection_glass, colors.accent, theme.border_standard, tx, Some(clip), f.zen_effect);
+                out.push_quad(ir, Radii(icon.corner_radii), ShapeKind::Squircle, colors.selection.0, colors.accent.0, theme.border.standard, tx, Some(clip), f.zen_effect);
             }
-            let glyph_sz = theme.icon_md.min(ir.width - theme.gap_md).max(theme.icon_xs);
+            let glyph_sz = theme.icon.md.min(ir.width - theme.spacing.md).max(theme.icon.xs);
             out.push_icon(
                 Rect::new(ir.x + (ir.width - glyph_sz) * 0.5, ir.y + (ir.height - glyph_sz) * 0.5, glyph_sz, glyph_sz),
-                icon.panel.icon(), if open { colors.accent } else { colors.text }, tx, Some(clip), f.zen_effect,
+                icon.panel.icon(), if open { colors.accent.0 } else { colors.text.0 }, tx, Some(clip), f.zen_effect,
             );
             if !cf.zen_mode {
                 out.hits.push(ir, true, None, HitTarget::CollapsedColumnIcon { column: column.id, group: group.group, panel: icon.panel });
+                let cid = NodeId(a11y::COLUMN_ICON_BASE + icon_seq);
+                icon_seq += 1;
+                out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), cid, || {
+                    labeled_button(
+                        format!("column-icon-{}", a11y::panel_slug(icon.panel)),
+                        icon.panel.localized_label(&cf.snapshot.settings.localization).as_ref(),
+                        ir,
+                    )
+                });
             }
         }
     }
@@ -619,7 +646,7 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
 
     let grip_rect = bounds_to_rect(column.grip);
     if !grip_rect.is_empty() {
-        paint_grip_dots(grip_rect, GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text, tx, clip: None, effect: f.zen_effect }, theme, &mut out.list);
+        paint_grip_dots(grip_rect, GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text.0, tx, clip: None, effect: f.zen_effect }, theme, &mut out.list);
         if !cf.zen_mode {
             out.hits.push(grip_rect, true, None, HitTarget::CollapsedColumnGrip { column: column.id, transform_id: tx });
             out.stamp_owner(ComponentKey::Workspace);
@@ -745,6 +772,15 @@ fn hash_tab_drag(group_id: u32, translation: [f32; 2], drag_pres: Option<&Worksp
     }
 }
 
+fn group_tab_base_seq(resolved: &ResolvedLayout, group_id: u32) -> u64 {
+    resolved
+        .groups
+        .iter()
+        .take_while(|g| g.id != group_id)
+        .map(|g| g.panels.len() as u64)
+        .sum()
+}
+
 pub(crate) struct GroupComponent {
     pub(crate) id: u32,
     pub(crate) panel_output: PanelRenderOutput,
@@ -785,6 +821,8 @@ impl GroupComponent {
             bounds_bits(rh.bounds).hash(&mut h);
         }
         hash_group_tiles(gf.layout, gf.group, &mut h);
+        f.resolved.map(|r| group_tab_base_seq(r, gf.group.id)).hash(&mut h);
+        s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
         s.generations.deps_fingerprint(s.panels.deps(active_panel)).hash(&mut h);
         s.panels.state_revision(active_panel).hash(&mut h);
         (active_panel == Panel::Color).then_some(f.panel_input.optimistic_sdr).flatten()
@@ -805,23 +843,102 @@ impl GroupComponent {
         self.inventory = None;
         let Some(gf) = resolve_group_frame(ctx, self.id) else { return; };
         let (f, s) = (ctx.frame(), ctx.state());
-        let (colors, theme) = (&f.colors, &s.theme);
+        let (colors, theme) = (&f.tokens.color, &f.tokens);
         let tx = s.allocator.id_for(PropertyTarget::Group(gf.group.id));
         out.set_root_transform(tx);
-        out.push_glass_surface(gf.rect, gf.radii, ShapeKind::Squircle, colors.panel_glass, colors.border, theme.border_standard, gf.elevated, gf.glass_mode, gf.include_in_backdrops, colors, theme, tx, gf.effect);
+        out.push_glass_surface(gf.rect, gf.radii, ShapeKind::Squircle, colors.surface.0, colors.border.0, theme.border.standard, gf.elevated, gf.glass_mode, gf.include_in_backdrops, theme, tx, gf.effect);
+
+        let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gf.group.id));
+        let tablist_id = NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(gf.group.id));
+        let loc = &gf.snapshot.settings.localization;
+        let tabbar_ak = AkRect::new(
+            f64::from(gf.rect.x),
+            f64::from(gf.rect.y),
+            f64::from(gf.rect.x + gf.rect.width),
+            f64::from(gf.rect.y + 28.0),
+        );
+        out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), group_node_id, || {
+            let mut region = Node::new(Role::Group);
+            region.set_author_id(format!("workspace-group-{}", gf.group.id));
+            region.set_label(gf.group.active.localized_label(loc).as_ref());
+            region.set_bounds(ak_rect(gf.rect));
+            region
+        });
+
+        let base_tab_seq = f.resolved.map_or(0, |r| group_tab_base_seq(r, gf.group.id));
+        let tab_h = if gf.group.tabs_visible { theme.tab_bar_height } else { 0.0 };
+        let body_rect = Rect::new(gf.rect.x, gf.rect.y + tab_h, gf.rect.width, (gf.rect.height - tab_h).max(0.0));
 
         let group_clip = out.clips.push(ClipNode { parent: None, rect: gf.rect, radii: gf.radii, transform: tx });
         if gf.interactive {
             out.hits.push(gf.rect, true, None, HitTarget::GroupBody { group: gf.group.id, panel: gf.group.active, transform_id: tx });
             out.stamp_owner(ComponentKey::Group(gf.group.id));
         }
+
+        let mut tab_grip_rect: Option<Rect> = None;
+        let mut tab_rects_opt: Option<Vec<Rect>> = None;
         if gf.group.tabs_visible {
-            self.group_tabs = Some(paint_group_tabs(ctx, &gf, tx, group_clip, out));
+            let (tabs_meta, grip_rect, tab_rects) = paint_group_tabs(ctx, &gf, tx, group_clip, out);
+            self.group_tabs = Some(tabs_meta);
+            tab_grip_rect = Some(grip_rect);
+            tab_rects_opt = Some(tab_rects);
             out.stamp_owner(ComponentKey::Workspace);
         }
 
-        let tab_h = if gf.group.tabs_visible { theme.tab_bar_height } else { 0.0 };
-        let body_rect = Rect::new(gf.rect.x, gf.rect.y + tab_h, gf.rect.width, (gf.rect.height - tab_h).max(0.0));
+        let grip_a11y_rect = if !gf.interactive {
+            None
+        } else if let Some(gr) = tab_grip_rect {
+            Some(gr)
+        } else if body_rect.width >= 4.0
+            && body_rect.height >= 4.0
+            && gf.layout.panel(gf.group.active).is_ok()
+            && let Some(grip) = gf.group.tiles.as_ref().and_then(|t| t.grip)
+            && !Rect::new(body_rect.x + grip.x, body_rect.y + grip.y, grip.width, grip.height).is_empty()
+        {
+            Some(Rect::new(body_rect.x + grip.x, body_rect.y + grip.y, grip.width, grip.height))
+        } else {
+            gf.group.footer_grip.and_then(|fg| {
+                let r = Rect::new(body_rect.x + fg.x, body_rect.y + fg.y, fg.width, fg.height);
+                (!r.is_empty()).then_some(r)
+            })
+        };
+        if let Some(grip_r) = grip_a11y_rect {
+            let grip_id = NodeId(a11y::GROUP_GRIP_BASE + u64::from(gf.group.id));
+            out.push_a11y(Some(group_node_id), grip_id, || {
+                let mut grip = Node::new(Role::Button);
+                grip.set_author_id(format!("group-grip-{}", gf.group.id));
+                grip.set_label(loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref());
+                grip.set_bounds(ak_rect(grip_r));
+                grip.add_action(Action::Focus);
+                grip
+            });
+        }
+
+        if out.declares_a11y() {
+            let mut tab_ids = Vec::with_capacity(gf.group.panels.len());
+            for (idx, &panel) in gf.group.panels.iter().enumerate() {
+                let tid = NodeId(a11y::PANEL_TAB_BASE + base_tab_seq + idx as u64);
+                let bounds = tab_rects_opt
+                    .as_ref()
+                    .filter(|_| gf.interactive)
+                    .and_then(|rects| rects.get(idx))
+                    .map_or(tabbar_ak, |r| ak_rect(*r));
+                out.push_a11y(None, tid, || {
+                    a11y::labeled_tab(format!("panel-tab-{}", a11y::panel_slug(panel)), panel.localized_label(loc).as_ref(), bounds)
+                });
+                tab_ids.push(tid);
+            }
+            if !tab_ids.is_empty() {
+                out.push_a11y(Some(group_node_id), tablist_id, || {
+                    let mut tablist = Node::new(Role::TabList);
+                    tablist.set_label(format!("{} Tabs", gf.group.active.localized_label(loc)));
+                    tablist.set_bounds(tabbar_ak);
+                    tablist.set_children(tab_ids);
+                    tablist
+                });
+            }
+        }
+
         let mut panel_inv = f.want_inventory.then(|| PanelInventory::new(format!("{:?}", gf.group.active), gf.rect));
         let mut panel_ctx = PanelContentContext {
             panel: gf.group.active,
@@ -831,17 +948,13 @@ impl GroupComponent {
             tx,
             clip: group_clip,
             effect: gf.effect,
-            translation: [0.0, 0.0],
             interactive: gf.interactive,
             optimistic_sdr: f.panel_input.optimistic_sdr,
             panel_scroll_offset: 0.0,
             slider_overrides: Vec::new(),
             allocator: &s.allocator,
-            subtree_transforms: &mut out.transforms,
-            clips: &mut out.clips,
-            scrolls: &mut out.scrolls,
-            list: &mut out.list,
-            hits: &mut out.hits,
+            out,
+            a11y: PanelA11y::group(gf.group),
             scroll_bindings: &mut self.panel_output.scroll_bindings,
             slider_bindings: &mut self.panel_output.slider_bindings,
             requested_thumbnails: &mut self.panel_output.requested_thumbnails,
@@ -865,7 +978,7 @@ impl GroupComponent {
         if let Some(footer_grip) = gf.group.footer_grip {
             let local_grip = Rect::new(body_rect.x + footer_grip.x, body_rect.y + footer_grip.y, footer_grip.width, footer_grip.height);
             if !local_grip.is_empty() {
-                paint_grip_dots(local_grip, GripDotsStyle { axis: gf.group.axis, color: colors.secondary_text, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut out.list);
+                paint_grip_dots(local_grip, GripDotsStyle { axis: gf.group.axis, color: colors.secondary_text.0, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut out.list);
                 if gf.interactive {
                     out.hits.push(local_grip, true, None, HitTarget::GroupGrip { group: gf.group.id, panel: gf.group.active, transform_id: tx });
                 }
@@ -901,10 +1014,10 @@ fn paint_group_tabs(
     tx: TransformId,
     group_clip: ClipId,
     builder: &mut SubtreeBuilder,
-) -> (Vec<TabHit>, Bounds) {
-    let (colors, theme, group, rect, radii) = (&ctx.frame().colors, &ctx.state().theme, gf.group, gf.rect, gf.radii);
+) -> ((Vec<TabHit>, Bounds), Rect, Vec<Rect>) {
+    let (colors, theme, group, rect, radii) = (&ctx.frame().tokens.color, &ctx.frame().tokens, gf.group, gf.rect, gf.radii);
     let tab_h = theme.tab_bar_height;
-    builder.push_quad(Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), ShapeKind::Squircle, colors.strip_glass, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
+    builder.push_quad(Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), ShapeKind::Squircle, colors.surface_strip.0, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
 
     let grip_min_w = theme.tab_grip_width.max(24.0);
     let avail_tabs_w = (rect.width - grip_min_w).max(32.0);
@@ -928,11 +1041,13 @@ fn paint_group_tabs(
     let world_origin_x = rect.x + gf.translation[0];
     let tab_clip_bounds = Bounds { x: rect.x, y: rect.y, width: avail_tabs_w, height: tab_h };
     let mut frozen_tabs = Vec::with_capacity(tab_count);
+    let mut tab_rects = Vec::with_capacity(tab_count);
     let mut x = rect.x;
     for (idx, panel) in group.panels.iter().enumerate() {
         let w = (tab_widths[idx] * scale_w).max(theme.tab_min_width);
         let base_tab_rect = Rect::new(x, rect.y, w, tab_h);
         frozen_tabs.push(TabHit { group: group.id, index: idx, bounds: rect_to_bounds(base_tab_rect) });
+        tab_rects.push(base_tab_rect);
 
         let preview_dx = tab_drag.and_then(|td| td.preview.offsets.iter().find(|o| o.index == idx)).map_or(0.0, |o| o.x);
         let draw_rect = if let Some(td) = tab_drag.filter(|td| td.panel == *panel) {
@@ -947,24 +1062,24 @@ fn paint_group_tabs(
         let show_name = pres.is_none_or(|p| p.show_name) && draw_rect.width >= theme.tab_min_text_width;
 
         if active {
-            let tl = if idx == 0 { radii.0[0] } else { theme.radius_tab };
-            builder.push_quad(draw_rect, Radii::new(tl, theme.radius_tab, 0.0, 0.0), ShapeKind::Squircle, colors.panel_glass, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
+            let tl = if idx == 0 { radii.0[0] } else { theme.radius.tab };
+            builder.push_quad(draw_rect, Radii::new(tl, theme.radius.tab, 0.0, 0.0), ShapeKind::Squircle, colors.surface.0, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
         }
 
         let mut content_x = draw_rect.x + theme.tab_padding_x;
-        let fg = if active { colors.text } else { colors.secondary_text };
+        let fg = if active { colors.text.0 } else { colors.secondary_text.0 };
         if show_icon {
-            let icon_sz = theme.icon_sm;
+            let icon_sz = theme.icon.sm;
             let ix = if show_name { content_x } else { draw_rect.x + (draw_rect.width - icon_sz) * 0.5 };
             builder.push_icon(Rect::new(ix, draw_rect.y + (draw_rect.height - icon_sz) * 0.5, icon_sz, icon_sz), panel.icon(), fg, tx, Some(group_clip), gf.effect);
             content_x += icon_sz + theme.tab_icon_gap;
         }
         if show_name {
-            let text_w = (draw_rect.max_x() - content_x - theme.gap_md).max(8.0);
+            let text_w = (draw_rect.max_x() - content_x - theme.spacing.md).max(8.0);
             builder.push_text(
                 panel.localized_label(&gf.snapshot.settings.localization),
-                Rect::new(content_x, draw_rect.y + (draw_rect.height - theme.line_height_md) * 0.5, text_w, theme.line_height_md),
-                theme.font_label, fg, if active { theme.weight_semibold } else { theme.weight_regular },
+                Rect::new(content_x, draw_rect.y + (draw_rect.height - theme.typography.body.line_height) * 0.5, text_w, theme.typography.body.line_height),
+                theme.typography.label.size, fg, if active { theme.typography.title.weight } else { theme.typography.body.weight },
                 TextAlign::Start, tx, Some(group_clip), gf.effect,
             );
         }
@@ -977,11 +1092,11 @@ fn paint_group_tabs(
 
     let grip_x = x.min(rect.max_x() - grip_min_w);
     let grip_rect = Rect::new(grip_x, rect.y, (rect.max_x() - grip_x).max(grip_min_w), tab_h);
-    paint_grip_dots(Rect::new(grip_rect.max_x() - 22.0, grip_rect.y, 18.0, grip_rect.height), GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut builder.list);
+    paint_grip_dots(Rect::new(grip_rect.max_x() - 22.0, grip_rect.y, 18.0, grip_rect.height), GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text.0, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut builder.list);
     if gf.interactive {
         builder.hits.push(grip_rect, true, None, HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: tx });
     }
-    (frozen_tabs, tab_clip_bounds)
+    ((frozen_tabs, tab_clip_bounds), grip_rect, tab_rects)
 }
 
 pub(crate) fn workspace_visible(ctx: &CapyCtx<'_>) -> bool { ctx.frame().resolved.is_some() }
@@ -995,16 +1110,13 @@ pub(crate) fn workspace_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let f = ctx.frame();
     let (Some(snapshot), Some(resolved)) = (f.snapshot, f.resolved) else { return 0; };
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let zen_mode = snapshot.layout.workspace.zen_mode;
-    zen_mode.hash(&mut h);
-    if !zen_mode {
-        for div in &resolved.dividers {
-            if !div.fixed {
-                div.id.hash(&mut h);
-                div.band.hash(&mut h);
-                std::mem::discriminant(&div.axis).hash(&mut h);
-                bounds_bits(div.bounds).hash(&mut h);
-            }
+    snapshot.layout.workspace.zen_mode.hash(&mut h);
+    for div in &resolved.dividers {
+        if !div.fixed {
+            div.id.hash(&mut h);
+            div.band.hash(&mut h);
+            std::mem::discriminant(&div.axis).hash(&mut h);
+            bounds_bits(div.bounds).hash(&mut h);
         }
     }
     let backdrop = has_outside_drawer_backdrop(snapshot);
@@ -1016,20 +1128,29 @@ pub(crate) fn workspace_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
 pub(crate) fn build_workspace(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     let f = ctx.frame();
     let (Some(snapshot), Some(resolved)) = (f.snapshot, f.resolved) else { return; };
-    let theme = &ctx.state().theme;
-    if !snapshot.layout.workspace.zen_mode {
-        for div in &resolved.dividers {
-            if div.fixed { continue; }
-            let base = bounds_to_rect(div.bounds);
-            let half = theme.divider_hit_thickness * 0.5;
-            let hit_rect = if div.axis == Axis::Horizontal {
-                Rect::new(base.x + base.width * 0.5 - half, base.y, theme.divider_hit_thickness, base.height.max(theme.divider_hit_min_length))
-            } else {
-                Rect::new(base.x, base.y + base.height * 0.5 - half, base.width.max(theme.divider_hit_min_length), theme.divider_hit_thickness)
-            };
-            if !hit_rect.is_empty() {
-                out.hits.push(hit_rect, true, None, HitTarget::Divider { id: div.id, band: div.band, axis: div.axis });
-            }
+    let theme = &f.tokens;
+    let zen_mode = snapshot.layout.workspace.zen_mode;
+    for div in &resolved.dividers {
+        if div.fixed { continue; }
+        let base = bounds_to_rect(div.bounds);
+        let half = theme.divider_hit_thickness * 0.5;
+        let hit_rect = if div.axis == Axis::Horizontal {
+            Rect::new(base.x + base.width * 0.5 - half, base.y, theme.divider_hit_thickness, base.height.max(theme.divider_hit_min_length))
+        } else {
+            Rect::new(base.x, base.y + base.height * 0.5 - half, base.width.max(theme.divider_hit_min_length), theme.divider_hit_thickness)
+        };
+        if !zen_mode && !hit_rect.is_empty() {
+            out.hits.push(hit_rect, true, None, HitTarget::Divider { id: div.id, band: div.band, axis: div.axis });
+        }
+        let a11y_rect = if !zen_mode && !hit_rect.is_empty() { hit_rect } else { base };
+        if !a11y_rect.is_empty() {
+            out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), NodeId(a11y::DIVIDER_BASE + u64::from(div.id)), || {
+                let mut node = Node::new(Role::Splitter);
+                node.set_author_id(format!("divider-{}", div.id));
+                node.set_bounds(ak_rect(a11y_rect));
+                node.add_action(Action::Focus);
+                node
+            });
         }
     }
     if has_outside_drawer_backdrop(snapshot) {
@@ -1047,18 +1168,18 @@ pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx)
 
 pub(crate) fn drop_hint_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let Some(rect) = drop_hint_rect(ctx) else { return 0; };
-    let colors = &ctx.frame().colors;
+    let theme = &ctx.frame().tokens;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rect_bits(rect).hash(&mut h);
-    colors.drop_hint_body.map(f32::to_bits).hash(&mut h);
-    colors.drop_hint_border.map(f32::to_bits).hash(&mut h);
+    theme.capy_color.drop_hint_body.0.map(f32::to_bits).hash(&mut h);
+    theme.capy_color.drop_hint_border.0.map(f32::to_bits).hash(&mut h);
     h.finish()
 }
 
 pub(crate) fn build_drop_hint(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     let Some(rect) = drop_hint_rect(ctx) else { return; };
-    let (colors, theme) = (&ctx.frame().colors, &ctx.state().theme);
-    out.push_quad(rect, Radii::uniform(theme.drop_hint_radius.max(theme.radius_md)), ShapeKind::Squircle, colors.drop_hint_body, colors.drop_hint_border, theme.drop_hint_border, TransformId::ROOT, None, EffectId::ROOT);
+    let theme = &ctx.frame().tokens;
+    out.push_quad(rect, Radii::uniform(theme.drop_hint_radius.max(theme.radius.md)), ShapeKind::Squircle, theme.capy_color.drop_hint_body.0, theme.capy_color.drop_hint_border.0, theme.drop_hint_border, TransformId::ROOT, None, EffectId::ROOT);
     out.base_rect = rect;
 }
 
@@ -1071,7 +1192,7 @@ pub struct GripDotsStyle {
     pub effect: EffectId,
 }
 
-pub fn paint_grip_dots(rect: Rect, style: GripDotsStyle, theme: &UiTheme, list: &mut DisplayList) {
+pub fn paint_grip_dots(rect: Rect, style: GripDotsStyle, theme: &CapyTokens, list: &mut DisplayList) {
     let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
     let dot_color = Color(style.color).with_alpha(theme.grip_dot_alpha).to_array();
     let r = theme.grip_dot_radius;

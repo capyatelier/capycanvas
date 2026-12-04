@@ -55,6 +55,7 @@ pub struct TreeBuilder<K = usize> {
     children: HashMap<NodeId, Vec<NodeId>>,
     owners: HashMap<NodeId, K>,
     current_owner: Option<K>,
+    deferred: Vec<(K, Option<NodeId>, NodeId, Node)>,
 }
 
 impl<K: Clone> TreeBuilder<K> {
@@ -71,6 +72,7 @@ impl<K: Clone> TreeBuilder<K> {
             children: HashMap::new(),
             owners: HashMap::new(),
             current_owner: None,
+            deferred: Vec::new(),
         }
     }
 
@@ -125,6 +127,40 @@ impl<K: Clone> TreeBuilder<K> {
         }
     }
 
+    fn push_under(&mut self, parent: Option<NodeId>, id: NodeId, node: Node) {
+        match parent {
+            Some(parent) => self.push_child(parent, id, node),
+            None => self.push_node(id, node),
+        };
+    }
+
+    /// Holds an owned node until [`Self::emit_deferred`] places it; unplaced nodes are emitted
+    /// after their component's own nodes.
+    pub fn defer(&mut self, owner: K, parent: Option<NodeId>, id: NodeId, node: Node) {
+        self.deferred.push((owner, parent, id, node));
+    }
+
+    /// Emits the deferred nodes of `owner` here, in declaration order.
+    pub fn emit_deferred(&mut self, owner: &K)
+    where
+        K: PartialEq,
+    {
+        let (placed, kept) = std::mem::take(&mut self.deferred).into_iter().partition(|(o, ..)| o == owner);
+        self.deferred = kept;
+        self.emit_all(placed);
+    }
+
+    pub(crate) fn flush_deferred(&mut self) {
+        let pending = std::mem::take(&mut self.deferred);
+        self.emit_all(pending);
+    }
+
+    fn emit_all(&mut self, nodes: Vec<(K, Option<NodeId>, NodeId, Node)>) {
+        for (owner, parent, id, node) in nodes {
+            self.emit_keyed(owner, |t| t.push_under(parent, id, node));
+        }
+    }
+
     pub fn emit_keyed(&mut self, owner: K, emit: impl FnOnce(&mut Self)) {
         let prev = self.current_owner.replace(owner);
         emit(self);
@@ -132,6 +168,7 @@ impl<K: Clone> TreeBuilder<K> {
     }
 
     pub(crate) fn finish(mut self, root_node: Node) -> BuiltTree<K> {
+        self.flush_deferred();
         self.current_owner = None;
         self.push_node(self.root_id, root_node);
         for (parent_id, extra) in self.children {

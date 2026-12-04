@@ -6,10 +6,18 @@ use ctk_scene::{
     TransformTree,
 };
 
+use crate::a11y::{FocusPriority, TreeBuilder};
 use crate::glass::StillBackdropRect;
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
-use crate::palette::ResolvedColors;
-use crate::theme::ThemeMetrics;
+use crate::style::Tokens;
+
+#[derive(Clone, Debug)]
+pub struct DeclaredA11yNode<O> {
+    pub parent: Option<accesskit::NodeId>,
+    pub id: accesskit::NodeId,
+    pub node: accesskit::Node,
+    pub owner: Option<O>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SubtreeTransform {
@@ -40,6 +48,9 @@ pub struct RetainedSubtree<T, O> {
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
     still_backdrops: Vec<StillBackdropRect>,
+    a11y_nodes: Vec<DeclaredA11yNode<O>>,
+    a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
+    declares_a11y: bool,
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
     pub elevated: bool,
@@ -58,6 +69,9 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             hits: Vec::new(),
             hit_owners: Vec::new(),
             still_backdrops: Vec::new(),
+            a11y_nodes: Vec::new(),
+            a11y_focus: None,
+            declares_a11y: false,
             base_rect: Rect::ZERO,
             content_damage_base: Vec::new(),
             elevated: false,
@@ -69,6 +83,8 @@ impl<T, O> Default for RetainedSubtree<T, O> {
 #[derive(Clone, Debug)]
 pub(crate) struct SubtreeCache<K, T, O> {
     key: Option<K>,
+    pub(crate) last_visible: bool,
+    pub(crate) last_translation: [f32; 2],
     pub(crate) subtree: RetainedSubtree<T, O>,
 }
 
@@ -76,6 +92,8 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
     fn default() -> Self {
         Self {
             key: None,
+            last_visible: false,
+            last_translation: [0.0, 0.0],
             subtree: RetainedSubtree::default(),
         }
     }
@@ -105,6 +123,9 @@ pub struct SubtreeBuilder<T, O> {
     hit_owners: Vec<O>,
     pub transforms: Vec<SubtreeTransform>,
     pub still_backdrops: Vec<StillBackdropRect>,
+    a11y_nodes: Vec<DeclaredA11yNode<O>>,
+    a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
+    declares_a11y: bool,
     pub content_damage_base: Vec<Rect>,
     root_transform: Option<TransformId>,
     pub base_rect: Rect,
@@ -112,7 +133,7 @@ pub struct SubtreeBuilder<T, O> {
 }
 
 impl<T, O> SubtreeBuilder<T, O> {
-    pub(crate) fn new(viewport: [f32; 2], scale: f32) -> Self {
+    pub(crate) fn new(viewport: [f32; 2], scale: f32, declares_a11y: bool) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(),
@@ -121,10 +142,46 @@ impl<T, O> SubtreeBuilder<T, O> {
             hit_owners: Vec::new(),
             transforms: Vec::new(),
             still_backdrops: Vec::new(),
+            a11y_nodes: Vec::new(),
+            a11y_focus: None,
+            declares_a11y,
             content_damage_base: Vec::new(),
             root_transform: None,
             base_rect: Rect::ZERO,
             elevated: false,
+        }
+    }
+
+    pub fn declares_a11y(&self) -> bool {
+        self.declares_a11y
+    }
+
+    pub fn push_a11y(
+        &mut self,
+        parent: Option<accesskit::NodeId>,
+        id: accesskit::NodeId,
+        node: impl FnOnce() -> accesskit::Node,
+    ) {
+        if self.declares_a11y {
+            self.a11y_nodes.push(DeclaredA11yNode { parent, id, node: node(), owner: None });
+        }
+    }
+
+    pub fn push_a11y_owned(
+        &mut self,
+        parent: Option<accesskit::NodeId>,
+        id: accesskit::NodeId,
+        node: impl FnOnce() -> accesskit::Node,
+        owner: O,
+    ) {
+        if self.declares_a11y {
+            self.a11y_nodes.push(DeclaredA11yNode { parent, id, node: node(), owner: Some(owner) });
+        }
+    }
+
+    pub fn request_a11y_focus(&mut self, priority: FocusPriority, id: accesskit::NodeId) {
+        if self.declares_a11y && self.a11y_focus.is_none_or(|(cur, _)| priority >= cur) {
+            self.a11y_focus = Some((priority, id));
         }
     }
 
@@ -154,8 +211,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         elevated: bool,
         mode: GlassMode,
         include_in_backdrops: bool,
-        colors: &ResolvedColors,
-        theme: &ThemeMetrics,
+        tokens: &Tokens,
         tx: TransformId,
         effect: EffectId,
     ) {
@@ -166,9 +222,9 @@ impl<T, O> SubtreeBuilder<T, O> {
             rect,
             radii,
             shape,
-            color: if elevated { colors.expanded_shadow } else { colors.shadow },
-            offset: [0.0, if elevated { theme.expanded_shadow_offset } else { theme.panel_shadow_offset }],
-            blur_radius: if elevated { theme.expanded_shadow_blur } else { theme.panel_shadow_blur },
+            color: if elevated { tokens.color.expanded_shadow.0 } else { tokens.color.shadow.0 },
+            offset: [0.0, if elevated { tokens.elevation.expanded_offset } else { tokens.elevation.panel_offset }],
+            blur_radius: if elevated { tokens.elevation.expanded_blur } else { tokens.elevation.panel_blur },
             transform: tx,
             clip: None,
             effect,
@@ -308,6 +364,9 @@ impl<T, O> SubtreeBuilder<T, O> {
             hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners,
             still_backdrops: self.still_backdrops,
+            a11y_nodes: self.a11y_nodes,
+            a11y_focus: self.a11y_focus,
+            declares_a11y: self.declares_a11y,
             base_rect,
             content_damage_base: self.content_damage_base,
             elevated,
@@ -328,6 +387,40 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
 impl<T, O> RetainedSubtree<T, O> {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn has_declared_a11y(&self) -> bool {
+        !self.a11y_nodes.is_empty()
+    }
+
+    pub(crate) fn declares_a11y(&self) -> bool {
+        self.declares_a11y
+    }
+
+    pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>)
+    where
+        O: Clone,
+    {
+        let moved = translation[0].abs() > 1e-4 || translation[1].abs() > 1e-4;
+        let (dx, dy) = (f64::from(translation[0]), f64::from(translation[1]));
+        for entry in &self.a11y_nodes {
+            let mut node = entry.node.clone();
+            if moved && let Some(b) = node.bounds() {
+                node.set_bounds(accesskit::Rect::new(b.x0 + dx, b.y0 + dy, b.x1 + dx, b.y1 + dy));
+            }
+            match (&entry.owner, entry.parent) {
+                (Some(owner), parent) => tree.defer(owner.clone(), parent, entry.id, node),
+                (None, Some(parent)) => {
+                    tree.push_child(parent, entry.id, node);
+                }
+                (None, None) => {
+                    tree.push_node(entry.id, node);
+                }
+            }
+        }
+        if let Some((prio, id)) = self.a11y_focus {
+            tree.request_focus(prio, id);
+        }
     }
 
     pub(crate) fn splice_into(

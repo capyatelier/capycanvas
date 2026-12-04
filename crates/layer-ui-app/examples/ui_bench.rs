@@ -11,7 +11,7 @@ use layer_ui_app::{
 };
 use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{Rect, SceneTransaction};
-use ctk::SliderId;
+use layer_ui_app::SliderId;
 
 #[derive(Default)]
 struct DummyRenderer;

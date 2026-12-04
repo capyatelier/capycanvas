@@ -4,26 +4,35 @@ use std::sync::Arc;
 use layer_core::color::RgbSpace;
 use layer_core::color::hdr::SdrRendition;
 use layer_core::{ColorMixSpace, GradientDefinition};
+use accesskit::{Action, Node, NodeId, Role};
 use layer_ui::{
-    Axis, NumericControl, NumericOperation, Panel, TRANSPARENCY_CHECKER_CELL, ToolbarControl,
-    ToolbarNumericBinding, UiAction, UiSnapshot,
+    Axis, ContentDrawer, DrawerAnchor, GroupPlacement, NumericControl, NumericOperation, Panel,
+    TRANSPARENCY_CHECKER_CELL, ToolbarControl, ToolbarNumericBinding, UiAction, UiSnapshot,
 };
 use ctk_scene::{
-    ClipId, ClipNode, ClipTree, DisplayList, DrawCmd, EffectId, Radii, Rect, ScrollId, ScrollNode,
-    ScrollTree, ShapeKind, Size, SyncedScrollOffset, TextAlign, TextRun, TransformId,
+    ClipId, ClipNode, DrawCmd, EffectId, Radii, Rect, ScrollId, ScrollNode, ShapeKind, Size,
+    SyncedScrollOffset, TextAlign, TextRun, TransformId,
 };
+use ctk::a11y::ak_rect;
 use ctk::{
-    AxisSliderProps, CompactSliderProps, LabeledSliderProps, MenuButtonProps, ResolvedColors,
-    ScrollAreaKey, ScrollBinding, SeparatorProps, SliderController, SliderId, SubtreeTransform,
-    in_scroll_hit_range, slider_thumb_offset,
+    AxisSlider, ColorTokens, CompactSlider, LabeledSlider, MenuButton, ScrollAreaKey,
+    ScrollBinding, ScrollExtent, Separator, SliderController, SliderStyle, SubtreeTransform, Widget,
+    WidgetStyle, in_scroll_hit_range, slider_thumb_offset,
 };
+use crate::SliderId;
 
 use crate::inventory::{ElementKind, PanelInventory};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::color_shaders::{GradientBarStop, GradientInterpolation, gradient_bar_cmd};
-use crate::hit::{HitRegistry, HitTarget};
+use crate::a11y::{
+    COLUMN_DRAWER_BASE, PANEL_GROUP_BASE, TOOL_DRAWER_NODE_ID, slider_input_node_id,
+    slider_node_id,
+};
+use crate::hit::{ComponentKey, HitTarget};
 use crate::property_nodes::{PropertyNodeAllocator, PropertyTarget, SliderTransformBinding};
-use crate::theme::UiTheme;
+use crate::retained::SubtreeBuilder;
+use crate::drawers::resolve_drawer_placement;
+use crate::theme::{CapyTokens, bounds_to_rect};
 
 pub mod scroll_keys {
     use layer_ui::Panel;
@@ -62,32 +71,6 @@ pub mod scroll_keys {
             Panel::CustomToolbar(id) => ScrollAreaKey(1000 + id as u64),
         }
     }
-
-    pub const fn panel_for_key(key: ScrollAreaKey) -> Option<Panel> {
-        match key.0 {
-            1 => Some(Panel::Layers),
-            2 => Some(Panel::Brushes),
-            3 => Some(Panel::ToolSettings),
-            4 => Some(Panel::Properties),
-            5 => Some(Panel::Adjustments),
-            6 => Some(Panel::Palettes),
-            7 => Some(Panel::Sizes),
-            8 => Some(Panel::Proof),
-            101 => Some(Panel::Toolbar),
-            102 => Some(Panel::Commands),
-            103 => Some(Panel::BrushSets),
-            104 => Some(Panel::FilterTypes),
-            105 => Some(Panel::SculptSets),
-            106 => Some(Panel::Tools),
-            107 => Some(Panel::Color),
-            108 => Some(Panel::Stats),
-            109 => Some(Panel::Navigator),
-            110 => Some(Panel::Histogram),
-            111 => Some(Panel::Waveform),
-            n if n >= 1000 => Some(Panel::CustomToolbar((n - 1000) as u32)),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -105,25 +88,45 @@ pub struct PanelRenderInput {
     pub optimistic_sdr: Option<SdrRendition>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelA11y {
+    pub parent: NodeId,
+    pub bounds: Rect,
+}
+
+impl PanelA11y {
+    pub fn group(group: &GroupPlacement) -> Self {
+        let b = group.bounds;
+        Self { parent: NodeId(PANEL_GROUP_BASE + u64::from(group.id)), bounds: Rect::new(b.x, b.y, b.width, b.height) }
+    }
+
+    pub fn drawer(snapshot: &UiSnapshot, drawer: &ContentDrawer, viewport: [f32; 2], theme: &CapyTokens) -> Self {
+        let tool_drawer = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
+        let parent = match drawer.anchor {
+            DrawerAnchor::Column { group, .. } if !tool_drawer => NodeId(COLUMN_DRAWER_BASE + u64::from(group)),
+            _ => TOOL_DRAWER_NODE_ID,
+        };
+        let bounds = resolve_drawer_placement(drawer, &snapshot.layout.workspace.layout, viewport, theme)
+            .map_or(Rect::ZERO, |p| bounds_to_rect(p.bounds));
+        Self { parent, bounds }
+    }
+}
+
 pub struct PanelContentContext<'a> {
     pub panel: Panel,
     pub snapshot: &'a UiSnapshot,
-    pub colors: &'a ResolvedColors,
-    pub theme: &'a UiTheme,
+    pub colors: &'a ColorTokens,
+    pub theme: &'a CapyTokens,
     pub tx: TransformId,
     pub clip: ClipId,
     pub effect: EffectId,
-    pub translation: [f32; 2],
     pub interactive: bool,
     pub optimistic_sdr: Option<SdrRendition>,
     pub panel_scroll_offset: f32,
     pub slider_overrides: Vec<(SliderId, f32)>,
     pub allocator: &'a PropertyNodeAllocator,
-    pub subtree_transforms: &'a mut Vec<SubtreeTransform>,
-    pub clips: &'a mut ClipTree,
-    pub scrolls: &'a mut ScrollTree,
-    pub list: &'a mut DisplayList,
-    pub hits: &'a mut HitRegistry,
+    pub out: &'a mut SubtreeBuilder,
+    pub a11y: PanelA11y,
     pub scroll_bindings: &'a mut HashMap<ScrollAreaKey, ScrollBinding>,
     pub slider_bindings: &'a mut HashMap<(Panel, SliderId), SliderTransformBinding>,
     pub requested_thumbnails: &'a mut Vec<(u64, u64, bool)>,
@@ -179,13 +182,41 @@ impl<'a> PanelContentContext<'a> {
         scale: [f32; 2],
     ) -> TransformId {
         let id = self.allocator.id_for(target);
-        self.subtree_transforms.push(SubtreeTransform {
+        self.out.transforms.push(SubtreeTransform {
             id,
             parent,
             translation,
             scale,
         });
         id
+    }
+
+    pub fn paint_widget(&mut self, widget: &mut dyn Widget, tx: TransformId, clip: ClipId) {
+        ctk::paint_widget(widget, &mut self.out.list, &mut self.out.clips, tx, Some(clip), self.effect);
+    }
+
+    pub fn slider_thumb(&mut self, id: &SliderId, parent: TransformId, track: Rect, vertical: bool, fill: f32) -> TransformId {
+        let target = PropertyTarget::SliderThumb(self.panel, id.clone());
+        self.alloc_transform(target, Some(parent), slider_thumb_offset(track, vertical, fill), [1.0, 1.0])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_slider(
+        &mut self,
+        id: SliderId,
+        transform_id: TransformId,
+        track: Rect,
+        vertical: bool,
+        hit: Option<(Rect, Option<ScrollId>)>,
+        numeric: &NumericControl,
+        value: f32,
+    ) {
+        self.slider_bindings.insert((self.panel, id.clone()), SliderTransformBinding { transform_id, track, vertical });
+        if let Some((rect, scroll_id)) = hit.filter(|_| self.interactive) {
+            self.declare_slider(&id, rect, track, numeric, value);
+            let target = HitTarget::Slider { panel: self.panel, id, transform_id, track, vertical, numeric: numeric.clone(), value };
+            self.out.hits.push(rect, true, scroll_id, target);
+        }
     }
 
     pub fn quad(
@@ -210,7 +241,7 @@ impl<'a> PanelContentContext<'a> {
         tx: TransformId,
         clip: ClipId,
     ) {
-        self.list.push(DrawCmd::QuadSdf {
+        self.out.list.push(DrawCmd::QuadSdf {
             rect,
             radii: Radii::uniform(radius),
             shape: ShapeKind::Squircle,
@@ -233,11 +264,11 @@ impl<'a> PanelContentContext<'a> {
         clip: ClipId,
     ) {
         let fill = if selected {
-            self.colors.selection_glass
+            self.colors.selection.0
         } else {
-            self.colors.control_fill
+            self.colors.control_fill.0
         };
-        let border = if selected { self.colors.accent } else { [0.0; 4] };
+        let border = if selected { self.colors.accent.0 } else { [0.0; 4] };
         let bw = if selected { border_width } else { 0.0 };
         self.bordered_quad(rect, radius, fill, border, bw, tx, clip);
     }
@@ -251,7 +282,7 @@ impl<'a> PanelContentContext<'a> {
         tx: TransformId,
         clip: ClipId,
     ) {
-        self.list.push(DrawCmd::QuadSdf {
+        self.out.list.push(DrawCmd::QuadSdf {
             rect,
             radii: Radii::uniform(rect.width.min(rect.height) * 0.5),
             shape: ShapeKind::Circle,
@@ -272,7 +303,7 @@ impl<'a> PanelContentContext<'a> {
         tx: TransformId,
         clip: ClipId,
     ) {
-        self.list.push(DrawCmd::Icon {
+        self.out.list.push(DrawCmd::Icon {
             rect,
             name,
             tint,
@@ -295,7 +326,7 @@ impl<'a> PanelContentContext<'a> {
         tx: TransformId,
         clip: ClipId,
     ) {
-        self.list.push(DrawCmd::TextRun(
+        self.out.list.push(DrawCmd::TextRun(
             TextRun::new(text, rect, font_size, color, tx, Some(clip), self.effect)
                 .with_weight(weight)
                 .with_align(align)
@@ -317,7 +348,7 @@ impl<'a> PanelContentContext<'a> {
             rect,
             font_size,
             color,
-            self.theme.weight_regular,
+            self.theme.typography.body.weight,
             TextAlign::Start,
             Some(1),
             tx,
@@ -325,15 +356,12 @@ impl<'a> PanelContentContext<'a> {
         );
     }
 
-    pub fn push_action_hit(&mut self, rect: Rect, action: UiAction) {
-        if self.interactive {
-            self.hits.push(
-                rect.translate(self.translation[0], self.translation[1]),
-                true,
-                None,
-                HitTarget::ActionButton { action },
-            );
+    pub fn push_action_hit(&mut self, rect: Rect, action: UiAction) -> Option<Rect> {
+        if !self.interactive {
+            return None;
         }
+        self.out.hits.push(rect, true, None, HitTarget::ActionButton { action });
+        Some(rect)
     }
 
     pub fn push_scrolled_action_hit(
@@ -343,24 +371,71 @@ impl<'a> PanelContentContext<'a> {
         scroll_id: ScrollId,
         scroll_y: f32,
         action: UiAction,
+    ) -> Option<Rect> {
+        let sy = rect.y - scroll_y;
+        if !self.interactive || !in_scroll_hit_range(sy, rect.height, viewport) {
+            return None;
+        }
+        let world = Rect::new(rect.x, sy, rect.width, rect.height);
+        self.out.hits.push(world, true, Some(scroll_id), HitTarget::ActionButton { action });
+        Some(world)
+    }
+
+    pub fn declares_a11y(&self) -> bool {
+        self.out.declares_a11y()
+    }
+
+    pub fn declare(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
+        let parent = parent.unwrap_or(self.a11y.parent);
+        self.out.push_a11y_owned(Some(parent), id, node, ComponentKey::Panel(self.panel));
+    }
+
+    fn declare_slider(
+        &mut self,
+        id: &SliderId,
+        hit_rect: Rect,
+        track: Rect,
+        numeric: &NumericControl,
+        value: f32,
     ) {
-        if !self.interactive {
+        if !self.declares_a11y() {
             return;
         }
-        let sy = rect.y - scroll_y;
-        if in_scroll_hit_range(sy, rect.height, viewport) {
-            self.hits.push(
-                Rect::new(
-                    rect.x + self.translation[0],
-                    sy + self.translation[1],
-                    rect.width,
-                    rect.height,
-                ),
-                true,
-                Some(scroll_id),
-                HitTarget::ActionButton { action },
-            );
+        let (slider_author_id, input_author_id) = slider_author_ids(id);
+        let label = slider_label(id, self.snapshot);
+        if let Some(input_author_id) = input_author_id {
+            let (_, formatted) = resolve_slider_fill_and_text(numeric, value);
+            let readout_w = 68.0_f32.min(hit_rect.width);
+            let readout_h = (hit_rect.height * 0.5).max(16.0).min(hit_rect.height);
+            let readout_rect = Rect::new(hit_rect.max_x() - readout_w, hit_rect.y, readout_w, readout_h);
+            let mut input = Node::new(Role::TextInput);
+            input.set_author_id(input_author_id);
+            input.set_label(format!("Edit {label}"));
+            input.set_value(formatted);
+            input.set_bounds(ak_rect(readout_rect));
+            input.add_action(Action::SetValue);
+            input.add_action(Action::Focus);
+            self.declare(None, slider_input_node_id(self.panel, id), || input);
         }
+        let track_h = track.height.max(16.0);
+        let bounds = if track.is_empty() {
+            hit_rect
+        } else {
+            Rect::new(track.x, track.y + (track.height - track_h) * 0.5, track.width, track_h)
+        };
+        let mut slider = Node::new(Role::Slider);
+        slider.set_author_id(slider_author_id);
+        slider.set_label(label);
+        slider.set_bounds(ak_rect(bounds));
+        slider.set_numeric_value(f64::from(value));
+        slider.set_min_numeric_value(numeric.min);
+        slider.set_max_numeric_value(numeric.max);
+        slider.set_numeric_value_step(numeric.step.max(0.01));
+        slider.add_action(Action::SetValue);
+        slider.add_action(Action::Increment);
+        slider.add_action(Action::Decrement);
+        slider.add_action(Action::Focus);
+        self.declare(None, slider_node_id(self.panel, id), || slider);
     }
 
     pub fn begin_vertical_scroll(
@@ -369,8 +444,12 @@ impl<'a> PanelContentContext<'a> {
         viewport_rect: Rect,
         content_height: f32,
     ) -> (ScrollId, TransformId, ClipId, f32) {
-        let max_scroll_y = (content_height - viewport_rect.height).max(0.0);
-        let offset_y = self.scroll_offset(key).clamp(0.0, max_scroll_y);
+        let extent = ScrollExtent::new(
+            Size::new(viewport_rect.width, viewport_rect.height),
+            Size::new(viewport_rect.width, content_height),
+            [0.0, self.scroll_offset(key)],
+        );
+        let (max_scroll_y, offset_y) = (extent.max_offset[1], extent.offset[1]);
         self.active_scroll_y = offset_y;
         self.visible_clip = viewport_rect;
         let scroll_tx = self.alloc_transform(
@@ -379,31 +458,30 @@ impl<'a> PanelContentContext<'a> {
             [0.0, -offset_y],
             [1.0, 1.0],
         );
-        let scroll_clip = self.clips.push(ClipNode {
+        let scroll_clip = self.out.clips.push(ClipNode {
             parent: Some(self.clip),
             rect: viewport_rect,
             radii: Radii::ZERO,
             transform: self.tx,
         });
-        let scroll_id = self.scrolls.push(ScrollNode {
+        let scroll_id = self.out.scrolls.push(ScrollNode {
             offset: SyncedScrollOffset::new([0.0, offset_y]),
-            content_size: Size::new(viewport_rect.width, content_height.max(viewport_rect.height)),
-            viewport_size: Size::new(viewport_rect.width, viewport_rect.height),
+            content_size: extent.content,
+            viewport_size: extent.viewport,
             transform: scroll_tx,
         });
-        let world_viewport = viewport_rect.translate(self.translation[0], self.translation[1]);
         self.scroll_bindings.insert(
             key,
             ScrollBinding {
                 scroll_id,
                 transform_id: scroll_tx,
-                viewport_rect: world_viewport,
+                viewport_rect,
                 max_scroll_y,
             },
         );
         if self.interactive {
-            self.hits.push(
-                world_viewport,
+            self.out.hits.push(
+                viewport_rect,
                 true,
                 Some(scroll_id),
                 HitTarget::ScrollArea {
@@ -476,7 +554,7 @@ pub fn paint_gradient_bar_def(
         ColorMixSpace::LinearRgb => GradientInterpolation::LinearRgb,
         ColorMixSpace::Classic => GradientInterpolation::Classic,
     };
-    ctx.list.push(gradient_bar_cmd(
+    ctx.out.list.push(gradient_bar_cmd(
         rect,
         radii,
         &stops,
@@ -486,12 +564,12 @@ pub fn paint_gradient_bar_def(
         Some(clip),
         ctx.effect,
     ));
-    ctx.list.push(DrawCmd::QuadSdf {
+    ctx.out.list.push(DrawCmd::QuadSdf {
         rect,
         radii,
         shape: ShapeKind::Squircle,
         fill: [0.0, 0.0, 0.0, 0.0],
-        border_color: ctx.colors.border,
+        border_color: ctx.colors.border.0,
         border_width: 1.0,
         transform: tx,
         clip: Some(clip),
@@ -504,14 +582,14 @@ pub fn paint_gradient_bar_def(
             let cx = rect.x + inset + stop.position * span;
             let cy = rect.max_y() + 6.0;
             let rad = if i == selected { 4.0 } else { 2.5 };
-            ctx.list.push(DrawCmd::QuadSdf {
+            ctx.out.list.push(DrawCmd::QuadSdf {
                 rect: Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0),
                 radii: Radii::uniform(rad),
                 shape: ShapeKind::Circle,
                 fill: if i == selected {
-                    ctx.colors.accent
+                    ctx.colors.accent.0
                 } else {
-                    ctx.colors.text
+                    ctx.colors.text.0
                 },
                 border_color: [0.0, 0.0, 0.0, 0.0],
                 border_width: 0.0,
@@ -529,14 +607,8 @@ pub fn paint_separator_line(
     tx: TransformId,
     clip: ClipId,
 ) {
-    SeparatorProps {
-        colors: ctx.colors,
-        rect,
-        transform: tx,
-        clip: Some(clip),
-        effect: ctx.effect,
-    }
-    .paint(ctx.list);
+    let colors = ctx.colors;
+    ctx.paint_widget(&mut Separator { colors, rect }, tx, clip);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -577,19 +649,11 @@ pub struct MenuButtonRowProps<'a> {
 }
 
 pub fn paint_menu_button_row(ctx: &mut PanelContentContext<'_>, props: MenuButtonRowProps<'_>) {
-    let style = ctx.theme.widget_style();
+    let style = WidgetStyle::new(ctx.theme);
     let r = props.rect;
-    let layout = MenuButtonProps {
-        colors: ctx.colors,
-        style: &style,
-        rect: r,
-        icon: props.icon,
-        label: props.label,
-        transform: props.target.tx,
-        clip: Some(props.target.clip),
-        effect: ctx.effect,
-    }
-    .paint(ctx.list);
+    let mut button = MenuButton { colors: ctx.colors, style: &style, rect: r, icon: props.icon, label: props.label };
+    let layout = button.geometry();
+    ctx.paint_widget(&mut button, props.target.tx, props.target.clip);
     if let (Some(icon_name), Some(ir)) = (props.icon, layout.icon_rect) {
         ctx.record(ElementKind::Icon, ir, Some(icon_name));
     }
@@ -604,10 +668,10 @@ pub fn paint_menu_button_row(ctx: &mut PanelContentContext<'_>, props: MenuButto
         if let Some(act) = props.action {
             let sy = r.y - props.target.scroll_y;
             if in_scroll_hit_range(sy, r.height, props.viewport) {
-                ctx.hits.push(
+                ctx.out.hits.push(
                     Rect::new(
-                        r.x + ctx.translation[0],
-                        sy + ctx.translation[1],
+                        r.x,
+                        sy,
                         r.width,
                         r.height,
                     ),
@@ -636,7 +700,7 @@ pub fn paint_numeric_slider(ctx: &mut PanelContentContext<'_>, props: NumericSli
     }
     let value = ctx.slider_value(&props.id, props.base_value);
     let (fill, readout) = resolve_slider_fill_and_text(props.numeric, value);
-    let style = ctx.theme.slider_style();
+    let style = SliderStyle::new(ctx.theme);
     let thumb_d = style.thumb_diameter;
     let label_h = style.label_height.min(rect.height * 0.48);
     let track_h = style.track_height;
@@ -645,71 +709,25 @@ pub fn paint_numeric_slider(ctx: &mut PanelContentContext<'_>, props: NumericSli
     let track_w = (rect.width - thumb_d).max(8.0);
     let track_rect = Rect::new(track_x, track_y, track_w, track_h);
 
-    let thumb_offset = slider_thumb_offset(track_rect, false, fill);
-    let thumb_tx = ctx.alloc_transform(
-        PropertyTarget::SliderThumb(ctx.panel, props.id.clone()),
-        Some(props.target.tx),
-        thumb_offset,
-        [1.0, 1.0],
-    );
+    let thumb_tx = ctx.slider_thumb(&props.id, props.target.tx, track_rect, false, fill);
 
-    let layout = LabeledSliderProps {
+    let mut slider = LabeledSlider {
         colors: ctx.colors,
         style: &style,
         label: props.label,
         readout: readout.as_str(),
         fill,
         rect,
-        transform: props.target.tx,
         thumb_transform: thumb_tx,
-        clip: Some(props.target.clip),
-        effect: ctx.effect,
-    }
-    .paint(ctx.list);
+    };
+    let layout = slider.geometry();
+    ctx.paint_widget(&mut slider, props.target.tx, props.target.clip);
     ctx.record(ElementKind::Slider, rect, Some(props.label));
     ctx.record(ElementKind::TextRun, layout.label_rect, Some(props.label));
-    ctx.record(
-        ElementKind::TextRun,
-        layout.readout_rect,
-        Some(readout.as_str()),
-    );
-
-    let track_world = Rect::new(
-        layout.track_rect.x + ctx.translation[0],
-        layout.track_rect.y + ctx.translation[1] - props.target.scroll_y,
-        layout.track_rect.width,
-        layout.track_rect.height,
-    );
-    ctx.slider_bindings.insert(
-        (ctx.panel, props.id.clone()),
-        SliderTransformBinding {
-            transform_id: thumb_tx,
-            track: track_world,
-            vertical: false,
-        },
-    );
-
-    if ctx.interactive {
-        let hit_rect = Rect::new(
-            rect.x + ctx.translation[0],
-            rect.y + ctx.translation[1] - props.target.scroll_y,
-            rect.width,
-            rect.height,
-        );
-        ctx.hits.push(
-            hit_rect,
-            true,
-            props.target.scroll_id,
-            HitTarget::Slider {
-                id: props.id,
-                transform_id: thumb_tx,
-                track: track_world,
-                vertical: false,
-                numeric: props.numeric.clone(),
-                value,
-            },
-        );
-    }
+    ctx.record(ElementKind::TextRun, layout.readout_rect, Some(readout.as_str()));
+    let track = layout.track_rect.translate(0.0, -props.target.scroll_y);
+    let hit = rect.translate(0.0, -props.target.scroll_y);
+    ctx.bind_slider(props.id, thumb_tx, track, false, Some((hit, props.target.scroll_id)), props.numeric, value);
 }
 
 pub fn paint_compact_opacity_slider(
@@ -726,57 +744,25 @@ pub fn paint_compact_opacity_slider(
     let value = ctx.slider_value(&id, base_value);
     let (fill, readout) = resolve_slider_fill_and_text(numeric, value);
     let readout_text = format!("{readout}%");
-    let style = ctx.theme.slider_style();
+    let style = SliderStyle::new(ctx.theme);
 
-    let thumb_offset = slider_thumb_offset(rect, false, fill);
-    let thumb_tx = ctx.alloc_transform(
-        PropertyTarget::SliderThumb(ctx.panel, id.clone()),
-        Some(ctx.tx),
-        thumb_offset,
-        [1.0, 1.0],
-    );
+    let thumb_tx = ctx.slider_thumb(&id, ctx.tx, rect, false, fill);
 
-    let text_r = CompactSliderProps {
+    let mut slider = CompactSlider {
         colors: ctx.colors,
         style: &style,
         readout: readout_text.as_str(),
         fill,
         enabled,
         rect,
-        transform: ctx.tx,
         thumb_transform: thumb_tx,
-        clip: Some(ctx.clip),
-        effect: ctx.effect,
-    }
-    .paint(ctx.list, ctx.clips);
+    };
+    let text_r = slider.text_rect();
+    ctx.paint_widget(&mut slider, ctx.tx, ctx.clip);
     ctx.record(ElementKind::Slider, rect, Some(readout_text.as_str()));
     ctx.record(ElementKind::TextRun, text_r, Some(readout_text.as_str()));
 
-    let world = rect.translate(ctx.translation[0], ctx.translation[1]);
-    ctx.slider_bindings.insert(
-        (ctx.panel, id.clone()),
-        SliderTransformBinding {
-            transform_id: thumb_tx,
-            track: world,
-            vertical: false,
-        },
-    );
-
-    if ctx.interactive && enabled {
-        ctx.hits.push(
-            world,
-            true,
-            None,
-            HitTarget::Slider {
-                id,
-                transform_id: thumb_tx,
-                track: world,
-                vertical: false,
-                numeric: numeric.clone(),
-                value,
-            },
-        );
-    }
+    ctx.bind_slider(id, thumb_tx, rect, false, enabled.then_some((rect, None)), numeric, value);
 }
 
 pub fn paint_toolbar_slider(
@@ -815,7 +801,7 @@ pub fn paint_toolbar_slider(
     let (fill, _) = resolve_slider_fill_and_text(&numeric, value);
     let compact = numeric.compact_text(f64::from(value));
     let vertical = axis == Axis::Vertical && rect.height > rect.width * 1.2;
-    let style = ctx.theme.slider_style();
+    let style = SliderStyle::new(ctx.theme);
 
     let approx_track = if vertical {
         let readout_h = 18.0_f32.min(rect.height * 0.25);
@@ -838,16 +824,10 @@ pub fn paint_toolbar_slider(
             style.track_height,
         )
     };
-    let thumb_offset = slider_thumb_offset(approx_track, vertical, fill);
-    let thumb_tx = ctx.alloc_transform(
-        PropertyTarget::SliderThumb(ctx.panel, slider_id.clone()),
-        Some(ctx.tx),
-        thumb_offset,
-        [1.0, 1.0],
-    );
+    let thumb_tx = ctx.slider_thumb(&slider_id, ctx.tx, approx_track, vertical, fill);
 
     ctx.record(ElementKind::Slider, rect, Some(compact.as_str()));
-    let track_rect = AxisSliderProps {
+    let mut slider = AxisSlider {
         colors: ctx.colors,
         style: &style,
         readout: compact.as_str(),
@@ -855,38 +835,45 @@ pub fn paint_toolbar_slider(
         vertical,
         rect,
         radius,
-        transform: ctx.tx,
         thumb_transform: thumb_tx,
-        clip: Some(ctx.clip),
-        effect: ctx.effect,
-    }
-    .paint(ctx.list);
+    };
+    let track_rect = slider.track_rect();
+    ctx.paint_widget(&mut slider, ctx.tx, ctx.clip);
 
-    let track_world = track_rect.translate(ctx.translation[0], ctx.translation[1]);
-    ctx.slider_bindings.insert(
-        (ctx.panel, slider_id.clone()),
-        SliderTransformBinding {
-            transform_id: thumb_tx,
-            track: track_world,
-            vertical,
-        },
-    );
-
-    if ctx.interactive {
-        let hit_world = rect.translate(ctx.translation[0], ctx.translation[1]);
-        ctx.hits.push(
-            hit_world,
-            true,
-            None,
-            HitTarget::Slider {
-                id: slider_id,
-                transform_id: thumb_tx,
-                track: track_world,
-                vertical,
-                numeric,
-                value,
-            },
-        );
-    }
+    ctx.bind_slider(slider_id, thumb_tx, track_rect, vertical, Some((rect, None)), &numeric, value);
     true
+}
+
+fn slider_author_ids(id: &SliderId) -> (String, Option<String>) {
+    match id {
+        SliderId::ToolSetting(name) => (
+            format!("tool-setting-{name}-slider"),
+            Some(format!("tool-setting-{name}")),
+        ),
+        SliderId::LayerOpacity(_) => (
+            "layer-opacity-slider".to_owned(),
+            Some("layer-opacity".to_owned()),
+        ),
+        SliderId::ToolbarSize(tile) => (format!("toolbar-size-{tile}-slider"), None),
+        SliderId::ToolbarStrength(tile) => (format!("toolbar-strength-{tile}-slider"), None),
+        SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}-slider"), None),
+        SliderId::ProofNumber(key) => (format!("proof-{key}-slider"), None),
+    }
+}
+
+fn slider_label(id: &SliderId, snap: &UiSnapshot) -> String {
+    match id {
+        SliderId::ToolbarSize(_) => "Brush Size".to_owned(),
+        SliderId::ToolbarStrength(_) => "Brush Opacity".to_owned(),
+        SliderId::ToolSetting(name) => snap
+            .brush
+            .tool_settings
+            .iter()
+            .find(|ts| ts.id == *name)
+            .map(|ts| ts.label.to_string())
+            .unwrap_or_else(|| format!("Tool {name}")),
+        SliderId::LayerOpacity(_) => "Opacity".to_owned(),
+        SliderId::LayerProperty { key, .. } => format!("Layer {key}"),
+        SliderId::ProofNumber(key) => format!("Proof {key}"),
+    }
 }

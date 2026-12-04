@@ -3,15 +3,10 @@ use ctk::{PlacementRequest, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::path::PathBuf;
 
-pub(crate) const COPYDATA_OPEN_PATHS_TAG: usize = 0x4341_5059;
-
-pub(crate) fn instance_window_class(instance_key: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in instance_key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("CapyCanvasGpu_{hash:016x}")
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleInstance {
+    pub window_class: String,
+    pub open_paths_tag: usize,
 }
 
 pub(crate) fn encode_open_paths_payload(paths: &[String]) -> Vec<u8> {
@@ -111,20 +106,11 @@ mod tests {
     fn encodes_and_decodes_open_paths_roundtrip() {
         let paths = vec![
             r"C:\Users\hogba\photo.jpg".to_string(),
-            r"C:\Users\hogba\with spaces\heavy.capy".to_string(),
+            r"C:\Users\hogba\with spaces\heavy.drawing".to_string(),
         ];
         let payload = encode_open_paths_payload(&paths);
         let decoded = decode_open_paths_payload(&payload);
         assert_eq!(decoded, paths.iter().map(PathBuf::from).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn instance_window_class_is_stable_and_isolated_per_storage_dir() {
-        let a = instance_window_class(r"C:\temp\run-1");
-        let b = instance_window_class(r"C:\temp\run-2");
-        assert_eq!(a, instance_window_class(r"C:\temp\run-1"));
-        assert_ne!(a, b);
-        assert!(a.starts_with("CapyCanvasGpu_"));
     }
 
     #[test]

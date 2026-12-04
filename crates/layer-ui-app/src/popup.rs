@@ -1,10 +1,8 @@
 use layer_ui::{ApplicationMenu, ContextMenu, UiAction};
 use ctk_scene::{Rect, SceneTransaction};
-use ctk::{
-    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupSceneProps, ResolvedColors,
-};
+use ctk::{PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStyle, PopupView};
 
-use crate::theme::UiTheme;
+use crate::theme::CapyTokens;
 
 pub type AppPopupKind = PopupKind<ApplicationMenu>;
 pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
@@ -15,7 +13,7 @@ pub fn menu_popup(
     menu: ApplicationMenu,
     model: &ContextMenu,
     anchor_rect: Rect,
-    theme: &UiTheme,
+    theme: &CapyTokens,
     opened_input_ns: u64,
 ) -> AppPopupModel {
     let sections: Vec<Vec<PopupItemSpec<UiAction>>> = model
@@ -35,7 +33,7 @@ pub fn menu_popup(
                 .collect()
         })
         .collect();
-    let style = theme.popup_style();
+    let style = PopupStyle::new(theme);
     PopupModel::from_sections(
         id,
         menu,
@@ -51,19 +49,19 @@ pub fn tooltip_popup(
     id: u64,
     text: String,
     anchor_rect: Rect,
-    theme: &UiTheme,
+    theme: &CapyTokens,
     opened_input_ns: u64,
 ) -> AppPopupModel {
-    let style = theme.popup_style();
+    let style = PopupStyle::new(theme);
     PopupModel::tooltip(id, text, anchor_rect, &style, opened_input_ns)
 }
 
 pub fn paint_app_popup_scene(
     popup: &AppPopupModel,
-    colors: &ResolvedColors,
-    theme: &UiTheme,
+    hovered_item: Option<usize>,
+    theme: &CapyTokens,
     scale: f32,
 ) -> SceneTransaction {
-    let style = theme.popup_style();
-    PopupSceneProps { popup, colors, style: &style, scale }.paint()
+    let style = PopupStyle::new(theme);
+    PopupView { popup, hovered_item, colors: &theme.color, style: &style, scale }.scene()
 }

@@ -5,9 +5,10 @@ use layer_ui::proof_panel::{
     sdr_pad_values, sdr_tone_pad,
 };
 use layer_ui::{ContactPhase, Panel, PanelScrollMeasurement, UiSnapshot};
-use ctk_scene::{Color, DrawCmd, Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, SliderId};
+use ctk_scene::{DrawCmd, Radii, Rect, TextAlign};
+use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, Span, place};
 
+use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
 use crate::panel_ctx::{NumericSliderProps, PaintTarget, PanelContentContext, paint_numeric_slider};
@@ -90,7 +91,7 @@ impl PanelView for ProofPanel {
     }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let h = ctx.theme.panel_content_inset * 2.0
+        let h = ctx.theme.spacing.panel_inset * 2.0
             + ctx.inner_width.clamp(ctx.theme.proof_dial_min, ctx.theme.proof_dial_max)
             + 104.0;
         (
@@ -226,7 +227,7 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
     let disc_rect = Rect::new(dial_x + geom.field.center[0] - disc_r, dial_y + geom.field.center[1] - disc_r, disc_r * 2.0, disc_r * 2.0);
     ctx.record(ElementKind::CustomDrawing, dial_rect, Some("proof-dial"));
     if texture_ready {
-        ctx.list.push(DrawCmd::Image {
+        ctx.out.list.push(DrawCmd::Image {
             rect: disc_rect,
             texture_id: PROOF_DIAL_TEXTURE_ID,
             uv: [0.0, 0.0, 1.0, 1.0],
@@ -237,15 +238,15 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
             effect: ctx.effect,
         });
     } else {
-        ctx.circle(disc_rect, ctx.colors.control_fill, ctx.colors.border, theme.border_emphasis, ctx.tx, ctx.clip);
+        ctx.circle(disc_rect, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.emphasis, ctx.tx, ctx.clip);
     }
-    ctx.circle(disc_rect, [0.0; 4], ctx.colors.border, theme.border_selected, ctx.tx, ctx.clip);
+    ctx.circle(disc_rect, [0.0; 4], ctx.colors.border.0, theme.border.selected, ctx.tx, ctx.clip);
 
     let arc_fractions = [((recipe.exposure + 2.0) * 0.25).clamp(0.0, 1.0), recipe.highlight_color.clamp(0.0, 1.0)];
-    let track_color = Color(ctx.colors.control_fill).with_alpha(0.75).to_array();
+    let track_color = ctx.colors.control_fill.with_alpha(0.75).to_array();
     for (arc_idx, (arc, frac)) in geom.arcs.iter().zip(arc_fractions).enumerate() {
         let dot_d = arc.width.max(6.0);
-        let active_color = if arc_idx == 0 { ctx.colors.accent } else { [0.92, 0.58, 0.22, 0.95] };
+        let active_color = if arc_idx == 0 { ctx.colors.accent.0 } else { [0.92, 0.58, 0.22, 0.95] };
         for seg in 0..=ARC_SEGMENTS {
             let t = seg as f32 / ARC_SEGMENTS as f32;
             let p = arc.point(t);
@@ -254,49 +255,48 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
         }
         let handle = arc.point(frac);
         let mr = arc.marker_radius.max(6.0);
-        ctx.circle(Rect::new(dial_x + handle[0] - mr, dial_y + handle[1] - mr, mr * 2.0, mr * 2.0), ctx.colors.accent_fg, active_color, theme.border_thumb, ctx.tx, ctx.clip);
+        ctx.circle(Rect::new(dial_x + handle[0] - mr, dial_y + handle[1] - mr, mr * 2.0, mr * 2.0), ctx.colors.accent_fg.0, active_color, theme.border.thumb, ctx.tx, ctx.clip);
     }
 
     let marker = geom.field.disc_marker(pad_fractions);
     let mr = geom.field.marker_radius().max(6.0);
-    ctx.circle(Rect::new(dial_x + marker[0] - mr, dial_y + marker[1] - mr, mr * 2.0, mr * 2.0), ctx.colors.accent_fg, ctx.colors.accent, theme.border_thumb, ctx.tx, ctx.clip);
+    ctx.circle(Rect::new(dial_x + marker[0] - mr, dial_y + marker[1] - mr, mr * 2.0, mr * 2.0), ctx.colors.accent_fg.0, ctx.colors.accent.0, theme.border.thumb, ctx.tx, ctx.clip);
 
     let reset_r = Rect::new(dial_x + geom.reset[0], dial_y + geom.reset[1], geom.reset[2], geom.reset[3]);
-    ctx.circle(reset_r, ctx.colors.control_fill, ctx.colors.border, theme.border_standard, ctx.tx, ctx.clip);
-    let r_icon = (reset_r.width - theme.gap_lg).clamp(theme.icon_xs, theme.icon_md);
-    let r_icon_r = Rect::new(reset_r.x + (reset_r.width - r_icon) * 0.5, reset_r.y + (reset_r.height - r_icon) * 0.5, r_icon, r_icon);
+    ctx.circle(reset_r, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.standard, ctx.tx, ctx.clip);
+    let r_icon = (reset_r.width - theme.spacing.lg).clamp(theme.icon.xs, theme.icon.md);
+    let r_icon_r = place(reset_r, Span::Center { size: r_icon }, Span::Center { size: r_icon });
     ctx.record(ElementKind::Button, reset_r, Some("reset"));
     ctx.record(ElementKind::Icon, r_icon_r, Some("edit-undo-symbolic"));
-    ctx.icon(r_icon_r, "edit-undo-symbolic", ctx.colors.text, ctx.tx, ctx.clip);
+    ctx.icon(r_icon_r, "edit-undo-symbolic", ctx.colors.text.0, ctx.tx, ctx.clip);
 
     let font_sz = ParameterDialGeometry::text_size(dial_size);
     let percentages = [recipe.contrast * 100.0, recipe.balance * 100.0, recipe.exposure * 25.0, recipe.highlight_color * 100.0];
     for (idx, readout) in geom.readouts(dial_size).iter().enumerate() {
         let icon_r = Rect::new(dial_x + readout.icon[0], dial_y + readout.icon[1], readout.icon[2], readout.icon[3]);
         ctx.record(ElementKind::Icon, icon_r, Some(SDR_READOUT_ICONS[idx]));
-        ctx.icon(icon_r, SDR_READOUT_ICONS[idx], ctx.colors.secondary_text, ctx.tx, ctx.clip);
+        ctx.icon(icon_r, SDR_READOUT_ICONS[idx], ctx.colors.secondary_text.0, ctx.tx, ctx.clip);
         let text = format!("{}%", percentages[idx].round() as i32);
         let text_r = Rect::new(dial_x + readout.text[0] - 21.0, dial_y + readout.text[1] - font_sz, 42.0, font_sz + 3.0);
         ctx.record(ElementKind::TextRun, text_r, Some(text.as_str()));
-        ctx.text(text, text_r, font_sz, ctx.colors.secondary_text, theme.weight_regular, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
+        ctx.text(text, text_r, font_sz, ctx.colors.secondary_text.0, theme.typography.body.weight, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
     }
 
     if ctx.interactive {
-        let world_dial = dial_rect.translate(ctx.translation[0], ctx.translation[1]);
-        ctx.hits.push(world_dial, true, None, HitTarget::ProofDial { rect: world_dial, size: dial_size });
+        ctx.out.hits.push(dial_rect, true, None, HitTarget::ProofDial { rect: dial_rect, size: dial_size });
     }
 
     if has_sliders {
-        let mut sy = dial_rect.max_y() + theme.gap_lg;
+        let mut sy = dial_rect.max_y() + theme.spacing.lg;
         let slider_h = theme.proof_slider_height;
         for (idx, control) in sdr_number_controls().iter().enumerate() {
-            if sy + slider_h > body.max_y() - theme.gap_sm {
+            if sy + slider_h > body.max_y() - theme.spacing.sm {
                 break;
             }
             let base = if idx == 0 { recipe.exposure } else { recipe.highlight_color };
             let target = PaintTarget::static_in(ctx);
             paint_numeric_slider(ctx, NumericSliderProps { id: SliderId::ProofNumber(control.key), label: control.label, numeric: &control.numeric, base_value: base, rect: Rect::new(body.x + pad, sy, avail_w, slider_h), target });
-            sy += slider_h + theme.gap_sm;
+            sy += slider_h + theme.spacing.sm;
         }
     }
 }

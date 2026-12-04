@@ -5,9 +5,11 @@ pub mod bench_scenes;
 pub mod bubbles;
 pub mod color_shaders;
 pub mod drawers;
+pub mod glass;
 pub mod header;
 pub mod hit;
 pub mod host;
+pub mod icons;
 pub mod inventory;
 pub mod panel_ctx;
 pub mod panels;
@@ -39,7 +41,7 @@ pub use host::{
     BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome, WorkspaceHost,
 };
 pub use ctk::{
-    component, dispatch, glass, motion, palette, sliders, text_edit, window_chrome,
+    component, dispatch, motion, sliders, style, text_edit, window_chrome,
 };
 pub use inventory::{ElementKind, InventoryElement, PanelInventory, WorkspaceInventory};
 pub use panel_ctx::scroll_keys;
@@ -50,8 +52,8 @@ pub use panels::{
     measure_header_action, measure_panel_batch, registered_content_panels,
 };
 pub use popup::{AppPopupItemLayout, AppPopupKind, AppPopupModel};
-pub use property_nodes::{PropertyTarget, ScenePropertyNodes, SliderTransformBinding};
-pub use theme::{UI_THEME, UiTheme};
+pub use property_nodes::{PropertyTarget, ScenePropertyNodes, SliderId, SliderTransformBinding};
+pub use theme::{CAPY_TOKENS, CapyTokens};
 
 #[cfg(test)]
 mod tests;

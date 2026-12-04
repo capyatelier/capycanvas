@@ -1,10 +1,16 @@
 use std::num::NonZeroUsize;
 
-use ctk_scene::Rect;
+use ctk_scene::{Color, Radii, Rect, TextAlign};
 use parley::{
     Alignment, FontContext, FontFamily, FontFamilyName, GenericFamily, LayoutContext, PlainEditor,
     StyleProperty,
 };
+
+use accesskit::{Action, Node, NodeId, Role};
+
+use crate::a11y::{ak_rect, text_run_node};
+use crate::style::Tokens;
+use crate::tree::{PaintCtx, Widget};
 
 pub const KEYSYM_BACKSPACE: u32 = 0xff08;
 pub const KEYSYM_RETURN: u32 = 0xff0d;
@@ -66,7 +72,6 @@ pub struct InlineEditorGeometry {
 }
 
 pub struct InlineTextEditor {
-    pub layer_id: u64,
     pub box_rect: Rect,
     scale: f32,
     editor: PlainEditor<[f32; 4]>,
@@ -75,7 +80,7 @@ pub struct InlineTextEditor {
 }
 
 impl InlineTextEditor {
-    pub fn new(layer_id: u64, initial_text: &str, font_size: f32, scale: f32) -> Self {
+    pub fn new(initial_text: &str, font_size: f32, scale: f32) -> Self {
         let scale = scale.max(0.5);
         let mut editor = PlainEditor::new(font_size);
         editor.set_scale(scale);
@@ -95,7 +100,6 @@ impl InlineTextEditor {
             drv.select_all();
         }
         Self {
-            layer_id,
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
             scale,
             editor,
@@ -291,6 +295,20 @@ impl InlineTextEditor {
         }
     }
 
+    pub fn accessibility(&self, author_id: String, label: &str, run_id: NodeId) -> (Node, Node) {
+        let text = self.display_text();
+        let run = text_run_node(text.clone(), self.box_rect);
+        let mut input = Node::new(Role::TextInput);
+        input.set_author_id(author_id);
+        input.set_label(label);
+        input.set_value(text);
+        input.set_bounds(ak_rect(self.box_rect));
+        input.set_children(vec![run_id]);
+        input.add_action(Action::Focus);
+        input.add_action(Action::SetValue);
+        (input, run)
+    }
+
     pub fn paint_geometry(&self) -> InlineEditorGeometry {
         let inv_scale = 1.0 / self.scale.max(0.5);
         let max_w = (self.box_rect.width - 8.0).max(4.0);
@@ -324,6 +342,57 @@ impl InlineTextEditor {
             selection_rects,
             caret_rect,
             preedit_underline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InlineEditorView<'a> {
+    pub geometry: &'a InlineEditorGeometry,
+    pub tokens: &'a Tokens,
+    pub rect: Rect,
+}
+
+impl Widget for InlineEditorView<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (geom, m, r) = (self.geometry, self.tokens, self.rect);
+        let colors = m.color;
+        let background = if colors.dark { [0.09, 0.10, 0.12, 0.96] } else { [1.0, 1.0, 1.0, 0.98] };
+        ctx.declare(r)
+            .radii(Radii::uniform(m.radius.input))
+            .fill(Color(background))
+            .border(colors.accent, m.border.emphasis)
+            .finish();
+        let (pad_x, pad_y) = (m.spacing.sm, (r.height - m.typography.body.line_height) * 0.5);
+        for sel in &geom.selection_rects {
+            let sel_rect = Rect::new(r.x + pad_x + sel.x, r.y + pad_y + sel.y, sel.width, sel.height.min(r.height - m.spacing.sm));
+            ctx.declare(sel_rect)
+                .radii(Radii::uniform(m.radius.xs))
+                .fill(colors.accent.with_alpha(0.32))
+                .finish();
+        }
+        let text_rect = Rect::new(r.x + pad_x, r.y + pad_y, (r.width - pad_x * 2.0).max(8.0), m.typography.label.line_height);
+        ctx.declare(text_rect)
+            .text(geom.display_text.as_str(), m.typography.label.size, m.typography.body.weight, colors.text, TextAlign::Start)
+            .max_lines(Some(1))
+            .finish();
+        if let Some(ul) = geom.preedit_underline {
+            ctx.declare(Rect::new(r.x + pad_x + ul.x, r.y + ul.y, ul.width, ul.height))
+                .radii(Radii::uniform(m.radius.hairline))
+                .fill(colors.accent)
+                .finish();
+        }
+        if let Some(caret) = geom.caret_rect {
+            let caret_rect = Rect::new(
+                r.x + pad_x + caret.x,
+                r.y + pad_y + caret.y.min(2.0),
+                caret.width,
+                caret.height.min(r.height - m.spacing.md),
+            );
+            ctx.declare(caret_rect)
+                .radii(Radii::uniform(m.radius.hairline))
+                .fill(colors.text)
+                .finish();
         }
     }
 }

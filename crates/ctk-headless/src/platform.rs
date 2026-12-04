@@ -604,7 +604,7 @@ impl ShellBridge {
     }
 
     fn publish_layout(&self) {
-        self.shared.layout.store(Arc::new(ShellLayout {
+        self.shared.shell.layout.store(Arc::new(ShellLayout {
             logical_size: self.window.logical_size,
             scale: self.window.scale,
             refresh_hz: self.clock.refresh_hz(),
@@ -619,7 +619,7 @@ impl ShellBridge {
 
     fn send_configure(&mut self, serial: u32, resizing: bool, focus_changed: bool, input_ns: u64) {
         self.publish_layout();
-        let chrome = self.shared.layout.load().window_chrome();
+        let chrome = self.shared.shell.layout.load().window_chrome();
         if focus_changed {
             self.ui_tx
                 .send(ShellUiMsg::WindowFocus(self.window.activated));
@@ -641,7 +641,7 @@ impl ShellBridge {
             scale: self.window.scale,
         });
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry {
                 logical_size: self.window.logical_size,
                 scale: self.window.scale,
             });
@@ -896,7 +896,7 @@ impl ShellBridge {
                 let pen_phase = to_pen_contact_phase(phase);
                 let mut dismiss = None;
                 let sink = self.content_sink.as_ref();
-                let deliver_to_canvas = self.router.route_pen(
+                let deliver_to_content = self.router.route_pen(
                     self.pen_device.device_id,
                     pen_phase,
                     position_logical,
@@ -910,7 +910,7 @@ impl ShellBridge {
                 if let Some(slot) = dismiss {
                     self.close_popup(to_headless_slot(slot), false);
                 }
-                if deliver_to_canvas {
+                if deliver_to_content {
                     self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
                     let sample = PenSample {
                         device: self.pen_device.clone(),

@@ -1,6 +1,6 @@
 use layer_ui::{Panel, PanelScrollMeasurement};
-use ctk_scene::{Color, Rect};
-use ctk::{ScrollView, VIRTUAL_OVERSCAN_ROWS, visible_row_range};
+use ctk_scene::Rect;
+use ctk::{ScrollView, Span, VirtualList, place};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{
@@ -38,7 +38,7 @@ impl PanelView for AdjustmentsPanel {
     }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let fixed = ctx.theme.panel_content_inset * 2.0 + ctx.theme.control_height + ctx.theme.gap_md;
+        let fixed = ctx.theme.spacing.panel_inset * 2.0 + ctx.theme.control_height + ctx.theme.spacing.md;
         let unit = ctx.theme.adjustment_measure_unit;
         let h = fixed + ctx.snapshot.document.adjustments.len() as f32 * unit;
         (
@@ -60,8 +60,7 @@ pub fn paint_adjustments_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         return;
     }
     let theme = *ctx.theme;
-    let pad = theme.panel_content_inset;
-    let inner_w = (body.width - pad * 2.0).max(20.0);
+    let pad = theme.spacing.panel_inset;
     let picker = &ctx.snapshot.document.filter_picker;
     let categories = &ctx.snapshot.document.filter_categories;
     let active_cat_label = picker
@@ -73,8 +72,8 @@ pub fn paint_adjustments_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         .unwrap_or("All");
 
     let hdr_h = theme.control_height;
-    let dd_w = (inner_w - hdr_h - theme.gap_sm).max(40.0);
-    let dd_r = Rect::new(body.x + pad, body.y + pad, dd_w, hdr_h);
+    let header = place(body, Span::inset(pad, 20.0), Span::start(pad, hdr_h));
+    let dd_r = place(header, Span::Fill { before: 0.0, after: hdr_h + theme.spacing.sm, min: 40.0 }, Span::FILL);
     let target = PaintTarget::static_in(ctx);
     paint_menu_button_row(
         ctx,
@@ -87,51 +86,41 @@ pub fn paint_adjustments_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
             action: None,
         },
     );
-    let search_r = Rect::new(dd_r.max_x() + theme.gap_sm, body.y + pad, hdr_h, hdr_h);
-    ctx.quad(search_r, theme.control_radius, ctx.colors.control_fill, ctx.tx, ctx.clip);
-    let sir = Rect::new(
-        search_r.x + (search_r.width - theme.icon_sm) * 0.5,
-        search_r.y + (search_r.height - theme.icon_sm) * 0.5,
-        theme.icon_sm,
-        theme.icon_sm,
-    );
-    ctx.icon(sir, "system-search-symbolic", ctx.colors.text, ctx.tx, ctx.clip);
+    let search_r = Rect::new(dd_r.max_x() + theme.spacing.sm, header.y, hdr_h, hdr_h);
+    ctx.quad(search_r, theme.radius.control, ctx.colors.control_fill.0, ctx.tx, ctx.clip);
+    let sir = place(search_r, Span::Center { size: theme.icon.sm }, Span::Center { size: theme.icon.sm });
+    ctx.icon(sir, "system-search-symbolic", ctx.colors.text.0, ctx.tx, ctx.clip);
     ctx.record(ElementKind::Button, search_r, None);
     ctx.record(ElementKind::Icon, sir, Some("system-search-symbolic"));
 
-    let list_y = dd_r.max_y() + theme.gap_md;
-    let list_vp = Rect::new(body.x + pad, list_y, inner_w, (body.max_y() - list_y - pad).max(20.0));
+    let list_y = dd_r.max_y() + theme.spacing.md;
+    let list_vp = Rect::new(header.x, list_y, header.width, (body.max_y() - list_y - pad).max(20.0));
     let adjustments = &ctx.snapshot.document.adjustments;
-    let row_h = theme.adjustment_row_height;
-    let row_stride = row_h + theme.gap_xs;
-    let content_h = (adjustments.len() as f32 * row_stride).max(list_vp.height);
+    let list = VirtualList::new(adjustments.len(), theme.adjustment_row_height + theme.spacing.xs, theme.adjustment_row_height);
     let (scroll_id, scroll_tx, scroll_clip, scroll_y) =
-        ctx.begin_vertical_scroll(scroll_keys::ADJUSTMENTS, list_vp, content_h);
-    let (start, end) =
-        visible_row_range(adjustments.len(), scroll_y, list_vp.height, row_stride, VIRTUAL_OVERSCAN_ROWS);
-    for idx in start..end {
+        ctx.begin_vertical_scroll(scroll_keys::ADJUSTMENTS, list_vp, list.height());
+    for idx in list.rows(-scroll_y, list_vp.height) {
         let item = &adjustments[idx];
-        let r = Rect::new(list_vp.x, list_vp.y + idx as f32 * row_stride, list_vp.width, row_h);
-        ctx.quad(r, theme.control_radius, ctx.colors.control_fill, scroll_tx, scroll_clip);
-        let prev_r = Rect::new(
-            r.x + theme.gap_sm,
-            r.y + theme.gap_sm,
-            (r.width - theme.gap_lg).max(12.0),
-            theme.adjustment_preview_height,
+        let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+        ctx.quad(r, theme.radius.control, ctx.colors.control_fill.0, scroll_tx, scroll_clip);
+        let prev_r = place(
+            r,
+            Span::Fill { before: theme.spacing.sm, after: theme.spacing.lg - theme.spacing.sm, min: 12.0 },
+            Span::start(theme.spacing.sm, theme.adjustment_preview_height),
         );
         ctx.bordered_quad(
             prev_r,
-            theme.radius_input,
-            Color(ctx.colors.accent).with_alpha(0.18).to_array(),
-            ctx.colors.border,
-            theme.border_thin,
+            theme.radius.input,
+            ctx.colors.accent.with_alpha(0.18).to_array(),
+            ctx.colors.border.0,
+            theme.border.thin,
             scroll_tx,
             scroll_clip,
         );
-        let ir = Rect::new(r.x + theme.gap_lg, r.max_y() - 20.0, theme.icon_sm, theme.icon_sm);
-        ctx.icon(ir, item.category_icon, ctx.colors.text, scroll_tx, scroll_clip);
-        let tr = Rect::new(r.x + 26.0, r.max_y() - 21.0, (r.width - 34.0).max(16.0), theme.line_height_lg);
-        ctx.label(item.label.as_ref(), tr, theme.font_body, ctx.colors.text, scroll_tx, scroll_clip);
+        let ir = place(r, Span::start(theme.spacing.lg, theme.icon.sm), Span::End { inset: 20.0 - theme.icon.sm, size: theme.icon.sm });
+        ctx.icon(ir, item.category_icon, ctx.colors.text.0, scroll_tx, scroll_clip);
+        let tr = place(r, Span::Fill { before: 26.0, after: 8.0, min: 16.0 }, Span::End { inset: 21.0 - theme.typography.label.line_height, size: theme.typography.label.line_height });
+        ctx.label(item.label.as_ref(), tr, theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
         ctx.record(ElementKind::ListRow, r, None);
         ctx.record(ElementKind::CustomDrawing, prev_r, None);
         ctx.record(ElementKind::Icon, ir, Some(item.category_icon));

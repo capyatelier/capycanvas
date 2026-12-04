@@ -1,15 +1,16 @@
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{Panel, PanelScrollMeasurement, ToolOption, ToolSetting, UiAction};
-use ctk_scene::{Radii, Rect, TextAlign};
-use ctk::{ScrollView, SliderGroup, SliderId};
+use ctk_scene::{Radii, Rect, Size, TextAlign};
+use ctk::{Flex, Grid, Main, ScrollView, SliderGroup, Span, place};
 
+use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{
     NumericSliderProps, PaintTarget, PanelContentContext, paint_gradient_bar_def,
     paint_numeric_slider, scroll_keys,
 };
 use crate::panels::{AppMsg, AppSliderGroup, PanelDeps, PanelMeasureContext, PanelView};
-use crate::theme::UiTheme;
+use crate::theme::CapyTokens;
 
 pub struct ToolSettingsPanel {
     sliders: AppSliderGroup,
@@ -52,7 +53,7 @@ impl PanelView for ToolSettingsPanel {
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let count = ctx.snapshot.brush.tool_settings.len() + ctx.snapshot.brush.tool_extra.len();
-        let h = ctx.theme.panel_content_inset * 2.0 + count as f32 * ctx.theme.tool_settings_measure_row_height;
+        let h = ctx.theme.spacing.panel_inset * 2.0 + count as f32 * ctx.theme.tool_settings_measure_row_height;
         (
             h,
             Some(PanelScrollMeasurement {
@@ -82,7 +83,7 @@ enum ToolSettingsRow<'a> {
 }
 
 impl ToolSettingsRow<'_> {
-    fn height(&self, theme: &UiTheme) -> f32 {
+    fn height(&self, theme: &CapyTokens) -> f32 {
         match self {
             Self::Heading(_) => theme.tool_settings_heading_height,
             Self::Setting(_) => theme.tool_settings_slider_height,
@@ -117,12 +118,11 @@ pub fn paint_tool_settings_panel(ctx: &mut PanelContentContext<'_>, body: Rect) 
     }
     let theme = *ctx.theme;
     let pad = theme.pad_tool_settings;
-    let inner_w = (body.width - pad * 2.0).max(16.0);
-    let viewport = Rect::new(body.x + pad, body.y + pad, inner_w, (body.height - pad * 2.0).max(8.0));
+    let viewport = place(body, Span::inset(pad, 16.0), Span::inset(pad, 8.0));
 
     let settings = &ctx.snapshot.brush.tool_settings;
     let extra = &ctx.snapshot.brush.tool_extra;
-    let row_gap = theme.gap_sm;
+    let row_gap = theme.spacing.sm;
 
     let mut rows: Vec<ToolSettingsRow<'_>> = Vec::with_capacity(settings.len() + extra.len() + 8);
     for opt in extra.iter().filter(|o| o.anchor().is_none()) {
@@ -162,76 +162,67 @@ pub fn paint_tool_settings_panel(ctx: &mut PanelContentContext<'_>, body: Rect) 
         rows.push(ToolSettingsRow::Setting(setting));
     }
 
-    let mut y_offsets: Vec<(f32, f32)> = Vec::with_capacity(rows.len());
-    let mut cursor_y = 0.0_f32;
-    for row in &rows {
-        let h = row.height(&theme);
-        y_offsets.push((cursor_y, h));
-        cursor_y += h + row_gap;
-    }
-    let content_h = cursor_y.max(viewport.height);
+    let column = rows.iter().fold(Flex::column().gap(row_gap), |f, row| f.slot(Main::Fixed(row.height(&theme)), Span::FILL));
+    let content_h = if rows.is_empty() { 0.0 } else { column.arrange(Size::new(viewport.width, f32::INFINITY)).2 + row_gap };
     let (scroll_id, scroll_tx, scroll_clip, scroll_y) =
         ctx.begin_vertical_scroll(scroll_keys::TOOL_SETTINGS, viewport, content_h);
-    let (vis_min, vis_max) = (scroll_y - 80.0, scroll_y + viewport.height + 80.0);
+    let target = PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y);
+    let column = column.window(scroll_y - 80.0, scroll_y + viewport.height + 80.0);
 
-    for (row, (rel_y, h)) in rows.iter().zip(y_offsets.iter()) {
-        if rel_y + h < vis_min || *rel_y > vis_max {
-            continue;
-        }
-        let r = Rect::new(viewport.x, viewport.y + *rel_y, viewport.width, *h);
-        match row {
+    for (idx, r) in column.place(viewport) {
+        match &rows[idx] {
             ToolSettingsRow::Heading(title) => {
-                let text_r = Rect::new(r.x, r.y + 3.0, r.width, theme.line_height_sm);
+                let text_r = place(r, Span::FILL, Span::start(3.0, theme.typography.sm.line_height));
                 ctx.record(ElementKind::TextRun, text_r, Some(title));
-                ctx.text(*title, text_r, theme.font_caption, ctx.colors.secondary_text, theme.weight_semibold, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
+                ctx.text(*title, text_r, theme.typography.caption.size, ctx.colors.secondary_text.0, theme.typography.title.weight, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
             }
             ToolSettingsRow::Setting(setting) => {
-                paint_numeric_slider(ctx, NumericSliderProps { id: SliderId::ToolSetting(setting.id), label: setting.label.as_ref(), numeric: &setting.numeric, base_value: setting.value, rect: r, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y) });
+                paint_numeric_slider(ctx, NumericSliderProps { id: SliderId::ToolSetting(setting.id), label: setting.label.as_ref(), numeric: &setting.numeric, base_value: setting.value, rect: r, target });
             }
             ToolSettingsRow::Choice { label, labeled, segmented, items } => {
                 let count = items.len().max(1);
                 if *labeled && *segmented {
                     let btn_sz = theme.tool_settings_seg_btn_size;
-                    let btn_gap = theme.gap_xs;
+                    let btn_gap = theme.spacing.xs;
                     let seg_total_w = (count as f32 * btn_sz + count.saturating_sub(1) as f32 * btn_gap).min(r.width * 0.65);
-                    let eff_btn_w = ((seg_total_w - count.saturating_sub(1) as f32 * btn_gap) / count as f32).max(18.0);
-                    let label_r = Rect::new(r.x, r.y + (r.height - theme.line_height_md) * 0.5, (r.width - seg_total_w - theme.gap_md).max(24.0), theme.line_height_md);
+                    let segments = Grid::new(count, btn_sz).gap(btn_gap, 0.0).min_cell(18.0);
+                    let label_r = Rect::new(r.x, r.y + (r.height - theme.typography.body.line_height) * 0.5, (r.width - seg_total_w - theme.spacing.md).max(24.0), theme.typography.body.line_height);
                     ctx.record(ElementKind::TextRun, label_r, Some(label));
-                    ctx.label(*label, label_r, theme.font_body, ctx.colors.text, scroll_tx, scroll_clip);
-                    let seg_x0 = r.max_x() - seg_total_w;
+                    ctx.label(*label, label_r, theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
+                    let seg_origin = [r.max_x() - seg_total_w, r.y + (r.height - btn_sz) * 0.5];
                     for (ci, item) in items.iter().enumerate() {
-                        let sr = Rect::new(seg_x0 + ci as f32 * (eff_btn_w + btn_gap), r.y + (r.height - btn_sz) * 0.5, eff_btn_w, btn_sz);
-                        let fill = if item.selected { ctx.colors.accent } else { ctx.colors.control_fill };
-                        let fg = if item.selected { ctx.colors.accent_fg } else { ctx.colors.text };
+                        let sr = segments.cell(seg_total_w, ci).translate(seg_origin[0], seg_origin[1]);
+                        let fill = if item.selected { ctx.colors.accent.0 } else { ctx.colors.control_fill.0 };
+                        let fg = if item.selected { ctx.colors.accent_fg.0 } else { ctx.colors.text.0 };
                         ctx.record(ElementKind::Toggle, sr, Some(item.label.as_ref()));
-                        ctx.quad(sr, theme.radius_md, fill, scroll_tx, scroll_clip);
+                        ctx.quad(sr, theme.radius.md, fill, scroll_tx, scroll_clip);
                         if !item.icon.is_empty() {
-                            let isz = theme.icon_sm.min(sr.width - theme.gap_sm).max(theme.icon_xs);
-                            let ir = Rect::new(sr.x + (sr.width - isz) * 0.5, sr.y + (sr.height - isz) * 0.5, isz, isz);
+                            let isz = theme.icon.sm.min(sr.width - theme.spacing.sm).max(theme.icon.xs);
+                            let ir = place(sr, Span::Center { size: isz }, Span::Center { size: isz });
                             ctx.record(ElementKind::Icon, ir, Some(item.icon));
                             ctx.icon(ir, item.icon, fg, scroll_tx, scroll_clip);
                         } else {
-                            let tr = Rect::new(sr.x + theme.gap_xs, sr.y + theme.pad_compact, (sr.width - theme.gap_sm).max(6.0), theme.line_height_sm);
+                            let tr = place(sr, Span::Fill { before: theme.spacing.xs, after: theme.spacing.sm - theme.spacing.xs, min: 6.0 }, Span::start(theme.spacing.pad_compact, theme.typography.sm.line_height));
                             ctx.record(ElementKind::TextRun, tr, Some(item.label.as_ref()));
-                            ctx.text(item.label.as_ref(), tr, theme.font_xs, fg, theme.weight_regular, TextAlign::Center, Some(1), scroll_tx, scroll_clip);
+                            ctx.text(item.label.as_ref(), tr, theme.typography.xs.size, fg, theme.typography.body.weight, TextAlign::Center, Some(1), scroll_tx, scroll_clip);
                         }
                         if item.enabled {
                             ctx.push_scrolled_action_hit(sr, viewport, scroll_id, scroll_y, item.action.clone());
                         }
                     }
                 } else {
-                    let label_r = Rect::new(r.x, r.y, r.width, theme.line_height_sm);
+                    let label_r = place(r, Span::FILL, Span::start(0.0, theme.typography.sm.line_height));
                     ctx.record(ElementKind::TextRun, label_r, Some(label));
-                    ctx.label(*label, label_r, theme.font_caption, ctx.colors.secondary_text, scroll_tx, scroll_clip);
-                    let seg_w = (r.width - count.saturating_sub(1) as f32 * theme.gap_sm) / count as f32;
+                    ctx.label(*label, label_r, theme.typography.caption.size, ctx.colors.secondary_text.0, scroll_tx, scroll_clip);
+                    let segments = Grid::new(count, 22.0).gap(theme.spacing.sm, 0.0);
                     for (ci, item) in items.iter().enumerate() {
-                        let sr = Rect::new(r.x + ci as f32 * (seg_w + theme.gap_sm), r.y + theme.line_height_lg, seg_w, 22.0);
-                        let fill = if item.selected { ctx.colors.accent } else { ctx.colors.control_fill };
-                        let fg = if item.selected { ctx.colors.accent_fg } else { ctx.colors.text };
+                        let sr = segments.cell(r.width, ci).translate(r.x, r.y + theme.typography.label.line_height);
+                        let fill = if item.selected { ctx.colors.accent.0 } else { ctx.colors.control_fill.0 };
+                        let fg = if item.selected { ctx.colors.accent_fg.0 } else { ctx.colors.text.0 };
                         ctx.record(ElementKind::Toggle, sr, Some(item.label.as_ref()));
-                        ctx.quad(sr, theme.radius_md, fill, scroll_tx, scroll_clip);
-                        let tr = Rect::new(sr.x + theme.gap_sm, sr.y + theme.gap_sm, (sr.width - theme.gap_lg).max(6.0), theme.line_height_sm);
-                        ctx.text(item.label.as_ref(), tr, theme.font_sm, fg, theme.weight_regular, TextAlign::Center, Some(1), scroll_tx, scroll_clip);
+                        ctx.quad(sr, theme.radius.md, fill, scroll_tx, scroll_clip);
+                        let tr = place(sr, Span::Fill { before: theme.spacing.sm, after: theme.spacing.lg - theme.spacing.sm, min: 6.0 }, Span::start(theme.spacing.sm, theme.typography.sm.line_height));
+                        ctx.text(item.label.as_ref(), tr, theme.typography.sm.size, fg, theme.typography.body.weight, TextAlign::Center, Some(1), scroll_tx, scroll_clip);
                         if item.enabled {
                             ctx.push_scrolled_action_hit(sr, viewport, scroll_id, scroll_y, item.action.clone());
                         }
@@ -241,34 +232,36 @@ pub fn paint_tool_settings_panel(ctx: &mut PanelContentContext<'_>, body: Rect) 
             ToolSettingsRow::CheckItem(item) => {
                 ctx.record(ElementKind::Toggle, r, Some(item.label.as_ref()));
                 ctx.record(ElementKind::TextRun, r, Some(item.label.as_ref()));
-                ctx.selectable_quad(r, theme.radius_md, item.selected, theme.border_standard, scroll_tx, scroll_clip);
-                let tr = Rect::new(r.x + theme.gap_lg, r.y + theme.pad_compact, (r.width - 16.0).max(8.0), theme.line_height_lg);
-                ctx.label(item.label.as_ref(), tr, theme.font_body, ctx.colors.text, scroll_tx, scroll_clip);
+                ctx.selectable_quad(r, theme.radius.md, item.selected, theme.border.standard, scroll_tx, scroll_clip);
+                ctx.label(item.label.as_ref(), check_label(r, &theme), theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
                 if item.enabled {
                     ctx.push_scrolled_action_hit(r, viewport, scroll_id, scroll_y, item.action.clone());
                 }
             }
             ToolSettingsRow::Gradient(control) => {
-                let bar_r = Rect::new(r.x, r.y + theme.line_height_lg, r.width, theme.line_height_title);
-                let lr = Rect::new(r.x, r.y, r.width, theme.line_height_sm);
+                let bar_r = place(r, Span::FILL, Span::start(theme.typography.label.line_height, theme.typography.header.line_height));
+                let lr = place(r, Span::FILL, Span::start(0.0, theme.typography.sm.line_height));
                 ctx.record(ElementKind::CustomDrawing, bar_r, None);
                 ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                ctx.label(control.label.as_str(), lr, theme.font_caption, ctx.colors.secondary_text, scroll_tx, scroll_clip);
+                ctx.label(control.label.as_str(), lr, theme.typography.caption.size, ctx.colors.secondary_text.0, scroll_tx, scroll_clip);
                 let default_grad = GradientDefinition::default();
                 let grad = match &control.value { EffectValue::Gradient(g) => g, _ => &default_grad };
-                paint_gradient_bar_def(ctx, bar_r, Radii::uniform(theme.control_radius), grad, None, scroll_tx, scroll_clip);
+                paint_gradient_bar_def(ctx, bar_r, Radii::uniform(theme.radius.control), grad, None, scroll_tx, scroll_clip);
             }
             ToolSettingsRow::Action(state) => {
                 ctx.record(ElementKind::Button, r, Some(state.label.as_ref()));
                 ctx.record(ElementKind::TextRun, r, Some(state.label.as_ref()));
-                ctx.selectable_quad(r, theme.radius_md, state.selected, theme.border_standard, scroll_tx, scroll_clip);
-                let tr = Rect::new(r.x + theme.gap_lg, r.y + theme.pad_compact, (r.width - 16.0).max(8.0), theme.line_height_lg);
-                let col = if state.enabled { ctx.colors.text } else { ctx.colors.secondary_text };
-                ctx.label(state.label.as_ref(), tr, theme.font_body, col, scroll_tx, scroll_clip);
+                ctx.selectable_quad(r, theme.radius.md, state.selected, theme.border.standard, scroll_tx, scroll_clip);
+                let col = if state.enabled { ctx.colors.text.0 } else { ctx.colors.secondary_text.0 };
+                ctx.label(state.label.as_ref(), check_label(r, &theme), theme.typography.body.size, col, scroll_tx, scroll_clip);
                 if state.enabled {
                     ctx.push_scrolled_action_hit(r, viewport, scroll_id, scroll_y, UiAction::Invoke { command: state.id });
                 }
             }
         }
     }
+}
+
+fn check_label(r: Rect, theme: &CapyTokens) -> Rect {
+    place(r, Span::Fill { before: theme.spacing.lg, after: 16.0 - theme.spacing.lg, min: 8.0 }, Span::start(theme.spacing.pad_compact, theme.typography.label.line_height))
 }

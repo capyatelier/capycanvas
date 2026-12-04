@@ -1,3 +1,5 @@
+use accesskit::{Action, Node, Role};
+use ctk::a11y::ak_rect;
 use layer_core::color::RgbSpace;
 use layer_ui::{
     ColorAction, ColorPanelLayout, ColorShape, ColorSlot, ColorWheelGeometry, ColorWheelPart,
@@ -6,10 +8,12 @@ use layer_ui::{
 };
 use ctk_scene::{Rect, TextAlign};
 use ctk::{
+    Span, place,
     DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, EventResponse, PointerEvent,
     PointerPhase,
 };
 
+use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
 use crate::inventory::ElementKind;
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::hit::HitTarget;
@@ -177,7 +181,7 @@ fn paint_hdr_swatch(
     headroom: f32,
     rendition: layer_core::color::hdr::SdrRendition,
 ) {
-    ctx.list.push(color_control_cmd(
+    ctx.out.list.push(color_control_cmd(
         rect,
         ColorControlKind::HdrSwatch,
         [
@@ -211,7 +215,7 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         return;
     }
     let theme = *ctx.theme;
-    let pad = theme.panel_content_inset;
+    let pad = theme.spacing.panel_inset;
     let inner_w = (body.width - pad * 2.0).max(48.0);
     let inner_h = (body.height - pad * 2.0).max(48.0);
     let hdr = ctx.snapshot.is_float_document;
@@ -228,9 +232,9 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let origin_x = body.x + (body.width - size) * 0.5;
     let origin_y = body.y + pad + ((inner_h - stage_h).max(0.0) * 0.5).min(pad);
     let stage_r = Rect::new(origin_x, origin_y, size, stage_h);
-    let place = |b: [f32; 4]| Rect::new(origin_x + b[0], origin_y + b[1], b[2], b[3]);
+    let at = |b: [f32; 4]| Rect::new(origin_x + b[0], origin_y + b[1], b[2], b[3]);
 
-    let wheel_r = place(layout.wheel);
+    let wheel_r = at(layout.wheel);
     let colors_state = &ctx.snapshot.brush.colors;
     let hue = colors_state.wheel_components()[0];
     let shape_id = match colors_state.shape {
@@ -250,24 +254,43 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors_state.hdr_depth()));
 
     if ctx.interactive {
-        let stage_world = stage_r.translate(ctx.translation[0], ctx.translation[1]);
-        ctx.hits.push(
-            stage_world,
+        ctx.out.hits.push(
+            stage_r,
             true,
             None,
             HitTarget::ColorWheelStage {
-                stage_rect: stage_world,
+                stage_rect: stage_r,
                 stage_size: size,
-                wheel_rect: wheel_r.translate(ctx.translation[0], ctx.translation[1]),
+                wheel_rect: wheel_r,
                 wheel_size: wheel_r.width,
                 shape: colors_state.shape,
                 hdr_range,
                 hdr_sensitive: colors_state.slot != ColorSlot::Transparent,
             },
         );
+        ctx.declare(None, COLOR_WHEEL_NODE_ID, || {
+            let mut wheel = Node::new(Role::ColorWell);
+            wheel.set_label("Color Wheel");
+            wheel.set_bounds(ak_rect(wheel_r));
+            wheel.add_action(Action::Focus);
+            wheel
+        });
+        if hdr_range.is_some() {
+            ctx.declare(None, HDR_ARC_NODE_ID, || {
+                let mut arc = Node::new(Role::Slider);
+                arc.set_label("HDR Intensity");
+                arc.set_bounds(ak_rect(stage_r));
+                arc.set_numeric_value(f64::from(ev));
+                arc.set_min_numeric_value(-4.0);
+                arc.set_max_numeric_value(4.0);
+                arc.set_numeric_value_step(0.1);
+                arc.add_action(Action::SetValue);
+                arc
+            });
+        }
     }
 
-    ctx.list.push(color_control_cmd(
+    ctx.out.list.push(color_control_cmd(
         wheel_r,
         ColorControlKind::Wheel,
         [hue, shape_id, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1.0, 0.0],
@@ -299,7 +322,7 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     {
         let base_lin = linear_srgb_from_rgb_color(colors_state.picker_base());
         let shift = if headroom > 0.0 && headroom <= 1.0 { rendition.exposure } else { 0.0 };
-        ctx.list.push(color_control_cmd(
+        ctx.out.list.push(color_control_cmd(
             stage_r,
             ColorControlKind::HdrArc,
             [
@@ -313,22 +336,22 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         let tick = arc.zero_tick(range);
         let tick_cx = origin_x + (tick[0][0] + tick[1][0]) * 0.5;
         let tick_cy = origin_y + (tick[0][1] + tick[1][1]) * 0.5;
-        ctx.quad(Rect::new(tick_cx - 1.0, tick_cy - 2.0, 2.0, 4.0), theme.radius_tiny, ctx.colors.text, ctx.tx, ctx.clip);
+        ctx.quad(Rect::new(tick_cx - 1.0, tick_cy - 2.0, 2.0, 4.0), theme.radius.tiny, ctx.colors.text.0, ctx.tx, ctx.clip);
         let frac = ((ev - range[0]) / (range[1] - range[0]).max(0.0001)).clamp(0.0, 1.0);
         let marker_pt = arc.point(frac);
         let ev_gain = ev.exp2();
         let ev_lin = [base_lin[0] * ev_gain, base_lin[1] * ev_gain, base_lin[2] * ev_gain, 1.0];
         paint_color_marker(ctx, [origin_x + marker_pt[0], origin_y + marker_pt[1]], arc.marker_radius, ev_lin, headroom, rendition);
         let ev_text = format!("{ev:+.2} EV");
-        let cap_y = (origin_y + arc.center[1] + arc.radius + arc.width * 0.5 + 3.0).min(body.max_y() - theme.line_height_lg);
-        let ev_r = Rect::new(body.x + pad, cap_y, inner_w, theme.line_height_lg);
-        let fs = layout.intensity_caption.font_size.clamp(9.0, theme.font_label);
-        ctx.text(ev_text.as_str(), ev_r, fs, ctx.colors.text, theme.weight_regular, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
+        let cap_y = (origin_y + arc.center[1] + arc.radius + arc.width * 0.5 + 3.0).min(body.max_y() - theme.typography.label.line_height);
+        let ev_r = Rect::new(body.x + pad, cap_y, inner_w, theme.typography.label.line_height);
+        let fs = layout.intensity_caption.font_size.clamp(9.0, theme.typography.label.size);
+        ctx.text(ev_text.as_str(), ev_r, fs, ctx.colors.text.0, theme.typography.body.weight, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
         ctx.record(ElementKind::Slider, stage_r, None);
         ctx.record(ElementKind::TextRun, ev_r, Some(ev_text.as_str()));
     }
 
-    let (bg_r, fg_r, tr_r) = (place(layout.background), place(layout.foreground), place(layout.transparent));
+    let (bg_r, fg_r, tr_r) = (at(layout.background), at(layout.foreground), at(layout.transparent));
     let (fg_lin, bg_lin) = (linear_srgb_from_rgb_color(colors_state.foreground), linear_srgb_from_rgb_color(colors_state.background));
     let swatch_order = if colors_state.front_swatch() == ColorSlot::Background {
         [(ColorSlot::Foreground, fg_r, fg_lin), (ColorSlot::Background, bg_r, bg_lin), (ColorSlot::Transparent, tr_r, [0.0; 4])]
@@ -339,13 +362,13 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         let active = colors_state.slot == slot;
         let rad = rect.width.min(rect.height) * 0.5;
         paint_hdr_swatch(ctx, rect, lin_rgba, rad, if slot == ColorSlot::Transparent { 0.0 } else { headroom }, rendition);
-        let border = if active { ctx.colors.accent } else { ctx.colors.border };
-        let bw = if active { theme.border_thumb } else { theme.border_standard };
+        let border = if active { ctx.colors.accent.0 } else { ctx.colors.border.0 };
+        let bw = if active { theme.border.thumb } else { theme.border.standard };
         ctx.circle(rect, [0.0; 4], border, bw, ctx.tx, ctx.clip);
         ctx.record(ElementKind::Button, rect, None);
         if ctx.interactive {
-            ctx.hits.push_circle(
-                rect.translate(ctx.translation[0], ctx.translation[1]),
+            ctx.out.hits.push_circle(
+                rect,
                 true,
                 None,
                 HitTarget::CircleActionButton { action: UiAction::Color { action: ColorAction::Select { slot } } },
@@ -354,15 +377,15 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     }
 
     for (shape_rect, shape) in layout.shapes.into_iter().zip(colors_state.other_shapes()) {
-        paint_circle_icon_button(ctx, place(shape_rect), shape_icon(shape), UiAction::Color { action: ColorAction::Shape { shape } });
+        paint_circle_icon_button(ctx, at(shape_rect), shape_icon(shape), UiAction::Color { action: ColorAction::Shape { shape } });
     }
-    paint_circle_icon_button(ctx, place(layout.swap), "layer-color-swap-symbolic", UiAction::Color { action: ColorAction::Swap });
-    paint_circle_icon_button(ctx, place(layout.edit), "document-edit-symbolic", UiAction::Color { action: ColorAction::ToggleReadout });
+    paint_circle_icon_button(ctx, at(layout.swap), "layer-color-swap-symbolic", UiAction::Color { action: ColorAction::Swap });
+    paint_circle_icon_button(ctx, at(layout.edit), "document-edit-symbolic", UiAction::Color { action: ColorAction::ToggleReadout });
 
     let values = colors_state.readout_text();
     let readout_text = format!("{} {} {} {}", colors_state.readout.label(colors_state.shape), values[0], values[1], values[2]);
-    let text_r = Rect::new(body.x + pad, body.y + theme.gap_sm, inner_w.min(140.0), theme.line_height_md);
-    ctx.text(readout_text.as_str(), text_r, theme.font_xs, ctx.colors.secondary_text, theme.weight_regular, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
+    let text_r = Rect::new(body.x + pad, body.y + theme.spacing.sm, inner_w.min(140.0), theme.typography.body.line_height);
+    ctx.text(readout_text.as_str(), text_r, theme.typography.xs.size, ctx.colors.secondary_text.0, theme.typography.body.weight, TextAlign::Center, Some(1), ctx.tx, ctx.clip);
     ctx.record(ElementKind::Button, text_r, None);
     ctx.record(ElementKind::TextRun, text_r, Some(readout_text.as_str()));
     ctx.push_action_hit(text_r, UiAction::Color { action: ColorAction::ToggleReadout });
@@ -373,13 +396,13 @@ fn paint_circle_icon_button(ctx: &mut PanelContentContext<'_>, r: Rect, icon: &'
         return;
     }
     let theme = *ctx.theme;
-    ctx.circle(r, ctx.colors.control_fill, [0.0; 4], 0.0, ctx.tx, ctx.clip);
-    let isz = (r.width.min(r.height) - theme.gap_lg).clamp(theme.icon_xs, theme.icon_md);
-    let ir = Rect::new(r.x + (r.width - isz) * 0.5, r.y + (r.height - isz) * 0.5, isz, isz);
-    ctx.icon(ir, icon, ctx.colors.text, ctx.tx, ctx.clip);
+    ctx.circle(r, ctx.colors.control_fill.0, [0.0; 4], 0.0, ctx.tx, ctx.clip);
+    let isz = (r.width.min(r.height) - theme.spacing.lg).clamp(theme.icon.xs, theme.icon.md);
+    let ir = place(r, Span::Center { size: isz }, Span::Center { size: isz });
+    ctx.icon(ir, icon, ctx.colors.text.0, ctx.tx, ctx.clip);
     ctx.record(ElementKind::Button, r, None);
     ctx.record(ElementKind::Icon, ir, Some(icon));
     if ctx.interactive {
-        ctx.hits.push_circle(r.translate(ctx.translation[0], ctx.translation[1]), true, None, HitTarget::CircleActionButton { action });
+        ctx.out.hits.push_circle(r, true, None, HitTarget::CircleActionButton { action });
     }
 }

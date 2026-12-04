@@ -2289,6 +2289,7 @@ dependencies = [
  "layer-ui",
  "layer-ui-app",
  "layer-ui-owner",
+ "png 0.17.16",
  "pollster",
  "serde",
  "serde_json",
@@ -2301,6 +2302,7 @@ name = "layer-ui-owner"
 version = "1.1.0"
 dependencies = [
  "accesskit",
+ "arc-swap",
  "ctk",
  "ctk-render",
  "ctk-runtime",

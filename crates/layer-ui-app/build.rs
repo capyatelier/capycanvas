@@ -24,5 +24,5 @@ fn main() {
         ));
     }
     entries.push_str("]\n");
-    std::fs::write(out_dir.join("builtin_icons.rs"), entries).unwrap();
+    std::fs::write(out_dir.join("capy_icons.rs"), entries).unwrap();
 }

@@ -1,5 +1,5 @@
 use crate::capy_app::{
-    CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
+    CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, brush_stamp_key, brush_stamp_pool,
     key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key, layer_thumb_pool,
     to_backdrop_regions,
@@ -9,7 +9,7 @@ use ctk_runtime::model::{
     self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{LoopWaker, ShellHandle};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, ShellCmd};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
@@ -265,7 +265,7 @@ impl ModelMsg for OwnerMsg {
 
 struct OwnerWakeHost {
     waker: Arc<dyn LoopWaker>,
-    local_tx: mpsc::Sender<OwnerMsg>,
+    owner: OwnerSender,
     comp_tx: CompSender,
 }
 
@@ -287,8 +287,7 @@ impl WakeHost for OwnerWakeHost {
     }
 
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
-        let _ = self.local_tx.send(OwnerMsg::LocalWork(work));
-        self.waker.wake();
+        self.owner.send(OwnerMsg::LocalWork(work));
     }
 }
 
@@ -302,6 +301,7 @@ pub struct OwnerInit {
     pub initial_scale: f64,
     pub screen: Option<layer_ui::ScreenInfo>,
     pub non_canvas_focus: Arc<AtomicBool>,
+    pub chrome: Arc<CapyChrome>,
 }
 
 #[derive(Clone)]
@@ -313,30 +313,32 @@ impl OwnerSender {
     }
 }
 
+pub fn owner_channel(waker: Arc<dyn LoopWaker>) -> (OwnerSender, mpsc::Receiver<OwnerMsg>) {
+    let (tx, rx) = mpsc::channel();
+    (OwnerSender(ChannelSender::new(tx, waker)), rx)
+}
+
 pub fn spawn_owner_thread(
     init: OwnerInit,
+    owner: OwnerSender,
+    rx: mpsc::Receiver<OwnerMsg>,
     shared: Arc<SharedState>,
     ui_tx: mpsc::Sender<UiMsg>,
     comp_tx: CompSender,
-) -> Result<(OwnerSender, JoinHandle<()>), String> {
-    let waker = init.waker.clone();
-    let (tx, rx) = mpsc::channel();
-    let sender = OwnerSender(ChannelSender::new(tx.clone(), waker.clone()));
+) -> Result<JoinHandle<()>, String> {
     let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
-        waker,
-        local_tx: tx,
+        waker: init.waker.clone(),
+        owner: owner.clone(),
         comp_tx: comp_tx.clone(),
     });
-    let thread_sender = sender.clone();
-    let thread = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("capy-owner".into())
         .spawn(move || {
-            if let Err(err) = run_owner(init, shared, rx, thread_sender, wake, ui_tx, comp_tx) {
+            if let Err(err) = run_owner(init, shared, rx, owner, wake, ui_tx, comp_tx) {
                 eprintln!("capy-owner error: {err}");
             }
         })
-        .map_err(|e| e.to_string())?;
-    Ok((sender, thread))
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +361,7 @@ struct OwnerRuntime {
     comp_tx: CompSender,
     ui_tx: mpsc::Sender<UiMsg>,
     shared: Arc<SharedState>,
+    chrome: Arc<CapyChrome>,
     session: UiSession<RenderWorker>,
     workspaces: Option<WorkspaceController<StoreWorker>>,
     workspace_wake_pending: Arc<AtomicBool>,
@@ -647,7 +650,7 @@ impl OwnerRuntime {
 
     fn focus_canvas_if_needed(&self) {
         if self.non_canvas_focus.swap(false, Ordering::AcqRel) {
-            let _ = self.ui_tx.send(UiMsg::Custom(CapyUiEvent::FocusCanvas));
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::FocusCanvas, Delivery::BeforeRender));
         }
     }
 
@@ -670,7 +673,7 @@ impl OwnerRuntime {
         let arc = Arc::new(next.clone());
         self.snapshot = next;
         self.sync_window_title();
-        self.shared.snapshot.store(Arc::new(Some(arc.clone())));
+        self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
         let now_ns = self.now_ns();
         let active_stroke = self.session.engine().has_active_stroke();
         let same_slot_continuous = self.in_continuous_document_edit(now_ns)
@@ -745,8 +748,7 @@ impl OwnerRuntime {
         {
             if rev > self.last_chrome_presented {
                 self.last_chrome_presented = rev;
-                self.shared.chrome_presented.store(rev, Ordering::Release);
-                let _ = self.ui_tx.send(UiMsg::ChromePresented(rev));
+                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(rev), Delivery::Inline));
             }
         }
     }
@@ -1249,14 +1251,14 @@ impl OwnerRuntime {
             return;
         }
         self.close_state = WindowCloseState::AwaitingWorkspaceRecovery;
-        let _ = self.ui_tx.send(UiMsg::Custom(CapyUiEvent::WorkspaceCloseRecovery(true)));
+        let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::WorkspaceCloseRecovery(true), Delivery::BeforeRender));
     }
 
     fn respond_workspace_close_recovery(&mut self, discard: bool) {
         if self.close_state != WindowCloseState::AwaitingWorkspaceRecovery {
             return;
         }
-        let _ = self.ui_tx.send(UiMsg::Custom(CapyUiEvent::WorkspaceCloseRecovery(false)));
+        let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::WorkspaceCloseRecovery(false), Delivery::BeforeRender));
         let now = wall_now_ms();
         if discard {
             self.close_state = WindowCloseState::AwaitingWorkspaceClose;
@@ -1417,7 +1419,7 @@ impl OwnerRuntime {
         } else {
             [0.88, 0.88, 0.90, 1.0]
         };
-        let backdrops = to_backdrop_regions(&self.shared.still_backdrops.load());
+        let backdrops = to_backdrop_regions(&self.chrome.still_backdrops.load());
         let overviews_spec = &self.navigator_overviews;
         let overviews: Vec<layer_render_wgpu::OverviewPlacement> = if overviews_spec.is_empty() {
             Vec::new()
@@ -1469,8 +1471,8 @@ impl OwnerRuntime {
                     .collect()
             })
         };
-        let backdrop_full_cache = self.shared.backdrop_full_cache.load(Ordering::Acquire);
-        let chrome_hold = self.shared.chrome_hold.load(Ordering::Acquire);
+        let backdrop_full_cache = self.chrome.backdrop_full_cache.load(Ordering::Acquire);
+        let chrome_hold = self.chrome.chrome_hold.load(Ordering::Acquire);
         let backdrop_hold = self.session.hold_canvas_backdrop();
         let blur = self.session.state().palette.glass.blur;
         let backdrop_style = layer_render_wgpu::BackdropBlurStyle {
@@ -1749,7 +1751,7 @@ impl OwnerRuntime {
             self.awaiting_document_frame = None;
             self.sync_window_title();
             let arc = Arc::new(self.snapshot.clone());
-            self.shared.snapshot.store(Arc::new(Some(arc.clone())));
+            self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
             let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
         }
         Ok(())
@@ -2183,7 +2185,7 @@ impl OwnerRuntime {
         if workspaces.is_none() {
             let _ = session.finish_workspace_startup();
         }
-        let initial_corner_radius = shared.layout.load().outer_corner_radius();
+        let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
         let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
         session.renderer_mut().geometry = Some(Geometry {
             position: [0, 0],
@@ -2263,6 +2265,7 @@ impl OwnerRuntime {
             launch_probe_emitted: false,
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
+            chrome: init.chrome,
             navigator_overviews: Vec::new(),
             tabs: initial_tab,
             active_tab: 0,
@@ -2279,7 +2282,7 @@ impl OwnerRuntime {
         rt.snapshot = snap;
         rt.sync_window_title();
         let snap_arc = Arc::new(rt.snapshot.clone());
-        rt.shared.snapshot.store(Arc::new(Some(snap_arc.clone())));
+        rt.shared.model.snapshot.store(Arc::new(Some(snap_arc.clone())));
         let _ = rt.ui_tx.send(UiMsg::Snapshot(snap_arc));
         rt.prepare_startup()?;
         Ok(rt)
@@ -2420,7 +2423,7 @@ impl OwnerLoopState {
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
             OwnerMsg::CanvasGeometry { logical_size, scale } => {
-                let corner_radius = self.rt.shared.layout.load().outer_corner_radius();
+                let corner_radius = self.rt.shared.shell.layout.load().outer_corner_radius();
                 let size_or_scale_changed = !self.rt.configured_geometry
                     || self.rt.logical_size != logical_size
                     || (self.rt.scale - scale).abs() > 1e-4;
@@ -2673,7 +2676,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.session.renderer_mut().chrome_status().state(),
             layer_canvas_host::glass::ChromeState::Ready(_)
         ) {
-            let hold = self.rt.shared.chrome_hold.load(Ordering::Acquire);
+            let hold = self.rt.chrome.chrome_hold.load(Ordering::Acquire);
             let renderer = self.rt.session.renderer_mut();
             renderer.chrome = renderer.chrome.max(1);
             renderer.chrome_hold = hold;
@@ -2699,7 +2702,7 @@ impl ModelApp for OwnerLoopState {
         let navigating = self.rt.navigating(now_ns, period_ns);
         if navigating != self.rt.last_camera_moving {
             self.rt.last_camera_moving = navigating;
-            let _ = self.rt.ui_tx.send(UiMsg::ContentMoving(navigating));
+            let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ContentMoving(navigating), Delivery::Inline));
         }
         self.rt.loop_demand(navigating)
     }

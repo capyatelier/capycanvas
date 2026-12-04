@@ -2,10 +2,10 @@ use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{BackdropSource, CompositorPlatform, GpuBackendFactory, LoopWaker, PopupAck};
 use crate::state::{
-    CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot,
-    ScaledStillBackdrops, SharedState, SharedTelemetry, TextureKey, TexturePoolSpec, UiMsg,
+    CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot, SharedState,
+    SharedTelemetry, TextureKey, TexturePoolSpec, UiMsg,
 };
-use crate::ui::CtkApp;
+use crate::ui::{CtkApp, ResizeFallback};
 use ctk::CompositorMotionState;
 use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{PixelRect, SceneTransaction, TransformId};
@@ -521,8 +521,9 @@ pub(crate) fn spawn_compositor_thread<App: CtkApp>(
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
     waker: Arc<dyn LoopWaker>,
     shared: Arc<SharedState<App::Snapshot>>,
-    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Action, App::Query>>,
+    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     rx: mpsc::Receiver<CompMsg>,
+    resize_fallback: ResizeFallback<App::Snapshot>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("ctk-comp".into())
@@ -535,6 +536,7 @@ pub(crate) fn spawn_compositor_thread<App: CtkApp>(
                 shared,
                 ui_tx,
                 rx,
+                resize_fallback,
             ) {
                 eprintln!("ctk-comp error: {err}");
             }
@@ -576,14 +578,16 @@ fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_compositor<App: CtkApp>(
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
     waker: Arc<dyn LoopWaker>,
     shared: Arc<SharedState<App::Snapshot>>,
-    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Action, App::Query>>,
+    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     rx: mpsc::Receiver<CompMsg>,
+    mut resize_fallback: ResizeFallback<App::Snapshot>,
 ) -> Result<(), String> {
     let instance = gpu_factory.create_instance();
     let (gpu, mut main_target, format, alpha_mode, present_mode) =
@@ -631,12 +635,13 @@ fn run_compositor<App: CtkApp>(
 
     let mut current_extent: Option<BucketedExtent> = None;
     let mut latest_scene: Option<Arc<SceneTransaction>> = None;
+    let mut frame_scene: Option<SceneTransaction> = None;
     let mut current_scene_seq = 0u64;
     let mut fallback_scene_active = false;
     let mut motion = CompositorMotionState::new();
     let mut transform_order = LocalTransformOrder::default();
     let mut was_animating = false;
-    let mut animating_drawers = false;
+    let mut animating = false;
     let mut pending_configure: Option<(u32, [u32; 2], f64, bool, u64)> = None;
     let mut dirty = false;
     let mut scene_replaced = false;
@@ -669,7 +674,7 @@ fn run_compositor<App: CtkApp>(
                 scene_seq,
                 scene,
                 motion: next_motion,
-                animating_drawers: drawers,
+                animating: next_animating,
                 input_ns,
                 ui_build_ns,
             } => {
@@ -680,7 +685,7 @@ fn run_compositor<App: CtkApp>(
                 transform_order.clear_all();
                 motion.last_bounds.clear();
                 motion.sync_from(&next_motion);
-                animating_drawers = drawers;
+                animating = next_animating;
                 dirty = true;
                 scene_replaced = true;
                 dirty_input_ns = dirty_input_ns.max(input_ns);
@@ -744,8 +749,8 @@ fn run_compositor<App: CtkApp>(
                 if motion.is_active() {
                     dirty = true;
                 }
-                if animating_drawers {
-                    let _ = ui_tx.send(UiMsg::DrawerFrameTick);
+                if animating {
+                    let _ = ui_tx.send(UiMsg::AnimationTick);
                 }
             }
             CompMsg::ParentCommitOnly => {
@@ -846,10 +851,10 @@ fn run_compositor<App: CtkApp>(
         } else if pending_configure.is_some() {
             true
         } else if dirty || motion.is_active() {
-            if let Some(period_ns) = shared.ui_clock.refresh() {
-                let lead_ns = shared.ui_latch.lock().unwrap().effective_lead(period_ns);
+            if let Some(period_ns) = shared.compositor.ui_clock.refresh() {
+                let lead_ns = shared.compositor.ui_latch.lock().unwrap().effective_lead(period_ns);
                 if let Some((slot_present, latch_at)) = next_latch_slot(
-                    shared.ui_clock.as_ref(),
+                    shared.compositor.ui_clock.as_ref(),
                     now_ns,
                     last_submitted_present_ns,
                     lead_ns,
@@ -894,7 +899,7 @@ fn run_compositor<App: CtkApp>(
                 });
                 (sz, sc, Some(serial), size_changed, resizing)
             } else if let Some(ext) = current_extent {
-                let layout = shared.layout.load();
+                let layout = shared.shell.layout.load();
                 (ext.logical, layout.scale, None, false, false)
             } else {
                 continue;
@@ -933,10 +938,10 @@ fn run_compositor<App: CtkApp>(
                 && (s.display_list.scale - scale as f32).abs() < 0.01
         });
         if !scene_matches {
-            let snap_guard = shared.snapshot.load_full();
+            let snap_guard = shared.model.snapshot.load_full();
             let fallback_start = std::time::Instant::now();
-            let chrome = shared.layout.load().window_chrome();
-            let (mut scene, backdrops) = App::build_resize_fallback_scene(
+            let chrome = shared.shell.layout.load().window_chrome();
+            let mut scene = resize_fallback(
                 extent.logical,
                 scale,
                 chrome,
@@ -947,11 +952,7 @@ fn run_compositor<App: CtkApp>(
                 fallback_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
             );
             scene.full_redraw = true;
-            shared.hit_regions.store(Arc::new(scene.hit_regions.clone()));
-            shared.still_backdrops.store(Arc::new(ScaledStillBackdrops {
-                scale: scale.max(0.5) as f32,
-                rects: backdrops,
-            }));
+            shared.ui.hit_regions.store(Arc::new(scene.hit_regions.clone()));
             latest_scene = Some(Arc::new(scene));
             fallback_scene_active = true;
             motion.clear_all_local_offsets();
@@ -960,33 +961,47 @@ fn run_compositor<App: CtkApp>(
             scene_replaced = true;
         }
 
-        let mut active_scene = match &latest_scene {
-            Some(scene) => (**scene).clone(),
-            None => continue,
+        let Some(base_scene) = latest_scene.as_deref() else {
+            continue;
         };
 
         let motion_active_before = motion.is_active() || !motion.local_offsets.is_empty();
-        if motion_active_before {
-            let step = motion.apply_and_step(frame_start_ns, &mut active_scene);
-            if !force_full && !needs_reconfig && !scene_replaced && !step.dirty_rects.is_empty() {
-                active_scene.dirty_rects = step.dirty_rects;
-                active_scene.full_redraw = false;
-            }
-            for (key, offset_y) in step.scroll_updates {
-                let _ = ui_tx.send(UiMsg::ScrollSync { key, offset_y });
-            }
-            if was_animating && !step.any_active {
+        let active_scene: &SceneTransaction = if motion_active_before || force_full || needs_reconfig {
+            let working = match frame_scene.as_mut() {
+                Some(existing) => {
+                    existing.copy_from(base_scene);
+                    existing
+                }
+                None => frame_scene.insert(base_scene.clone()),
+            };
+            if motion_active_before {
+                let step = motion.apply_and_step(frame_start_ns, working);
+                if !force_full && !needs_reconfig && !scene_replaced && !step.dirty_rects.is_empty() {
+                    working.dirty_rects = step.dirty_rects;
+                    working.full_redraw = false;
+                }
+                for (key, offset_y) in step.scroll_updates {
+                    let _ = ui_tx.send(UiMsg::ScrollSync { key, offset_y });
+                }
+                if was_animating && !step.any_active {
+                    let _ = ui_tx.send(UiMsg::CompositorSettled);
+                }
+                was_animating = step.any_active;
+            } else if was_animating {
+                was_animating = false;
                 let _ = ui_tx.send(UiMsg::CompositorSettled);
             }
-            was_animating = step.any_active;
-        } else if was_animating {
-            was_animating = false;
-            let _ = ui_tx.send(UiMsg::CompositorSettled);
-        }
-
-        if force_full || needs_reconfig {
-            active_scene.full_redraw = true;
-        }
+            if force_full || needs_reconfig {
+                working.full_redraw = true;
+            }
+            working
+        } else {
+            if was_animating {
+                was_animating = false;
+                let _ = ui_tx.send(UiMsg::CompositorSettled);
+            }
+            base_scene
+        };
 
         let Some(frame) = main_target.acquire(&device, make_config, || {
             driver.damage.clear();
@@ -1031,7 +1046,7 @@ fn run_compositor<App: CtkApp>(
             extent.swapchain,
             buffer_age,
             backdrop_binding,
-            Some(&active_scene),
+            Some(active_scene),
         );
 
         let present_damage: Vec<wgpu::SurfaceDamageRect> = if profile.full_redraw {
@@ -1075,6 +1090,7 @@ fn run_compositor<App: CtkApp>(
         let frame_end_ns = shared.now_ns();
         let cpu_after = thread_cpu_ms();
         shared
+            .compositor
             .ui_latch
             .lock()
             .unwrap()

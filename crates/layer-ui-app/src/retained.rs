@@ -1,22 +1,44 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use layer_ui::{Bounds, CommandState, TabHit, UiSnapshot};
-use ctk::{ResolvedColors, WindowChromeState};
-use ctk_scene::{Rect, ScrollOffset};
+use ctk::{DepGenerations, DepMask, PodDamageTracker, WidgetId, WindowChromeState};
 pub use ctk::rect_bits;
+use ctk_scene::{Rect, ScrollOffset};
+use layer_ui::{Bounds, CommandState, TabHit, UiSnapshot};
 
-use crate::inventory::{PanelInventory, WorkspaceInventory};
 use crate::hit::{ComponentKey, HitTarget};
+use crate::inventory::{PanelInventory, WorkspaceInventory};
 use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::PanelDeps;
 use crate::property_nodes::ScenePropertyNodes;
-use crate::theme::UiTheme;
+use crate::theme::CapyTokens;
+
+const DEP_HEADER: u8 = 32;
+const DEP_LAYOUT: u8 = 33;
+const DEP_CUSTOMIZATION: u8 = 34;
+const DEP_BUBBLES: u8 = 35;
+const DEP_THEME: u8 = 36;
+const DEP_GLASS: u8 = 37;
+const DEP_HOST: u8 = 38;
+const DEP_COMMAND_SEARCH: u8 = 39;
+const DEP_CANVAS_BAR: u8 = 40;
+const DEP_WORKSPACE_UPDATE: u8 = 41;
+const DEP_BUBBLE_PLACEMENTS: u8 = 42;
+const DEP_LOCALIZATION: u8 = 43;
+
+pub const CHROME_DEP_HOST: DepMask = DepMask::bit(DEP_HOST);
+pub const CHROME_DEP_COMMAND_SEARCH: DepMask = DepMask::bit(DEP_COMMAND_SEARCH);
+pub const CHROME_DEP_CANVAS_BAR: DepMask = DepMask::bit(DEP_CANVAS_BAR);
+pub const CHROME_DEP_LAYOUT: DepMask = DepMask::bit(DEP_LAYOUT);
+pub const CHROME_DEP_LOCALIZATION: DepMask = DepMask::bit(DEP_LOCALIZATION);
+
+const PANEL_DEPS_MASK: DepMask = DepMask::from_bits((1u64 << PanelDeps::COUNT) - 1);
 
 #[derive(Clone, Debug)]
 pub struct StateGenerations {
-    deps: [u64; PanelDeps::COUNT],
+    gens: DepGenerations,
     pub header_gen: u64,
     pub layout_gen: u64,
     pub customization_gen: u64,
@@ -34,7 +56,7 @@ impl Default for StateGenerations {
 impl StateGenerations {
     pub fn new() -> Self {
         Self {
-            deps: [1; PanelDeps::COUNT],
+            gens: DepGenerations::new(),
             header_gen: 1,
             layout_gen: 1,
             customization_gen: 1,
@@ -45,40 +67,45 @@ impl StateGenerations {
     }
 
     pub fn bump_deps(&mut self, mask: PanelDeps) {
-        let bits = mask.bits();
-        for (idx, slot) in self.deps.iter_mut().enumerate() {
-            if (bits & (1u32 << idx)) != 0 {
-                *slot = slot.wrapping_add(1);
-            }
-        }
+        self.gens.bump(DepMask::from_bits(u64::from(mask.bits())));
     }
 
     pub fn bump_all_deps(&mut self) {
-        for slot in &mut self.deps {
-            *slot = slot.wrapping_add(1);
-        }
+        self.gens.bump(PANEL_DEPS_MASK);
+    }
+
+    pub fn bump_glass(&mut self) {
+        self.gens.bump_bit(DEP_GLASS);
+        self.glass_gen = self.gens.generation(DEP_GLASS);
+    }
+
+    pub fn bump_theme_and_header(&mut self) {
+        self.gens.bump(DepMask::bit(DEP_THEME) | DepMask::bit(DEP_HEADER));
+        self.theme_gen = self.gens.generation(DEP_THEME);
+        self.header_gen = self.gens.generation(DEP_HEADER);
     }
 
     pub fn deps_fingerprint(&self, mask: PanelDeps) -> u64 {
-        let bits = mask.bits();
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for (idx, &generation) in self.deps.iter().enumerate() {
-            if (bits & (1u32 << idx)) != 0 {
-                hash ^= generation.wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                hash = hash.wrapping_mul(0x1000_0000_01b3);
-            }
-        }
-        hash
+        self.gens.stamp(DepMask::from_bits(u64::from(mask.bits())))
+    }
+
+    pub fn stamp(&self, mask: DepMask) -> u64 {
+        self.gens.stamp(mask)
+    }
+
+    fn sync_public_fields(&mut self) {
+        self.header_gen = self.gens.generation(DEP_HEADER);
+        self.layout_gen = self.gens.generation(DEP_LAYOUT);
+        self.customization_gen = self.gens.generation(DEP_CUSTOMIZATION);
+        self.bubbles_gen = self.gens.generation(DEP_BUBBLES);
+        self.theme_gen = self.gens.generation(DEP_THEME);
+        self.glass_gen = self.gens.generation(DEP_GLASS);
     }
 
     pub fn update_from_snapshot(&mut self, prev: Option<&UiSnapshot>, next: &UiSnapshot) -> bool {
         let Some(prev) = prev else {
-            self.bump_all_deps();
-            self.header_gen = self.header_gen.wrapping_add(1);
-            self.layout_gen = self.layout_gen.wrapping_add(1);
-            self.customization_gen = self.customization_gen.wrapping_add(1);
-            self.bubbles_gen = self.bubbles_gen.wrapping_add(1);
-            self.theme_gen = self.theme_gen.wrapping_add(1);
+            self.gens.bump_all();
+            self.sync_public_fields();
             return true;
         };
 
@@ -91,13 +118,15 @@ impl StateGenerations {
                 || prev.settings.palette != next.settings.palette
                 || prev.settings.platform != next.settings.platform
             {
-                self.theme_gen = self.theme_gen.wrapping_add(1);
-                self.header_gen = self.header_gen.wrapping_add(1);
+                self.gens.bump(DepMask::bit(DEP_THEME) | DepMask::bit(DEP_HEADER));
             }
             if !Arc::ptr_eq(&prev.settings.localization, &next.settings.localization) {
-                self.bump_all_deps();
-                self.header_gen = self.header_gen.wrapping_add(1);
-                self.layout_gen = self.layout_gen.wrapping_add(1);
+                self.gens.bump(
+                    PANEL_DEPS_MASK
+                        | DepMask::bit(DEP_HEADER)
+                        | DepMask::bit(DEP_LAYOUT)
+                        | DepMask::bit(DEP_LOCALIZATION),
+                );
             }
             if prev.settings.soft_proof != next.settings.soft_proof
                 || prev.settings.preview_sdr != next.settings.preview_sdr
@@ -114,41 +143,22 @@ impl StateGenerations {
             || !Arc::ptr_eq(&prev.layout_input, &next.layout_input)
         {
             any_changed = true;
-            self.layout_gen = self.layout_gen.wrapping_add(1);
-            self.header_gen = self.header_gen.wrapping_add(1);
+            self.gens.bump(DepMask::bit(DEP_LAYOUT) | DepMask::bit(DEP_HEADER));
         }
 
-        if !Arc::ptr_eq(&prev.customization, &next.customization) {
+        if self.gens.advance_arc_if(DEP_CUSTOMIZATION, &prev.customization, &next.customization) {
             any_changed = true;
-            self.customization_gen = self.customization_gen.wrapping_add(1);
             if prev.customization.header_editing != next.customization.header_editing {
-                self.header_gen = self.header_gen.wrapping_add(1);
+                self.gens.bump_bit(DEP_HEADER);
             }
         }
 
-        if !Arc::ptr_eq(&prev.workspace_update, &next.workspace_update) {
-            any_changed = true;
-        }
-
-        if !Arc::ptr_eq(&prev.host, &next.host) {
-            any_changed = true;
-        }
-
-        if !Arc::ptr_eq(&prev.command_search, &next.command_search) {
-            any_changed = true;
-        }
-
-        if !Arc::ptr_eq(&prev.canvas_bar, &next.canvas_bar) {
-            any_changed = true;
-        }
-
-        if !Arc::ptr_eq(&prev.bubbles, &next.bubbles) {
-            any_changed = true;
-            self.bubbles_gen = self.bubbles_gen.wrapping_add(1);
-        }
-        if !Arc::ptr_eq(&prev.bubble_placements, &next.bubble_placements) {
-            any_changed = true;
-        }
+        any_changed |= self.gens.advance_arc_if(DEP_WORKSPACE_UPDATE, &prev.workspace_update, &next.workspace_update);
+        any_changed |= self.gens.advance_arc_if(DEP_HOST, &prev.host, &next.host);
+        any_changed |= self.gens.advance_arc_if(DEP_COMMAND_SEARCH, &prev.command_search, &next.command_search);
+        any_changed |= self.gens.advance_arc_if(DEP_CANVAS_BAR, &prev.canvas_bar, &next.canvas_bar);
+        any_changed |= self.gens.advance_arc_if(DEP_BUBBLES, &prev.bubbles, &next.bubbles);
+        any_changed |= self.gens.advance_arc_if(DEP_BUBBLE_PLACEMENTS, &prev.bubble_placements, &next.bubble_placements);
 
         if !Arc::ptr_eq(&prev.document, &next.document) {
             any_changed = true;
@@ -162,7 +172,7 @@ impl StateGenerations {
             }
             if prev.document.tabs != next.document.tabs {
                 dirty_deps = dirty_deps.union(PanelDeps::DOCUMENT_TABS);
-                self.header_gen = self.header_gen.wrapping_add(1);
+                self.gens.bump_bit(DEP_HEADER);
             }
             let filter_rev_diff = prev.filter_catalog_revision != next.filter_catalog_revision
                 || prev.document.filter_catalog_revision != next.document.filter_catalog_revision
@@ -199,21 +209,14 @@ impl StateGenerations {
             if prev.brush.colors != next.brush.colors {
                 dirty_deps = dirty_deps.union(PanelDeps::BRUSH_COLORS);
             }
-            let prev_lib = &prev.brush.color_library;
-            let next_lib = &next.brush.color_library;
+            let (prev_lib, next_lib) = (&prev.brush.color_library, &next.brush.color_library);
             if prev_lib.active != next_lib.active
                 || prev_lib.selected != next_lib.selected
                 || prev_lib.history != next_lib.history
                 || prev_lib.palettes.len() != next_lib.palettes.len()
-                || prev_lib
-                    .palettes
-                    .iter()
-                    .zip(next_lib.palettes.iter())
-                    .any(|(a, b)| {
-                        a.id != b.id
-                            || a.name != b.name
-                            || a.swatches.len() != b.swatches.len()
-                    })
+                || prev_lib.palettes.iter().zip(next_lib.palettes.iter()).any(|(a, b)| {
+                    a.id != b.id || a.name != b.name || a.swatches.len() != b.swatches.len()
+                })
             {
                 dirty_deps = dirty_deps.union(PanelDeps::BRUSH_LIBRARY);
             }
@@ -238,17 +241,14 @@ impl StateGenerations {
                 dirty_deps = dirty_deps.union(PanelDeps::COMMANDS);
             }
         }
-
         if !Arc::ptr_eq(&prev.camera, &next.camera) {
             any_changed = true;
             dirty_deps = dirty_deps.union(PanelDeps::CAMERA);
         }
-
         if !Arc::ptr_eq(&prev.histograms, &next.histograms) {
             any_changed = true;
             dirty_deps = dirty_deps.union(PanelDeps::HISTOGRAMS);
         }
-
         if !Arc::ptr_eq(&prev.stats, &next.stats) {
             any_changed = true;
             dirty_deps = dirty_deps.union(PanelDeps::STATS);
@@ -275,67 +275,34 @@ impl StateGenerations {
         if dirty_deps != PanelDeps::NONE {
             self.bump_deps(dirty_deps);
         }
-
+        self.sync_public_fields();
         any_changed
     }
 }
 
 fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> bool {
     prev.len() != next.len()
-        || prev
-            .iter()
-            .zip(next.iter())
-            .any(|(a, b)| a.id != b.id || a.selected != b.selected)
+        || prev.iter().zip(next.iter()).any(|(a, b)| a.id != b.id || a.selected != b.selected)
 }
 
 pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey>;
 pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum GlassSurfaceId {
-    HeaderBar(u32),
-    Group(u32),
-    CollapsedColumn(u32),
-    Drawer(u32),
-    Bubble(u32),
-}
-
-pub type GlassOwnership = ctk::GlassOwnership<GlassSurfaceId>;
-
 pub fn bounds_bits(b: Bounds) -> [u32; 4] {
     [b.x.to_bits(), b.y.to_bits(), b.width.to_bits(), b.height.to_bits()]
 }
 
-pub(crate) fn colors_fingerprint(c: &ResolvedColors) -> u64 {
+pub(crate) fn colors_fingerprint(t: &CapyTokens) -> u64 {
+    let (c, x) = (&t.color, &t.capy_color);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     c.dark.hash(&mut h);
     for rgba in [
-        c.panel_glass,
-        c.strip_glass,
-        c.source_glass,
-        c.chip_glass,
-        c.switcher_glass,
-        c.selection_glass,
-        c.header_selection_glass,
-        c.document_tab_glass,
-        c.text,
-        c.secondary_text,
-        c.accent,
-        c.accent_fg,
-        c.dialog_scrim,
-        c.destructive,
-        c.destructive_fill,
-        c.error,
-        c.control_fill,
-        c.control_hover,
-        c.border,
-        c.divider_line,
-        c.shadow,
-        c.expanded_shadow,
-        c.drop_hint_body,
-        c.drop_hint_border,
+        c.surface, c.surface_strip, x.source_glass, c.surface_subtle, x.switcher_glass, c.selection,
+        x.document_tab_glass, c.text, c.secondary_text, c.accent, c.accent_fg, c.scrim, c.destructive,
+        c.destructive_fill, c.error, c.control_fill, c.control_hover, c.border, c.divider, c.shadow,
+        c.expanded_shadow, x.drop_hint_body, x.drop_hint_border,
     ] {
-        rgba.map(f32::to_bits).hash(&mut h);
+        rgba.0.map(f32::to_bits).hash(&mut h);
     }
     h.finish()
 }
@@ -368,9 +335,7 @@ pub fn rebase_panel_output(
         let mut rebased = *binding;
         rebased.track = binding.track.translate(translation[0], translation[1]);
         dst.slider_bindings.insert((*panel, id.clone()), rebased);
-        property_nodes
-            .panel_sliders
-            .insert((*panel, id.clone()), rebased);
+        property_nodes.panel_sliders.insert((*panel, id.clone()), rebased);
         property_nodes.sliders.insert(id.clone(), rebased);
     }
 
@@ -379,8 +344,7 @@ pub fn rebase_panel_output(
         property_nodes.layer_rows.insert(layer_id, tx);
     }
 
-    dst.requested_thumbnails
-        .extend_from_slice(&src.requested_thumbnails);
+    dst.requested_thumbnails.extend_from_slice(&src.requested_thumbnails);
 
     for ov in &src.navigator_overviews {
         let mut moved = *ov;
@@ -430,17 +394,6 @@ pub fn rebase_group_metadata(
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct SubtreeFrameRecord {
-    revision: u64,
-    translation: [f32; 2],
-    base_rect: Rect,
-    shadow_bounds: Rect,
-    content_damage: Vec<Rect>,
-    elevated: bool,
-    z_index: usize,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceDamageKey {
     pub viewport_bits: [u32; 2],
@@ -449,13 +402,23 @@ pub struct SurfaceDamageKey {
     pub chrome: ctk::WindowChromeState,
 }
 
+fn surface_damage_hash(key: SurfaceDamageKey, zen_opacity: f32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.viewport_bits.hash(&mut h);
+    key.scale_bits.hash(&mut h);
+    key.dark.hash(&mut h);
+    hash_chrome(key.chrome, &mut h);
+    zen_opacity.to_bits().hash(&mut h);
+    h.finish()
+}
+
+fn damage_widget_id(key: ComponentKey) -> WidgetId {
+    WidgetId::keyed(WidgetId::from_raw(NonZeroU64::new(1).unwrap()), key)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SubtreeDamageTracker {
-    prev_surface_key: Option<SurfaceDamageKey>,
-    prev_zen_opacity_bits: Option<u32>,
-    prev_records: HashMap<ComponentKey, SubtreeFrameRecord>,
-    curr_records: HashMap<ComponentKey, SubtreeFrameRecord>,
-    next_z_index: usize,
+    inner: PodDamageTracker,
 }
 
 impl SubtreeDamageTracker {
@@ -464,8 +427,7 @@ impl SubtreeDamageTracker {
     }
 
     pub fn begin_frame(&mut self) {
-        self.curr_records.clear();
-        self.next_z_index = 0;
+        self.inner.begin_frame();
     }
 
     pub fn record_subtree(
@@ -473,25 +435,18 @@ impl SubtreeDamageTracker {
         key: ComponentKey,
         subtree: &RetainedSubtree,
         translation: [f32; 2],
-        theme: &UiTheme,
+        theme: &CapyTokens,
     ) {
         if subtree.base_rect.is_empty() && subtree.content_damage_base.is_empty() {
             return;
         }
-        let z_index = self.next_z_index;
-        self.next_z_index += 1;
-        let world_bounds = subtree
-            .base_rect
-            .translate(translation[0], translation[1]);
+        let world_bounds = subtree.base_rect.translate(translation[0], translation[1]);
         let shadow_bounds = if subtree.content_damage_base.is_empty() {
-            theme.shadow_bounds(world_bounds, subtree.elevated)
+            theme.elevation.shadow_bounds(world_bounds, subtree.elevated)
         } else {
-            let mut u = Rect::ZERO;
-            for r in &subtree.content_damage_base {
-                let moved = r.translate(translation[0], translation[1]);
-                u = u.union(theme.shadow_bounds(moved, subtree.elevated));
-            }
-            u
+            subtree.content_damage_base.iter().fold(Rect::ZERO, |u, r| {
+                u.union(theme.elevation.shadow_bounds(r.translate(translation[0], translation[1]), subtree.elevated))
+            })
         };
         let content_damage = if subtree.content_damage_base.is_empty() {
             if world_bounds.is_empty() {
@@ -504,24 +459,10 @@ impl SubtreeDamageTracker {
                 .content_damage_base
                 .iter()
                 .filter(|r| !r.is_empty())
-                .map(|r| {
-                    r.translate(translation[0], translation[1])
-                        .expand(theme.dirty_expand_pad)
-                })
+                .map(|r| r.translate(translation[0], translation[1]).expand(theme.dirty_expand_pad))
                 .collect()
         };
-        self.curr_records.insert(
-            key,
-            SubtreeFrameRecord {
-                revision: subtree.revision,
-                translation,
-                base_rect: subtree.base_rect,
-                shadow_bounds,
-                content_damage,
-                elevated: subtree.elevated,
-                z_index,
-            },
-        );
+        self.inner.record(damage_widget_id(key), subtree.revision, world_bounds, shadow_bounds, content_damage);
     }
 
     pub fn finish_frame(
@@ -531,54 +472,7 @@ impl SubtreeDamageTracker {
         viewport: [f32; 2],
         force_full: bool,
     ) -> (bool, Vec<Rect>) {
-        let zen_bits = zen_opacity.to_bits();
-        let full_redraw = force_full
-            || self.prev_surface_key != Some(surface_key)
-            || self.prev_zen_opacity_bits != Some(zen_bits)
-            || self.prev_records.is_empty();
-
-        let mut dirty_rects = Vec::new();
-        if full_redraw {
-            dirty_rects.push(Rect::new(0.0, 0.0, viewport[0], viewport[1]));
-        } else {
-            for (key, prev) in &self.prev_records {
-                if !self.curr_records.contains_key(key) && !prev.shadow_bounds.is_empty() {
-                    dirty_rects.push(prev.shadow_bounds);
-                }
-            }
-            for (key, curr) in &self.curr_records {
-                match self.prev_records.get(key) {
-                    None => {
-                        if !curr.shadow_bounds.is_empty() {
-                            dirty_rects.push(curr.shadow_bounds);
-                        }
-                    }
-                    Some(prev) => {
-                        let moved_or_reshaped = prev.base_rect != curr.base_rect
-                            || (prev.translation[0] - curr.translation[0]).abs() > 0.01
-                            || (prev.translation[1] - curr.translation[1]).abs() > 0.01
-                            || prev.elevated != curr.elevated
-                            || prev.z_index != curr.z_index;
-                        if moved_or_reshaped {
-                            if !prev.shadow_bounds.is_empty() {
-                                dirty_rects.push(prev.shadow_bounds);
-                            }
-                            if !curr.shadow_bounds.is_empty() {
-                                dirty_rects.push(curr.shadow_bounds);
-                            }
-                        } else if prev.revision != curr.revision {
-                            dirty_rects.extend_from_slice(&curr.content_damage);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.prev_surface_key = Some(surface_key);
-        self.prev_zen_opacity_bits = Some(zen_bits);
-        std::mem::swap(&mut self.prev_records, &mut self.curr_records);
-        self.curr_records.clear();
-
-        (full_redraw, dirty_rects)
+        self.inner
+            .finish_frame(surface_damage_hash(surface_key, zen_opacity), viewport, force_full)
     }
 }

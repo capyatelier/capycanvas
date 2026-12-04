@@ -14,7 +14,7 @@ use crate::custom::{
     CustomDrawSpec, CustomRenderInfo, CustomRenderNode, PrewarmHandle, PrewarmQueue,
     custom_cache_format,
 };
-use crate::icons::IconAtlas;
+use crate::icons::{IconAtlas, IconSet};
 use crate::layer_cache::{LayerCache, LayerHandle, bucket_size};
 use crate::shaders::{
     GlassInstance, GlobalsUniform, GlyphInstance, ImageInstance, PipelineKind, QuadInstance,
@@ -785,6 +785,10 @@ impl UiRenderer {
 
     pub fn register_custom_node(&mut self, id: CustomNodeId, node: Box<dyn CustomRenderNode>) {
         self.custom_nodes.insert(id, node);
+    }
+
+    pub fn register_icons(&mut self, icons: Arc<dyn IconSet>) {
+        self.icon_atlas.register(icons);
     }
 
     pub fn prewarm_pipelines(&mut self, device: &wgpu::Device) -> PrewarmHandle {
@@ -3228,7 +3232,6 @@ pub struct CompositorDriver {
     pub renderer: UiRenderer,
     pub damage: DamageTracker,
     timestamps: TimestampRing,
-    last_tx: Option<SceneTransaction>,
 }
 
 impl CompositorDriver {
@@ -3238,7 +3241,6 @@ impl CompositorDriver {
             renderer,
             damage: DamageTracker::new(),
             timestamps,
-            last_tx: None,
         }
     }
 
@@ -3273,7 +3275,7 @@ impl CompositorDriver {
                 }
                 (Some(scene), scene.full_redraw, present)
             }
-            None => (self.last_tx.as_ref(), false, Vec::new()),
+            None => (None, false, Vec::new()),
         };
 
         let (redraw_rects, is_full) = if explicit_full {
@@ -3354,9 +3356,6 @@ impl CompositorDriver {
             present_damage
         };
         self.damage.push_frame(&recorded_present, target_extent);
-        if let Some(scene) = tx {
-            self.last_tx = Some(scene.clone());
-        }
 
         let damage_px: u64 = redraw_rects.iter().map(|r| r.area()).sum();
         FrameProfile {

@@ -4,7 +4,7 @@ use layer_ui::{
 };
 use layer_ui_app::a11y::{
     CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
-    ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
+    LAYERS_LIST_NODE_ID, ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
 };
 use layer_ui_app::{TargetQuery, WindowControlButton};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
@@ -202,7 +202,7 @@ fn scripted_scroll_and_fling_journey() {
             },
         })
         .expect("show Brushes panel");
-    if let Some(snap) = headless.app().shared.snapshot.load_full().as_ref() {
+    if let Some(snap) = headless.app().shared.model.snapshot.load_full().as_ref() {
         if let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes) {
             let _ = headless.app().dispatch(UiAction::SelectPanelTab {
                 group,
@@ -807,6 +807,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
     let before_visible = headless
         .app()
         .shared
+        .model
         .snapshot
         .load()
         .as_ref()
@@ -839,6 +840,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
             headless
                 .app()
                 .shared
+                .model
                 .snapshot
                 .load()
                 .as_ref()
@@ -866,6 +868,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
     let closed_snap = headless
         .app()
         .shared
+        .model
         .snapshot
         .load()
         .as_ref()
@@ -888,6 +891,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
     let reloaded_visible = reopened
         .app()
         .shared
+        .model
         .snapshot
         .load()
         .as_ref()
@@ -951,6 +955,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             headless
                 .app()
                 .shared
+                .model
                 .snapshot
                 .load()
                 .as_ref()
@@ -975,6 +980,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             headless
                 .app()
                 .shared
+                .model
                 .snapshot
                 .load()
                 .as_ref()
@@ -1047,6 +1053,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
                 && headless
                     .app()
                     .shared
+                    .model
                     .snapshot
                     .load()
                     .as_ref()
@@ -1128,6 +1135,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
         let snap = headless
             .app()
             .shared
+            .model
             .snapshot
             .load_full()
             .as_ref()
@@ -1185,10 +1193,10 @@ fn column_drawer_pull_and_workspace_switch_journey() {
     let settled = headless
         .wait_idle(Duration::from_secs(10))
         .expect("idle after opening Layers drawer");
-
     let snap_before_drag = headless
         .app()
         .shared
+        .model
         .snapshot
         .load_full()
         .as_ref()
@@ -1204,6 +1212,18 @@ fn column_drawer_pull_and_workspace_switch_journey() {
             headless.app().target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_some()
         }),
         "drawer:layers grip did not appear"
+    );
+    let drawer_a11y = || {
+        headless.accessibility().latest_tree().is_some_and(|tree| {
+            let nodes: std::collections::HashMap<_, _> = tree.nodes.into_iter().collect();
+            nodes.values().any(|n| {
+                n.author_id().is_some_and(|a| a.starts_with("column-drawer-")) && n.children().contains(&LAYERS_LIST_NODE_ID)
+            })
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(10), drawer_a11y),
+        "the opened Layers drawer and its layer list must reach the accessibility tree"
     );
     let grip = headless
         .app()
@@ -1228,6 +1248,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
     let snap_after_drag = headless
         .app()
         .shared
+        .model
         .snapshot
         .load_full()
         .as_ref()

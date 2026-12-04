@@ -190,6 +190,7 @@ pub fn is_color_control_cmd(cmd: &DrawCmd, kind: ColorControlKind) -> bool {
 pub fn register_capy_render_nodes(renderer: &mut UiRenderer) {
     renderer.register_custom_node(color_control_node_id(), Box::new(ColorControlNode::default()));
     renderer.register_custom_node(gradient_bar_node_id(), Box::new(GradientBarNode::default()));
+    renderer.register_icons(crate::icons::capy_icons());
 }
 
 fn push_f32s(buf: &mut Vec<u8>, values: &[f32]) {
@@ -1379,7 +1380,7 @@ mod gpu_tests {
                 EffectId::ROOT,
             ));
             let tx = SceneTransaction {
-                display_list: list,
+                display_list: Arc::new(list),
                 transforms: TransformTree::new(),
                 clips: Default::default(),
                 effects: EffectTree::new(),
@@ -1443,7 +1444,7 @@ mod gpu_tests {
             EffectId::ROOT,
         ));
         let hdr_tx = SceneTransaction {
-            display_list: hdr_list,
+            display_list: Arc::new(hdr_list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1484,7 +1485,7 @@ mod gpu_tests {
             EffectId::ROOT,
         ));
         let sw_tx = SceneTransaction {
-            display_list: sw_list,
+            display_list: Arc::new(sw_list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1525,7 +1526,7 @@ mod gpu_tests {
             EffectId::ROOT,
         ));
         let pq_tx = SceneTransaction {
-            display_list: pq_list,
+            display_list: Arc::new(pq_list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1587,7 +1588,7 @@ mod gpu_tests {
             EffectId::ROOT,
         ));
         let tx = SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1652,7 +1653,7 @@ mod gpu_tests {
                 EffectId::ROOT,
             ));
             SceneTransaction {
-                display_list: list,
+                display_list: Arc::new(list),
                 transforms: TransformTree::new(),
                 clips: Default::default(),
                 effects: EffectTree::new(),
@@ -1788,7 +1789,7 @@ mod gpu_tests {
             list.push(wheel);
             list.push(hdr_arc);
             SceneTransaction {
-                display_list: list,
+                display_list: Arc::new(list),
                 transforms: TransformTree::new(),
                 clips: Default::default(),
                 effects: EffectTree::new(),

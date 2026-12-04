@@ -1,5 +1,8 @@
 use crate::dispatch::{DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS};
-use ctk_scene::{DisplayList, DrawCmd, EffectId, Radii, Rect, ShapeKind, TransformId};
+use crate::interaction::Interaction;
+use crate::style::StateStyle;
+use crate::tree::{PaintCtx, Widget};
+use ctk_scene::{Color, Radii, Rect, ShapeKind};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
@@ -43,6 +46,24 @@ pub enum WindowControlButton {
     Minimize,
     Maximize,
     Close,
+}
+
+impl WindowControlButton {
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Minimize => 0,
+            Self::Maximize => 1,
+            Self::Close => 2,
+        }
+    }
+
+    pub const fn command(self) -> WindowCommand {
+        match self {
+            Self::Minimize => WindowCommand::Minimize,
+            Self::Maximize => WindowCommand::ToggleMaximize,
+            Self::Close => WindowCommand::Close,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +134,17 @@ impl WindowChromeState {
                 FLOATING_WINDOW_CORNER_RADIUS
             },
             capabilities,
+        }
+    }
+
+    pub fn has_button(self, button: WindowControlButton) -> bool {
+        if self.fullscreen {
+            return false;
+        }
+        match button {
+            WindowControlButton::Minimize => self.capabilities.minimize,
+            WindowControlButton::Maximize => self.capabilities.maximize,
+            WindowControlButton::Close => true,
         }
     }
 }
@@ -231,79 +263,51 @@ pub fn concentric_window_radii(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowControlsProps {
+pub struct WindowControls<'a> {
+    pub buttons: &'a [(WindowControlButton, Rect)],
     pub metrics: WindowControlMetrics,
-    pub viewport_width: f32,
-    pub chrome: WindowChromeState,
-    pub hovered: Option<WindowControlButton>,
-    pub pressed: Option<WindowControlButton>,
+    pub maximized: bool,
+    pub states: [Interaction; 3],
     pub colors: WindowControlColors,
-    pub effect: EffectId,
 }
 
-impl WindowControlsProps {
-    pub fn paint(&self, list: &mut DisplayList) -> Vec<(WindowControlButton, Rect)> {
+impl Widget for WindowControls<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
-        let buttons = self.metrics.buttons(self.viewport_width, self.chrome);
-        for &(button, rect) in &buttons {
+        let fill_style = StateStyle {
+            base: Color(self.colors.fill),
+            hover: Some(Color(alpha_over(self.colors.fill, self.colors.icon, 0.10))),
+            pressed: Some(Color(alpha_over(self.colors.fill, self.colors.icon, 0.16))),
+            ..StateStyle::uniform(Color(self.colors.fill))
+        };
+        for &(button, rect) in self.buttons {
             let disc_rect = Rect::new(
                 rect.x + (rect.width - disc_d) * 0.5,
                 rect.y + (rect.height - disc_d) * 0.5,
                 disc_d,
                 disc_d,
             );
-            let fill = if self.pressed == Some(button) {
-                alpha_over(self.colors.fill, self.colors.icon, 0.16)
-            } else if self.hovered == Some(button) {
-                alpha_over(self.colors.fill, self.colors.icon, 0.10)
-            } else {
-                self.colors.fill
-            };
-            list.push(DrawCmd::QuadSdf {
-                rect: disc_rect,
-                radii: Radii::uniform(disc_d * 0.5),
-                shape: ShapeKind::Circle,
-                fill,
-                border_color: self.colors.border,
-                border_width: 1.0,
-                transform: TransformId::ROOT,
-                clip: None,
-                effect: self.effect,
-            });
+            let fill = *fill_style.resolve(self.states[button.index()]);
             let icon_name = match button {
                 WindowControlButton::Minimize => "window-minimize",
-                WindowControlButton::Maximize => {
-                    if self.chrome.maximized {
-                        "window-restore"
-                    } else {
-                        "window-maximize"
-                    }
-                }
+                WindowControlButton::Maximize if self.maximized => "window-restore",
+                WindowControlButton::Maximize => "window-maximize",
                 WindowControlButton::Close => "window-close",
             };
-            list.push(DrawCmd::Icon {
-                rect: Rect::new(
-                    disc_rect.x + (disc_rect.width - self.metrics.icon_size) * 0.5,
-                    disc_rect.y + (disc_rect.height - self.metrics.icon_size) * 0.5,
-                    self.metrics.icon_size,
-                    self.metrics.icon_size,
-                ),
-                name: icon_name,
-                tint: self.colors.icon,
-                transform: TransformId::ROOT,
-                clip: None,
-                effect: self.effect,
-            });
+            ctx.declare(disc_rect)
+                .shape(ShapeKind::Circle)
+                .radii(Radii::uniform(disc_d * 0.5))
+                .fill(fill)
+                .border(Color(self.colors.border), 1.0)
+                .icon(icon_name, Color(self.colors.icon), Some(self.metrics.icon_size))
+                .finish();
         }
-        buttons
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
-    hovered: Option<WindowControlButton>,
-    pressed: Option<WindowControlButton>,
     pending_move_origin: Option<[f32; 2]>,
     last_drag_click: Option<([f32; 2], u64)>,
 }
@@ -324,62 +328,12 @@ impl WindowChromeInteraction {
             || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
         if changed {
             self.chrome = chrome;
-            let visible = WindowControlMetrics::visible_buttons(chrome);
-            if let Some(h) = self.hovered && !visible.contains(&h) {
-                self.hovered = None;
-            }
-            if let Some(p) = self.pressed && !visible.contains(&p) {
-                self.pressed = None;
-            }
         }
         changed
     }
 
-    pub fn hovered_button(&self) -> Option<WindowControlButton> {
-        self.hovered
-    }
-
-    pub fn active_pressed_button(&self) -> Option<WindowControlButton> {
-        self.pressed.filter(|&btn| self.hovered == Some(btn))
-    }
-
     pub fn clear_drag_click(&mut self) {
         self.last_drag_click = None;
-    }
-
-    pub fn hover(&mut self, button: Option<WindowControlButton>) -> bool {
-        if self.hovered != button {
-            self.hovered = button;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn button_down(&mut self, button: WindowControlButton) -> bool {
-        self.last_drag_click = None;
-        self.pending_move_origin = None;
-        self.pressed = Some(button);
-        self.hovered = Some(button);
-        true
-    }
-
-    pub fn button_move(&mut self, over_button: Option<WindowControlButton>) -> Option<bool> {
-        let pressed = self.pressed?;
-        let next_hover = (over_button == Some(pressed)).then_some(pressed);
-        let changed = next_hover != self.hovered;
-        self.hovered = next_hover;
-        Some(changed)
-    }
-
-    pub fn button_up(
-        &mut self,
-        over_button: Option<WindowControlButton>,
-    ) -> Option<Option<WindowCommand>> {
-        let pressed = self.pressed.take()?;
-        let over = over_button == Some(pressed);
-        self.hovered = over.then_some(pressed);
-        Some(over.then(|| Self::command_for_button(pressed)))
     }
 
     pub fn drag_region_down(&mut self, pos: [f32; 2], now_ns: u64) -> Option<WindowCommand> {
@@ -422,33 +376,19 @@ impl WindowChromeInteraction {
             .then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
-    pub fn cancel(&mut self) -> (bool, bool) {
-        if self.pending_move_origin.take().is_some() {
-            return (true, false);
-        }
-        if self.pressed.take().is_some() {
-            return (true, true);
-        }
-        (false, false)
+    pub fn cancel(&mut self) -> bool {
+        self.pending_move_origin.take().is_some()
     }
 
     pub fn clear_pending_move(&mut self) {
         self.pending_move_origin = None;
-    }
-
-    fn command_for_button(button: WindowControlButton) -> WindowCommand {
-        match button {
-            WindowControlButton::Minimize => WindowCommand::Minimize,
-            WindowControlButton::Maximize => WindowCommand::ToggleMaximize,
-            WindowControlButton::Close => WindowCommand::Close,
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctk_scene::Size;
+    use ctk_scene::{ClipTree, DisplayList, DrawCmd, EffectId, Size, TransformId};
 
     const SMALL_METRICS: WindowControlMetrics = WindowControlMetrics {
         tile: 36.0,
@@ -564,34 +504,29 @@ mod tests {
             icon: [0.12, 0.12, 0.14, 1.0],
         };
 
-        let mut dark_list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-        WindowControlsProps {
-            metrics: SMALL_METRICS,
-            viewport_width: 1200.0,
-            chrome: WindowChromeState::default(),
-            hovered: Some(WindowControlButton::Minimize),
-            pressed: Some(WindowControlButton::Close),
-            colors: dark_colors,
-            effect: EffectId::ROOT,
-        }
-        .paint(&mut dark_list);
-
-        let mut light_list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-        WindowControlsProps {
-            metrics: SMALL_METRICS,
-            viewport_width: 1200.0,
-            chrome: WindowChromeState::from_flags(
-                true,
-                false,
-                TiledEdges::default(),
-                WindowCapabilities::default(),
-            ),
-            hovered: None,
-            pressed: None,
-            colors: light_colors,
-            effect: EffectId::ROOT,
-        }
-        .paint(&mut light_list);
+        let paint = |chrome: WindowChromeState, states: [Interaction; 3], colors| {
+            let buttons = SMALL_METRICS.buttons(1200.0, chrome);
+            let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
+            let mut controls = WindowControls {
+                buttons: &buttons,
+                metrics: SMALL_METRICS,
+                maximized: chrome.maximized,
+                states,
+                colors,
+            };
+            crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
+            list
+        };
+        let dark_list = paint(
+            WindowChromeState::default(),
+            [Interaction::HOVER, Interaction::NONE, Interaction::PRESSED | Interaction::HOVER],
+            dark_colors,
+        );
+        let light_list = paint(
+            WindowChromeState::from_flags(true, false, TiledEdges::default(), WindowCapabilities::default()),
+            [Interaction::NONE; 3],
+            light_colors,
+        );
 
         let dark_icons: Vec<&str> = dark_list
             .commands
@@ -683,18 +618,9 @@ mod tests {
         assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000), None);
         assert!(chrome.drag_region_up());
         assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000), None);
-
-        chrome.set_chrome(WindowChromeState::default());
-        assert!(chrome.button_down(WindowControlButton::Close));
-        assert_eq!(chrome.button_move(None), Some(true));
-        assert_eq!(chrome.active_pressed_button(), None);
-        assert_eq!(chrome.button_up(None), Some(None));
-
-        assert!(chrome.button_down(WindowControlButton::Close));
-        assert_eq!(
-            chrome.button_up(Some(WindowControlButton::Close)),
-            Some(Some(WindowCommand::Close))
-        );
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000), None);
+        assert!(chrome.cancel());
+        assert!(!chrome.cancel());
     }
 
     #[test]

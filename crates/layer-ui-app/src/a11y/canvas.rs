@@ -1,7 +1,6 @@
-use accesskit::{Action, ActionRequest, Node, NodeId, Role};
+use accesskit::{Action, ActionRequest, Node, Role};
 use ctk::EventResponse;
-use ctk::a11y::{TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
-use ctk_scene::Rect;
+use ctk::a11y::{TreeBuilder, labeled_button};
 use layer_ui::{CommandId, MessageId, UiAction, UiSnapshot};
 
 use crate::hit::{ComponentKey, HitTarget};
@@ -9,10 +8,8 @@ use crate::host::CapyCtx;
 use crate::panels::AppMsg;
 
 use super::{
-    CANVAS_ACTION_BAR_NODE_ID, CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID, CANVAS_NOTICE_NODE_ID,
-    CANVAS_NOTICE_TEXT_NODE_ID, CANVAS_STATUS_NODE_ID, CANVAS_VIEW_INFO_NODE_ID,
-    DRAWING_CANVAS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID,
-    union_non_empty, vp_ak_rect,
+    CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID,
+    DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, label_node, vp_ak_rect,
 };
 
 pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
@@ -22,8 +19,6 @@ pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         state.pending_close_confirm().is_some() || state.workspace_close_recovery_open;
     emit_drawing_canvas(ctx, tree, bootstrap.drawing_canvas.as_ref(), modal_open);
     emit_view_info(ctx, tree);
-    emit_canvas_bar_and_notice(ctx, tree);
-    emit_host_status(ctx, tree);
 }
 
 fn camera_readout(snap: Option<&UiSnapshot>) -> String {
@@ -53,15 +48,6 @@ fn emit_drawing_canvas(
     tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID, canvas);
 }
 
-fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
-    let mut node = Node::new(Role::Label);
-    node.set_author_id(author_id);
-    node.set_value(text);
-    node.set_label(text);
-    node.set_bounds(ak_rect(bounds));
-    node
-}
-
 fn emit_view_info(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
     let state = ctx.state();
     let view_info_rect = state.canvas_view_info_rect();
@@ -76,84 +62,6 @@ fn emit_view_info(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         CANVAS_VIEW_INFO_NODE_ID,
         CANVAS_CAMERA_NODE_ID,
         label_node("canvas-camera", &readout, view_info_rect),
-    );
-}
-
-fn emit_canvas_bar_and_notice(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
-    let state = ctx.state();
-    let Some(snap) = state.snapshot.as_deref() else {
-        return;
-    };
-
-    if snap.canvas_bar.is_some() {
-        let mut bar_children = Vec::new();
-        let mut bar_bounds = Rect::ZERO;
-        let mut bar_seq = 0u64;
-        for (rect, target) in state.hits.iter() {
-            if let HitTarget::CanvasBarAction {
-                author_id,
-                label,
-                enabled,
-                checkable,
-                selected,
-                ..
-            } = target
-            {
-                let bid = NodeId(CANVAS_BAR_ITEM_BASE + bar_seq);
-                bar_seq += 1;
-                let mut btn = Node::new(Role::Button);
-                btn.set_author_id(author_id.as_str());
-                btn.set_label(label.as_str());
-                btn.set_bounds(ak_rect(*rect));
-                if *checkable {
-                    btn.set_toggled(toggled(*selected));
-                }
-                set_click_enabled(&mut btn, *enabled);
-                if tree.push_node(bid, btn) {
-                    bar_children.push(bid);
-                    bar_bounds = union_non_empty(bar_bounds, *rect);
-                }
-            }
-        }
-        if !bar_children.is_empty() {
-            let mut bar = Node::new(Role::Toolbar);
-            bar.set_author_id("canvas-action-bar");
-            bar.set_label("Canvas actions");
-            bar.set_bounds(ak_rect(bar_bounds));
-            bar.set_children(bar_children);
-            tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_ACTION_BAR_NODE_ID, bar);
-        }
-    }
-
-    if let Some(notice) = snap.host.notice.as_ref() {
-        let banner_rect = state.host_banner_rect();
-        let mut frame = Node::new(Role::Status);
-        frame.set_author_id("canvas-notice");
-        frame.set_label(notice.text.as_str());
-        frame.set_bounds(ak_rect(banner_rect));
-        tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_NOTICE_NODE_ID, frame);
-        tree.push_child(
-            CANVAS_NOTICE_NODE_ID,
-            CANVAS_NOTICE_TEXT_NODE_ID,
-            label_node("canvas-notice-text", notice.text.as_str(), banner_rect),
-        );
-    }
-}
-
-fn emit_host_status(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
-    let state = ctx.state();
-    let Some(err) = state
-        .snapshot
-        .as_deref()
-        .and_then(|s| s.host.host_error.as_deref())
-    else {
-        return;
-    };
-    let banner_rect = state.host_banner_rect();
-    tree.push_child(
-        DRAWING_WORKSPACE_ROOT_NODE_ID,
-        CANVAS_STATUS_NODE_ID,
-        label_node("canvas-status", err, banner_rect),
     );
 }
 

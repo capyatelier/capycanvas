@@ -10,7 +10,7 @@ pub use capy_app::{
     PublishedBackdropSource, headless_pen_device_info, to_backdrop_regions,
     wayland_pen_device_info, win32_pen_device_info,
 };
-pub use owner::{OwnerInit, OwnerSender, spawn_owner_thread};
+pub use owner::{OwnerInit, OwnerSender, owner_channel, spawn_owner_thread};
 pub use owner_state::{
     OwnerMsg, OwnerQuery, dark_theme_from_env, dark_theme_override_from_env,
 };

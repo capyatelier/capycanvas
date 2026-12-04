@@ -1,10 +1,13 @@
-use layer_ui::{
-    CommandId, ContactPhase, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel, PanelScrollMeasurement,
-    UiAction, UiSnapshot,
-};
+use accesskit::{Action, Node, Role};
+use ctk::a11y::ak_rect;
+use ctk::{EventResponse, Grid, PointerEvent, PointerPhase, Span, place};
 use ctk_scene::{DrawCmd, Rect};
-use ctk::{EventResponse, PointerEvent, PointerPhase};
+use layer_ui::{
+    CommandId, ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel,
+    PanelScrollMeasurement, UiAction, UiSnapshot,
+};
 
+use crate::a11y::NAVIGATOR_OVERVIEW_NODE_ID;
 use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
 use crate::panel_ctx::PanelContentContext;
@@ -48,7 +51,7 @@ impl PanelView for NavigatorPanel {
     }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let fixed = ctx.theme.panel_content_inset * 2.0 + ctx.theme.gap_sm + ctx.theme.control_height;
+        let fixed = ctx.theme.spacing.panel_inset * 2.0 + ctx.theme.spacing.sm + ctx.theme.control_height;
         let overview_h = (ctx.inner_width * NavigatorGeometry::overview_aspect(ctx.doc_size)).round();
         (
             fixed + overview_h,
@@ -124,13 +127,11 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         return;
     }
     let theme = *ctx.theme;
-    let pad = theme.panel_content_inset;
-    let inner_w = (body.width - pad * 2.0).max(24.0);
+    let pad = theme.spacing.panel_inset;
     let ctrl_h = theme.control_height;
-    let overview_h = (body.height - pad * 2.0 - ctrl_h - theme.gap_sm).max(24.0);
-    let overview_r = Rect::new(body.x + pad, body.y + pad, inner_w, overview_h);
+    let overview_r = place(body, Span::inset(pad, 24.0), Span::Fill { before: pad, after: pad + ctrl_h + theme.spacing.sm, min: 24.0 });
 
-    ctx.bordered_quad(overview_r, theme.control_radius, ctx.colors.control_fill, ctx.colors.border, theme.border_standard, ctx.tx, ctx.clip);
+    ctx.bordered_quad(overview_r, theme.radius.control, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.standard, ctx.tx, ctx.clip);
     let doc_size = ctx
         .snapshot
         .document
@@ -142,15 +143,12 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         .unwrap_or([2048, 1536]);
     if let Some(geom) = NavigatorGeometry::new(&ctx.snapshot.camera, doc_size, [overview_r.width, overview_r.height]) {
         let img_r = Rect::new(overview_r.x + geom.image.x, overview_r.y + geom.image.y, geom.image.width, geom.image.height);
-        ctx.list.push(DrawCmd::PunchHole { rect: img_r, transform: ctx.tx, clip: Some(ctx.clip), effect: ctx.effect });
-        let world_overview = overview_r.translate(ctx.translation[0], ctx.translation[1]);
-        let world_clip = img_r
-            .translate(ctx.translation[0], ctx.translation[1])
-            .intersect(ctx.visible_clip.translate(ctx.translation[0], ctx.translation[1]));
+        ctx.out.list.push(DrawCmd::PunchHole { rect: img_r, transform: ctx.tx, clip: Some(ctx.clip), effect: ctx.effect });
+        let world_clip = img_r.intersect(ctx.visible_clip);
         if !world_clip.is_empty() {
             let fg = ctx.snapshot.settings.palette.text.linear();
             ctx.navigator_overviews.push(NavigatorOverviewSpec {
-                overview_rect: world_overview,
+                overview_rect: overview_r,
                 clip_rect: world_clip,
                 opacity: if ctx.interactive { 1.0 } else { 0.0 },
                 outline_linear: [fg[0], fg[1], fg[2]],
@@ -158,22 +156,28 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         }
     }
     if ctx.interactive {
-        let world = overview_r.translate(ctx.translation[0], ctx.translation[1]);
-        ctx.hits.push(world, true, None, HitTarget::NavigatorOverview { rect: world });
+        ctx.out.hits.push(overview_r, true, None, HitTarget::NavigatorOverview { rect: overview_r });
+        let snapshot = ctx.snapshot;
+        ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
+            let mut nav = Node::new(Role::Canvas);
+            nav.set_author_id("navigator-overview");
+            nav.set_label(snapshot.settings.localization.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref());
+            nav.set_bounds(ak_rect(overview_r));
+            nav.add_action(Action::Focus);
+            nav
+        });
     }
     ctx.record(ElementKind::CustomDrawing, overview_r, None);
 
-    let ctrl_y = overview_r.max_y() + theme.gap_sm;
-    let gap = theme.gap_sm;
-    let count = NAVIGATOR_COMMANDS.len();
-    let btn_w = ((inner_w - gap * (count - 1) as f32) / count as f32).max(16.0);
+    let buttons = Rect::new(overview_r.x, overview_r.max_y() + theme.spacing.sm, overview_r.width, ctrl_h);
+    let grid = Grid::new(NAVIGATOR_COMMANDS.len(), ctrl_h).gap(theme.spacing.sm, 0.0).min_cell(16.0);
     for (idx, cmd) in NAVIGATOR_COMMANDS.iter().enumerate() {
-        let br = Rect::new(body.x + pad + idx as f32 * (btn_w + gap), ctrl_y, btn_w, ctrl_h);
-        ctx.quad(br, theme.control_radius, ctx.colors.control_fill, ctx.tx, ctx.clip);
+        let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
+        ctx.quad(br, theme.radius.control, ctx.colors.control_fill.0, ctx.tx, ctx.clip);
         let icon = command_icon(*cmd);
-        let isz = (btn_w.min(ctrl_h) - theme.gap_xl).clamp(theme.icon_xs, theme.icon_md);
-        let ir = Rect::new(br.x + (br.width - isz) * 0.5, br.y + (br.height - isz) * 0.5, isz, isz);
-        ctx.icon(ir, icon, ctx.colors.text, ctx.tx, ctx.clip);
+        let isz = (br.width.min(ctrl_h) - theme.spacing.xl).clamp(theme.icon.xs, theme.icon.md);
+        let ir = place(br, Span::Center { size: isz }, Span::Center { size: isz });
+        ctx.icon(ir, icon, ctx.colors.text.0, ctx.tx, ctx.clip);
         ctx.record(ElementKind::Button, br, None);
         ctx.record(ElementKind::Icon, ir, Some(icon));
         ctx.push_action_hit(br, UiAction::Invoke { command: *cmd });

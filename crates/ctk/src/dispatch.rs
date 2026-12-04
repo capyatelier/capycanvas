@@ -1,3 +1,4 @@
+use accesskit::NodeId;
 use ctk_scene::TransformId;
 
 use crate::motion::ScrollFlingAnim;
@@ -74,22 +75,28 @@ pub(crate) enum CaptureAction {
     Release,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Effect {
+    OverrideTransform(TransformId, [f32; 2]),
+    ClearOverride(TransformId),
+    ScrollTo(ScrollAreaKey, f32),
+    StartFling(ScrollFlingAnim),
+    CancelFling(ScrollAreaKey),
+}
+
 #[derive(Clone, Debug)]
 pub struct EventResponse<Msg> {
     pub messages: Vec<Msg>,
     pub consumed: bool,
     pub needs_rebuild: bool,
     pub(crate) capture: CaptureAction,
-    pub compositor_override: Option<(TransformId, [f32; 2])>,
-    pub clear_compositor_override: Option<TransformId>,
-    pub scroll_update: Option<(ScrollAreaKey, f32)>,
-    pub start_scroll_fling: Option<ScrollFlingAnim>,
-    pub cancel_scroll_fling: Option<ScrollAreaKey>,
+    pub effects: Vec<Effect>,
     pub start_window_move: bool,
     pub glass_changed: bool,
     pub popup_changed: bool,
     pub ime_changed: bool,
     pub a11y_changed: bool,
+    pub focus: Option<NodeId>,
 }
 
 impl<Msg> Default for EventResponse<Msg> {
@@ -99,16 +106,13 @@ impl<Msg> Default for EventResponse<Msg> {
             consumed: false,
             needs_rebuild: false,
             capture: CaptureAction::None,
-            compositor_override: None,
-            clear_compositor_override: None,
-            scroll_update: None,
-            start_scroll_fling: None,
-            cancel_scroll_fling: None,
+            effects: Vec::new(),
             start_window_move: false,
             glass_changed: false,
             popup_changed: false,
             ime_changed: false,
             a11y_changed: false,
+            focus: None,
         }
     }
 }
@@ -154,18 +158,13 @@ impl<Msg> EventResponse<Msg> {
         self
     }
 
-    pub(crate) fn with_override(mut self, tx: TransformId, offset: [f32; 2]) -> Self {
-        self.compositor_override = Some((tx, offset));
-        self
-    }
-
-    pub(crate) fn with_clear_override(mut self, tx: TransformId) -> Self {
-        self.clear_compositor_override = Some(tx);
+    pub fn with_effect(mut self, effect: Effect) -> Self {
+        self.effects.push(effect);
         self
     }
 
     pub fn with_clear_override_opt(mut self, tx: Option<TransformId>) -> Self {
-        self.clear_compositor_override = tx;
+        self.effects.extend(tx.map(Effect::ClearOverride));
         self
     }
 
@@ -180,6 +179,11 @@ impl<Msg> EventResponse<Msg> {
         self
     }
 
+    pub fn with_focus(mut self, node: NodeId) -> Self {
+        self.focus = Some(node);
+        self
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.messages.extend(other.messages);
         self.consumed |= other.consumed;
@@ -187,26 +191,15 @@ impl<Msg> EventResponse<Msg> {
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }
-        if other.compositor_override.is_some() {
-            self.compositor_override = other.compositor_override;
-        }
-        if other.clear_compositor_override.is_some() {
-            self.clear_compositor_override = other.clear_compositor_override;
-        }
-        if other.scroll_update.is_some() {
-            self.scroll_update = other.scroll_update;
-        }
-        if other.start_scroll_fling.is_some() {
-            self.start_scroll_fling = other.start_scroll_fling;
-        }
-        if other.cancel_scroll_fling.is_some() {
-            self.cancel_scroll_fling = other.cancel_scroll_fling;
-        }
+        self.effects.extend(other.effects);
         self.start_window_move |= other.start_window_move;
         self.glass_changed |= other.glass_changed;
         self.popup_changed |= other.popup_changed;
         self.ime_changed |= other.ime_changed;
         self.a11y_changed |= other.a11y_changed;
+        if other.focus.is_some() {
+            self.focus = other.focus;
+        }
     }
 }
 

@@ -6,13 +6,53 @@ use layer_ui::{
     SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, Theme, ThemePalette,
 };
 use ctk_scene::{Color, Rect};
-use ctk::{ResolvedColors, ThemeMetrics};
+use ctk::{
+    ColorTokens, ElevationTokens, Interaction, RadiusTokens, SpacingTokens, StateStyle, Tokens, Variant,
+    WidgetStyle,
+};
 
 pub const DRAWER_ANIM_DURATION_NS: u64 = (PANEL_EXPANSION_MS as u64) * 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UiTheme {
-    pub metrics: ThemeMetrics,
+pub struct CapyColors {
+    pub source_glass: Color,
+    pub switcher_glass: Color,
+    pub document_tab_glass: Color,
+    pub drop_hint_body: Color,
+    pub drop_hint_border: Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapyTokens {
+    pub ctk: Tokens,
+    pub capy_color: CapyColors,
+
+    pub tab_bar_height: f32,
+    pub tile_size: f32,
+    pub tile_gap: f32,
+    pub control_height: f32,
+    pub tab_grip_width: f32,
+    pub drop_hint_radius: f32,
+    pub drop_hint_border: f32,
+    pub drop_hint_body_alpha: f32,
+    pub drop_hint_alpha: f32,
+    pub tab_min_width: f32,
+    pub tab_icon_only_width: f32,
+    pub tab_min_text_width: f32,
+    pub tab_natural_min_width: f32,
+    pub tab_natural_max_width: f32,
+    pub tab_char_width: f32,
+    pub tab_measure_char_width: f32,
+    pub tab_measure_min_width: f32,
+    pub tab_padding_x: f32,
+    pub tab_icon_gap: f32,
+    pub grip_dot_radius: f32,
+    pub grip_dot_spacing: f32,
+    pub grip_dot_alpha: f32,
+    pub divider_hit_thickness: f32,
+    pub divider_hit_min_length: f32,
+    pub dirty_expand_pad: f32,
+    pub pad_drawer: f32,
 
     pub pad_tool_settings: f32,
     pub pad_proof: f32,
@@ -122,40 +162,69 @@ pub struct UiTheme {
     pub bubble_readout_height: f32,
 }
 
-impl Deref for UiTheme {
-    type Target = ThemeMetrics;
+impl Deref for CapyTokens {
+    type Target = Tokens;
 
     fn deref(&self) -> &Self::Target {
-        &self.metrics
+        &self.ctk
     }
 }
 
-impl UiTheme {
-    const BASE_METRICS: ThemeMetrics = ThemeMetrics {
-        surface_radius: SURFACE_RADIUS,
-        panel_content_inset: PANEL_CONTENT_INSET,
+impl CapyTokens {
+    const BASE: Tokens = {
+        let t = Tokens::new(ColorTokens::dark_default());
+        let m = PANEL_CONTROL_METRICS;
+        Tokens {
+            spacing: SpacingTokens { panel_inset: PANEL_CONTENT_INSET, ..t.spacing },
+            radius: RadiusTokens { surface: SURFACE_RADIUS, control: m.control_radius, ..t.radius },
+            elevation: ElevationTokens {
+                panel_offset: m.panel_shadow_offset,
+                panel_blur: m.panel_shadow_blur,
+                panel_opacity: m.panel_shadow_opacity,
+                expanded_offset: m.expanded_shadow_offset,
+                expanded_blur: m.expanded_shadow_blur,
+                expanded_opacity: m.expanded_shadow_opacity,
+            },
+            ..t
+        }
+    };
+
+    pub const DEFAULT: Self = Self {
+        ctk: Self::BASE,
+        capy_color: CapyColors {
+            source_glass: Self::BASE.color.surface,
+            switcher_glass: Self::BASE.color.surface,
+            document_tab_glass: Self::BASE.color.surface,
+            drop_hint_body: Self::BASE.color.accent.with_alpha(PANEL_CONTROL_METRICS.drop_hint_body_alpha),
+            drop_hint_border: Self::BASE.color.accent.with_alpha(PANEL_CONTROL_METRICS.drop_hint_alpha),
+        },
+
         tab_bar_height: TAB_BAR_HEIGHT,
         tile_size: TILE_SIZE,
         tile_gap: TILE_GAP,
         control_height: PANEL_CONTROL_METRICS.control_height,
-        control_radius: PANEL_CONTROL_METRICS.control_radius,
         tab_grip_width: PANEL_CONTROL_METRICS.tab_grip_width,
-        panel_shadow_offset: PANEL_CONTROL_METRICS.panel_shadow_offset,
-        panel_shadow_blur: PANEL_CONTROL_METRICS.panel_shadow_blur,
-        panel_shadow_opacity: PANEL_CONTROL_METRICS.panel_shadow_opacity,
-        expanded_shadow_offset: PANEL_CONTROL_METRICS.expanded_shadow_offset,
-        expanded_shadow_blur: PANEL_CONTROL_METRICS.expanded_shadow_blur,
-        expanded_shadow_opacity: PANEL_CONTROL_METRICS.expanded_shadow_opacity,
         drop_hint_radius: PANEL_CONTROL_METRICS.drop_hint_radius,
         drop_hint_border: PANEL_CONTROL_METRICS.drop_hint_border,
         drop_hint_body_alpha: PANEL_CONTROL_METRICS.drop_hint_body_alpha,
         drop_hint_alpha: PANEL_CONTROL_METRICS.drop_hint_alpha,
-        ..ThemeMetrics::DEFAULT
-    };
-
-    pub const DEFAULT: Self = Self {
-        metrics: Self::BASE_METRICS,
-
+        tab_min_width: 28.0,
+        tab_icon_only_width: 36.0,
+        tab_min_text_width: 56.0,
+        tab_natural_min_width: 64.0,
+        tab_natural_max_width: 148.0,
+        tab_char_width: 7.2,
+        tab_measure_char_width: 7.4,
+        tab_measure_min_width: 52.0,
+        tab_padding_x: 8.0,
+        tab_icon_gap: 6.0,
+        grip_dot_radius: 1.5,
+        grip_dot_spacing: 5.0,
+        grip_dot_alpha: 0.45,
+        divider_hit_thickness: 10.0,
+        divider_hit_min_length: 12.0,
+        dirty_expand_pad: 4.0,
+        pad_drawer: 8.0,
         pad_tool_settings: 8.0,
         pad_proof: 8.0,
 
@@ -230,9 +299,9 @@ impl UiTheme {
         prop_gradient_row_height: 68.0,
         prop_gradient_measure_height: 72.0,
         prop_section_height: 20.0,
-        prop_toggle_width: Self::BASE_METRICS.toggle_width,
-        prop_toggle_height: Self::BASE_METRICS.toggle_height,
-        prop_toggle_knob_diameter: Self::BASE_METRICS.toggle_knob_diameter,
+        prop_toggle_width: WidgetStyle::new(&Self::BASE).toggle_width,
+        prop_toggle_height: WidgetStyle::new(&Self::BASE).toggle_height,
+        prop_toggle_knob_diameter: WidgetStyle::new(&Self::BASE).toggle_knob_diameter,
         prop_swatch_width: 36.0,
 
         adjustment_row_height: 60.0,
@@ -273,12 +342,85 @@ impl UiTheme {
     }
 }
 
-pub const UI_THEME: UiTheme = UiTheme::DEFAULT;
+pub const CAPY_TOKENS: CapyTokens = CapyTokens::DEFAULT;
 
-impl Default for UiTheme {
-    fn default() -> Self {
-        Self::DEFAULT
+/// Fill, border colour and border width of a selectable surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub fill: Color,
+    pub border: Color,
+    pub width: f32,
+}
+
+/// Colour and weight of a label or icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ink {
+    pub color: Color,
+    pub weight: f32,
+}
+
+/// Capy surfaces whose outline follows selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceVariant {
+    BubbleFace,
+    Bead,
+    ZenButton,
+}
+
+impl Variant for SurfaceVariant {
+    type Style = StateStyle<Outline>;
+
+    fn resolve(self, t: &Tokens) -> Self::Style {
+        let (c, b) = (t.color, t.border);
+        let (base, selected) = match self {
+            Self::BubbleFace => (
+                Outline { fill: c.surface, border: c.border, width: b.standard },
+                Outline { fill: c.selection, border: c.accent, width: b.emphasis },
+            ),
+            Self::Bead => (
+                Outline { fill: c.control_fill, border: c.border, width: b.standard },
+                Outline { fill: c.control_fill, border: c.accent, width: b.thumb },
+            ),
+            Self::ZenButton => (
+                Outline { fill: c.surface_subtle, border: c.border, width: b.standard },
+                Outline { fill: c.accent.with_alpha(0.85), border: c.accent, width: b.standard },
+            ),
+        };
+        StateStyle { selected: Some(selected), ..StateStyle::uniform(base) }
     }
+}
+
+/// Capy labels and icons whose ink follows selection or availability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InkVariant {
+    Tab,
+    Icon,
+    ZenIcon,
+}
+
+impl Variant for InkVariant {
+    type Style = StateStyle<Ink>;
+
+    fn resolve(self, t: &Tokens) -> Self::Style {
+        let (c, regular) = (t.color, t.typography.body.weight);
+        let ink = |color| Ink { color, weight: regular };
+        match self {
+            Self::Tab => StateStyle {
+                selected: Some(Ink { color: c.text, weight: t.typography.title.weight }),
+                ..StateStyle::uniform(ink(c.secondary_text))
+            },
+            Self::Icon => StateStyle {
+                selected: Some(ink(c.accent)),
+                disabled: Some(ink(c.secondary_text)),
+                ..StateStyle::uniform(ink(c.text))
+            },
+            Self::ZenIcon => StateStyle { selected: Some(ink(c.accent_fg)), ..StateStyle::uniform(ink(c.text)) },
+        }
+    }
+}
+
+pub const fn selected_if(on: bool) -> Interaction {
+    Interaction::NONE.with(Interaction::SELECTED, on)
 }
 
 pub const fn default_platform() -> Platform {
@@ -346,55 +488,53 @@ pub const fn color_from_glass(glass: layer_color::GlassColor) -> Color {
     Color(glass.0)
 }
 
-pub fn colors_from_palette(palette: &ThemePalette, dark: bool) -> ResolvedColors {
-    let accent = color_from_hex(palette.accent, 1.0).to_array();
-    let destructive_linear = oklab::from_lab(palette.dialogs.destructive_oklab);
-    let destructive = [
-        RgbSpace::Srgb.encode(destructive_linear[0].clamp(0.0, 1.0)) as f32,
-        RgbSpace::Srgb.encode(destructive_linear[1].clamp(0.0, 1.0)) as f32,
-        RgbSpace::Srgb.encode(destructive_linear[2].clamp(0.0, 1.0)) as f32,
-        1.0,
-    ];
-    ResolvedColors {
-        dark,
-        panel_glass: color_from_glass(palette.glass.panel).to_array(),
-        strip_glass: color_from_glass(palette.glass.strip).to_array(),
-        source_glass: color_from_glass(palette.glass.source).to_array(),
-        chip_glass: color_from_glass(palette.glass.chip).to_array(),
-        switcher_glass: color_from_glass(palette.glass.switcher).to_array(),
-        selection_glass: color_from_glass(palette.glass.selection).to_array(),
-        header_selection_glass: color_from_glass(palette.glass.header_selection).to_array(),
-        document_tab_glass: color_from_glass(palette.glass.document_tab).to_array(),
-        text: color_from_hex(palette.text, 1.0).to_array(),
-        secondary_text: color_from_hex(palette.settings_secondary, 1.0).to_array(),
-        accent,
-        accent_fg: color_from_hex(palette.accent_foreground, 1.0).to_array(),
-        dialog_scrim: color_from_glass(palette.dialogs.scrim).to_array(),
-        destructive,
-        destructive_fill: [destructive[0], destructive[1], destructive[2], 0.15],
-        error: color_from_hex(palette.error, 1.0).to_array(),
-        control_fill: color_from_glass(palette.control_fill).to_array(),
-        control_hover: color_from_glass(palette.controls.hover).to_array(),
-        border: if dark {
-            [1.0, 1.0, 1.0, 0.10]
-        } else {
-            [0.0, 0.0, 0.0, 0.10]
-        },
-        divider_line: if dark {
-            [1.0, 1.0, 1.0, 0.14]
-        } else {
-            [0.0, 0.0, 0.0, 0.14]
-        },
-        shadow: [0.0, 0.0, 0.0, UI_THEME.panel_shadow_opacity],
-        expanded_shadow: [0.0, 0.0, 0.0, UI_THEME.expanded_shadow_opacity],
-        drop_hint_body: [accent[0], accent[1], accent[2], UI_THEME.drop_hint_body_alpha],
-        drop_hint_border: [accent[0], accent[1], accent[2], UI_THEME.drop_hint_alpha],
+impl CapyTokens {
+    pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {
+        let accent = color_from_hex(palette.accent, 1.0);
+        let destructive_linear = oklab::from_lab(palette.dialogs.destructive_oklab);
+        let [r, g, b] = [0, 1, 2].map(|i| RgbSpace::Srgb.encode(destructive_linear[i].clamp(0.0, 1.0)) as f32);
+        let destructive = Color::rgba(r, g, b, 1.0);
+        let ink = if dark { 1.0 } else { 0.0 };
+        let base = Self::DEFAULT;
+        Self {
+            ctk: Tokens {
+                color: ColorTokens {
+                    dark,
+                    surface: color_from_glass(palette.glass.panel),
+                    surface_strip: color_from_glass(palette.glass.strip),
+                    surface_subtle: color_from_glass(palette.glass.chip),
+                    selection: color_from_glass(palette.glass.selection),
+                    text: color_from_hex(palette.text, 1.0),
+                    secondary_text: color_from_hex(palette.settings_secondary, 1.0),
+                    accent,
+                    accent_fg: color_from_hex(palette.accent_foreground, 1.0),
+                    scrim: color_from_glass(palette.dialogs.scrim),
+                    destructive,
+                    destructive_fill: destructive.with_alpha(0.15),
+                    error: color_from_hex(palette.error, 1.0),
+                    control_fill: color_from_glass(palette.control_fill),
+                    control_hover: color_from_glass(palette.controls.hover),
+                    border: Color::rgba(ink, ink, ink, 0.10),
+                    divider: Color::rgba(ink, ink, ink, 0.14),
+                    shadow: Color::rgba(0.0, 0.0, 0.0, base.elevation.panel_opacity),
+                    expanded_shadow: Color::rgba(0.0, 0.0, 0.0, base.elevation.expanded_opacity),
+                },
+                ..base.ctk
+            },
+            capy_color: CapyColors {
+                source_glass: color_from_glass(palette.glass.source),
+                switcher_glass: color_from_glass(palette.glass.switcher),
+                document_tab_glass: color_from_glass(palette.glass.document_tab),
+                drop_hint_body: accent.with_alpha(base.drop_hint_body_alpha),
+                drop_hint_border: accent.with_alpha(base.drop_hint_alpha),
+            },
+            ..base
+        }
     }
-}
 
-pub fn colors_for_theme(settings: &Settings, theme: Theme, platform: Platform) -> ResolvedColors {
-    let palette = settings.palette(theme, platform, None);
-    colors_from_palette(&palette, theme == Theme::Dark)
+    pub fn for_theme(settings: &Settings, theme: Theme, platform: Platform) -> Self {
+        Self::from_palette(&settings.palette(theme, platform, None), theme == Theme::Dark)
+    }
 }
 
 pub fn bounds_to_rect(b: Bounds) -> Rect {
@@ -407,5 +547,95 @@ pub fn rect_to_bounds(r: Rect) -> Bounds {
         y: r.y,
         width: r.width.max(0.0),
         height: r.height.max(0.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ctk::{Tokens, WidgetStyle};
+    use ctk_scene::Color;
+    use layer_ui::{Platform, Theme};
+
+    use super::{CAPY_TOKENS, CapyTokens, color_from_glass, color_from_hex};
+
+    #[test]
+    fn tokens_keep_every_old_theme_value_in_light_and_dark() {
+        let (t, ws) = (CAPY_TOKENS, WidgetStyle::new(&CAPY_TOKENS));
+        let capy = [
+            (t.radius.surface, 18.0), (t.spacing.panel_inset, 8.0), (t.tab_bar_height, 36.0), (t.tile_size, 36.0),
+            (t.tile_gap, 2.0), (t.control_height, 26.0), (t.radius.control, 13.0), (t.tab_grip_width, 20.0),
+            (t.elevation.panel_offset, 2.0), (t.elevation.panel_blur, 8.0), (t.elevation.panel_opacity, 0.16), (t.elevation.expanded_offset, 8.0),
+            (t.elevation.expanded_blur, 24.0), (t.elevation.expanded_opacity, 0.4), (t.drop_hint_radius, 0.0), (t.drop_hint_border, 2.0),
+            (t.drop_hint_body_alpha, 0.25), (t.drop_hint_alpha, 0.95), (t.border.thin, 0.75), (t.border.standard, 1.0),
+            (t.border.selected, 1.25), (t.border.emphasis, 1.5), (t.border.thumb, 2.0), (t.radius.hairline, 0.5),
+            (t.radius.tiny, 1.0), (t.radius.xs, 2.0), (t.radius.sm, 3.0), (t.radius.input, 5.0),
+            (t.radius.md, 6.0), (t.radius.tab, 8.0), (t.spacing.xs, 2.0), (t.spacing.sm, 4.0),
+            (t.spacing.md, 6.0), (t.spacing.lg, 8.0), (t.spacing.xl, 10.0), (t.spacing.pad_compact, 5.0),
+            (t.pad_drawer, 8.0), (t.spacing.separator, 1.0), (t.typography.xs.size, 10.0), (t.typography.sm.size, 10.5),
+            (t.typography.caption.size, 11.0), (t.typography.body.size, 11.5), (t.typography.label.size, 12.0), (t.typography.header.size, 12.5),
+            (t.typography.title.size, 13.0), (t.typography.body.weight, 400.0), (t.typography.label.weight, 500.0), (t.typography.title.weight, 600.0),
+            (t.typography.xs.line_height, 13.0), (t.typography.sm.line_height, 14.0), (t.typography.body.line_height, 15.0), (t.typography.label.line_height, 16.0),
+            (t.typography.header.line_height, 18.0), (t.typography.title.line_height, 20.0), (t.icon.xs, 10.0), (t.icon.chevron, 12.0),
+            (t.icon.sm, 14.0), (t.icon.md, 16.0), (t.icon.lg, 18.0), (t.icon.xl, 20.0),
+            (t.tab_min_width, 28.0), (t.tab_icon_only_width, 36.0), (t.tab_min_text_width, 56.0), (t.tab_natural_min_width, 64.0),
+            (t.tab_natural_max_width, 148.0), (t.tab_char_width, 7.2), (t.tab_measure_char_width, 7.4), (t.tab_measure_min_width, 52.0),
+            (t.tab_padding_x, 8.0), (t.tab_icon_gap, 6.0), (t.grip_dot_radius, 1.5), (t.grip_dot_spacing, 5.0),
+            (t.grip_dot_alpha, 0.45), (t.divider_hit_thickness, 10.0), (t.divider_hit_min_length, 12.0), (ws.slider.track_height, 6.0),
+            (ws.slider.thumb_diameter, 14.0), (ws.slider.toolbar_thumb_diameter, 12.0), (ws.slider.readout_min_width, 36.0), (ws.slider.readout_max_width, 80.0),
+            (ws.toggle_width, 40.0), (ws.toggle_height, 20.0), (ws.toggle_knob_diameter, 16.0), (ws.popup.pad_x, 6.0),
+            (ws.popup.pad_y, 6.0), (ws.popup.row_height, 28.0), (ws.popup.separator_height, 9.0), (ws.popup.min_width, 196.0),
+            (ws.popup.max_width, 280.0), (ws.popup.tooltip_pad_x, 9.0), (ws.popup.tooltip_pad_y, 5.0), (ws.popup.tooltip_min_width, 44.0),
+            (ws.popup.tooltip_max_width, 260.0), (ws.popup.tooltip_min_height, 24.0), (t.dirty_expand_pad, 4.0),
+        ];
+        let (t, ws) = (Tokens::dark(), WidgetStyle::new(&Tokens::dark()));
+        let ctk = [
+            (t.radius.surface, 14.0), (t.spacing.panel_inset, 6.0), (t.radius.control, 8.0), (t.elevation.panel_offset, 2.0),
+            (t.elevation.panel_blur, 6.0), (t.elevation.panel_opacity, 0.24), (t.elevation.expanded_offset, 6.0), (t.elevation.expanded_blur, 14.0),
+            (t.elevation.expanded_opacity, 0.34), (t.border.thin, 0.75), (t.border.standard, 1.0), (t.border.selected, 1.25),
+            (t.border.emphasis, 1.5), (t.border.thumb, 2.0), (t.radius.hairline, 0.5), (t.radius.tiny, 1.0),
+            (t.radius.xs, 2.0), (t.radius.sm, 3.0), (t.radius.input, 5.0), (t.radius.md, 6.0),
+            (t.radius.tab, 8.0), (t.spacing.xs, 2.0), (t.spacing.sm, 4.0), (t.spacing.md, 6.0),
+            (t.spacing.lg, 8.0), (t.spacing.xl, 10.0), (t.spacing.pad_compact, 5.0), (t.spacing.separator, 1.0),
+            (t.typography.xs.size, 10.0), (t.typography.sm.size, 10.5), (t.typography.caption.size, 11.0), (t.typography.body.size, 11.5),
+            (t.typography.label.size, 12.0), (t.typography.header.size, 12.5), (t.typography.title.size, 13.0), (t.typography.body.weight, 400.0),
+            (t.typography.label.weight, 500.0), (t.typography.title.weight, 600.0), (t.typography.xs.line_height, 13.0), (t.typography.sm.line_height, 14.0),
+            (t.typography.body.line_height, 15.0), (t.typography.label.line_height, 16.0), (t.typography.header.line_height, 18.0), (t.typography.title.line_height, 20.0),
+            (t.icon.xs, 10.0), (t.icon.chevron, 12.0), (t.icon.sm, 14.0), (t.icon.md, 16.0),
+            (t.icon.lg, 18.0), (t.icon.xl, 20.0), (ws.slider.track_height, 6.0), (ws.slider.thumb_diameter, 14.0),
+            (ws.slider.toolbar_thumb_diameter, 12.0), (ws.slider.readout_min_width, 36.0), (ws.slider.readout_max_width, 80.0), (ws.toggle_width, 40.0),
+            (ws.toggle_height, 20.0), (ws.toggle_knob_diameter, 16.0), (ws.popup.pad_x, 6.0), (ws.popup.pad_y, 6.0),
+            (ws.popup.row_height, 28.0), (ws.popup.separator_height, 9.0), (ws.popup.min_width, 196.0), (ws.popup.max_width, 280.0),
+            (ws.popup.tooltip_pad_x, 9.0), (ws.popup.tooltip_pad_y, 5.0), (ws.popup.tooltip_min_width, 44.0), (ws.popup.tooltip_max_width, 260.0),
+            (ws.popup.tooltip_min_height, 24.0),
+        ];
+        for (i, &(new, old)) in capy.iter().chain(ctk.iter()).enumerate() {
+            assert_eq!(new.to_bits(), f32::to_bits(old), "token {i}");
+        }
+        for platform in [Platform::Gtk, Platform::Web, Platform::Windows, Platform::Mac, Platform::Ios, Platform::Android] {
+            for theme in [Theme::Dark, Theme::Light] {
+                let (settings, dark) = (layer_ui::Settings::default(), theme == Theme::Dark);
+                let p = settings.palette(theme, platform, None);
+                let n = CapyTokens::for_theme(&settings, theme, platform);
+                let (c, x, accent) = (n.color, n.capy_color, color_from_hex(p.accent, 1.0));
+                let ink = if dark { 1.0 } else { 0.0 };
+                let glass = |g| color_from_glass(g);
+                for (new, old) in [
+                    (c.surface, glass(p.glass.panel)), (c.surface_strip, glass(p.glass.strip)), (c.surface_subtle, glass(p.glass.chip)),
+                    (c.selection, glass(p.glass.selection)), (c.text, color_from_hex(p.text, 1.0)),
+                    (c.secondary_text, color_from_hex(p.settings_secondary, 1.0)), (c.accent, accent),
+                    (c.accent_fg, color_from_hex(p.accent_foreground, 1.0)), (c.scrim, glass(p.dialogs.scrim)),
+                    (c.destructive_fill, c.destructive.with_alpha(0.15)), (c.error, color_from_hex(p.error, 1.0)),
+                    (c.control_fill, glass(p.control_fill)), (c.control_hover, glass(p.controls.hover)),
+                    (c.border, Color::rgba(ink, ink, ink, 0.10)), (c.divider, Color::rgba(ink, ink, ink, 0.14)),
+                    (c.shadow, Color::rgba(0.0, 0.0, 0.0, 0.16)), (c.expanded_shadow, Color::rgba(0.0, 0.0, 0.0, 0.4)),
+                    (x.source_glass, glass(p.glass.source)), (x.switcher_glass, glass(p.glass.switcher)),
+                    (x.document_tab_glass, glass(p.glass.document_tab)), (x.drop_hint_body, accent.with_alpha(0.25)),
+                    (x.drop_hint_border, accent.with_alpha(0.95)),
+                ] {
+                    assert_eq!(new, old, "{platform:?} {theme:?}");
+                }
+                assert_eq!((c.dark, c.destructive.0[3]), (dark, 1.0));
+            }
+        }
     }
 }

@@ -1,17 +1,19 @@
+use std::sync::Arc;
+
 use ctk_scene::{
     ClipId, ClipNode, ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
     HitTestRegions, Radii, Rect, SceneTransaction, ScrollId, ScrollNode, ScrollTree, ShapeKind,
     Size, SyncedScrollOffset, TextAlign, TransformId, TransformTree,
 };
 
-use crate::dispatch::{CaptureAction, InputDispatcher};
+use crate::dispatch::{CaptureAction, Effect, InputDispatcher};
 use crate::hit::{HitEntry, HitShape};
 use crate::retained::SubtreeCache;
 use crate::{
     CompositorMotionState, EventResponse, MouseButton, OwnedHits, PointerEvent, PointerPhase,
-    PointerSource, ResolvedColors, RetainedSubtree, RoutedHit, ScrollAreaKey, ScrollController,
+    PointerSource, RetainedSubtree, RoutedHit, ScrollAreaKey, ScrollController,
     ScrollHitOffset, ScrollView, SliderController, SliderGroup, SliderHit, SubtreeBuilder,
-    SubtreeSpliceTarget, SubtreeTransform, ThemeMetrics, rect_bits, slider_thumb_offset,
+    SubtreeSpliceTarget, SubtreeTransform, Tokens, rect_bits, slider_thumb_offset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +193,29 @@ fn slider_controller_tracks_optimistic_value_and_reconciles_by_seq() {
 }
 
 #[test]
+fn event_response_merge_keeps_every_effect_in_emission_order() {
+    let mut transforms = TransformTree::new();
+    let a = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let b = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let mut resp: EventResponse<()> =
+        EventResponse::consumed().with_effect(Effect::OverrideTransform(a, [1.0, 2.0]));
+    resp.merge(
+        EventResponse::default()
+            .with_effect(Effect::OverrideTransform(b, [3.0, 4.0]))
+            .with_clear_override_opt(Some(a))
+            .with_clear_override_opt(None),
+    );
+    assert_eq!(
+        resp.effects,
+        vec![
+            Effect::OverrideTransform(a, [1.0, 2.0]),
+            Effect::OverrideTransform(b, [3.0, 4.0]),
+            Effect::ClearOverride(a),
+        ]
+    );
+}
+
+#[test]
 fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let area = ScrollAreaKey(42);
     let mut scroll: ScrollController<&str> = ScrollController::new(area);
@@ -207,23 +232,23 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let down = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000, Some("tap"));
     assert!(down.consumed);
     let small = scroll.move_drag([50.0, 98.0], 5_000_000);
-    assert!(small.compositor_override.is_none());
+    assert!(small.effects.is_empty());
     let up = scroll.end_drag(10_000_000);
     assert_eq!(up.messages, vec!["tap"]);
-    assert!(up.start_scroll_fling.is_none());
+    assert!(!up.effects.iter().any(|e| matches!(e, Effect::StartFling(_))));
 
     let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000, Some("tap"));
     let mv = scroll.move_drag([50.0, 140.0], 36_000_000);
-    assert_eq!(mv.compositor_override, Some((tx, [0.0, -60.0])));
+    assert_eq!(mv.effects, vec![Effect::ScrollTo(area, 60.0), Effect::OverrideTransform(tx, [0.0, -60.0])]);
     let up_fling = scroll.end_drag(40_000_000);
     assert!(up_fling.messages.is_empty());
-    let fling = up_fling.start_scroll_fling.expect("scroll fling");
+    let Some(Effect::StartFling(fling)) = up_fling.effects.last().copied() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
     let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000, None);
     let cancel = scroll.cancel_drag();
-    assert_eq!(cancel.clear_compositor_override, Some(tx));
+    assert_eq!(cancel.effects, vec![Effect::ClearOverride(tx)]);
     assert!(!scroll.has_active_drag());
 }
 
@@ -256,7 +281,7 @@ fn motion_bounds_include_descendant_transforms_for_nested_sliders_and_scrolls() 
     let before = list.commands[0].world_bounds(&transforms);
 
     let mut scene = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms,
         clips: ClipTree::new(),
         effects: EffectTree::new(),
@@ -281,8 +306,8 @@ fn motion_bounds_include_descendant_transforms_for_nested_sliders_and_scrolls() 
     assert!(union_dirty.contains([before.x + 1.0, before.y + 1.0]));
     assert!(union_dirty.contains([after.x + 1.0, after.y + 1.0]));
 
-    let theme = ThemeMetrics::DEFAULT;
-    assert!(theme.shadow_bounds(track, true).width > theme.shadow_bounds(track, false).width);
+    let elevation = Tokens::dark().elevation;
+    assert!(elevation.shadow_bounds(track, true).width > elevation.shadow_bounds(track, false).width);
 }
 
 #[test]
@@ -326,7 +351,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         )
         .expect("slider cancel");
     assert_eq!(cancel.capture, CaptureAction::Release);
-    assert_eq!(cancel.clear_compositor_override, Some(tx));
+    assert_eq!(cancel.effects, vec![Effect::ClearOverride(tx)]);
     assert_eq!(cancel.messages, vec![(1, PointerPhase::Cancel, 20.0)]);
     assert!(!group.has_active());
 
@@ -401,14 +426,14 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         HitEntry {
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             shape: HitShape::Rect,
-            blocks_canvas: true,
+            opaque: true,
             scroll_id: None,
             target: ToyHit::ScrollViewport { scroll_id: local_scroll },
         },
         HitEntry {
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             shape: HitShape::Rect,
-            blocks_canvas: true,
+            opaque: true,
             scroll_id: Some(local_scroll),
             target: ToyHit::Row { id: 9, rect: Rect::new(5.0, 50.0, 90.0, 20.0) },
         },
@@ -507,36 +532,6 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     assert!(hits.is_empty());
 }
 
-fn test_colors(dark: bool) -> ResolvedColors {
-    ResolvedColors {
-        dark,
-        panel_glass: [0.2, 0.2, 0.2, 0.8],
-        strip_glass: [0.2, 0.2, 0.2, 0.8],
-        source_glass: [0.2, 0.2, 0.2, 0.8],
-        chip_glass: [0.2, 0.2, 0.2, 0.8],
-        switcher_glass: [0.2, 0.2, 0.2, 0.8],
-        selection_glass: [0.3, 0.3, 0.4, 0.8],
-        header_selection_glass: [0.3, 0.3, 0.4, 0.8],
-        document_tab_glass: [0.2, 0.2, 0.2, 0.8],
-        text: [1.0; 4],
-        secondary_text: [0.7, 0.7, 0.7, 1.0],
-        accent: [0.3, 0.6, 1.0, 1.0],
-        accent_fg: [1.0; 4],
-        dialog_scrim: [0.0, 0.0, 0.0, 0.5],
-        destructive: [0.9, 0.2, 0.2, 1.0],
-        destructive_fill: [0.9, 0.2, 0.2, 0.15],
-        error: [0.9, 0.2, 0.2, 1.0],
-        control_fill: [0.25, 0.25, 0.25, 1.0],
-        control_hover: [0.3, 0.3, 0.3, 1.0],
-        border: [1.0, 1.0, 1.0, 0.1],
-        divider_line: [1.0, 1.0, 1.0, 0.14],
-        shadow: [0.0, 0.0, 0.0, 0.24],
-        expanded_shadow: [0.0, 0.0, 0.0, 0.34],
-        drop_hint_body: [0.3, 0.6, 1.0, 0.16],
-        drop_hint_border: [0.3, 0.6, 1.0, 0.72],
-    }
-}
-
 #[test]
 fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_and_transforms() {
     let mut cache: SubtreeCache<u32, ToyHit, Owner> = SubtreeCache::default();
@@ -548,10 +543,10 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let base_rect = Rect::new(10.0, 20.0, 120.0, 80.0);
     assert_ne!(rect_bits(base_rect), rect_bits(base_rect.translate(1.0, 0.0)));
 
-    let colors = test_colors(true);
+    let tokens = Tokens::dark();
 
     let make_subtree = |rev: u64| -> RetainedSubtree<ToyHit, Owner> {
-        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0);
+        let mut builder: SubtreeBuilder<ToyHit, Owner> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
         builder.push_root_transform(root_tx);
         builder.transforms.push(SubtreeTransform {
             id: child_tx,
@@ -567,10 +562,9 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             [1.0, 1.0, 1.0, 0.1],
             1.0,
             false,
-            GlassMode::StillCanvasBlur,
+            GlassMode::StillContentBlur,
             true,
-            &colors,
-            &ThemeMetrics::DEFAULT,
+            &tokens,
             root_tx,
             EffectId::ROOT,
         );
@@ -840,6 +834,26 @@ fn a11y_tree_builder_assembles_parents_focus_and_keyed_owners() {
 }
 
 #[test]
+fn deferred_a11y_nodes_land_where_their_owner_places_them() {
+    let (root, group, grip, a_content, b_slider, b_content) =
+        (accesskit::NodeId(1), accesskit::NodeId(2), accesskit::NodeId(3), accesskit::NodeId(4), accesskit::NodeId(5), accesskit::NodeId(6));
+    let node = || accesskit::Node::new(accesskit::Role::Button);
+    let mut tree = crate::TreeBuilder::<&str>::new(root, root);
+    tree.defer("a", Some(group), a_content, node());
+    tree.defer("b", Some(group), b_content, node());
+    tree.push_child(root, group, accesskit::Node::new(accesskit::Role::Group));
+    tree.push_child(group, grip, node());
+    tree.emit_deferred(&"a");
+    tree.emit_keyed("b", |t| {
+        t.push_child(group, b_slider, node());
+    });
+    let built = tree.finish(accesskit::Node::new(accesskit::Role::Window));
+    assert_eq!((built.owners.owner_of(a_content), built.owners.owner_of(b_content)), (Some("a"), Some("b")));
+    let nodes: std::collections::HashMap<_, _> = built.update.nodes.into_iter().collect();
+    assert_eq!(nodes[&group].children(), &[grip, a_content, b_slider, b_content]);
+}
+
+#[test]
 fn placement_places_flips_aligns_and_clamps_within_viewport() {
     let vp = Rect::new(0.0, 0.0, 1600.0, 1000.0);
     let below = crate::place_anchored(crate::PlacementRequest::new(
@@ -901,7 +915,7 @@ fn placement_places_flips_aligns_and_clamps_within_viewport() {
         1,
         "Brush Tip".into(),
         Rect::new(1580.0, 985.0, 0.0, 0.0),
-        &crate::PopupStyle::default(),
+        &crate::PopupStyle::new(&Tokens::dark()),
         0,
     );
     assert_eq!(popup.anchor_rect, Rect::new(1580.0, 985.0, 1.0, 1.0));
@@ -1067,7 +1081,7 @@ impl crate::Component for ToyComponent {
         _hit_rect: Rect,
         input: crate::ComponentInput<'_>,
     ) -> EventResponse<ToyMsg> {
-        let crate::ComponentInput::Pointer(ev) = input else {
+        let crate::ComponentInput::Pointer(ev, _) = input else {
             return EventResponse::ignored();
         };
         ctx.routed_events += 1;
@@ -1362,15 +1376,15 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
 }
 
 #[test]
-fn slider_and_widget_props_paint_expected_commands_and_layouts() {
-    let colors = test_colors(true);
-    let slider_style = crate::SliderStyle::default();
-    let widget_style = crate::WidgetStyle::default();
+fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
+    let colors = Tokens::dark().color;
+    let slider_style = crate::SliderStyle::new(&Tokens::dark());
+    let widget_style = crate::WidgetStyle::new(&Tokens::dark());
     let mut transforms = TransformTree::new();
     let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let thumb_tx = transforms.push(Some(tx), [0.0, 0.0], [1.0, 1.0]);
-    let mut base_clips = ClipTree::new();
-    let clip = Some(base_clips.push(ClipNode {
+    let mut clips = ClipTree::new();
+    let clip = Some(clips.push(ClipNode {
         parent: None,
         rect: Rect::new(0.0, 0.0, 400.0, 300.0),
         radii: Radii::ZERO,
@@ -1378,22 +1392,25 @@ fn slider_and_widget_props_paint_expected_commands_and_layouts() {
     }));
     let mut effects = EffectTree::new();
     let effect = effects.push(Some(EffectId::ROOT), 0.9);
+    let mut list;
+    let paint = |widget: &mut dyn crate::Widget, clips: &mut ClipTree| {
+        let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+        crate::paint_widget(widget, &mut list, clips, tx, clip, effect);
+        list
+    };
 
-    let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
     let labeled_rect = Rect::new(10.0, 20.0, 200.0, 36.0);
-    let labeled_layout = crate::LabeledSliderProps {
+    let mut labeled = crate::LabeledSlider {
         colors: &colors,
         style: &slider_style,
         label: "Opacity",
         readout: "50%",
         fill: 0.5,
         rect: labeled_rect,
-        transform: tx,
         thumb_transform: thumb_tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    };
+    let labeled_layout = labeled.geometry();
+    list = paint(&mut labeled, &mut clips);
     assert!(labeled_layout.label_rect.max_x() < labeled_layout.readout_rect.x);
     assert!(labeled_layout.track_rect.y > labeled_layout.label_rect.y);
     assert_eq!(list.commands.len(), 5);
@@ -1410,82 +1427,49 @@ fn slider_and_widget_props_paint_expected_commands_and_layouts() {
         DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, clip: c, effect: e, .. }
             if *transform == thumb_tx && *c == clip && *e == effect
     ));
+    labeled.fill = 0.0;
+    labeled.readout = "0%";
+    assert_eq!(paint(&mut labeled, &mut clips).commands.len(), 4);
 
-    list.clear();
-    crate::LabeledSliderProps {
-        colors: &colors,
-        style: &slider_style,
-        label: "Opacity",
-        readout: "0%",
-        fill: 0.0,
-        rect: labeled_rect,
-        transform: tx,
-        thumb_transform: thumb_tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
-    assert_eq!(list.commands.len(), 4);
-
-    list.clear();
-    let mut clips = ClipTree::new();
-    let parent_clip = clips.push(ClipNode {
+    let mut compact_clips = ClipTree::new();
+    let parent_clip = compact_clips.push(ClipNode {
         parent: None,
         rect: Rect::new(0.0, 0.0, 400.0, 300.0),
         radii: Radii::ZERO,
         transform: tx,
     });
-    let compact_rect = Rect::new(10.0, 70.0, 90.0, 24.0);
-    let compact_text_rect = crate::CompactSliderProps {
+    let mut compact = crate::CompactSlider {
         colors: &colors,
         style: &slider_style,
         readout: "60%",
         fill: 0.6,
         enabled: true,
-        rect: compact_rect,
-        transform: tx,
+        rect: Rect::new(10.0, 70.0, 90.0, 24.0),
         thumb_transform: thumb_tx,
-        clip: Some(parent_clip),
-        effect,
-    }
-    .paint(&mut list, &mut clips);
-    let clip_ids: Vec<ClipId> = clips.ids().collect();
+    };
+    let mut compact_list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+    crate::paint_widget(&mut compact, &mut compact_list, &mut compact_clips, tx, Some(parent_clip), effect);
+    let clip_ids: Vec<ClipId> = compact_clips.ids().collect();
     assert_eq!(clip_ids.len(), 2);
     let fill_clip = clip_ids[1];
-    assert_eq!(clips.get(fill_clip).unwrap().parent, Some(parent_clip));
-    assert_eq!(list.commands.len(), 3);
-    assert_eq!(compact_text_rect.height, slider_style.compact_text_height);
+    assert_eq!(compact_clips.get(fill_clip).unwrap().parent, Some(parent_clip));
+    assert_eq!(compact_list.commands.len(), 3);
+    assert_eq!(compact.text_rect().height, slider_style.compact_text_height);
     assert!(matches!(
-        &list.commands[1],
+        &compact_list.commands[1],
         DrawCmd::QuadSdf { transform, clip: Some(c), .. } if *transform == thumb_tx && *c == fill_clip
     ));
     assert!(matches!(
-        &list.commands[2],
-        DrawCmd::TextRun(run) if run.text.as_ref() == "60%" && run.color == colors.text
+        &compact_list.commands[2],
+        DrawCmd::TextRun(run) if run.text.as_ref() == "60%" && run.color == colors.text.0
     ));
+    compact.fill = 0.0;
+    compact.enabled = false;
+    let disabled = paint(&mut compact, &mut compact_clips);
+    assert_eq!(disabled.commands.len(), 2);
+    assert!(matches!(&disabled.commands[1], DrawCmd::TextRun(run) if run.color == colors.secondary_text.0));
 
-    list.clear();
-    crate::CompactSliderProps {
-        colors: &colors,
-        style: &slider_style,
-        readout: "0%",
-        fill: 0.0,
-        enabled: false,
-        rect: compact_rect,
-        transform: tx,
-        thumb_transform: thumb_tx,
-        clip: Some(parent_clip),
-        effect,
-    }
-    .paint(&mut list, &mut clips);
-    assert_eq!(list.commands.len(), 2);
-    assert!(matches!(
-        &list.commands[1],
-        DrawCmd::TextRun(run) if run.color == colors.secondary_text
-    ));
-
-    list.clear();
-    let vert_track = crate::AxisSliderProps {
+    let mut axis = crate::AxisSlider {
         colors: &colors,
         style: &slider_style,
         readout: "48px",
@@ -1493,122 +1477,67 @@ fn slider_and_widget_props_paint_expected_commands_and_layouts() {
         vertical: true,
         rect: Rect::new(10.0, 10.0, 44.0, 140.0),
         radius: 10.0,
-        transform: tx,
         thumb_transform: thumb_tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    };
+    let vert_track = axis.track_rect();
+    list = paint(&mut axis, &mut clips);
     assert!(vert_track.height > vert_track.width);
     assert_eq!(list.commands.len(), 5);
     assert!(matches!(
         &list.commands[4],
         DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, .. } if *transform == thumb_tx
     ));
-
-    list.clear();
-    let horiz_track = crate::AxisSliderProps {
-        colors: &colors,
-        style: &slider_style,
-        readout: "48px",
-        fill: 0.25,
-        vertical: false,
-        rect: Rect::new(10.0, 10.0, 180.0, 36.0),
-        radius: 10.0,
-        transform: tx,
-        thumb_transform: thumb_tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    axis.vertical = false;
+    axis.fill = 0.25;
+    axis.rect = Rect::new(10.0, 10.0, 180.0, 36.0);
+    let horiz_track = axis.track_rect();
     assert!(horiz_track.width > horiz_track.height);
-    assert_eq!(list.commands.len(), 5);
+    assert_eq!(paint(&mut axis, &mut clips).commands.len(), 5);
 
-    list.clear();
     let sep_rect = Rect::new(12.0, 90.0, 160.0, 1.0);
-    crate::SeparatorProps {
-        colors: &colors,
-        rect: sep_rect,
-        transform: tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    list = paint(&mut crate::Separator { colors: &colors, rect: sep_rect }, &mut clips);
     assert_eq!(list.commands.len(), 1);
     assert!(matches!(
         &list.commands[0],
         DrawCmd::QuadSdf { rect, radii, fill, transform, clip: c, effect: e, .. }
-            if *rect == sep_rect && *radii == Radii::ZERO && *fill == colors.border && *transform == tx && *c == clip && *e == effect
+            if *rect == sep_rect && *radii == Radii::ZERO && *fill == colors.border.0 && *transform == tx && *c == clip && *e == effect
     ));
 
-    list.clear();
     let menu_rect = Rect::new(10.0, 110.0, 180.0, 28.0);
-    let with_icon = crate::MenuButtonProps {
+    let mut menu = crate::MenuButton {
         colors: &colors,
         style: &widget_style,
         rect: menu_rect,
         icon: Some("brush-symbolic"),
         label: "Normal",
-        transform: tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    };
+    let with_icon = menu.geometry();
     assert!(with_icon.icon_rect.is_some());
     assert!(with_icon.text_rect.x > with_icon.icon_rect.unwrap().max_x());
     assert!(with_icon.chevron_rect.x > with_icon.text_rect.max_x());
-    assert_eq!(list.commands.len(), 4);
-
-    list.clear();
-    let without_icon = crate::MenuButtonProps {
-        colors: &colors,
-        style: &widget_style,
-        rect: menu_rect,
-        icon: None,
-        label: "Multiply",
-        transform: tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    assert_eq!(paint(&mut menu, &mut clips).commands.len(), 4);
+    menu.icon = None;
+    menu.label = "Multiply";
+    let without_icon = menu.geometry();
     assert!(without_icon.icon_rect.is_none());
     assert_eq!(without_icon.text_rect.x, menu_rect.x + 8.0);
-    assert_eq!(list.commands.len(), 3);
+    assert_eq!(paint(&mut menu, &mut clips).commands.len(), 3);
 
     let toggle_rect = Rect::new(150.0, 150.0, 40.0, 20.0);
-    list.clear();
-    crate::ToggleSwitchProps {
-        colors: &colors,
-        style: &widget_style,
-        rect: toggle_rect,
-        on: false,
-        transform: tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    let mut toggle = crate::ToggleSwitch { colors: &colors, style: &widget_style, rect: toggle_rect, on: false };
+    list = paint(&mut toggle, &mut clips);
     let (off_pill_fill, off_knob_x) = match (&list.commands[0], &list.commands[1]) {
         (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
         _ => panic!("expected two quads for toggle switch"),
     };
-    assert_eq!(off_pill_fill, colors.control_fill);
-
-    list.clear();
-    crate::ToggleSwitchProps {
-        colors: &colors,
-        style: &widget_style,
-        rect: toggle_rect,
-        on: true,
-        transform: tx,
-        clip,
-        effect,
-    }
-    .paint(&mut list);
+    assert_eq!(off_pill_fill, colors.control_fill.0);
+    toggle.on = true;
+    list = paint(&mut toggle, &mut clips);
     let (on_pill_fill, on_knob_x) = match (&list.commands[0], &list.commands[1]) {
         (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
         _ => panic!("expected two quads for toggle switch"),
     };
-    assert_eq!(on_pill_fill, colors.accent);
+    assert_eq!(on_pill_fill, colors.accent.0);
     assert!(on_knob_x > off_knob_x);
 }
 
@@ -1626,41 +1555,37 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         icon: [0.95, 0.95, 0.96, 1.0],
     };
 
-    let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-    let buttons = crate::WindowControlsProps {
-        metrics,
-        viewport_width: 1200.0,
-        chrome: crate::WindowChromeState::default(),
-        hovered: Some(crate::WindowControlButton::Minimize),
-        pressed: Some(crate::WindowControlButton::Close),
-        colors: wc_colors,
-        effect: EffectId::ROOT,
-    }
-    .paint(&mut list);
+    let paint_controls = |chrome: crate::WindowChromeState| {
+        let buttons = metrics.buttons(1200.0, chrome);
+        let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
+        let mut controls = crate::WindowControls {
+            buttons: &buttons,
+            metrics,
+            maximized: chrome.maximized,
+            states: [
+                crate::Interaction::HOVER,
+                crate::Interaction::NONE,
+                crate::Interaction::PRESSED | crate::Interaction::HOVER,
+            ],
+            colors: wc_colors,
+        };
+        crate::paint_widget(&mut controls, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
+        (buttons, list)
+    };
+    let (buttons, list) = paint_controls(crate::WindowChromeState::default());
     assert_eq!(buttons.len(), 3);
     assert_eq!(list.commands.len(), 6);
-
-    list.clear();
-    let fullscreen_buttons = crate::WindowControlsProps {
-        metrics,
-        viewport_width: 1200.0,
-        chrome: crate::WindowChromeState::from_flags(
-            false,
-            true,
-            crate::TiledEdges::default(),
-            crate::WindowCapabilities::default(),
-        ),
-        hovered: None,
-        pressed: None,
-        colors: wc_colors,
-        effect: EffectId::ROOT,
-    }
-    .paint(&mut list);
+    let (fullscreen_buttons, list) = paint_controls(crate::WindowChromeState::from_flags(
+        false,
+        true,
+        crate::TiledEdges::default(),
+        crate::WindowCapabilities::default(),
+    ));
     assert!(fullscreen_buttons.is_empty());
     assert!(list.commands.is_empty());
 
-    let popup_style = crate::PopupStyle::default();
-    let mut menu: crate::PopupModel<&str, u32> = crate::PopupModel::from_sections(
+    let popup_style = crate::PopupStyle::new(&Tokens::dark());
+    let menu: crate::PopupModel<&str, u32> = crate::PopupModel::from_sections(
         1,
         "edit",
         "Edit".into(),
@@ -1696,19 +1621,19 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         &popup_style,
         10,
     );
-    menu.hovered_item = Some(0);
-    let dark_colors = test_colors(true);
-    let menu_scene = crate::PopupSceneProps {
+    let dark_colors = Tokens::dark().color;
+    let menu_scene = crate::PopupView {
         popup: &menu,
+        hovered_item: Some(0),
         colors: &dark_colors,
         style: &popup_style,
         scale: 2.0,
     }
-    .paint();
+    .scene();
     assert!(menu_scene.full_redraw);
     assert_eq!(menu_scene.display_list.scale, 2.0);
     assert_eq!(menu_scene.hit_regions.0.len(), 1);
-    assert!(menu_scene.hit_regions.0[0].blocks_canvas);
+    assert!(menu_scene.hit_regions.0[0].opaque);
     let icons: Vec<&str> = menu_scene
         .display_list
         .commands
@@ -1737,18 +1662,289 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         &popup_style,
         20,
     );
-    let light_colors = test_colors(false);
-    let tooltip_scene = crate::PopupSceneProps {
+    let light_colors = Tokens::light().color;
+    let tooltip_scene = crate::PopupView {
         popup: &tooltip,
+        hovered_item: None,
         colors: &light_colors,
         style: &popup_style,
         scale: 0.25,
     }
-    .paint();
+    .scene();
     assert_eq!(tooltip_scene.display_list.scale, 0.5);
     assert_eq!(tooltip_scene.display_list.commands.len(), 2);
     assert!(matches!(
         &tooltip_scene.display_list.commands[1],
         DrawCmd::TextRun(run) if run.text.as_ref() == "Brush Tip" && run.align == TextAlign::Center
     ));
+}
+
+#[test]
+fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
+    use accesskit::{Node, NodeId, Role};
+    use ctk_scene::{ClipTree, DisplayList, ScrollTree, Size, TransformTree};
+
+    struct DeclCtx {
+        visible: bool,
+        translation: [f32; 2],
+    }
+
+    struct DeclComp;
+
+    impl crate::Component for DeclComp {
+        type Key = u32;
+        type Ctx<'a> = DeclCtx;
+        type Target = ();
+        type Msg = ();
+
+        fn key(&self) -> u32 { 1 }
+        fn visible(&self, ctx: &DeclCtx) -> bool { ctx.visible }
+        fn translation(&self, ctx: &DeclCtx) -> [f32; 2] { ctx.translation }
+        fn fingerprint(&self, _ctx: &DeclCtx) -> u64 { 1 }
+
+        fn build(&mut self, _ctx: &DeclCtx, out: &mut crate::SubtreeBuilder<(), u32>) {
+            out.push_a11y(Some(NodeId(1)), NodeId(10), || {
+                let mut btn = Node::new(Role::Button);
+                btn.set_label("OK");
+                btn.set_bounds(accesskit::Rect::new(10.0, 20.0, 90.0, 50.0));
+                btn
+            });
+            out.request_a11y_focus(crate::FocusPriority::MODAL, NodeId(10));
+        }
+    }
+
+    let mut host = crate::Components::new();
+    host.push(DeclComp);
+
+    let run_build = |host: &mut crate::Components<DeclComp>, ctx: &DeclCtx| {
+        let mut transforms = TransformTree::new();
+        let mut clips = ClipTree::new();
+        let mut scrolls = ScrollTree::new();
+        let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+        let mut hits = crate::OwnedHits::new();
+        let mut backdrops = Vec::new();
+        let mut target = crate::SubtreeSpliceTarget {
+            transforms: &mut transforms,
+            clips: &mut clips,
+            scrolls: &mut scrolls,
+            list: &mut list,
+            hits: &mut hits,
+            still_backdrops: &mut backdrops,
+        };
+        host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target, |t, _, _, _| *t);
+    };
+
+    let ctx0 = DeclCtx { visible: true, translation: [30.0, 40.0] };
+    run_build(&mut host, &ctx0);
+    assert_eq!(host.revision(&1), Some(1));
+    let tree0 = host.build_accessibility(&ctx0, crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
+    assert_eq!(tree0.focus, NodeId(10));
+    let btn0 = &tree0.nodes.iter().find(|(id, _)| *id == NodeId(10)).unwrap().1;
+    assert_eq!(btn0.bounds(), Some(accesskit::Rect::new(40.0, 60.0, 120.0, 90.0)));
+
+    let ctx1 = DeclCtx { visible: true, translation: [100.0, 0.0] };
+    run_build(&mut host, &ctx1);
+    assert_eq!(host.revision(&1), Some(1));
+    let tree1 = host.build_accessibility(&ctx1, crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
+    let btn1 = &tree1.nodes.iter().find(|(id, _)| *id == NodeId(10)).unwrap().1;
+    assert_eq!(btn1.bounds(), Some(accesskit::Rect::new(110.0, 20.0, 190.0, 50.0)));
+
+    let ctx_hidden = DeclCtx { visible: false, translation: [0.0, 0.0] };
+    run_build(&mut host, &ctx_hidden);
+    let tree_hidden = host.build_accessibility(&ctx_hidden, crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
+    assert!(!tree_hidden.nodes.iter().any(|(id, _)| *id == NodeId(10)));
+    assert_eq!(tree_hidden.focus, NodeId(1));
+}
+
+#[test]
+fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
+    use accesskit::{Node, NodeId, Role};
+    use std::cell::Cell;
+
+    struct DeclCtx {
+        constructed: Cell<u32>,
+    }
+
+    struct DeclComp;
+
+    impl crate::Component for DeclComp {
+        type Key = u32;
+        type Ctx<'a> = DeclCtx;
+        type Target = ();
+        type Msg = ();
+
+        fn key(&self) -> u32 { 1 }
+        fn fingerprint(&self, _ctx: &DeclCtx) -> u64 { 1 }
+
+        fn build(&mut self, ctx: &DeclCtx, out: &mut crate::SubtreeBuilder<(), u32>) {
+            out.push_a11y(Some(NodeId(1)), NodeId(10), || {
+                ctx.constructed.set(ctx.constructed.get() + 1);
+                Node::new(Role::Button)
+            });
+        }
+    }
+
+    let mut host = crate::Components::new();
+    host.push(DeclComp);
+    let ctx = DeclCtx { constructed: Cell::new(0) };
+    let build = |host: &mut crate::Components<DeclComp>| {
+        let mut transforms = TransformTree::new();
+        let mut clips = ClipTree::new();
+        let mut scrolls = ScrollTree::new();
+        let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+        let mut hits = crate::OwnedHits::new();
+        let mut backdrops = Vec::new();
+        let mut target = crate::SubtreeSpliceTarget {
+            transforms: &mut transforms,
+            clips: &mut clips,
+            scrolls: &mut scrolls,
+            list: &mut list,
+            hits: &mut hits,
+            still_backdrops: &mut backdrops,
+        };
+        host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target, |t, _, _, _| *t);
+    };
+    let has_button = |host: &crate::Components<DeclComp>| {
+        host.build_accessibility(&ctx, crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window))
+            .nodes
+            .iter()
+            .any(|(id, _)| *id == NodeId(10))
+    };
+
+    assert!(!host.set_accessibility_active(false));
+    build(&mut host);
+    build(&mut host);
+    assert_eq!((ctx.constructed.get(), host.revision(&1)), (0, Some(1)));
+
+    assert!(host.set_accessibility_active(true));
+    build(&mut host);
+    build(&mut host);
+    assert_eq!((ctx.constructed.get(), host.revision(&1)), (1, Some(2)));
+    assert!(has_button(&host));
+
+    assert!(!host.set_accessibility_active(false));
+    build(&mut host);
+    assert!(!host.set_accessibility_active(true));
+    assert_eq!((ctx.constructed.get(), host.revision(&1)), (1, Some(2)));
+    assert!(has_button(&host));
+}
+
+#[test]
+fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
+    use accesskit::{Action, ActionRequest, Node, NodeId, Role};
+    use ctk_scene::{ClipTree, DisplayList, ScrollTree, Size, TransformTree};
+
+    let mut host = crate::Components::new();
+    let btn_rect = Rect::new(10.0, 10.0, 80.0, 30.0);
+    let sl_rect = Rect::new(120.0, 10.0, 100.0, 30.0);
+    host.push(ToyComponent::Button(ToyButton {
+        rect: btn_rect,
+        tx: TransformId::ROOT,
+        node_id: NodeId(10),
+        builds: 0,
+        pointer_calls: 0,
+        a11y_calls: 0,
+    }));
+    host.push(ToyComponent::Slider(ToySlider {
+        rect: sl_rect,
+        node_id: NodeId(20),
+        dragging: false,
+        builds: 0,
+        pointer_calls: 0,
+        a11y_calls: 0,
+    }));
+
+    let mut ctx = ToyCtx {
+        button_gen: 1,
+        slider_gen: 1,
+        button_offset: [0.0, 0.0],
+        slider_visible: true,
+        root_a11y: NodeId(1),
+        label: "Apply",
+        routed_events: 0,
+    };
+    let mut transforms = TransformTree::new();
+    let mut clips = ClipTree::new();
+    let mut scrolls = ScrollTree::new();
+    let mut list = DisplayList::new(Size::new(300.0, 100.0), 1.0);
+    let mut hits = crate::OwnedHits::new();
+    let mut backdrops = Vec::new();
+    let mut target = crate::SubtreeSpliceTarget {
+        transforms: &mut transforms,
+        clips: &mut clips,
+        scrolls: &mut scrolls,
+        list: &mut list,
+        hits: &mut hits,
+        still_backdrops: &mut backdrops,
+    };
+    host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target, |t, _, _, _| t.clone());
+    let _ = host.build_accessibility(
+        &ctx,
+        crate::TreeBuilder::new(NodeId(1), NodeId(1)),
+        Node::new(Role::Window),
+    );
+
+    let ptr = |phase, pos| PointerEvent {
+        source: PointerSource::Mouse { button: MouseButton::Primary },
+        phase,
+        pos,
+        viewport: [300.0, 100.0],
+        now_ns: 1,
+    };
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [150.0, 20.0]));
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::HOVER);
+    assert_eq!(
+        host.target_interaction(&ToyKey::Slider, &ToyTarget::SliderHit(sl_rect)),
+        crate::Interaction::HOVER
+    );
+    assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::NONE);
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Down, [150.0, 20.0]));
+    assert_eq!(
+        host.interaction(&ToyKey::Slider),
+        crate::Interaction::HOVER | crate::Interaction::PRESSED
+    );
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [20.0, 20.0]));
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::PRESSED);
+    assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::NONE);
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [160.0, 20.0]));
+    assert_eq!(
+        host.interaction(&ToyKey::Slider),
+        crate::Interaction::HOVER | crate::Interaction::PRESSED
+    );
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Up, [20.0, 20.0]));
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::NONE);
+
+    let focus_resp = host
+        .route_accessibility_action(
+            &mut ctx,
+            &ActionRequest {
+                action: Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: NodeId(10),
+                data: None,
+            },
+        )
+        .expect("focus action handled");
+    assert!(focus_resp.consumed && focus_resp.a11y_changed);
+    assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
+    assert_eq!(host.focused_node(), Some(NodeId(10)));
+    let tree = host.build_accessibility(
+        &ctx,
+        crate::TreeBuilder::new(NodeId(1), NodeId(1)),
+        Node::new(Role::Window),
+    );
+    assert_eq!(tree.focus, NodeId(10));
+
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [30.0, 20.0]));
+    assert_eq!(
+        host.interaction(&ToyKey::Button),
+        crate::Interaction::HOVER | crate::Interaction::FOCUSED
+    );
+    let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Leave, [0.0, 0.0]));
+    assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
 }

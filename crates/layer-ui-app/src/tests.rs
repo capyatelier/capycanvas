@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,
@@ -9,13 +10,19 @@ use layer_ui::{
 use ctk_scene::{DrawCmd, GlassMode, ScrollNode, ScrollTree, Size, SyncedScrollOffset, TransformId, TransformTree};
 
 use ctk::{
-    CompositorMotionState, GlassSurfaceState,
-    ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollAreaKey, SpringBubbleAnim,
-    TransformAnim,
+    AnimProp, AnimTarget, Animation, CompositorMotionState, Curve, Effect,
+    ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollAreaKey, Transition,
 };
 
 use crate::host::ZEN_FADE_DURATION_NS;
-use crate::retained::{GlassOwnership, GlassSurfaceId};
+
+fn last_override(out: &crate::UiEventOutcome) -> Option<(TransformId, [f32; 2])> {
+    out.effects.iter().rev().find_map(|e| match *e {
+        Effect::OverrideTransform(tx, offset) => Some((tx, offset)),
+        _ => None,
+    })
+}
+use crate::glass::{GlassOwnership, GlassSurfaceId, GlassSurfaceState};
 use crate::inventory::ElementKind;
 use crate::{
     BRUSH_STAMP_TEXTURE_BASE, HitTarget, PROOF_DIAL_TEXTURE_ID, TargetQuery, WindowControlButton,
@@ -102,7 +109,7 @@ fn glass_ownership_handoff_prevents_premature_still_switch_and_syncs_only_when_r
     let mut glass = GlassOwnership::new();
     let panel = GlassSurfaceId::Group(16);
 
-    assert_eq!(glass.mode_for(panel), GlassMode::StillCanvasBlur);
+    assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
     assert!(glass.include_in_canvas_backdrops(panel));
     assert!(!glass.need_full_cache());
     assert!(!glass.need_subsurface_sync(false));
@@ -131,7 +138,7 @@ fn glass_ownership_handoff_prevents_premature_still_switch_and_syncs_only_when_r
     assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
 
     assert!(glass.ack_chrome_presented(5));
-    assert_eq!(glass.mode_for(panel), GlassMode::StillCanvasBlur);
+    assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
     assert!(glass.include_in_canvas_backdrops(panel));
     assert!(!glass.need_full_cache());
     assert!(!glass.need_subsurface_sync(false));
@@ -248,8 +255,7 @@ fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
         [1600.0, 1000.0],
         9_000_000,
     );
-    assert!(mv.compositor_override.is_some());
-    let (tx_id, offset) = mv.compositor_override.unwrap();
+    let (tx_id, offset) = last_override(&mv).unwrap();
     assert_ne!(tx_id, TransformId::ROOT);
     assert!((offset[0] - (target[0] - start[0])).abs() < 0.1);
     assert!((offset[1] - (target[1] - start[1])).abs() < 0.1);
@@ -360,9 +366,10 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
         .bubble_transform(bubble_id)
         .expect("bubble transform");
 
-    let mut spring = SpringBubbleAnim::new(
-        bubble_id,
-        bubble_tx,
+    let mut spring = Animation::spring(
+        AnimTarget::Transform(bubble_tx),
+        AnimProp::Translation,
+        Curve::SPRING,
         [400.0, 300.0],
         [520.0, 360.0],
         0,
@@ -375,19 +382,17 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
         }
     }
     assert!(spring.is_settled());
-    assert!((spring.position[0] - 520.0).abs() < 0.5);
-    assert!((spring.position[1] - 360.0).abs() < 0.5);
+    assert!((spring.value[0] - 520.0).abs() < 0.5);
+    assert!((spring.value[1] - 360.0).abs() < 0.5);
 
     let mut comp = CompositorMotionState::new();
-    comp.start_transform(TransformAnim {
-        id: bubble_tx,
-        from_translation: [0.0, 0.0],
-        to_translation: [40.0, 20.0],
-        from_scale: [1.0, 1.0],
-        to_scale: [1.0, 1.0],
-        start_ns: 0,
-        duration_ns: 160_000_000,
-    });
+    comp.start(Animation::tween(
+        AnimTarget::Transform(bubble_tx),
+        Transition::new(AnimProp::Translation, Curve::EASE_OUT_CUBIC, Duration::from_millis(160)),
+        [0.0, 0.0],
+        [40.0, 20.0],
+        0,
+    ));
     let mut scene = built.scene;
     let res = comp.apply_and_step(80_000_000, &mut scene);
     assert!(res.changed);
@@ -793,7 +798,9 @@ fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
     assert!(mv.consumed);
     let up = host.touch_event(7, ContactPhase::Up, [x, y1], [1600.0, 1000.0], 35_000_000);
     let fling = up
-        .start_scroll_fling
+        .effects
+        .iter()
+        .find_map(|e| match *e { Effect::StartFling(f) => Some(f), _ => None })
         .expect("brushes swipe must launch compositor scroll fling");
     let mut comp = host.motion().clone();
     let mut scene = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 35_000_000).scene;
@@ -1265,6 +1272,16 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     assert!(popup.grab && !popup.items.is_empty());
     let popup_scene = host.build_popup_scene(&popup, Some(true), 1.0);
     assert!(!popup_scene.display_list.commands.is_empty());
+    let enabled_item = popup.items.iter().find(|i| i.enabled).expect("enabled menu item");
+    let item_center = [
+        enabled_item.rect.x + enabled_item.rect.width * 0.5,
+        enabled_item.rect.y + enabled_item.rect.height * 0.5,
+    ];
+    assert!(host.popup_pointer_motion(item_center));
+    assert_eq!(host.hovered_popup_item(), Some(enabled_item.index));
+    let hovered_popup_scene = host.build_popup_scene(&popup, Some(true), 1.0);
+    assert!(hovered_popup_scene.display_list.commands.len() > popup_scene.display_list.commands.len());
+    assert!(!host.popup_pointer_motion(item_center));
 
     let esc = host.key_event(
         &KeyPress {
@@ -1276,6 +1293,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     );
     assert!(esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
+    assert_eq!(host.hovered_popup_item(), None);
 
     let zen = host.target_arr(TargetQuery::Zen).expect("zen");
     let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
@@ -1369,6 +1387,42 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     )));
     assert!(!host.is_renaming_layer());
     let _ = session.dispatch(enter.actions[0].clone());
+}
+
+#[test]
+fn tool_set_list_keeps_the_brushes_scroll_area_bounds_while_its_group_is_pressed() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel: Panel::Tools, visible: true },
+    });
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Brushes)).expect("tool set grip");
+    let down = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5],
+        viewport,
+        1_000_000,
+    );
+    for action in down.actions {
+        let _ = session.dispatch(action);
+    }
+    host.update_snapshot(snap_from(&mut session, Some(&snap), 3), 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+
+    let list = host.target_arr(TargetQuery::BrushesList).expect("brushes scroll area");
+    let tree = host.build_accessibility_tree();
+    let (_, node) = tree
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == crate::a11y::BRUSHES_LIST_NODE_ID)
+        .expect("tool set list node");
+    let b = node.bounds().expect("tool set list bounds");
+    assert_eq!([b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0], list.map(f64::from));
 }
 
 #[test]
@@ -1555,7 +1609,7 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             .hits()
             .iter()
             .find_map(|(_, target)| match target {
-                HitTarget::Slider { id: ctk::SliderId::ToolbarSize(_) | ctk::SliderId::ToolSetting("size"), track, vertical, .. } => {
+                HitTarget::Slider { id: crate::SliderId::ToolbarSize(_) | crate::SliderId::ToolSetting("size"), track, vertical, .. } => {
                     Some((*track, *vertical))
                 }
                 _ => None,
@@ -1791,6 +1845,38 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
 }
 
 #[test]
+fn accessibility_nodes_declared_on_demand_match_an_always_declared_tree() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let change = session.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.65 }).unwrap();
+    let snap1 = Arc::new(snap0.publish_session(&mut session, change, 1));
+    let has_layer_rows = |tree: &accesskit::TreeUpdate| {
+        tree.nodes.iter().any(|(_, node)| node.author_id().is_some_and(|id| id.starts_with("layer-row-")))
+    };
+
+    let mut lazy = WorkspaceHost::new();
+    assert!(!lazy.set_accessibility_active(false));
+    lazy.update_snapshot(snap0.clone(), 0);
+    lazy.build_scene(viewport, 1.0, Some(true), 0);
+    lazy.update_snapshot(snap1.clone(), 10_000_000);
+    lazy.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    assert!(!has_layer_rows(&lazy.build_accessibility_tree()));
+
+    assert!(lazy.set_accessibility_active(true));
+    lazy.build_scene(viewport, 1.0, Some(true), 20_000_000);
+    let lazy_tree = lazy.build_accessibility_tree();
+    assert!(!lazy.set_accessibility_active(true));
+
+    let mut eager = WorkspaceHost::new();
+    eager.update_snapshot(snap1, 0);
+    eager.build_scene(viewport, 1.0, Some(true), 0);
+    let eager_tree = eager.build_accessibility_tree();
+    assert!(has_layer_rows(&eager_tree));
+    assert_eq!(lazy_tree, eager_tree);
+}
+
+#[test]
 fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
@@ -1897,7 +1983,7 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         .expect("owning group");
 
     if let Some(layer_id) = snap0.document.layer_properties.layer {
-        let sid = ctk::SliderId::LayerOpacity(layer_id);
+        let sid = crate::SliderId::LayerOpacity(layer_id);
         if let (Some(layers_tx), Some(props_tx)) = (
             host.panel_slider_transform(Panel::Layers, &sid),
             host.panel_slider_transform(Panel::Properties, &sid),
@@ -1913,9 +1999,7 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         1_000_000,
     );
-    let (thumb_tx, _) = down
-        .compositor_override
-        .expect("slider down must emit thumb transform override");
+    let (thumb_tx, _) = last_override(&down).expect("slider down must emit thumb transform override");
     assert_ne!(thumb_tx, TransformId::ROOT);
 
     let built1 = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
@@ -1961,7 +2045,7 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         10_000_000,
     );
-    assert!(s_down.compositor_override.is_some());
+    assert!(last_override(&s_down).is_some());
     let built2 = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
     assert!(!built2.scene.full_redraw);
     let revs2 = host.group_revisions();
@@ -2142,7 +2226,7 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     assert_ne!(scroll_tx, TransformId::ROOT);
 
     let layer_id = session.state().layers[0].id;
-    let slider_id = ctk::SliderId::LayerOpacity(layer_id);
+    let slider_id = crate::SliderId::LayerOpacity(layer_id);
     let slider_binding = built0
         .property_nodes
         .slider_binding(&slider_id)
@@ -2314,10 +2398,7 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     let scroll_out = host.scroll_event(click_pt, [0.0, delta_y], 10_000_000);
     assert!(scroll_out.consumed);
     assert!(!scroll_out.needs_rebuild);
-    assert_eq!(
-        scroll_out.scroll_update,
-        Some((crate::scroll_keys::LAYERS, delta_y))
-    );
+    assert!(scroll_out.effects.contains(&Effect::ScrollTo(crate::scroll_keys::LAYERS, delta_y)));
 
     let down = host.pointer_event(
         ContactPhase::Down,
@@ -3585,4 +3666,109 @@ fn ctk_render_gamut_matrices_match_layer_core() {
             }
         }
     }
+}
+
+#[test]
+fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    let nodes: std::collections::HashMap<_, _> =
+        tree.0.nodes.iter().map(|(id, n)| (*id, n)).collect();
+
+    let (tab_id, _) = tree.req("panel-tab-layers");
+    let tablist_id = tree.parent_of(tab_id).expect("tablist parent");
+    let group_id = tree.parent_of(tablist_id).expect("group parent");
+    let group_children = nodes[&group_id].children();
+    let grip_pos = group_children
+        .iter()
+        .position(|id| {
+            nodes[id]
+                .author_id()
+                .is_some_and(|a| a.starts_with("group-grip-"))
+        })
+        .expect("group grip child");
+    let tablist_pos = group_children
+        .iter()
+        .position(|id| *id == tablist_id)
+        .expect("tablist child");
+    let list_id = tree.req("layer-list").0;
+    let list_pos = group_children
+        .iter()
+        .position(|id| *id == list_id)
+        .expect("layer-list child");
+    assert!(
+        grip_pos < tablist_pos && tablist_pos < list_pos,
+        "expected grip ({grip_pos}) < tablist ({tablist_pos}) < panel content ({list_pos})"
+    );
+
+    let grip_id = group_children[grip_pos];
+    let grip_bounds0 = non_empty_bounds(nodes[&grip_id]);
+    let group_bounds0 = non_empty_bounds(nodes[&group_id]);
+    let start = rect_center(grip_bounds0);
+    let dx = 42.0_f32;
+    let dy = 18.0_f32;
+    let _ = h.pointer(ContactPhase::Down, start);
+    let _ = h.pointer(ContactPhase::Move, [start[0] + dx, start[1] + dy]);
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    let moved_tree = h.tree();
+    let moved_nodes: std::collections::HashMap<_, _> =
+        moved_tree.0.nodes.iter().map(|(id, n)| (*id, n)).collect();
+    let group_bounds1 = non_empty_bounds(moved_nodes[&group_id]);
+    let grip_bounds1 = non_empty_bounds(moved_nodes[&grip_id]);
+    assert!((group_bounds1.x0 - (group_bounds0.x0 + f64::from(dx))).abs() < 1.5);
+    assert!((group_bounds1.y0 - (group_bounds0.y0 + f64::from(dy))).abs() < 1.5);
+    assert!((grip_bounds1.x0 - (grip_bounds0.x0 + f64::from(dx))).abs() < 1.5);
+    assert!((grip_bounds1.y0 - (grip_bounds0.y0 + f64::from(dy))).abs() < 1.5);
+    let _ = h.pointer(ContactPhase::Cancel, [start[0] + dx, start[1] + dy]);
+
+    let mut snap = (*h.snap).clone();
+    let host_snap = Arc::make_mut(&mut snap.host);
+    host_snap.host_error = Some("Disk full".to_owned());
+    host_snap.notice = Some(layer_ui::Notice {
+        id: 1,
+        text: "Saved copy".to_owned(),
+        name: "Saved copy".to_owned(),
+        actions: Vec::new(),
+    });
+    h.with_snapshot(Arc::new(snap));
+    assert!(h.host.set_workspace_close_recovery(true));
+    let file_menu_id = h.tree().req("application-menu-file").0;
+    let _ = h.click(file_menu_id);
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    let overlay_tree = h.tree();
+    let overlay_nodes: std::collections::HashMap<_, _> =
+        overlay_tree.0.nodes.iter().map(|(id, n)| (*id, n)).collect();
+
+    let ws_children = overlay_nodes[&crate::a11y::WORKSPACE_CONTAINER_NODE_ID].children();
+    let view_info_pos = ws_children
+        .iter()
+        .position(|id| *id == crate::a11y::CANVAS_VIEW_INFO_NODE_ID)
+        .expect("canvas-view-info");
+    let notice_pos = ws_children
+        .iter()
+        .position(|id| *id == crate::a11y::CANVAS_NOTICE_NODE_ID)
+        .expect("canvas-notice");
+    assert!(view_info_pos < notice_pos);
+
+    let ws_root_children = overlay_nodes[&crate::a11y::DRAWING_WORKSPACE_ROOT_NODE_ID].children();
+    let canvas_pos = ws_root_children
+        .iter()
+        .position(|id| *id == crate::a11y::DRAWING_CANVAS_NODE_ID)
+        .expect("drawing-canvas");
+    let status_pos = ws_root_children
+        .iter()
+        .position(|id| *id == crate::a11y::CANVAS_STATUS_NODE_ID)
+        .expect("canvas-status");
+    assert!(canvas_pos < status_pos);
+
+    let root_children = overlay_nodes[&crate::a11y::ROOT_NODE_ID].children();
+    let menu_pos = root_children
+        .iter()
+        .position(|id| *id == crate::a11y::POPUP_MENU_NODE_ID)
+        .expect("popup-menu");
+    let recovery_pos = root_children
+        .iter()
+        .position(|id| *id == crate::a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID)
+        .expect("workspace-close-dialog");
+    assert!(menu_pos < recovery_pos);
 }

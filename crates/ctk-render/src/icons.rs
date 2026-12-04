@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use etagere::{AtlasAllocator, size2};
 use resvg::tiny_skia;
@@ -6,8 +7,6 @@ use resvg::usvg;
 
 const ICON_ATLAS_SIZE: u32 = 1024;
 const ICON_PADDING: u32 = 1;
-
-const BUILTIN_ICONS: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/builtin_icons.rs"));
 
 const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
     (
@@ -24,21 +23,14 @@ const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
     ),
 ];
 
-fn resolve_icon_alias(name: &str) -> &str {
-    match name {
-        "list-add-symbolic" => "add-layer",
-        "folder-new-symbolic" | "folder-symbolic" => "folder",
-        "insert-image-symbolic" => "image",
-        "user-trash-symbolic" => "delete",
-        "system-search-symbolic" => "search",
-        "edit-undo-symbolic" => "undo",
-        "document-edit-symbolic" => "pencil",
-        "pan-down-symbolic" | "pan-up-symbolic" | "pan-end-symbolic" => "chevron-down",
-        "view-refresh-symbolic" => "rotate-right",
-        "zoom-in-symbolic" => "zoom-in",
-        "zoom-out-symbolic" => "zoom-out",
-        other => other,
-    }
+pub trait IconSet: Send + Sync + 'static {
+    fn svg(&self, name: &str) -> Option<&'static str>;
+}
+
+fn window_control_svg(name: &str) -> Option<&'static str> {
+    WINDOW_CONTROL_ICONS
+        .iter()
+        .find_map(|&(control, svg)| (control == name).then_some(svg))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +50,7 @@ pub(crate) struct IconAtlas {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     allocator: AtlasAllocator,
-    svgs: HashMap<&'static str, &'static str>,
+    icons: Option<Arc<dyn IconSet>>,
     entries: HashMap<IconKey, IconEntry>,
     raster_count: u64,
 }
@@ -80,22 +72,20 @@ impl IconAtlas {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut svgs = HashMap::with_capacity(BUILTIN_ICONS.len() * 2 + WINDOW_CONTROL_ICONS.len());
-        for &(short, stem, svg) in BUILTIN_ICONS {
-            svgs.insert(short, svg);
-            svgs.insert(stem, svg);
-        }
-        for &(name, svg) in WINDOW_CONTROL_ICONS {
-            svgs.entry(name).or_insert(svg);
-        }
         Self {
             texture,
             view,
             allocator: AtlasAllocator::new(size2(ICON_ATLAS_SIZE as i32, ICON_ATLAS_SIZE as i32)),
-            svgs,
+            icons: None,
             entries: HashMap::new(),
             raster_count: 0,
         }
+    }
+
+    pub(crate) fn register(&mut self, icons: Arc<dyn IconSet>) {
+        self.icons = Some(icons);
+        self.entries.clear();
+        self.allocator.clear();
     }
 
     pub(crate) fn view(&self) -> &wgpu::TextureView {
@@ -118,25 +108,11 @@ impl IconAtlas {
             return Some(entry);
         }
 
-        let alias = resolve_icon_alias(name);
-        let stripped = alias
-            .strip_prefix("layer-")
-            .unwrap_or(alias)
-            .strip_suffix("-symbolic")
-            .unwrap_or(alias);
         let svg_src = self
-            .svgs
-            .get(alias)
-            .or_else(|| self.svgs.get(stripped))
-            .copied()
-            .or_else(|| {
-                let dashed = stripped.replace('_', "-");
-                self.svgs.get(dashed.as_str()).copied()
-            })
-            .or_else(|| {
-                let underscored = stripped.replace('-', "_");
-                self.svgs.get(underscored.as_str()).copied()
-            })?;
+            .icons
+            .as_ref()
+            .and_then(|icons| icons.svg(name))
+            .or_else(|| window_control_svg(name))?;
         let normalized = svg_src.replace("currentColor", "#ffffff");
         let options = usvg::Options::default();
         let tree = usvg::Tree::from_str(&normalized, &options).ok()?;
@@ -222,7 +198,8 @@ mod tests {
             resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
             let opaque = pixmap.data().chunks_exact(4).filter(|px| px[3] > 0).count();
             assert!(opaque > 0, "{name} rasterized empty");
+            assert_eq!(window_control_svg(name), Some(svg));
         }
-        assert!(BUILTIN_ICONS.iter().any(|&(short, _, _)| short == "window-close"));
+        assert_eq!(window_control_svg("window-close"), None);
     }
 }

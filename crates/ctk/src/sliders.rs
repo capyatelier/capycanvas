@@ -1,22 +1,9 @@
-use ctk_scene::{
-    ClipId, ClipNode, ClipTree, Color, DisplayList, DrawCmd, EffectId, Radii, Rect, ScrollId,
-    ShapeKind, TextAlign, TextRun, TransformId,
-};
+use ctk_scene::{Color, Radii, Rect, ScrollId, ShapeKind, TextAlign, TransformId};
 
-use crate::palette::{ResolvedColors, SliderStyle, WidgetStyle};
+use crate::style::{ColorTokens, SliderStyle, WidgetStyle};
+use crate::tree::{PaintCtx, Widget};
 
-pub const VIRTUAL_OVERSCAN_ROWS: usize = 3;
-pub const MAX_POOLED_VISIBLE_ROWS: usize = 41;
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SliderId {
-    ToolbarSize(u32),
-    ToolbarStrength(u32),
-    ToolSetting(&'static str),
-    LayerOpacity(u64),
-    LayerProperty { layer: u64, key: String },
-    ProofNumber(&'static str),
-}
+pub(crate) const TEXT_WEIGHT: f32 = 400.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScrollAreaKey(pub u64);
@@ -52,474 +39,264 @@ pub fn slider_thumb_offset(track: Rect, vertical: bool, fill: f32) -> [f32; 2] {
     }
 }
 
-pub fn visible_row_range(
-    total_rows: usize,
-    scroll_y: f32,
-    viewport_height: f32,
-    row_stride: f32,
-    overscan: usize,
-) -> (usize, usize) {
-    if total_rows == 0 || row_stride <= 0.0 || viewport_height <= 0.0 {
-        return (0, 0);
-    }
-    let first = (scroll_y.max(0.0) / row_stride).floor() as usize;
-    let start = first.saturating_sub(overscan).min(total_rows);
-    let visible = (viewport_height / row_stride).ceil() as usize + 1;
-    let count = (visible + overscan * 2).min(MAX_POOLED_VISIBLE_ROWS);
-    let end = (start + count).min(total_rows);
-    (start, end)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LabeledSliderProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct LabeledSlider<'a> {
+    pub colors: &'a ColorTokens,
     pub style: &'a SliderStyle,
     pub label: &'a str,
     pub readout: &'a str,
     pub fill: f32,
     pub rect: Rect,
-    pub transform: TransformId,
     pub thumb_transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl LabeledSliderProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList) -> LabeledSliderLayout {
-        let fill = self.fill.clamp(0.0, 1.0);
+impl LabeledSlider<'_> {
+    pub fn geometry(&self) -> LabeledSliderLayout {
         let style = self.style;
-        let colors = self.colors;
         let rect = self.rect;
         let label_h = style.label_height.min(rect.height * 0.48);
         let readout_w = (rect.width * 0.42).clamp(style.readout_min_width, style.readout_max_width);
         let label_w = (rect.width - readout_w - 6.0).max(12.0);
-        let label_rect = Rect::new(rect.x, rect.y, label_w, label_h);
-        let readout_rect = Rect::new(rect.max_x() - readout_w, rect.y, readout_w, label_h);
-        list.push(DrawCmd::TextRun(
-            TextRun::new(
-                self.label,
-                label_rect,
-                style.label_font_size,
-                colors.text,
-                self.transform,
-                self.clip,
-                self.effect,
-            )
-            .with_max_lines(Some(1)),
-        ));
-        list.push(DrawCmd::TextRun(
-            TextRun::new(
-                self.readout,
-                readout_rect,
-                style.readout_font_size,
-                colors.secondary_text,
-                self.transform,
-                self.clip,
-                self.effect,
-            )
-            .with_align(TextAlign::End)
-            .with_max_lines(Some(1)),
-        ));
-
         let track_h = style.track_height;
         let thumb_d = style.thumb_diameter;
         let track_y = rect.y + label_h + ((rect.height - label_h - track_h) * 0.5).max(3.0);
-        let track_x = rect.x + thumb_d * 0.5;
-        let track_w = (rect.width - thumb_d).max(8.0);
-        let track_rect = Rect::new(track_x, track_y, track_w, track_h);
-
-        list.push(DrawCmd::QuadSdf {
-            rect: track_rect,
-            radii: Radii::uniform(track_h * 0.5),
-            shape: ShapeKind::Squircle,
-            fill: colors.control_fill,
-            border_color: colors.border,
-            border_width: style.border_thin,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-
-        let filled_w = (track_w * fill).clamp(0.0, track_w);
-        if filled_w >= 1.5 {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(track_x, track_y, filled_w, track_h),
-                radii: Radii::uniform(track_h * 0.5),
-                shape: ShapeKind::Squircle,
-                fill: colors.accent,
-                border_color: [0.0, 0.0, 0.0, 0.0],
-                border_width: 0.0,
-                transform: self.transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
-        }
-
-        let thumb_cy = track_y + track_h * 0.5;
-        list.push(DrawCmd::QuadSdf {
-            rect: Rect::new(
-                track_x - thumb_d * 0.5,
-                thumb_cy - thumb_d * 0.5,
-                thumb_d,
-                thumb_d,
-            ),
-            radii: Radii::uniform(thumb_d * 0.5),
-            shape: ShapeKind::Circle,
-            fill: colors.accent_fg,
-            border_color: colors.accent,
-            border_width: style.thumb_border_width,
-            transform: self.thumb_transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-
         LabeledSliderLayout {
-            label_rect,
-            readout_rect,
-            track_rect,
+            label_rect: Rect::new(rect.x, rect.y, label_w, label_h),
+            readout_rect: Rect::new(rect.max_x() - readout_w, rect.y, readout_w, label_h),
+            track_rect: Rect::new(rect.x + thumb_d * 0.5, track_y, (rect.width - thumb_d).max(8.0), track_h),
         }
     }
 }
 
+impl Widget for LabeledSlider<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (colors, style) = (self.colors, self.style);
+        let layout = self.geometry();
+        ctx.declare(layout.label_rect)
+            .text(self.label, style.label_font_size, TEXT_WEIGHT, colors.text, TextAlign::Start)
+            .max_lines(Some(1))
+            .finish();
+        let readout_color = colors.secondary_text;
+        ctx.declare(layout.readout_rect)
+            .text(self.readout, style.readout_font_size, TEXT_WEIGHT, readout_color, TextAlign::End)
+            .max_lines(Some(1))
+            .finish();
+        let track = layout.track_rect;
+        let track_radii = Radii::uniform(track.height * 0.5);
+        ctx.declare(track)
+            .radii(track_radii)
+            .fill(colors.control_fill)
+            .border(colors.border, style.border_thin)
+            .finish();
+        let filled_w = (track.width * self.fill.clamp(0.0, 1.0)).clamp(0.0, track.width);
+        if filled_w >= 1.5 {
+            ctx.declare(Rect::new(track.x, track.y, filled_w, track.height))
+                .radii(track_radii)
+                .fill(colors.accent)
+                .finish();
+        }
+        let thumb_d = style.thumb_diameter;
+        let thumb_cy = track.y + track.height * 0.5;
+        let thumb = Rect::new(track.x - thumb_d * 0.5, thumb_cy - thumb_d * 0.5, thumb_d, thumb_d);
+        paint_thumb(ctx, self.thumb_transform, thumb, colors, style.thumb_border_width);
+    }
+}
+
+fn paint_thumb(
+    ctx: &mut PaintCtx<'_>,
+    transform: TransformId,
+    thumb: Rect,
+    colors: &ColorTokens,
+    border: f32,
+) {
+    ctx.with_transform(transform, |ctx| {
+        ctx.declare(thumb)
+            .shape(ShapeKind::Circle)
+            .radii(Radii::uniform(thumb.width * 0.5))
+            .fill(colors.accent_fg)
+            .border(colors.accent, border)
+            .finish();
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CompactSliderProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct CompactSlider<'a> {
+    pub colors: &'a ColorTokens,
     pub style: &'a SliderStyle,
     pub readout: &'a str,
     pub fill: f32,
     pub enabled: bool,
     pub rect: Rect,
-    pub transform: TransformId,
     pub thumb_transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl CompactSliderProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList, clips: &mut ClipTree) -> Rect {
-        let fill = self.fill.clamp(0.0, 1.0);
-        let style = self.style;
-        let colors = self.colors;
-        let rect = self.rect;
-        let radii = Radii::uniform(style.control_radius.min(rect.height * 0.5));
-        let fill_color = if self.enabled {
-            colors.control_fill
-        } else {
-            Color(colors.control_fill).with_alpha(0.35).to_array()
-        };
-        list.push(DrawCmd::QuadSdf {
-            rect,
-            radii,
-            shape: ShapeKind::Squircle,
-            fill: fill_color,
-            border_color: colors.border,
-            border_width: style.border_width,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-
-        let pill_clip = clips.push(ClipNode {
-            parent: self.clip,
-            rect,
-            radii,
-            transform: self.transform,
-        });
-        if rect.width * fill >= 2.0 || self.enabled {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(rect.x - rect.width, rect.y, rect.width, rect.height),
-                radii,
-                shape: ShapeKind::Squircle,
-                fill: Color(colors.accent)
-                    .with_alpha(if self.enabled { 0.35 } else { 0.15 })
-                    .to_array(),
-                border_color: [0.0, 0.0, 0.0, 0.0],
-                border_width: 0.0,
-                transform: self.thumb_transform,
-                clip: Some(pill_clip),
-                effect: self.effect,
-            });
-        }
-
-        let text_rect = Rect::new(
+impl CompactSlider<'_> {
+    pub fn text_rect(&self) -> Rect {
+        let (style, rect) = (self.style, self.rect);
+        Rect::new(
             rect.x + style.text_inset_x,
             rect.y + (rect.height - style.compact_text_height) * 0.5,
             (rect.width - style.text_inset_x * 2.0).max(8.0),
             style.compact_text_height,
-        );
-        list.push(DrawCmd::TextRun(
-            TextRun::new(
-                self.readout,
-                text_rect,
-                style.compact_font_size,
-                if self.enabled {
-                    colors.text
-                } else {
-                    colors.secondary_text
-                },
-                self.transform,
-                self.clip,
-                self.effect,
-            )
-            .with_align(TextAlign::Center)
-            .with_max_lines(Some(1)),
-        ));
-        text_rect
+        )
+    }
+}
+
+impl Widget for CompactSlider<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (colors, style, rect) = (self.colors, self.style, self.rect);
+        let radii = Radii::uniform(style.control_radius.min(rect.height * 0.5));
+        let fill_color = if self.enabled {
+            colors.control_fill
+        } else {
+            colors.control_fill.with_alpha(0.35)
+        };
+        ctx.declare(rect)
+            .radii(radii)
+            .fill(fill_color)
+            .border(colors.border, style.border_width)
+            .finish();
+        let (thumb_transform, enabled) = (self.thumb_transform, self.enabled);
+        ctx.with_clip(rect, radii, |ctx| {
+            if rect.width * self.fill.clamp(0.0, 1.0) >= 2.0 || enabled {
+                ctx.with_transform(thumb_transform, |ctx| {
+                    ctx.declare(Rect::new(rect.x - rect.width, rect.y, rect.width, rect.height))
+                        .radii(radii)
+                        .fill(colors.accent.with_alpha(if enabled { 0.35 } else { 0.15 }))
+                        .finish();
+                });
+            }
+        });
+        let text_color = if enabled { colors.text.0 } else { colors.secondary_text.0 };
+        ctx.declare(self.text_rect())
+            .text(self.readout, style.compact_font_size, TEXT_WEIGHT, Color(text_color), TextAlign::Center)
+            .max_lines(Some(1))
+            .finish();
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AxisSliderProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct AxisSlider<'a> {
+    pub colors: &'a ColorTokens,
     pub style: &'a SliderStyle,
     pub readout: &'a str,
     pub fill: f32,
     pub vertical: bool,
     pub rect: Rect,
     pub radius: f32,
-    pub transform: TransformId,
     pub thumb_transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl AxisSliderProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList) -> Rect {
-        let fill = self.fill.clamp(0.0, 1.0);
-        let style = self.style;
-        let colors = self.colors;
-        let rect = self.rect;
-        let tile_radii = Radii::uniform(self.radius.min(rect.width.min(rect.height) * 0.5));
-        list.push(DrawCmd::QuadSdf {
-            rect,
-            radii: tile_radii,
-            shape: ShapeKind::Squircle,
-            fill: colors.control_fill,
-            border_color: colors.border,
-            border_width: style.border_width,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-
-        let thumb_d = style.toolbar_thumb_diameter;
+impl AxisSlider<'_> {
+    fn readout_rect(&self) -> Rect {
+        let (style, rect) = (self.style, self.rect);
         if self.vertical {
             let readout_h = 18.0_f32.min(rect.height * 0.25);
-            list.push(DrawCmd::TextRun(
-                TextRun::new(
-                    self.readout,
-                    Rect::new(
-                        rect.x + 2.0,
-                        rect.y + 3.0,
-                        (rect.width - 4.0).max(8.0),
-                        readout_h,
-                    ),
-                    style.toolbar_vertical_font_size,
-                    colors.text,
-                    self.transform,
-                    self.clip,
-                    self.effect,
-                )
-                .with_align(TextAlign::Center)
-                .with_max_lines(Some(1)),
-            ));
-            let track_w = style.track_height;
-            let track_top = rect.y + readout_h + 6.0;
+            Rect::new(rect.x + 2.0, rect.y + 3.0, (rect.width - 4.0).max(8.0), readout_h)
+        } else {
+            Rect::new(
+                rect.x + style.text_inset_x,
+                rect.y + (rect.height - style.compact_text_height) * 0.5,
+                (rect.width * 0.32).clamp(32.0, 56.0),
+                style.compact_text_height,
+            )
+        }
+    }
+
+    pub fn track_rect(&self) -> Rect {
+        let (rect, track) = (self.rect, self.style.track_height);
+        if self.vertical {
+            let track_top = rect.y + 18.0_f32.min(rect.height * 0.25) + 6.0;
             let track_h = (rect.max_y() - track_top - 8.0).max(12.0);
-            let tr = Rect::new(
-                rect.x + (rect.width - track_w) * 0.5,
-                track_top,
-                track_w,
-                track_h,
-            );
-            list.push(DrawCmd::QuadSdf {
-                rect: tr,
-                radii: Radii::uniform(track_w * 0.5),
-                shape: ShapeKind::Squircle,
-                fill: Color(colors.border).with_alpha(0.55).to_array(),
-                border_color: [0.0, 0.0, 0.0, 0.0],
-                border_width: 0.0,
-                transform: self.transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
+            Rect::new(rect.x + (rect.width - track) * 0.5, track_top, track, track_h)
+        } else {
+            let track_x = rect.x + (rect.width * 0.32).clamp(32.0, 56.0) + 10.0;
+            let track_w = (rect.max_x() - track_x - 10.0).max(16.0);
+            Rect::new(track_x, rect.y + (rect.height - track) * 0.5, track_w, track)
+        }
+    }
+}
+
+impl Widget for AxisSlider<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (colors, style, rect) = (self.colors, self.style, self.rect);
+        let fill = self.fill.clamp(0.0, 1.0);
+        ctx.declare(rect)
+            .radii(Radii::uniform(self.radius.min(rect.width.min(rect.height) * 0.5)))
+            .fill(colors.control_fill)
+            .border(colors.border, style.border_width)
+            .finish();
+        let (font_size, align) = if self.vertical {
+            (style.toolbar_vertical_font_size, TextAlign::Center)
+        } else {
+            (style.toolbar_horizontal_font_size, TextAlign::Start)
+        };
+        ctx.declare(self.readout_rect())
+            .text(self.readout, font_size, TEXT_WEIGHT, colors.text, align)
+            .max_lines(Some(1))
+            .finish();
+        let tr = self.track_rect();
+        let track_radii = Radii::uniform(style.track_height * 0.5);
+        ctx.declare(tr).radii(track_radii).fill(colors.border.with_alpha(0.55)).finish();
+        let thumb_d = style.toolbar_thumb_diameter;
+        let (filled, thumb) = if self.vertical {
             let filled_h = (tr.height * fill).clamp(0.0, tr.height);
-            if filled_h >= 1.5 {
-                list.push(DrawCmd::QuadSdf {
-                    rect: Rect::new(tr.x, tr.max_y() - filled_h, tr.width, filled_h),
-                    radii: Radii::uniform(track_w * 0.5),
-                    shape: ShapeKind::Squircle,
-                    fill: colors.accent,
-                    border_color: [0.0, 0.0, 0.0, 0.0],
-                    border_width: 0.0,
-                    transform: self.transform,
-                    clip: self.clip,
-                    effect: self.effect,
-                });
-            }
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(
+            (
+                (filled_h >= 1.5).then(|| Rect::new(tr.x, tr.max_y() - filled_h, tr.width, filled_h)),
+                Rect::new(
                     tr.x + tr.width * 0.5 - thumb_d * 0.5,
                     tr.max_y() - thumb_d * 0.5,
                     thumb_d,
                     thumb_d,
                 ),
-                radii: Radii::uniform(thumb_d * 0.5),
-                shape: ShapeKind::Circle,
-                fill: colors.accent_fg,
-                border_color: colors.accent,
-                border_width: style.thumb_border_width,
-                transform: self.thumb_transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
-            tr
+            )
         } else {
-            let readout_w = (rect.width * 0.32).clamp(32.0, 56.0);
-            list.push(DrawCmd::TextRun(
-                TextRun::new(
-                    self.readout,
-                    Rect::new(
-                        rect.x + style.text_inset_x,
-                        rect.y + (rect.height - style.compact_text_height) * 0.5,
-                        readout_w,
-                        style.compact_text_height,
-                    ),
-                    style.toolbar_horizontal_font_size,
-                    colors.text,
-                    self.transform,
-                    self.clip,
-                    self.effect,
-                )
-                .with_max_lines(Some(1)),
-            ));
-            let track_h = style.track_height;
-            let track_x = rect.x + readout_w + 10.0;
-            let track_w = (rect.max_x() - track_x - 10.0).max(16.0);
-            let tr = Rect::new(
-                track_x,
-                rect.y + (rect.height - track_h) * 0.5,
-                track_w,
-                track_h,
-            );
-            list.push(DrawCmd::QuadSdf {
-                rect: tr,
-                radii: Radii::uniform(track_h * 0.5),
-                shape: ShapeKind::Squircle,
-                fill: Color(colors.border).with_alpha(0.55).to_array(),
-                border_color: [0.0, 0.0, 0.0, 0.0],
-                border_width: 0.0,
-                transform: self.transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
             let filled_w = (tr.width * fill).clamp(0.0, tr.width);
-            if filled_w >= 1.5 {
-                list.push(DrawCmd::QuadSdf {
-                    rect: Rect::new(tr.x, tr.y, filled_w, tr.height),
-                    radii: Radii::uniform(track_h * 0.5),
-                    shape: ShapeKind::Squircle,
-                    fill: colors.accent,
-                    border_color: [0.0, 0.0, 0.0, 0.0],
-                    border_width: 0.0,
-                    transform: self.transform,
-                    clip: self.clip,
-                    effect: self.effect,
-                });
-            }
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(
-                    tr.x - thumb_d * 0.5,
-                    tr.y + tr.height * 0.5 - thumb_d * 0.5,
-                    thumb_d,
-                    thumb_d,
-                ),
-                radii: Radii::uniform(thumb_d * 0.5),
-                shape: ShapeKind::Circle,
-                fill: colors.accent_fg,
-                border_color: colors.accent,
-                border_width: style.thumb_border_width,
-                transform: self.thumb_transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
-            tr
+            (
+                (filled_w >= 1.5).then(|| Rect::new(tr.x, tr.y, filled_w, tr.height)),
+                Rect::new(tr.x - thumb_d * 0.5, tr.y + tr.height * 0.5 - thumb_d * 0.5, thumb_d, thumb_d),
+            )
+        };
+        if let Some(filled) = filled {
+            ctx.declare(filled).radii(track_radii).fill(colors.accent).finish();
         }
+        paint_thumb(ctx, self.thumb_transform, thumb, colors, style.thumb_border_width);
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SeparatorProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct Separator<'a> {
+    pub colors: &'a ColorTokens,
     pub rect: Rect,
-    pub transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl SeparatorProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList) {
-        list.push(DrawCmd::QuadSdf {
-            rect: self.rect,
-            radii: Radii::ZERO,
-            shape: ShapeKind::Squircle,
-            fill: self.colors.border,
-            border_color: [0.0, 0.0, 0.0, 0.0],
-            border_width: 0.0,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
+impl Widget for Separator<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        ctx.declare(self.rect).fill(self.colors.border).finish();
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MenuButtonProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct MenuButton<'a> {
+    pub colors: &'a ColorTokens,
     pub style: &'a WidgetStyle,
     pub rect: Rect,
     pub icon: Option<&'static str>,
     pub label: &'a str,
-    pub transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl MenuButtonProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList) -> MenuButtonLayout {
-        let style = self.style;
-        let colors = self.colors;
-        let rect = self.rect;
-        list.push(DrawCmd::QuadSdf {
-            rect,
-            radii: Radii::uniform(style.control_radius),
-            shape: ShapeKind::Squircle,
-            fill: colors.control_fill,
-            border_color: colors.border,
-            border_width: style.border_thin,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-        let mut text_x = rect.x + 8.0;
-        let icon_rect = self.icon.map(|icon_name| {
-            let ir = Rect::new(
+impl MenuButton<'_> {
+    pub fn geometry(&self) -> MenuButtonLayout {
+        let (style, rect) = (self.style, self.rect);
+        let icon_rect = self.icon.map(|_| {
+            Rect::new(
                 rect.x + 6.0,
                 rect.y + (rect.height - style.icon_size_sm) * 0.5,
                 style.icon_size_sm,
                 style.icon_size_sm,
-            );
-            list.push(DrawCmd::Icon {
-                rect: ir,
-                name: icon_name,
-                tint: colors.text,
-                transform: self.transform,
-                clip: self.clip,
-                effect: self.effect,
-            });
-            text_x = ir.max_x() + 5.0;
-            ir
+            )
         });
+        let text_x = icon_rect.map_or(rect.x + 8.0, |ir| ir.max_x() + 5.0);
         let chevron_rect = Rect::new(
             rect.max_x() - 18.0,
             rect.y + (rect.height - style.icon_size_chevron) * 0.5,
@@ -532,81 +309,56 @@ impl MenuButtonProps<'_> {
             (chevron_rect.x - text_x - 4.0).max(8.0),
             style.line_height_lg,
         );
-        list.push(DrawCmd::TextRun(
-            TextRun::new(
-                self.label,
-                text_rect,
-                style.font_body,
-                colors.text,
-                self.transform,
-                self.clip,
-                self.effect,
-            )
-            .with_max_lines(Some(1)),
-        ));
-        list.push(DrawCmd::Icon {
-            rect: chevron_rect,
-            name: "pan-down-symbolic",
-            tint: colors.secondary_text,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
-        MenuButtonLayout {
-            icon_rect,
-            text_rect,
-            chevron_rect,
+        MenuButtonLayout { icon_rect, text_rect, chevron_rect }
+    }
+}
+
+impl Widget for MenuButton<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (colors, style) = (self.colors, self.style);
+        let layout = self.geometry();
+        ctx.declare(self.rect)
+            .radii(Radii::uniform(style.control_radius))
+            .fill(colors.control_fill)
+            .border(colors.border, style.border_thin)
+            .finish();
+        if let (Some(name), Some(icon_rect)) = (self.icon, layout.icon_rect) {
+            ctx.declare(icon_rect).icon(name, colors.text, None).finish();
         }
+        ctx.declare(layout.text_rect)
+            .text(self.label, style.font_body, TEXT_WEIGHT, colors.text, TextAlign::Start)
+            .max_lines(Some(1))
+            .finish();
+        ctx.declare(layout.chevron_rect)
+            .icon("pan-down-symbolic", colors.secondary_text, None)
+            .finish();
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToggleSwitchProps<'a> {
-    pub colors: &'a ResolvedColors,
+pub struct ToggleSwitch<'a> {
+    pub colors: &'a ColorTokens,
     pub style: &'a WidgetStyle,
     pub rect: Rect,
     pub on: bool,
-    pub transform: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
 }
 
-impl ToggleSwitchProps<'_> {
-    pub fn paint(&self, list: &mut DisplayList) {
-        let rect = self.rect;
-        let radius = rect.height * 0.5;
-        list.push(DrawCmd::QuadSdf {
-            rect,
-            radii: Radii::uniform(radius),
-            shape: ShapeKind::Circle,
-            fill: if self.on {
-                self.colors.accent
-            } else {
-                self.colors.control_fill
-            },
-            border_color: self.colors.border,
-            border_width: self.style.border_width,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
+impl Widget for ToggleSwitch<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (colors, rect) = (self.colors, self.rect);
+        ctx.declare(rect)
+            .shape(ShapeKind::Circle)
+            .radii(Radii::uniform(rect.height * 0.5))
+            .fill(Color(if self.on { colors.accent.0 } else { colors.control_fill.0 }))
+            .border(colors.border, self.style.border_width)
+            .finish();
         let knob = self.style.toggle_knob_diameter.min(rect.height - 4.0).max(6.0);
         let inset = (rect.height - knob) * 0.5;
-        let knob_x = if self.on {
-            rect.max_x() - knob - inset
-        } else {
-            rect.x + inset
-        };
-        list.push(DrawCmd::QuadSdf {
-            rect: Rect::new(knob_x, rect.y + inset, knob, knob),
-            radii: Radii::uniform(knob * 0.5),
-            shape: ShapeKind::Circle,
-            fill: self.colors.accent_fg,
-            border_color: [0.0, 0.0, 0.0, 0.0],
-            border_width: 0.0,
-            transform: self.transform,
-            clip: self.clip,
-            effect: self.effect,
-        });
+        let knob_x = if self.on { rect.max_x() - knob - inset } else { rect.x + inset };
+        ctx.declare(Rect::new(knob_x, rect.y + inset, knob, knob))
+            .shape(ShapeKind::Circle)
+            .radii(Radii::uniform(knob * 0.5))
+            .fill(colors.accent_fg)
+            .finish();
     }
 }

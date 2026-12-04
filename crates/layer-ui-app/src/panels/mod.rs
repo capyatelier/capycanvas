@@ -29,8 +29,9 @@ use ctk_scene::Rect;
 use ctk::{
     EventResponse, ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, PointerEvent,
     PointerPhase, ScrollBinding, ScrollHitOffset, ScrollAreaKey, ScrollView, SliderGroup, SliderHit,
-    SliderId, WindowCommand,
+    WindowCommand,
 };
+use crate::SliderId;
 
 use crate::header::resolve_header_geometry;
 use crate::hit::{HitTarget, SceneHits};
@@ -39,7 +40,7 @@ use crate::panel_ctx::{
     PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position,
 };
 use crate::property_nodes::ScenePropertyNodes;
-use crate::theme::{UI_THEME, UiTheme, metric_style_tag};
+use crate::theme::{CAPY_TOKENS, CapyTokens, metric_style_tag};
 
 pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 
@@ -109,7 +110,7 @@ impl PanelDeps {
 
 pub struct PanelMeasureContext<'a> {
     pub snapshot: &'a UiSnapshot,
-    pub theme: &'a UiTheme,
+    pub theme: &'a CapyTokens,
     pub width: f32,
     pub inner_width: f32,
     pub doc_size: [u32; 2],
@@ -267,7 +268,7 @@ pub trait PanelView: Send {
             .is_some_and(|sg| sg.reconcile(snapshot.acked_action_seq))
     }
 
-    fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
+    fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
         None
     }
 
@@ -490,7 +491,7 @@ impl PanelRegistry {
         self.get(Panel::Proof).and_then(PanelView::optimistic_sdr)
     }
 
-    pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
+    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
         self.get(Panel::Layers)
             .and_then(PanelView::inline_rename_editor)
     }
@@ -546,6 +547,7 @@ pub fn handle_slider_group_pointer(
             vertical,
             numeric,
             value,
+            ..
         }) => Some(SliderHit {
             id,
             transform_id: *transform_id,
@@ -698,7 +700,7 @@ pub fn measure_panel_batch(
     dark: bool,
     generation: u64,
 ) -> PanelMeasurementBatch {
-    let theme = &UI_THEME;
+    let theme = &CAPY_TOKENS;
     let registry = PanelRegistry::new();
     let context = PanelMetricContext {
         generation: generation.max(1),
@@ -717,7 +719,7 @@ pub fn measure_panel_batch(
         .map(|input| input.resolve(viewport).measurement_requests)
         .unwrap_or_default();
 
-    let pad = theme.panel_content_inset;
+    let pad = theme.spacing.panel_inset;
     let doc_size = snapshot
         .document
         .tabs

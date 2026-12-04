@@ -12,6 +12,7 @@ pub mod dcomp;
 pub mod shell;
 
 pub use clock::{qpc_now_ns, qpc_ticks_to_ns, thread_cpu_ms};
+pub use protocol::SingleInstance;
 
 #[cfg(target_os = "windows")]
 pub use shell::{

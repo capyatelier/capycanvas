@@ -75,8 +75,8 @@ use crate::clock::{
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
 use crate::protocol::{
-    COPYDATA_OPEN_PATHS_TAG, decode_open_paths_payload, encode_open_paths_payload,
-    instance_window_class, normalize_pen_pressure, place_popup_logical, rotation_deg_to_rad,
+    SingleInstance, decode_open_paths_payload, encode_open_paths_payload,
+    normalize_pen_pressure, place_popup_logical, rotation_deg_to_rad,
     tilt_deg_to_rad,
 };
 
@@ -175,10 +175,10 @@ fn query_monitor_info(hwnd: HWND) -> (Option<[u32; 2]>, Option<f32>) {
 }
 
 pub fn try_forward_to_existing_instance(
-    instance_key: &str,
+    instance: &SingleInstance,
     paths: &[String],
 ) -> Result<bool, String> {
-    let class_name = to_wide_null(&instance_window_class(instance_key));
+    let class_name = to_wide_null(&instance.window_class);
     let hwnd = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
         .unwrap_or(HWND::default());
     if hwnd.0.is_null() {
@@ -186,7 +186,7 @@ pub fn try_forward_to_existing_instance(
     }
     let payload = encode_open_paths_payload(paths);
     let cds = COPYDATASTRUCT {
-        dwData: COPYDATA_OPEN_PATHS_TAG,
+        dwData: instance.open_paths_tag,
         cbData: payload.len() as u32,
         lpData: if payload.is_empty() {
             std::ptr::null_mut()
@@ -215,10 +215,10 @@ pub fn try_forward_to_existing_instance(
 
 pub struct Win32EmbeddedSurface {
     pub hwnd: usize,
-    pub canvas_visual: *mut c_void,
+    pub content_visual: *mut c_void,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    pub set_canvas_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
+    pub set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
     pub screen_extent: Option<[u32; 2]>,
     pub screen_ppi: Option<f32>,
 }
@@ -226,7 +226,7 @@ pub struct Win32EmbeddedSurface {
 unsafe impl Send for Win32EmbeddedSurface {}
 
 pub struct Win32RuntimePlatform {
-    instance_key: Option<String>,
+    instance: Option<SingleInstance>,
     on_open_file: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
     a11y_hub: Arc<Win32A11yHub>,
 }
@@ -240,14 +240,14 @@ impl Default for Win32RuntimePlatform {
 impl Win32RuntimePlatform {
     pub fn new() -> Self {
         Self {
-            instance_key: None,
+            instance: None,
             on_open_file: None,
             a11y_hub: Arc::new(Win32A11yHub::default()),
         }
     }
 
-    pub fn with_instance_key(mut self, key: impl Into<String>) -> Self {
-        self.instance_key = Some(key.into());
+    pub fn with_single_instance(mut self, instance: SingleInstance) -> Self {
+        self.instance = Some(instance);
         self
     }
 
@@ -294,7 +294,7 @@ impl RuntimePlatform<Win32EmbeddedSurface> for Win32RuntimePlatform {
     ) -> Result<SpawnedShell, String> {
         spawn_win32_shell_thread(
             config,
-            self.instance_key,
+            self.instance,
             self.on_open_file,
             self.a11y_hub,
             shared,
@@ -393,7 +393,7 @@ impl VBlankPacer {
                     let (vblank_ns, period_ns) = query_dwm_timing()
                         .unwrap_or((now_ns, 16_666_667));
                     let presented_ns = if vblank_ns > 0 { vblank_ns } else { now_ns };
-                    shared.ui_clock.observe(presented_ns, period_ns);
+                    shared.compositor.ui_clock.observe(presented_ns, period_ns);
 
                     if !main_seqs.is_empty() {
                         let mut pending = shared.telemetry.pending_feedback.lock().unwrap();
@@ -401,7 +401,7 @@ impl VBlankPacer {
                         for seq in main_seqs {
                             if let Some(meta) = pending.remove(&seq) {
                                 if meta.target_present_ns > 0 {
-                                    shared.ui_latch.lock().unwrap().observe_presentation(
+                                    shared.compositor.ui_latch.lock().unwrap().observe_presentation(
                                         meta.target_present_ns,
                                         presented_ns,
                                         period_ns,
@@ -600,7 +600,7 @@ struct ShellState {
     cmd_rx: mpsc::Receiver<ShellCmd>,
     dcomp: Arc<Mutex<DCompTree>>,
     a11y: Win32ShellA11y,
-    on_open_file: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
+    open_paths: Option<(usize, Arc<dyn Fn(PathBuf) + Send + Sync>)>,
     menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
     pen_devices: HashMap<usize, Arc<PenDeviceDescriptor>>,
@@ -611,7 +611,7 @@ struct ShellState {
 impl ShellState {
     fn sync_content_sink(&mut self) {
         while let Ok(sink) = self.content_bind_rx.try_recv() {
-            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry {
                 logical_size: self.logical_size,
                 scale: self.scale,
             });
@@ -725,7 +725,7 @@ impl ShellState {
         let refresh_hz = query_dwm_timing()
             .map(|(_, period_ns)| 1_000_000_000.0 / period_ns.max(1) as f64)
             .unwrap_or(60.0);
-        let prev_activated = self.shared.layout.load().activated;
+        let prev_activated = self.shared.shell.layout.load().activated;
         let layout = ShellLayout {
             logical_size: self.logical_size,
             scale: self.scale,
@@ -738,7 +738,7 @@ impl ShellState {
             configured: true,
         };
         let chrome = layout.window_chrome();
-        self.shared.layout.store(Arc::new(layout));
+        self.shared.shell.layout.store(Arc::new(layout));
         let _ = self.comp_tx.send(CompMsg::Configure {
             serial: self.configure_serial,
             logical_size: self.logical_size,
@@ -753,7 +753,7 @@ impl ShellState {
         self.ui_tx.send(ShellUiMsg::WindowChrome(chrome));
         self.sync_content_sink();
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry {
                 logical_size: self.logical_size,
                 scale: self.scale,
             });
@@ -1018,13 +1018,13 @@ impl ShellState {
             };
 
             let mut actions = Vec::new();
-            let deliver_to_canvas =
+            let deliver_to_content =
                 self.router
                     .route_pen(device_id, phase, pos_logical, ts, |act| actions.push(act));
             for action in actions {
                 self.dispatch_router_action(action);
             }
-            if deliver_to_canvas {
+            if deliver_to_content {
                 self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
                 let has_pressure = (pen.penMask & PEN_MASK_PRESSURE) != 0;
                 let has_tilt = (pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0;
@@ -1306,7 +1306,11 @@ unsafe extern "system" fn wnd_proc(
         WM_COPYDATA => {
             let (paths, cb) = {
                 let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-                if cds.dwData != COPYDATA_OPEN_PATHS_TAG {
+                let Some((tag, cb)) = cell.try_borrow().ok().and_then(|state| state.open_paths.clone())
+                else {
+                    return LRESULT(0);
+                };
+                if cds.dwData != tag {
                     return LRESULT(0);
                 }
                 let slice = if cds.cbData == 0 || cds.lpData.is_null() {
@@ -1316,17 +1320,10 @@ unsafe extern "system" fn wnd_proc(
                         std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
                     }
                 };
-                let paths = decode_open_paths_payload(slice);
-                let cb = cell
-                    .try_borrow()
-                    .ok()
-                    .and_then(|state| state.on_open_file.clone());
-                (paths, cb)
+                (decode_open_paths_payload(slice), cb)
             };
-            if let Some(cb) = cb {
-                for path in paths {
-                    cb(path);
-                }
+            for path in paths {
+                cb(path);
             }
             return LRESULT(1);
         }
@@ -1449,9 +1446,9 @@ unsafe extern "system" fn wnd_proc(
             let events = {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.sync_content_sink();
-                    let mut layout = (*state.shared.layout.load_full()).clone();
+                    let mut layout = (*state.shared.shell.layout.load_full()).clone();
                     layout.activated = active;
-                    state.shared.layout.store(Arc::new(layout));
+                    state.shared.shell.layout.store(Arc::new(layout));
                     state.ui_tx.send(ShellUiMsg::WindowFocus(active));
                     state.a11y.update_focus(active)
                 } else {
@@ -1570,7 +1567,7 @@ unsafe extern "system" fn wnd_proc(
 
 fn spawn_win32_shell_thread(
     config: ShellLaunchConfig,
-    instance_key: Option<String>,
+    instance: Option<SingleInstance>,
     on_open_file: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
     a11y_hub: Arc<Win32A11yHub>,
     shared: Arc<RuntimeCore>,
@@ -1593,8 +1590,9 @@ fn spawn_win32_shell_thread(
                 let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }
                     .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
                 let hinstance = HINSTANCE(hmodule.0);
-                let key = instance_key.as_deref().unwrap_or(&config.app_id);
-                let class_wide = to_wide_null(&instance_window_class(key));
+                let class_wide = to_wide_null(
+                    instance.as_ref().map_or(config.app_id.as_str(), |i| i.window_class.as_str()),
+                );
                 let title_wide = to_wide_null(&config.title);
                 let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
                     .map_err(|e| format!("LoadCursorW failed: {e}"))?;
@@ -1665,16 +1663,16 @@ fn spawn_win32_shell_thread(
                 ];
 
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
-                let canvas_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Canvas);
+                let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);
                 let dcomp_for_commit = Arc::clone(&dcomp);
                 let commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
                     Arc::new(move || dcomp_for_commit.lock().unwrap().commit());
                 let dcomp_for_clip = Arc::clone(&dcomp);
-                let set_canvas_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync> =
+                let set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync> =
                     Arc::new(move |physical| {
                         let mut tree = dcomp_for_clip.lock().unwrap();
                         tree.set_clip(
-                            VisualRole::Canvas,
+                            VisualRole::Content,
                             physical[0].max(1) as f32,
                             physical[1].max(1) as f32,
                         )?;
@@ -1683,7 +1681,7 @@ fn spawn_win32_shell_thread(
 
                 let (screen_extent, screen_ppi) = query_monitor_info(hwnd);
                 if let Some((vblank_ns, period_ns)) = query_dwm_timing() {
-                    shared.ui_clock.observe(vblank_ns, period_ns);
+                    shared.compositor.ui_clock.observe(vblank_ns, period_ns);
                 }
 
                 let mut a11y = Win32ShellA11y::new(hwnd, scale, a11y_hub);
@@ -1706,10 +1704,10 @@ fn spawn_win32_shell_thread(
 
                 let embedded = Win32EmbeddedSurface {
                     hwnd: hwnd.0 as usize,
-                    canvas_visual,
+                    content_visual,
                     surface_lease: Arc::clone(&dcomp) as Arc<dyn std::any::Any + Send + Sync>,
                     commit_dcomp,
-                    set_canvas_clip,
+                    set_content_clip,
                     screen_extent,
                     screen_ppi,
                 };
@@ -1735,7 +1733,10 @@ fn spawn_win32_shell_thread(
                     cmd_rx,
                     dcomp,
                     a11y,
-                    on_open_file,
+                    open_paths: instance
+                        .as_ref()
+                        .zip(on_open_file)
+                        .map(|(i, cb)| (i.open_paths_tag, cb)),
                     menu_popup: None,
                     tooltip_popup: None,
                     pen_devices: HashMap::new(),

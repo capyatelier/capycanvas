@@ -147,7 +147,7 @@ impl TabletRegistry {
     pub(crate) fn commit_frame(
         &mut self,
         tool_id: &ObjectId,
-        canvas_origin_logical: [f32; 2],
+        content_origin_logical: [f32; 2],
         scale: f32,
         timestamp_ns: u64,
     ) -> Option<CommittedPenFrame> {
@@ -198,8 +198,8 @@ impl TabletRegistry {
                 timestamp_ns,
                 phase,
                 position_physical: [
-                    (logical_position[0] - canvas_origin_logical[0]) * scale,
-                    (logical_position[1] - canvas_origin_logical[1]) * scale,
+                    (logical_position[0] - content_origin_logical[0]) * scale,
+                    (logical_position[1] - content_origin_logical[1]) * scale,
                 ],
                 pressure: if tool.has_pressure {
                     tool.pressure

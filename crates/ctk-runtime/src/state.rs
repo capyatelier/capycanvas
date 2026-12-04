@@ -1,11 +1,11 @@
 pub use crate::pacing::{PresentationClock, UiLatchPacer};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, ShellHandle, StdMonotonicClock};
+use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyPress, MouseButton, PointerPhase, ScrollAreaKey, ScrollFlingAnim, StillBackdropRect,
-    TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
+    KeyPress, MouseButton, PointerPhase, ScrollAreaKey, ScrollFlingAnim, TiledEdges,
+    WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
 use ctk_scene::{HitTestRegions, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
@@ -279,62 +279,29 @@ impl DirectScrollState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScaledStillBackdrops {
-    pub scale: f32,
-    pub rects: Vec<StillBackdropRect>,
-}
-
-pub struct RuntimeCore {
-    clock: Arc<dyn RuntimeClock>,
+pub struct ShellOwned {
     next_input_seq: AtomicU64,
-    pub(crate) hit_regions: ArcSwap<HitTestRegions>,
-    pub still_backdrops: ArcSwap<ScaledStillBackdrops>,
-    pub backdrop_full_cache: AtomicBool,
-    pub chrome_hold: AtomicBool,
-    pub chrome_presented: AtomicU64,
     pub layout: ArcSwap<ShellLayout>,
-    pub(crate) direct_gesture: ArcSwap<Option<DirectGestureState>>,
-    pub(crate) direct_scrolls: Mutex<DirectScrollState>,
-    pub ui_clock: Arc<dyn PresentationClock>,
-    pub ui_latch: Mutex<UiLatchPacer>,
-    pub telemetry: Arc<SharedTelemetry>,
 }
 
-impl RuntimeCore {
-    fn with_clocks(
-        clock: Arc<dyn RuntimeClock>,
-        ui_clock: Arc<dyn PresentationClock>,
-    ) -> Self {
-        Self {
-            clock,
-            next_input_seq: AtomicU64::new(1),
-            hit_regions: ArcSwap::from_pointee(HitTestRegions::default()),
-            still_backdrops: ArcSwap::from_pointee(ScaledStillBackdrops::default()),
-            backdrop_full_cache: AtomicBool::new(false),
-            chrome_hold: AtomicBool::new(false),
-            chrome_presented: AtomicU64::new(0),
-            layout: ArcSwap::from_pointee(ShellLayout::default()),
-            direct_gesture: ArcSwap::from_pointee(None),
-            direct_scrolls: Mutex::new(DirectScrollState::default()),
-            ui_clock,
-            ui_latch: Mutex::new(UiLatchPacer::default()),
-            telemetry: Arc::new(SharedTelemetry::default()),
-        }
-    }
-
-    fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
-        Self::with_clocks(clock, Arc::new(NullPresentationClock))
-    }
-
-    pub fn now_ns(&self) -> u64 {
-        self.clock.now_ns()
-    }
-
+impl ShellOwned {
     pub(crate) fn alloc_input_seq(&self) -> u64 {
         self.next_input_seq.fetch_add(1, Ordering::Relaxed)
     }
+}
 
+pub struct UiOwned {
+    pub(crate) hit_regions: ArcSwap<HitTestRegions>,
+    pub(crate) direct_gesture: ArcSwap<Option<DirectGestureState>>,
+    pub(crate) direct_scrolls: Mutex<DirectScrollState>,
+}
+
+pub struct CompositorOwned {
+    pub ui_clock: Arc<dyn PresentationClock>,
+    pub ui_latch: Mutex<UiLatchPacer>,
+}
+
+impl CompositorOwned {
     pub fn observe_ui_presentation(
         &self,
         presented_ns: u64,
@@ -352,6 +319,51 @@ impl RuntimeCore {
     }
 }
 
+pub struct ModelOwned<S> {
+    pub snapshot: ArcSwap<Option<Arc<S>>>,
+}
+
+pub struct RuntimeCore {
+    clock: Arc<dyn RuntimeClock>,
+    pub shell: ShellOwned,
+    pub ui: UiOwned,
+    pub compositor: CompositorOwned,
+    pub telemetry: Arc<SharedTelemetry>,
+}
+
+impl RuntimeCore {
+    fn with_clocks(
+        clock: Arc<dyn RuntimeClock>,
+        ui_clock: Arc<dyn PresentationClock>,
+    ) -> Self {
+        Self {
+            clock,
+            shell: ShellOwned {
+                next_input_seq: AtomicU64::new(1),
+                layout: ArcSwap::from_pointee(ShellLayout::default()),
+            },
+            ui: UiOwned {
+                hit_regions: ArcSwap::from_pointee(HitTestRegions::default()),
+                direct_gesture: ArcSwap::from_pointee(None),
+                direct_scrolls: Mutex::new(DirectScrollState::default()),
+            },
+            compositor: CompositorOwned {
+                ui_clock,
+                ui_latch: Mutex::new(UiLatchPacer::default()),
+            },
+            telemetry: Arc::new(SharedTelemetry::default()),
+        }
+    }
+
+    fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+        Self::with_clocks(clock, Arc::new(NullPresentationClock))
+    }
+
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now_ns()
+    }
+}
+
 impl Default for RuntimeCore {
     fn default() -> Self {
         Self::with_clock(Arc::new(StdMonotonicClock))
@@ -360,7 +372,7 @@ impl Default for RuntimeCore {
 
 pub struct SharedState<S: Send + Sync + 'static> {
     pub(crate) core: Arc<RuntimeCore>,
-    pub snapshot: ArcSwap<Option<Arc<S>>>,
+    pub model: ModelOwned<S>,
 }
 
 impl<S: Send + Sync + 'static> std::ops::Deref for SharedState<S> {
@@ -378,7 +390,7 @@ impl<S: Send + Sync + 'static> SharedState<S> {
     ) -> Self {
         Self {
             core: Arc::new(RuntimeCore::with_clocks(clock, ui_clock)),
-            snapshot: ArcSwap::from_pointee(None),
+            model: ModelOwned { snapshot: ArcSwap::from_pointee(None) },
         }
     }
 
@@ -453,7 +465,7 @@ pub enum CompMsg {
         scene_seq: u64,
         scene: Arc<SceneTransaction>,
         motion: CompositorMotionState,
-        animating_drawers: bool,
+        animating: bool,
         input_ns: u64,
         ui_build_ns: u64,
     },
@@ -504,8 +516,6 @@ pub enum CompMsg {
 
 pub trait ActionSink<A: Send + 'static>: Send + Sync + 'static {
     fn send_action(&self, action: A);
-    fn on_chrome_changed(&self);
-    fn on_extra_request(&self, payload: Box<dyn std::any::Any + Send>);
     fn on_request_close(&self);
 }
 
@@ -572,8 +582,8 @@ pub struct ShellUiSender {
 }
 
 impl ShellUiSender {
-    pub(crate) fn from_ui_tx<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static>(
-        tx: mpsc::Sender<UiMsg<S, A, Q>>,
+    pub(crate) fn from_ui_tx<S: Send + Sync + 'static, Q: Send + 'static>(
+        tx: mpsc::Sender<UiMsg<S, Q>>,
     ) -> Self {
         Self {
             send_fn: Arc::new(move |msg| {
@@ -595,8 +605,7 @@ impl ShellUiSender {
     }
 }
 
-impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> From<ShellUiMsg>
-    for UiMsg<S, A, Q>
+impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, Q>
 {
     fn from(msg: ShellUiMsg) -> Self {
         match msg {
@@ -679,9 +688,7 @@ impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> From<ShellU
     }
 }
 
-pub enum UiMsg<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> {
-    BindActionSink(Arc<dyn ActionSink<A>>),
-    BindShell(Arc<dyn ShellHandle>),
+pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     Snapshot(Arc<S>),
     Viewport {
         logical_size: [u32; 2],
@@ -743,17 +750,21 @@ pub enum UiMsg<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> {
         key: ScrollAreaKey,
         offset_y: f32,
     },
-    ChromePresented(u64),
-    ContentMoving(bool),
     CompositorSettled,
-    DrawerFrameTick,
+    AnimationTick,
     TextureReady {
         key: TextureKey,
         texture_id: u64,
     },
-    Query(Q),
-    Custom(Q),
+    App(Q, Delivery),
     Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Inline,
+    BeforeRender,
+    AfterRender,
 }
 
 pub enum ShellCmd {

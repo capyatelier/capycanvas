@@ -1,19 +1,18 @@
 use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
 use crate::state::{
-    ActionSink, CompMsg, CompSender, DirectContact, DirectGestureState, PopupOpenSpec, PopupSlot,
-    ScaledStillBackdrops, SharedState, ShellCmd, TextureKey, UiMsg,
+    ActionSink, CompMsg, CompSender, Delivery, DirectContact, DirectGestureState, PopupOpenSpec,
+    PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg,
 };
 use ctk::{
-    CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyPress, MouseButton, PointerPhase, ScrollAreaKey, ScrollFlingAnim, StillBackdropRect,
-    WindowChromeState, WindowCommand,
+    CompositorMotionState, DirectGestureBinding, DirectScrollTarget, Effect, ImeCursorState,
+    ImeEvent, KeyPress, MouseButton, PointerPhase, ScrollAreaKey, WindowChromeState,
+    WindowCommand,
 };
 use ctk_render::UiRenderer;
-use ctk_scene::{Rect, SceneTransaction, Size, TransformId};
+use ctk_scene::{Rect, SceneTransaction, Size};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
@@ -44,17 +43,18 @@ pub struct AppPopupDescriptor {
     pub hovered_item: Option<usize>,
 }
 
-pub struct BuiltAppScene {
+pub struct BuiltAppScene<A> {
     pub scene: SceneTransaction,
-    pub still_backdrops: Vec<StillBackdropRect>,
-    pub need_full_cache: bool,
-    pub need_subsurface_sync: bool,
     pub motion: CompositorMotionState,
-    pub extra_requests: Vec<Box<dyn std::any::Any + Send>>,
+    pub actions: Vec<A>,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
-    pub animating_drawers: bool,
+    pub animating: bool,
     pub ime_active: bool,
 }
+
+pub type ResizeFallback<S> = Box<
+    dyn FnMut([u32; 2], f64, WindowChromeState, Option<Arc<S>>, u64) -> SceneTransaction + Send,
+>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum DragState {
@@ -129,11 +129,7 @@ pub enum AppInput {
 
 pub struct InputOutcome<A = ()> {
     pub actions: Vec<A>,
-    pub compositor_override: Option<(TransformId, [f32; 2])>,
-    pub clear_compositor_override: Option<TransformId>,
-    pub scroll_update: Option<(ScrollAreaKey, f32)>,
-    pub start_scroll_fling: Option<ScrollFlingAnim>,
-    pub cancel_scroll_fling: Option<ScrollAreaKey>,
+    pub effects: Vec<Effect>,
     pub window_command: Option<WindowCommand>,
     pub dirty: AppDirty,
     pub consumed: bool,
@@ -143,11 +139,7 @@ impl<A> Default for InputOutcome<A> {
     fn default() -> Self {
         Self {
             actions: Vec::new(),
-            compositor_override: None,
-            clear_compositor_override: None,
-            scroll_update: None,
-            start_scroll_fling: None,
-            cancel_scroll_fling: None,
+            effects: Vec::new(),
             window_command: None,
             dirty: AppDirty::default(),
             consumed: false,
@@ -178,8 +170,6 @@ pub enum AppEvent<S = (), Q = ()> {
         key: ScrollAreaKey,
         offset_y: f32,
     },
-    ChromePresented(u64),
-    ContentMoving(bool),
     CompositorSettled {
         now_ns: u64,
     },
@@ -195,7 +185,6 @@ pub enum AppEvent<S = (), Q = ()> {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NotifyOutcome {
     pub dirty: AppDirty,
-    pub chrome_hold: Option<bool>,
     pub scroll_sync: Option<(ScrollAreaKey, f32)>,
 }
 
@@ -229,29 +218,26 @@ pub trait CtkApp: Send + 'static {
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
         _renderer: &mut UiRenderer,
-        _ui_tx: &mpsc::Sender<UiMsg<Self::Snapshot, Self::Action, Self::Query>>,
+        _ui_tx: &mpsc::Sender<UiMsg<Self::Snapshot, Self::Query>>,
     ) -> Vec<wgpu::Texture> {
         Vec::new()
     }
 
-    fn build_resize_fallback_scene(
-        logical_size: [u32; 2],
-        scale: f64,
-        _chrome: WindowChromeState,
-        _snapshot: Option<Arc<Self::Snapshot>>,
-        _now_ns: u64,
-    ) -> (SceneTransaction, Vec<StillBackdropRect>) {
-        let vp = Size::new(
-            logical_size[0].max(1) as f32,
-            logical_size[1].max(1) as f32,
-        );
-        (SceneTransaction::empty(vp, scale.max(0.5) as f32), Vec::new())
+    fn resize_fallback(&self) -> ResizeFallback<Self::Snapshot> {
+        Box::new(|logical_size, scale, _, _, _| {
+            let vp = Size::new(logical_size[0].max(1) as f32, logical_size[1].max(1) as f32);
+            SceneTransaction::empty(vp, scale.max(0.5) as f32)
+        })
     }
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<Self::Action>;
     fn notify(&mut self, event: AppEvent<Self::Snapshot, Self::Query>) -> NotifyOutcome;
-    fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene;
+    fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<Self::Action>;
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate;
+
+    fn set_accessibility_active(&mut self, _active: bool) -> bool {
+        false
+    }
 
     fn active_popup(&self, _slot: PopupSlot) -> Option<AppPopupDescriptor> {
         None
@@ -352,10 +338,9 @@ pub enum UiCoalesceKey {
     TouchMove(u64),
     Scroll,
     ScrollSync(ScrollAreaKey),
-    ChromePresented,
 }
 
-impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, A, Q> {
+impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
     type Key = UiCoalesceKey;
 
     fn route(&self) -> Route {
@@ -374,7 +359,6 @@ impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> ModelMsg fo
             UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
             UiMsg::Scroll { .. } => UiCoalesceKey::Scroll,
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
-            UiMsg::ChromePresented(_) => UiCoalesceKey::ChromePresented,
             _ => return Coalesce::Barrier,
         })
     }
@@ -415,7 +399,6 @@ impl<S: Send + Sync + 'static, A: Send + 'static, Q: Send + 'static> ModelMsg fo
                 *position_logical = pos;
                 *input_ns = (*input_ns).max(ns);
             }
-            (UiMsg::ChromePresented(rev), UiMsg::ChromePresented(next)) => *rev = (*rev).max(next),
             (slot, later) => *slot = later,
         }
     }
@@ -452,18 +435,21 @@ impl<S, Q> DispatchedMsg<S, Q> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_ui_thread<App: CtkApp>(
     mut app: App,
     shared: Arc<SharedState<App::Snapshot>>,
-    ui_self_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Action, App::Query>>,
-    rx: mpsc::Receiver<UiMsg<App::Snapshot, App::Action, App::Query>>,
+    ui_self_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
+    rx: mpsc::Receiver<UiMsg<App::Snapshot, App::Query>>,
     comp_tx: CompSender,
     a11y_factory: AccessibilityFactory,
+    action_sink: Arc<dyn ActionSink<App::Action>>,
+    shell: Arc<dyn ShellHandle>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("ctk-ui".into())
         .spawn(move || {
-            let _ = app.notify(AppEvent::WindowChrome(shared.layout.load().window_chrome()));
+            let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
             let a11y_action_tx = ui_self_tx.clone();
             let a11y = a11y_factory(
                 app.initial_accessibility_tree(),
@@ -480,18 +466,14 @@ pub(crate) fn spawn_ui_thread<App: CtkApp>(
                 comp_tx,
                 a11y,
                 a11y_tracker: AccessibilityDeltaTracker::default(),
-                action_sink: None,
-                shell_cmd: None,
-                pending_close_request: false,
+                action_sink,
+                shell,
                 logical_size: [1100, 760],
                 scale: 1.0,
                 initialized: false,
                 scene_seq: 0,
                 active_direct_contact: None,
                 last_direct_gesture: None,
-                last_backdrops: ScaledStillBackdrops::default(),
-                last_full_cache: false,
-                last_chrome_hold: false,
                 last_menu_id: None,
                 last_menu_hover: None,
                 last_tooltip_id: None,
@@ -514,18 +496,14 @@ struct UiLoop<App: CtkApp> {
     comp_tx: CompSender,
     a11y: Box<dyn AccessibilityPlatform>,
     a11y_tracker: AccessibilityDeltaTracker,
-    action_sink: Option<Arc<dyn ActionSink<App::Action>>>,
-    shell_cmd: Option<Arc<dyn ShellHandle>>,
-    pending_close_request: bool,
+    action_sink: Arc<dyn ActionSink<App::Action>>,
+    shell: Arc<dyn ShellHandle>,
     logical_size: [u32; 2],
     scale: f64,
     initialized: bool,
     scene_seq: u64,
     active_direct_contact: Option<DirectContact>,
     last_direct_gesture: Option<DirectGestureState>,
-    last_backdrops: ScaledStillBackdrops,
-    last_full_cache: bool,
-    last_chrome_hold: bool,
     last_menu_id: Option<u64>,
     last_menu_hover: Option<usize>,
     last_tooltip_id: Option<u64>,
@@ -539,21 +517,10 @@ struct UiLoop<App: CtkApp> {
 }
 
 impl<App: CtkApp> UiLoop<App> {
-    fn process(&mut self, m: UiMsg<App::Snapshot, App::Action, App::Query>) {
+    fn process(&mut self, m: UiMsg<App::Snapshot, App::Query>) {
         let now = self.shared.now_ns();
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
         let dispatched = match m {
-            UiMsg::BindActionSink(sink) => {
-                if std::mem::take(&mut self.pending_close_request) {
-                    sink.on_request_close();
-                }
-                self.action_sink = Some(sink);
-                return;
-            }
-            UiMsg::BindShell(sender) => {
-                self.shell_cmd = Some(sender);
-                return;
-            }
             UiMsg::Viewport { logical_size: sz, scale: sc } => {
                 if sz != self.logical_size || (sc - self.scale).abs() > 1e-4 || !self.initialized {
                     self.logical_size = sz;
@@ -569,12 +536,18 @@ impl<App: CtkApp> UiLoop<App> {
                 self.dirty.a11y = true;
                 return;
             }
-            UiMsg::Query(query) => {
-                self.pending_queries.push(query);
+            UiMsg::App(msg, Delivery::Inline) => DispatchedMsg::event(AppEvent::Custom {
+                query: msg,
+                viewport: vp,
+                scale: self.scale.max(0.5) as f32,
+                now_ns: now,
+            }),
+            UiMsg::App(msg, Delivery::BeforeRender) => {
+                self.pending_custom.push(msg);
                 return;
             }
-            UiMsg::Custom(query) => {
-                self.pending_custom.push(query);
+            UiMsg::App(msg, Delivery::AfterRender) => {
+                self.pending_queries.push(msg);
                 return;
             }
             UiMsg::Shutdown => {
@@ -589,12 +562,10 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::ScrollSync { key, offset_y } => {
                 DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
             }
-            UiMsg::ChromePresented(r) => DispatchedMsg::event(AppEvent::ChromePresented(r)),
-            UiMsg::ContentMoving(m) => DispatchedMsg::event(AppEvent::ContentMoving(m)),
             UiMsg::CompositorSettled => {
                 DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
             }
-            UiMsg::DrawerFrameTick => DispatchedMsg::event(AppEvent::AnimationTick),
+            UiMsg::AnimationTick => DispatchedMsg::event(AppEvent::AnimationTick),
             UiMsg::TextureReady { key, texture_id } => {
                 DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
             }
@@ -694,19 +665,11 @@ impl<App: CtkApp> UiLoop<App> {
         self.dirty.merge(out.dirty);
         if let Some((key, offset_y)) = out.scroll_sync {
             self.shared
+                .ui
                 .direct_scrolls
                 .lock()
                 .unwrap()
                 .sync_offset(self.scene_seq, key, offset_y, 0);
-        }
-        if let Some(hold) = out.chrome_hold
-            && hold != self.last_chrome_hold
-        {
-            self.last_chrome_hold = hold;
-            self.shared.chrome_hold.store(hold, Ordering::Release);
-            if let Some(sink) = &self.action_sink {
-                sink.on_chrome_changed();
-            }
         }
     }
 
@@ -718,72 +681,43 @@ impl<App: CtkApp> UiLoop<App> {
     ) {
         if let Some(cmd) = out.window_command {
             match cmd {
-                WindowCommand::Close => {
-                    if let Some(sink) = &self.action_sink {
-                        sink.on_request_close();
-                    } else {
-                        self.pending_close_request = true;
-                    }
-                }
-                WindowCommand::Minimize => {
-                    if let Some(shell) = &self.shell_cmd {
-                        shell.send(ShellCmd::Minimize);
-                    }
-                }
-                WindowCommand::ToggleMaximize => {
-                    if let Some(shell) = &self.shell_cmd {
-                        shell.send(ShellCmd::ToggleMaximize);
-                    }
-                }
-                WindowCommand::StartMove => {
-                    if let Some(shell) = &self.shell_cmd {
-                        shell.send(ShellCmd::StartMove);
-                    }
-                }
+                WindowCommand::Close => self.action_sink.on_request_close(),
+                WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
+                WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
+                WindowCommand::StartMove => self.shell.send(ShellCmd::StartMove),
                 WindowCommand::ShowWindowMenu { position } => {
-                    if let Some(shell) = &self.shell_cmd {
-                        shell.send(ShellCmd::ShowWindowMenu(position));
-                    }
+                    self.shell.send(ShellCmd::ShowWindowMenu(position));
                 }
             }
         }
-        if let Some((key, offset_y)) = out.scroll_update {
-            self.shared
-                .direct_scrolls
-                .lock()
-                .unwrap()
-                .sync_offset(self.scene_seq, key, offset_y, input_seq);
+        let scene_seq = self.scene_seq;
+        for effect in out.effects {
+            let _ = match effect {
+                Effect::ScrollTo(key, offset_y) => {
+                    self.shared.ui.direct_scrolls.lock().unwrap().sync_offset(
+                        scene_seq, key, offset_y, input_seq,
+                    );
+                    Ok(())
+                }
+                Effect::OverrideTransform(id, offset) => self.comp_tx.send(
+                    CompMsg::LocalTransform { scene_seq, id, offset, input_ns, input_seq },
+                ),
+                Effect::ClearOverride(id) => {
+                    self.comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id })
+                }
+                Effect::CancelFling(key) => self.comp_tx.send(CompMsg::CancelScrollFling(key)),
+                Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
+            };
         }
-        if let Some((id, offset)) = out.compositor_override {
-            let _ = self.comp_tx.send(CompMsg::LocalTransform {
-                scene_seq: self.scene_seq,
-                id,
-                offset,
-                input_ns,
-                input_seq,
-            });
-        }
-        if let Some(id) = out.clear_compositor_override {
-            let scene_seq = self.scene_seq;
-            let _ = self.comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id });
-        }
-        if let Some(key) = out.cancel_scroll_fling {
-            let _ = self.comp_tx.send(CompMsg::CancelScrollFling(key));
-        }
-        if let Some(fling) = out.start_scroll_fling {
-            let _ = self.comp_tx.send(CompMsg::StartScrollFling(fling));
-        }
-        if let Some(sink) = &self.action_sink {
-            for action in out.actions {
-                sink.send_action(action);
-            }
+        for action in out.actions {
+            self.action_sink.send_action(action);
         }
         self.dirty.merge(out.dirty);
     }
 }
 
 impl<App: CtkApp> ModelApp for UiLoop<App> {
-    type Msg = UiMsg<App::Snapshot, App::Action, App::Query>;
+    type Msg = UiMsg<App::Snapshot, App::Query>;
 
     fn handle(&mut self, batch: Batch<Self::Msg>, _: &mut Inbox<Self::Msg>) -> ControlFlow<()> {
         for msg in batch.queued {
@@ -821,6 +755,10 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     fn render(&mut self, now_ns: u64, _: u64, _: Demand, _: &mut Inbox<Self::Msg>) {
         let mut dirty = std::mem::take(&mut self.dirty);
         let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
+        if self.app.set_accessibility_active(self.a11y.is_active()) {
+            dirty.rebuild = true;
+            dirty.a11y = true;
+        }
         if dirty.rebuild {
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
@@ -828,45 +766,23 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             self.shared
+                .ui
                 .hit_regions
                 .store(Arc::new(built.scene.hit_regions.clone()));
-            let backdrops = ScaledStillBackdrops {
-                scale: sc,
-                rects: built.still_backdrops,
-            };
-            let chrome_changed = backdrops != self.last_backdrops
-                || built.need_full_cache != self.last_full_cache
-                || built.need_subsurface_sync != self.last_chrome_hold;
-            if chrome_changed {
-                self.last_backdrops = backdrops.clone();
-                self.last_full_cache = built.need_full_cache;
-                self.last_chrome_hold = built.need_subsurface_sync;
-                self.shared.still_backdrops.store(Arc::new(backdrops));
-                self.shared
-                    .backdrop_full_cache
-                    .store(built.need_full_cache, Ordering::Release);
-                self.shared
-                    .chrome_hold
-                    .store(built.need_subsurface_sync, Ordering::Release);
-                if let Some(sink) = &self.action_sink {
-                    sink.on_chrome_changed();
-                }
-            }
-            if let Some(sink) = &self.action_sink {
-                for extra in built.extra_requests {
-                    sink.on_extra_request(extra);
-                }
+            for action in built.actions {
+                self.action_sink.send_action(action);
             }
             self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
             let _ = self.comp_tx.send(CompMsg::Scene {
                 scene_seq: self.scene_seq,
                 scene: Arc::new(built.scene),
                 motion: built.motion,
-                animating_drawers: built.animating_drawers,
+                animating: built.animating,
                 input_ns: latest_input_ns,
                 ui_build_ns,
             });
             self.shared
+                .ui
                 .direct_scrolls
                 .lock()
                 .unwrap()
@@ -887,7 +803,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         );
         if next_direct_gesture != self.last_direct_gesture {
             self.last_direct_gesture = next_direct_gesture.clone();
-            self.shared.direct_gesture.store(Arc::new(next_direct_gesture));
+            self.shared.ui.direct_gesture.store(Arc::new(next_direct_gesture));
         }
 
         if dirty.popup {
@@ -897,16 +813,14 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                     let id_changed = self.last_menu_id != Some(popup.id);
                     let hover_changed = self.last_menu_hover != popup.hovered_item;
                     if id_changed {
-                        if let Some(tx) = &self.shell_cmd {
-                            tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                                slot: PopupSlot::Menu,
-                                generation: popup.id,
-                                anchor_rect: popup.anchor_rect,
-                                logical_size: popup.logical_size,
-                                grab: popup.grab,
-                                opened_input_ns: popup.opened_input_ns,
-                            }));
-                        }
+                        self.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
+                            slot: PopupSlot::Menu,
+                            generation: popup.id,
+                            anchor_rect: popup.anchor_rect,
+                            logical_size: popup.logical_size,
+                            grab: popup.grab,
+                            opened_input_ns: popup.opened_input_ns,
+                        }));
                         self.last_menu_id = Some(popup.id);
                         self.last_menu_hover = popup.hovered_item;
                     }
@@ -925,25 +839,21 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                 None => {
                     if self.last_menu_id.take().is_some() {
                         self.last_menu_hover = None;
-                        if let Some(tx) = &self.shell_cmd {
-                            tx.send(ShellCmd::ClosePopup(PopupSlot::Menu));
-                        }
+                        self.shell.send(ShellCmd::ClosePopup(PopupSlot::Menu));
                     }
                 }
             }
             match self.app.active_popup(PopupSlot::Tooltip) {
                 Some(tip) => {
                     if self.last_tooltip_id != Some(tip.id) {
-                        if let Some(tx) = &self.shell_cmd {
-                            tx.send(ShellCmd::OpenPopup(PopupOpenSpec {
-                                slot: PopupSlot::Tooltip,
-                                generation: tip.id,
-                                anchor_rect: tip.anchor_rect,
-                                logical_size: tip.logical_size,
-                                grab: false,
-                                opened_input_ns: tip.opened_input_ns,
-                            }));
-                        }
+                        self.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
+                            slot: PopupSlot::Tooltip,
+                            generation: tip.id,
+                            anchor_rect: tip.anchor_rect,
+                            logical_size: tip.logical_size,
+                            grab: false,
+                            opened_input_ns: tip.opened_input_ns,
+                        }));
                         if let Some(scene) = self.app.build_popup_scene(PopupSlot::Tooltip, sc) {
                             let _ = self.comp_tx.send(CompMsg::PopupScene {
                                 slot: PopupSlot::Tooltip,
@@ -956,10 +866,8 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                     }
                 }
                 None => {
-                    if self.last_tooltip_id.take().is_some()
-                        && let Some(tx) = &self.shell_cmd
-                    {
-                        tx.send(ShellCmd::ClosePopup(PopupSlot::Tooltip));
+                    if self.last_tooltip_id.take().is_some() {
+                        self.shell.send(ShellCmd::ClosePopup(PopupSlot::Tooltip));
                     }
                 }
             }
@@ -969,9 +877,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let next_ime = self.app.ime_state();
             if next_ime != self.last_ime {
                 self.last_ime = next_ime.clone();
-                if let Some(tx) = &self.shell_cmd {
-                    tx.send(ShellCmd::SetImeState(next_ime));
-                }
+                self.shell.send(ShellCmd::SetImeState(next_ime));
             }
         }
 
@@ -1031,10 +937,11 @@ fn resolve_direct_gesture_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk_scene::TransformId;
 
     const TEST_ROOT_NODE_ID: accesskit::NodeId = accesskit::NodeId(1);
 
-    fn describe(msg: &UiMsg<u32, (), ()>) -> String {
+    fn describe(msg: &UiMsg<u32, ()>) -> String {
         match msg {
             UiMsg::Snapshot(snapshot) => format!("snapshot {snapshot}"),
             UiMsg::Viewport { logical_size, scale } => format!("viewport {logical_size:?} {scale}"),
@@ -1054,7 +961,6 @@ mod tests {
                 format!("scroll {position_logical:?} {delta_logical:?} {input_ns} {input_seq}")
             }
             UiMsg::ScrollSync { key, offset_y } => format!("sync {} {offset_y}", key.0),
-            UiMsg::ChromePresented(revision) => format!("presented {revision}"),
             UiMsg::CompositorSettled => "settled".into(),
             _ => "other".into(),
         }
@@ -1105,10 +1011,8 @@ mod tests {
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 1.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 2.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(2), offset_y: 3.0 },
-            UiMsg::ChromePresented(5),
-            UiMsg::ChromePresented(3),
             UiMsg::CompositorSettled,
-            UiMsg::ChromePresented(4),
+            UiMsg::CompositorSettled,
         ])
         .iter()
         .map(describe)
@@ -1132,9 +1036,8 @@ mod tests {
                 "popup Tooltip [2.0, 2.0]",
                 "sync 1 2",
                 "sync 2 3",
-                "presented 5",
                 "settled",
-                "presented 4",
+                "settled",
             ]
         );
     }
@@ -1279,17 +1182,12 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         actions: std::sync::Mutex<Vec<&'static str>>,
-        chrome_changes: std::sync::atomic::AtomicUsize,
     }
 
     impl ActionSink<&'static str> for RecordingSink {
         fn send_action(&self, action: &'static str) {
             self.actions.lock().unwrap().push(action);
         }
-        fn on_chrome_changed(&self) {
-            self.chrome_changes.fetch_add(1, Ordering::AcqRel);
-        }
-        fn on_extra_request(&self, _payload: Box<dyn std::any::Any + Send>) {}
         fn on_request_close(&self) {}
     }
 
@@ -1314,6 +1212,7 @@ mod tests {
 
     enum ToyQuery {
         Ping,
+        Inline,
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
     }
 
@@ -1326,8 +1225,7 @@ mod tests {
         popup_hover: Option<usize>,
         ime_enabled: bool,
         scroll_offset: f32,
-        animating_drawers: bool,
-        content_moving: bool,
+        animating: bool,
     }
 
     impl ToyApp {
@@ -1341,8 +1239,7 @@ mod tests {
                 popup_hover: None,
                 ime_enabled: false,
                 scroll_offset: 0.0,
-                animating_drawers: false,
-                content_moving: false,
+                animating: false,
             }
         }
     }
@@ -1371,7 +1268,7 @@ mod tests {
                         "pointer",
                         InputOutcome {
                             actions: vec!["pointer_down"],
-                            compositor_override: Some((self.scroll_tx, [3.0, 4.0])),
+                            effects: vec![Effect::OverrideTransform(self.scroll_tx, [3.0, 4.0])],
                             window_command: Some(WindowCommand::Minimize),
                             consumed: true,
                             ..Default::default()
@@ -1383,7 +1280,7 @@ mod tests {
                     (
                         "pointer",
                         InputOutcome {
-                            clear_compositor_override: Some(self.scroll_tx),
+                            effects: vec![Effect::ClearOverride(self.scroll_tx)],
                             ..Default::default()
                         },
                     )
@@ -1399,7 +1296,7 @@ mod tests {
                     (
                         "scroll",
                         InputOutcome {
-                            scroll_update: Some((ScrollAreaKey(5), self.scroll_offset)),
+                            effects: vec![Effect::ScrollTo(ScrollAreaKey(5), self.scroll_offset)],
                             ..Default::default()
                         },
                     )
@@ -1440,7 +1337,7 @@ mod tests {
         fn notify(&mut self, event: AppEvent<u32, ToyQuery>) -> NotifyOutcome {
             let (tag, out) = match event {
                 AppEvent::Snapshot { .. } => {
-                    self.animating_drawers = true;
+                    self.animating = true;
                     ("snapshot", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::WindowChrome(_) => ("window_chrome", NotifyOutcome::rebuild(true)),
@@ -1456,22 +1353,17 @@ mod tests {
                         },
                     )
                 }
-                AppEvent::ChromePresented(_) => ("chrome_presented", NotifyOutcome::rebuild(true)),
-                AppEvent::ContentMoving(moving) => {
-                    self.content_moving = moving;
-                    (
-                        "content_moving",
-                        NotifyOutcome { chrome_hold: Some(moving), ..Default::default() },
-                    )
-                }
                 AppEvent::CompositorSettled { .. } => {
                     ("compositor_settled", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::AnimationTick => {
-                    ("animation_tick", NotifyOutcome::rebuild(self.animating_drawers))
+                    ("animation_tick", NotifyOutcome::rebuild(self.animating))
                 }
                 AppEvent::Custom { query: ToyQuery::Ping, .. } => {
                     ("custom", NotifyOutcome::rebuild(true))
+                }
+                AppEvent::Custom { query: ToyQuery::Inline, .. } => {
+                    ("inline", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::Custom { query: ToyQuery::BoxRect(reply), .. } => {
                     let _ = reply.send(Some([1.0, 2.0, 3.0, 4.0]));
@@ -1482,14 +1374,11 @@ mod tests {
             out
         }
 
-        fn build_scene(&mut self, vp: [f32; 2], scale: f32, _now_ns: u64) -> BuiltAppScene {
+        fn build_scene(&mut self, vp: [f32; 2], scale: f32, _now_ns: u64) -> BuiltAppScene<&'static str> {
             BuiltAppScene {
                 scene: SceneTransaction::empty(Size::new(vp[0], vp[1]), scale),
-                still_backdrops: Vec::new(),
-                need_full_cache: false,
-                need_subsurface_sync: self.content_moving,
                 motion: CompositorMotionState::new(),
-                extra_requests: Vec::new(),
+                actions: vec!["built"],
                 direct_scroll_targets: vec![DirectScrollTarget {
                     key: ScrollAreaKey(5),
                     transform_id: self.scroll_tx,
@@ -1497,7 +1386,7 @@ mod tests {
                     offset_y: self.scroll_offset,
                     max_scroll_y: 80.0,
                 }],
-                animating_drawers: self.animating_drawers,
+                animating: self.animating,
                 ime_active: self.ime_enabled,
             }
         }
@@ -1531,9 +1420,9 @@ mod tests {
         }
     }
 
-    fn sync_ui_barrier(tx: &mpsc::Sender<UiMsg<u32, &'static str, ToyQuery>>) -> Option<[f32; 4]> {
+    fn sync_ui_barrier(tx: &mpsc::Sender<UiMsg<u32, ToyQuery>>) -> Option<[f32; 4]> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(UiMsg::Query(ToyQuery::BoxRect(reply_tx))).unwrap();
+        tx.send(UiMsg::App(ToyQuery::BoxRect(reply_tx), Delivery::AfterRender)).unwrap();
         reply_rx.recv().unwrap()
     }
 
@@ -1557,10 +1446,10 @@ mod tests {
             ui_rx,
             comp_tx,
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
+            sink.clone(),
+            shell.clone(),
         );
 
-        ui_tx.send(UiMsg::BindActionSink(sink.clone())).unwrap();
-        ui_tx.send(UiMsg::BindShell(shell.clone())).unwrap();
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         assert_eq!(sync_ui_barrier(&ui_tx), Some([1.0, 2.0, 3.0, 4.0]));
 
@@ -1572,7 +1461,7 @@ mod tests {
             input_seq: 1,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        assert!(shared.direct_gesture.load().is_some());
+        assert!(shared.ui.direct_gesture.load().is_some());
 
         ui_tx.send(UiMsg::Pointer {
             phase: PointerPhase::Up,
@@ -1582,7 +1471,7 @@ mod tests {
             input_seq: 2,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        assert!(shared.direct_gesture.load().is_none());
+        assert!(shared.ui.direct_gesture.load().is_none());
 
         for msg in [
             UiMsg::PointerSecondary { position_logical: [12.0, 14.0], input_ns: 120 },
@@ -1609,19 +1498,16 @@ mod tests {
             UiMsg::WindowChrome(WindowChromeState::default()),
             UiMsg::TextureReady { key: TextureKey { namespace: 1, id: 2, sub_id: 0, revision: 1 }, texture_id: 99 },
             UiMsg::ScrollSync { key: ScrollAreaKey(5), offset_y: 999.0 },
-            UiMsg::ChromePresented(3),
-            UiMsg::ContentMoving(true),
+            UiMsg::App(ToyQuery::Inline, Delivery::Inline),
             UiMsg::CompositorSettled,
-            UiMsg::DrawerFrameTick,
-            UiMsg::Custom(ToyQuery::Ping),
+            UiMsg::AnimationTick,
+            UiMsg::App(ToyQuery::Ping, Delivery::BeforeRender),
         ] {
             ui_tx.send(msg).unwrap();
         }
         let _ = sync_ui_barrier(&ui_tx);
 
-        assert!(shared.chrome_hold.load(Ordering::Acquire));
-        assert!(sink.chrome_changes.load(Ordering::Acquire) >= 1);
-        let scroll_targets = shared.direct_scrolls.lock().unwrap().targets.clone();
+        let scroll_targets = shared.ui.direct_scrolls.lock().unwrap().targets.clone();
         assert_eq!(scroll_targets.len(), 1);
         assert!((scroll_targets[0].offset_y - 80.0).abs() < 1e-4);
 
@@ -1637,18 +1523,21 @@ mod tests {
         }
         let recorded_events = events.lock().unwrap().clone();
         for tag in [
-            "window_chrome", "snapshot", "texture_ready", "scroll_sync", "chrome_presented",
-            "content_moving", "compositor_settled", "animation_tick", "custom",
+            "window_chrome", "snapshot", "texture_ready", "scroll_sync", "inline",
+            "compositor_settled", "animation_tick", "custom",
         ] {
             assert!(recorded_events.contains(&tag), "missing {tag} in {recorded_events:?}");
         }
-        assert_eq!(*sink.actions.lock().unwrap(), vec!["pointer_down", "popup_click", "key", "a11y"]);
+        let actions = sink.actions.lock().unwrap().clone();
+        assert!(actions.contains(&"built"));
+        let input_actions: Vec<_> = actions.into_iter().filter(|a| *a != "built").collect();
+        assert_eq!(input_actions, vec!["pointer_down", "popup_click", "key", "a11y"]);
         let cmds = shell.cmds.lock().unwrap().clone();
         for cmd in ["minimize", "open_menu", "close_menu", "ime"] {
             assert!(cmds.contains(&cmd), "missing {cmd} in {cmds:?}");
         }
         let comp_msgs: Vec<CompMsg> = comp_rx.try_iter().collect();
-        assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::Scene { animating_drawers: true, .. })));
+        assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::Scene { animating: true, .. })));
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::LocalTransform { id, .. } if *id == scroll_tx)));
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::ClearLocalTransform { id, .. } if *id == scroll_tx)));
         assert!(comp_msgs.iter().any(|m| matches!(m, CompMsg::PopupScene { slot: PopupSlot::Menu, .. })));
@@ -1670,7 +1559,6 @@ mod tests {
             input_ns: 10,
         };
         for msg in [
-            UiMsg::BindActionSink(sink.clone()),
             UiMsg::Snapshot(Arc::new(1)),
             key("a"),
             UiMsg::Shutdown,
@@ -1685,6 +1573,8 @@ mod tests {
             ui_rx,
             CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
+            sink.clone(),
+            Arc::new(RecordingShell::default()),
         )
         .join()
         .unwrap();

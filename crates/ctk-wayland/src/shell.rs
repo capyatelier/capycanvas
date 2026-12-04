@@ -697,7 +697,7 @@ struct ShellState {
 
 impl ShellState {
     fn resize_edge_at(&self, pos: [f32; 2]) -> Option<ResizeEdge> {
-        resize_edge_for_layout(&self.shared.layout.load(), pos)
+        resize_edge_for_layout(&self.shared.shell.layout.load(), pos)
     }
 
     fn update_cursor_shape(&mut self, conn: &Connection) {
@@ -741,9 +741,9 @@ impl ShellState {
         }
     }
 
-    fn notify_canvas_geometry(&self) {
+    fn notify_content_geometry(&self) {
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::CanvasGeometry {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry {
                 logical_size: self.logical_size,
                 scale: self.scale,
             });
@@ -822,7 +822,7 @@ impl ShellState {
     }
 
     fn update_layout(&self, configured: bool) {
-        self.shared.layout.store(Arc::new(ShellLayout {
+        self.shared.shell.layout.store(Arc::new(ShellLayout {
             logical_size: self.logical_size,
             scale: self.scale,
             refresh_hz: self.refresh_hz,
@@ -895,7 +895,7 @@ impl ShellState {
             self.close_popup(PopupSlot::Tooltip, conn, false);
         }
         self.close_popup(spec.slot, conn, false);
-        if !self.shared.layout.load().configured {
+        if !self.shared.shell.layout.load().configured {
             return;
         }
         let pos = self.wm_base.create_positioner(&self.qh, ());
@@ -1054,7 +1054,7 @@ impl ShellState {
                     logical_size: self.logical_size,
                     scale: self.scale,
                 });
-                self.notify_canvas_geometry();
+                self.notify_content_geometry();
                 let input_ns = monotonic_ns();
                 let _ = self.comp_tx.send(CompMsg::Configure {
                     serial: 0,
@@ -1480,14 +1480,14 @@ impl Dispatch<WlSurface, ()> for ShellState {
                 let new_scale = factor as f64;
                 if (state.scale - new_scale).abs() > 1e-4 {
                     state.scale = new_scale;
-                    let configured = state.shared.layout.load().configured;
+                    let configured = state.shared.shell.layout.load().configured;
                     state.update_layout(configured);
                     if configured {
                         state.ui_tx.send(ShellUiMsg::Viewport {
                             logical_size: state.logical_size,
                             scale: state.scale,
                         });
-                        state.notify_canvas_geometry();
+                        state.notify_content_geometry();
                     }
                 }
             }
@@ -1580,7 +1580,7 @@ impl Dispatch<XdgSurface, ()> for ShellState {
         _qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            let prev = state.shared.layout.load();
+            let prev = state.shared.shell.layout.load();
             let was_floating = !prev.maximized && !prev.fullscreen && !prev.tiled.any();
             let is_floating =
                 !state.pending_maximized && !state.pending_fullscreen && !state.pending_tiled.any();
@@ -1594,7 +1594,7 @@ impl Dispatch<XdgSurface, ()> for ShellState {
                 state.configure_bounds,
             );
             state.update_layout(true);
-            let chrome = state.shared.layout.load().window_chrome();
+            let chrome = state.shared.shell.layout.load().window_chrome();
             state.update_cursor_shape(conn);
             let input_ns = state
                 .shared
@@ -1613,7 +1613,7 @@ impl Dispatch<XdgSurface, ()> for ShellState {
                 logical_size: state.logical_size,
                 scale: state.scale,
             });
-            state.notify_canvas_geometry();
+            state.notify_content_geometry();
         }
     }
 }
@@ -1633,14 +1633,14 @@ impl Dispatch<WpFractionalScaleV1, ()> for ShellState {
                 let new_scale = scale as f64 / 120.0;
                 if (state.scale - new_scale).abs() > 1e-4 {
                     state.scale = new_scale;
-                    let configured = state.shared.layout.load().configured;
+                    let configured = state.shared.shell.layout.load().configured;
                     state.update_layout(configured);
                     if configured {
                         state.ui_tx.send(ShellUiMsg::Viewport {
                             logical_size: state.logical_size,
                             scale: state.scale,
                         });
-                        state.notify_canvas_geometry();
+                        state.notify_content_geometry();
                     }
                 }
             }
@@ -1678,7 +1678,7 @@ impl Dispatch<WlOutput, ()> for ShellState {
                             let hz = refresh as f64 / 1000.0;
                             if hz >= 30.0 {
                                 state.refresh_hz = hz;
-                                state.update_layout(state.shared.layout.load().configured);
+                                state.update_layout(state.shared.shell.layout.load().configured);
                             }
                         }
                     }
@@ -1689,14 +1689,14 @@ impl Dispatch<WlOutput, ()> for ShellState {
                     let new_scale = factor as f64;
                     if (state.scale - new_scale).abs() > 1e-4 {
                         state.scale = new_scale;
-                        let configured = state.shared.layout.load().configured;
+                        let configured = state.shared.shell.layout.load().configured;
                         state.update_layout(configured);
                         if configured {
                             state.ui_tx.send(ShellUiMsg::Viewport {
                                 logical_size: state.logical_size,
                                 scale: state.scale,
                             });
-                            state.notify_canvas_geometry();
+                            state.notify_content_geometry();
                         }
                     }
                 }
@@ -1781,7 +1781,7 @@ impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
                     .remove(&tag.seq);
                 if state.presentation_monotonic {
                     let target_present_ns = pending.as_ref().map_or(0, |m| m.target_present_ns);
-                    state.shared.observe_ui_presentation(
+                    state.shared.compositor.observe_ui_presentation(
                         presented_ns,
                         u64::from(refresh),
                         target_present_ns,
@@ -2548,7 +2548,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         }
                         let mut dismiss = None;
                         let sink = state.content_sink.as_ref();
-                        let deliver_to_canvas = state.router.route_pen(
+                        let deliver_to_content = state.router.route_pen(
                             tool_id,
                             phase,
                             committed.logical_position,
@@ -2562,7 +2562,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         if let Some(slot) = dismiss {
                             state.close_popup(slot, conn, false);
                         }
-                        if deliver_to_canvas {
+                        if deliver_to_content {
                             if let Some(sink) = &state.content_sink {
                                 sink.on_content_event(RoutedContentEvent::Pen(sample));
                             }
@@ -2865,7 +2865,7 @@ mod tests {
     }
 
     #[test]
-    fn chrome_cursor_updates_do_not_override_canvas_cursor() {
+    fn chrome_cursor_updates_do_not_override_content_cursor() {
         assert_eq!(
             resolve_chrome_cursor_update(None, false, None, false),
             (None, None)

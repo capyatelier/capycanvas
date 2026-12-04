@@ -516,7 +516,7 @@ impl Bench {
             self.command("clone_source_arm")?;
             self.tap(at(0.25, 0.5), true);
             self.wait("clone source", 30_000, |bench, _| {
-                Ok(!bench.app()?.shared.snapshot.load().as_deref().is_some_and(|s| {
+                Ok(!bench.app()?.shared.model.snapshot.load().as_deref().is_some_and(|s| {
                     s.commands.iter().any(|c| c.id == CommandId::CloneSourceArm && c.selected)
                 }))
             })?;
@@ -727,7 +727,7 @@ impl Bench {
         let was_visible = self.app()?.target_rect(TargetQuery::BrushesList).is_some();
         if !was_visible {
             self.show_panel("brushes", true)?;
-            if let Some(snap) = self.app()?.shared.snapshot.load_full().as_ref() {
+            if let Some(snap) = self.app()?.shared.model.snapshot.load_full().as_ref() {
                 if let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes) {
                     if snap.layout.workspace.layout.active_panel(layer_ui::Panel::Brushes)
                         != Some(layer_ui::Panel::Brushes)
@@ -781,7 +781,7 @@ impl Bench {
 
     fn drawer_pull(&mut self, duration: f64) -> Outcome {
         let (column, group) = {
-            let snap_guard = self.app()?.shared.snapshot.load_full();
+            let snap_guard = self.app()?.shared.model.snapshot.load_full();
             let Some(snap) = snap_guard.as_ref() else {
                 return skip("no workspace snapshot available");
             };
@@ -802,6 +802,7 @@ impl Bench {
         let was_drawers = self
             .app()?
             .shared
+            .model
             .snapshot
             .load_full()
             .as_deref()
@@ -1148,6 +1149,7 @@ impl Bench {
         let layout = self
             .app()?
             .shared
+            .model
             .snapshot
             .load_full()
             .as_deref()
@@ -1778,11 +1780,11 @@ fn stroke_ellipse_stays_inside_fitted_photo_and_clear_of_chrome_at_1x_and_2x() {
                 "scale={scale} sample {i}: logical ({lx:.1}, {ly:.1}) outside work_area {area:?}"
             );
             assert!(
-                !scene.hit_regions.blocks_canvas([lx as f32, ly as f32]),
+                !scene.hit_regions.opaque_at([lx as f32, ly as f32]),
                 "scale={scale} sample {i}: logical ({lx:.1}, {ly:.1}) hit g0 chrome"
             );
             assert!(
-                !live_scene.hit_regions.blocks_canvas([lx as f32, ly as f32]),
+                !live_scene.hit_regions.opaque_at([lx as f32, ly as f32]),
                 "scale={scale} sample {i}: logical ({lx:.1}, {ly:.1}) hit L1a chrome"
             );
             let sx = (lx * scale) as f32;
@@ -2190,7 +2192,7 @@ pub fn run_native_l1b_widgets_motion(app_id: &str, launch_app: AppLauncher) {
         },
     })
     .unwrap();
-    if let Some(snap) = app.shared.snapshot.load_full().as_ref() {
+    if let Some(snap) = app.shared.model.snapshot.load_full().as_ref() {
         if let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes) {
             let _ = app.dispatch(UiAction::SelectPanelTab {
                 group,

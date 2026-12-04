@@ -325,6 +325,10 @@ impl HeadlessPresentationDriver {
         self.inner.last_main_frame.lock().unwrap().clone()
     }
 
+    pub fn last_popup_frame(&self, slot: PopupSlot) -> Option<OffscreenFrameSnapshot> {
+        self.inner.last_popup_frames.lock().unwrap().get(&slot).cloned()
+    }
+
     pub(crate) fn record_present(
         &self,
         slot: Option<PopupSlot>,

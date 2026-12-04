@@ -11,7 +11,7 @@ use windows::core::Interface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisualRole {
-    Canvas,
+    Content,
     Ui,
     MenuPopup,
     TooltipPopup,
@@ -21,7 +21,7 @@ pub(crate) struct DCompTree {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     _root: IDCompositionVisual2,
-    canvas: IDCompositionVisual2,
+    content: IDCompositionVisual2,
     ui: IDCompositionVisual2,
     menu_popup: IDCompositionVisual2,
     tooltip_popup: IDCompositionVisual2,
@@ -38,8 +38,8 @@ impl DCompTree {
             .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
         let root = unsafe { device.CreateVisual() }
             .map_err(|e| format!("CreateVisual(root) failed: {e}"))?;
-        let canvas = unsafe { device.CreateVisual() }
-            .map_err(|e| format!("CreateVisual(canvas) failed: {e}"))?;
+        let content = unsafe { device.CreateVisual() }
+            .map_err(|e| format!("CreateVisual(content) failed: {e}"))?;
         let ui = unsafe { device.CreateVisual() }
             .map_err(|e| format!("CreateVisual(ui) failed: {e}"))?;
         let menu_popup = unsafe { device.CreateVisual() }
@@ -47,9 +47,9 @@ impl DCompTree {
         let tooltip_popup = unsafe { device.CreateVisual() }
             .map_err(|e| format!("CreateVisual(tooltip_popup) failed: {e}"))?;
 
-        let canvas_v: IDCompositionVisual = canvas
+        let content_v: IDCompositionVisual = content
             .cast()
-            .map_err(|e| format!("cast canvas visual failed: {e}"))?;
+            .map_err(|e| format!("cast content visual failed: {e}"))?;
         let ui_v: IDCompositionVisual = ui
             .cast()
             .map_err(|e| format!("cast ui visual failed: {e}"))?;
@@ -61,9 +61,9 @@ impl DCompTree {
             .map_err(|e| format!("cast tooltip visual failed: {e}"))?;
 
         unsafe {
-            root.AddVisual(&canvas_v, false, None)
-                .map_err(|e| format!("AddVisual(canvas) failed: {e}"))?;
-            root.AddVisual(&ui_v, true, Some(&canvas_v))
+            root.AddVisual(&content_v, false, None)
+                .map_err(|e| format!("AddVisual(content) failed: {e}"))?;
+            root.AddVisual(&ui_v, true, Some(&content_v))
                 .map_err(|e| format!("AddVisual(ui) failed: {e}"))?;
             root.AddVisual(&menu_v, true, Some(&ui_v))
                 .map_err(|e| format!("AddVisual(menu) failed: {e}"))?;
@@ -89,7 +89,7 @@ impl DCompTree {
             device,
             _target: target,
             _root: root,
-            canvas,
+            content,
             ui,
             menu_popup,
             tooltip_popup,
@@ -99,7 +99,7 @@ impl DCompTree {
 
     fn visual(&self, role: VisualRole) -> &IDCompositionVisual2 {
         match role {
-            VisualRole::Canvas => &self.canvas,
+            VisualRole::Content => &self.content,
             VisualRole::Ui => &self.ui,
             VisualRole::MenuPopup => &self.menu_popup,
             VisualRole::TooltipPopup => &self.tooltip_popup,

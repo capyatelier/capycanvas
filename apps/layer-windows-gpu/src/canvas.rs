@@ -92,21 +92,21 @@ fn query_dwm_timing(monitor: Option<(u64, bool)>) -> (u64, u64) {
 
 pub struct Win32CanvasParent {
     hwnd: usize,
-    canvas_visual: usize,
+    content_visual: usize,
     commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    set_canvas_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
+    set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
 }
 
 impl Win32CanvasParent {
     pub fn from_embedded(embedded: &Win32EmbeddedSurface) -> Result<Self, String> {
-        if embedded.canvas_visual.is_null() {
+        if embedded.content_visual.is_null() {
             return Err("Win32 DirectComposition canvas visual is unavailable".into());
         }
         Ok(Self {
             hwnd: embedded.hwnd,
-            canvas_visual: embedded.canvas_visual as usize,
+            content_visual: embedded.content_visual as usize,
             commit_dcomp: Arc::clone(&embedded.commit_dcomp),
-            set_canvas_clip: Arc::clone(&embedded.set_canvas_clip),
+            set_content_clip: Arc::clone(&embedded.set_content_clip),
         })
     }
 }
@@ -115,9 +115,9 @@ impl CanvasParent for Win32CanvasParent {
     fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
         let mut surface = Win32CanvasSurface {
             hwnd: self.hwnd,
-            canvas_visual: self.canvas_visual,
+            content_visual: self.content_visual,
             commit_dcomp: Arc::clone(&self.commit_dcomp),
-            set_canvas_clip: Arc::clone(&self.set_canvas_clip),
+            set_content_clip: Arc::clone(&self.set_content_clip),
             clock,
             probe: DisplayProbe::default(),
             display: Display::default(),
@@ -141,9 +141,9 @@ impl CanvasParent for Win32CanvasParent {
 
 struct Win32CanvasSurface {
     hwnd: usize,
-    canvas_visual: usize,
+    content_visual: usize,
     commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
-    set_canvas_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
+    set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
     clock: Arc<FrameClock>,
     probe: DisplayProbe,
     display: Display,
@@ -185,7 +185,7 @@ impl CanvasSurface for Win32CanvasSurface {
     fn on_surface_configured(&mut self) {
         let _ = (self.commit_dcomp)();
         if let Some(clip) = self.last_clip {
-            let _ = (self.set_canvas_clip)(clip);
+            let _ = (self.set_content_clip)(clip);
         }
     }
 
@@ -194,7 +194,7 @@ impl CanvasSurface for Win32CanvasSurface {
     }
 
     fn target(&self) -> wgpu::SurfaceTargetUnsafe {
-        wgpu::SurfaceTargetUnsafe::CompositionVisual(self.canvas_visual as *mut c_void)
+        wgpu::SurfaceTargetUnsafe::CompositionVisual(self.content_visual as *mut c_void)
     }
 
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
@@ -321,7 +321,7 @@ impl CanvasSurface for Win32CanvasSurface {
         let clip = [physical[0].max(1), physical[1].max(1)];
         if self.last_clip != Some(clip) {
             self.last_clip = Some(clip);
-            let _ = (self.set_canvas_clip)(clip);
+            let _ = (self.set_content_clip)(clip);
         }
     }
 }
@@ -349,9 +349,9 @@ mod tests {
     fn only_stroke_frames_wait_for_their_gpu_work_and_presentation() {
         let mut surface = Win32CanvasSurface {
             hwnd: 0,
-            canvas_visual: 0,
+            content_visual: 0,
             commit_dcomp: Arc::new(|| Ok(())),
-            set_canvas_clip: Arc::new(|_| Ok(())),
+            set_content_clip: Arc::new(|_| Ok(())),
             clock: Arc::default(),
             probe: DisplayProbe::default(),
             display: Display::default(),

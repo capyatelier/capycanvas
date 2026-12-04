@@ -11,7 +11,7 @@ mod host {
     use layer_windows_common::photo_reader;
     use crate::storage;
     use ctk_win32::{
-        Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
+        SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
         try_forward_to_existing_instance,
     };
     use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, Platform, ScreenInfo};
@@ -118,7 +118,7 @@ mod host {
     pub fn launch_app_with_options(
         app_id: &str,
         initial_size: [u32; 2],
-        instance_key: String,
+        instance: SingleInstance,
         on_open_file: Arc<dyn Fn(PathBuf) + Send + Sync>,
     ) -> Result<GpuApp, String> {
         let window_id = Arc::new(AtomicU64::new(0));
@@ -127,7 +127,7 @@ mod host {
             latency_trace: storage::latency_trace_enabled(),
         });
         let platform = Win32RuntimePlatform::new()
-            .with_instance_key(instance_key)
+            .with_single_instance(instance)
             .with_open_file_handler(on_open_file);
         GpuApp::launch_with_platform(
             app_id,
@@ -155,12 +155,15 @@ mod host {
         let cli_paths = storage::parse_cli_paths(std::env::args().skip(1));
         let storage = storage::storage()?;
         let name = storage.instance_name();
-        let instance_key = String::from_utf16_lossy(&name[..name.len() - 1]);
+        let instance = SingleInstance {
+            window_class: storage::instance_window_class(&String::from_utf16_lossy(&name[..name.len() - 1])),
+            open_paths_tag: storage::OPEN_PATHS_TAG,
+        };
         let forward_strings: Vec<String> = cli_paths
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        if try_forward_to_existing_instance(&instance_key, &forward_strings)? {
+        if try_forward_to_existing_instance(&instance, &forward_strings)? {
             return Ok(());
         }
 
@@ -168,7 +171,7 @@ mod host {
         let open_handler: Arc<dyn Fn(PathBuf) + Send + Sync> = Arc::new(move |path| {
             let _ = open_tx.send(path);
         });
-        let app = launch_app_with_options(APP_ID, DEFAULT_INITIAL_SIZE, instance_key, open_handler)?;
+        let app = launch_app_with_options(APP_ID, DEFAULT_INITIAL_SIZE, instance, open_handler)?;
         let _ = app.wait_configured(Duration::from_secs(10));
 
         for path in cli_paths {

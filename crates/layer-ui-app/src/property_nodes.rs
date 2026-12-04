@@ -1,9 +1,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use layer_ui::Panel;
+use ctk::{ScrollAreaKey, ScrollBinding, StableTransformPool};
 use ctk_scene::{Rect, TransformId, TransformTree};
-use ctk::{ScrollAreaKey, ScrollBinding, SliderId};
+use layer_ui::Panel;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SliderId {
+    ToolbarSize(u32),
+    ToolbarStrength(u32),
+    ToolSetting(&'static str),
+    LayerOpacity(u64),
+    LayerProperty { layer: u64, key: String },
+    ProofNumber(&'static str),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PropertyTarget {
@@ -68,18 +78,12 @@ impl ScenePropertyNodes {
         self.sliders.get(id).map(|b| b.transform_id)
     }
 
-    pub fn panel_slider_binding(
-        &self,
-        panel: Panel,
-        id: &SliderId,
-    ) -> Option<SliderTransformBinding> {
+    pub fn panel_slider_binding(&self, panel: Panel, id: &SliderId) -> Option<SliderTransformBinding> {
         self.panel_sliders.get(&(panel, id.clone())).copied()
     }
 
     pub fn panel_slider_transform(&self, panel: Panel, id: &SliderId) -> Option<TransformId> {
-        self.panel_sliders
-            .get(&(panel, id.clone()))
-            .map(|b| b.transform_id)
+        self.panel_sliders.get(&(panel, id.clone())).map(|b| b.transform_id)
     }
 
     pub fn layer_row_transform(&self, layer_id: u64) -> Option<TransformId> {
@@ -87,43 +91,31 @@ impl ScenePropertyNodes {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PropertyNodeAllocator {
-    inner: RefCell<(HashMap<PropertyTarget, TransformId>, TransformTree)>,
-}
-
-impl Default for PropertyNodeAllocator {
-    fn default() -> Self {
-        Self::new()
-    }
+    pool: RefCell<StableTransformPool<PropertyTarget>>,
 }
 
 impl PropertyNodeAllocator {
     pub fn new() -> Self {
-        Self {
-            inner: RefCell::new((HashMap::new(), TransformTree::new())),
-        }
+        Self::default()
     }
 
     pub fn id_for(&self, target: PropertyTarget) -> TransformId {
-        let mut inner = self.inner.borrow_mut();
-        if let Some(&id) = inner.0.get(&target) {
-            return id;
-        }
-        let id = inner.1.push(None, [0.0, 0.0], [1.0, 1.0]);
-        inner.0.insert(target, id);
-        id
+        self.pool.borrow_mut().id_for(target)
     }
 
     pub fn lookup(&self, target: &PropertyTarget) -> Option<TransformId> {
-        self.inner.borrow().0.get(target).copied()
+        self.pool.borrow().lookup(target)
     }
 
     pub fn slot_count(&self) -> usize {
-        self.inner.borrow().1.len()
+        self.pool.borrow().slot_count()
     }
 
     pub fn build_tree(&self) -> TransformTree {
-        self.inner.borrow().1.clone()
+        let mut tree = TransformTree::new();
+        self.pool.borrow().seed_tree(&mut tree);
+        tree
     }
 }

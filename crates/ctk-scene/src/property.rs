@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::geometry::{Radii, Rect, Size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -14,6 +16,44 @@ pub struct TransformId(u32);
 
 impl TransformId {
     pub const ROOT: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransformIdAllocator {
+    next: u32,
+}
+
+impl Default for TransformIdAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TransformIdAllocator {
+    pub const fn new() -> Self {
+        Self { next: 1 }
+    }
+
+    pub fn alloc(&mut self) -> TransformId {
+        let id = TransformId(self.next);
+        self.next += 1;
+        id
+    }
+
+    pub const fn slot_count(&self) -> usize {
+        self.next as usize
+    }
+
+    pub fn seed_tree(&self, target: &mut TransformTree) {
+        let count = self.slot_count();
+        if target.nodes.len() < count {
+            target.nodes.reserve(count - target.nodes.len());
+            target.world_scales.reserve(count - target.world_scales.len());
+            while target.nodes.len() < count {
+                target.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,10 +81,17 @@ impl TransformNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TransformTree {
     nodes: Vec<TransformNode>,
     world_scales: Vec<[f32; 2]>,
+    resolve_state: Vec<u8>,
+}
+
+impl PartialEq for TransformTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.world_scales == other.world_scales
+    }
 }
 
 impl Default for TransformTree {
@@ -58,7 +105,15 @@ impl TransformTree {
         Self {
             nodes: vec![TransformNode::identity()],
             world_scales: vec![[1.0, 1.0]],
+            resolve_state: Vec::new(),
         }
+    }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        self.nodes.clear();
+        self.nodes.extend_from_slice(&src.nodes);
+        self.world_scales.clear();
+        self.world_scales.extend_from_slice(&src.world_scales);
     }
 
     pub fn push(
@@ -111,10 +166,39 @@ impl TransformTree {
     pub fn resolve(&mut self) {
         let count = self.nodes.len();
         self.world_scales.resize(count, [1.0, 1.0]);
-        let mut state = vec![0u8; count];
+        let topological = self
+            .nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i));
+        if topological {
+            for i in 0..count {
+                let (parent_offset, parent_scale) = match self.nodes[i].parent {
+                    Some(pid) => {
+                        let pi = pid.0 as usize;
+                        (self.nodes[pi].world_offset, self.world_scales[pi])
+                    }
+                    None => ([0.0, 0.0], [1.0, 1.0]),
+                };
+                let node = &mut self.nodes[i];
+                node.world_offset = [
+                    parent_offset[0] + node.translation[0] * parent_scale[0],
+                    parent_offset[1] + node.translation[1] * parent_scale[1],
+                ];
+                self.world_scales[i] = [
+                    parent_scale[0] * node.scale[0],
+                    parent_scale[1] * node.scale[1],
+                ];
+            }
+            return;
+        }
+        let mut state = std::mem::take(&mut self.resolve_state);
+        state.clear();
+        state.resize(count, 0);
         for i in 0..count {
             self.resolve_index(i, &mut state);
         }
+        self.resolve_state = state;
     }
 
     fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
@@ -201,17 +285,18 @@ pub struct ClipNode {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipTree {
-    nodes: Vec<ClipNode>,
+    nodes: Arc<Vec<ClipNode>>,
 }
 
 impl ClipTree {
     pub fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self { nodes: Arc::new(Vec::new()) }
     }
 
     pub fn push(&mut self, node: ClipNode) -> ClipId {
-        let id = ClipId(self.nodes.len() as u32);
-        self.nodes.push(node);
+        let nodes = Arc::make_mut(&mut self.nodes);
+        let id = ClipId(nodes.len() as u32);
+        nodes.push(node);
         id
     }
 
@@ -288,9 +373,16 @@ impl Default for EffectNode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct EffectTree {
     nodes: Vec<EffectNode>,
+    resolve_state: Vec<u8>,
+}
+
+impl PartialEq for EffectTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+    }
 }
 
 impl Default for EffectTree {
@@ -303,7 +395,13 @@ impl EffectTree {
     pub fn new() -> Self {
         Self {
             nodes: vec![EffectNode::default()],
+            resolve_state: Vec::new(),
         }
+    }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        self.nodes.clear();
+        self.nodes.extend_from_slice(&src.nodes);
     }
 
     pub fn push(&mut self, parent: Option<EffectId>, opacity: f32) -> EffectId {
@@ -329,10 +427,29 @@ impl EffectTree {
 
     pub fn resolve(&mut self) {
         let count = self.nodes.len();
-        let mut state = vec![0u8; count];
+        let topological = self
+            .nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i));
+        if topological {
+            for i in 0..count {
+                let parent_opacity = match self.nodes[i].parent {
+                    Some(pid) => self.nodes[pid.0 as usize].effective_opacity,
+                    None => 1.0,
+                };
+                let node = &mut self.nodes[i];
+                node.effective_opacity = (parent_opacity * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            }
+            return;
+        }
+        let mut state = std::mem::take(&mut self.resolve_state);
+        state.clear();
+        state.resize(count, 0);
         for i in 0..count {
             self.resolve_index(i, &mut state);
         }
+        self.resolve_state = state;
     }
 
     fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
@@ -443,6 +560,11 @@ pub struct ScrollTree {
 impl ScrollTree {
     pub fn new() -> Self {
         Self { nodes: Vec::new() }
+    }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        self.nodes.clear();
+        self.nodes.extend_from_slice(&src.nodes);
     }
 
     pub fn push(&mut self, node: ScrollNode) -> ScrollId {

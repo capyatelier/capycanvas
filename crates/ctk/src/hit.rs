@@ -40,7 +40,7 @@ pub struct ScrollHitOffset {
 pub(crate) struct HitEntry<T> {
     pub(crate) rect: Rect,
     pub(crate) shape: HitShape,
-    pub(crate) blocks_canvas: bool,
+    pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
     pub(crate) target: T,
 }
@@ -101,32 +101,32 @@ impl<T> HitRegistry<T> {
     pub fn push(
         &mut self,
         rect: Rect,
-        blocks_canvas: bool,
+        opaque: bool,
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_shaped(rect, HitShape::Rect, blocks_canvas, scroll_id, target)
+        self.push_shaped(rect, HitShape::Rect, opaque, scroll_id, target)
     }
 
     pub fn push_circle(
         &mut self,
         rect: Rect,
-        blocks_canvas: bool,
+        opaque: bool,
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_shaped(rect, HitShape::Circle, blocks_canvas, scroll_id, target)
+        self.push_shaped(rect, HitShape::Circle, opaque, scroll_id, target)
     }
 
     fn push_shaped(
         &mut self,
         rect: Rect,
         shape: HitShape,
-        blocks_canvas: bool,
+        opaque: bool,
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        let id = self.regions.push(rect, blocks_canvas, scroll_id);
+        let id = self.regions.push(rect, opaque, scroll_id);
         self.shapes.push(shape);
         self.targets.push(target);
         id
@@ -143,7 +143,7 @@ impl<T> HitRegistry<T> {
             .map(|((r, shape), target)| HitEntry {
                 rect: r.rect,
                 shape,
-                blocks_canvas: r.blocks_canvas,
+                opaque: r.opaque,
                 scroll_id: r.scroll_id,
                 target,
             })
@@ -236,7 +236,7 @@ impl<T> HitRegistry<T> {
         self.targets.iter().find_map(f)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
         self.regions
             .iter()
             .zip(self.targets.iter())
@@ -316,20 +316,20 @@ impl<T, O> OwnedHits<T, O> {
     pub fn push(
         &mut self,
         rect: Rect,
-        blocks_canvas: bool,
+        opaque: bool,
         scroll_id: Option<ScrollId>,
         owner: O,
         target: T,
     ) -> NodeId {
         self.inner
-            .push(rect, blocks_canvas, scroll_id, RoutedHit { owner, target })
+            .push(rect, opaque, scroll_id, RoutedHit { owner, target })
     }
 
     pub fn push_shaped(
         &mut self,
         rect: Rect,
         shape: HitShape,
-        blocks_canvas: bool,
+        opaque: bool,
         scroll_id: Option<ScrollId>,
         owner: O,
         target: T,
@@ -337,7 +337,7 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.push_shaped(
             rect,
             shape,
-            blocks_canvas,
+            opaque,
             scroll_id,
             RoutedHit { owner, target },
         )
@@ -366,7 +366,7 @@ impl<T, O> OwnedHits<T, O> {
             self.inner.push_shaped(
                 rect,
                 entry.shape,
-                entry.blocks_canvas,
+                entry.opaque,
                 scroll_id,
                 RoutedHit { owner, target },
             );

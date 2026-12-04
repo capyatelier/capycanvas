@@ -98,6 +98,17 @@ where
     paths
 }
 
+pub const OPEN_PATHS_TAG: usize = 0x4341_5059;
+
+pub fn instance_window_class(instance_key: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in instance_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("CapyCanvasGpu_{hash:016x}")
+}
+
 pub(crate) fn storage() -> Result<&'static Storage, String> {
     static STORAGE: OnceLock<Result<Storage, String>> = OnceLock::new();
     STORAGE.get_or_init(|| Storage::resolve(DEFAULT_FOLDER)).as_ref().map_err(Clone::clone)
@@ -180,6 +191,15 @@ mod tests {
         assert_eq!(probe_file_name(4242, 0), "presentation-probe-4242-1.json");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_window_class_is_stable_and_isolated_per_storage_dir() {
+        let a = instance_window_class(r"C:\temp\run-1");
+        let b = instance_window_class(r"C:\temp\run-2");
+        assert_eq!(a, instance_window_class(r"C:\temp\run-1"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("CapyCanvasGpu_"));
     }
 
     #[test]

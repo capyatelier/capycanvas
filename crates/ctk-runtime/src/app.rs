@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 pub struct CtkAppHost<App: CtkApp> {
     pub shared: Arc<SharedState<App::Snapshot>>,
     pub comp_tx: CompSender,
-    pub ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Action, App::Query>>,
+    pub ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     pub shell: Arc<dyn ShellHandle>,
     pub initial_scale: f64,
     content_bind_tx: Option<mpsc::Sender<Arc<dyn ContentEventSink>>>,
@@ -33,6 +33,7 @@ impl<App: CtkApp> CtkAppHost<App> {
     pub fn launch<E: Send + 'static>(
         config: ShellLaunchConfig,
         app: App,
+        action_sink: Arc<dyn ActionSink<App::Action>>,
         gpu_factory: Arc<dyn GpuBackendFactory>,
         ui_clock: Arc<dyn PresentationClock>,
         thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -42,7 +43,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let comp_waker = platform.create_loop_waker()?;
         let a11y_factory = platform.accessibility_factory();
         let shared = Arc::new(SharedState::with_clocks(clock, ui_clock));
-        shared.layout.store(Arc::new(ShellLayout {
+        shared.shell.layout.store(Arc::new(ShellLayout {
             logical_size: config.initial_size,
             ..Default::default()
         }));
@@ -55,6 +56,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let (shell_ready, content_bind_tx, shell_thread) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
+        let resize_fallback = app.resize_fallback();
         let ui_thread = spawn_ui_thread(
             app,
             shared.clone(),
@@ -62,6 +64,8 @@ impl<App: CtkApp> CtkAppHost<App> {
             ui_rx,
             comp_tx.clone(),
             a11y_factory,
+            action_sink,
+            shell_ready.shell.clone(),
         );
         let comp_thread = spawn_compositor_thread::<App>(
             shell_ready.compositor,
@@ -71,9 +75,8 @@ impl<App: CtkApp> CtkAppHost<App> {
             shared.clone(),
             ui_tx.clone(),
             comp_rx,
+            resize_fallback,
         );
-
-        let _ = ui_tx.send(UiMsg::BindShell(shell_ready.shell.clone()));
 
         Ok((
             Self {
@@ -93,19 +96,14 @@ impl<App: CtkApp> CtkAppHost<App> {
         ))
     }
 
-    pub fn bind_sinks(
-        &mut self,
-        action_sink: Arc<dyn ActionSink<App::Action>>,
-        content_sink: Arc<dyn ContentEventSink>,
-    ) {
-        let _ = self.ui_tx.send(UiMsg::BindActionSink(action_sink));
+    pub fn bind_content_sink(&mut self, content_sink: Arc<dyn ContentEventSink>) {
         if let Some(tx) = self.content_bind_tx.take() {
             let _ = tx.send(content_sink);
         }
     }
 
     pub fn layout(&self) -> Arc<ShellLayout> {
-        self.shared.layout.load_full()
+        self.shared.shell.layout.load_full()
     }
 
     pub fn is_open(&self) -> bool {
@@ -191,8 +189,8 @@ impl<App: CtkApp> CtkAppHost<App> {
         self.shared.telemetry.ui_presents.load(Ordering::Acquire)
     }
 
-    pub fn blocks_canvas(&self, pos: [f32; 2]) -> bool {
-        self.shared.hit_regions.load().blocks_canvas(pos)
+    pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
+        self.shared.ui.hit_regions.load().opaque_at(pos)
     }
 
     pub fn wait_configured(&self, timeout: Duration) -> Result<(), String> {

@@ -2,12 +2,12 @@ use crate::capy_app::{
     CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, CapyUiEvent,
     FrameClockAdapter, HostServices,
 };
-use crate::owner::{OwnerInit, OwnerSender, spawn_owner_thread};
+use crate::owner::{OwnerInit, OwnerSender, owner_channel, spawn_owner_thread};
 use crate::owner_state::{OwnerMsg, OwnerQuery};
 use ctk_runtime::app::CtkAppHost;
 use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
 use ctk_runtime::router::PenDeviceDescriptor;
-use ctk_runtime::state::{PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
+use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
 use layer_ui::{PenDeviceInfo, ScreenInfo, UiAction};
@@ -92,9 +92,12 @@ impl GpuApp {
             min_size: [280, 280],
         };
         let non_canvas_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (owner, owner_rx) = owner_channel(owner_waker.clone());
+        let chrome = Arc::default();
         let (mut host, embedded) = CtkAppHost::launch(
             config,
-            CapyCtkApp::with_non_canvas_focus(Arc::clone(&non_canvas_focus)),
+            CapyCtkApp::new(Arc::clone(&non_canvas_focus), owner.clone(), Arc::clone(&chrome)),
+            Arc::new(CapyActionSink::new(owner.clone())),
             Arc::new(CapyGpuFactory(canvas_platform)),
             ui_clock,
             thread_cpu_ms,
@@ -102,7 +105,7 @@ impl GpuApp {
         )?;
 
         let canvas_init = make_canvas_host(embedded)?;
-        let (owner, owner_thread) = spawn_owner_thread(
+        let owner_thread = spawn_owner_thread(
             OwnerInit {
                 parent: canvas_init.parent,
                 surface_lease: canvas_init.surface_lease,
@@ -113,19 +116,16 @@ impl GpuApp {
                 initial_scale: host.initial_scale,
                 screen: canvas_init.screen,
                 non_canvas_focus,
+                chrome,
             },
+            owner.clone(),
+            owner_rx,
             host.shared.clone(),
             host.ui_tx.clone(),
             host.comp_tx.clone(),
         )?;
 
-        host.bind_sinks(
-            Arc::new(CapyActionSink::new(owner.clone())),
-            Arc::new(CapyContentSink::new(
-                owner.clone(),
-                canvas_init.pen_info_fn,
-            )),
-        );
+        host.bind_content_sink(Arc::new(CapyContentSink::new(owner.clone(), canvas_init.pen_info_fn)));
 
         lease.disarm();
         let shared = host.shared.clone();
@@ -207,28 +207,35 @@ impl GpuApp {
 
     pub fn target_rect(&self, target: TargetQuery) -> Option<[f32; 4]> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryTarget(target, tx)));
+        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::AfterRender));
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten().map(|r| r.to_array())
     }
 
     pub fn sync_ui(&self) {
         let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::Sync(tx)));
+        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender));
         let _ = rx.recv_timeout(Duration::from_secs(5));
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_inventory(&self) -> Option<layer_ui_app::WorkspaceInventory> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryInventory(tx)));
+        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryInventory(tx), Delivery::AfterRender));
         rx.recv_timeout(Duration::from_secs(5)).ok()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_rename_text(&self) -> Option<String> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::Query(CapyUiEvent::QueryRenameText(tx)));
+        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryRenameText(tx), Delivery::AfterRender));
         rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn query_hits(&self, points: Vec<[f32; 2]>) -> Vec<Option<String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(points, tx), Delivery::AfterRender));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap_or_default()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -301,7 +308,7 @@ impl GpuApp {
     }
 
     pub fn blocks_canvas(&self, pos: [f32; 2]) -> bool {
-        self.host.blocks_canvas(pos)
+        self.host.hits_ui(pos)
     }
 
     pub fn wait_configured(&self, timeout: Duration) -> Result<(), String> {

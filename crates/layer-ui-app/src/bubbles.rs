@@ -2,16 +2,22 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use layer_ui::{
-    BubbleAction, BubbleGrab, BubbleKind, CommandId, ContactPhase, UiAction, UiSnapshot,
+    BubbleAction, BubbleGrab, BubbleKind, BubblePresentation, CommandId, ContactPhase, UiAction,
+    UiSnapshot,
 };
-use ctk_scene::{Color, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
-use ctk::{CompositorMotionState, EventResponse, PointerEvent, PointerPhase};
+use ctk_scene::{Color, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
+use ctk::{
+    AnimProp, AnimTarget, CompositorMotionState, Effect, EventResponse, Interaction, PaintCtx,
+    PointerEvent, PointerPhase, StillBackdropRect, Variant, Widget,
+};
 
-use crate::hit::HitTarget;
+use crate::hit::{HitRegistry, HitTarget};
 use crate::host::{CapyCtx, DirectGestureBinding, HostState};
 use crate::panels::AppMsg;
 use crate::property_nodes::PropertyTarget;
-use crate::retained::{GlassSurfaceId, SubtreeBuilder};
+use crate::glass::GlassSurfaceId;
+use crate::retained::SubtreeBuilder;
+use crate::theme::{CapyTokens, InkVariant, SurfaceVariant, selected_if};
 
 pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
 
@@ -68,12 +74,12 @@ impl BubblesController {
         }
     }
 
-    pub(crate) fn center_for(&self, id: u32, snapshot: &UiSnapshot, motion: &CompositorMotionState) -> [f32; 2] {
+    pub(crate) fn center_for(&self, id: u32, snapshot: &UiSnapshot, motion: &CompositorMotionState, tx: Option<TransformId>) -> [f32; 2] {
         if let Some(drag) = self.drag.filter(|d| d.id == id) {
             return [drag.start_center[0] + (drag.current[0] - drag.origin[0]), drag.start_center[1] + (drag.current[1] - drag.origin[1])];
         }
-        if let Some(spring) = motion.bubble_springs.iter().find(|s| s.bubble_id == id) {
-            return spring.position;
+        if let Some(spring) = tx.and_then(|tx| motion.animation(AnimTarget::Transform(tx), AnimProp::Translation)) {
+            return spring.value;
         }
         snapshot.bubble_placements.iter().find(|p| p.id == id).map_or([120.0, 120.0], |p| p.center)
     }
@@ -122,7 +128,7 @@ impl BubblesController {
                 drag.current = event.pos;
                 let next_center = [drag.start_center[0] + (event.pos[0] - drag.origin[0]), drag.start_center[1] + (event.pos[1] - drag.origin[1])];
                 let mut resp = EventResponse::action(drag_msg(drag.id, ContactPhase::Move));
-                resp.compositor_override = drag.transform_id.map(|tx| (tx, next_center));
+                resp.effects.extend(drag.transform_id.map(|tx| Effect::OverrideTransform(tx, next_center)));
                 resp
             }
             PointerPhase::Up => {
@@ -167,7 +173,7 @@ pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snapshot) = ctx.frame().snapshot else { return [0.0, 0.0]; };
     let s = ctx.state();
-    s.bubbles.center_for(id, snapshot, &s.motion)
+    s.bubbles.center_for(id, snapshot, &s.motion, s.property_nodes.bubble_transform(id))
 }
 
 pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
@@ -191,101 +197,125 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder)
     let Some(snapshot) = f.snapshot else { return; };
     let Some(bubble) = snapshot.bubbles.iter().find(|b| b.view.id == id) else { return; };
     let s = ctx.state();
-    let (colors, theme) = (&f.colors, &s.theme);
     let (lifted, mode, include_in_backdrops) = bubble_glass_state(id, snapshot, s);
     let tx = s.allocator.id_for(PropertyTarget::Bubble(id));
     out.set_root_transform(tx);
-
-    let [fw, fh] = bubble.view.face;
-    let face_rect = Rect::new(-fw * 0.5, -fh * 0.5, fw, fh);
-    let mut outer_bounds = face_rect;
-    let (shape, radii) = match bubble.view.kind {
-        BubbleKind::Layers => (ShapeKind::Squircle, Radii::uniform(theme.surface_radius)),
-        BubbleKind::History => (ShapeKind::Squircle, Radii::uniform(fh * 0.5)),
-        _ => (ShapeKind::Circle, Radii::uniform(fw.min(fh) * 0.5)),
+    let mut view = BubbleWidget {
+        bubble, theme: &f.tokens, stamp_texture: s.bubbles.stamp_textures.get(&id).copied(),
+        lifted, mode, tx, hits: &mut out.hits, bounds: Rect::ZERO,
     };
-
-    if let Some(halo_diam) = bubble.view.halo {
-        let halo_rect = Rect::new(-halo_diam * 0.5, -halo_diam * 0.5, halo_diam, halo_diam);
-        outer_bounds = outer_bounds.union(halo_rect);
-        out.list.push(DrawCmd::GlassPanel {
-            rect: halo_rect, radii: Radii::uniform(halo_diam * 0.5), tint: colors.chip_glass,
-            border_color: colors.border, border_width: theme.border_standard,
-            mode: GlassMode::MovingOwnsBlur, transform: tx, clip: None, effect: EffectId::ROOT,
-        });
+    ctk::paint_widget(&mut view, &mut out.list, &mut out.clips, tx, None, EffectId::ROOT);
+    let (face_rect, face_radii) = view.face();
+    if include_in_backdrops {
+        out.still_backdrops.push(StillBackdropRect { rect: face_rect, radii: face_radii });
     }
-
-    let face_tint = if bubble.view.selected { colors.selection_glass } else { colors.panel_glass };
-    let face_border = if bubble.view.selected { colors.accent } else { colors.border };
-    let face_bw = if bubble.view.selected { theme.border_emphasis } else { theme.border_standard };
-    out.push_glass_surface(face_rect, radii, shape, face_tint, face_border, face_bw, lifted, mode, include_in_backdrops, colors, theme, tx, EffectId::ROOT);
-    out.hits.push(face_rect, true, None, HitTarget::BubbleFace { id, transform_id: tx });
-
-    if let Some(stamp) = bubble.view.stamp {
-        let (sw, sh) = (stamp.size[0].min(fw - 12.0).max(8.0), stamp.size[1].min(fh - 12.0).max(8.0));
-        let stamp_rect = Rect::new(stamp.center[0] - sw * 0.5, stamp.center[1] - sh * 0.5, sw, sh);
-        let stamp_tint = bubble.stamp_color.unwrap_or(colors.text);
-        if let Some(texture_id) = s.bubbles.stamp_textures.get(&id).copied() {
-            out.list.push(DrawCmd::Image {
-                rect: stamp_rect, uv: [0.0, 0.0, 1.0, 1.0], texture_id, tint: stamp_tint,
-                radii: Radii::uniform(sw.min(sh) * 0.5), transform: tx, clip: None, effect: EffectId::ROOT,
-            });
-        } else {
-            out.push_quad(stamp_rect, Radii::uniform(sw.min(sh) * 0.5), ShapeKind::Circle, stamp_tint, [0.0; 4], 0.0, tx, None, EffectId::ROOT);
-        }
-    } else if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
-        let (btn_sz, icon_sz) = (theme.bubble_history_btn_size, theme.icon_xl);
-        for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
-            let hc = bubble.history[idx];
-            let btn_r = Rect::new(hc[0] - btn_sz * 0.5, hc[1] - btn_sz * 0.5, btn_sz, btn_sz);
-            let tint = if btn.enabled { colors.text } else { colors.secondary_text };
-            out.push_icon(Rect::new(hc[0] - icon_sz * 0.5, hc[1] - icon_sz * 0.5, icon_sz, icon_sz), btn.icon, tint, tx, None, EffectId::ROOT);
-            out.hits.push(btn_r, true, None, HitTarget::BubbleHistoryHalf { id, index: idx });
-        }
-    } else if !bubble.view.icon.is_empty() {
-        let icon_sz = theme.icon_bubble.min(fw - 12.0).max(theme.icon_chevron);
-        let tint = if bubble.view.enabled { colors.text } else { colors.secondary_text };
-        out.push_icon(Rect::new(-icon_sz * 0.5, -icon_sz * 0.5, icon_sz, icon_sz), bubble.view.icon, tint, tx, None, EffectId::ROOT);
-    }
-
-    for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
-        let icon_rect = Rect::new(geom.icon[0] - theme.icon_md * 0.5, geom.icon[1] - theme.icon_md * 0.5, theme.icon_md, theme.icon_md);
-        outer_bounds = outer_bounds.union(icon_rect);
-        let col = if ring.active { colors.accent } else { colors.text };
-        out.push_icon(icon_rect, ring.icon, col, tx, None, EffectId::ROOT);
-        let thumb_r = theme.bubble_ring_thumb_radius;
-        let thumb_rect = Rect::new(geom.thumb[0] - thumb_r, geom.thumb[1] - thumb_r, thumb_r * 2.0, thumb_r * 2.0);
-        outer_bounds = outer_bounds.union(thumb_rect);
-        out.push_quad(thumb_rect, Radii::uniform(thumb_r), ShapeKind::Circle, col, colors.border, theme.border_standard, tx, None, EffectId::ROOT);
-        out.hits.push(thumb_rect.expand(theme.bubble_ring_hit_expand), true, None, HitTarget::BubbleRing { id, ring_index: ring_idx });
-    }
-
-    for (bead_idx, (bead, rgba)) in bubble.view.beads.iter().zip(bubble.bead_colors.iter()).enumerate() {
-        let p = bead.placement;
-        if p.alpha <= 0.01 { continue; }
-        let r = Rect::new(p.center[0] - p.size * 0.5, p.center[1] - p.size * 0.5, p.size, p.size);
-        outer_bounds = outer_bounds.union(r);
-        let fill = rgba.map(|c| [c[0], c[1], c[2], c[3] * p.alpha])
-            .unwrap_or_else(|| Color(colors.control_fill).with_alpha(p.alpha).to_array());
-        let border = if bead.selected { colors.accent } else { colors.border };
-        let bw = if bead.selected { theme.border_thumb } else { theme.border_standard };
-        out.push_quad(r, Radii::uniform(p.size * 0.5), ShapeKind::Circle, fill, border, bw, tx, None, EffectId::ROOT);
-        out.hits.push(r, true, None, HitTarget::BubbleBead { id, bead_index: bead_idx });
-    }
-
-    if let Some(readout) = &bubble.view.readout {
-        let rc = bubble.readout;
-        let (pw, ph) = (theme.bubble_readout_width, theme.bubble_readout_height);
-        let pill = Rect::new(rc[0] - pw * 0.5, rc[1] - ph * 0.5, pw, ph);
-        outer_bounds = outer_bounds.union(pill);
-        out.push_quad(pill, Radii::uniform(ph * 0.5), ShapeKind::Squircle, colors.chip_glass, colors.border, theme.border_standard, tx, None, EffectId::ROOT);
-        out.push_text(
-            readout.as_str(),
-            Rect::new(pill.x + theme.gap_md, pill.y + theme.gap_sm, pill.width - theme.gap_md * 2.0, theme.line_height_lg),
-            theme.font_body, colors.text, theme.weight_regular, TextAlign::Center, tx, None, EffectId::ROOT,
-        );
-    }
-
-    out.base_rect = outer_bounds;
+    out.base_rect = view.bounds;
     out.elevated = lifted;
+}
+
+struct BubbleWidget<'a> {
+    bubble: &'a BubblePresentation,
+    theme: &'a CapyTokens,
+    stamp_texture: Option<u64>,
+    lifted: bool,
+    mode: GlassMode,
+    tx: TransformId,
+    hits: &'a mut HitRegistry,
+    bounds: Rect,
+}
+
+impl BubbleWidget<'_> {
+    fn face(&self) -> (Rect, Radii) {
+        let [fw, fh] = self.bubble.view.face;
+        let radius = match self.bubble.view.kind {
+            BubbleKind::Layers => self.theme.radius.surface,
+            BubbleKind::History => fh * 0.5,
+            _ => fw.min(fh) * 0.5,
+        };
+        (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius))
+    }
+
+    fn hit(&mut self, rect: Rect, target: HitTarget) {
+        self.hits.push(rect, true, None, target);
+    }
+}
+
+impl Widget for BubbleWidget<'_> {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (bubble, theme, id, tx) = (self.bubble, self.theme, self.bubble.view.id, self.tx);
+        let (c, border) = (theme.color, theme.border.standard);
+        let (icon_ink, bead_style) = (InkVariant::Icon.resolve(theme), SurfaceVariant::Bead.resolve(theme));
+        let [fw, fh] = bubble.view.face;
+        let (face_rect, radii) = self.face();
+        self.bounds = face_rect;
+
+        if let Some(halo_diam) = bubble.view.halo {
+            let halo_rect = Rect::new(-halo_diam * 0.5, -halo_diam * 0.5, halo_diam, halo_diam);
+            self.bounds = self.bounds.union(halo_rect);
+            ctx.declare(halo_rect).radii(Radii::uniform(halo_diam * 0.5)).glass(c.surface_subtle, GlassMode::MovingOwnsBlur).border(c.border, border).finish();
+        }
+
+        let shape = if matches!(bubble.view.kind, BubbleKind::Layers | BubbleKind::History) { ShapeKind::Squircle } else { ShapeKind::Circle };
+        let face = *SurfaceVariant::BubbleFace.resolve(theme).resolve(selected_if(bubble.view.selected));
+        let (shadow, offset, blur) = theme.shadow(self.lifted);
+        ctx.declare(face_rect).shape(shape).radii(radii).shadow(shadow, [0.0, offset], blur).glass(face.fill, self.mode).border(face.border, face.width).finish();
+        self.hit(face_rect, HitTarget::BubbleFace { id, transform_id: tx });
+
+        if let Some(stamp) = bubble.view.stamp {
+            let (sw, sh) = (stamp.size[0].min(fw - 12.0).max(8.0), stamp.size[1].min(fh - 12.0).max(8.0));
+            let stamp_rect = Rect::new(stamp.center[0] - sw * 0.5, stamp.center[1] - sh * 0.5, sw, sh);
+            let tint = bubble.stamp_color.map_or(c.text, Color);
+            let stamp = ctx.declare(stamp_rect).radii(Radii::uniform(sw.min(sh) * 0.5));
+            match self.stamp_texture {
+                Some(texture_id) => stamp.image(texture_id, [0.0, 0.0, 1.0, 1.0], tint),
+                None => stamp.shape(ShapeKind::Circle).fill(tint),
+            }
+            .finish();
+        } else if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
+            let (btn_sz, icon_sz) = (theme.bubble_history_btn_size, theme.icon.xl);
+            for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
+                let hc = bubble.history[idx];
+                let tint = icon_ink.resolve(Interaction::NONE.with(Interaction::DISABLED, !btn.enabled)).color;
+                ctx.declare(Rect::new(hc[0] - icon_sz * 0.5, hc[1] - icon_sz * 0.5, icon_sz, icon_sz)).icon(btn.icon, tint, None).finish();
+                self.hit(Rect::new(hc[0] - btn_sz * 0.5, hc[1] - btn_sz * 0.5, btn_sz, btn_sz), HitTarget::BubbleHistoryHalf { id, index: idx });
+            }
+        } else if !bubble.view.icon.is_empty() {
+            let icon_sz = theme.icon_bubble.min(fw - 12.0).max(theme.icon.chevron);
+            let tint = icon_ink.resolve(Interaction::NONE.with(Interaction::DISABLED, !bubble.view.enabled)).color;
+            ctx.declare(Rect::new(-icon_sz * 0.5, -icon_sz * 0.5, icon_sz, icon_sz)).icon(bubble.view.icon, tint, None).finish();
+        }
+
+        for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
+            let icon_rect = Rect::new(geom.icon[0] - theme.icon.md * 0.5, geom.icon[1] - theme.icon.md * 0.5, theme.icon.md, theme.icon.md);
+            let col = icon_ink.resolve(selected_if(ring.active)).color;
+            ctx.declare(icon_rect).icon(ring.icon, col, None).finish();
+            let thumb_r = theme.bubble_ring_thumb_radius;
+            let thumb_rect = Rect::new(geom.thumb[0] - thumb_r, geom.thumb[1] - thumb_r, thumb_r * 2.0, thumb_r * 2.0);
+            ctx.declare(thumb_rect).shape(ShapeKind::Circle).radii(Radii::uniform(thumb_r)).fill(col).border(c.border, border).finish();
+            self.bounds = self.bounds.union(icon_rect).union(thumb_rect);
+            self.hit(thumb_rect.expand(theme.bubble_ring_hit_expand), HitTarget::BubbleRing { id, ring_index: ring_idx });
+        }
+
+        for (bead_idx, (bead, rgba)) in bubble.view.beads.iter().zip(bubble.bead_colors.iter()).enumerate() {
+            let p = bead.placement;
+            if p.alpha <= 0.01 { continue; }
+            let r = Rect::new(p.center[0] - p.size * 0.5, p.center[1] - p.size * 0.5, p.size, p.size);
+            let fill = rgba.map_or(c.control_fill.with_alpha(p.alpha), |v| Color([v[0], v[1], v[2], v[3] * p.alpha]));
+            let outline = bead_style.resolve(selected_if(bead.selected));
+            ctx.declare(r).shape(ShapeKind::Circle).radii(Radii::uniform(p.size * 0.5)).fill(fill).border(outline.border, outline.width).finish();
+            self.bounds = self.bounds.union(r);
+            self.hit(r, HitTarget::BubbleBead { id, bead_index: bead_idx });
+        }
+
+        if let Some(readout) = &bubble.view.readout {
+            let rc = bubble.readout;
+            let (pw, ph) = (theme.bubble_readout_width, theme.bubble_readout_height);
+            let pill = Rect::new(rc[0] - pw * 0.5, rc[1] - ph * 0.5, pw, ph);
+            ctx.declare(pill).radii(Radii::uniform(ph * 0.5)).fill(c.surface_subtle).border(c.border, border).finish();
+            let text_rect = Rect::new(pill.x + theme.spacing.md, pill.y + theme.spacing.sm, pill.width - theme.spacing.md * 2.0, theme.typography.label.line_height);
+            let body = theme.typography.body;
+            ctx.declare(text_rect).text(readout.as_str(), body.size, body.weight, c.text, TextAlign::Center).max_lines(Some(1)).finish();
+            self.bounds = self.bounds.union(pill);
+        }
+    }
 }

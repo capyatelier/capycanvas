@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use etagere::{AtlasAllocator, size2};
-use ctk_scene::{TextAlign, TextRun};
+use ctk_scene::{Size, TextAlign, TextMeasurer, TextRun};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontWeight,
     GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
@@ -109,6 +109,63 @@ struct InternedFont {
     has_bitmap: bool,
 }
 
+/// Shapes text with the UI font stack. The renderer draws its glyphs and layout measures it,
+/// so both agree on every line break and advance.
+#[derive(Default)]
+pub struct TextShaper {
+    font_cx: FontContext,
+    layout_cx: LayoutContext<()>,
+}
+
+impl TextShaper {
+    pub(crate) fn layout(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: f32,
+        scale: f32,
+        align: TextAlign,
+        max_width: Option<f32>,
+    ) -> Layout<()> {
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, scale, true);
+        builder.push_default(StyleProperty::FontSize(font_size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(font_weight)));
+        builder.push_default(StyleProperty::FontFamily(FontFamily::List(
+            std::borrow::Cow::Borrowed(&[
+                FontFamilyName::Generic(GenericFamily::SansSerif),
+                FontFamilyName::Generic(GenericFamily::Emoji),
+            ]),
+        )));
+        for range in emoji_byte_ranges(text) {
+            builder.push(
+                StyleProperty::FontFamily(FontFamily::List(std::borrow::Cow::Borrowed(&[
+                    FontFamilyName::Generic(GenericFamily::Emoji),
+                    FontFamilyName::Generic(GenericFamily::SansSerif),
+                ]))),
+                range,
+            );
+        }
+        let mut layout: Layout<()> = builder.build(text);
+        let alignment = match align {
+            TextAlign::Start => Alignment::Start,
+            TextAlign::Center => Alignment::Center,
+            TextAlign::End => Alignment::End,
+        };
+        layout.set_alignment(alignment, AlignmentOptions::default());
+        layout.break_all_lines(max_width);
+        layout
+    }
+}
+
+impl TextMeasurer for TextShaper {
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: f32, max_width: Option<f32>) -> Size {
+        let layout = self.layout(text, font_size, font_weight, 1.0, TextAlign::Start, max_width);
+        Size::new(layout.width(), layout.height())
+    }
+}
+
 pub struct GlyphAtlas {
     alpha_texture: wgpu::Texture,
     alpha_view: wgpu::TextureView,
@@ -116,8 +173,7 @@ pub struct GlyphAtlas {
     color_texture: wgpu::Texture,
     color_view: wgpu::TextureView,
     color_allocator: AtlasAllocator,
-    font_cx: FontContext,
-    layout_cx: LayoutContext<()>,
+    shaper: TextShaper,
     zeno_scratch: Scratch,
     pen_commands: Vec<Command>,
     fonts: Vec<InternedFont>,
@@ -176,8 +232,7 @@ impl GlyphAtlas {
                 GLYPH_ATLAS_SIZE as i32,
                 GLYPH_ATLAS_SIZE as i32,
             )),
-            font_cx: FontContext::new(),
-            layout_cx: LayoutContext::new(),
+            shaper: TextShaper::default(),
             zeno_scratch: Scratch::new(),
             pen_commands: Vec::with_capacity(64),
             fonts: Vec::new(),
@@ -248,36 +303,14 @@ impl GlyphAtlas {
         scale: f32,
         max_width: Option<f32>,
     ) -> ShapedText {
-        let text = run.text.as_ref();
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, text, scale, true);
-        builder.push_default(StyleProperty::FontSize(run.font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(run.font_weight)));
-        builder.push_default(StyleProperty::FontFamily(FontFamily::List(
-            std::borrow::Cow::Borrowed(&[
-                FontFamilyName::Generic(GenericFamily::SansSerif),
-                FontFamilyName::Generic(GenericFamily::Emoji),
-            ]),
-        )));
-        for range in emoji_byte_ranges(text) {
-            builder.push(
-                StyleProperty::FontFamily(FontFamily::List(std::borrow::Cow::Borrowed(&[
-                    FontFamilyName::Generic(GenericFamily::Emoji),
-                    FontFamilyName::Generic(GenericFamily::SansSerif),
-                ]))),
-                range,
-            );
-        }
-
-        let mut layout: Layout<()> = builder.build(text);
-        let alignment = match run.align {
-            TextAlign::Start => Alignment::Start,
-            TextAlign::Center => Alignment::Center,
-            TextAlign::End => Alignment::End,
-        };
-        layout.set_alignment(alignment, AlignmentOptions::default());
-        layout.break_all_lines(max_width);
+        let layout = self.shaper.layout(
+            run.text.as_ref(),
+            run.font_size,
+            run.font_weight,
+            scale,
+            run.align,
+            max_width,
+        );
 
         let mut glyphs = Vec::new();
         let max_lines = run.max_lines.unwrap_or(u32::MAX) as usize;

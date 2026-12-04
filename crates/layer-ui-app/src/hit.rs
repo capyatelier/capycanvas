@@ -6,9 +6,9 @@ use layer_ui::{
 };
 use ctk_scene::{HitTestRegions, NodeId, Rect, ScrollId, ScrollOffset, TransformId};
 use ctk::{
-    HitRegistry as GenericHitRegistry, OwnedHits, ScrollAreaKey, ScrollHitOffset, SliderId,
-    select_scrollable_index,
+    HitRegistry as GenericHitRegistry, OwnedHits, ScrollAreaKey, ScrollHitOffset, select_scrollable_index,
 };
+use crate::SliderId;
 pub use ctk::{WindowCommand, WindowControlButton};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,11 +102,7 @@ pub enum HitTarget {
     CanvasBarAction {
         context: CanvasBarContext,
         action: UiAction,
-        author_id: String,
-        label: String,
         enabled: bool,
-        checkable: bool,
-        selected: bool,
     },
     GroupBody {
         group: u32,
@@ -174,6 +170,7 @@ pub enum HitTarget {
         index: usize,
     },
     Slider {
+        panel: Panel,
         id: SliderId,
         transform_id: TransformId,
         track: Rect,
@@ -225,6 +222,9 @@ pub enum HitTarget {
     },
     NavigatorOverview {
         rect: Rect,
+    },
+    PopupItem {
+        index: usize,
     },
 }
 
@@ -393,10 +393,6 @@ impl SceneHits {
             } => Some((*group, *transform_id, *rect)),
             _ => None,
         })
-    }
-
-    pub fn hit_test_layer_row(&self, point: [f32; 2]) -> Option<(u64, Rect)> {
-        self.hit_test_layer_row_scrolled(point, &[])
     }
 
     pub fn hit_test_layer_row_scrolled(

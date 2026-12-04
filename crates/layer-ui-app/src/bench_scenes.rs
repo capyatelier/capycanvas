@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use layer_ui::{Settings, Theme, ThemePalette};
 use ctk_scene::{
@@ -8,7 +8,7 @@ use ctk_scene::{
 };
 
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
-use crate::theme::{UI_THEME, color_from_glass, color_from_hex, default_platform};
+use crate::theme::{CAPY_TOKENS, color_from_glass, color_from_hex, default_platform};
 
 pub struct BenchmarkScene {
     pub scene: SceneTransaction,
@@ -35,8 +35,8 @@ pub fn g0_benchmark_scene(
     moving_panel_offset: [f32; 2],
 ) -> BenchmarkScene {
     let palette = cached_palette(dark);
-    let metrics = UI_THEME;
-    let surface_radius = metrics.surface_radius;
+    let metrics = CAPY_TOKENS;
+    let surface_radius = metrics.radius.surface;
 
     let vp = Size::new(viewport[0], viewport[1]);
     let mut transforms = TransformTree::new();
@@ -67,7 +67,7 @@ pub fn g0_benchmark_scene(
     } else {
         [0.0, 0.0, 0.0, 0.10]
     };
-    let shadow_color = [0.0, 0.0, 0.0, metrics.panel_shadow_opacity];
+    let shadow_color = [0.0, 0.0, 0.0, metrics.elevation.panel_opacity];
 
     let header_rect = Rect::new(margin, margin, (viewport[0] - margin * 2.0).max(120.0), header_h);
     let header_radii = Radii::uniform(surface_radius);
@@ -76,8 +76,8 @@ pub fn g0_benchmark_scene(
         radii: header_radii,
         shape: ShapeKind::Squircle,
         color: shadow_color,
-        offset: [0.0, metrics.panel_shadow_offset],
-        blur_radius: metrics.panel_shadow_blur,
+        offset: [0.0, metrics.elevation.panel_offset],
+        blur_radius: metrics.elevation.panel_blur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -88,7 +88,7 @@ pub fn g0_benchmark_scene(
         tint: chip_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillCanvasBlur,
+        mode: GlassMode::StillContentBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -201,8 +201,8 @@ pub fn g0_benchmark_scene(
         radii: strip_radii,
         shape: ShapeKind::Squircle,
         color: shadow_color,
-        offset: [0.0, metrics.panel_shadow_offset],
-        blur_radius: metrics.panel_shadow_blur,
+        offset: [0.0, metrics.elevation.panel_offset],
+        blur_radius: metrics.elevation.panel_blur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -213,7 +213,7 @@ pub fn g0_benchmark_scene(
         tint: panel_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillCanvasBlur,
+        mode: GlassMode::StillContentBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -264,8 +264,8 @@ pub fn g0_benchmark_scene(
         radii: Radii::uniform(surface_radius),
         shape: ShapeKind::Squircle,
         color: shadow_color,
-        offset: [0.0, metrics.panel_shadow_offset],
-        blur_radius: metrics.panel_shadow_blur,
+        offset: [0.0, metrics.elevation.panel_offset],
+        blur_radius: metrics.elevation.panel_blur,
         transform: moving_tx,
         clip: None,
         effect: EffectId::ROOT,
@@ -332,7 +332,7 @@ pub fn g0_benchmark_scene(
         let row_rect = Rect::new(layers_rect.x + 8.0, ry, layers_rect.width - 16.0, 38.0);
         list.push(DrawCmd::QuadSdf {
             rect: row_rect,
-            radii: Radii::uniform(metrics.control_radius),
+            radii: Radii::uniform(metrics.radius.control),
             shape: ShapeKind::Squircle,
             fill: if *active {
                 color_from_glass(palette.glass.selection).to_array()
@@ -405,8 +405,8 @@ pub fn g0_benchmark_scene(
         radii: Radii::uniform(surface_radius),
         shape: ShapeKind::Squircle,
         color: shadow_color,
-        offset: [0.0, metrics.panel_shadow_offset],
-        blur_radius: metrics.panel_shadow_blur,
+        offset: [0.0, metrics.elevation.panel_offset],
+        blur_radius: metrics.elevation.panel_blur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -417,7 +417,7 @@ pub fn g0_benchmark_scene(
         tint: panel_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillCanvasBlur,
+        mode: GlassMode::StillContentBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -506,13 +506,13 @@ pub fn g0_benchmark_scene(
         ));
     }
 
-    let shadow_pad = (metrics.panel_shadow_blur * 2.5).ceil() + metrics.panel_shadow_offset + 4.0;
+    let shadow_pad = (metrics.elevation.panel_blur * 2.5).ceil() + metrics.elevation.panel_offset + 4.0;
     let moving_dirty = transforms
         .transform_rect(moving_tx, layers_rect)
         .expand(shadow_pad);
 
     let scene = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms,
         clips,
         effects,
@@ -534,9 +534,9 @@ pub fn l1_benchmark_scene(
     moving_panel_offset: [f32; 2],
 ) -> BenchmarkScene {
     let mut built = g0_benchmark_scene(viewport, scale, dark, moving_panel_offset);
-    let scene = &mut built.scene;
+    let list = Arc::make_mut(&mut built.scene.display_list);
     let palette = cached_palette(dark);
-    let metrics = UI_THEME;
+    let metrics = CAPY_TOKENS;
     let text_color = color_from_hex(palette.text, 1.0).to_array();
     let accent_color = color_from_hex(palette.accent, 1.0).to_array();
     let border_color = if dark {
@@ -553,18 +553,18 @@ pub fn l1_benchmark_scene(
         let diam = 56.0_f32;
         let rect = Rect::new(center[0] - diam * 0.5, center[1] - diam * 0.5, diam, diam);
         let radii = Radii::uniform(diam * 0.5);
-        scene.display_list.push(DrawCmd::ShadowSdf {
+        list.push(DrawCmd::ShadowSdf {
             rect,
             radii,
             shape: ShapeKind::Circle,
-            color: [0.0, 0.0, 0.0, metrics.expanded_shadow_opacity],
-            offset: [0.0, metrics.expanded_shadow_offset],
-            blur_radius: metrics.expanded_shadow_blur,
+            color: [0.0, 0.0, 0.0, metrics.elevation.expanded_opacity],
+            offset: [0.0, metrics.elevation.expanded_offset],
+            blur_radius: metrics.elevation.expanded_blur,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
         });
-        scene.display_list.push(DrawCmd::GlassPanel {
+        list.push(DrawCmd::GlassPanel {
             rect,
             radii,
             tint: color_from_glass(palette.glass.panel).to_array(),
@@ -573,13 +573,13 @@ pub fn l1_benchmark_scene(
             mode: if idx == 0 {
                 GlassMode::MovingOwnsBlur
             } else {
-                GlassMode::StillCanvasBlur
+                GlassMode::StillContentBlur
             },
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
         });
-        scene.display_list.push(DrawCmd::Icon {
+        list.push(DrawCmd::Icon {
             rect: Rect::new(center[0] - 11.0, center[1] - 11.0, 22.0, 22.0),
             name: if idx == 0 { "brush" } else { "colors" },
             tint: text_color,
@@ -595,7 +595,7 @@ pub fn l1_benchmark_scene(
         244.0,
         (viewport[1] * 0.35).max(120.0),
     );
-    scene.display_list.push(DrawCmd::QuadSdf {
+    list.push(DrawCmd::QuadSdf {
         rect: drop_hint,
         radii: Radii::uniform(12.0),
         shape: ShapeKind::Squircle,

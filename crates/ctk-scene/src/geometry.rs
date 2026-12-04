@@ -10,6 +10,11 @@ impl Size {
     }
 }
 
+/// Shared text measurement contract implemented once for `ctk` and `ctk-render`.
+pub trait TextMeasurer {
+    fn measure(&mut self, text: &str, font_size: f32, font_weight: f32, max_width: Option<f32>) -> Size;
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges {
     top: f32,

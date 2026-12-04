@@ -151,7 +151,7 @@ fn optimistic_contact_holds_until_release_seq_acked() {
 }
 
 #[test]
-fn hit_test_regions_returns_topmost_and_canvas_blocking() {
+fn hit_test_regions_returns_topmost_and_opaque_regions() {
     let mut scrolls = ScrollTree::new();
     let scroll_id = scrolls.push(ScrollNode {
         offset: SyncedScrollOffset::default(),
@@ -172,9 +172,9 @@ fn hit_test_regions_returns_topmost_and_canvas_blocking() {
     assert_eq!(regions.hit_test([50.0, 30.0]).map(|r| r.id), Some(id2));
     assert_eq!(regions.hit_test([250.0, 300.0]).map(|r| r.id), Some(id1));
     assert_eq!(regions.hit_test([400.0, 400.0]), None);
-    assert!(regions.blocks_canvas([50.0, 30.0]));
-    assert!(!regions.blocks_canvas([400.0, 400.0]));
-    assert!(!regions.blocks_canvas([520.0, 520.0]));
+    assert!(regions.opaque_at([50.0, 30.0]));
+    assert!(!regions.opaque_at([400.0, 400.0]));
+    assert!(!regions.opaque_at([520.0, 520.0]));
 }
 
 #[test]
@@ -258,4 +258,47 @@ fn geometry_ops_and_radii_clamping() {
 
     let p = PixelRect::new(1, 17, 16, 16).align_16([100, 100]);
     assert_eq!(p, PixelRect::new(0, 16, 32, 32));
+}
+
+#[test]
+fn scene_copy_shares_immutable_display_list_and_resolves_out_of_order_trees() {
+    use std::sync::Arc;
+    use crate::SceneTransaction;
+
+    let mut base = SceneTransaction::empty(Size::new(800.0, 600.0), 1.0);
+    let child_tx = base.transforms.push(None, [10.0, 20.0], [2.0, 2.0]);
+    let parent_tx = base.transforms.push(Some(TransformId::ROOT), [100.0, 50.0], [0.5, 0.5]);
+    base.transforms.set_node(child_tx, Some(parent_tx), [10.0, 20.0], [2.0, 2.0]);
+    base.transforms.resolve();
+    assert_eq!(base.transforms.world_offset(child_tx), [105.0, 60.0]);
+    assert_eq!(base.transforms.world_scale(child_tx), [1.0, 1.0]);
+
+    let child_fx = base.effects.push(None, 0.5);
+    let parent_fx = base.effects.push(Some(EffectId::ROOT), 0.4);
+    base.effects.set_opacity(parent_fx, 0.4);
+    base.effects.resolve();
+    assert!((base.effects.effective_opacity(child_fx) - 0.5).abs() < 1e-6);
+
+    Arc::make_mut(&mut base.display_list).push(DrawCmd::QuadSdf {
+        rect: Rect::new(0.0, 0.0, 50.0, 20.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        fill: Color::WHITE.to_array(),
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: child_tx,
+        clip: None,
+        effect: child_fx,
+    });
+
+    let mut working = base.clone();
+    assert!(Arc::ptr_eq(&base.display_list, &working.display_list));
+    working.transforms.set_translation(parent_tx, [200.0, 100.0]);
+    working.transforms.resolve();
+    assert_eq!(working.transforms.world_offset(child_tx), [205.0, 110.0]);
+    assert_eq!(base.transforms.world_offset(child_tx), [105.0, 60.0]);
+
+    working.copy_from(&base);
+    assert!(Arc::ptr_eq(&base.display_list, &working.display_list));
+    assert_eq!(working.transforms.world_offset(child_tx), [105.0, 60.0]);
 }

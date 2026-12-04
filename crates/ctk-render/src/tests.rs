@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ctk_scene::{
     Color, CustomDraw, CustomNodeId, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
     HitTestRegions, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextRun,
@@ -37,7 +39,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         tint: [0.16, 0.17, 0.20, 0.88],
         border_color: [1.0, 1.0, 1.0, 0.12],
         border_width: 1.0,
-        mode: GlassMode::StillCanvasBlur,
+        mode: GlassMode::StillContentBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -88,7 +90,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
     });
     let dirty_rect = moving_panel.translate(offset[0], offset[1]).expand(32.0);
     SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms,
         clips: Default::default(),
         effects: EffectTree::new(),
@@ -436,7 +438,7 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
                 effect: EffectId::ROOT,
             });
             let tx = SceneTransaction {
-                display_list: list,
+                display_list: Arc::new(list),
                 transforms: TransformTree::new(),
                 clips: Default::default(),
                 effects: EffectTree::new(),
@@ -490,6 +492,16 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
             );
         }
     }
+}
+
+#[test]
+fn text_shaper_measures_lines_and_wraps_with_the_render_shaping() {
+    use ctk_scene::TextMeasurer;
+    let mut shaper = crate::TextShaper::default();
+    let line = shaper.measure("Opacity", 13.0, 400.0, None);
+    let wrapped = shaper.measure("Opacity Opacity Opacity", 13.0, 400.0, Some(line.width * 1.5));
+    assert!(line.width > 20.0 && line.height >= 13.0);
+    assert!(wrapped.width <= line.width * 1.5 && wrapped.height > line.height * 2.5);
 }
 
 #[test]
@@ -573,7 +585,7 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
     );
 
     let tx = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms: TransformTree::new(),
         clips: Default::default(),
         effects: EffectTree::new(),
@@ -712,7 +724,7 @@ fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
         });
     }
     let tx = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms: TransformTree::new(),
         clips: Default::default(),
         effects: EffectTree::new(),
@@ -807,7 +819,7 @@ fn damage_render_area_does_not_stick_to_reused_view() {
             effect: EffectId::ROOT,
         });
         SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -935,7 +947,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
             effect: EffectId::ROOT,
         });
         SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms,
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -966,7 +978,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
         None,
     );
     let mut driver_s = CompositorDriver::new(&device, &queue, renderer_s);
-    let s_still = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::StillCanvasBlur, vec![], true);
+    let s_still = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::StillContentBlur, vec![], true);
     driver_s.render(&device, &queue, &still_view, extent, 0, Some(backdrop), Some(&s_still));
 
     let moving_px = readback_rgba8(&device, &queue, &moving_tex, extent);
@@ -1130,7 +1142,7 @@ fn punch_hole_clears_alpha_to_zero() {
         effect: EffectId::ROOT,
     });
     let tx = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms: TransformTree::new(),
         clips: Default::default(),
         effects: EffectTree::new(),
@@ -1187,7 +1199,7 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
             effect: EffectId::ROOT,
         });
         let tx = SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1480,7 +1492,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
             effect: EffectId::ROOT,
         }));
         SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1550,7 +1562,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
             list.push(cmd);
         }
         SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),
@@ -1767,7 +1779,7 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
     });
 
     let tx = SceneTransaction {
-        display_list: list,
+        display_list: Arc::new(list),
         transforms: TransformTree::new(),
         clips,
         effects: EffectTree::new(),
@@ -1903,7 +1915,7 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
             effect: EffectId::ROOT,
         });
         SceneTransaction {
-            display_list: list,
+            display_list: Arc::new(list),
             transforms: TransformTree::new(),
             clips: Default::default(),
             effects: EffectTree::new(),

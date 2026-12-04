@@ -1,6 +1,7 @@
 use crate::owner::OwnerSender;
 use crate::owner_state::{OwnerMsg, dark_theme_override_from_env};
-use ctk::{ImeCursorState, KeyPress, MouseButton, PointerPhase, StillBackdropRect, WindowChromeState};
+use arc_swap::ArcSwap;
+use ctk::{ImeCursorState, KeyPress, MouseButton, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
@@ -10,11 +11,11 @@ use ctk_runtime::router::{
     RoutedContentEvent,
 };
 use ctk_runtime::state::{
-    ActionSink, PopupSlot, ScaledStillBackdrops, SharedState, TextureKey, TexturePoolSpec, UiMsg,
+    ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
 use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
-    InputOutcome, NotifyOutcome,
+    InputOutcome, NotifyOutcome, ResizeFallback,
 };
 use ctk_scene::{Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -103,6 +104,8 @@ pub enum CapyAction {
         input_ns: u64,
     },
     SelectDrawingTab(String),
+    NavigatorOverviews(Vec<NavigatorOverviewSpec>),
+    RequestThumbnails(Vec<(u64, u64, bool)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +124,8 @@ pub struct LaunchProbeInfo {
 }
 
 pub enum CapyUiEvent {
+    ChromePresented(u64),
+    ContentMoving(bool),
     WorkspaceCloseRecovery(bool),
     FocusCanvas,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -129,14 +134,56 @@ pub enum CapyUiEvent {
     QueryInventory(mpsc::Sender<layer_ui_app::WorkspaceInventory>),
     #[cfg(any(test, feature = "test-support"))]
     QueryRenameText(mpsc::Sender<Option<String>>),
+    #[cfg(any(test, feature = "test-support"))]
+    QueryHits(Vec<[f32; 2]>, mpsc::Sender<Vec<Option<String>>>),
 }
 
 pub type CapySharedState = SharedState<UiSnapshot>;
-pub type CapyUiMsg = UiMsg<UiSnapshot, CapyAction, CapyUiEvent>;
 
-struct ThumbnailRequestBatch(Vec<(u64, u64, bool)>);
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScaledStillBackdrops {
+    pub scale: f32,
+    pub rects: Vec<StillBackdropRect>,
+}
 
-struct NavigatorOverviews(Vec<NavigatorOverviewSpec>);
+#[derive(Default)]
+pub struct CapyChrome {
+    pub still_backdrops: ArcSwap<ScaledStillBackdrops>,
+    pub backdrop_full_cache: AtomicBool,
+    pub chrome_hold: AtomicBool,
+}
+
+struct ChromePublisher {
+    chrome: Arc<CapyChrome>,
+    owner: OwnerSender,
+    last_backdrops: ScaledStillBackdrops,
+    last_full_cache: bool,
+    last_hold: bool,
+}
+
+impl ChromePublisher {
+    fn publish(&mut self, backdrops: ScaledStillBackdrops, full_cache: bool, hold: bool) {
+        if backdrops == self.last_backdrops && full_cache == self.last_full_cache && hold == self.last_hold {
+            return;
+        }
+        self.last_backdrops = backdrops.clone();
+        self.last_full_cache = full_cache;
+        self.last_hold = hold;
+        self.chrome.still_backdrops.store(Arc::new(backdrops));
+        self.chrome.backdrop_full_cache.store(full_cache, Ordering::Release);
+        self.chrome.chrome_hold.store(hold, Ordering::Release);
+        self.owner.send(OwnerMsg::ChromeChanged);
+    }
+
+    fn hold(&mut self, hold: bool) {
+        if hold != self.last_hold {
+            self.last_hold = hold;
+            self.chrome.chrome_hold.store(hold, Ordering::Release);
+            self.owner.send(OwnerMsg::ChromeChanged);
+        }
+    }
+}
+pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
@@ -302,24 +349,11 @@ impl ActionSink<CapyAction> for CapyActionSink {
             CapyAction::SelectDrawingTab(id) => {
                 self.owner.send(OwnerMsg::SelectDrawingTab(id));
             }
-        }
-    }
-
-    fn on_chrome_changed(&self) {
-        self.owner.send(OwnerMsg::ChromeChanged);
-    }
-
-    fn on_extra_request(&self, payload: Box<dyn std::any::Any + Send>) {
-        let payload = match payload.downcast::<NavigatorOverviews>() {
-            Ok(overviews) => {
-                self.owner.send(OwnerMsg::NavigatorOverviews(overviews.0));
-                return;
+            CapyAction::NavigatorOverviews(overviews) => {
+                self.owner.send(OwnerMsg::NavigatorOverviews(overviews));
             }
-            Err(payload) => payload,
-        };
-        if let Ok(batch) = payload.downcast::<ThumbnailRequestBatch>() {
-            if !batch.0.is_empty() {
-                self.owner.send(OwnerMsg::RequestThumbnails(batch.0));
+            CapyAction::RequestThumbnails(batch) => {
+                self.owner.send(OwnerMsg::RequestThumbnails(batch));
             }
         }
     }
@@ -641,7 +675,7 @@ impl ContentEventSink for CapyContentSink {
                     buttons,
                 });
             }
-            RoutedContentEvent::CanvasGeometry {
+            RoutedContentEvent::ContentGeometry {
                 logical_size,
                 scale,
             } => {
@@ -661,24 +695,22 @@ pub struct CapyCtkApp {
     host: WorkspaceHost,
     non_canvas_focus: Arc<AtomicBool>,
     navigator_overviews: Vec<NavigatorOverviewSpec>,
-}
-
-impl Default for CapyCtkApp {
-    fn default() -> Self {
-        Self::new()
-    }
+    chrome: ChromePublisher,
 }
 
 impl CapyCtkApp {
-    pub fn new() -> Self {
-        Self::with_non_canvas_focus(Arc::new(AtomicBool::new(false)))
-    }
-
-    pub fn with_non_canvas_focus(non_canvas_focus: Arc<AtomicBool>) -> Self {
+    pub fn new(non_canvas_focus: Arc<AtomicBool>, owner: OwnerSender, chrome: Arc<CapyChrome>) -> Self {
         Self {
             host: WorkspaceHost::new(),
             non_canvas_focus,
             navigator_overviews: Vec::new(),
+            chrome: ChromePublisher {
+                chrome,
+                owner,
+                last_backdrops: ScaledStillBackdrops::default(),
+                last_full_cache: false,
+                last_hold: false,
+            },
         }
     }
 
@@ -715,11 +747,7 @@ impl CapyCtkApp {
         }
         InputOutcome {
             actions,
-            compositor_override: out.compositor_override,
-            clear_compositor_override: out.clear_compositor_override,
-            scroll_update: out.scroll_update,
-            start_scroll_fling: out.start_scroll_fling,
-            cancel_scroll_fling: out.cancel_scroll_fling,
+            effects: out.effects,
             window_command: out.window_command,
             dirty: AppDirty {
                 rebuild: out.needs_rebuild || out.glass_changed,
@@ -773,25 +801,27 @@ impl CtkApp for CapyCtkApp {
         vec![proof_texture]
     }
 
-    fn build_resize_fallback_scene(
-        logical_size: [u32; 2],
-        scale: f64,
-        chrome: WindowChromeState,
-        snapshot: Option<Arc<UiSnapshot>>,
-        now_ns: u64,
-    ) -> (SceneTransaction, Vec<StillBackdropRect>) {
-        let mut host = WorkspaceHost::new();
-        host.set_window_chrome(chrome);
-        if let Some(snap) = snapshot {
-            host.update_snapshot(snap, now_ns);
-        }
-        let built = host.build_scene(
-            [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
-            scale.max(0.5) as f32,
-            dark_theme_override_from_env(),
-            now_ns,
-        );
-        (built.scene, built.still_backdrops)
+    fn resize_fallback(&self) -> ResizeFallback<UiSnapshot> {
+        let chrome = Arc::clone(&self.chrome.chrome);
+        Box::new(move |logical_size, scale, window_chrome, snapshot, now_ns| {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(false);
+            host.set_window_chrome(window_chrome);
+            if let Some(snap) = snapshot {
+                host.update_snapshot(snap, now_ns);
+            }
+            let built = host.build_scene(
+                [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
+                scale.max(0.5) as f32,
+                dark_theme_override_from_env(),
+                now_ns,
+            );
+            chrome.still_backdrops.store(Arc::new(ScaledStillBackdrops {
+                scale: scale.max(0.5) as f32,
+                rects: built.still_backdrops,
+            }));
+            built.scene
+        })
     }
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<CapyAction> {
@@ -904,24 +934,27 @@ impl CtkApp for CapyCtkApp {
                     ..Default::default()
                 }
             }
-            AppEvent::ChromePresented(rev) => {
-                NotifyOutcome::rebuild(self.host.ack_chrome_presented(rev))
-            }
-            AppEvent::ContentMoving(moving) => NotifyOutcome {
-                chrome_hold: self
-                    .host
-                    .set_canvas_camera_moving(moving)
-                    .then(|| self.host.glass().need_subsurface_sync(moving)),
-                ..Default::default()
-            },
             AppEvent::CompositorSettled { now_ns } => {
                 NotifyOutcome::rebuild(self.host.on_compositor_settled(now_ns))
             }
-            AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_animating_drawers()),
+            AppEvent::AnimationTick => {
+                let animating = self.host.has_animating_drawers();
+                AppDirty { rebuild: animating, a11y: animating, ..Default::default() }.into()
+            }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
                 let dirty = match query {
+                    CapyUiEvent::ChromePresented(rev) => AppDirty {
+                        rebuild: self.host.ack_chrome_presented(rev),
+                        ..Default::default()
+                    },
+                    CapyUiEvent::ContentMoving(moving) => {
+                        if self.host.set_canvas_camera_moving(moving) {
+                            self.chrome.hold(self.host.glass().need_subsurface_sync(moving));
+                        }
+                        AppDirty::default()
+                    }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
                         let changed = self.host.set_workspace_close_recovery(open);
                         AppDirty { rebuild: changed, a11y: changed, ..Default::default() }
@@ -954,10 +987,19 @@ impl CtkApp for CapyCtkApp {
                             .send(self.host.inline_rename_editor().map(|e| e.display_text()));
                         AppDirty::default()
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    CapyUiEvent::QueryHits(points, reply) => {
+                        let _ = reply.send(self.host.hit_probe(&points));
+                        AppDirty::default()
+                    }
                 };
                 NotifyOutcome::from(dirty)
             }
         }
+    }
+
+    fn set_accessibility_active(&mut self, active: bool) -> bool {
+        self.host.set_accessibility_active(active)
     }
 
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate {
@@ -967,27 +1009,29 @@ impl CtkApp for CapyCtkApp {
         tree
     }
 
-    fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene {
+    fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
         let built = self
             .host
             .build_scene(vp, scale, dark_theme_override_from_env(), now_ns);
-        let mut extra_requests: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        let mut actions = Vec::new();
         if built.navigator_overviews != self.navigator_overviews {
             self.navigator_overviews.clone_from(&built.navigator_overviews);
-            extra_requests.push(Box::new(NavigatorOverviews(built.navigator_overviews)));
+            actions.push(CapyAction::NavigatorOverviews(built.navigator_overviews));
         }
         if !built.requested_thumbnails.is_empty() {
-            extra_requests.push(Box::new(ThumbnailRequestBatch(built.requested_thumbnails)));
+            actions.push(CapyAction::RequestThumbnails(built.requested_thumbnails));
         }
+        self.chrome.publish(
+            ScaledStillBackdrops { scale, rects: built.still_backdrops },
+            built.need_full_cache,
+            built.need_subsurface_sync,
+        );
         BuiltAppScene {
             scene: built.scene,
-            still_backdrops: built.still_backdrops,
-            need_full_cache: built.need_full_cache,
-            need_subsurface_sync: built.need_subsurface_sync,
             motion: built.motion,
-            extra_requests,
+            actions,
             direct_scroll_targets: self.host.direct_scroll_targets(),
-            animating_drawers: self.host.has_animating_drawers(),
+            animating: self.host.has_animating_drawers(),
             ime_active: self.host.is_renaming_layer(),
         }
     }
@@ -1003,7 +1047,10 @@ impl CtkApp for CapyCtkApp {
             logical_size: popup.logical_size,
             grab: popup.grab,
             opened_input_ns: popup.opened_input_ns,
-            hovered_item: popup.hovered_item,
+            hovered_item: match slot {
+                PopupSlot::Menu => self.host.hovered_popup_item(),
+                PopupSlot::Tooltip => None,
+            },
         })
     }
 

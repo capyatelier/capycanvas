@@ -37,7 +37,7 @@ pub enum ShapeKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlassMode {
     #[default]
-    StillCanvasBlur,
+    StillContentBlur,
     MovingOwnsBlur,
 }
 
@@ -309,7 +309,7 @@ impl DisplayList {
 pub struct HitRegion {
     pub id: NodeId,
     pub rect: Rect,
-    pub blocks_canvas: bool,
+    pub opaque: bool,
     pub scroll_id: Option<ScrollId>,
 }
 
@@ -321,9 +321,9 @@ pub struct HitRegionBuilder {
 impl HitRegionBuilder {
     pub fn new() -> Self { Self::default() }
     pub fn clear(&mut self) { self.regions.clear(); }
-    pub fn push(&mut self, rect: Rect, blocks_canvas: bool, scroll_id: Option<ScrollId>) -> NodeId {
+    pub fn push(&mut self, rect: Rect, opaque: bool, scroll_id: Option<ScrollId>) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, blocks_canvas, scroll_id });
+        self.regions.push(HitRegion { id, rect, opaque, scroll_id });
         id
     }
     pub fn index_of(&self, id: NodeId) -> Option<usize> {
@@ -353,17 +353,17 @@ impl HitTestRegions {
         self.0.iter().rev().find(|r| r.rect.contains(point))
     }
 
-    pub fn blocks_canvas(&self, point: [f32; 2]) -> bool {
+    pub fn opaque_at(&self, point: [f32; 2]) -> bool {
         self.0
             .iter()
             .rev()
-            .any(|r| r.blocks_canvas && r.rect.contains(point))
+            .any(|r| r.opaque && r.rect.contains(point))
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneTransaction {
-    pub display_list: DisplayList,
+    pub display_list: Arc<DisplayList>,
     pub transforms: TransformTree,
     pub clips: ClipTree,
     pub effects: EffectTree,
@@ -376,7 +376,7 @@ pub struct SceneTransaction {
 impl SceneTransaction {
     pub fn empty(viewport: Size, scale: f32) -> Self {
         Self {
-            display_list: DisplayList::new(viewport, scale),
+            display_list: Arc::new(DisplayList::new(viewport, scale)),
             transforms: TransformTree::new(),
             clips: ClipTree::new(),
             effects: EffectTree::new(),
@@ -385,5 +385,17 @@ impl SceneTransaction {
             dirty_rects: Vec::new(),
             full_redraw: true,
         }
+    }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        self.display_list = src.display_list.clone();
+        self.transforms.copy_from(&src.transforms);
+        self.clips = src.clips.clone();
+        self.effects.copy_from(&src.effects);
+        self.scrolls.copy_from(&src.scrolls);
+        self.hit_regions = src.hit_regions.clone();
+        self.dirty_rects.clear();
+        self.dirty_rects.extend_from_slice(&src.dirty_rects);
+        self.full_redraw = src.full_redraw;
     }
 }

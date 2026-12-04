@@ -1,5 +1,4 @@
 pub(crate) mod canvas;
-pub(crate) mod header;
 pub(crate) mod panels;
 pub(crate) mod popups;
 pub(crate) mod toolbars;
@@ -83,6 +82,23 @@ pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
 pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
 pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
+fn keyed_node(base: u64, key: impl std::hash::Hash) -> NodeId {
+    let base = std::num::NonZeroU64::new(base).unwrap_or(std::num::NonZeroU64::MIN);
+    ctk::WidgetId::keyed(ctk::WidgetId::from_raw(base), key).to_accesskit()
+}
+
+pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId {
+    keyed_node(SLIDER_BASE, (panel, id))
+}
+
+pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId {
+    keyed_node(SLIDER_INPUT_BASE, (panel, id))
+}
+
+pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId {
+    keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id))
+}
+
 #[derive(Debug)]
 struct VariantStringError;
 
@@ -160,15 +176,15 @@ pub(crate) fn command_id_slug(command: CommandId) -> String {
         .unwrap_or_else(|_| format!("{command:?}").to_lowercase())
 }
 
-pub(super) fn panel_slug(panel: Panel) -> String {
+pub(crate) fn panel_slug(panel: Panel) -> String {
     String::from(panel)
 }
 
-pub(super) fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
+pub(crate) fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
     if acc.is_empty() { rect } else { acc.union(rect) }
 }
 
-pub(super) fn labeled_tab(
+pub(crate) fn labeled_tab(
     author_id: impl Into<String>,
     label: impl Into<String>,
     bounds: AkRect,
@@ -182,17 +198,26 @@ pub(super) fn labeled_tab(
     tab
 }
 
+pub(crate) fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
+    let mut node = Node::new(Role::Label);
+    node.set_author_id(author_id);
+    node.set_value(text);
+    node.set_label(text);
+    node.set_bounds(ctk::a11y::ak_rect(bounds));
+    node
+}
+
 pub(super) fn vp_ak_rect(vp: [f32; 2]) -> AkRect {
     AkRect::new(0.0, 0.0, f64::from(vp[0]), f64::from(vp[1]))
 }
 
-pub(super) fn action_response(action: UiAction) -> EventResponse<AppMsg> {
+pub(crate) fn action_response(action: UiAction) -> EventResponse<AppMsg> {
     let mut r = EventResponse::action(AppMsg::Ui(action));
     r.a11y_changed = true;
     r
 }
 
-pub(super) fn maybe_action_response(action: Option<UiAction>) -> EventResponse<AppMsg> {
+pub(crate) fn maybe_action_response(action: Option<UiAction>) -> EventResponse<AppMsg> {
     action.map(action_response).unwrap_or_default()
 }
 
@@ -201,8 +226,7 @@ pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>,
     let vp_rect = vp_ak_rect(state.last_viewport);
     let bootstrap = layer_ui::bootstrap_view(&loc);
     let mut tree = TreeBuilder::new(ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID)
-        .with_toolkit("Capy Canvas", env!("CARGO_PKG_VERSION"))
-        .with_requested_focus(state.focused_a11y_node);
+        .with_toolkit("Capy Canvas", env!("CARGO_PKG_VERSION"));
 
     let mut workspace_root = Node::new(Role::Group);
     workspace_root.set_label(bootstrap.drawing_workspace.as_ref());
@@ -219,7 +243,7 @@ pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>,
     );
 
     let mut root = Node::new(Role::Window);
-    root.set_label(header::window_title(state.snapshot.as_deref(), &loc));
+    root.set_label(crate::header::window_title(state.snapshot.as_deref(), &loc));
     root.set_bounds(vp_rect);
     (tree, root)
 }
