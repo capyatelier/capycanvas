@@ -57,7 +57,9 @@ fn stateless_edge_reach_projects_the_published_mac_layout() {
         unsafe { capy_apple_edge_reach(request.as_ptr()) }
     };
     let gap = layout.dividers.iter()
-        .find(|divider| divider.axis == layer_ui::Axis::Vertical && !divider.band && !divider.fixed).unwrap();
+        .find(|divider| divider.axis == layer_ui::Axis::Vertical && !divider.band && !divider.fixed
+            && layout.groups.iter().any(|group| !group.floating && group.tiles.is_none()
+                && group.bounds.contains(divider.bounds.x + 30., divider.bounds.y - 10.))).unwrap();
     let above = [gap.bounds.x + 30., gap.bounds.y - 10.];
     assert_eq!(reach(above, "touch", "free") & 3, 3);
     assert_eq!(reach(above, "touch", "input"), 0);

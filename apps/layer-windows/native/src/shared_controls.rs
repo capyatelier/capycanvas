@@ -259,7 +259,9 @@ mod tests {
     #[test]
     fn edge_reach_names_a_vertical_gap_and_leaves_swipe_controls_alone() {
         let layout = layer_ui::WorkspacePreset::Illustrator.layout(layer_ui::Platform::Windows).resolve(1600., 1000.);
-        let gap = layout.dividers.iter().find(|d| d.axis == layer_ui::Axis::Vertical && !d.band && !d.fixed).unwrap();
+        let gap = layout.dividers.iter().find(|d| d.axis == layer_ui::Axis::Vertical && !d.band && !d.fixed
+            && layout.groups.iter().any(|g| !g.floating && g.tiles.is_none()
+                && g.bounds.contains(d.bounds.x + 30., d.bounds.y - 10.))).unwrap();
         let reach = |position: [f32; 2], contact: &str| {
             let request = serde_json::json!({"layout": layout, "position": position, "kind": "touch", "contact": contact}).to_string();
             unsafe { capy_edge_reach(CString::new(request).unwrap().as_ptr()) }
