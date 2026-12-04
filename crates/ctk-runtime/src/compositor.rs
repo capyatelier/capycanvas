@@ -1050,7 +1050,8 @@ fn run_compositor<App: CtkApp>(
             continue;
         };
 
-        let motion_active_before = motion.is_active() || !motion.local_offsets.is_empty();
+        let animations_active_before = motion.is_active();
+        let motion_active_before = animations_active_before || !motion.local_offsets.is_empty();
         let active_scene: &SceneTransaction = if motion_active_before || !pending_damage.is_empty() {
             let working = match frame_scene.as_mut() {
                 Some(existing) => {
@@ -1071,19 +1072,25 @@ fn run_compositor<App: CtkApp>(
                 for (key, offset_y) in step.scroll_updates {
                     let _ = ui_tx.send(UiMsg::ScrollSync { key, offset_y });
                 }
-                if was_animating && !step.any_active {
-                    let _ = ui_tx.send(UiMsg::CompositorSettled);
+                if (was_animating || animations_active_before) && !step.any_active {
+                    let _ = ui_tx.send(UiMsg::CompositorSettled {
+                        scene_seq: current_scene_seq,
+                    });
                 }
                 was_animating = step.any_active;
             } else if was_animating {
                 was_animating = false;
-                let _ = ui_tx.send(UiMsg::CompositorSettled);
+                let _ = ui_tx.send(UiMsg::CompositorSettled {
+                    scene_seq: current_scene_seq,
+                });
             }
             working
         } else {
             if was_animating {
                 was_animating = false;
-                let _ = ui_tx.send(UiMsg::CompositorSettled);
+                let _ = ui_tx.send(UiMsg::CompositorSettled {
+                    scene_seq: current_scene_seq,
+                });
             }
             base_scene
         };

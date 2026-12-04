@@ -820,9 +820,10 @@ impl WorkspaceHost {
     }
 
     pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
-        let changed = !self.has_active_drag() && !self.state.drawers.has_active() && self.state.settle_moving_glass();
-        if changed { self.state.generations.bump_glass(); }
-        changed
+        let motion_cleared = self.state.motion.clear_active();
+        let glass_settled = !self.has_active_drag() && !self.state.drawers.has_active() && self.state.settle_moving_glass();
+        if glass_settled { self.state.generations.bump_glass(); }
+        glass_settled || motion_cleared
     }
 
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
@@ -887,9 +888,10 @@ impl WorkspaceHost {
                 let prev_pos = self.state.snapshot.as_ref()
                     .and_then(|s| s.bubble_placements.iter().find(|p| p.id == placement.id))
                     .map_or(placement.center, |p| p.center);
-                self.state.motion.retarget(Animation::spring(AnimTarget::Transform(tx), AnimProp::Translation, crate::theme::BUBBLE_SPRING, prev_pos, placement.center, now_ns));
-                self.state.glass.mark_moving(GlassSurfaceId::Bubble(placement.id));
-                self.state.generations.bump_glass();
+                if self.state.motion.retarget(Animation::spring(AnimTarget::Transform(tx), AnimProp::Translation, crate::theme::BUBBLE_SPRING, prev_pos, placement.center, now_ns)) {
+                    self.state.glass.mark_moving(GlassSurfaceId::Bubble(placement.id));
+                    self.state.generations.bump_glass();
+                }
             }
         }
 

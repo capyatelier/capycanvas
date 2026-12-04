@@ -752,7 +752,9 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         key: ScrollAreaKey,
         offset_y: f32,
     },
-    CompositorSettled,
+    CompositorSettled {
+        scene_seq: u64,
+    },
     AnimationTick,
     TextureReady {
         key: TextureKey,

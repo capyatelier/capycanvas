@@ -562,7 +562,10 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::ScrollSync { key, offset_y } => {
                 DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
             }
-            UiMsg::CompositorSettled => {
+            UiMsg::CompositorSettled { scene_seq } => {
+                if scene_seq != 0 && (scene_seq != self.scene_seq || self.dirty.rebuild) {
+                    return;
+                }
                 DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
             }
             UiMsg::AnimationTick => DispatchedMsg::event(AppEvent::AnimationTick),
@@ -961,7 +964,7 @@ mod tests {
                 format!("scroll {position_logical:?} {delta_logical:?} {input_ns} {input_seq}")
             }
             UiMsg::ScrollSync { key, offset_y } => format!("sync {} {offset_y}", key.0),
-            UiMsg::CompositorSettled => "settled".into(),
+            UiMsg::CompositorSettled { .. } => "settled".into(),
             _ => "other".into(),
         }
     }
@@ -1011,8 +1014,8 @@ mod tests {
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 1.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 2.0 },
             UiMsg::ScrollSync { key: ScrollAreaKey(2), offset_y: 3.0 },
-            UiMsg::CompositorSettled,
-            UiMsg::CompositorSettled,
+            UiMsg::CompositorSettled { scene_seq: 0 },
+            UiMsg::CompositorSettled { scene_seq: 0 },
         ])
         .iter()
         .map(describe)
@@ -1498,7 +1501,7 @@ mod tests {
             UiMsg::TextureReady { key: TextureKey { namespace: 1, id: 2, sub_id: 0, revision: 1 }, texture_id: 99 },
             UiMsg::ScrollSync { key: ScrollAreaKey(5), offset_y: 999.0 },
             UiMsg::App(ToyQuery::Inline, Delivery::Inline),
-            UiMsg::CompositorSettled,
+            UiMsg::CompositorSettled { scene_seq: 0 },
             UiMsg::AnimationTick,
             UiMsg::App(ToyQuery::Ping, Delivery::BeforeRender),
         ] {
@@ -1581,5 +1584,63 @@ mod tests {
         assert_eq!(*sink.actions.lock().unwrap(), vec!["key", "key"]);
         assert_eq!(*events.lock().unwrap(), vec!["window_chrome", "snapshot"]);
         assert_eq!(comp_rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn stale_compositor_settled_is_ignored_until_matching_scene_seq() {
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new(TransformId::ROOT);
+        let events = Arc::clone(&app.events);
+        let handle = spawn_ui_thread(
+            app,
+            Arc::new(SharedState::<u32>::default()),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            Arc::new(RecordingShell::default()),
+        );
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(2))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+
+        let latest_seq = comp_rx
+            .try_iter()
+            .filter_map(|m| match m {
+                CompMsg::Scene { scene_seq, .. } => Some(scene_seq),
+                _ => None,
+            })
+            .last()
+            .expect("built scenes");
+        assert!(latest_seq >= 2);
+
+        ui_tx
+            .send(UiMsg::CompositorSettled {
+                scene_seq: latest_seq - 1,
+            })
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(
+            !events.lock().unwrap().contains(&"compositor_settled"),
+            "stale CompositorSettled must be ignored"
+        );
+
+        ui_tx
+            .send(UiMsg::CompositorSettled {
+                scene_seq: latest_seq,
+            })
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(
+            events.lock().unwrap().contains(&"compositor_settled"),
+            "matching CompositorSettled must be delivered"
+        );
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 }

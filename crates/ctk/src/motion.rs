@@ -190,6 +190,23 @@ impl Animation {
     fn same_slot(&self, other: &Self) -> bool {
         self.target == other.target && self.prop == other.prop
     }
+
+    fn same_instance(&self, other: &Self) -> bool {
+        self.same_slot(other) && self.start_ns == other.start_ns && self.curve == other.curve
+    }
+
+    fn settled_key(&self) -> SettledAnimation {
+        SettledAnimation {
+            start_ns: self.start_ns,
+            to_bits: self.to.map(f32::to_bits),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettledAnimation {
+    start_ns: u64,
+    to_bits: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,6 +251,7 @@ pub struct AnimationStepOutcome {
 pub struct CompositorMotionState {
     animations: Vec<Animation>,
     scroll_flings: Vec<ScrollFlingAnim>,
+    settled_animations: HashMap<(AnimTarget, AnimProp), SettledAnimation>,
     pub local_offsets: HashMap<TransformId, [f32; 2]>,
     pub last_bounds: HashMap<TransformId, Rect>,
     last_effect_bounds: HashMap<EffectId, Rect>,
@@ -248,6 +266,13 @@ impl CompositorMotionState {
         !self.animations.is_empty() || !self.scroll_flings.is_empty()
     }
 
+    pub fn clear_active(&mut self) -> bool {
+        let had = !self.animations.is_empty() || !self.scroll_flings.is_empty();
+        self.animations.clear();
+        self.scroll_flings.clear();
+        had
+    }
+
     pub fn animation(&self, target: AnimTarget, prop: AnimProp) -> Option<&Animation> {
         self.animations.iter().find(|a| a.target == target && a.prop == prop)
     }
@@ -257,12 +282,16 @@ impl CompositorMotionState {
         self.animations.push(anim);
     }
 
-    pub fn retarget(&mut self, anim: Animation) {
+    pub fn retarget(&mut self, anim: Animation) -> bool {
         if let Some(existing) = self.animations.iter_mut().find(|a| a.same_slot(&anim)) {
             existing.to = anim.to;
             existing.last_ns = anim.last_ns;
+            true
         } else if (anim.from[0] - anim.to[0]).abs() > 0.5 || (anim.from[1] - anim.to[1]).abs() > 0.5 {
             self.animations.push(anim);
+            true
+        } else {
+            false
         }
     }
 
@@ -319,14 +348,26 @@ impl CompositorMotionState {
     }
 
     pub fn sync_from(&mut self, other: &CompositorMotionState) {
-        self.animations = other.animations.clone();
+        let prev = std::mem::take(&mut self.animations);
+        for next in &other.animations {
+            if let Some(existing) = prev.iter().find(|a| a.same_instance(next)) {
+                let mut kept = *existing;
+                kept.to = next.to;
+                self.animations.push(kept);
+            } else if self
+                .settled_animations
+                .get(&(next.target, next.prop))
+                .copied()
+                != Some(next.settled_key())
+            {
+                self.animations.push(*next);
+            }
+        }
         for fling in &other.scroll_flings {
             if let Some(existing) = self.scroll_flings.iter_mut().find(|f| f.key == fling.key) {
                 existing.scroll_id = fling.scroll_id;
                 existing.transform = fling.transform;
                 existing.max_scroll_y = fling.max_scroll_y;
-            } else {
-                self.scroll_flings.push(*fling);
             }
         }
     }
@@ -358,6 +399,9 @@ impl CompositorMotionState {
                     }
                     touched_transforms.push(id);
                     outcome.changed = true;
+                }
+                if !active {
+                    self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
                 }
                 active
             });
@@ -416,6 +460,9 @@ impl CompositorMotionState {
                 scene.effects.set_opacity(id, anim.value[0]);
                 touched_effects.push(id);
                 outcome.changed = true;
+            }
+            if !active {
+                self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
             }
             active
         });
@@ -585,5 +632,84 @@ mod tests {
             assert_eq!(spring.step(now), old.step(now), "spring active at frame {frame}");
             assert_eq!(spring.value.map(f32::to_bits), old.position.map(f32::to_bits), "spring at frame {frame}");
         }
+    }
+
+    #[test]
+    fn sync_from_preserves_running_progress_and_never_resurrects_settled_motion() {
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);
+        let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let scroll_tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
+            offset: ctk_scene::SyncedScrollOffset::default(),
+            content_size: ctk_scene::Size::new(200.0, 400.0),
+            viewport_size: ctk_scene::Size::new(200.0, 200.0),
+            transform: scroll_tx,
+        });
+
+        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
+        let spring = Animation::spring(
+            AnimTarget::Transform(tx),
+            AnimProp::Translation,
+            spring_curve,
+            [100.0, 100.0],
+            [240.0, 180.0],
+            1_000_000,
+        );
+        let fling = ScrollFlingAnim {
+            key: ScrollAreaKey(1),
+            scroll_id,
+            transform: scroll_tx,
+            offset_y: 0.0,
+            velocity_y: 400.0,
+            max_scroll_y: 200.0,
+            last_ns: 1_000_000,
+        };
+
+        let mut ui = CompositorMotionState::new();
+        ui.start(spring);
+        ui.start_scroll_fling(fling);
+
+        let mut comp = CompositorMotionState::new();
+        comp.start_scroll_fling(fling);
+        comp.sync_from(&ui);
+        assert!(comp.is_active());
+
+        let mut t = 1_000_000u64;
+        for _ in 0..4 {
+            t += 8_333_333;
+            comp.apply_and_step(t, &mut scene);
+        }
+        let mid = comp.animation(AnimTarget::Transform(tx), AnimProp::Translation).unwrap().value;
+        assert!((mid[0] - 100.0).abs() > 1.0);
+
+        comp.sync_from(&ui);
+        let kept = comp.animation(AnimTarget::Transform(tx), AnimProp::Translation).unwrap().value;
+        assert_eq!(kept, mid);
+
+        for _ in 0..240 {
+            t += 16_666_667;
+            if !comp.apply_and_step(t, &mut scene).any_active {
+                break;
+            }
+        }
+        assert!(!comp.is_active());
+
+        comp.sync_from(&ui);
+        assert!(!comp.is_active());
+
+        assert!(ui.clear_active());
+        assert!(!ui.is_active());
+
+        let next_spring = Animation::spring(
+            AnimTarget::Transform(tx),
+            AnimProp::Translation,
+            spring_curve,
+            [240.0, 180.0],
+            [120.0, 140.0],
+            t + 1_000_000,
+        );
+        ui.start(next_spring);
+        comp.sync_from(&ui);
+        assert!(comp.is_active());
     }
 }

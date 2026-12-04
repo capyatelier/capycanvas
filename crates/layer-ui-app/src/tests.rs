@@ -277,6 +277,14 @@ fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
     assert!(end.changed);
     assert!(!end.any_active);
     assert_eq!(scene.effects.effective_opacity(built.zen_effect), 0.0);
+
+    assert!(host.on_compositor_settled(10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000));
+    let handoff = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 2_000_000);
+    assert!(!handoff.motion.is_active());
+    assert!(host.ack_chrome_presented(10));
+    let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 3_000_000);
+    assert!(!settled.motion.is_active());
+    assert!(!settled.need_full_cache);
 }
 
 #[test]
