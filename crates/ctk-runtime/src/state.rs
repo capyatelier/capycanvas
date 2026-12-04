@@ -861,6 +861,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         scene_seq: u64,
     },
     AnimationTick,
+    FontsLoaded,
     TextureReady {
         key: TextureKey,
         texture_id: u64,

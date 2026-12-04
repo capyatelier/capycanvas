@@ -129,6 +129,10 @@ pub struct TextShaper {
 }
 
 impl TextShaper {
+    pub fn set_font_context(&mut self, font_cx: FontContext) {
+        self.font_cx = font_cx;
+    }
+
     pub(crate) fn layout(
         &mut self,
         text: &str,
@@ -253,6 +257,11 @@ impl GlyphAtlas {
     pub fn shape_count(&self) -> u64 { self.shape_count }
     pub fn raster_count(&self) -> u64 { self.raster_count }
     pub(crate) fn estimated_bytes(&self) -> u64 { u64::from(GLYPH_ATLAS_SIZE) * u64::from(GLYPH_ATLAS_SIZE) * 5 }
+
+    pub fn set_font_context(&mut self, font_cx: FontContext) {
+        self.shaper.set_font_context(font_cx);
+        self.layouts.clear();
+    }
 
     pub(crate) fn shape_text_run(&mut self, run: &TextRun, scale: f32) -> &ShapedText {
         let max_width = (run.rect.width > 0.0 && run.rect.width.is_finite()).then_some(run.rect.width * scale);

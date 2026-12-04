@@ -1,8 +1,15 @@
 use std::cell::RefCell;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 
 pub use ctk_scene::TextMeasureCache;
 use ctk_scene::{FontFamilyKind, Size, TextMeasureRequest, TextMeasurer, TextStyle};
+pub use parley::fontique::{Blob, Script};
+use parley::fontique::{
+    Collection, CollectionOptions, FallbackKey, FamilyId, FamilyInfo, FontInfo, SourceCache,
+    SourceId, SourceKind,
+};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontFeature,
     FontFeatures, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, StyleProperty,
@@ -12,9 +19,705 @@ static TABULAR_NUMS_FEATURE: LazyLock<[FontFeature; 1]> = LazyLock::new(|| {
     [FontFeature::parse_css_list("'tnum' 1").next().unwrap().unwrap()]
 });
 
+static SHARED_RESIDENT_FONTS: LazyLock<Arc<ResidentFontStore>> =
+    LazyLock::new(ResidentFontStore::new_system);
+
+const MAX_FACES_PER_FAMILY: usize = 24;
+const MAX_MISSING_PER_MEASURE: usize = 8;
+const MAX_LOCAL_REQUESTED_CAP: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FallbackQuery {
+    pub ch: char,
+    pub family: GenericFamily,
+    pub is_emoji: bool,
+}
+
+#[derive(Clone)]
+pub struct FontPackage {
+    pub blobs: Vec<Blob<u8>>,
+    pub generic: Option<GenericFamily>,
+    pub script: Option<Script>,
+}
+
+impl FontPackage {
+    pub fn generic(family: GenericFamily, blobs: Vec<Blob<u8>>) -> Self {
+        Self { blobs, generic: Some(family), script: None }
+    }
+
+    pub fn fallback(blobs: Vec<Blob<u8>>) -> Self {
+        Self { blobs, generic: None, script: None }
+    }
+
+    pub fn script_fallback(script: Script, blobs: Vec<Blob<u8>>) -> Self {
+        Self { blobs, generic: None, script: Some(script) }
+    }
+}
+
+pub trait FontSource: Send + 'static {
+    fn load_initial(&mut self) -> Vec<FontPackage>;
+    fn load_fallback(&mut self, query: FallbackQuery) -> Option<FontPackage>;
+}
+
+pub type FontChangeCallback = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontSyncOutcome {
+    pub changed: bool,
+    pub primary_changed: bool,
+    pub epoch: u64,
+    pub primary_epoch: u64,
+}
+
+enum WorkerMsg {
+    PreloadInitial,
+    Fallback(FallbackQuery),
+}
+
+struct SystemFontSource {
+    font_cx: Option<FontContext>,
+    layout_cx: LayoutContext<()>,
+    loaded_sources: HashMap<SourceId, Blob<u8>>,
+    loaded_blob_ids: HashMap<u64, Blob<u8>>,
+}
+
+impl SystemFontSource {
+    fn new() -> Self {
+        Self {
+            font_cx: None,
+            layout_cx: LayoutContext::new(),
+            loaded_sources: HashMap::new(),
+            loaded_blob_ids: HashMap::new(),
+        }
+    }
+
+    fn read_font_info(&mut self, font_info: &FontInfo) -> Option<Blob<u8>> {
+        let source = font_info.source();
+        if let Some(blob) = self.loaded_sources.get(&source.id()) {
+            return Some(blob.clone());
+        }
+        let blob = match source.kind() {
+            SourceKind::Memory(mem) => mem.clone(),
+            SourceKind::Path(path) => {
+                let bytes = std::fs::read(path).ok()?;
+                Blob::new(Arc::new(bytes))
+            }
+        };
+        self.loaded_sources.insert(source.id(), blob.clone());
+        self.loaded_blob_ids.insert(blob.id(), blob.clone());
+        Some(blob)
+    }
+
+    fn resident_copy(&mut self, blob: &Blob<u8>) -> Blob<u8> {
+        if let Some(existing) = self.loaded_blob_ids.get(&blob.id()) {
+            return existing.clone();
+        }
+        let owned = Blob::new(Arc::new(blob.as_ref().to_vec()));
+        self.loaded_blob_ids.insert(blob.id(), owned.clone());
+        owned
+    }
+
+    fn load_family_blobs(&mut self, family: &FamilyInfo) -> Vec<Blob<u8>> {
+        let mut blobs = Vec::new();
+        let mut seen = HashSet::new();
+        for font_info in family.fonts().iter().take(MAX_FACES_PER_FAMILY) {
+            if let Some(blob) = self.read_font_info(font_info) && seen.insert(blob.id()) {
+                blobs.push(blob);
+            }
+        }
+        blobs
+    }
+}
+
+impl FontSource for SystemFontSource {
+    fn load_initial(&mut self) -> Vec<FontPackage> {
+        let generics = [
+            GenericFamily::SansSerif,
+            GenericFamily::Monospace,
+            GenericFamily::Serif,
+            GenericFamily::Emoji,
+        ];
+        let family_ids: Vec<(GenericFamily, Vec<FamilyId>)> = {
+            let font_cx = self.font_cx.get_or_insert_with(FontContext::new);
+            generics
+                .into_iter()
+                .map(|g| (g, font_cx.collection.generic_families(g).take(4).collect()))
+                .collect()
+        };
+        let mut packages = Vec::new();
+        for (generic, ids) in family_ids {
+            for id in ids {
+                let Some(info) = self.font_cx.as_mut().and_then(|fcx| fcx.collection.family(id)) else {
+                    continue;
+                };
+                let blobs = self.load_family_blobs(&info);
+                if !blobs.is_empty() {
+                    packages.push(FontPackage::generic(generic, blobs));
+                    break;
+                }
+            }
+        }
+        packages
+    }
+
+    fn load_fallback(&mut self, query: FallbackQuery) -> Option<FontPackage> {
+        let mut buf = [0u8; 4];
+        let sample: &str = query.ch.encode_utf8(&mut buf);
+        let families = if query.is_emoji {
+            [FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::Generic(query.family)]
+        } else {
+            [FontFamilyName::Generic(query.family), FontFamilyName::Generic(GenericFamily::Emoji)]
+        };
+        let font_cx = self.font_cx.get_or_insert_with(FontContext::new);
+        let mut builder = self.layout_cx.ranged_builder(font_cx, sample, 1.0, true);
+        builder.push_default(StyleProperty::FontSize(16.0));
+        builder.push_default(StyleProperty::FontFamily(FontFamily::List(families[..].into())));
+        let mut layout: Layout<()> = builder.build(sample);
+        layout.break_all_lines(None);
+        let matched_blob = layout
+            .lines()
+            .flat_map(|line| line.runs())
+            .find(|run| run.clusters().flat_map(|c| c.glyphs()).any(|g| g.id != 0))
+            .map(|run| run.font().data.clone())?;
+        let family_info = {
+            let mut probe = empty_resident_collection();
+            let registered = probe.register_fonts(matched_blob.clone(), None);
+            let name = registered
+                .first()
+                .and_then(|(fid, _)| probe.family_name(*fid))
+                .map(str::to_owned);
+            name.and_then(|n| font_cx.collection.family_by_name(&n))
+        };
+        let blobs = if let Some(info) = family_info {
+            let mut loaded = self.load_family_blobs(&info);
+            if !blobs_cover_char(&loaded, query.ch) {
+                loaded.push(self.resident_copy(&matched_blob));
+            }
+            loaded
+        } else {
+            vec![self.resident_copy(&matched_blob)]
+        };
+        Some(FontPackage {
+            blobs,
+            generic: query.is_emoji.then_some(GenericFamily::Emoji),
+            script: None,
+        })
+    }
+}
+
+fn empty_resident_collection() -> Collection {
+    Collection::new(CollectionOptions { shared: false, system_fonts: false })
+}
+
+fn blobs_cover_char(blobs: &[Blob<u8>], ch: char) -> bool {
+    if blobs.is_empty() {
+        return false;
+    }
+    let mut probe = empty_resident_collection();
+    let mut fids = Vec::new();
+    for blob in blobs {
+        for (fid, _) in probe.register_fonts(blob.clone(), None) {
+            if !fids.contains(&fid) {
+                fids.push(fid);
+            }
+        }
+    }
+    let mut cache = SourceCache::default();
+    let mut query = probe.query(&mut cache);
+    query.set_families(fids);
+    let mut covered = false;
+    query.matches_with(|font| {
+        if font.charmap().and_then(|cm| cm.map(ch)).is_some_and(|g| g != 0) {
+            covered = true;
+            parley::fontique::QueryStatus::Stop
+        } else {
+            parley::fontique::QueryStatus::Continue
+        }
+    });
+    covered
+}
+
+fn generic_slot(family: GenericFamily) -> Option<usize> {
+    match family {
+        GenericFamily::SansSerif => Some(0),
+        GenericFamily::Monospace => Some(1),
+        GenericFamily::Serif => Some(2),
+        GenericFamily::Emoji => Some(3),
+        _ => None,
+    }
+}
+
+fn is_concrete_script(script: Script) -> bool {
+    !matches!(&script.to_bytes(), b"Zyyy" | b"Zinh" | b"Zzzz")
+}
+
+fn push_unique(target: &mut Vec<FamilyId>, ids: &[FamilyId]) -> bool {
+    let mut changed = false;
+    for &id in ids {
+        if !target.contains(&id) {
+            target.push(id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+struct StoreState {
+    collection: Collection,
+    blob_families: HashMap<u64, Vec<FamilyId>>,
+    primary_families: [Vec<FamilyId>; 4],
+    fallback_families: Vec<FamilyId>,
+    emoji_fallbacks: Vec<FamilyId>,
+    script_fallbacks: HashMap<Script, Vec<FamilyId>>,
+    requested_fallbacks: HashSet<FallbackQuery>,
+}
+
+impl StoreState {
+    fn new() -> Self {
+        Self {
+            collection: empty_resident_collection(),
+            blob_families: HashMap::new(),
+            primary_families: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            fallback_families: Vec::new(),
+            emoji_fallbacks: Vec::new(),
+            script_fallbacks: HashMap::new(),
+            requested_fallbacks: HashSet::new(),
+        }
+    }
+
+    fn has_fonts(&self) -> bool {
+        !self.blob_families.is_empty()
+    }
+
+    fn register_blobs(&mut self, blobs: Vec<Blob<u8>>) -> (Vec<FamilyId>, bool) {
+        let mut family_ids = Vec::new();
+        let mut registered_new = false;
+        for blob in blobs {
+            let blob_id = blob.id();
+            if let Some(existing) = self.blob_families.get(&blob_id) {
+                push_unique(&mut family_ids, existing);
+                continue;
+            }
+            let registered = self.collection.register_fonts(blob, None);
+            let mut ids = Vec::new();
+            for (fid, _) in registered {
+                if !ids.contains(&fid) {
+                    ids.push(fid);
+                }
+            }
+            if !ids.is_empty() {
+                registered_new = true;
+                push_unique(&mut family_ids, &ids);
+                self.blob_families.insert(blob_id, ids);
+            }
+        }
+        (family_ids, registered_new)
+    }
+
+    fn apply_package(&mut self, package: FontPackage, is_primary: bool) -> (bool, bool) {
+        let (family_ids, registered_new) = self.register_blobs(package.blobs);
+        if family_ids.is_empty() {
+            return (false, false);
+        }
+        let mut changed = registered_new;
+        let mut primary_changed = false;
+        if is_primary && let Some(generic) = package.generic && let Some(slot) = generic_slot(generic) {
+            if push_unique(&mut self.primary_families[slot], &family_ids) || registered_new {
+                changed = true;
+                primary_changed = true;
+            }
+        } else if package.generic == Some(GenericFamily::Emoji) {
+            if push_unique(&mut self.emoji_fallbacks, &family_ids) {
+                changed = true;
+            }
+        } else if let Some(script) = package.script && is_concrete_script(script) {
+            let entry = self.script_fallbacks.entry(script).or_default();
+            if push_unique(entry, &family_ids) {
+                changed = true;
+            }
+        } else if push_unique(&mut self.fallback_families, &family_ids) {
+            changed = true;
+        }
+        if changed {
+            self.rebuild_family_maps();
+        }
+        (changed, primary_changed)
+    }
+
+    fn rebuild_family_maps(&mut self) {
+        for (slot, generic) in [
+            (0, GenericFamily::SansSerif),
+            (1, GenericFamily::Monospace),
+            (2, GenericFamily::Serif),
+        ] {
+            let primary = &self.primary_families[slot];
+            self.collection.set_generic_families(
+                generic,
+                primary.iter().chain(self.fallback_families.iter()).copied(),
+            );
+        }
+        self.collection.set_generic_families(
+            GenericFamily::Emoji,
+            self.primary_families[3].iter().chain(self.emoji_fallbacks.iter()).copied(),
+        );
+        for (&script, families) in &self.script_fallbacks {
+            self.collection.set_fallbacks(FallbackKey::from(script), families.iter().copied());
+        }
+    }
+}
+
+struct StoreShared {
+    epoch: AtomicU64,
+    primary_epoch: AtomicU64,
+    ready: AtomicBool,
+    has_fonts: AtomicBool,
+    pending_jobs: AtomicUsize,
+    state: Mutex<StoreState>,
+    idle_cv: Condvar,
+    on_change: Mutex<Option<FontChangeCallback>>,
+}
+
+impl StoreShared {
+    fn new(ready: bool, pending_jobs: usize) -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            primary_epoch: AtomicU64::new(0),
+            ready: AtomicBool::new(ready),
+            has_fonts: AtomicBool::new(false),
+            pending_jobs: AtomicUsize::new(pending_jobs),
+            state: Mutex::new(StoreState::new()),
+            idle_cv: Condvar::new(),
+            on_change: Mutex::new(None),
+        }
+    }
+
+    fn publish_packages(
+        &self,
+        packages: Vec<FontPackage>,
+        treat_generic_as_primary: bool,
+        mark_ready: bool,
+    ) -> (bool, u64) {
+        let mut changed = false;
+        let mut primary_changed = false;
+        let new_epoch = {
+            let mut state = self.state.lock().unwrap();
+            for package in packages {
+                let is_primary = treat_generic_as_primary && package.generic.is_some();
+                let (pkg_changed, pkg_primary) = state.apply_package(package, is_primary);
+                changed |= pkg_changed;
+                primary_changed |= pkg_primary;
+            }
+            if state.has_fonts() {
+                self.has_fonts.store(true, Ordering::Release);
+            }
+            if primary_changed {
+                self.primary_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            let epoch = if changed {
+                self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                self.epoch.load(Ordering::Acquire)
+            };
+            if mark_ready {
+                self.ready.store(true, Ordering::Release);
+            }
+            epoch
+        };
+        if changed {
+            self.notify_change(new_epoch);
+        }
+        (changed, new_epoch)
+    }
+
+    fn notify_change(&self, epoch: u64) {
+        let cb = self.on_change.lock().unwrap().clone();
+        if let Some(callback) = cb {
+            callback(epoch);
+        }
+    }
+
+    fn finish_job(&self) {
+        let _guard = self.state.lock().unwrap();
+        self.pending_jobs.fetch_sub(1, Ordering::AcqRel);
+        self.idle_cv.notify_all();
+    }
+}
+
+fn resident_covers_query(
+    shared: &StoreShared,
+    layout_cx: &mut LayoutContext<()>,
+    query: FallbackQuery,
+) -> bool {
+    if !shared.has_fonts.load(Ordering::Acquire) {
+        return false;
+    }
+    let collection = shared.state.lock().unwrap().collection.clone();
+    let mut font_cx = FontContext { collection, source_cache: SourceCache::default() };
+    let mut buf = [0u8; 4];
+    let sample: &str = query.ch.encode_utf8(&mut buf);
+    let families = if query.is_emoji {
+        [FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::Generic(query.family)]
+    } else {
+        [FontFamilyName::Generic(query.family), FontFamilyName::Generic(GenericFamily::Emoji)]
+    };
+    let mut builder = layout_cx.ranged_builder(&mut font_cx, sample, 1.0, true);
+    builder.push_default(StyleProperty::FontSize(16.0));
+    builder.push_default(StyleProperty::FontFamily(FontFamily::List(families[..].into())));
+    let mut layout: Layout<()> = builder.build(sample);
+    layout.break_all_lines(None);
+    layout
+        .lines()
+        .flat_map(|line| line.runs())
+        .flat_map(|run| run.clusters())
+        .flat_map(|cluster| cluster.glyphs())
+        .any(|g| g.id != 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_worker_loop<S: FontSource>(
+    mut source: S,
+    shared: Arc<StoreShared>,
+    rx: mpsc::Receiver<WorkerMsg>,
+) {
+    let mut probe_layout_cx = LayoutContext::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WorkerMsg::PreloadInitial => {
+                let packages = source.load_initial();
+                shared.publish_packages(packages, true, true);
+                shared.finish_job();
+            }
+            WorkerMsg::Fallback(query) => {
+                if !resident_covers_query(&shared, &mut probe_layout_cx, query)
+                    && let Some(package) = source.load_fallback(query)
+                {
+                    shared.publish_packages(vec![package], false, false);
+                }
+                shared.finish_job();
+            }
+        }
+    }
+}
+
+pub struct ResidentFontStore {
+    shared: Arc<StoreShared>,
+    tx: Option<mpsc::Sender<WorkerMsg>>,
+}
+
+impl ResidentFontStore {
+    pub fn new_system() -> Arc<Self> {
+        Self::with_source(SystemFontSource::new())
+    }
+
+    pub fn with_source<S: FontSource>(source: S) -> Arc<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let shared = Arc::new(StoreShared::new(false, 1));
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(WorkerMsg::PreloadInitial);
+            let worker_shared = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name("ctk-font-loader".into())
+                .spawn(move || run_worker_loop(source, worker_shared, rx));
+            if spawned.is_err() {
+                shared.ready.store(true, Ordering::Release);
+                shared.finish_job();
+                return Arc::new(Self { shared, tx: None });
+            }
+            Arc::new(Self { shared, tx: Some(tx) })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = source;
+            Arc::new(Self { shared: Arc::new(StoreShared::new(true, 0)), tx: None })
+        }
+    }
+
+    pub fn from_packages(packages: Vec<FontPackage>) -> Arc<Self> {
+        let shared = Arc::new(StoreShared::new(true, 0));
+        shared.publish_packages(packages, true, true);
+        Arc::new(Self { shared, tx: None })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn primary_epoch(&self) -> u64 {
+        self.shared.primary_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn has_fonts(&self) -> bool {
+        self.shared.has_fonts.load(Ordering::Acquire)
+    }
+
+    pub fn set_on_change(&self, callback: Option<FontChangeCallback>) {
+        *self.shared.on_change.lock().unwrap() = callback;
+    }
+
+    pub fn register_resident_fonts(&self, packages: Vec<FontPackage>) -> u64 {
+        self.shared.publish_packages(packages, true, false).1
+    }
+
+    pub fn request_fallback(&self, query: FallbackQuery) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            if !state.requested_fallbacks.insert(query) {
+                return false;
+            }
+            self.shared.pending_jobs.fetch_add(1, Ordering::AcqRel);
+        }
+        if tx.send(WorkerMsg::Fallback(query)).is_err() {
+            self.shared.finish_job();
+            return false;
+        }
+        true
+    }
+
+    pub fn snapshot_font_context(&self) -> (FontContext, u64, u64) {
+        let state = self.shared.state.lock().unwrap();
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let primary_epoch = self.shared.primary_epoch.load(Ordering::Acquire);
+        let font_cx = FontContext {
+            collection: state.collection.clone(),
+            source_cache: SourceCache::default(),
+        };
+        (font_cx, epoch, primary_epoch)
+    }
+
+    pub fn sync_font_context(
+        &self,
+        font_cx: &mut FontContext,
+        synced_epoch: &mut u64,
+        synced_primary_epoch: &mut u64,
+    ) -> FontSyncOutcome {
+        let current_epoch = self.shared.epoch.load(Ordering::Acquire);
+        let current_primary = self.shared.primary_epoch.load(Ordering::Acquire);
+        if current_epoch == *synced_epoch && current_primary == *synced_primary_epoch {
+            return FontSyncOutcome {
+                changed: false,
+                primary_changed: false,
+                epoch: current_epoch,
+                primary_epoch: current_primary,
+            };
+        }
+        let state = self.shared.state.lock().unwrap();
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let primary_epoch = self.shared.primary_epoch.load(Ordering::Acquire);
+        font_cx.collection = state.collection.clone();
+        let changed = epoch != *synced_epoch;
+        let primary_changed = primary_epoch != *synced_primary_epoch;
+        *synced_epoch = epoch;
+        *synced_primary_epoch = primary_epoch;
+        FontSyncOutcome { changed, primary_changed, epoch, primary_epoch }
+    }
+
+    pub fn wait_until_ready(&self) {
+        let mut guard = self.shared.state.lock().unwrap();
+        while !self.shared.ready.load(Ordering::Acquire) {
+            guard = self.shared.idle_cv.wait(guard).unwrap();
+        }
+    }
+
+    pub fn wait_idle(&self) {
+        let mut guard = self.shared.state.lock().unwrap();
+        while !self.shared.ready.load(Ordering::Acquire)
+            || self.shared.pending_jobs.load(Ordering::Acquire) > 0
+        {
+            guard = self.shared.idle_cv.wait(guard).unwrap();
+        }
+    }
+}
+
+pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
+    &SHARED_RESIDENT_FONTS
+}
+
+pub fn preload_resident_fonts() {
+    let _ = shared_resident_fonts();
+}
+
+pub fn font_epoch() -> u64 {
+    shared_resident_fonts().epoch()
+}
+
+pub fn set_font_change_callback(callback: Option<FontChangeCallback>) {
+    shared_resident_fonts().set_on_change(callback);
+}
+
+fn generic_family(kind: FontFamilyKind) -> GenericFamily {
+    match kind {
+        FontFamilyKind::SansSerif => GenericFamily::SansSerif,
+        FontFamilyKind::Monospace => GenericFamily::Monospace,
+        FontFamilyKind::Serif => GenericFamily::Serif,
+    }
+}
+
+fn needs_glyph_fallback(ch: char) -> bool {
+    !ch.is_control()
+        && !ch.is_whitespace()
+        && !matches!(ch, '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+}
+
+fn provisional_size(req: TextMeasureRequest<'_>, size: f32, fallback_h: f32) -> Size {
+    let char_w = (size * 0.6).max(1.0);
+    let max_lines = req.max_lines.map(|n| n as usize);
+    let mut width = 0.0_f32;
+    let mut lines = 0usize;
+    for raw_line in req.text.split('\n') {
+        let count = raw_line.chars().count();
+        let line_w = count as f32 * char_w;
+        if let Some(limit) = req.max_width && limit > 0.0 && line_w > limit {
+            let chars_per_line = (limit / char_w).floor().max(1.0) as usize;
+            let wrapped = count.div_ceil(chars_per_line).max(1);
+            lines += wrapped;
+            width = width.max(limit);
+        } else {
+            lines += 1;
+            width = width.max(line_w);
+        }
+        if let Some(max_l) = max_lines && lines >= max_l {
+            lines = max_l;
+            break;
+        }
+    }
+    Size::new(width.max(0.0), (lines.max(1) as f32 * fallback_h).max(fallback_h))
+}
+
+fn layout_size(layout: &Layout<()>, fallback_h: f32, max_lines: Option<u32>) -> Size {
+    let Some(max_lines) = max_lines else {
+        return Size::new(layout.width().max(0.0), layout.height().max(fallback_h));
+    };
+    if max_lines == 0 {
+        return Size::new(0.0, 0.0);
+    }
+    let limit = max_lines as usize;
+    if layout.len() <= limit {
+        return Size::new(layout.width().max(0.0), layout.height().max(fallback_h));
+    }
+    let (w, h) = layout.lines().take(limit).fold((0.0_f32, 0.0_f32), |(w, h), line| {
+        let m = line.metrics();
+        (w.max(m.advance), h.max(m.block_max_coord))
+    });
+    Size::new(w.max(0.0), h.max(fallback_h))
+}
+
 pub struct ParleyTextMeasurer {
+    fonts: Arc<ResidentFontStore>,
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
+    synced_epoch: u64,
+    synced_primary_epoch: u64,
+    has_fonts: bool,
+    saw_unresolved: bool,
+    local_requested: HashSet<FallbackQuery>,
 }
 
 impl Default for ParleyTextMeasurer {
@@ -25,7 +728,86 @@ impl Default for ParleyTextMeasurer {
 
 impl ParleyTextMeasurer {
     pub fn new() -> Self {
-        Self { font_cx: FontContext::new(), layout_cx: LayoutContext::new() }
+        Self::with_fonts(Arc::clone(shared_resident_fonts()))
+    }
+
+    pub fn with_fonts(fonts: Arc<ResidentFontStore>) -> Self {
+        let (font_cx, synced_epoch, synced_primary_epoch) = fonts.snapshot_font_context();
+        Self {
+            fonts,
+            font_cx,
+            layout_cx: LayoutContext::new(),
+            synced_epoch,
+            synced_primary_epoch,
+            has_fonts: synced_epoch > 0,
+            saw_unresolved: false,
+            local_requested: HashSet::new(),
+        }
+    }
+
+    pub fn fonts(&self) -> &Arc<ResidentFontStore> {
+        &self.fonts
+    }
+
+    pub fn font_epoch(&self) -> u64 {
+        self.synced_epoch
+    }
+
+    pub fn sync_fonts(&mut self) -> FontSyncOutcome {
+        let outcome = self.fonts.sync_font_context(
+            &mut self.font_cx,
+            &mut self.synced_epoch,
+            &mut self.synced_primary_epoch,
+        );
+        if outcome.changed {
+            self.has_fonts = outcome.epoch > 0;
+        }
+        outcome
+    }
+
+    pub fn has_unresolved(&self) -> bool {
+        self.saw_unresolved
+    }
+
+    pub fn clear_unresolved(&mut self) {
+        self.saw_unresolved = false;
+    }
+
+    fn request_missing_fallbacks(&mut self, layout: &Layout<()>, text: &str, family: GenericFamily) {
+        let mut requested = 0usize;
+        for line in layout.lines() {
+            for run in line.runs() {
+                for cluster in run.clusters() {
+                    if cluster.is_space_or_nbsp() || cluster.is_hard_line_break() {
+                        continue;
+                    }
+                    if !cluster.glyphs().any(|g| g.id == 0) {
+                        continue;
+                    }
+                    self.saw_unresolved = true;
+                    let is_emoji = cluster.is_emoji();
+                    let Some(slice) = text.get(cluster.text_range()) else {
+                        continue;
+                    };
+                    for ch in slice.chars() {
+                        if !needs_glyph_fallback(ch) {
+                            continue;
+                        }
+                        let query = FallbackQuery { ch, family, is_emoji };
+                        if self.local_requested.len() >= MAX_LOCAL_REQUESTED_CAP {
+                            self.local_requested.clear();
+                        }
+                        if self.local_requested.insert(query) {
+                            self.fonts.request_fallback(query);
+                            requested += 1;
+                            if requested >= MAX_MISSING_PER_MEASURE {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -47,12 +829,19 @@ impl TextMeasurer for ParleyTextMeasurer {
         if req.text.is_empty() {
             return Size::new(0.0, fallback_h);
         }
-        let generic = match req.style.family {
-            FontFamilyKind::SansSerif => GenericFamily::SansSerif,
-            FontFamilyKind::Monospace => GenericFamily::Monospace,
-            FontFamilyKind::Serif => GenericFamily::Serif,
-        };
-        let families = [FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji)];
+        if req.max_lines == Some(0) {
+            return Size::new(0.0, 0.0);
+        }
+        self.sync_fonts();
+        if !self.has_fonts {
+            self.saw_unresolved = true;
+            return provisional_size(req, size, fallback_h);
+        }
+        let generic = generic_family(req.style.family);
+        let families = [
+            FontFamilyName::Generic(generic),
+            FontFamilyName::Generic(GenericFamily::Emoji),
+        ];
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, req.text, 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(req.style.font_weight)));
@@ -68,27 +857,16 @@ impl TextMeasurer for ParleyTextMeasurer {
         let mut layout: Layout<()> = builder.build(req.text);
         layout.set_alignment(Alignment::Start, AlignmentOptions::default());
         layout.break_all_lines(req.max_width);
-        let Some(max_lines) = req.max_lines else {
-            return Size::new(layout.width().max(0.0), layout.height().max(fallback_h));
-        };
-        if max_lines == 0 {
-            return Size::new(0.0, 0.0);
-        }
-        let limit = max_lines as usize;
-        if layout.len() <= limit {
-            return Size::new(layout.width().max(0.0), layout.height().max(fallback_h));
-        }
-        let (w, h) = layout.lines().take(limit).fold((0.0_f32, 0.0_f32), |(w, h), line| {
-            let m = line.metrics();
-            (w.max(m.advance), h.max(m.block_max_coord))
-        });
-        Size::new(w.max(0.0), h.max(fallback_h))
+        self.request_missing_fallbacks(&layout, req.text, generic);
+        layout_size(&layout, fallback_h, req.max_lines)
     }
 }
 
 pub struct CachedTextMeasurer {
     measurer: ParleyTextMeasurer,
     cache: TextMeasureCache,
+    cache_epoch: u64,
+    cache_primary_epoch: u64,
 }
 
 impl Default for CachedTextMeasurer {
@@ -99,10 +877,40 @@ impl Default for CachedTextMeasurer {
 
 impl CachedTextMeasurer {
     pub fn new() -> Self {
-        Self { measurer: ParleyTextMeasurer::new(), cache: TextMeasureCache::new() }
+        Self::with_fonts(Arc::clone(shared_resident_fonts()))
+    }
+
+    pub fn with_fonts(fonts: Arc<ResidentFontStore>) -> Self {
+        let measurer = ParleyTextMeasurer::with_fonts(fonts);
+        let cache_epoch = measurer.synced_epoch;
+        let cache_primary_epoch = measurer.synced_primary_epoch;
+        Self { measurer, cache: TextMeasureCache::new(), cache_epoch, cache_primary_epoch }
+    }
+
+    pub fn fonts(&self) -> &Arc<ResidentFontStore> {
+        self.measurer.fonts()
+    }
+
+    pub fn font_epoch(&self) -> u64 {
+        self.cache_epoch
+    }
+
+    pub fn sync_fonts(&mut self) -> bool {
+        let outcome = self.measurer.sync_fonts();
+        let primary_changed = outcome.primary_epoch != self.cache_primary_epoch;
+        let epoch_changed = outcome.epoch != self.cache_epoch;
+        let invalidated = primary_changed || (epoch_changed && self.measurer.has_unresolved());
+        if invalidated {
+            self.cache.clear();
+            self.measurer.clear_unresolved();
+        }
+        self.cache_epoch = outcome.epoch;
+        self.cache_primary_epoch = outcome.primary_epoch;
+        invalidated
     }
 
     pub fn measure(&mut self, req: TextMeasureRequest<'_>) -> Size {
+        self.sync_fonts();
         self.cache.measure(&mut self.measurer, req)
     }
 
@@ -118,6 +926,7 @@ impl CachedTextMeasurer {
     }
 
     pub fn as_ctx(&mut self) -> BuildMeasureCtx<'_> {
+        self.sync_fonts();
         BuildMeasureCtx::new(&mut self.measurer, &mut self.cache)
     }
 
@@ -171,8 +980,16 @@ pub fn estimate_text_width(text: &str, char_width: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interaction::Interaction;
+    use crate::overlay::{PopupItemSpec, PopupModel};
+    use crate::style::{DefaultClass, DefaultTheme, MenuCatalog, SurfaceTone};
+    use ctk_scene::Rect;
+    use std::thread::ThreadId;
 
-    struct CountingMeasurer { calls: usize, advance_px: f32 }
+    struct CountingMeasurer {
+        calls: usize,
+        advance_px: f32,
+    }
 
     impl TextMeasurer for CountingMeasurer {
         fn measure(
@@ -185,6 +1002,407 @@ mod tests {
             self.calls += 1;
             let raw = text.chars().count() as f32 * self.advance_px;
             Size::new(max_width.map_or(raw, |m| raw.min(m)), font_size * 1.25)
+        }
+    }
+
+    fn push_u16(out: &mut Vec<u8>, v: u16) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn push_i16(out: &mut Vec<u8>, v: i16) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn push_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(word));
+        }
+        sum
+    }
+
+    fn build_name_table(family: &str, subfamily: &str) -> Vec<u8> {
+        let mut fam_utf16 = Vec::new();
+        for u in family.encode_utf16() {
+            push_u16(&mut fam_utf16, u);
+        }
+        let mut sub_utf16 = Vec::new();
+        for u in subfamily.encode_utf16() {
+            push_u16(&mut sub_utf16, u);
+        }
+        let mut out = Vec::new();
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 2);
+        push_u16(&mut out, 30);
+        for (name_id, len, off) in [
+            (1u16, fam_utf16.len() as u16, 0u16),
+            (2u16, sub_utf16.len() as u16, fam_utf16.len() as u16),
+        ] {
+            push_u16(&mut out, 3);
+            push_u16(&mut out, 1);
+            push_u16(&mut out, 0x0409);
+            push_u16(&mut out, name_id);
+            push_u16(&mut out, len);
+            push_u16(&mut out, off);
+        }
+        out.extend_from_slice(&fam_utf16);
+        out.extend_from_slice(&sub_utf16);
+        out
+    }
+
+    fn build_cmap_format4(entries: &[(char, u16)]) -> Vec<u8> {
+        let mut sorted: Vec<(u16, u16)> = entries.iter().map(|&(c, g)| (c as u16, g)).collect();
+        sorted.sort_by_key(|&(cp, _)| cp);
+        let seg_count = sorted.len() + 1;
+        let seg_count_x2 = (seg_count * 2) as u16;
+        let mut search_range = 2u16;
+        let mut entry_selector = 0u16;
+        while search_range * 2 <= seg_count_x2 {
+            search_range *= 2;
+            entry_selector += 1;
+        }
+        let range_shift = seg_count_x2 - search_range;
+        let sub_len = (16 + seg_count * 8) as u16;
+        let mut out = Vec::new();
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 3);
+        push_u16(&mut out, 1);
+        push_u32(&mut out, 12);
+        push_u16(&mut out, 4);
+        push_u16(&mut out, sub_len);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, seg_count_x2);
+        push_u16(&mut out, search_range);
+        push_u16(&mut out, entry_selector);
+        push_u16(&mut out, range_shift);
+        for &(cp, _) in &sorted {
+            push_u16(&mut out, cp);
+        }
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, 0);
+        for &(cp, _) in &sorted {
+            push_u16(&mut out, cp);
+        }
+        push_u16(&mut out, 0xFFFF);
+        for &(cp, gid) in &sorted {
+            push_i16(&mut out, (i32::from(gid) - i32::from(cp)) as i16);
+        }
+        push_i16(&mut out, 1);
+        for _ in 0..seg_count {
+            push_u16(&mut out, 0);
+        }
+        out
+    }
+
+    fn build_gsub_tnum(subs: &[(u16, u16)]) -> Vec<u8> {
+        let mut sorted = subs.to_vec();
+        sorted.sort_by_key(|&(src, _)| src);
+        let n = sorted.len() as u16;
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 10);
+        push_u16(&mut out, 30);
+        push_u16(&mut out, 44);
+        push_u16(&mut out, 1);
+        out.extend_from_slice(b"DFLT");
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 4);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        out.extend_from_slice(b"tnum");
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 4);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 2);
+        push_u16(&mut out, 6 + 2 * n);
+        push_u16(&mut out, n);
+        for &(_, dst) in &sorted {
+            push_u16(&mut out, dst);
+        }
+        push_u16(&mut out, 1);
+        push_u16(&mut out, n);
+        for &(src, _) in &sorted {
+            push_u16(&mut out, src);
+        }
+        out
+    }
+
+    fn build_synthetic_ttf(
+        family: &str,
+        subfamily: &str,
+        weight: u16,
+        notdef_advance: u16,
+        glyphs: &[(char, u16)],
+        tnum_extra: &[(char, u16)],
+    ) -> Blob<u8> {
+        let mut advances = vec![notdef_advance];
+        let mut cmap_entries = Vec::new();
+        let mut char_to_gid = HashMap::new();
+        for &(ch, adv) in glyphs {
+            let gid = advances.len() as u16;
+            advances.push(adv);
+            cmap_entries.push((ch, gid));
+            char_to_gid.insert(ch, gid);
+        }
+        let mut gsub_subs = Vec::new();
+        for &(ch, tnum_adv) in tnum_extra {
+            if let Some(&src_gid) = char_to_gid.get(&ch) {
+                let dst_gid = advances.len() as u16;
+                advances.push(tnum_adv);
+                gsub_subs.push((src_gid, dst_gid));
+            }
+        }
+        let num_glyphs = advances.len() as u16;
+        let max_adv = advances.iter().copied().max().unwrap_or(500);
+
+        let mut head = Vec::with_capacity(54);
+        push_u16(&mut head, 1);
+        push_u16(&mut head, 0);
+        push_u32(&mut head, 0x0001_0000);
+        push_u32(&mut head, 0);
+        push_u32(&mut head, 0x5F0F_3CF5);
+        push_u16(&mut head, 0x000B);
+        push_u16(&mut head, 1000);
+        head.extend_from_slice(&[0u8; 16]);
+        push_i16(&mut head, 0);
+        push_i16(&mut head, -200);
+        push_i16(&mut head, max_adv as i16);
+        push_i16(&mut head, 800);
+        push_u16(&mut head, if weight >= 700 { 1 } else { 0 });
+        push_u16(&mut head, 8);
+        push_i16(&mut head, 2);
+        push_i16(&mut head, 0);
+        push_i16(&mut head, 0);
+
+        let mut hhea = Vec::with_capacity(36);
+        push_u16(&mut hhea, 1);
+        push_u16(&mut hhea, 0);
+        push_i16(&mut hhea, 800);
+        push_i16(&mut hhea, -200);
+        push_i16(&mut hhea, 0);
+        push_u16(&mut hhea, max_adv);
+        push_i16(&mut hhea, 0);
+        push_i16(&mut hhea, 0);
+        push_i16(&mut hhea, max_adv as i16);
+        push_i16(&mut hhea, 1);
+        push_i16(&mut hhea, 0);
+        push_i16(&mut hhea, 0);
+        hhea.extend_from_slice(&[0u8; 8]);
+        push_i16(&mut hhea, 0);
+        push_u16(&mut hhea, num_glyphs);
+
+        let mut maxp = Vec::with_capacity(32);
+        push_u32(&mut maxp, 0x0001_0000);
+        push_u16(&mut maxp, num_glyphs);
+        maxp.extend_from_slice(&[0u8; 26]);
+
+        let mut os2 = vec![0u8; 78];
+        os2[2..4].copy_from_slice(&500i16.to_be_bytes());
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        let fs_sel: u16 = if weight >= 700 { 0x0020 } else { 0x0040 };
+        os2[62..64].copy_from_slice(&fs_sel.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        let mut hmtx = Vec::with_capacity(advances.len() * 4);
+        for adv in advances {
+            push_u16(&mut hmtx, adv);
+            push_i16(&mut hmtx, 0);
+        }
+
+        let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+        let glyf = vec![0u8; 4];
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", build_cmap_format4(&cmap_entries)),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", build_name_table(family, subfamily)),
+            (*b"post", post),
+        ];
+        if !gsub_subs.is_empty() {
+            tables.push((*b"GSUB", build_gsub_tnum(&gsub_subs)));
+        }
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let num_tables = tables.len() as u16;
+        let mut search_range = 16u16;
+        let mut entry_selector = 0u16;
+        while search_range * 2 <= num_tables * 16 {
+            search_range *= 2;
+            entry_selector += 1;
+        }
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut sfnt = Vec::new();
+        push_u32(&mut sfnt, 0x0001_0000);
+        push_u16(&mut sfnt, num_tables);
+        push_u16(&mut sfnt, search_range);
+        push_u16(&mut sfnt, entry_selector);
+        push_u16(&mut sfnt, range_shift);
+
+        let mut offset = 12u32 + u32::from(num_tables) * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            push_u32(&mut sfnt, sfnt_checksum(data));
+            push_u32(&mut sfnt, offset);
+            push_u32(&mut sfnt, data.len() as u32);
+            offset += ((data.len() as u32) + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            while !sfnt.len().is_multiple_of(4) {
+                sfnt.push(0);
+            }
+        }
+        Blob::new(Arc::new(sfnt))
+    }
+
+    fn latin_test_fonts() -> (Blob<u8>, Blob<u8>) {
+        let mut regular_glyphs = Vec::new();
+        let mut bold_glyphs = Vec::new();
+        for ch in ' '..='~' {
+            let reg_adv = match ch {
+                'i' | 'l' | '!' | '.' | ',' => 260,
+                '1' => 420,
+                '8' => 700,
+                'M' | 'W' => 920,
+                ' ' => 300,
+                _ => 560,
+            };
+            let bold_adv = match ch {
+                'i' | 'l' | '!' | '.' | ',' => 320,
+                '1' => 480,
+                '8' => 760,
+                'M' | 'W' => 1140,
+                ' ' => 320,
+                _ => 660,
+            };
+            regular_glyphs.push((ch, reg_adv));
+            bold_glyphs.push((ch, bold_adv));
+        }
+        let regular = build_synthetic_ttf(
+            "TestSans",
+            "Regular",
+            400,
+            500,
+            &regular_glyphs,
+            &[('1', 700)],
+        );
+        let bold = build_synthetic_ttf("TestSans", "Bold", 700, 500, &bold_glyphs, &[('1', 760)]);
+        (regular, bold)
+    }
+
+    fn cjk_fallback_test_font() -> Blob<u8> {
+        let glyphs = [('日', 1200), ('本', 1200), ('語', 1200), ('メ', 1100), ('ニ', 1100)];
+        build_synthetic_ttf("TestCJK", "Regular", 400, 500, &glyphs, &[])
+    }
+
+    struct FallbackGate {
+        entered: Mutex<bool>,
+        released: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl FallbackGate {
+        fn new(released: bool) -> Arc<Self> {
+            Arc::new(Self {
+                entered: Mutex::new(false),
+                released: Mutex::new(released),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn arrive_and_wait(&self) {
+            {
+                let mut e = self.entered.lock().unwrap();
+                *e = true;
+                self.cv.notify_all();
+            }
+            let mut r = self.released.lock().unwrap();
+            while !*r {
+                r = self.cv.wait(r).unwrap();
+            }
+        }
+
+        fn wait_until_entered(&self) {
+            let mut e = self.entered.lock().unwrap();
+            while !*e {
+                e = self.cv.wait(e).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let mut r = self.released.lock().unwrap();
+            *r = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct GuardedFontSource {
+        ui_thread: ThreadId,
+        ui_opens: Arc<AtomicUsize>,
+        bg_initial_opens: Arc<AtomicUsize>,
+        bg_fallback_opens: Arc<AtomicUsize>,
+        initial: Vec<FontPackage>,
+        fallback_glyphs: HashMap<char, FontPackage>,
+        fallback_gate: Option<Arc<FallbackGate>>,
+    }
+
+    impl GuardedFontSource {
+        fn assert_off_ui_thread(&self) {
+            if std::thread::current().id() == self.ui_thread {
+                self.ui_opens.fetch_add(1, Ordering::AcqRel);
+                panic!("filesystem font access on UI thread");
+            }
+        }
+    }
+
+    impl FontSource for GuardedFontSource {
+        fn load_initial(&mut self) -> Vec<FontPackage> {
+            self.assert_off_ui_thread();
+            self.bg_initial_opens.fetch_add(1, Ordering::AcqRel);
+            self.initial.clone()
+        }
+
+        fn load_fallback(&mut self, query: FallbackQuery) -> Option<FontPackage> {
+            self.assert_off_ui_thread();
+            if let Some(gate) = &self.fallback_gate {
+                gate.arrive_and_wait();
+            }
+            self.bg_fallback_opens.fetch_add(1, Ordering::AcqRel);
+            self.fallback_glyphs.get(&query.ch).cloned()
         }
     }
 
@@ -205,6 +1423,7 @@ mod tests {
 
     #[test]
     fn parley_measurer_shapes_and_caches_real_text() {
+        shared_resident_fonts().wait_until_ready();
         let mut cached = CachedTextMeasurer::new();
         let narrow = cached.measure_simple("i", 14.67, 400.0, None);
         let wide = cached.measure_simple("MMMMMMMM", 14.67, 400.0, None);
@@ -214,5 +1433,249 @@ mod tests {
         let wide_again = cached.measure_simple("MMMMMMMM", 14.67, 400.0, None);
         assert_eq!(wide, wide_again);
         assert_eq!(cached.cache_len(), 2);
+    }
+
+    #[test]
+    fn first_menu_open_has_zero_ui_opens_and_keeps_parley_weights_and_features() {
+        let (regular, bold) = latin_test_fonts();
+        let ui_opens = Arc::new(AtomicUsize::new(0));
+        let bg_initial = Arc::new(AtomicUsize::new(0));
+        let bg_fallback = Arc::new(AtomicUsize::new(0));
+        let source = GuardedFontSource {
+            ui_thread: std::thread::current().id(),
+            ui_opens: Arc::clone(&ui_opens),
+            bg_initial_opens: Arc::clone(&bg_initial),
+            bg_fallback_opens: Arc::clone(&bg_fallback),
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![regular, bold])],
+            fallback_glyphs: HashMap::new(),
+            fallback_gate: None,
+        };
+        let store = ResidentFontStore::with_source(source);
+        store.wait_until_ready();
+        assert_eq!(bg_initial.load(Ordering::Acquire), 1);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+
+        let mut cached = CachedTextMeasurer::with_fonts(Arc::clone(&store));
+        let theme = DefaultTheme::dark();
+        let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut save = PopupItemSpec::command("Save", Some(1u32));
+        save.shortcut = Some("Ctrl+S".into());
+        let menu = {
+            let mut bctx = cached.as_ctx();
+            PopupModel::from_sections_measured(
+                1,
+                "file",
+                "File".into(),
+                vec![vec![save, PopupItemSpec::command("MMMMMMMM", Some(2u32))]],
+                Rect::new(0.0, 0.0, 48.0, 24.0),
+                &menu_style,
+                &mut bctx,
+            )
+        };
+        assert!(menu.logical_size[0] as f32 >= menu_style.min_width);
+
+        let narrow_same_len = cached.measure_simple("iiii", 16.0, 400.0, None);
+        let wide_same_len = cached.measure_simple("MMMM", 16.0, 400.0, None);
+        assert!(wide_same_len.width > narrow_same_len.width * 2.5);
+
+        let regular_w = cached.measure_simple("MMMM", 16.0, 400.0, None).width;
+        let bold_w = cached.measure_simple("MMMM", 16.0, 700.0, None).width;
+        assert!(bold_w > regular_w * 1.15);
+
+        let prop_ones = cached
+            .measure(TextMeasureRequest::new("1111", TextStyle::new(16.0).with_tabular_nums(false)))
+            .width;
+        let tnum_ones = cached
+            .measure(TextMeasureRequest::new("1111", TextStyle::new(16.0).with_tabular_nums(true)))
+            .width;
+        let eights = cached
+            .measure(TextMeasureRequest::new("8888", TextStyle::new(16.0).with_tabular_nums(true)))
+            .width;
+        assert!(tnum_ones > prop_ones * 1.4);
+        assert!((tnum_ones - eights).abs() < 0.5);
+
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+        assert_eq!(bg_fallback.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn unseen_fallback_loads_async_and_invalidates_cached_measurement() {
+        let (regular, bold) = latin_test_fonts();
+        let cjk = cjk_fallback_test_font();
+        let ui_opens = Arc::new(AtomicUsize::new(0));
+        let bg_initial = Arc::new(AtomicUsize::new(0));
+        let bg_fallback = Arc::new(AtomicUsize::new(0));
+        let gate = FallbackGate::new(false);
+        let mut fallback_glyphs = HashMap::new();
+        let cjk_pkg = FontPackage::script_fallback(Script::from_bytes(*b"Hani"), vec![cjk.clone()]);
+        fallback_glyphs.insert('日', cjk_pkg.clone());
+        fallback_glyphs.insert('本', cjk_pkg.clone());
+        fallback_glyphs.insert('語', cjk_pkg);
+
+        let source = GuardedFontSource {
+            ui_thread: std::thread::current().id(),
+            ui_opens: Arc::clone(&ui_opens),
+            bg_initial_opens: Arc::clone(&bg_initial),
+            bg_fallback_opens: Arc::clone(&bg_fallback),
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![regular, bold])],
+            fallback_glyphs,
+            fallback_gate: Some(Arc::clone(&gate)),
+        };
+        let store = ResidentFontStore::with_source(source);
+        store.wait_until_ready();
+        let initial_epoch = store.epoch();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let last_wake_epoch = Arc::new(AtomicU64::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let wake_epoch_cb = Arc::clone(&last_wake_epoch);
+        store.set_on_change(Some(Arc::new(move |epoch| {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+            wake_epoch_cb.store(epoch, Ordering::Release);
+        })));
+
+        let mut cached = CachedTextMeasurer::with_fonts(Arc::clone(&store));
+        let ascii_before = cached.measure_simple("Export", 16.0, 400.0, None);
+        let cjk_before = cached.measure_simple("日本語", 16.0, 400.0, None);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+        assert_eq!(store.epoch(), initial_epoch);
+
+        gate.wait_until_entered();
+        let cjk_cached_while_loading = cached.measure_simple("日本語", 16.0, 400.0, None);
+        assert_eq!(cjk_cached_while_loading, cjk_before);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+
+        gate.release();
+        store.wait_idle();
+
+        assert!(store.epoch() > initial_epoch);
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        assert_eq!(last_wake_epoch.load(Ordering::Acquire), store.epoch());
+        assert_eq!(bg_fallback.load(Ordering::Acquire), 1);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+
+        let cjk_after = cached.measure_simple("日本語", 16.0, 400.0, None);
+        assert!(cjk_after.width > cjk_before.width * 2.0);
+        assert!((cjk_after.width - 57.6).abs() < 1.0);
+
+        let ascii_after = cached.measure_simple("Export", 16.0, 400.0, None);
+        assert_eq!(ascii_after, ascii_before);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn menu_open_with_unseen_fallback_invalidates_via_build_measure_ctx() {
+        let (regular, bold) = latin_test_fonts();
+        let cjk = cjk_fallback_test_font();
+        let ui_opens = Arc::new(AtomicUsize::new(0));
+        let bg_initial = Arc::new(AtomicUsize::new(0));
+        let bg_fallback = Arc::new(AtomicUsize::new(0));
+        let gate = FallbackGate::new(false);
+        let mut fallback_glyphs = HashMap::new();
+        let cjk_pkg = FontPackage::fallback(vec![cjk]);
+        for ch in ['日', '本', '語', 'メ', 'ニ'] {
+            fallback_glyphs.insert(ch, cjk_pkg.clone());
+        }
+        let store = ResidentFontStore::with_source(GuardedFontSource {
+            ui_thread: std::thread::current().id(),
+            ui_opens: Arc::clone(&ui_opens),
+            bg_initial_opens: Arc::clone(&bg_initial),
+            bg_fallback_opens: Arc::clone(&bg_fallback),
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![regular, bold])],
+            fallback_glyphs,
+            fallback_gate: Some(Arc::clone(&gate)),
+        });
+        store.wait_until_ready();
+
+        let theme = DefaultTheme::dark();
+        let mut menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        menu_style.min_width = 40.0;
+        menu_style.max_width = 600.0;
+        let label = "日本語日本語日本語日本語";
+
+        let mut cached = CachedTextMeasurer::with_fonts(Arc::clone(&store));
+        let before = {
+            let mut bctx = cached.as_ctx();
+            PopupModel::from_sections_measured(
+                1,
+                "m",
+                "Menu".into(),
+                vec![vec![PopupItemSpec::command(label, Some(1u32))]],
+                Rect::new(0.0, 0.0, 40.0, 24.0),
+                &menu_style,
+                &mut bctx,
+            )
+        };
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+
+        gate.wait_until_entered();
+        gate.release();
+        store.wait_idle();
+
+        let after = {
+            let mut bctx = cached.as_ctx();
+            PopupModel::from_sections_measured(
+                2,
+                "m",
+                "Menu".into(),
+                vec![vec![PopupItemSpec::command(label, Some(1u32))]],
+                Rect::new(0.0, 0.0, 40.0, 24.0),
+                &menu_style,
+                &mut bctx,
+            )
+        };
+        assert!(after.logical_size[0] > before.logical_size[0] + 60);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+        assert_eq!(bg_fallback.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn cold_start_before_preload_completes_never_blocks_and_invalidates_on_ready() {
+        let (regular, bold) = latin_test_fonts();
+        let ui_opens = Arc::new(AtomicUsize::new(0));
+        let gate = FallbackGate::new(false);
+
+        struct GatedInitialSource {
+            ui_thread: ThreadId,
+            ui_opens: Arc<AtomicUsize>,
+            gate: Arc<FallbackGate>,
+            packages: Vec<FontPackage>,
+        }
+
+        impl FontSource for GatedInitialSource {
+            fn load_initial(&mut self) -> Vec<FontPackage> {
+                if std::thread::current().id() == self.ui_thread {
+                    self.ui_opens.fetch_add(1, Ordering::AcqRel);
+                    panic!("filesystem font access on UI thread");
+                }
+                self.gate.arrive_and_wait();
+                self.packages.clone()
+            }
+
+            fn load_fallback(&mut self, _query: FallbackQuery) -> Option<FontPackage> {
+                None
+            }
+        }
+
+        let store = ResidentFontStore::with_source(GatedInitialSource {
+            ui_thread: std::thread::current().id(),
+            ui_opens: Arc::clone(&ui_opens),
+            gate: Arc::clone(&gate),
+            packages: vec![FontPackage::generic(GenericFamily::SansSerif, vec![regular, bold])],
+        });
+        gate.wait_until_entered();
+
+        let mut cached = CachedTextMeasurer::with_fonts(Arc::clone(&store));
+        let provisional = cached.measure_simple("iiii", 16.0, 400.0, None);
+        assert!(provisional.width > 0.0);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
+
+        gate.release();
+        store.wait_until_ready();
+
+        let shaped = cached.measure_simple("iiii", 16.0, 400.0, None);
+        assert!((shaped.width - 16.64).abs() < 1.0);
+        assert!((shaped.width - provisional.width).abs() > 5.0);
+        assert_eq!(ui_opens.load(Ordering::Acquire), 0);
     }
 }

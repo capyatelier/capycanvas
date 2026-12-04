@@ -535,10 +535,15 @@ pub fn spawn_ui_thread<App: CtkApp>(
     action_sink: Arc<dyn ActionSink<App::Action>>,
     shell: Arc<dyn ShellHandle>,
 ) -> JoinHandle<()> {
+    ctk::style::text_measure::preload_resident_fonts();
     std::thread::Builder::new()
         .name("ctk-ui".into())
         .spawn(move || {
             let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
+            let font_tx = ui_self_tx.clone();
+            ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| {
+                let _ = font_tx.send(UiMsg::FontsLoaded);
+            })));
             let a11y_action_tx = ui_self_tx.clone();
             let a11y = a11y_factory(
                 app.initial_accessibility_tree(),
@@ -561,6 +566,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 scale: 1.0,
                 initialized: false,
                 scene_seq: 0,
+                last_font_epoch: ctk::style::text_measure::font_epoch(),
                 active_direct_contact: None,
                 last_direct_gesture: None,
                 reconciler: PlatformReconciler::new(),
@@ -588,6 +594,7 @@ struct UiLoop<App: CtkApp> {
     scale: f64,
     initialized: bool,
     scene_seq: u64,
+    last_font_epoch: u64,
     active_direct_contact: Option<DirectContact>,
     last_direct_gesture: Option<DirectGestureState>,
     reconciler: PlatformReconciler,
@@ -626,6 +633,16 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::AccessibilityActivated => {
                 self.a11y_activated = true;
                 self.dirty.a11y = true;
+                return;
+            }
+            UiMsg::FontsLoaded => {
+                let epoch = ctk::style::text_measure::font_epoch();
+                if epoch != self.last_font_epoch {
+                    self.last_font_epoch = epoch;
+                    if self.initialized {
+                        self.dirty.rebuild = true;
+                    }
+                }
                 return;
             }
             UiMsg::App(msg, Delivery::Inline) => DispatchedMsg::event(AppEvent::Custom {

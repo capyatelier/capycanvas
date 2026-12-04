@@ -691,6 +691,13 @@ fn run_compositor<App: CtkApp>(
     let adapter = gpu.adapter;
 
     let mut ui_renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+    let mut font_epoch = 0u64;
+    let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
+    if resident_fonts.is_ready() {
+        let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
+        ui_renderer.set_font_context(font_cx);
+        font_epoch = ep;
+    }
     let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
     ui_renderer.prewarm_pipelines(&device);
     let mut driver = CompositorDriver::new(&device, &queue, ui_renderer);
@@ -913,6 +920,14 @@ fn run_compositor<App: CtkApp>(
             break;
         }
 
+        let cur_font_epoch = resident_fonts.epoch();
+        if cur_font_epoch != font_epoch && resident_fonts.is_ready() {
+            let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
+            driver.renderer.set_font_context(font_cx);
+            font_epoch = ep;
+            pending_damage.mark_full();
+            dirty = true;
+        }
         menu_popup.render_if_ready(
             &device,
             &queue,
