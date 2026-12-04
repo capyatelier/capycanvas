@@ -8,6 +8,7 @@ use layer_ui::proof_panel::{
 };
 use layer_ui::{ContactPhase, Panel, PanelScrollMeasurement};
 use layer_ui_kit::components::charts::{ProofDialSpec, paint_proof_dial};
+use layer_ui_kit::metrics::proof::*;
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
@@ -20,8 +21,6 @@ use crate::panels::{
 
 pub const PROOF_DIAL_TEXTURE_ID: u64 = 20_000;
 pub const PROOF_DIAL_TEXTURE_EDGE: u32 = 256;
-
-use layer_ui_kit::metrics::proof::*;
 
 const POLICY_EXPOSURE_NORM_SCALE: f32 = 0.25;
 const POLICY_PERCENT_SCALE: f32 = 100.0;
@@ -37,17 +36,19 @@ struct ProofDialDrag {
 }
 
 impl ProofDialDrag {
-    fn local(&self, pos: [f32; 2]) -> [f32; 2] {
-        [pos[0] - self.rect.x, pos[1] - self.rect.y]
-    }
+    fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
 
     fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
         AppIntent::Proof(ProofAction::Dial {
-            phase,
-            size: self.size,
-            origin: self.local(self.origin),
-            point,
+            phase, size: self.size, origin: self.local(self.origin), point,
         })
+    }
+
+    fn advance(&mut self, pos: [f32; 2], phase: ContactPhase) -> (SdrRendition, AppIntent) {
+        let point = self.local(pos);
+        self.optimistic_recipe =
+            apply_proof_dial_point(self.optimistic_recipe, self.size, self.part, point);
+        (self.optimistic_recipe, self.dial_msg(phase, point))
     }
 }
 
@@ -61,13 +62,8 @@ pub struct ProofPanel {
 
 impl ProofPanel {
     pub fn new() -> Self {
-        Self {
-            sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_))),
-            dial_drag: None,
-            optimistic_sdr: None,
-            texture_ready: false,
-            revision: 0,
-        }
+        let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
+        Self { sliders, dial_drag: None, optimistic_sdr: None, texture_ready: false, revision: 0 }
     }
 
     pub(crate) fn extra_revision(&self) -> u64 { self.revision }
@@ -80,11 +76,21 @@ impl ProofPanel {
         self.optimistic_sdr.map(|(r, _)| r)
     }
 
+    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    fn commit_dial(
+        &mut self, next: SdrRendition, seq: Option<u64>, msg: AppIntent,
+    ) -> Update<AppIntent> {
+        self.optimistic_sdr = Some((next, seq));
+        self.bump();
+        Update::intent(msg)
+    }
+
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut upd = cancel_slider_group(&mut self.sliders);
         if let Some(drag) = self.dial_drag.take() {
             self.optimistic_sdr = None;
-            self.revision = self.revision.wrapping_add(1);
+            self.bump();
             let origin = drag.local(drag.origin);
             upd.merge(Update::intent(drag.dial_msg(ContactPhase::Cancel, origin)).with_release());
         }
@@ -97,55 +103,39 @@ impl PanelModule for ProofPanel {
     fn deps(&self) -> PanelDeps { PanelDeps::PROOF.union(PanelDeps::HDR) }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let m = ctx.metrics;
-        let h = m.spacing.panel_inset * 2.0
-            + ctx.inner_width.clamp(DIAL_MIN, DIAL_MAX)
-            + MEASURE_SLIDERS_EXTRA;
+        let h = ctx.metrics.spacing.panel_inset * 2.0
+            + ctx.inner_width.clamp(DIAL_MIN, DIAL_MAX) + MEASURE_SLIDERS_EXTRA;
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
-            return;
-        }
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE { return; }
         let m = ctx.theme.metrics;
         let avail_w = (body.width - PAD * 2.0).max(MIN_AVAIL_WIDTH);
         let has_sliders = body.height >= SLIDERS_MIN_BODY_HEIGHT;
         let sliders_h = if has_sliders { SLIDERS_RESERVE_HEIGHT } else { 0.0 };
-        let dial_size = avail_w
-            .min((body.height - PAD * 2.0 - sliders_h).max(DIAL_MIN))
+        let dial_size = avail_w.min((body.height - PAD * 2.0 - sliders_h).max(DIAL_MIN))
             .clamp(DIAL_MIN, DIAL_MAX);
-        let dial_x = body.x + (body.width - dial_size) * 0.5;
-        let dial_rect = Rect::new(dial_x, body.y + PAD, dial_size, dial_size);
+        let dial_rect =
+            Rect::new(body.x + (body.width - dial_size) * 0.5, body.y + PAD, dial_size, dial_size);
 
         let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
         let recipe = effective_proof_recipe(ctx);
-        let pad_fractions = sdr_tone_pad().fractions(sdr_pad_values(recipe)).map(|v| v as f32);
-        let arc_fractions = [
-            ((recipe.exposure + 2.0) * POLICY_EXPOSURE_NORM_SCALE).clamp(0.0, 1.0),
-            recipe.highlight_color.clamp(0.0, 1.0),
-        ];
-        let percentages = [
-            recipe.contrast * POLICY_PERCENT_SCALE,
-            recipe.balance * POLICY_PERCENT_SCALE,
-            recipe.exposure * POLICY_EXPOSURE_DISPLAY_SCALE,
-            recipe.highlight_color * POLICY_PERCENT_SCALE,
-        ];
-
+        let spec = ProofDialSpec {
+            dial_rect, texture_id: PROOF_DIAL_TEXTURE_ID, texture_ready: self.texture_ready,
+            pad_fractions: sdr_tone_pad().fractions(sdr_pad_values(recipe)).map(|v| v as f32),
+            arc_fractions: [
+                ((recipe.exposure + 2.0) * POLICY_EXPOSURE_NORM_SCALE).clamp(0.0, 1.0),
+                recipe.highlight_color.clamp(0.0, 1.0),
+            ],
+            percentages: [
+                recipe.contrast * POLICY_PERCENT_SCALE, recipe.balance * POLICY_PERCENT_SCALE,
+                recipe.exposure * POLICY_EXPOSURE_DISPLAY_SCALE,
+                recipe.highlight_color * POLICY_PERCENT_SCALE,
+            ],
+        };
         ctx.record(ElementKind::CustomDrawing, dial_rect, Some("proof-dial"));
-        let dial = paint_proof_dial(
-            &mut ctx.paint,
-            ctx.theme,
-            &geom,
-            &ProofDialSpec {
-                dial_rect,
-                texture_id: PROOF_DIAL_TEXTURE_ID,
-                texture_ready: self.texture_ready,
-                pad_fractions,
-                arc_fractions,
-                percentages,
-            },
-        );
+        let dial = paint_proof_dial(&mut ctx.paint, ctx.theme, &geom, &spec);
         ctx.record(ElementKind::Button, dial.reset_rect, Some("reset"));
         ctx.record(ElementKind::Icon, dial.reset_icon_rect, Some("edit-undo-symbolic"));
         for (idx, (icon_r, text_r, text)) in dial.readouts.iter().enumerate() {
@@ -157,18 +147,11 @@ impl PanelModule for ProofPanel {
         if has_sliders {
             let mut sy = dial_rect.max_y() + m.spacing.lg;
             for (idx, control) in sdr_number_controls().iter().enumerate() {
-                if sy + SLIDER_HEIGHT > body.max_y() - m.spacing.sm {
-                    break;
-                }
+                if sy + SLIDER_HEIGHT > body.max_y() - m.spacing.sm { break; }
                 let base = if idx == 0 { recipe.exposure } else { recipe.highlight_color };
-                let rect = Rect::new(body.x + PAD, sy, avail_w, SLIDER_HEIGHT);
-                ctx.numeric_slider(
-                    SliderId::ProofNumber(control.key),
-                    control.label,
-                    &control.numeric,
-                    base,
-                    rect,
-                );
+                let r = Rect::new(body.x + PAD, sy, avail_w, SLIDER_HEIGHT);
+                let id = SliderId::ProofNumber(control.key);
+                ctx.numeric_slider(id, control.label, &control.numeric, base, r);
                 sy += SLIDER_HEIGHT + m.spacing.sm;
             }
         }
@@ -184,53 +167,32 @@ impl PanelModule for ProofPanel {
                 }
                 match event.phase {
                     PointerPhase::Down => {
-                        if let Some(PanelPart::ProofDial { size }) = part {
-                            let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
-                            if let Some(dial_part) = sdr_dial_hit(*size, local) {
-                                let initial = ctx
-                                    .snapshot
-                                    .map_or_else(SdrRendition::default, |s| s.sdr_rendition);
-                                let next = apply_proof_dial_point(initial, *size, dial_part, local);
-                                self.optimistic_sdr = Some((next, None));
-                                let drag = ProofDialDrag {
-                                    rect: hit_rect,
-                                    size: *size,
-                                    part: dial_part,
-                                    origin: event.pos,
-                                    optimistic_recipe: next,
-                                };
-                                self.dial_drag = Some(drag);
-                                self.revision = self.revision.wrapping_add(1);
-                                let intent = drag.dial_msg(ContactPhase::Down, local);
-                                return Update::intent(intent).with_capture();
-                            }
+                        let Some(PanelPart::ProofDial { size }) = part else {
+                            return handle_action_button_pointer(event, part);
+                        };
+                        let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
+                        let Some(dial_part) = sdr_dial_hit(*size, local) else {
                             return Update::consumed();
-                        }
-                        handle_action_button_pointer(event, part)
+                        };
+                        let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
+                        let next = apply_proof_dial_point(initial, *size, dial_part, local);
+                        let drag = ProofDialDrag {
+                            rect: hit_rect, size: *size, part: dial_part,
+                            origin: event.pos, optimistic_recipe: next,
+                        };
+                        self.dial_drag = Some(drag);
+                        let msg = drag.dial_msg(ContactPhase::Down, local);
+                        self.commit_dial(next, None, msg).with_capture()
                     }
                     PointerPhase::Move => {
-                        let Some(drag) = self.dial_drag.as_mut() else {
-                            return Update::ignored();
-                        };
-                        let point = drag.local(event.pos);
-                        let next =
-                            apply_proof_dial_point(drag.optimistic_recipe, drag.size, drag.part, point);
-                        drag.optimistic_recipe = next;
-                        let msg = drag.dial_msg(ContactPhase::Move, point);
-                        self.optimistic_sdr = Some((next, None));
-                        self.revision = self.revision.wrapping_add(1);
-                        Update::intent(msg)
+                        let Some(drag) = self.dial_drag.as_mut() else { return Update::ignored() };
+                        let (next, msg) = drag.advance(event.pos, ContactPhase::Move);
+                        self.commit_dial(next, None, msg)
                     }
                     PointerPhase::Up => {
-                        let Some(drag) = self.dial_drag.take() else {
-                            return Update::ignored();
-                        };
-                        let point = drag.local(event.pos);
-                        let next =
-                            apply_proof_dial_point(drag.optimistic_recipe, drag.size, drag.part, point);
-                        self.optimistic_sdr = Some((next, Some(ctx.alloc_action_seq())));
-                        self.revision = self.revision.wrapping_add(1);
-                        Update::intent(drag.dial_msg(ContactPhase::Up, point)).with_release()
+                        let Some(mut drag) = self.dial_drag.take() else { return Update::ignored() };
+                        let (next, msg) = drag.advance(event.pos, ContactPhase::Up);
+                        self.commit_dial(next, Some(ctx.alloc_action_seq()), msg).with_release()
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
                 }
@@ -238,56 +200,35 @@ impl PanelModule for ProofPanel {
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot, .. } => {
                 let _ = self.sliders.reconcile(snapshot.acked_action_seq);
-                if let Some((_, Some(seq))) = self.optimistic_sdr
-                    && snapshot.acked_action_seq >= seq
-                {
+                if let Some((_, Some(seq))) = self.optimistic_sdr && snapshot.acked_action_seq >= seq {
                     self.optimistic_sdr = None;
-                    self.revision = self.revision.wrapping_add(1);
+                    self.bump();
                 }
                 Update::ignored()
             }
             PanelEvent::Host(PanelHostEvent::SetProofTextureReady(ready)) => {
-                if self.texture_ready != ready {
-                    self.texture_ready = ready;
-                    self.revision = self.revision.wrapping_add(1);
-                }
+                if self.texture_ready != ready { self.texture_ready = ready; self.bump(); }
                 Update::ignored()
             }
-            PanelEvent::Scroll { .. }
-            | PanelEvent::Key(_)
-            | PanelEvent::Ime(_)
-            | PanelEvent::FocusLost
-            | PanelEvent::Host(_) => Update::ignored(),
+            _ => Update::ignored(),
         }
     }
 }
 
 pub fn apply_proof_dial_point(
-    recipe: SdrRendition,
-    size: f32,
-    part: u8,
-    point: [f32; 2],
+    recipe: SdrRendition, size: f32, part: u8, point: [f32; 2],
 ) -> SdrRendition {
     let Some(geom) = ParameterDialGeometry::new(size) else { return recipe };
     let mut next = recipe;
     match part {
-        0 => {
-            next = sdr_from_pad(
-                next,
-                sdr_tone_pad().values(geom.field.disc_components(point).map(f64::from)),
-            )
-        }
+        0 => next = sdr_from_pad(
+            next, sdr_tone_pad().values(geom.field.disc_components(point).map(f64::from)),
+        ),
         1 | 2 => {
-            let control = &sdr_number_controls()[part as usize - 1].numeric;
-            let frac = f64::from(geom.arcs[part as usize - 1].fraction(point));
-            let raw = control.min + (control.max - control.min) * frac;
-            let snapped =
-                ((raw / control.step).round() * control.step).clamp(control.min, control.max) as f32;
-            if part == 1 {
-                next.exposure = snapped;
-            } else {
-                next.highlight_color = snapped;
-            }
+            let c = &sdr_number_controls()[part as usize - 1].numeric;
+            let raw = c.min + (c.max - c.min) * f64::from(geom.arcs[part as usize - 1].fraction(point));
+            let snapped = ((raw / c.step).round() * c.step).clamp(c.min, c.max) as f32;
+            if part == 1 { next.exposure = snapped; } else { next.highlight_color = snapped; }
         }
         3 => next = SdrRendition { headroom: recipe.headroom, ..Default::default() },
         _ => {}

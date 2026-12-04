@@ -1,7 +1,6 @@
 pub(crate) mod canvas;
 pub(crate) mod panels;
 pub(crate) mod popups;
-pub(crate) mod toolbars;
 
 use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
 use ctk::Update;
@@ -80,72 +79,47 @@ pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
 pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
 pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
-pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId {
-    keyed_node(SLIDER_BASE, (panel, id))
-}
+pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_BASE, (panel, id)) }
 pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId {
     keyed_node(SLIDER_INPUT_BASE, (panel, id))
 }
 pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId {
     keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id))
 }
-pub fn panel_tab_node_id(group: u32, panel: Panel) -> NodeId {
-    keyed_node(PANEL_TAB_BASE, (group, panel))
-}
+pub fn panel_tab_node_id(group: u32, panel: Panel) -> NodeId { keyed_node(PANEL_TAB_BASE, (group, panel)) }
 pub fn column_icon_node_id(column: u32, group: u32, panel: Panel) -> NodeId {
     keyed_node(COLUMN_ICON_BASE, (column, group, panel))
 }
 
-pub(crate) fn command_id_slug(command: CommandId) -> String {
-    slugify_camel(&format!("{command:?}"))
-}
-pub(crate) fn panel_slug(panel: Panel) -> String {
-    String::from(panel)
-}
-
-pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> {
-    Update::intent(AppIntent::Ui(action))
-}
-
+pub(crate) fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }
+pub(crate) fn panel_slug(panel: Panel) -> String { String::from(panel) }
+pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> { Update::intent(AppIntent::Ui(action)) }
 pub(crate) fn maybe_action_update(action: Option<UiAction>) -> Update<AppIntent> {
     action.map(action_update).unwrap_or_else(Update::ignored)
 }
 
 pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>, Node) {
-    let loc = state.localizer();
-    let vp_rect = viewport_ak_rect(state.last_viewport);
-    let bootstrap = layer_ui::bootstrap_view(&loc);
+    let (loc, vp_rect) = (state.localizer(), viewport_ak_rect(state.last_viewport));
+    let label = layer_ui::bootstrap_view(&loc).drawing_workspace;
     let mut tree = TreeBuilder::new(ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID)
         .with_toolkit("Capy Canvas", env!("CARGO_PKG_VERSION"));
-    let group_node = |label: &str| {
+    let group_node = || {
         let mut n = Node::new(Role::Group);
-        n.set_label(label);
+        n.set_label(label.as_ref());
         n.set_bounds(vp_rect);
         n
     };
-    tree.push_child(
-        ROOT_NODE_ID,
-        DRAWING_WORKSPACE_ROOT_NODE_ID,
-        group_node(bootstrap.drawing_workspace.as_ref()),
-    );
-    tree.push_child(
-        DRAWING_WORKSPACE_ROOT_NODE_ID,
-        WORKSPACE_CONTAINER_NODE_ID,
-        group_node(bootstrap.drawing_workspace.as_ref()),
-    );
+    tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, group_node());
+    tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, group_node());
     let mut root = Node::new(Role::Window);
     root.set_label(crate::header::window_title(state.snapshot.as_deref(), &loc));
     root.set_bounds(vp_rect);
     (tree, root)
 }
 
-pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate {
-    host.build_accessibility_tree()
-}
+pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate { host.build_accessibility_tree() }
 pub fn apply_accessibility_action(
-    host: &mut WorkspaceHost,
-    req: ActionRequest,
-    now_ns: u64,
+    host: &mut WorkspaceHost, req: ActionRequest, now_ns: u64,
 ) -> UiEventOutcome {
     host.apply_accessibility_action(req, now_ns)
 }

@@ -14,6 +14,7 @@ pub mod panels;
 pub mod popup;
 pub mod property_nodes;
 pub mod retained;
+mod scene;
 pub mod targets;
 pub mod workspace;
 

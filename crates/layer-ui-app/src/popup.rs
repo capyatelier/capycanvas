@@ -19,41 +19,24 @@ pub fn menu_sections(model: &ContextMenu) -> Vec<Vec<PopupItemSpec<UiAction>>> {
 }
 
 fn convert_sections(sections: &[Vec<ContextMenuItem>]) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    sections
-        .iter()
-        .map(|section| {
-            section
-                .iter()
-                .map(|item| {
-                    let heading = item.is_heading();
-                    let submenu = convert_sections(&item.sections);
-                    PopupItemSpec {
-                        label: item.label.clone(),
-                        icon: item
-                            .icon
-                            .as_deref()
-                            .filter(|name| !name.is_empty())
-                            .map(IconId::intern),
-                        shortcut: (!item.hint.is_empty()).then(|| item.hint.clone()),
-                        enabled: item.enabled && !heading,
-                        selected: item.selected,
-                        heading,
-                        keep_open: item.keep_open(),
-                        has_submenu: !submenu.is_empty(),
-                        submenu,
-                        action: item.action.clone(),
-                    }
-                })
-                .collect()
-        })
-        .collect()
+    sections.iter().map(|sec| sec.iter().map(|item| {
+        let heading = item.is_heading();
+        let submenu = convert_sections(&item.sections);
+        PopupItemSpec {
+            label: item.label.clone(),
+            icon: item.icon.as_deref().filter(|n| !n.is_empty()).map(IconId::intern),
+            shortcut: (!item.hint.is_empty()).then(|| item.hint.clone()),
+            enabled: item.enabled && !heading,
+            selected: item.selected,
+            heading,
+            keep_open: item.keep_open(),
+            has_submenu: !submenu.is_empty(),
+            submenu,
+            action: item.action.clone(),
+        }
+    }).collect()).collect()
 }
 
 pub fn selected_menu_action(model: &ContextMenu) -> Option<UiAction> {
-    model
-        .sections
-        .iter()
-        .flatten()
-        .find(|item| item.selected == Some(true))
-        .and_then(|item| item.action.clone())
+    model.sections.iter().flatten().find(|i| i.selected == Some(true)).and_then(|i| i.action.clone())
 }
