@@ -2674,7 +2674,7 @@ fn vector_fill_honors_the_selected_source_on_every_platform() {
             let expected = match source {
                 crate::RegionSource::Visible => SceneScope::All,
                 crate::RegionSource::Editing => SceneScope::RawObjects(vector),
-                crate::RegionSource::Reference => SceneScope::Members(vec![reference].into()),
+                crate::RegionSource::Reference => SceneScope::Reference(reference),
                 crate::RegionSource::Auto => unreachable!(),
             };
             assert_eq!(scope, &expected, "{platform:?}: {source:?}");

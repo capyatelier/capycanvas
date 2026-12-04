@@ -362,6 +362,7 @@ fn query_scene(query: &layer_core::ArtworkQuery) -> Result<(std::sync::Arc<layer
 enum SnapshotScope {
     All,
     Members(Vec<layer_core::OccurrenceHandle>),
+    Reference(layer_core::OccurrenceHandle),
     Raw(layer_core::SourceTarget),
     RawObjects(layer_core::OccurrenceHandle),
     EffectInput(layer_core::OccurrenceHandle),
@@ -381,6 +382,7 @@ impl FrozenScene {
         let scope = match &scene.scope {
             All => SnapshotScope::All,
             Members(handles) => SnapshotScope::Members(handles.to_vec()),
+            Reference(handle) => SnapshotScope::Reference(*handle),
             Raw(target) => SnapshotScope::Raw(*target),
             RawObjects(target) => SnapshotScope::RawObjects(*target),
             EffectInput(target) => SnapshotScope::EffectInput(*target),
@@ -392,6 +394,7 @@ impl FrozenScene {
         let scope = match self.scope {
             SnapshotScope::All => All,
             SnapshotScope::Members(handles) => Members(handles.into()),
+            SnapshotScope::Reference(handle) => Reference(handle),
             SnapshotScope::Raw(target) => Raw(target),
             SnapshotScope::RawObjects(target) => RawObjects(target),
             SnapshotScope::EffectInput(target) => EffectInput(target),

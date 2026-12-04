@@ -13,9 +13,12 @@ pub(super) use previews::preview_space;
 mod metadata;
 mod scratch;
 fn omitted_ancestor_masks(scene: SceneView<'_>, layer: OccurrenceHandle) -> impl Iterator<Item = OccurrenceHandle> {
-    let parent = matches!(scene.scope(), Some(SceneScope::Members(_))).then(|| scene.parent(layer)).flatten();
+    let parent = matches!(scene.scope(), Some(SceneScope::Reference(_))).then(|| scene.parent(layer)).flatten();
     std::iter::successors(parent, move |id| scene.parent(*id)).take_while(move |id| !scene.includes(*id))
         .filter(move |id| scene.mask(*id).is_some_and(|(mask, _)| mask.enabled))
+}
+fn omitted_clipping_base(scene: SceneView<'_>, layer: OccurrenceHandle) -> Option<OccurrenceHandle> {
+    matches!(scene.scope(), Some(SceneScope::Reference(_))).then(|| scene.clipping_base(layer)).flatten().filter(|base| !scene.includes(*base))
 }
 const WATERCOLOR_STENCIL:[[i32;2];5]=[[0,0],[-1,0],[1,0],[0,-1],[0,1]];
 fn watercolor_stencil(coordinate:[u32;2])->impl Iterator<Item=Option<[u32;2]>> {
@@ -23,7 +26,7 @@ fn watercolor_stencil(coordinate:[u32;2])->impl Iterator<Item=Option<[u32;2]>> {
 }
 fn scratch_page_bytes(format: wgpu::TextureFormat) -> u64 { u64::from(PAGE_SIZE).pow(2) * u64::from(format.block_copy_size(None).unwrap()) }
 fn normal_context(scene: SceneView<'_>, index: OccurrenceHandle) -> bool {
-    !scene.clipping_base(index).is_some_and(|base| !scene.includes(base))
+    omitted_clipping_base(scene, index).is_none()
         && omitted_ancestor_masks(scene, index).next().is_none()
 }
 fn normal_paint(scene: SceneView<'_>, index: OccurrenceHandle) -> bool {
@@ -1771,7 +1774,7 @@ impl Scene {
             let mask = self.mask_at(r, mask, source, packet.scene.target_offset(SourceTarget::Coverage(mask.source)), tile, accepted);
             apply_mask(self,mask,&mut out,&mut held)?;
         }
-        if let Some(base) = packet.scene.clipping_base(index).filter(|base| !packet.scene.includes(*base)) {
+        if let Some(base) = omitted_clipping_base(packet.scene, index) {
             let scope = SceneScope::All;
             let scene = packet.scene.with_scope(&scope);
             let mask = if scene.visible(base) { self.layer(r, FramePacket { scene, ..packet }, base, tile, accepted) }

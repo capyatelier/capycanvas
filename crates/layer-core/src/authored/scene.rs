@@ -88,6 +88,7 @@ impl SceneIndex {
 pub enum SceneScope {
     #[default] All,
     Members(Arc<[OccurrenceHandle]>),
+    Reference(OccurrenceHandle),
     Raw(SourceTarget),
     RawObjects(OccurrenceHandle),
     EffectInput(OccurrenceHandle),
@@ -209,7 +210,7 @@ impl<'a> SceneView<'a> {
     }
     #[inline]
     pub fn members(self,parent:Option<OccurrenceHandle>)->SceneChildren<'a>{
-        if matches!(self.scope,Some(SceneScope::Members(_))|Some(SceneScope::Raw(_))|Some(SceneScope::RawObjects(_))){SceneChildren::Scoped{order:self.order().iter(),scene:self,parent}}
+        if matches!(self.scope,Some(SceneScope::Members(_))|Some(SceneScope::Reference(_))|Some(SceneScope::Raw(_))|Some(SceneScope::RawObjects(_))){SceneChildren::Scoped{order:self.order().iter(),scene:self,parent}}
         else{SceneChildren::Stack(self.children(parent).iter())}
     }
     #[inline]
@@ -276,7 +277,7 @@ impl<'a> SceneView<'a> {
     #[inline]
     pub fn local_extent(self,h:OccurrenceHandle)->[u32;2]{self.source_target(h).map(|t|self.target_extent(t)).unwrap_or(self.composition().size)}
     #[inline]
-    pub fn includes(self,h:OccurrenceHandle)->bool{match self.scope{None|Some(SceneScope::All)|Some(SceneScope::EffectInput(_))=>true,Some(SceneScope::Members(m))=>m.contains(&h),Some(SceneScope::Raw(t))=>self.source_owner(*t)==Some(h),Some(SceneScope::RawObjects(owner))=>*owner==h}}
+    pub fn includes(self,h:OccurrenceHandle)->bool{match self.scope{None|Some(SceneScope::All)|Some(SceneScope::EffectInput(_))=>true,Some(SceneScope::Members(m))=>m.contains(&h),Some(SceneScope::Reference(leaf))=>*leaf==h,Some(SceneScope::Raw(t))=>self.source_owner(*t)==Some(h),Some(SceneScope::RawObjects(owner))=>*owner==h}}
     #[inline]
     pub fn visible(self,h:OccurrenceHandle)->bool{
         if !self.includes(h){return false;}

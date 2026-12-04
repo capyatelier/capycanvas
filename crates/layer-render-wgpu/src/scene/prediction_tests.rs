@@ -94,7 +94,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
                     occurrence.visible = case != "hidden clip";
                     let root = document.composition().result;
                     document.artwork.stacks.get_mut(root).unwrap().entries = vec![clip, owner];
-                    if case == "omitted clip" { scope = SceneScope::Members(vec![clip].into()); }
+                    if case == "omitted clip" { scope = SceneScope::Reference(clip); }
                 }
                 "offset" => placement::occurrence_mut(&mut document).offset = [3, 5],
                 "restored watercolor" => placement::paint_mut(&mut document).raster = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData {
@@ -105,7 +105,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
                     group(&mut document, case == "pass-through group");
                     if case == "omitted ancestor" {
                         placement::set_mask(&mut document, placement::reveal_all([256; 2], [0; 2]));
-                        scope = SceneScope::Members(vec![owner].into());
+                        scope = SceneScope::Reference(owner);
                     }
                 }
                 "image" => {

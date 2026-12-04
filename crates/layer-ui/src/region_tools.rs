@@ -664,6 +664,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 layer_render::RegionSource::Source(_)=>(),
                 layer_render::RegionSource::Scene {scope:SceneScope::Raw(_),..}=>(),
                 layer_render::RegionSource::Scene {scope:SceneScope::Members(members),..}=>leaves.extend(members.iter().copied()),
+                layer_render::RegionSource::Scene {scope:SceneScope::Reference(leaf),..}=>{leaves.insert(*leaf);},
                 _=>leaves.extend(order.iter().copied().filter(|id|scene.visible(*id) && scene.effect(*id).is_none())),
             }
         }
@@ -671,7 +672,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let lines=leaves.into_iter().filter(|leaf|scene.visible(*leaf) && scene.occurrence(*leaf).is_some_and(|layer|matches!(layer.kind(),layer_core::LayerKind::Paint|layer_core::LayerKind::Object))
                 && order.iter().position(|id|id==leaf).is_some_and(|position|position!=index))
             .filter_map(|leaf|match if reference {layer_render::RegionSource::reference(snapshot.clone(),leaf)}
-                else{Some(layer_render::RegionSource::Scene {snapshot:snapshot.clone(),scope:SceneScope::Members(vec![leaf].into())})} {
+                else{Some(layer_render::RegionSource::Scene {snapshot:snapshot.clone(),scope:SceneScope::Reference(leaf)})} {
                 Some(layer_render::RegionSource::Scene {snapshot,scope})=>Some(layer_core::FillLine {snapshot,scope,
                     fill_above:order.iter().position(|id|*id==leaf).unwrap()>index}),_=>None,
             }).collect();

@@ -897,4 +897,39 @@ mod tests {
         }
         assert_eq!(document.scene().effect(fill).unwrap().constant_color(),Some(color));
     }
+
+    #[test]
+    fn members_scope_omits_ancestor_masks_while_reference_scope_applies_them() {
+        let extent = [64; 2];
+        let mut document = Document::new(PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Ink".into(), paper: "Fill".into() });
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().blend = BlendSpace::Linear;
+        let fill = document.scene().children(None)[1];
+        let color = layer_core::color::RgbColor::from_linear(layer_core::color::RgbSpace::Srgb, [0.5, 0.25, 0.75, 1.0]).unwrap();
+        crate::tests::native_effects::solid_color(&mut document, fill);
+        let mut effect = effect_draft(&document, fill);
+        effect.set("color", EffectValue::Color(color)).unwrap();
+        set_effect(&mut document, fill, effect);
+        let group = add_group(&mut document, vec![fill], 1);
+        let mut source = CoverageSource { domain: extent, raster: Default::default(), default_coverage: 0., operations: Arc::default() };
+        crate::test_support::materialize_mask(&mut source, Selection::polygon(Rect::from_extent([32, 64]).corners().to_vec()).unwrap(), document.composition().color);
+        let coverage = document.artwork.coverage.insert(PortableId::random(), source).unwrap();
+        document.artwork.occurrences.get_mut(group).unwrap().mask = Some(MaskUse { source: coverage, linked: false, enabled: true, inverted: false, offset: [0, 0] });
+        crate::artwork_sample_tests::refresh(&mut document);
+        let snapshot = document.snapshot();
+        let members_scope = SceneScope::Members(vec![fill].into());
+        let reference_scope = SceneScope::Reference(fill);
+        assert!(!crate::snapshot::capture_targets(snapshot.view().with_scope(&members_scope), &members_scope).contains(&SourceTarget::Coverage(coverage)));
+        assert!(crate::snapshot::capture_targets(snapshot.view().with_scope(&reference_scope), &reference_scope).contains(&SourceTarget::Coverage(coverage)));
+        let r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+        let expected = [0.5, 0.25, 0.75, 1.0];
+        let members_pixels = r.snapshot_gpu().capture_scene(snapshot.clone(), members_scope, Default::default()).unwrap().read_region([0, 0, extent[0], extent[1]]).unwrap();
+        for at in [32 * 64 + 16, 32 * 64 + 48] {
+            for channel in 0..4 { assert!((members_pixels[at][channel] - expected[channel]).abs() < 0.0005, "{:?}", members_pixels[at]); }
+        }
+        let reference_pixels = r.snapshot_gpu().capture_scene(snapshot, reference_scope, Default::default()).unwrap().read_region([0, 0, extent[0], extent[1]]).unwrap();
+        for channel in 0..4 {
+            assert!((reference_pixels[32 * 64 + 16][channel] - expected[channel]).abs() < 0.0005, "{:?}", reference_pixels[32 * 64 + 16]);
+            assert!(reference_pixels[32 * 64 + 48][channel].abs() < 0.0005, "{:?}", reference_pixels[32 * 64 + 48]);
+        }
+    }
 }

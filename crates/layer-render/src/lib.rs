@@ -676,7 +676,7 @@ impl RegionSource {
         let occurrence = std::sync::Arc::make_mut(&mut snapshot).artwork.occurrences.get_mut(leaf)?;
         occurrence.opacity = 1.;
         occurrence.blend = layer_core::LayerBlend::Normal;
-        Some(Self::Scene { snapshot, scope: SceneScope::Members(vec![leaf].into()) })
+        Some(Self::Scene { snapshot, scope: SceneScope::Reference(leaf) })
     }
     pub fn visible_without_paper(mut snapshot: std::sync::Arc<SceneSnapshot>) -> Self {
         let paper = snapshot.view().order().iter().copied()

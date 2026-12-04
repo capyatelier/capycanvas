@@ -105,9 +105,9 @@ mod enclose_fill_checks {
                     let edges=fill_edges(&operation.kind);
                     assert_eq!(edges.position,Point {x:request.position[0] as f32,y:request.position[1] as f32});assert_eq!(edges.tolerance,request.tolerance);
                     let actual=edges.lines.iter().map(|line| {
-                        let SceneScope::Members(members)=&line.scope else {panic!("reference leaves")};assert_eq!(members.len(),1);
-                        if members[0]==leaf {assert_eq!(line.snapshot.view().occurrence(leaf).unwrap().opacity,if source==CommandId::SelectionReference {1.}else{0.5},"{platform:?} {tool:?} {source:?}");}
-                        (members[0],line.fill_above)
+                        let SceneScope::Reference(member)=line.scope else {panic!("reference leaves")};
+                        if member==leaf {assert_eq!(line.snapshot.view().occurrence(leaf).unwrap().opacity,if source==CommandId::SelectionReference {1.}else{0.5},"{platform:?} {tool:?} {source:?}");}
+                        (member,line.fill_above)
                     }).collect::<Vec<_>>();
                     assert_eq!(actual.len(),expected.len(),"{platform:?} {tool:?} {source:?} hidden group {hide_group}: {actual:?}");
                     assert_eq!(actual.into_iter().collect::<std::collections::BTreeSet<_>>(),expected.iter().copied().collect());
@@ -541,7 +541,7 @@ mod enclose_fill_checks {
                 for (source_command, scope) in [
                     (CommandId::SelectionVisible, SceneScope::All),
                     (CommandId::SelectionEditing, SceneScope::Raw(s.engine.document().active_target().unwrap())),
-                    (CommandId::SelectionReference, SceneScope::Members(vec![reference].into())),
+                    (CommandId::SelectionReference, SceneScope::Reference(reference)),
                 ] {
                     assert!(s.command(source_command).enabled);
                     invoke(&mut s, source_command);
@@ -1303,7 +1303,7 @@ mod fill_option_checks {
                 match source {
                     RegionSource::Editing=>assert_eq!(scope,&SceneScope::Raw(s.engine.document().scene().source_target(active).unwrap())),
                     RegionSource::Visible=>assert_eq!(scope,&SceneScope::All),
-                    RegionSource::Reference=>assert_eq!(scope,&SceneScope::Members(vec![reference].into())),
+                    RegionSource::Reference=>assert_eq!(scope,&SceneScope::Reference(reference)),
                     RegionSource::Auto=>unreachable!(),
                 }
             }

@@ -33,6 +33,7 @@ impl Cache {
                 let members=match scope {
                     SceneScope::Raw(_)|SceneScope::RawObjects(_)=>return true,
                     SceneScope::Members(members)=>dependencies(scene,members),
+                    SceneScope::Reference(leaf)=>dependencies(scene,std::slice::from_ref(leaf)),
                     _=>scene.order().to_vec(),
                 };
                 members.iter().all(|&id|scene.effect(id).is_none_or(|effect|layer_core::paper::is_paper(effect.program)))
@@ -59,6 +60,8 @@ fn reads(source:&RegionSource,frame:Option<SceneView<'_>>,target:SourceTarget)->
                 SceneScope::Raw(raw)=>*raw==target,
                 SceneScope::RawObjects(_)=>false,
                 SceneScope::Members(members)=>dependencies(scene,members).iter().any(|&id|scene.source_target(id)==Some(target)
+                    || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
+                SceneScope::Reference(leaf)=>dependencies(scene,std::slice::from_ref(leaf)).iter().any(|&id|scene.source_target(id)==Some(target)
                     || scene.occurrence(id).and_then(|node|node.mask.as_ref()).is_some_and(|mask|SourceTarget::Coverage(mask.source)==target)),
                 _=>scene.source_owner(target).is_some(),
             }
@@ -107,8 +110,8 @@ pub(super) fn current(r:&WgpuRasterizer,request:&RegionRequest)->RegionRequest {
     if let Some(frame)=&r.artwork_frame {
         let sources=request.source.sources().iter().map(|source|match source {
             RegionSource::Scene {snapshot,scope} if snapshot.owner==frame.scene.owner && snapshot.revision<=frame.scene.revision=>match scope {
-                SceneScope::Members(members) if members.len()==1=>RegionSource::reference(frame.scene.clone(),members[0]).unwrap_or_else(||source.clone()),
-                SceneScope::All|SceneScope::Members(_)|SceneScope::Raw(_)|SceneScope::RawObjects(_)=>RegionSource::Scene {snapshot:frame.scene.clone(),scope:scope.clone()},
+                SceneScope::Reference(leaf)=>RegionSource::reference(frame.scene.clone(),*leaf).unwrap_or_else(||source.clone()),
+                SceneScope::All|SceneScope::Raw(_)|SceneScope::RawObjects(_)=>RegionSource::Scene {snapshot:frame.scene.clone(),scope:scope.clone()},
                 _=>source.clone(),
             },
             _=>source.clone(),
@@ -141,6 +144,10 @@ pub(super) fn same_source(r:&WgpuRasterizer,old:&RegionSource,new:&RegionSource)
                 SceneScope::Members(members)=>{
                     let required=dependencies(a,members);
                     required==dependencies(b,members) && required.iter().all(|&id|a.children(Some(id))==b.children(Some(id)) && a.same_occurrence(b,id,true))
+                },
+                SceneScope::Reference(leaf)=>{
+                    let required=dependencies(a,std::slice::from_ref(leaf));
+                    required==dependencies(b,std::slice::from_ref(leaf)) && required.iter().all(|&id|a.children(Some(id))==b.children(Some(id)) && a.same_occurrence(b,id,true))
                 },
                 SceneScope::Raw(target)=>a.target_offset(*target)==b.target_offset(*target) && a.source_owner(*target).is_some_and(|id|a.same_occurrence(b,id,true)),
                 SceneScope::RawObjects(id)=>a.same_occurrence(b,*id,true),

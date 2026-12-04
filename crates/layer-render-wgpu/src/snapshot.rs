@@ -178,6 +178,20 @@ impl SnapshotGpu {
 }
 
 pub(super) fn capture_targets(scene: SceneView<'_>, scope: &SceneScope) -> Vec<SourceTarget> {
+    if let SceneScope::Reference(leaf) = scope {
+        if !scene.visible(*leaf) { return Vec::new(); }
+        let all = scene.with_scope(&SceneScope::All);
+        let mut contributors = vec![*leaf];
+        if let Some(base) = all.clipping_base(*leaf).filter(|&base| all.visible(base)) {
+            contributors.push(base);
+            contributors.extend(all.descendants(base).into_iter().filter(|&h| all.visible(h)));
+        }
+        return all.targets().filter(|target| {
+            let Some(owner) = all.source_owner(*target) else { return false; };
+            let needed = contributors.contains(&owner) || target.is_coverage() && contributors.iter().any(|&h| layer_core::descends_from(all, h, Some(owner)));
+            needed && (owner == *leaf || target.is_coverage() || all.visible(owner)) && (!target.is_coverage() || all.mask(owner).is_some_and(|(use_, _)| use_.enabled))
+        }).collect();
+    }
     let contributors = match scope {
         SceneScope::Raw(target) => return vec![*target],
         SceneScope::EffectInput(before) => layer_core::composite_input_layers(scene, *before),
