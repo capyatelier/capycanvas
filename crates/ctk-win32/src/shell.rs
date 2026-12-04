@@ -606,6 +606,7 @@ struct ShellState {
     pen_devices: HashMap<usize, Arc<PenDeviceDescriptor>>,
     pen_sequence: u64,
     pen_down_ids: HashMap<u32, bool>,
+    pen_barrel_ids: HashMap<u32, bool>,
 }
 
 impl ShellState {
@@ -960,19 +961,20 @@ impl ShellState {
             return;
         }
         let history_count = base.historyCount.clamp(1, 64);
-        let mut entries = vec![POINTER_PEN_INFO::default(); history_count as usize];
+        let mut entries_buf = [POINTER_PEN_INFO::default(); 64];
         let mut count = history_count;
-        if unsafe { GetPointerPenInfoHistory(pointer_id, &mut count, Some(entries.as_mut_ptr())) }
+        if unsafe { GetPointerPenInfoHistory(pointer_id, &mut count, Some(entries_buf.as_mut_ptr())) }
             .is_err()
             || count == 0
         {
             return;
         }
-        entries.truncate(count as usize);
+        let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
         let scale = self.scale.max(0.5) as f32;
         let device = self.pen_device_for(base.sourceDevice);
         let device_id = device.device_id;
+        let mut actions = Vec::new();
 
         for (idx, pen) in entries.iter().rev().enumerate() {
             let is_last = idx + 1 == entries.len();
@@ -1017,11 +1019,10 @@ impl ShellState {
                 PenContactPhase::Hover
             };
 
-            let mut actions = Vec::new();
             let deliver_to_content =
                 self.router
                     .route_pen(device_id, phase, pos_logical, ts, |act| actions.push(act));
-            for action in actions {
+            for action in actions.drain(..) {
                 self.dispatch_router_action(action);
             }
             if deliver_to_content {
@@ -1031,6 +1032,12 @@ impl ShellState {
                 let has_rotation = (pen.penMask & PEN_MASK_ROTATION) != 0;
                 let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
                 let barrel = (pen.penFlags & PEN_FLAG_BARREL) != 0;
+                let prev_barrel = self.pen_barrel_ids.insert(pointer_id, barrel);
+                let buttons = if prev_barrel.unwrap_or(false) != barrel {
+                    vec![(0x14b, barrel)]
+                } else {
+                    Vec::new()
+                };
                 let sample = PenSample {
                     device: Arc::clone(&device),
                     sequence: self.pen_sequence,
@@ -1060,11 +1067,14 @@ impl ShellState {
                     },
                     has_tilt,
                     has_rotation,
-                    buttons: vec![(0x14b, barrel)],
+                    buttons,
                 };
                 if let Some(sink) = &self.content_sink {
                     sink.on_content_event(RoutedContentEvent::Pen(sample));
                 }
+            }
+            if (is_last && matches!(msg, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)) || canceled {
+                self.pen_barrel_ids.remove(&pointer_id);
             }
         }
     }
@@ -1742,6 +1752,7 @@ fn spawn_win32_shell_thread(
                     pen_devices: HashMap::new(),
                     pen_sequence: 0,
                     pen_down_ids: HashMap::new(),
+                    pen_barrel_ids: HashMap::new(),
                 }));
 
                 unsafe {

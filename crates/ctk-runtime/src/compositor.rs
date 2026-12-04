@@ -8,7 +8,7 @@ use crate::state::{
 use crate::ui::{CtkApp, ResizeFallback};
 use ctk::CompositorMotionState;
 use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpace, UiRenderer};
-use ctk_scene::{PixelRect, Rect, SceneTransaction, TransformId};
+use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -1102,6 +1102,28 @@ fn run_compositor<App: CtkApp>(
             base_scene
         };
 
+        if !scene_needs_present(
+            has_presented_once,
+            needs_reconfig,
+            force_full,
+            configure_serial.is_some(),
+            motion_active_before,
+            animating,
+            active_scene,
+            &driver.damage,
+        ) {
+            if parent_commit_only {
+                platform.commit_main_only();
+            }
+            dirty = false;
+            scene_replaced = false;
+            latest_scene_presented = true;
+            pending_damage.clear();
+            dirty_input_ns = 0;
+            latest_ui_build_ns = 0;
+            continue;
+        }
+
         let Some(frame) = main_target.acquire(&device, make_config, || {
             driver.damage.clear();
             pending_damage.mark_full();
@@ -1246,6 +1268,28 @@ fn run_compositor<App: CtkApp>(
     drop(driver);
     drop(main_target);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scene_needs_present(
+    has_presented_once: bool,
+    needs_reconfig: bool,
+    force_full: bool,
+    has_configure_serial: bool,
+    motion_active_before: bool,
+    animating: bool,
+    scene: &SceneTransaction,
+    damage: &DamageTracker,
+) -> bool {
+    !has_presented_once
+        || needs_reconfig
+        || force_full
+        || has_configure_serial
+        || motion_active_before
+        || animating
+        || scene.full_redraw
+        || scene.dirty_rects.iter().any(|r| !r.is_empty())
+        || damage.clips_changed(&scene.clips, &scene.transforms)
 }
 
 fn register_main_presentation_feedback(
@@ -1598,5 +1642,41 @@ mod tests {
         assert!(upload_requires_direct_redraw(direct, true));
         assert!(!upload_requires_direct_redraw(lru, false));
         assert!(!upload_requires_direct_redraw(lru, true));
+    }
+
+    #[test]
+    fn scene_needs_present_skips_zero_damage_follow_up_scenes() {
+        let vp = ctk_scene::Size::new(1440.0, 912.0);
+        let mut scene = SceneTransaction::empty(vp, 2.0);
+        scene.full_redraw = false;
+
+        let mut damage = DamageTracker::new();
+        damage.sync_clips(&scene.clips, &scene.transforms);
+
+        assert!(scene_needs_present(false, false, false, false, false, false, &scene, &damage));
+        assert!(!scene_needs_present(true, false, false, false, false, false, &scene, &damage));
+
+        assert!(scene_needs_present(true, true, false, false, false, false, &scene, &damage));
+        assert!(scene_needs_present(true, false, true, false, false, false, &scene, &damage));
+        assert!(scene_needs_present(true, false, false, true, false, false, &scene, &damage));
+        assert!(scene_needs_present(true, false, false, false, true, false, &scene, &damage));
+        assert!(scene_needs_present(true, false, false, false, false, true, &scene, &damage));
+
+        let mut full = scene.clone();
+        full.full_redraw = true;
+        assert!(scene_needs_present(true, false, false, false, false, false, &full, &damage));
+
+        let mut partial = scene.clone();
+        partial.dirty_rects.push(Rect::new(10.0, 10.0, 40.0, 40.0));
+        assert!(scene_needs_present(true, false, false, false, false, false, &partial, &damage));
+
+        let mut clip_moved = scene.clone();
+        clip_moved.clips.push(ctk_scene::ClipNode {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radii: ctk_scene::Radii::ZERO,
+            transform: TransformId::ROOT,
+            parent: None,
+        });
+        assert!(scene_needs_present(true, false, false, false, false, false, &clip_moved, &damage));
     }
 }

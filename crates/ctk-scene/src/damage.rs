@@ -31,6 +31,23 @@ impl DamageTracker {
         self.has_clip_snapshot = true;
     }
 
+    pub fn clips_changed(&self, clips: &ClipTree, transforms: &TransformTree) -> bool {
+        if !self.has_clip_snapshot {
+            return false;
+        }
+        let curr_len = clips.len();
+        for idx in 0..self.prev_clips.len().max(curr_len) {
+            let prev = self.prev_clips.get(idx).copied().flatten();
+            let curr = (idx < curr_len)
+                .then(|| clips.resolved(ClipId::from_index(idx), transforms))
+                .flatten();
+            if prev != curr {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn diff_clips(
         &mut self,
         clips: &ClipTree,

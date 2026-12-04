@@ -310,10 +310,10 @@ impl<C: Component> Components<C> {
     }
 
     pub fn owner_uses_interaction(&self, key: &C::Key) -> bool {
-        self.caches.values().any(|cache| {
+        self.caches.iter().any(|(cache_key, cache)| {
             cache.last_visible
                 && cache.subtree.used_interaction()
-                && cache.subtree.distinct_hit_owners().contains(key)
+                && (cache_key == key || cache.subtree.distinct_hit_owners().contains(key))
         })
     }
 
@@ -554,10 +554,14 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest,
     ) -> Option<EventResponse<C::Msg>> {
         if req.action == accesskit::Action::Focus {
-            self.set_focus_with_modality(Some(req.target_node), true);
+            let prev_owner = self.focused_owner();
+            let changed = self.set_focus_with_modality(Some(req.target_node), true);
+            let next_owner = self.focused_owner();
             let mut resp = EventResponse::consumed();
-            resp.a11y_changed = true;
-            resp.needs_rebuild = true;
+            resp.a11y_changed = changed;
+            resp.needs_rebuild = changed
+                && (prev_owner.as_ref().is_some_and(|k| self.owner_uses_interaction(k))
+                    || next_owner.as_ref().is_some_and(|k| self.owner_uses_interaction(k)));
             return Some(resp);
         }
         let resp = if let Some(key) = self.a11y_owners.get_mut().owner_of(req.target_node) {

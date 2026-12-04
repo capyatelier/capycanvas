@@ -4169,3 +4169,37 @@ fn canvas_and_non_interactive_hover_triggers_zero_ui_rebuilds() {
     assert_eq!(host.header_revision(), header_rev0);
     assert_eq!(host.group_revisions(), group_revs0);
 }
+
+#[test]
+fn focusing_canvas_triggers_zero_ui_rebuilds() {
+    let mut h = A11yHarness::windows();
+    let header_rev0 = h.host.header_revision();
+    let group_revs0 = h.host.group_revisions();
+
+    let first = h.focus(crate::a11y::DRAWING_CANVAS_NODE_ID);
+    assert!(first.consumed && first.a11y_changed && !first.needs_rebuild);
+
+    let repeat = h.focus(crate::a11y::DRAWING_CANVAS_NODE_ID);
+    assert!(repeat.consumed && !repeat.a11y_changed && !repeat.needs_rebuild);
+
+    assert_eq!(h.host.header_revision(), header_rev0);
+    assert_eq!(h.host.group_revisions(), group_revs0);
+}
+
+#[test]
+fn drawer_early_close_clears_moving_glass_full_cache() {
+    let mut h = A11yHarness::windows();
+    let _ = collapse_layers_column_with_drawers(&mut h.session);
+    h.sync(Vec::new());
+
+    let col_icon_id = h.tree().invocable("column-icon-layers").0;
+    h.click_sync(col_icon_id);
+    h.time_ns += 40_000_000;
+    let opened = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    assert!(opened.need_full_cache);
+
+    h.click_sync(col_icon_id);
+    h.time_ns += 40_000_000;
+    let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    assert!(!closed.need_full_cache);
+}

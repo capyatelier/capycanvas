@@ -1002,10 +1002,13 @@ impl WorkspaceHost {
 
         let next_drawer_keys: Vec<u32> = all_drawers(&next).map(|d| drawer_key(d.anchor)).collect();
         for &old_key in &self.state.open_drawers {
-            if !next_drawer_keys.contains(&old_key)
-                && let Some(tx) = self.state.allocator.lookup(&PropertyTarget::Drawer(old_key))
-            {
-                self.state.shell.motion.cancel_target(AnimTarget::Transform(tx));
+            if !next_drawer_keys.contains(&old_key) {
+                if let Some(tx) = self.state.allocator.lookup(&PropertyTarget::Drawer(old_key)) {
+                    self.state.shell.motion.cancel_target(AnimTarget::Transform(tx));
+                }
+                if self.state.shell.glass.remove(GlassSurfaceId::Drawer(old_key)) {
+                    self.state.generations.bump_glass();
+                }
             }
         }
         let slide_transition = Transition::new(

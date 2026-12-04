@@ -47,6 +47,10 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
         self.states.insert(id, GlassSurfaceState::Moving) != Some(GlassSurfaceState::Moving)
     }
 
+    pub fn remove(&mut self, id: K) -> bool {
+        self.states.remove(&id).is_some()
+    }
+
     pub fn mark_settled(&mut self, id: K, handoff_chrome_rev: u64) -> bool {
         let target_rev = handoff_chrome_rev.max(self.chrome_presented.saturating_add(1));
         match self.states.get(&id).copied() {
@@ -158,5 +162,12 @@ mod tests {
         assert!(!glass.need_full_cache());
         assert!(!glass.need_embedded_sync(false));
         assert!(!glass.need_embedded_sync(true));
+
+        assert!(glass.mark_moving(panel));
+        assert!(glass.need_full_cache());
+        assert!(glass.remove(panel));
+        assert!(!glass.remove(panel));
+        assert!(!glass.need_full_cache());
+        assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
     }
 }

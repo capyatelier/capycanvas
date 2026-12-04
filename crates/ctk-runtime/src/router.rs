@@ -839,7 +839,8 @@ impl InputRouter {
         if phase == PenContactPhase::Down && self.menu_open {
             self.dismiss_popup(PopupSlot::Menu, &mut emit);
         }
-        let hits_ui = self.hits_ui(position_logical);
+        let hits_ui = matches!(phase, PenContactPhase::Down | PenContactPhase::Hover)
+            && self.hits_ui(position_logical);
         let deliver_to_content = match phase {
             PenContactPhase::Down => {
                 if hits_ui {
@@ -1573,5 +1574,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pen_stroke_over_canvas_emits_zero_ui_messages_even_across_chrome() {
+        let mut f = RouterFixture::new();
+        let (down_to_content, down_actions) = f.pen(7, PenContactPhase::Down, [600.0, 400.0], 1);
+        assert!(down_to_content && down_actions.is_empty());
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(f.comp_rx.try_recv().is_err());
+
+        for i in 0..500u64 {
+            let x = if i % 2 == 0 { 600.0 + (i % 100) as f32 } else { 100.0 };
+            let (move_to_content, move_actions) =
+                f.pen(7, PenContactPhase::Move, [x, 400.0], 10 + i);
+            assert!(move_to_content && move_actions.is_empty());
+        }
+        let (up_to_content, up_actions) = f.pen(7, PenContactPhase::Up, [100.0, 400.0], 1000);
+        assert!(up_to_content && up_actions.is_empty());
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(f.comp_rx.try_recv().is_err());
     }
 }

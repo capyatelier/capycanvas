@@ -2247,6 +2247,84 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
 }
 
 #[test]
+fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
+    use accesskit::{Action, ActionRequest, Node, NodeId, Role};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum FocusKey {
+        Static,
+        Interactive,
+    }
+    struct FocusComp {
+        key: FocusKey,
+        node: NodeId,
+        uses_interaction: bool,
+    }
+    impl crate::Component for FocusComp {
+        type Key = FocusKey;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> FocusKey { self.key }
+        fn fingerprint(&self, _ctx: &()) -> u64 { 1 }
+        fn build(&mut self, _ctx: &(), out: &mut crate::PaintCtx<'_, u8, FocusKey>) {
+            let color = if self.uses_interaction
+                && out.interaction_for_node(self.node).contains(crate::Interaction::FOCUS_VISIBLE)
+            {
+                ctk_scene::Color::WHITE
+            } else {
+                ctk_scene::Color([0.2; 4])
+            };
+            out.declare(Rect::new(0.0, 0.0, 40.0, 40.0)).fill(color).finish();
+        }
+        fn accessibility(&self, _ctx: &(), tree: &mut crate::TreeBuilder<FocusKey>) {
+            let mut node = Node::new(Role::Button);
+            node.add_action(Action::Focus);
+            tree.push_child(NodeId(1), self.node, node);
+        }
+    }
+
+    let mut comps = crate::Components::new();
+    comps.push(FocusComp { key: FocusKey::Static, node: NodeId(20), uses_interaction: false });
+    comps.push(FocusComp { key: FocusKey::Interactive, node: NodeId(30), uses_interaction: true });
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut splice = assembly.splice_target();
+    comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
+    let _ = comps.build_accessibility(
+        &(),
+        crate::TreeBuilder::new(NodeId(1), NodeId(1)),
+        Node::new(Role::Window),
+    );
+    assert!(!comps.owner_uses_interaction(&FocusKey::Static));
+    assert!(comps.owner_uses_interaction(&FocusKey::Interactive));
+
+    let focus = |node: NodeId| ActionRequest {
+        action: Action::Focus,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: node,
+        data: None,
+    };
+
+    let r1 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
+    assert!(r1.consumed && r1.a11y_changed && !r1.needs_rebuild);
+
+    let r2 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
+    assert!(r2.consumed && !r2.a11y_changed && !r2.needs_rebuild);
+
+    let r3 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
+    assert!(r3.consumed && r3.a11y_changed && r3.needs_rebuild);
+
+    let r4 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
+    assert!(r4.consumed && !r4.a11y_changed && !r4.needs_rebuild);
+
+    let r5 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
+    assert!(r5.consumed && r5.a11y_changed && r5.needs_rebuild);
+
+    let r6 = comps.route_accessibility_action(&mut (), &focus(NodeId(99))).unwrap();
+    assert!(r6.consumed && r6.a11y_changed && !r6.needs_rebuild);
+}
+
+#[test]
 fn ctk_boundary_scan_enforces_clean_toolkit_rules() {
     use std::fs;
     use std::path::Path;
