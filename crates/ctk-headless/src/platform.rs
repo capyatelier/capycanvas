@@ -906,11 +906,17 @@ impl ShellBridge {
                 {
                     let mut dismiss = None;
                     let sink = self.content_sink.as_ref();
-                    if self.router.try_secondary_click(None, self.modifiers, now, |action| {
-                        if let Some(surface) = dispatch_content_action(sink, action) {
-                            dismiss = Some(surface);
-                        }
-                    }) {
+                    if self.router.try_secondary_click(
+                        PointerSource::Mouse { button: CtkMouseButton::Secondary },
+                        None,
+                        self.modifiers,
+                        now,
+                        |action| {
+                            if let Some(surface) = dispatch_content_action(sink, action) {
+                                dismiss = Some(surface);
+                            }
+                        },
+                    ) {
                         if let Some(surface) = dismiss {
                             self.close_popup_if_generation(
                                 to_headless_slot(surface.slot),

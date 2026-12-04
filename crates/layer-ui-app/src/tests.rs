@@ -4598,3 +4598,130 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     let _ = host.pointer_hover(Some([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]), 5_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Grab);
 }
+
+#[test]
+fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
+    use ctk::{Effect, MouseButton, PointerEvent, PointerPhase};
+    use ctk_scene::CursorIcon;
+
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let base_snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+
+    let grab = BubbleGrab::Variant {
+        variant: ToolVariant::BrushPreset { id: 1 },
+    };
+    for (phase, pos) in [
+        (ContactPhase::Down, [120.0, 200.0]),
+        (ContactPhase::Move, [400.0, 300.0]),
+        (ContactPhase::Up, [400.0, 300.0]),
+    ] {
+        let _ = session.dispatch(UiAction::Bubble {
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport },
+        });
+    }
+    let with_bubble = snap_from(&mut session, None, 2);
+    let bubble_id = with_bubble.bubbles[0].view.id;
+
+    let mut host = WorkspaceHost::new();
+    host.set_canvas_cursor_hint(CursorIcon::Hidden);
+    host.update_snapshot(with_bubble, 10_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    let b_tx = host
+        .transform(&crate::PropertyTarget::Bubble(bubble_id))
+        .expect("bubble transform");
+    let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
+    let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 20_000_000);
+    let _ = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [bc[0] + 45.0, bc[1] + 25.0],
+        viewport,
+        30_000_000,
+    );
+    assert!(host.has_pointer_capture());
+    assert!(host.has_active_drag());
+    assert!(host.active_direct_gesture().is_some());
+
+    let chord = host.dispatch_pointer(PointerEvent::mouse(
+        MouseButton::Middle,
+        PointerPhase::Up,
+        [bc[0] + 45.0, bc[1] + 25.0],
+        viewport,
+        35_000_000,
+    ));
+    assert!(!chord.consumed);
+    assert!(host.has_pointer_capture());
+    assert!(host.has_active_drag());
+
+    host.update_snapshot(base_snap, 40_000_000);
+    let rebuilt = host.build_scene(viewport, 1.0, Some(true), 40_000_000);
+    assert!(!host.has_pointer_capture());
+    assert!(!host.has_active_drag());
+    assert!(host.active_direct_gesture().is_none());
+    assert_eq!(host.desired_cursor(), CursorIcon::Hidden);
+    assert!(rebuilt.effects.contains(&Effect::ClearOverride(b_tx)));
+    assert!(rebuilt.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Bubble {
+            action: BubbleAction::Drag {
+                grab: BubbleGrab::Bubble { id },
+                phase: ContactPhase::Cancel,
+                ..
+            }
+        } if *id == bubble_id
+    )));
+}
+
+#[test]
+fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
+    use ctk::{KeyModifiers, LONG_PRESS_NS, PointerSource, SecondaryClickEvent};
+
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_id = snap.document.layers[0].id;
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let row = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
+    let pt = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+
+    let pen_mods = KeyModifiers { alt: true, ..KeyModifiers::default() };
+    let _ = host.pointer_hover_with(
+        Some(pt),
+        Some(PointerSource::Pen { tool_id: 42 }),
+        pen_mods,
+        1_000_000,
+    );
+    assert_eq!(host.last_hover_source(), Some(PointerSource::Pen { tool_id: 42 }));
+    assert_eq!(host.last_hover_modifiers(), pen_mods);
+
+    let _ = host.pen_event_with_tool(42, ContactPhase::Down, pt, viewport, 10_000_000);
+    assert!(host.has_pointer_capture());
+    assert!(host.has_active_drag());
+    let due = host.next_timer_ns().expect("pen hold must arm long-press timer");
+    assert_eq!(due, 10_000_000 + LONG_PRESS_NS);
+
+    let lp_out = host.tick_timers(due);
+    assert!(lp_out.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+    assert!(!host.has_pointer_capture());
+    assert!(!host.has_active_drag());
+
+    let _ = host.pen_event_with_tool(42, ContactPhase::Up, pt, viewport, due + 5_000_000);
+    assert!(host.close_menu_popup());
+
+    let sec = host.secondary_click_with(SecondaryClickEvent {
+        source: PointerSource::Mouse { button: ctk::MouseButton::Secondary },
+        pos: pt,
+        modifiers: KeyModifiers { shift: true, ..KeyModifiers::default() },
+        now_ns: due + 20_000_000,
+    });
+    assert!(sec.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+}

@@ -58,6 +58,7 @@ pub struct BuiltAppScene<A> {
     pub scene: SceneTransaction,
     pub motion: CompositorMotionState,
     pub actions: Vec<A>,
+    pub effects: Vec<Effect>,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
     pub animating: bool,
     pub ime_active: bool,
@@ -89,6 +90,7 @@ pub enum AppInput {
         now_ns: u64,
     },
     PointerSecondary {
+        source: PointerSource,
         pos: [f32; 2],
         modifiers: KeyModifiers,
         input_ns: u64,
@@ -148,6 +150,9 @@ pub enum AppInput {
         request: accesskit::ActionRequest,
         now_ns: u64,
     },
+    TimerTick {
+        now_ns: u64,
+    },
 }
 
 pub struct InputOutcome<A = ()> {
@@ -197,9 +202,6 @@ pub enum AppEvent<S = (), Q = ()> {
         now_ns: u64,
     },
     AnimationTick,
-    TimerTick {
-        now_ns: u64,
-    },
     Custom {
         query: Q,
         viewport: [f32; 2],
@@ -669,10 +671,10 @@ impl<App: CtkApp> UiLoop<App> {
                     contact: Some((contact, phase)),
                 }
             }
-            UiMsg::PointerSecondary { position_logical: pos, modifiers, input_ns } => {
+            UiMsg::PointerSecondary { source, position_logical: pos, modifiers, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(
-                    AppInput::PointerSecondary { pos, modifiers, input_ns, now_ns: now },
+                    AppInput::PointerSecondary { source, pos, modifiers, input_ns, now_ns: now },
                     input_ns,
                 )
             }
@@ -762,7 +764,10 @@ impl<App: CtkApp> UiLoop<App> {
             DispatchedMsg::Input { input, input_ns, input_seq, contact } => {
                 let out = self.app.handle_input(input);
                 if let Some((contact_id, phase)) = contact {
-                    if phase == PointerPhase::Down && out.consumed {
+                    if phase == PointerPhase::Down
+                        && out.consumed
+                        && self.active_direct_contact.is_none()
+                    {
                         self.active_direct_contact = Some(contact_id);
                     } else if matches!(
                         phase,
@@ -797,25 +802,9 @@ impl<App: CtkApp> UiLoop<App> {
         }
     }
 
-    fn dispatch_input_outcome(
-        &mut self,
-        out: InputOutcome<App::Action>,
-        input_ns: u64,
-        input_seq: u64,
-    ) {
-        if let Some(cmd) = out.window_command {
-            match cmd {
-                WindowCommand::Close => self.action_sink.on_request_close(),
-                WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
-                WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
-                WindowCommand::StartMove(grant) => self.shell.send(ShellCmd::StartMove(grant)),
-                WindowCommand::ShowWindowMenu { position } => {
-                    self.shell.send(ShellCmd::ShowWindowMenu(position));
-                }
-            }
-        }
+    fn send_effects(&mut self, effects: Vec<Effect>, input_ns: u64, input_seq: u64) {
         let scene_seq = self.scene_seq;
-        for effect in out.effects {
+        for effect in effects {
             let _ = match effect {
                 Effect::ScrollTo(key, offset_y) => {
                     self.shared.ui.direct_scrolls.lock().unwrap().sync_offset(
@@ -833,6 +822,26 @@ impl<App: CtkApp> UiLoop<App> {
                 Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
             };
         }
+    }
+
+    fn dispatch_input_outcome(
+        &mut self,
+        out: InputOutcome<App::Action>,
+        input_ns: u64,
+        input_seq: u64,
+    ) {
+        if let Some(cmd) = out.window_command {
+            match cmd {
+                WindowCommand::Close => self.action_sink.on_request_close(),
+                WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
+                WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
+                WindowCommand::StartMove(grant) => self.shell.send(ShellCmd::StartMove(grant)),
+                WindowCommand::ShowWindowMenu { position } => {
+                    self.shell.send(ShellCmd::ShowWindowMenu(position));
+                }
+            }
+        }
+        self.send_effects(out.effects, input_ns, input_seq);
         for action in out.actions {
             self.action_sink.send_action(action);
         }
@@ -866,8 +875,8 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         if let Some(deadline_ns) = self.app.next_timer_ns()
             && now_ns >= deadline_ns
         {
-            let out = self.app.notify(AppEvent::TimerTick { now_ns });
-            self.apply_notify_outcome(out);
+            let out = self.app.handle_input(AppInput::TimerTick { now_ns });
+            self.dispatch_input_outcome(out, now_ns, 0);
         }
     }
 
@@ -912,6 +921,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             for action in built.actions {
                 self.action_sink.send_action(action);
             }
+            self.send_effects(built.effects, latest_input_ns, 0);
             self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
             let _ = self.comp_tx.send(CompMsg::Scene {
                 scene_seq: self.scene_seq,
@@ -1522,6 +1532,14 @@ mod tests {
                     "a11y_action",
                     InputOutcome { actions: vec!["a11y"], ..Default::default() },
                 ),
+                AppInput::TimerTick { now_ns } => {
+                    self.timer_deadline_ns = None;
+                    self.timer_ticks.lock().unwrap().push(now_ns);
+                    if let Some(tx) = &self.timer_notify {
+                        let _ = tx.send(now_ns);
+                    }
+                    ("timer_tick", InputOutcome::default())
+                }
             };
             self.inputs.lock().unwrap().push(tag);
             out
@@ -1553,14 +1571,6 @@ mod tests {
                 }
                 AppEvent::AnimationTick => {
                     ("animation_tick", NotifyOutcome::rebuild(self.animating))
-                }
-                AppEvent::TimerTick { now_ns } => {
-                    self.timer_deadline_ns = None;
-                    self.timer_ticks.lock().unwrap().push(now_ns);
-                    if let Some(tx) = &self.timer_notify {
-                        let _ = tx.send(now_ns);
-                    }
-                    ("timer_tick", NotifyOutcome::default())
                 }
                 AppEvent::Custom { query: ToyQuery::Ping, .. } => {
                     ("custom", NotifyOutcome::rebuild(true))
@@ -1599,6 +1609,7 @@ mod tests {
                 scene: SceneTransaction::empty(Size::new(vp[0], vp[1]), scale),
                 motion: CompositorMotionState::new(),
                 actions: vec!["built"],
+                effects: Vec::new(),
                 direct_scroll_targets: vec![DirectScrollTarget {
                     key: ScrollAreaKey(5),
                     transform_id: self.scroll_tx,
@@ -1711,6 +1722,7 @@ mod tests {
 
         for msg in [
             UiMsg::PointerSecondary {
+                source: PointerSource::Mouse { button: MouseButton::Secondary },
                 position_logical: [12.0, 14.0],
                 modifiers: KeyModifiers::default(),
                 input_ns: 120,

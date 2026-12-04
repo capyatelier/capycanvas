@@ -1,8 +1,9 @@
 use std::cell::Cell;
-use ctk_scene::TransformId;
+use ctk_scene::{Rect, TransformId};
 
 use crate::motion::ScrollFlingAnim;
-use crate::pointer::allows_drag_scroll;
+use crate::mount::MountId;
+use crate::pointer::{LONG_PRESS_NS, LONG_PRESS_SLOP, allows_drag_scroll, allows_long_press};
 use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
@@ -29,7 +30,7 @@ pub enum PointerSource {
 impl PointerSource {
     pub(crate) fn matches_continuation(self, other: Self) -> bool {
         match (self, other) {
-            (Self::Mouse { .. }, Self::Mouse { .. }) => true,
+            (Self::Mouse { button: a }, Self::Mouse { button: b }) => a == b,
             (Self::Touch { id: a }, Self::Touch { id: b }) => a == b,
             (Self::Pen { tool_id: a }, Self::Pen { tool_id: b }) => a == b,
             _ => false,
@@ -85,15 +86,15 @@ impl std::fmt::Debug for PointerEvent {
 }
 
 impl PointerEvent {
-    pub const fn mouse(
-        button: MouseButton,
+    pub const fn from_source(
+        source: PointerSource,
         phase: PointerPhase,
         pos: [f32; 2],
         viewport: [f32; 2],
         now_ns: u64,
     ) -> Self {
         Self {
-            source: PointerSource::Mouse { button },
+            source,
             phase,
             pos,
             viewport,
@@ -101,6 +102,16 @@ impl PointerEvent {
             press_grant: Cell::new(None),
             now_ns,
         }
+    }
+
+    pub const fn mouse(
+        button: MouseButton,
+        phase: PointerPhase,
+        pos: [f32; 2],
+        viewport: [f32; 2],
+        now_ns: u64,
+    ) -> Self {
+        Self::from_source(PointerSource::Mouse { button }, phase, pos, viewport, now_ns)
     }
 
     pub const fn touch(
@@ -110,15 +121,7 @@ impl PointerEvent {
         viewport: [f32; 2],
         now_ns: u64,
     ) -> Self {
-        Self {
-            source: PointerSource::Touch { id },
-            phase,
-            pos,
-            viewport,
-            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
-            press_grant: Cell::new(None),
-            now_ns,
-        }
+        Self::from_source(PointerSource::Touch { id }, phase, pos, viewport, now_ns)
     }
 
     pub const fn pen(
@@ -128,15 +131,7 @@ impl PointerEvent {
         viewport: [f32; 2],
         now_ns: u64,
     ) -> Self {
-        Self {
-            source: PointerSource::Pen { tool_id },
-            phase,
-            pos,
-            viewport,
-            modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
-            press_grant: Cell::new(None),
-            now_ns,
-        }
+        Self::from_source(PointerSource::Pen { tool_id }, phase, pos, viewport, now_ns)
     }
 
     pub const fn cancel(pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
@@ -414,20 +409,48 @@ impl GestureArbiter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureTransition {
+    #[default]
+    Unchanged,
+    Started(PointerSource),
+    Released(PointerSource),
+    Cancelled(PointerSource),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ActiveCapture<K> {
-    owner: K,
-    source: PointerSource,
-    contact_gen: u64,
-    origin: [f32; 2],
-    current: [f32; 2],
-    started_ns: u64,
-    moved_past_slop: bool,
+pub(crate) struct ActiveCapture<K> {
+    pub(crate) owner: K,
+    pub(crate) mount_id: Option<MountId>,
+    pub(crate) source: PointerSource,
+    pub(crate) contact_gen: u64,
+    pub(crate) origin: [f32; 2],
+    pub(crate) current: [f32; 2],
+    pub(crate) viewport: [f32; 2],
+    pub(crate) modifiers: KeyModifiers,
+    pub(crate) hit_rect: Rect,
+    pub(crate) started_ns: u64,
+    pub(crate) moved_past_slop: bool,
+    pub(crate) long_press_due_ns: Option<u64>,
+}
+
+impl<K> ActiveCapture<K> {
+    pub(crate) fn cancel_event(&self, now_ns: u64) -> PointerEvent {
+        PointerEvent::from_source(
+            self.source,
+            PointerPhase::Cancel,
+            self.current,
+            self.viewport,
+            now_ns,
+        )
+        .with_modifiers(self.modifiers)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct InputDispatcher<K> {
     active_capture: Option<ActiveCapture<K>>,
+    long_press_consumed: Option<PointerSource>,
     next_contact_gen: u64,
     drag_slop: f32,
 }
@@ -440,7 +463,12 @@ impl<K> Default for InputDispatcher<K> {
 
 impl<K> InputDispatcher<K> {
     pub(crate) fn new() -> Self {
-        Self { active_capture: None, next_contact_gen: 1, drag_slop: DEFAULT_DRAG_SLOP }
+        Self {
+            active_capture: None,
+            long_press_consumed: None,
+            next_contact_gen: 1,
+            drag_slop: DEFAULT_DRAG_SLOP,
+        }
     }
 
     pub(crate) fn has_capture(&self) -> bool {
@@ -452,6 +480,31 @@ impl<K> InputDispatcher<K> {
         K: Clone,
     {
         self.active_capture.as_ref().map(|c| c.owner.clone())
+    }
+
+    pub(crate) fn captured_mount_id(&self) -> Option<MountId> {
+        self.active_capture.as_ref().and_then(|c| c.mount_id)
+    }
+
+    pub(crate) fn next_long_press_deadline_ns(&self) -> Option<u64> {
+        self.active_capture.as_ref().and_then(|c| c.long_press_due_ns)
+    }
+
+    pub(crate) fn cancel_long_press(&mut self) -> bool {
+        self.active_capture
+            .as_mut()
+            .and_then(|c| c.long_press_due_ns.take())
+            .is_some()
+    }
+
+    pub(crate) fn take_due_long_press(&mut self, now_ns: u64) -> Option<ActiveCapture<K>> {
+        let due = self.active_capture.as_ref()?.long_press_due_ns?;
+        if now_ns < due {
+            return None;
+        }
+        let cap = self.active_capture.take()?;
+        self.long_press_consumed = Some(cap.source);
+        Some(cap)
     }
 
     pub(crate) fn clear_capture_if(&mut self, mut pred: impl FnMut(&K) -> bool) -> bool {
@@ -470,26 +523,29 @@ impl<K> InputDispatcher<K> {
 
     pub(crate) fn cancel_active<I>(
         &mut self,
-        cancel_fn: impl FnOnce(K) -> Update<I>,
-    ) -> Update<I>
+        now_ns: u64,
+        cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
+    ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
     {
         let Some(cap) = self.active_capture.take() else {
-            return Update::ignored();
+            return (Update::ignored(), CaptureTransition::Unchanged);
         };
-        cancel_fn(cap.owner)
+        let ev = cap.cancel_event(now_ns);
+        (cancel_fn(cap.owner, &ev), CaptureTransition::Cancelled(cap.source))
     }
 
     #[cfg(test)]
     pub(crate) fn on_popup_opened<I>(
         &mut self,
-        cancel_fn: impl FnOnce(K) -> Update<I>,
-    ) -> Update<I>
+        now_ns: u64,
+        cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
+    ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
     {
-        self.cancel_active(cancel_fn)
+        self.cancel_active(now_ns, cancel_fn)
     }
 
     pub(crate) fn dispatch_pointer<I, FHit, FRoute>(
@@ -497,85 +553,135 @@ impl<K> InputDispatcher<K> {
         event: PointerEvent,
         hit_fn: FHit,
         mut route_fn: FRoute,
-    ) -> Update<I>
+    ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
-        FHit: FnOnce([f32; 2]) -> Option<K>,
+        FHit: FnOnce([f32; 2]) -> Option<(K, Option<MountId>, Rect)>,
         FRoute: FnMut(K, &PointerEvent) -> Update<I>,
     {
+        if let Some(consumed_src) = self.long_press_consumed
+            && consumed_src.matches_continuation(event.source)
+        {
+            match event.phase {
+                PointerPhase::Move => return (Update::consumed(), CaptureTransition::Unchanged),
+                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
+                    self.long_press_consumed = None;
+                    return (Update::consumed(), CaptureTransition::Unchanged);
+                }
+                PointerPhase::Down => {
+                    self.long_press_consumed = None;
+                }
+            }
+        }
         match event.phase {
             PointerPhase::Down => {
                 if matches!(
                     event.source,
                     PointerSource::Mouse { button } if button != MouseButton::Primary
                 ) {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 if event.source.is_touch() && self.active_capture.is_some() {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 let mut combined = Update::ignored();
+                let mut cancelled_stale = None;
                 if let Some(stale) = self.active_capture.take() {
-                    let cancel_ev = PointerEvent {
-                        source: stale.source,
-                        ..event.with_phase(PointerPhase::Cancel)
-                    };
+                    let cancel_ev = stale.cancel_event(event.now_ns);
+                    cancelled_stale = Some(stale.source);
                     combined.merge(route_fn(stale.owner, &cancel_ev));
                 }
-                let Some(owner) = hit_fn(event.pos) else {
-                    return combined;
+                let Some((owner, mount_id, hit_rect)) = hit_fn(event.pos) else {
+                    let transition = cancelled_stale
+                        .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
+                    return (combined, transition);
                 };
                 let resp = route_fn(owner.clone(), &event);
-                if resp.capture == CaptureAction::Request {
+                let transition = if resp.capture == CaptureAction::Request {
                     let contact_gen = self.alloc_contact_gen();
+                    let long_press_due_ns = allows_long_press(event.source)
+                        .then(|| event.now_ns.saturating_add(LONG_PRESS_NS));
                     self.active_capture = Some(ActiveCapture {
                         owner,
+                        mount_id,
                         source: event.source,
                         contact_gen,
                         origin: event.pos,
                         current: event.pos,
+                        viewport: event.viewport,
+                        modifiers: event.modifiers,
+                        hit_rect,
                         started_ns: event.now_ns,
                         moved_past_slop: false,
+                        long_press_due_ns,
                     });
-                }
+                    CaptureTransition::Started(event.source)
+                } else {
+                    cancelled_stale
+                        .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled)
+                };
                 combined.merge(resp);
-                combined
+                (combined, transition)
             }
             PointerPhase::Move => {
                 let Some(cap) = self.active_capture.as_mut() else {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 };
                 if !cap.source.matches_continuation(event.source) {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 cap.current = event.pos;
-                if (event.pos[0] - cap.origin[0]).hypot(event.pos[1] - cap.origin[1])
-                    >= self.drag_slop
-                {
+                cap.viewport = event.viewport;
+                cap.modifiers = event.modifiers;
+                let dist = (event.pos[0] - cap.origin[0]).hypot(event.pos[1] - cap.origin[1]);
+                if dist >= self.drag_slop {
                     cap.moved_past_slop = true;
+                }
+                if dist >= LONG_PRESS_SLOP {
+                    cap.long_press_due_ns = None;
                 }
                 let owner = cap.owner.clone();
                 let resp = route_fn(owner, &event);
                 if resp.capture == CaptureAction::Release {
-                    self.active_capture = None;
+                    let src = self.active_capture.take().unwrap().source;
+                    return (resp, CaptureTransition::Released(src));
                 }
-                resp
+                (resp, CaptureTransition::Unchanged)
             }
             PointerPhase::Up | PointerPhase::Cancel => {
                 let Some(cap) = self.active_capture.as_ref() else {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 };
                 if !cap.source.matches_continuation(event.source) {
-                    return Update::ignored();
+                    return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                let owner = self.active_capture.take().unwrap().owner;
-                route_fn(owner, &event)
+                let cap = self.active_capture.take().unwrap();
+                let resp = route_fn(cap.owner, &event);
+                let transition = if event.phase == PointerPhase::Up {
+                    CaptureTransition::Released(cap.source)
+                } else {
+                    CaptureTransition::Cancelled(cap.source)
+                };
+                (resp, transition)
             }
             PointerPhase::Leave => {
-                let Some(cap) = self.active_capture.take() else {
-                    return Update::ignored();
-                };
-                route_fn(cap.owner, &event)
+                if self
+                    .active_capture
+                    .as_ref()
+                    .is_none_or(|cap| !cap.source.matches_continuation(event.source))
+                {
+                    return (Update::ignored(), CaptureTransition::Unchanged);
+                }
+                let cap = self.active_capture.take().unwrap();
+                let leave_ev = PointerEvent::from_source(
+                    cap.source,
+                    PointerPhase::Leave,
+                    event.pos,
+                    event.viewport,
+                    event.now_ns,
+                )
+                .with_modifiers(event.modifiers);
+                (route_fn(cap.owner, &leave_ev), CaptureTransition::Cancelled(cap.source))
             }
         }
     }

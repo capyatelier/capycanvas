@@ -1433,6 +1433,25 @@ impl ShellState {
             modifiers,
             time: InputTimestamp::same(now),
         });
+        if pressed
+            && button == MouseButton::Secondary
+            && self.router.pointer_surface().is_none()
+        {
+            let mut actions = Vec::new();
+            let handled = self.router.try_secondary_click(
+                PointerSource::Mouse { button: MouseButton::Secondary },
+                Some(pos_logical),
+                modifiers,
+                now,
+                |act| actions.push(act),
+            );
+            for action in actions {
+                self.dispatch_router_action(action);
+            }
+            if handled {
+                return;
+            }
+        }
         self.route_input(RouterInput::PointerButton {
             button,
             pressed,

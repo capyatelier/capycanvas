@@ -853,12 +853,17 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dispatch_pointer(ev);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PointerSecondary { pos, modifiers: _, input_ns: _, now_ns } => {
-                let out = self.host.secondary_click(pos, now_ns);
+            AppInput::PointerSecondary { source, pos, modifiers, input_ns, now_ns } => {
+                let out = self.host.secondary_click_with(ctk::SecondaryClickEvent {
+                    source,
+                    pos,
+                    modifiers,
+                    now_ns: input_ns,
+                });
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PointerHover { pos, source: _, modifiers: _, input_ns: _, now_ns } => {
-                let out = self.host.pointer_hover(pos, now_ns);
+            AppInput::PointerHover { pos, source, modifiers, input_ns: _, now_ns } => {
+                let out = self.host.pointer_hover_with(pos, source, modifiers, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Touch { id, phase, pos, viewport, press_grant, input_ns, now_ns } => {
@@ -914,6 +919,10 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.apply_accessibility_action(request, now_ns);
                 self.convert_outcome(out, now_ns)
             }
+            AppInput::TimerTick { now_ns } => {
+                let out = self.host.tick_timers(now_ns);
+                self.convert_outcome(out, now_ns)
+            }
         }
     }
 
@@ -927,7 +936,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::WindowChrome(chrome) => {
                 let changed = self.host.set_window_chrome(chrome);
-                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::TextureReady { key, texture_id } => {
                 let changed = match key.namespace {
@@ -954,17 +963,9 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::CompositorSettled { now_ns } => {
                 let changed = self.host.on_compositor_settled(now_ns);
-                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::AnimationTick => AppDirty::default().into(),
-            AppEvent::TimerTick { now_ns } => {
-                let out = self.host.tick_timers(now_ns);
-                AppDirty {
-                    rebuild: out.needs_rebuild,
-                    a11y: out.a11y_changed,
-                }
-                .into()
-            }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
@@ -985,7 +986,7 @@ impl CtkApp for CapyCtkApp {
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
                         let changed = self.host.set_workspace_close_recovery(open);
-                        AppDirty { rebuild: changed, a11y: changed, ..Default::default() }
+                        AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::FocusCanvas => {
                         AppDirty { a11y: self.host.focus_canvas(), ..Default::default() }
@@ -1041,7 +1042,14 @@ impl CtkApp for CapyCtkApp {
         let built = self
             .host
             .build_scene(vp, scale, dark_theme_override_from_env(), now_ns);
-        let mut actions = Vec::new();
+        let mut actions: Vec<CapyAction> = built
+            .actions
+            .into_iter()
+            .map(|action| {
+                let seq = self.host.next_action_seq();
+                CapyAction::Ui { action, seq, accepted_ns: now_ns }
+            })
+            .collect();
         if built.navigator_overviews != self.navigator_overviews {
             self.navigator_overviews.clone_from(&built.navigator_overviews);
             actions.push(CapyAction::NavigatorOverviews(built.navigator_overviews));
@@ -1058,6 +1066,7 @@ impl CtkApp for CapyCtkApp {
             scene: built.scene,
             motion: built.motion,
             actions,
+            effects: built.effects,
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating: false,
             ime_active: self.host.is_renaming_layer(),

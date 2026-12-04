@@ -6,7 +6,7 @@ use accesskit::{ActionRequest, NodeId};
 use ctk_scene::{CursorIcon, Rect};
 
 use crate::component::{Component, ComponentInput, Components};
-use crate::dispatch::{Effect, PointerEvent, PointerPhase};
+use crate::dispatch::{CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::{PlatformReconciler, ShellEpochs};
 use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
@@ -14,8 +14,9 @@ use crate::interaction::Interaction;
 use crate::motion::{AnimTarget, CompositorMotionState, DirectScrollTarget};
 use crate::mount::MountId;
 use crate::overlay::stack::{PopupItemSpec, PopupStack};
-use crate::pointer::{LongPressEvent, PointerSession, resolve_cursor};
+use crate::pointer::{SecondaryClickEvent, allows_hover, resolve_cursor};
 use crate::style::{MenuStyle, TooltipStyle};
+use crate::text_edit::KeyModifiers;
 use crate::update::Update;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 use crate::window_chrome::{
@@ -64,7 +65,6 @@ pub struct WindowShell<PK, PM, G, T, O> {
     pub window_chrome: WindowChromeInteraction,
     pub epochs: ShellEpochs,
     pub reconciler: PlatformReconciler,
-    pub pointer: PointerSession,
     pub last_viewport: [f32; 2],
     pub last_scale: f32,
     pub next_action_seq: u64,
@@ -73,6 +73,8 @@ pub struct WindowShell<PK, PM, G, T, O> {
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
     capture_cursor: Option<CursorIcon>,
+    last_hover_source: Option<PointerSource>,
+    last_hover_modifiers: KeyModifiers,
     header_key: O,
     popup_key: O,
     window_controls: [T; 3],
@@ -99,7 +101,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             window_chrome: WindowChromeInteraction::new(),
             epochs: ShellEpochs::default(),
             reconciler: PlatformReconciler::new(),
-            pointer: PointerSession::new(),
             last_viewport: [1200.0, 900.0],
             last_scale: 1.0,
             next_action_seq: 1,
@@ -108,10 +109,20 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
             capture_cursor: None,
+            last_hover_source: None,
+            last_hover_modifiers: KeyModifiers::default(),
             header_key,
             popup_key,
             window_controls,
         }
+    }
+
+    pub fn last_hover_source(&self) -> Option<PointerSource> {
+        self.last_hover_source
+    }
+
+    pub fn last_hover_modifiers(&self) -> KeyModifiers {
+        self.last_hover_modifiers
     }
 
     pub fn next_action_seq(&mut self) -> u64 {
@@ -163,25 +174,38 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         true
     }
 
-    pub fn next_timer_ns(&self) -> Option<u64> {
-        match (self.popups.next_timer_ns(), self.pointer.next_timer_ns()) {
+    pub fn next_timer_ns<C: Component>(&self, components: &Components<C>) -> Option<u64> {
+        match (self.popups.next_timer_ns(), components.next_timer_ns()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         }
     }
 
-    pub fn tick_timers(
+    pub fn apply_capture_transition<Msg>(
         &mut self,
-        now_ns: u64,
-        tooltip_style: &TooltipStyle,
-    ) -> (bool, Option<LongPressEvent>) {
-        let tooltip_opened = self.popups.tick_tooltip(now_ns, tooltip_style);
-        if tooltip_opened {
-            self.epochs.bump_popup();
+        transition: CaptureTransition,
+        down_cursor: Option<CursorIcon>,
+        out: &mut WindowOutcome<Msg>,
+    ) where
+        G: Copy + Eq + Hash,
+    {
+        match transition {
+            CaptureTransition::Started(_) => {
+                if self.set_capture_cursor(down_cursor.or(self.hovered_cursor)) {
+                    out.cursor_changed = true;
+                }
+            }
+            CaptureTransition::Released(_) | CaptureTransition::Cancelled(_) => {
+                if self.set_capture_cursor(None) {
+                    out.cursor_changed = true;
+                }
+                if self.settle_moving_glass() {
+                    out.glass_changed = true;
+                }
+            }
+            CaptureTransition::Unchanged => {}
         }
-        let long_press = self.pointer.on_timer(now_ns);
-        (tooltip_opened, long_press)
     }
 
     pub fn settle_moving_glass(&mut self) -> bool
@@ -358,34 +382,14 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         out
     }
 
-    pub fn secondary_click<C: Component<Key = O>, Msg>(
-        &mut self,
-        components: &mut Components<C>,
-        pos: [f32; 2],
-        is_drag_region: impl FnOnce(&T) -> bool,
-    ) -> WindowOutcome<Msg> {
-        let mut out = WindowOutcome::default();
-        if self.dismiss_all_popups(components) {
-            out.popup_changed = true;
-            out.a11y_changed = true;
-            out.cursor_changed = true;
-        }
-        self.window_chrome.clear_pending_move();
-        if let Some((_, target, _)) = self.hits.hit_test(pos) {
-            out.consumed = true;
-            if is_drag_region(target) {
-                out.window_command = self.window_chrome.drag_region_secondary_click(pos);
-            }
-        }
-        out
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_hover<C: Component<Key = O, Target = T>, Msg>(
         &mut self,
         components: &mut Components<C>,
         has_active_drag: bool,
         pos: Option<[f32; 2]>,
+        source: Option<PointerSource>,
+        modifiers: KeyModifiers,
         scrolls: &[ScrollHitOffset],
         now_ns: u64,
         tooltip_for: impl FnOnce(&T) -> Option<String>,
@@ -395,14 +399,21 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         T: Clone + PartialEq,
     {
         let mut out = WindowOutcome::default();
+        let effective_pos = pos.filter(|_| source.is_none_or(allows_hover));
+        self.last_hover_source = effective_pos.and(source);
+        self.last_hover_modifiers = modifiers;
         let prev_cursor = self.desired_cursor();
         let prev_wc = self.window_control_states(components);
         let prev_hover_owner = components.hovered().map(|(k, _)| k.clone());
         let hover_changed = if self.popups.top_menu().is_none() {
-            let next_hover = pos
+            let next_hover = effective_pos
                 .filter(|_| !has_active_drag)
-                .and_then(|pt| self.hits.hit_test_owned_scrolled(pt, scrolls).map(|(_, o, t, _)| (o, t.clone())));
-            let next_cursor = pos
+                .and_then(|pt| {
+                    self.hits
+                        .hit_test_owned_scrolled(pt, scrolls)
+                        .map(|(_, o, t, _)| (o, t.clone()))
+                });
+            let next_cursor = effective_pos
                 .filter(|_| !has_active_drag)
                 .and_then(|pt| self.hits.cursor_at(pt, scrolls));
             self.set_hovered_cursor(next_cursor);
@@ -425,7 +436,8 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if self.desired_cursor() != prev_cursor {
             out.cursor_changed = true;
         }
-        let Some(pt) = pos.filter(|_| self.popups.top_menu().is_none() && !has_active_drag) else {
+        let Some(pt) = effective_pos.filter(|_| self.popups.top_menu().is_none() && !has_active_drag)
+        else {
             if self.popups.close_tooltip() {
                 out.popup_changed = true;
                 out.a11y_changed = true;
@@ -499,7 +511,7 @@ impl<PK, PM, G, T, O> AsMut<Self> for WindowShell<PK, PM, G, T, O> {
 pub fn cancel_active_capture<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
-    event: &PointerEvent,
+    now_ns: u64,
     out: &mut WindowOutcome<C::Msg>,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) where
@@ -508,19 +520,13 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let upd = {
+    let (upd, transition) = {
         let mut ctx = make_ctx(state);
-        components.cancel_capture(&mut ctx, event)
+        components.cancel_capture_now(&mut ctx, now_ns)
     };
     let shell = state.as_mut();
-    shell.pointer.on_end(event.source, PointerPhase::Cancel);
-    if shell.set_capture_cursor(None) {
-        out.cursor_changed = true;
-    }
+    shell.apply_capture_transition(transition, None, out);
     shell.apply_update(components, upd, out);
-    if shell.settle_moving_glass() {
-        out.glass_changed = true;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -534,6 +540,7 @@ pub fn open_menu_popup<C, S, PK, PM, G>(
     style: &MenuStyle,
     input_ns: u64,
     opener: Option<(MountId, Option<NodeId>)>,
+    out: &mut WindowOutcome<C::Msg>,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> bool
 where
@@ -542,46 +549,54 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let ev = PointerEvent::cancel([anchor.x, anchor.y], state.as_mut().last_viewport, input_ns);
-    let mut scratch = WindowOutcome::default();
-    cancel_active_capture(components, state, &ev, &mut scratch, make_ctx);
+    cancel_active_capture(components, state, input_ns, out, make_ctx);
     let shell = state.as_mut();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
     shell.popups.set_opener(opener);
     components.clear_hover_for(&shell.popup_key);
-    shell.set_hovered_cursor(Some(CursorIcon::Default));
+    if shell.set_hovered_cursor(Some(CursorIcon::Default)) {
+        out.cursor_changed = true;
+    }
     shell.epochs.bump_popup();
-    scratch.glass_changed
+    out.popup_changed = true;
+    out.a11y_changed = true;
+    true
 }
 
 pub fn close_menu_popup<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
+    now_ns: u64,
+    out: &mut WindowOutcome<C::Msg>,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) -> (bool, bool)
+) -> bool
 where
     C: Component,
     C::Target: Clone + PartialEq,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let ev = PointerEvent::cancel([0.0, 0.0], state.as_mut().last_viewport, 0);
-    let mut scratch = WindowOutcome::default();
-    cancel_active_capture(components, state, &ev, &mut scratch, make_ctx);
+    cancel_active_capture(components, state, now_ns, out, make_ctx);
     let shell = state.as_mut();
     components.clear_hover_for(&shell.popup_key);
-    shell.set_hovered_cursor(None);
+    if shell.set_hovered_cursor(None) {
+        out.cursor_changed = true;
+    }
     let closed = shell.popups.close_menu();
     if closed {
         shell.epochs.bump_popup();
+        out.popup_changed = true;
+        out.a11y_changed = true;
+        out.cursor_changed = true;
     }
-    (closed, scratch.glass_changed)
+    closed
 }
 
 pub fn popup_pointer_click<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
     pos: [f32; 2],
+    now_ns: u64,
     map_action: impl FnOnce(PM) -> C::Msg,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
@@ -596,14 +611,92 @@ where
         return state.as_mut().activate_popup_item(components, idx, map_action);
     }
     let mut out = WindowOutcome::default();
-    let (closed, glass_changed) = close_menu_popup(components, state, make_ctx);
-    out.glass_changed = glass_changed;
-    if closed {
-        out.popup_changed = true;
-        out.a11y_changed = true;
-        out.cursor_changed = true;
+    if close_menu_popup(components, state, now_ns, &mut out, make_ctx) {
         out.consumed = true;
     }
+    out
+}
+
+pub fn dispatch_timers<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    now_ns: u64,
+    tooltip_style: &TooltipStyle,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) -> WindowOutcome<C::Msg>
+where
+    C: Component,
+    C::Target: Clone + PartialEq,
+    G: Copy + Eq + Hash,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let mut out = WindowOutcome::default();
+    let prev_cursor = {
+        let shell = state.as_mut();
+        if shell.popups.tick_tooltip(now_ns, tooltip_style) {
+            shell.epochs.bump_popup();
+            out.popup_changed = true;
+            out.a11y_changed = true;
+        }
+        shell.desired_cursor()
+    };
+    let (upd, transition) = {
+        let mut ctx = make_ctx(state);
+        components.tick_long_press(&mut ctx, now_ns)
+    };
+    let shell = state.as_mut();
+    shell.apply_capture_transition(transition, None, &mut out);
+    shell.apply_update(components, upd, &mut out);
+    if shell.desired_cursor() != prev_cursor {
+        out.cursor_changed = true;
+    }
+    out
+}
+
+pub fn dispatch_secondary_click<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    scrolls: &[ScrollHitOffset],
+    event: SecondaryClickEvent,
+    is_drag_region: impl FnOnce(&S, &C::Target) -> bool,
+    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+) -> WindowOutcome<C::Msg>
+where
+    C: Component,
+    C::Target: Clone + PartialEq,
+    G: Copy + Eq + Hash,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let mut out = WindowOutcome::default();
+    let hit = {
+        let shell = state.as_mut();
+        if shell.dismiss_all_popups(components) {
+            out.popup_changed = true;
+            out.a11y_changed = true;
+            out.cursor_changed = true;
+        }
+        shell.window_chrome.clear_pending_move();
+        shell.hits.routed_hit_scrolled(event.pos, scrolls)
+    };
+    let Some((routed, rect)) = hit else {
+        return out;
+    };
+    if is_drag_region(&*state, &routed.target) {
+        out.consumed = true;
+        out.window_command = state.as_mut().window_chrome.drag_region_secondary_click(event.pos);
+        return out;
+    }
+    let upd = {
+        let mut ctx = make_ctx(state, scrolls);
+        components.route_input(
+            &routed.owner,
+            &mut ctx,
+            Some(&routed),
+            rect,
+            ComponentInput::SecondaryClick(event),
+        )
+    };
+    state.as_mut().apply_update(components, upd, &mut out);
     out
 }
 
@@ -660,22 +753,12 @@ where
             ),
         )
     };
-    let (source, phase) = (event.source, event.phase);
-    let upd = {
+    let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_pointer_with_hit(&mut ctx, event, hit_for_event)
+        components.route_pointer_with_hit_tracked(&mut ctx, event, hit_for_event)
     };
-    let requests_capture = upd.requests_capture();
-    let releases_capture = upd.releases_capture();
     let shell = state.as_mut();
-    if requests_capture {
-        shell.set_capture_cursor(down_cursor.or(shell.hovered_cursor));
-    } else if releases_capture
-        || matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
-    {
-        shell.set_capture_cursor(None);
-        shell.pointer.on_end(source, phase);
-    }
+    shell.apply_capture_transition(transition, down_cursor, &mut out);
     if shell.window_control_states(components) != prev_wc {
         out.needs_rebuild = true;
         shell.epochs.bump_interaction();
@@ -684,18 +767,13 @@ where
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
-    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave)
-        && shell.settle_moving_glass()
-    {
-        out.glass_changed = true;
-    }
     out
 }
 
 pub fn dispatch_leave<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
-    viewport: [f32; 2],
+    _viewport: [f32; 2],
     now_ns: u64,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
@@ -705,7 +783,6 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let event = PointerEvent::leave(viewport, now_ns);
     let mut out = WindowOutcome::default();
     let (prev_wc, prev_cursor) = {
         let shell = state.as_mut();
@@ -716,7 +793,7 @@ where
         }
         (shell.window_control_states(components), shell.desired_cursor())
     };
-    cancel_active_capture(components, state, &event, &mut out, make_ctx);
+    cancel_active_capture(components, state, now_ns, &mut out, make_ctx);
     components.route_hover(None);
     let shell = state.as_mut();
     shell.set_hovered_cursor(None);

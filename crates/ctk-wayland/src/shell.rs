@@ -5,8 +5,8 @@ use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use ctk::{
-    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PressAuthority,
-    PressGrant, TiledEdges, WindowCapabilities,
+    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource,
+    PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
@@ -1001,6 +1001,7 @@ impl ShellState {
 
     fn try_secondary_click(
         &mut self,
+        source: PointerSource,
         position_logical: Option<[f32; 2]>,
         modifiers: KeyModifiers,
         input_ns: u64,
@@ -1010,7 +1011,7 @@ impl ShellState {
         let sink = self.content_sink.as_ref();
         let handled = self
             .router
-            .try_secondary_click(position_logical, modifiers, input_ns, |action| {
+            .try_secondary_click(source, position_logical, modifiers, input_ns, |action| {
                 if let Some(surface) = dispatch_content_action(sink, action) {
                     dismiss = Some(surface);
                 }
@@ -2213,7 +2214,13 @@ impl Dispatch<WlPointer, ()> for ShellState {
                             press_grant = Some(state.serials.record_pointer_primary(seat_id, serial));
                         }
                     } else if button == 273
-                        && state.try_secondary_click(None, modifiers, event_ns, conn)
+                        && state.try_secondary_click(
+                            PointerSource::Mouse { button: MouseButton::Secondary },
+                            None,
+                            modifiers,
+                            event_ns,
+                            conn,
+                        )
                     {
                         state.serials.record_pointer_secondary(serial);
                         return;
@@ -2863,6 +2870,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             if let Some(serial) = pen_secondary_serial
                                 && popup_surface.is_none()
                                 && state.try_secondary_click(
+                                    PointerSource::Pen { tool_id },
                                     Some(committed.logical_position),
                                     modifiers,
                                     now,
@@ -2884,6 +2892,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     } else if let Some(serial) = pen_secondary_serial {
                         let modifiers = state.current_modifiers();
                         if state.try_secondary_click(
+                            PointerSource::Pen { tool_id },
                             Some(committed.logical_position),
                             modifiers,
                             now,
@@ -2902,7 +2911,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
                 if let Some(removed) = state.tablet.tools.remove(&tid) {
                     state.serials.clear_pen_down(removed.device_id);
-                    state.router.pen_removed(removed.device_id);
+                    state.router.pen_removed(removed.device_id, monotonic_ns());
                 }
                 tool.destroy();
             }

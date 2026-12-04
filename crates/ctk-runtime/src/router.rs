@@ -292,11 +292,15 @@ impl InputRouter {
 
     pub fn try_secondary_click(
         &mut self,
+        source: PointerSource,
         position_logical: Option<[f32; 2]>,
         modifiers: KeyModifiers,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> bool {
+        if matches!(source, PointerSource::Mouse { .. }) && self.pointer_capture.is_some() {
+            return false;
+        }
         let pos = position_logical.unwrap_or(self.pointer_logical);
         if !self.hits_ui(pos) {
             return false;
@@ -306,6 +310,7 @@ impl InputRouter {
         }
         self.note_ui_input(input_ns);
         self.ui_tx.send(ShellUiMsg::PointerSecondary {
+            source,
             position_logical: pos,
             modifiers,
             input_ns,
@@ -637,73 +642,75 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
-                if let Some(ps) = self.pointer_surface {
-                    if pressed {
-                        if button == MouseButton::Primary && self.matches_popup(ps) {
-                            self.pointer_capture = Some((CaptureTarget::Popup(ps), button));
-                            self.note_ui_input(time.ui_ns);
-                            self.ui_tx.send(ShellUiMsg::PopupPointerClick {
-                                slot: ps.slot,
-                                generation: ps.generation,
-                                source: PointerSource::Mouse { button },
-                                position_logical: self.pointer_logical,
-                                input_ns: time.ui_ns,
-                            });
-                        }
-                    } else if matches!(
-                        self.pointer_capture,
-                        Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _))
-                    ) {
-                        self.pointer_capture = None;
+                if let Some((active_target, active_button)) = self.pointer_capture {
+                    if pressed || button != active_button {
+                        return;
+                    }
+                    self.pointer_capture = None;
+                    let pos = self.pointer_logical;
+                    match active_target {
+                        CaptureTarget::Ui => self.deliver_ui_pointer(
+                            PointerPhase::Up,
+                            PointerSource::Mouse { button },
+                            pos,
+                            modifiers,
+                            None,
+                            time.ui_ns,
+                        ),
+                        CaptureTarget::Content => emit(RouterAction::ContentPointer {
+                            id: 1,
+                            phase: PointerPhase::Up,
+                            button,
+                            position_physical: [pos[0] * scale, pos[1] * scale],
+                            time_ns: time.content_ns,
+                        }),
+                        CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
                     }
                     return;
                 }
-                if pressed && self.menu_generation.is_some() {
+                if !pressed {
+                    return;
+                }
+                if let Some(ps) = self.pointer_surface {
+                    if button == MouseButton::Primary && self.matches_popup(ps) {
+                        self.pointer_capture = Some((CaptureTarget::Popup(ps), button));
+                        self.note_ui_input(time.ui_ns);
+                        self.ui_tx.send(ShellUiMsg::PopupPointerClick {
+                            slot: ps.slot,
+                            generation: ps.generation,
+                            source: PointerSource::Mouse { button },
+                            position_logical: self.pointer_logical,
+                            input_ns: time.ui_ns,
+                        });
+                    } else if self.matches_popup(ps) {
+                        self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
+                    }
+                    return;
+                }
+                if self.menu_generation.is_some() {
                     self.dismiss_popup(PopupSlot::Menu, &mut emit);
                     self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
                     return;
                 }
-                if !pressed
-                    && matches!(
-                        self.pointer_capture,
-                        Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _))
-                    )
-                {
-                    self.pointer_capture = None;
-                    return;
-                }
                 let pos = self.pointer_logical;
-                let target = if pressed {
-                    let target = if self.hits_ui(pos) {
-                        CaptureTarget::Ui
-                    } else {
-                        CaptureTarget::Content
-                    };
-                    self.pointer_capture = Some((target, button));
-                    target
+                let target = if self.hits_ui(pos) {
+                    CaptureTarget::Ui
                 } else {
-                    let Some((target, _)) = self.pointer_capture.take() else {
-                        return;
-                    };
-                    target
+                    CaptureTarget::Content
                 };
-                let phase = if pressed {
-                    PointerPhase::Down
-                } else {
-                    PointerPhase::Up
-                };
+                self.pointer_capture = Some((target, button));
                 match target {
                     CaptureTarget::Ui => self.deliver_ui_pointer(
-                        phase,
+                        PointerPhase::Down,
                         PointerSource::Mouse { button },
                         pos,
                         modifiers,
-                        if pressed { press_grant } else { None },
+                        press_grant,
                         time.ui_ns,
                     ),
                     CaptureTarget::Content => emit(RouterAction::ContentPointer {
                         id: 1,
-                        phase,
+                        phase: PointerPhase::Down,
                         button,
                         position_physical: [pos[0] * scale, pos[1] * scale],
                         time_ns: time.content_ns,
@@ -1116,8 +1123,18 @@ impl InputRouter {
     }
 
     pub fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
-        if self.pen_captures.remove(&tool_id).is_some() {
+        if let Some((last_pos, target)) = self.pen_captures.remove(&tool_id) {
             self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
+            if target == CaptureTarget::Ui {
+                self.deliver_ui_pointer(
+                    PointerPhase::Cancel,
+                    PointerSource::Pen { tool_id },
+                    last_pos,
+                    KeyModifiers::default(),
+                    None,
+                    input_ns,
+                );
+            }
         }
         if self.pen_over_chrome {
             self.pen_over_chrome = false;
@@ -1131,9 +1148,28 @@ impl InputRouter {
         emit(RouterAction::ContentPointerHover(None));
     }
 
-    pub fn pen_removed(&mut self, tool_id: u64) {
-        if self.pen_captures.remove(&tool_id).is_some() {
+    pub fn pen_removed(&mut self, tool_id: u64, input_ns: u64) {
+        if let Some((last_pos, target)) = self.pen_captures.remove(&tool_id) {
             self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
+            if target == CaptureTarget::Ui {
+                self.deliver_ui_pointer(
+                    PointerPhase::Cancel,
+                    PointerSource::Pen { tool_id },
+                    last_pos,
+                    KeyModifiers::default(),
+                    None,
+                    input_ns,
+                );
+            }
+        }
+        if self.pen_over_chrome {
+            self.pen_over_chrome = false;
+            self.ui_tx.send(ShellUiMsg::PointerHover {
+                position_logical: None,
+                source: None,
+                modifiers: KeyModifiers::default(),
+                input_ns,
+            });
         }
     }
 }
@@ -1554,6 +1590,15 @@ mod tests {
         let mut leave_actions = Vec::new();
         f.router.pen_leave(2, 228, |a| leave_actions.push(a));
         assert_eq!(leave_actions, vec![RouterAction::ContentPointerHover(None)]);
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Cancel,
+                source: PointerSource::Pen { tool_id: 2 },
+                position_logical: [500.0, 500.0],
+                ..
+            }
+        ));
         assert_eq!(f.pen(2, PenContactPhase::Hover, [500.0, 500.0], 230), (true, vec![]));
         assert_eq!(
             f.pen(2, PenContactPhase::Hover, [50.0, 50.0], 235),
@@ -2186,5 +2231,123 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mouse_chord_keeps_initiating_capture_and_pen_removal_cancels_ui() {
+        let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
+
+        let _ = f.send(RouterInput::PointerMove {
+            position_logical: [50.0, 50.0],
+            scale: 1.0,
+            modifiers: mods,
+            time: InputTimestamp::same(10),
+        });
+        let _ = f.ui_rx.try_recv();
+
+        let a1 = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: true,
+            scale: 1.0,
+            modifiers: mods,
+            press_grant: Some(test_grant(1)),
+            time: InputTimestamp::same(20),
+        });
+        assert!(a1.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                ..
+            }
+        ));
+
+        let _ = f.send(RouterInput::PointerMove {
+            position_logical: [500.0, 50.0],
+            scale: 1.0,
+            modifiers: mods,
+            time: InputTimestamp::same(25),
+        });
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Move,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                ..
+            }
+        ));
+
+        let mid_down = f.send(RouterInput::PointerButton {
+            button: MouseButton::Middle,
+            pressed: true,
+            scale: 1.0,
+            modifiers: mods,
+            press_grant: None,
+            time: InputTimestamp::same(30),
+        });
+        assert!(mid_down.is_empty());
+        assert!(f.ui_rx.try_recv().is_err());
+
+        let mid_up = f.send(RouterInput::PointerButton {
+            button: MouseButton::Middle,
+            pressed: false,
+            scale: 1.0,
+            modifiers: mods,
+            press_grant: None,
+            time: InputTimestamp::same(40),
+        });
+        assert!(mid_up.is_empty());
+        assert!(f.ui_rx.try_recv().is_err());
+        assert!(f.router.has_pointer_capture());
+
+        assert!(!f.router.try_secondary_click(
+            PointerSource::Mouse { button: MouseButton::Secondary },
+            Some([50.0, 50.0]),
+            mods,
+            45,
+            |_| {},
+        ));
+
+        let pri_up = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: false,
+            scale: 1.0,
+            modifiers: mods,
+            press_grant: None,
+            time: InputTimestamp::same(50),
+        });
+        assert!(pri_up.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Up,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                ..
+            }
+        ));
+        assert!(!f.router.has_pointer_capture());
+
+        assert_eq!(f.pen(9, PenContactPhase::Down, [40.0, 40.0], 60), (false, vec![]));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Pen { tool_id: 9 },
+                ..
+            }
+        ));
+        f.router.pen_removed(9, 70);
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Cancel,
+                source: PointerSource::Pen { tool_id: 9 },
+                position_logical: [40.0, 40.0],
+                ..
+            }
+        ));
+        assert!(f.ui_rx.try_recv().is_err());
     }
 }

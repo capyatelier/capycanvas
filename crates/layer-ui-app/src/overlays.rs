@@ -326,44 +326,53 @@ pub(crate) fn handle_popups_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_context_menu(
     components: &mut Components<CapyComponent>, state: &mut HostState, key: AppPopupKey,
     model: &ContextMenu, anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
+    out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let style = CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE);
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
-        anchor, &style, input_ns, opener, empty_event_ctx,
+        anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
-    if opened { state.generations.bump_glass(); }
-    true
+    if out.glass_changed { state.generations.bump_glass(); }
+    opened
 }
 
 pub(crate) fn open_app_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, menu: ApplicationMenu,
     anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
+    out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let Some(snap) = state.snapshot.clone() else { return false };
     let Some(model) = snap.application_menu(menu)
         .or_else(|| snap.application_menu(ApplicationMenu::File))
         .or_else(|| snap.application_menu(ApplicationMenu::Primary))
     else { return false };
-    open_context_menu(components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener)
+    open_context_menu(
+        components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener, out,
+    )
 }
 
 pub(crate) fn open_blend_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, layer_id: u64,
     anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
+    out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let Some(snap) = state.snapshot.clone() else { return false };
     let Some(model) = snap.document.layer_tools.blend_menu.as_ref() else { return false };
     let key = AppPopupKey::LayerBlend { layer_id, original_action: selected_menu_action(model) };
-    open_context_menu(components, state, key, model, anchor, input_ns, opener)
+    open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
 
-pub(crate) fn close_menu_in(components: &mut Components<CapyComponent>, state: &mut HostState) -> bool {
-    let (closed, glass_changed) = close_menu_popup(components, state, empty_event_ctx);
-    if glass_changed { state.generations.bump_glass(); }
+pub(crate) fn close_menu_in(
+    components: &mut Components<CapyComponent>, state: &mut HostState, now_ns: u64,
+    out: &mut ctk::WindowOutcome<AppIntent>,
+) -> bool {
+    let closed = close_menu_popup(components, state, now_ns, out, empty_event_ctx);
+    if out.glass_changed { state.generations.bump_glass(); }
     closed
 }
 

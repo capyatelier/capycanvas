@@ -34,9 +34,9 @@ pub use component::{
 };
 pub use coords::{ControlLocal, OutputScale, PhysicalPx, Point, TextScale, WindowLogical};
 pub use dispatch::{
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP, DoubleClickTracker,
-    Effect, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag, PointerEvent,
-    PointerPhase, PointerSource, ScrollInput, click_button_pointer,
+    CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
+    DoubleClickTracker, Effect, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag,
+    PointerEvent, PointerPhase, PointerSource, ScrollInput, click_button_pointer,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSurfaceSpec, ShellEpochs,
@@ -53,7 +53,8 @@ pub use hit::{
 pub use host::{
     WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
-    dispatch_pointer_event, open_menu_popup, popup_pointer_click,
+    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, open_menu_popup,
+    popup_pointer_click,
 };
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
@@ -78,7 +79,7 @@ pub use paint::{
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use pointer::{
-    LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, PointerSession, allows_drag_scroll,
+    LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
 pub use retained::{

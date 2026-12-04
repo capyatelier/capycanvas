@@ -384,6 +384,22 @@ impl PanelModule for LayersPanel {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } =>
                 self.handle_pointer(event, part, hit_rect, ctx),
+            PanelEvent::SecondaryClick { event, part: Some(PanelPart::LayerRow { .. }), .. }
+                if self.inline_rename.is_none() =>
+            {
+                let anchor = Rect::new(event.pos[0], event.pos[1], 1.0, 1.0);
+                Update::intent(AppIntent::OpenAppMenu {
+                    menu: layer_ui::ApplicationMenu::Layer, anchor, opener: None,
+                })
+            }
+            PanelEvent::LongPress { event, part: Some(PanelPart::LayerRow { .. }), .. }
+                if self.inline_rename.is_none() =>
+            {
+                let anchor = Rect::new(event.pos[0], event.pos[1], 1.0, 1.0);
+                Update::intent(AppIntent::OpenAppMenu {
+                    menu: layer_ui::ApplicationMenu::Layer, anchor, opener: None,
+                })
+            }
             PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } =>
                 self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
             PanelEvent::Key(k) => self.handle_key(k), PanelEvent::Ime(i) => self.handle_ime(i),
@@ -391,7 +407,9 @@ impl PanelModule for LayersPanel {
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile(s, scale); Update::ignored() }
             PanelEvent::Host(h) => self.handle_host_event(h),
-            PanelEvent::Scroll { .. } => Update::ignored(),
+            PanelEvent::Scroll { .. }
+            | PanelEvent::SecondaryClick { .. }
+            | PanelEvent::LongPress { .. } => Update::ignored(),
         }
     }
 }

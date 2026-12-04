@@ -556,6 +556,7 @@ pub enum ShellUiMsg {
         input_seq: u64,
     },
     PointerSecondary {
+        source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         input_ns: u64,
@@ -663,10 +664,12 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 input_seq,
             },
             ShellUiMsg::PointerSecondary {
+                source,
                 position_logical,
                 modifiers,
                 input_ns,
             } => UiMsg::PointerSecondary {
+                source,
                 position_logical,
                 modifiers,
                 input_ns,
@@ -759,6 +762,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         input_seq: u64,
     },
     PointerSecondary {
+        source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         input_ns: u64,

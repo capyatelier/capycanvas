@@ -593,6 +593,14 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.iter().map(|(r, h)| (r, &h.owner, &h.target))
     }
 
+    pub fn contains_owned_target(&self, owner: &O, target: &T) -> bool
+    where
+        O: PartialEq,
+        T: PartialEq,
+    {
+        self.inner.targets.iter().any(|h| &h.owner == owner && &h.target == target)
+    }
+
     pub fn iter_entries(&self) -> impl Iterator<Item = (&Rect, Option<ScrollId>, &O, &T)> {
         self.inner.iter_entries().map(|(r, sid, h)| (r, sid, &h.owner, &h.target))
     }

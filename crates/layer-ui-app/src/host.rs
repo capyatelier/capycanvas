@@ -7,12 +7,13 @@ use ctk::text_edit::{
 };
 use ctk::{
     AnimTarget, ComponentInput, Components, CompositorMotionState, Effect, ImeCursorState, ImeEvent,
-    InlineTextEditor, Interaction, KeyPress, KeyedGenerations, LocalHit, MouseButton,
-    PodDamageTracker, PointerEvent, PointerPhase, RoutedHit, ScrollAreaKey, ScrollHitOffset,
-    ScrollInput, SearchDialogState, StableTransformPool, StillBackdropRect, SurfaceTone,
-    ToastCatalog, TooltipCatalog, WindowChromeState, WindowCommand, WindowControlLabels,
-    WindowOutcome, WindowShell, build_popup_scene, dispatch_accessibility_action,
-    dispatch_component_input, dispatch_leave, dispatch_pointer_event, live_scroll_hit_offsets,
+    InlineTextEditor, Interaction, KeyModifiers, KeyPress, KeyedGenerations, LocalHit, MouseButton,
+    PodDamageTracker, PointerEvent, PointerPhase, PointerSource, RoutedHit, ScrollAreaKey,
+    ScrollHitOffset, ScrollInput, SearchDialogState, SecondaryClickEvent, StableTransformPool,
+    StillBackdropRect, SurfaceTone, ToastCatalog, TooltipCatalog, WindowChromeState, WindowCommand,
+    WindowControlLabels, WindowOutcome, WindowShell, build_popup_scene,
+    dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
+    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, live_scroll_hit_offsets,
     popup_pointer_click, toast_banner_rect,
 };
 pub use ctk::{DirectGestureBinding, DirectScrollTarget};
@@ -82,6 +83,8 @@ pub struct BuiltScene {
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes,
     pub a11y_changed: bool,
+    pub actions: Vec<UiAction>,
+    pub effects: Vec<Effect>,
 }
 
 pub(crate) struct HostState {
@@ -235,7 +238,9 @@ pub(crate) struct CapyEventCtx<'a> {
 }
 
 impl<'a> CapyEventCtx<'a> {
-    fn new(state: &'a mut HostState, scroll_offsets: &'a [ScrollHitOffset], now_ns: u64) -> Self {
+    pub(crate) fn new(
+        state: &'a mut HostState, scroll_offsets: &'a [ScrollHitOffset], now_ns: u64,
+    ) -> Self {
         Self { state, scroll_offsets, now_ns }
     }
     pub(crate) fn state(&self) -> &HostState { self.state }
@@ -285,7 +290,9 @@ impl WorkspaceHost {
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
         self.state.set_canvas_cursor_hint(cursor)
     }
-    pub fn next_timer_ns(&self) -> Option<u64> { self.state.next_timer_ns() }
+    pub fn next_timer_ns(&self) -> Option<u64> { self.state.next_timer_ns(&self.components) }
+    pub fn last_hover_source(&self) -> Option<PointerSource> { self.state.last_hover_source() }
+    pub fn last_hover_modifiers(&self) -> KeyModifiers { self.state.last_hover_modifiers() }
     pub fn command_search_query(&self) -> &str { &self.state.command_search.query }
     pub fn set_command_search_query(&mut self, query: String) { self.state.command_search.query = query; }
     pub fn scroll_layer_into_view(&mut self, id: u64) -> bool { self.state.scroll_layer_into_view(id) }
@@ -349,7 +356,10 @@ impl WorkspaceHost {
     }
     pub fn dismiss_top_popup(&mut self) -> bool { self.state.dismiss_top_popup(&mut self.components) }
     pub fn dismiss_all_popups(&mut self) -> bool { self.state.dismiss_all_popups(&mut self.components) }
-    pub fn close_menu_popup(&mut self) -> bool { close_menu_in(&mut self.components, &mut self.state) }
+    pub fn close_menu_popup(&mut self) -> bool {
+        let mut out = WindowOutcome::default();
+        close_menu_in(&mut self.components, &mut self.state, 0, &mut out)
+    }
     pub fn set_proof_texture_ready(&mut self, ready: bool) -> bool {
         self.state.panels.send_host_event(Panel::Proof, PanelHostEvent::SetProofTextureReady(ready))
     }
@@ -390,8 +400,10 @@ impl WorkspaceHost {
     }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
         let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
-        let (opened, _) = self.state.tick_timers(now_ns, &style);
-        UiEventOutcome { popup_changed: opened, a11y_changed: opened, ..Default::default() }
+        let win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
+            CapyEventCtx::new(s, &[], now_ns)
+        });
+        self.finish_outcome(win, now_ns)
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
         self.components.focus().control_takes_key(key)
@@ -454,7 +466,8 @@ impl WorkspaceHost {
         self.merge_outcome(win, 0, out);
     }
     pub fn open_menu_popup(&mut self, menu: ApplicationMenu, anchor: Rect, input_ns: u64) -> bool {
-        open_app_menu_in(&mut self.components, &mut self.state, menu, anchor, input_ns, None)
+        let mut out = WindowOutcome::default();
+        open_app_menu_in(&mut self.components, &mut self.state, menu, anchor, input_ns, None, &mut out)
     }
     pub fn open_tooltip_popup(&mut self, text: String, anchor: Rect, input_ns: u64) -> bool {
         let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
@@ -486,7 +499,7 @@ impl WorkspaceHost {
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
         let opener = self.state.popups.opener();
         let win = popup_pointer_click(
-            &mut self.components, &mut self.state, pos, AppIntent::Ui, empty_event_ctx,
+            &mut self.components, &mut self.state, pos, 0, AppIntent::Ui, empty_event_ctx,
         );
         self.restore_popup_opener(opener);
         self.finish_outcome(win, 0)
@@ -498,22 +511,41 @@ impl WorkspaceHost {
         self.finish_outcome(win, 0)
     }
 
-    pub fn secondary_click(&mut self, pos: [f32; 2], _now_ns: u64) -> UiEventOutcome {
-        let parts = &self.state.parts;
-        let win = self.state.shell.secondary_click(&mut self.components, pos, |h| {
-            matches!(parts.resolve_header(*h), Some(HeaderPart::DragRegion))
-        });
-        self.finish_outcome(win, 0)
+    pub fn secondary_click(&mut self, pos: [f32; 2], now_ns: u64) -> UiEventOutcome {
+        self.secondary_click_with(SecondaryClickEvent {
+            source: PointerSource::Mouse { button: MouseButton::Secondary },
+            pos, modifiers: KeyModifiers::default(), now_ns,
+        })
+    }
+    pub fn secondary_click_with(&mut self, event: SecondaryClickEvent) -> UiEventOutcome {
+        let scrolls = self.live_scroll_hit_offsets();
+        let now_ns = event.now_ns;
+        let win = dispatch_secondary_click(
+            &mut self.components, &mut self.state, &scrolls, event,
+            |s, h| matches!(s.parts.resolve_header(*h), Some(HeaderPart::DragRegion)),
+            |s, sc| CapyEventCtx::new(s, sc, now_ns),
+        );
+        self.finish_outcome(win, now_ns)
     }
     pub fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now_ns: u64) -> UiEventOutcome {
+        self.pointer_hover_with(
+            pos, pos.map(|_| PointerSource::Mouse { button: MouseButton::Primary }),
+            KeyModifiers::default(), now_ns,
+        )
+    }
+    pub fn pointer_hover_with(
+        &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>,
+        modifiers: KeyModifiers, now_ns: u64,
+    ) -> UiEventOutcome {
         let (max, loc, scrolls, drag) = (
             self.state.window_chrome.chrome().maximized, self.state.localizer(),
             self.live_scroll_hit_offsets(), self.has_active_drag(),
         );
         let (parts, snap) = (&self.state.parts, self.state.snapshot.as_deref());
-        let win = self.state.shell.dispatch_hover(&mut self.components, drag, pos, &scrolls, now_ns, |h| {
-            tooltip_for(parts, snap, *h, &loc, max)
-        });
+        let win = self.state.shell.dispatch_hover(
+            &mut self.components, drag, pos, source, modifiers, &scrolls, now_ns,
+            |h| tooltip_for(parts, snap, *h, &loc, max),
+        );
         self.finish_outcome(win, now_ns)
     }
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
@@ -587,15 +619,15 @@ impl WorkspaceHost {
         if plain && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
             && self.components.focused_node() == Some(a11y::LAYER_BLEND_NODE_ID)
             && let Some((lid, mount, anchor)) = find_blend_button(&self.state)
-            && open_blend_menu_in(
-                &mut self.components, &mut self.state, lid, anchor, now_ns,
-                Some((mount, Some(a11y::LAYER_BLEND_NODE_ID))),
-            )
         {
-            return UiEventOutcome {
-                consumed: true, popup_changed: true, a11y_changed: true, cursor_changed: true,
-                ..Default::default()
-            };
+            let mut win = WindowOutcome::default();
+            if open_blend_menu_in(
+                &mut self.components, &mut self.state, lid, anchor, now_ns,
+                Some((mount, Some(a11y::LAYER_BLEND_NODE_ID))), &mut win,
+            ) {
+                win.consumed = true;
+                return self.finish_outcome(win, now_ns);
+            }
         }
         if !self.is_renaming_layer() && key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
             && ((!key.modifiers.shift && matches!(key.keysym, 0x6b | 0x4b))
@@ -695,7 +727,7 @@ impl WorkspaceHost {
             &mut self.components, &mut self.state, &scrolls, event,
             |components, state, ev, hit, out| {
                 if let Some(prev) = state.popups.open_menu_key().cloned() {
-                    close_menu_in(components, state);
+                    close_menu_in(components, state, ev.now_ns, out);
                     (out.popup_changed, out.a11y_changed, out.cursor_changed, out.consumed) =
                         (true, true, true, true);
                     if let Some((routed, r)) = hit {
@@ -704,13 +736,13 @@ impl WorkspaceHost {
                             && prev != AppPopupKey::Application(menu)
                         {
                             let m = state.parts.mount_for(ComponentKey::Header);
-                            open_app_menu_in(components, state, menu, *r, ev.now_ns, Some((m, None)));
+                            open_app_menu_in(components, state, menu, *r, ev.now_ns, Some((m, None)), out);
                         } else if let Some((_, PanelPart::LayerBlendButton { layer_id, container_mount })) =
                             state.parts.resolve_panel(routed.target)
                             && !matches!(prev, AppPopupKey::LayerBlend { layer_id: p, .. } if p == layer_id)
                         {
                             let opener = Some((container_mount, Some(a11y::LAYER_BLEND_NODE_ID)));
-                            open_blend_menu_in(components, state, layer_id, *r, ev.now_ns, opener);
+                            open_blend_menu_in(components, state, layer_id, *r, ev.now_ns, opener, out);
                         }
                     }
                     return true;
@@ -791,23 +823,33 @@ impl WorkspaceHost {
         if let Some(restore) = close_popup {
             let (active, opener) =
                 (self.state.popups.open_menu_key().cloned(), self.state.popups.opener());
-            if close_menu_in(&mut self.components, &mut self.state) {
+            let mut close_win = WindowOutcome::default();
+            if close_menu_in(&mut self.components, &mut self.state, now_ns, &mut close_win) {
                 (out.popup_changed, out.a11y_changed, out.cursor_changed) = (true, true, true);
+            }
+            if !close_win.intents.is_empty() || !close_win.effects.is_empty() || close_win.glass_changed {
+                self.merge_outcome(close_win, now_ns, out);
             }
             if restore && let Some(AppPopupKey::LayerBlend { original_action: Some(orig), .. }) = active {
                 out.actions.push(orig);
             }
             self.restore_popup_opener(opener);
         }
-        if let Some((menu, anchor, opener)) = app_menu
-            && open_app_menu_in(&mut self.components, &mut self.state, menu, anchor, now_ns, opener)
-        {
-            (out.popup_changed, out.a11y_changed, out.cursor_changed) = (true, true, true);
+        if let Some((menu, anchor, opener)) = app_menu {
+            let mut open_win = WindowOutcome::default();
+            if open_app_menu_in(
+                &mut self.components, &mut self.state, menu, anchor, now_ns, opener, &mut open_win,
+            ) {
+                self.merge_outcome(open_win, now_ns, out);
+            }
         }
-        if let Some((lid, anchor, opener)) = blend_menu
-            && open_blend_menu_in(&mut self.components, &mut self.state, lid, anchor, now_ns, opener)
-        {
-            (out.popup_changed, out.a11y_changed, out.cursor_changed) = (true, true, true);
+        if let Some((lid, anchor, opener)) = blend_menu {
+            let mut open_win = WindowOutcome::default();
+            if open_blend_menu_in(
+                &mut self.components, &mut self.state, lid, anchor, now_ns, opener, &mut open_win,
+            ) {
+                self.merge_outcome(open_win, now_ns, out);
+            }
         }
     }
 

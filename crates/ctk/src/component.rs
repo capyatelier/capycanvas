@@ -7,7 +7,8 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase, ScrollInput,
+    CaptureTransition, DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase,
+    ScrollInput,
 };
 use crate::focus::{FocusManager, FocusModality};
 use crate::hit::{OwnedHits, RoutedHit};
@@ -15,7 +16,7 @@ use crate::interaction::{Interaction, InteractionSnapshot};
 use crate::motion::{DirectGestureBinding, ScrollFlingAnim};
 use crate::mount::{MountId, MountRegistry};
 use crate::paint::PaintCtx;
-use crate::pointer::allows_drag_scroll;
+use crate::pointer::{LongPressEvent, SecondaryClickEvent, allows_drag_scroll};
 use crate::retained::{RetainedSubtree, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget};
 use crate::text_edit::{ImeEvent, KeyPress};
 use crate::update::Update;
@@ -25,6 +26,8 @@ use crate::widget::slider::slider_thumb_offset;
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentInput<'a> {
     Pointer(&'a PointerEvent, Interaction),
+    SecondaryClick(SecondaryClickEvent),
+    LongPress(LongPressEvent),
     Scroll(&'a ScrollInput),
     Key(&'a KeyPress),
     Ime(&'a ImeEvent),
@@ -225,7 +228,31 @@ impl<C: Component> Components<C> {
         }
     }
 
-    pub fn sync_order(&mut self, keys: &[C::Key], mut create: impl FnMut(&C::Key) -> C) {
+    pub fn sync_order(&mut self, keys: &[C::Key], create: impl FnMut(&C::Key) -> C) {
+        self.sync_order_inner(keys, create);
+    }
+
+    pub fn sync_order_with_ctx<'p>(
+        &mut self,
+        keys: &[C::Key],
+        ctx: &mut C::EventCtx<'p>,
+        now_ns: u64,
+        create: impl FnMut(&C::Key) -> C,
+    ) -> (Update<C::Msg>, CaptureTransition) {
+        let cancel = if self
+            .dispatcher
+            .captured_owner()
+            .is_some_and(|owner| !keys.iter().any(|k| k == &owner))
+        {
+            self.cancel_capture_now(ctx, now_ns)
+        } else {
+            (Update::ignored(), CaptureTransition::Unchanged)
+        };
+        self.sync_order_inner(keys, create);
+        cancel
+    }
+
+    fn sync_order_inner(&mut self, keys: &[C::Key], mut create: impl FnMut(&C::Key) -> C) {
         if self.entries.len() == keys.len()
             && self.entries.iter().zip(keys.iter()).all(|(e, k)| e.key() == *k)
         {
@@ -253,6 +280,32 @@ impl<C: Component> Components<C> {
             self.interaction.take_pressed();
         }
         self.focus.reconcile_mounts(&self.mounts);
+    }
+
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        self.dispatcher.next_long_press_deadline_ns()
+    }
+
+    pub fn reconcile_long_press_target(&mut self, hits: &OwnedHits<C::Target, C::Key>) -> bool
+    where
+        C::Target: PartialEq,
+    {
+        if self.dispatcher.next_long_press_deadline_ns().is_none() {
+            return false;
+        }
+        let mount_live = self
+            .dispatcher
+            .captured_mount_id()
+            .is_none_or(|id| self.mounts.is_live(id));
+        let target_live = self
+            .interaction
+            .pressed
+            .as_ref()
+            .is_some_and(|(owner, target)| hits.contains_owned_target(owner, target));
+        if !mount_live || !target_live {
+            return self.dispatcher.cancel_long_press();
+        }
+        false
     }
 
     pub fn get(&self, key: &C::Key) -> Option<&C> { self.index.get(key).map(|&i| &self.entries[i]) }
@@ -486,15 +539,25 @@ impl<C: Component> Components<C> {
     where
         C::Target: Clone + PartialEq,
     {
+        self.route_pointer_with_hit_tracked(ctx, event, hit).0
+    }
+
+    pub fn route_pointer_with_hit_tracked<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, event: PointerEvent, hit: Option<ComponentHit<C>>,
+    ) -> (Update<C::Msg>, CaptureTransition)
+    where
+        C::Target: Clone + PartialEq,
+    {
         if event.phase == PointerPhase::Leave { self.interaction.clear_hovered(); }
         if event.phase == PointerPhase::Down { self.set_focus_visible(false); }
         let entries = &mut self.entries;
         let index = &self.index;
+        let mounts = &self.mounts;
         let interaction = &mut self.interaction;
         let hit_ref = hit.as_ref();
-        let resp = self.dispatcher.dispatch_pointer(
+        let (resp, transition) = self.dispatcher.dispatch_pointer(
             event,
-            |_| hit_ref.map(|(routed, _)| routed.owner.clone()),
+            |_| hit_ref.map(|(routed, rect)| (routed.owner.clone(), mounts.get(&routed.owner), *rect)),
             |owner, ev| {
                 let Some(&idx) = index.get(&owner) else { return Update::ignored() };
                 let is_touch = ev.source.is_touch();
@@ -543,7 +606,51 @@ impl<C: Component> Components<C> {
         );
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
         if let Some(node) = resp.focus { self.set_focus_with_modality(Some(node), false); }
-        resp
+        (resp, transition)
+    }
+
+    pub fn tick_long_press<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        now_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition)
+    where
+        C::Target: Clone,
+    {
+        let Some(cap) = self.dispatcher.take_due_long_press(now_ns) else {
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        };
+        let routed = self.interaction.take_pressed_routed();
+        if cap.mount_id.is_some_and(|id| !self.mounts.is_live(id)) {
+            return (Update::ignored(), CaptureTransition::Cancelled(cap.source));
+        }
+        let Some(&idx) = self.index.get(&cap.owner) else {
+            return (Update::ignored(), CaptureTransition::Cancelled(cap.source));
+        };
+        let cancel_ev = cap.cancel_event(now_ns);
+        let mut combined = self.entries[idx].handle(
+            ctx,
+            routed.as_ref(),
+            Rect::ZERO,
+            ComponentInput::Pointer(&cancel_ev, Interaction::PRESSED),
+        );
+        let lp_ev = LongPressEvent {
+            source: cap.source,
+            pos: cap.current,
+            modifiers: cap.modifiers,
+            now_ns,
+        };
+        let lp_upd = self.entries[idx].handle(
+            ctx,
+            routed.as_ref(),
+            cap.hit_rect,
+            ComponentInput::LongPress(lp_ev),
+        );
+        combined.merge(lp_upd);
+        if let Some(node) = combined.focus {
+            self.set_focus_with_modality(Some(node), false);
+        }
+        (combined, CaptureTransition::Cancelled(cap.source))
     }
 
     pub fn route_input<'p>(
@@ -561,19 +668,32 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, event: &PointerEvent,
     ) -> Update<C::Msg> {
         if event.phase == PointerPhase::Leave { self.interaction.clear_hovered(); }
+        self.cancel_capture_now(ctx, event.now_ns).0
+    }
+
+    pub fn cancel_capture_now<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        now_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition) {
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
-        let resp = self.dispatcher.cancel_active(|owner| {
+        let (resp, transition) = self.dispatcher.cancel_active(now_ns, |owner, cancel_ev| {
             let Some(&idx) = index.get(&owner) else { return Update::ignored() };
             let routed = interaction.take_pressed_routed();
             entries[idx].handle(
-                ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(event, Interaction::PRESSED),
+                ctx,
+                routed.as_ref(),
+                Rect::ZERO,
+                ComponentInput::Pointer(cancel_ev, Interaction::PRESSED),
             )
         });
-        self.interaction.take_pressed();
+        if transition != CaptureTransition::Unchanged {
+            self.interaction.take_pressed();
+        }
         if let Some(node) = resp.focus { self.set_focus(Some(node)); }
-        resp
+        (resp, transition)
     }
 
     pub fn route_accessibility_action<'p>(

@@ -189,6 +189,22 @@ impl Component for CapyComponent {
                     v.event(PanelEvent::Pointer { event: ev, part: part.as_ref(), hit_rect, ctx: p })
                 })
             }
+            (Self::Panel(panel), ComponentInput::SecondaryClick(ev)) => {
+                let part = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)).map(|(_, p)| p);
+                ctx.with_panel(*panel, |v, p| {
+                    v.event(PanelEvent::SecondaryClick {
+                        event: ev, part: part.as_ref(), hit_rect, ctx: p,
+                    })
+                })
+            }
+            (Self::Panel(panel), ComponentInput::LongPress(ev)) => {
+                let part = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)).map(|(_, p)| p);
+                ctx.with_panel(*panel, |v, p| {
+                    v.event(PanelEvent::LongPress {
+                        event: ev, part: part.as_ref(), hit_rect, ctx: p,
+                    })
+                })
+            }
             (Self::Panel(panel), ComponentInput::Scroll(scroll)) => {
                 let Some((_, part)) = hit_target.and_then(|h| ctx.state().parts.resolve_panel(h)) else {
                     return Update::ignored();
@@ -325,7 +341,10 @@ pub(crate) fn update_snapshot(
         Some(AppPopupKey::LayerBlend { layer_id, .. })
             if !next.document.layers.iter().any(|l| l.id == *layer_id)
     );
-    if stale { close_menu_in(components, state); }
+    if stale {
+        let mut out = ctk::WindowOutcome::default();
+        close_menu_in(components, state, now_ns, &mut out);
+    }
 
     state.snapshot = Some(next);
     snap_changed || reconciled || panels_rec || stale
@@ -399,9 +418,27 @@ pub(crate) fn build_scene_inner(
         static_component_keys(&state.panels)
     };
 
-    components.sync_order(&scene_keys, CapyComponent::from_key);
+    let mut unmount_out = ctk::WindowOutcome::default();
+    let (unmount_upd, unmount_tr) = {
+        let mut ev_ctx = CapyEventCtx::new(state, &[], now_ns);
+        components.sync_order_with_ctx(&scene_keys, &mut ev_ctx, now_ns, CapyComponent::from_key)
+    };
+    state.apply_capture_transition(unmount_tr, None, &mut unmount_out);
+    state.apply_update(components, unmount_upd, &mut unmount_out);
     state.parts.sync_mounts(components.mounts(), &scene_keys);
-    if state.popups.is_opener_stale(components.mounts()) { close_menu_in(components, state); }
+    if state.popups.is_opener_stale(components.mounts()) {
+        close_menu_in(components, state, now_ns, &mut unmount_out);
+    }
+    if unmount_out.glass_changed { state.generations.bump_glass(); }
+    let unmount_actions: Vec<layer_ui::UiAction> = unmount_out
+        .intents
+        .into_iter()
+        .filter_map(|intent| match intent {
+            AppIntent::Ui(action) => Some(action),
+            _ => None,
+        })
+        .collect();
+    let unmount_effects = unmount_out.effects;
 
     let effective_layout =
         snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&s.layout.workspace.layout));
@@ -474,12 +511,14 @@ pub(crate) fn build_scene_inner(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
     );
     state.hits = hits;
+    components.reconcile_long_press_target(&state.hits);
     BuiltScene {
         scene, still_backdrops,
         need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, requested_thumbnails, navigator_overviews,
-        property_nodes, a11y_changed: motion_settled,
+        property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
+        actions: unmount_actions, effects: unmount_effects,
     }
 }
 

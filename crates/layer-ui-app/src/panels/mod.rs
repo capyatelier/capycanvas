@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use accesskit::NodeId;
 use ctk::{
-    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, MountId, PointerEvent, PointerPhase,
-    ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SliderGroup, SliderHit, Update,
-    WindowCommand, controls_revision, hash_key, with_shared_measurer,
+    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, LongPressEvent, MountId, PointerEvent,
+    PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SecondaryClickEvent,
+    SliderGroup, SliderHit, Update, WindowCommand, controls_revision, hash_key,
+    with_shared_measurer,
 };
 use ctk_scene::{Rect, TextMeasureRequest, TextStyle, TransformId};
 use layer_core::color::{RgbColor, RgbSpace, hdr::SdrRendition};
@@ -127,6 +128,14 @@ impl PanelEventCtx<'_> {
 pub enum PanelEvent<'a, 'b> {
     Pointer {
         event: &'a PointerEvent, part: Option<&'a PanelPart>,
+        hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b>,
+    },
+    SecondaryClick {
+        event: SecondaryClickEvent, part: Option<&'a PanelPart>,
+        hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b>,
+    },
+    LongPress {
+        event: LongPressEvent, part: Option<&'a PanelPart>,
         hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b>,
     },
     Scroll { delta: [f32; 2], part: &'a PanelPart },
