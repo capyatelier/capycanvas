@@ -1434,7 +1434,7 @@ impl Bounds {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FloatingResizeHandle {
     pub edge: ResizeEdge,
     pub bounds: Bounds,
@@ -1489,7 +1489,7 @@ impl ResizeEdge {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupPlacement {
     pub id: u32,
     pub bounds: Bounds,

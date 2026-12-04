@@ -672,9 +672,9 @@ impl GroupComponent {
         let sdr = (active_panel == Panel::Color).then_some(f.panel_input.optimistic_sdr).flatten()
             .map(|r| [r.exposure.to_bits(), r.headroom.to_bits()]);
         s.generations.stamp_with(
-            CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION | panel_deps_mask(s.panels.deps(active_panel)),
+            CHROME_DEP_LOCALIZATION | panel_deps_mask(s.panels.deps(active_panel)),
             (
-                (rect_bits(gf.rect), gf.radii.0.map(f32::to_bits), active_panel, gf.elevated, gf.interactive),
+                (s.group_gens.get(&gf.group.id), s.panel_config_gens.get(&active_panel), rect_bits(gf.rect), gf.radii.0.map(f32::to_bits), gf.elevated, gf.interactive),
                 (s.panels.state_revision(active_panel), sdr, std::mem::discriminant(&gf.glass_mode), gf.include_in_backdrops, gf.effect),
                 (tab_drag_key, f.scale.to_bits(), f.colors_fp, f.want_inventory || self.inventory.is_some()),
             ),

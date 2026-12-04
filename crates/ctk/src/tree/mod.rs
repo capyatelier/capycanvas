@@ -14,7 +14,7 @@ use ctk_scene::{
 
 use crate::interaction::Interaction;
 
-pub use invalidation::{DepGenerations, DepMask, PodDamageTracker, hash_key};
+pub use invalidation::{DepGenerations, DepMask, KeyedGenerations, PodDamageTracker, hash_key};
 
 const DYNAMIC_WIDGET_ID_BASE: u64 = 1u64 << 48;
 const KEYED_WIDGET_ID_BIT: u64 = 1u64 << 63;

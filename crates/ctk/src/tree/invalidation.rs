@@ -113,6 +113,25 @@ pub fn hash_key(value: impl Hash) -> u64 {
     h.finish()
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct KeyedGenerations<K> {
+    gens: HashMap<K, u64>,
+}
+
+impl<K: Eq + Hash> KeyedGenerations<K> {
+    pub fn new() -> Self { Self { gens: HashMap::new() } }
+    pub fn get(&self, key: &K) -> u64 { self.gens.get(key).copied().unwrap_or(1) }
+    pub fn bump(&mut self, key: K) -> u64 {
+        let entry = self.gens.entry(key).or_insert(1);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+    pub fn advance_if(&mut self, key: K, changed: bool) -> bool {
+        if changed { self.bump(key); }
+        changed
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PodDamageRecord {
     generation: u64,

@@ -3749,3 +3749,29 @@ fn theme_switch_after_first_build_rebuilds_header_and_panels_with_full_redraw() 
         assert!(group_revs_2.get(id).is_some_and(|r| r > rev1), "group {id} did not rebuild on dark_override switch");
     }
 }
+
+#[test]
+fn unrelated_layout_tab_switch_does_not_rebuild_untouched_panel_groups() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap0), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let revs0 = host.group_revisions();
+    let resolved = host.resolved_layout().expect("resolved");
+    let target_group = resolved.groups.iter().find(|g| g.panels.len() > 1).expect("multi-tab group");
+    let next_panel = *target_group.panels.iter().find(|&&p| p != target_group.active).expect("inactive tab");
+    let target_id = target_group.id;
+    let untouched_id = resolved.groups.iter().find(|g| g.id != target_id && g.active == Panel::ToolSettings).map(|g| g.id)
+        .or_else(|| resolved.groups.iter().find(|g| g.id != target_id).map(|g| g.id))
+        .expect("untouched group");
+
+    let c1 = session.dispatch(UiAction::SelectPanelTab { group: target_id, panel: next_panel }).unwrap();
+    let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 2));
+    assert!(host.update_snapshot(snap1, 10_000_000));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    let revs1 = host.group_revisions();
+    assert!(revs1[&target_id] > revs0[&target_id], "switched group must rebuild");
+    assert_eq!(revs1[&untouched_id], revs0[&untouched_id], "untouched group {untouched_id} rebuilt on unrelated tab switch");
+}

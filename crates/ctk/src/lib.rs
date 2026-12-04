@@ -80,8 +80,8 @@ pub use text_edit::{
     InlineTextEditor, KeyModifiers, KeyPress,
 };
 pub use tree::{
-    DepGenerations, DepMask, Element, PaintCtx, PodDamageTracker, StableTransformPool, Widget,
-    WidgetId, hash_key, paint_widget,
+    DepGenerations, DepMask, Element, KeyedGenerations, PaintCtx, PodDamageTracker,
+    StableTransformPool, Widget, WidgetId, hash_key, paint_widget,
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,

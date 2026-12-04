@@ -17,9 +17,9 @@ use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RE
 use ctk::{
     ActionBarItem, AnimProp, AnimTarget, Animation, Component, ComponentInput, Components,
     CompositorMotionState, Effect, EntranceTweens, EventResponse, ImeCursorState, ImeEvent,
-    InlineTextEditor, Interaction, KeyPress, ModalDialogButton, ModalDialogProps, MouseButton,
-    PodDamageTracker, PointerEvent, PointerPhase, PopupStyle, RoutedHit, SceneAssembly,
-    ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput, SearchDialogIds,
+    InlineTextEditor, Interaction, KeyPress, KeyedGenerations, ModalDialogButton, ModalDialogProps,
+    MouseButton, PodDamageTracker, PointerEvent, PointerPhase, PopupStyle, RoutedHit,
+    SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput, SearchDialogIds,
     SearchDialogProps, StableTransformPool, StillBackdropRect, Transition, WindowChromeState,
     WindowCommand, WindowControlButton, WindowControlLabels, WindowOutcome, WindowShell,
     close_menu_popup, dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
@@ -102,6 +102,8 @@ pub(crate) struct HostState {
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) property_nodes: ScenePropertyNodes,
     pub(crate) generations: StateGenerations,
+    pub(crate) group_gens: KeyedGenerations<u32>,
+    pub(crate) panel_config_gens: KeyedGenerations<Panel>,
     pub(crate) last_zen_mode: bool,
     pub(crate) zen_effect_id: EffectId,
     pub(crate) canvas_camera_moving: bool,
@@ -148,6 +150,8 @@ impl HostState {
             allocator: StableTransformPool::new(),
             property_nodes: ScenePropertyNodes::default(),
             generations: StateGenerations::new(),
+            group_gens: KeyedGenerations::new(),
+            panel_config_gens: KeyedGenerations::new(),
             last_zen_mode: false,
             zen_effect_id: EffectId::ROOT,
             canvas_camera_moving: false,
@@ -826,6 +830,19 @@ impl WorkspaceHost {
         if !had_snapshot { self.state.pending_full_redraw = true; }
         self.state.platform = next.settings.platform;
         let snap_changed = self.state.generations.update_from_snapshot(self.state.snapshot.as_deref(), &next);
+        if let Some(prev) = self.state.snapshot.as_deref()
+            && !Arc::ptr_eq(&prev.layout, &next.layout)
+        {
+            let (pl, nl) = (&prev.layout.workspace.layout, &next.layout.workspace.layout);
+            for &panel in self.state.panels.registered_panels() {
+                self.state.panel_config_gens.advance_if(panel, pl.panel(panel).ok() != nl.panel(panel).ok());
+            }
+            for g in self.state.resolved.as_ref().into_iter().flat_map(|r| &r.groups) {
+                if matches!(g.active, Panel::CustomToolbar(_)) {
+                    self.state.panel_config_gens.advance_if(g.active, pl.panel(g.active).ok() != nl.panel(g.active).ok());
+                }
+            }
+        }
 
         let (ws_reconciled, ws_tx) = self.state.workspace.reconcile(next.acked_action_seq);
         let bubble_tx = self.state.bubbles.reconcile(next.acked_action_seq);
@@ -1062,7 +1079,11 @@ impl WorkspaceHost {
                 self.state.generations.bump_glass();
             }
 
-            for group in &resolved.groups { self.state.panels.ensure_panel(group.active); }
+            for group in &resolved.groups {
+                self.state.panels.ensure_panel(group.active);
+                let prev = self.state.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == group.id));
+                self.state.group_gens.advance_if(group.id, prev != Some(group));
+            }
             for drawer in all_drawers(snap) {
                 for &panel in drawer.columns.iter().flatten() { self.state.panels.ensure_panel(panel); }
             }
