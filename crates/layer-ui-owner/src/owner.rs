@@ -1385,11 +1385,7 @@ impl OwnerRuntime {
             "builtin:workspace:painter" | "painter" => WorkspacePreset::Painter,
             other => return Err(format!("Unknown workspace {other}")),
         };
-        let layout = preset.layout(self.services.platform());
-        let capture = layer_ui::WorkspaceCapture::from_template(&layout)?;
-        let prepared = layer_ui::PreparedWorkspace::new(capture).map_err(|e| format!("{e:?}"))?;
-        let mut change = self.session.adopt_workspace(prepared)?;
-        change.regions |= self.session.finish_workspace_startup().regions;
+        let mut change = adopt_workspace_preset(&mut self.session, self.services.platform(), preset)?;
         change.presentation_wake = true;
         Ok(self.apply_workspace_change(change))
     }
@@ -2183,7 +2179,7 @@ impl OwnerRuntime {
                 )
             });
         if workspaces.is_none() {
-            let _ = session.finish_workspace_startup();
+            finish_startup_without_workspaces(&mut session, platform)?;
         }
         let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
         let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
@@ -2817,6 +2813,26 @@ impl ModelApp for OwnerLoopState {
             self.rt.services.on_latency_trace(trace);
         }
     }
+}
+
+fn adopt_workspace_preset<R: CanvasRenderer>(
+    session: &mut UiSession<R>,
+    platform: layer_ui::Platform,
+    preset: WorkspacePreset,
+) -> Result<UiChange, String> {
+    let layout = preset.layout(platform);
+    let capture = layer_ui::WorkspaceCapture::from_template(&layout)?;
+    let prepared = layer_ui::PreparedWorkspace::new(capture).map_err(|e| format!("{e:?}"))?;
+    let mut change = session.adopt_workspace(prepared)?;
+    change.regions |= session.finish_workspace_startup().regions;
+    Ok(change)
+}
+
+fn finish_startup_without_workspaces<R: CanvasRenderer>(
+    session: &mut UiSession<R>,
+    platform: layer_ui::Platform,
+) -> Result<UiChange, String> {
+    adopt_workspace_preset(session, platform, WorkspacePreset::initial(platform, false))
 }
 
 fn run_owner(
@@ -4288,5 +4304,76 @@ mod tests {
             classify_snapshot_delivery(up.change.regions, false, false, false, false),
             SnapshotDelivery::Skip
         );
+    }
+
+    #[test]
+    fn startup_without_workspaces_adopts_initial_preset_so_layers_drag_returns_to_dock() {
+        let localization = Localizer::shared(UiLanguage::English);
+        let viewport = [1600.0_f32, 1000.0];
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1600, 1000],
+            layer_ui::Platform::Gtk,
+            localization,
+        )
+        .unwrap();
+        session.set_viewport(viewport, [1600, 1000]).unwrap();
+        finish_startup_without_workspaces(&mut session, layer_ui::Platform::Gtk).unwrap();
+
+        let expected = WorkspacePreset::initial(layer_ui::Platform::Gtk, false)
+            .layout(layer_ui::Platform::Gtk);
+        assert!(session.state().workspace_ready);
+        assert_eq!(session.state().workspace.layout.bands, expected.bands);
+
+        let mut host = layer_ui_app::WorkspaceHost::new();
+        let mut seq = 0u64;
+        let init_change = UiChange {
+            revision: session.state().revision,
+            regions: layer_ui::regions::ALL,
+            ..Default::default()
+        };
+        let mut snap = UiSnapshot::from_state(session.state(), init_change, seq)
+            .publish_session(&mut session, init_change, seq);
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let before = serde_json::json!([
+            &session.state().workspace.layout.bands,
+            &session.state().workspace.layout.floating,
+            &session.state().workspace.layout.collapsed
+        ]);
+        let grip = host
+            .target_rect(layer_ui_app::TargetQuery::Grip(layer_ui::Panel::Layers))
+            .expect("layers grip");
+        let start = [grip.x + grip.width * 0.25, grip.y + grip.height * 0.5];
+        let wa = session.layout(viewport).work_area;
+        let float = [wa.x + wa.width * 0.5, wa.y + wa.height * 0.5];
+        for (idx, (phase, pos)) in [
+            (ContactPhase::Down, start),
+            (ContactPhase::Move, [start[0] - 20.0, start[1]]),
+            (ContactPhase::Move, float),
+            (ContactPhase::Move, start),
+            (ContactPhase::Up, start),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = (idx as u64 + 1) * 16_000_000;
+            let out = host.touch_event(1, phase, pos, viewport, t);
+            for action in out.actions {
+                if let Ok(change) = session.dispatch(action) {
+                    seq += 1;
+                    snap = snap.publish_session(&mut session, change, seq);
+                }
+            }
+            host.update_snapshot(Arc::new(snap.clone()), t);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        }
+        let after = serde_json::json!([
+            &session.state().workspace.layout.bands,
+            &session.state().workspace.layout.floating,
+            &session.state().workspace.layout.collapsed
+        ]);
+        assert_eq!(after, before);
     }
 }
