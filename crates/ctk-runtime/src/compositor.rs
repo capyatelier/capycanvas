@@ -7,7 +7,7 @@ use crate::state::{
 };
 use crate::ui::{CtkApp, ResizeFallback};
 use ctk::CompositorMotionState;
-use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
+use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{PixelRect, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -232,6 +232,14 @@ impl CompositorTarget {
     }
 }
 
+struct PendingPopupConfigure {
+    serial: u32,
+    ack: Box<dyn PopupAck>,
+    logical_size: [u32; 2],
+    scale: f64,
+    opened_input_ns: u64,
+}
+
 struct PooledPopupState {
     slot: PopupSlot,
     target: CompositorTarget,
@@ -240,7 +248,7 @@ struct PooledPopupState {
     present_mode: wgpu::PresentMode,
     current_extent: Option<BucketedExtent>,
     configured_gen: u64,
-    pending_configure: Option<(u32, Box<dyn PopupAck>, [u32; 2], f64, u64)>,
+    pending_configure: Option<PendingPopupConfigure>,
     active_logical: [u32; 2],
     active_scale: f64,
     scene_gen: u64,
@@ -320,10 +328,10 @@ impl PooledPopupState {
             return;
         };
         let ack = self.pending_configure.take();
-        if let Some((_, _, sz, sc, opened)) = &ack {
-            self.active_logical = *sz;
-            self.active_scale = *sc;
-            self.opened_input_ns = self.opened_input_ns.max(*opened);
+        if let Some(cfg) = &ack {
+            self.active_logical = cfg.logical_size;
+            self.active_scale = cfg.scale;
+            self.opened_input_ns = self.opened_input_ns.max(cfg.opened_input_ns);
         }
         let extent = BucketedExtent::from_logical_sticky(
             self.active_logical,
@@ -357,7 +365,17 @@ impl PooledPopupState {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ui popup encoder"),
         });
-        let _ = renderer.encode_pass(device, &mut encoder, &target_view, &redraw, true, None, None);
+        let _ = renderer.encode_pass(
+            device,
+            &mut encoder,
+            PassTarget {
+                view: &target_view,
+                redraw_rects: &redraw,
+                is_full: true,
+            },
+            None,
+            None,
+        );
         queue.submit(std::iter::once(encoder.finish()));
 
         platform.set_popup_viewport(
@@ -365,8 +383,8 @@ impl PooledPopupState {
             extent.viewport_source(),
             extent.viewport_destination(),
         );
-        if let Some((serial, ack_handle, logical, _, _)) = ack {
-            ack_handle.ack(serial, logical);
+        if let Some(cfg) = ack {
+            cfg.ack.ack(cfg.serial, cfg.logical_size);
         }
         let now_ns = shared.now_ns();
         register_popup_presentation_feedback(
@@ -847,8 +865,13 @@ fn run_compositor<App: CtkApp>(
                 };
                 if generation > target.closed_gen {
                     target.configured_gen = generation;
-                    target.pending_configure =
-                        Some((serial, ack, logical_size, scale, opened_input_ns));
+                    target.pending_configure = Some(PendingPopupConfigure {
+                        serial,
+                        ack,
+                        logical_size,
+                        scale,
+                        opened_input_ns,
+                    });
                     target.dirty = true;
                 }
             }

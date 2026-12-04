@@ -335,15 +335,11 @@ impl GlyphAtlas {
                     if glyph.id > u16::MAX as u32 {
                         continue;
                     }
-                    if let Some(limit_x) = max_width {
-                        if glyph.x > limit_x {
-                            continue;
-                        }
+                    if let Some(limit_x) = max_width && glyph.x > limit_x {
+                        continue;
                     }
-                    if let Some(limit_y) = max_y {
-                        if glyph.y > limit_y {
-                            continue;
-                        }
+                    if let Some(limit_y) = max_y && glyph.y > limit_y {
+                        continue;
                     }
                     glyphs.push(ShapedGlyph {
                         font_id,
@@ -668,7 +664,7 @@ impl GlyphAtlas {
             return None;
         }
         let rgba = painter.finish();
-        if !rgba.chunks_exact(4).any(|px| px[3] > 0) {
+        if !rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
             return None;
         }
 

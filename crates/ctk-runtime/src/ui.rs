@@ -1349,7 +1349,6 @@ mod tests {
                         NotifyOutcome {
                             dirty: AppDirty { rebuild: true, ..Default::default() },
                             scroll_sync: Some((key, self.scroll_offset)),
-                            ..Default::default()
                         },
                     )
                 }

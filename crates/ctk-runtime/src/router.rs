@@ -363,17 +363,17 @@ impl InputRouter {
         input_seq: u64,
     ) {
         let guard = self.shared.ui.direct_gesture.load();
-        if let Some(gesture) = guard.as_ref() {
-            if let Some((scene_seq, updates)) = gesture.evaluate(contact, pos) {
-                for (id, offset) in updates {
-                    let _ = self.comp_tx.send(CompMsg::LocalTransform {
-                        scene_seq,
-                        id,
-                        offset,
-                        input_ns,
-                        input_seq,
-                    });
-                }
+        if let Some(gesture) = guard.as_ref()
+            && let Some((scene_seq, updates)) = gesture.evaluate(contact, pos)
+        {
+            for (id, offset) in updates {
+                let _ = self.comp_tx.send(CompMsg::LocalTransform {
+                    scene_seq,
+                    id,
+                    offset,
+                    input_ns,
+                    input_seq,
+                });
             }
         }
     }

@@ -235,24 +235,20 @@ impl InlineTextEditor {
         if let Some(after) = NonZeroUsize::new(ime.delete_after as usize) {
             drv.delete_bytes_after_selection(after);
         }
-        if let Some(commit) = &ime.commit {
-            if !commit.is_empty() {
-                drv.insert_or_replace_selection(commit);
-            }
+        if let Some(commit) = &ime.commit && !commit.is_empty() {
+            drv.insert_or_replace_selection(commit);
         }
-        if let Some(preedit) = &ime.preedit {
-            if !preedit.is_empty() {
-                let cursor = ime.preedit_cursor.and_then(|(b, e)| {
-                    if b < 0 || e < 0 {
-                        None
-                    } else {
-                        let start = floor_char_boundary(preedit, (b as usize).min(preedit.len()));
-                        let end = floor_char_boundary(preedit, (e as usize).min(preedit.len()));
-                        Some((start.min(end), start.max(end)))
-                    }
-                });
-                drv.set_compose(preedit, cursor);
-            }
+        if let Some(preedit) = &ime.preedit && !preedit.is_empty() {
+            let cursor = ime.preedit_cursor.and_then(|(b, e)| {
+                if b < 0 || e < 0 {
+                    None
+                } else {
+                    let start = floor_char_boundary(preedit, (b as usize).min(preedit.len()));
+                    let end = floor_char_boundary(preedit, (e as usize).min(preedit.len()));
+                    Some((start.min(end), start.max(end)))
+                }
+            });
+            drv.set_compose(preedit, cursor);
         }
         drv.refresh_layout();
     }

@@ -5,7 +5,7 @@ pub mod layer_cache;
 pub mod shaders;
 pub mod text;
 
-pub use compositor::{BackdropBinding, CompositorDriver, UiRenderer};
+pub use compositor::{BackdropBinding, CompositorDriver, PassTarget, UiRenderer};
 pub use icons::IconSet;
 pub use custom::{
     CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer,

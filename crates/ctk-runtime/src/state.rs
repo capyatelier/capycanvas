@@ -198,12 +198,14 @@ pub(crate) struct DirectGestureState {
     pub(crate) binding: DirectGestureBinding,
 }
 
+pub(crate) type DirectTransformUpdates = Vec<(TransformId, [f32; 2])>;
+
 impl DirectGestureState {
     pub(crate) fn evaluate(
         &self,
         contact: DirectContact,
         pos: [f32; 2],
-    ) -> Option<(u64, Vec<(TransformId, [f32; 2])>)> {
+    ) -> Option<(u64, DirectTransformUpdates)> {
         if self.contact != contact {
             return None;
         }

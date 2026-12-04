@@ -196,7 +196,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{name} SVG failed to parse: {e}"));
             let mut pixmap = tiny_skia::Pixmap::new(16, 16).unwrap();
             resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
-            let opaque = pixmap.data().chunks_exact(4).filter(|px| px[3] > 0).count();
+            let opaque = pixmap.data().as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
             assert!(opaque > 0, "{name} rasterized empty");
             assert_eq!(window_control_svg(name), Some(svg));
         }

@@ -373,7 +373,7 @@ fn incremental_damage_matches_full_redraw() {
     assert_eq!(inc_bytes.len(), full_bytes.len());
 
     let mut mismatches = 0usize;
-    for (idx, (a, b)) in inc_bytes.chunks_exact(4).zip(full_bytes.chunks_exact(4)).enumerate() {
+    for (idx, (a, b)) in inc_bytes.as_chunks::<4>().0.iter().zip(full_bytes.as_chunks::<4>().0.iter()).enumerate() {
         if a != b {
             mismatches += 1;
             if mismatches <= 5 {
@@ -564,12 +564,13 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
                 g.glyph_id,
                 g.size_px,
                 0.0,
-            ) {
-                if !cached.empty && cached.width > 0 && cached.height > 0 {
-                    rasterized_any = true;
-                    if cached.is_color {
-                        color_glyphs_seen += 1;
-                    }
+            ) && !cached.empty
+                && cached.width > 0
+                && cached.height > 0
+            {
+                rasterized_any = true;
+                if cached.is_color {
+                    color_glyphs_seen += 1;
                 }
             }
         }
@@ -610,7 +611,7 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
     assert_eq!(driver.renderer.glyph_atlas.raster_count(), rasters_steady);
 
     let bytes = readback_rgba8(&device, &queue, &tex, extent);
-    let lit_pixels = bytes.chunks_exact(4).filter(|px| px[3] > 20).count();
+    let lit_pixels = bytes.as_chunks::<4>().0.iter().filter(|px| px[3] > 20).count();
     assert!(
         lit_pixels > 2_000,
         "expected substantial rendered text pixels across 15 languages + emoji, got {lit_pixels}"
@@ -776,7 +777,7 @@ fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
     let mut non_zero_alpha = 0usize;
     for y in 0..extent[1] as usize {
         let row = &mapped[y * bytes_per_row as usize..y * bytes_per_row as usize + extent[0] as usize * 8];
-        for px in row.chunks_exact(8) {
+        for px in row.as_chunks::<8>().0 {
             for c in 0..4 {
                 let bits = u16::from_le_bytes([px[c * 2], px[c * 2 + 1]]);
                 assert_ne!(bits & 0x7c00, 0x7c00, "non-finite f16 in shadow output: 0x{bits:04x}");
@@ -1166,14 +1167,21 @@ fn punch_hole_clears_alpha_to_zero() {
 #[test]
 fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
     let (device, queue) = headless_device();
-    let cases: [([u32; 2], Rect, [f32; 4], f32, [f32; 2]); 4] = [
-        ([320, 320], Rect::new(40.0, 40.0, 180.0, 180.0), [18.0; 4], 8.0, [0.0, 2.0]),
-        ([320, 128], Rect::new(32.0, 32.0, 200.0, 36.0), [18.0; 4], 8.0, [0.0, 2.0]),
-        ([128, 320], Rect::new(32.0, 32.0, 36.0, 200.0), [18.0; 4], 8.0, [0.0, 2.0]),
-        ([128, 128], Rect::new(40.0, 40.0, 36.0, 36.0), [18.0; 4], 8.0, [0.0, 2.0]),
+    struct ShadowCase {
+        extent: [u32; 2],
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        offset: [f32; 2],
+    }
+    let cases = [
+        ShadowCase { extent: [320, 320], rect: Rect::new(40.0, 40.0, 180.0, 180.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { extent: [320, 128], rect: Rect::new(32.0, 32.0, 200.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { extent: [128, 320], rect: Rect::new(32.0, 32.0, 36.0, 200.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { extent: [128, 128], rect: Rect::new(40.0, 40.0, 36.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
     ];
 
-    for (extent, rect, radii, blur, offset) in cases {
+    for ShadowCase { extent, rect, radii, blur, offset } in cases {
         let scale = 2.0_f32;
         let phys_extent = [extent[0] * 2, extent[1] * 2];
         let (tex, view) = create_target(&device, phys_extent);

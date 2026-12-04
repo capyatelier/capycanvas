@@ -68,6 +68,13 @@ impl Clock {
 }
 
 #[derive(Clone, Copy)]
+pub struct PassTarget<'a> {
+    pub view: &'a wgpu::TextureView,
+    pub redraw_rects: &'a [PixelRect],
+    pub is_full: bool,
+}
+
+#[derive(Clone, Copy)]
 pub struct BackdropBinding<'a> {
     view: &'a wgpu::TextureView,
     blur_size: [u32; 2],
@@ -1434,9 +1441,7 @@ impl UiRenderer {
                         .min_by_key(|(_, e)| e.last_used_frame)
                         .map(|(k, _)| *k)
                 });
-            let Some(vk) = victim_key else {
-                return None;
-            };
+            let vk = victim_key?;
             if let Some(removed) = self.custom_cache.remove(&vk) {
                 self.layer_cache.release(removed.handle.id);
             }
@@ -2701,12 +2706,15 @@ impl UiRenderer {
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        target_view: &wgpu::TextureView,
-        redraw_rects: &[PixelRect],
-        is_full: bool,
+        target: PassTarget<'_>,
         backdrop: Option<BackdropBinding<'_>>,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
+        let PassTarget {
+            view: target_view,
+            redraw_rects,
+            is_full,
+        } = target;
         let backdrop_bind_group = backdrop.map(|b| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("ui frame backdrop"),
@@ -3296,17 +3304,15 @@ impl CompositorDriver {
         };
 
         let mut alloc_count = 0u64;
-        if let Some(active_scene) = scene {
-            if !redraw_rects.is_empty() {
-                alloc_count = self.renderer.prepare_scene(
-                    device,
-                    queue,
-                    active_scene,
-                    target_extent,
-                    backdrop,
-                    damage_cull,
-                );
-            }
+        if let Some(active_scene) = scene && !redraw_rects.is_empty() {
+            alloc_count = self.renderer.prepare_scene(
+                device,
+                queue,
+                active_scene,
+                target_extent,
+                backdrop,
+                damage_cull,
+            );
         }
         let cpu_prepare_ns = prep_clock.elapsed_ns();
 
@@ -3327,9 +3333,11 @@ impl CompositorDriver {
             draw_calls = self.renderer.encode_pass(
                 device,
                 &mut encoder,
-                target_view,
-                &redraw_rects,
-                is_full,
+                PassTarget {
+                    view: target_view,
+                    redraw_rects: &redraw_rects,
+                    is_full,
+                },
                 backdrop,
                 pass_ts,
             );

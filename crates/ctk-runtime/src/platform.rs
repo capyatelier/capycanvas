@@ -137,6 +137,12 @@ pub struct ShellReady<E> {
     pub initial_scale: f64,
 }
 
+pub type SpawnedShell<E> = (
+    ShellReady<E>,
+    mpsc::Sender<Arc<dyn ContentEventSink>>,
+    JoinHandle<()>,
+);
+
 pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
         Arc::new(StdMonotonicClock)
@@ -152,5 +158,5 @@ pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
         shared: Arc<RuntimeCore>,
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
-    ) -> Result<(ShellReady<E>, mpsc::Sender<Arc<dyn ContentEventSink>>, JoinHandle<()>), String>;
+    ) -> Result<SpawnedShell<E>, String>;
 }
