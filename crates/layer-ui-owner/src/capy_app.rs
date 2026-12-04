@@ -935,7 +935,8 @@ impl CtkApp for CapyCtkApp {
                 }
             }
             AppEvent::CompositorSettled { now_ns } => {
-                NotifyOutcome::rebuild(self.host.on_compositor_settled(now_ns))
+                let changed = self.host.on_compositor_settled(now_ns);
+                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
             }
             AppEvent::AnimationTick => AppDirty::default().into(),
             AppEvent::Custom { query, viewport, scale, now_ns } => {
@@ -1030,6 +1031,7 @@ impl CtkApp for CapyCtkApp {
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating: false,
             ime_active: self.host.is_renaming_layer(),
+            a11y_changed: built.a11y_changed,
         }
     }
 

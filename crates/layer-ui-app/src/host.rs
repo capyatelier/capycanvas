@@ -93,6 +93,7 @@ pub struct BuiltScene {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes,
+    pub a11y_changed: bool,
 }
 
 pub(crate) struct HostState {
@@ -1210,6 +1211,7 @@ impl WorkspaceHost {
         let mut property_nodes = ScenePropertyNodes::default();
 
         let snapshot = self.state.snapshot.clone();
+        let mut motion_settled = false;
         let snapshot_missing = snapshot.is_none();
         let zen_opacity =
             snapshot.as_ref().map_or(1.0, |s| if s.layout.workspace.zen_mode { 0.0 } else { 1.0 });
@@ -1250,6 +1252,7 @@ impl WorkspaceHost {
                     .map(GlassSurfaceId::Drawer)
             }) {
                 self.state.generations.bump_glass();
+                motion_settled = true;
             }
 
             for group in &resolved.groups {
@@ -1399,6 +1402,7 @@ impl WorkspaceHost {
             need_subsurface_sync: self.state.glass.need_embedded_sync(self.state.canvas_camera_moving),
             motion: self.state.motion.clone(),
             zen_effect, requested_thumbnails, navigator_overviews, property_nodes,
+            a11y_changed: motion_settled,
         }
     }
 

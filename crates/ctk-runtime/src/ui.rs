@@ -50,6 +50,7 @@ pub struct BuiltAppScene<A> {
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
     pub animating: bool,
     pub ime_active: bool,
+    pub a11y_changed: bool,
 }
 
 pub type ResizeFallback<S> = Box<
@@ -797,6 +798,9 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             if built.ime_active {
                 dirty.ime = true;
             }
+            if built.a11y_changed {
+                dirty.a11y = true;
+            }
         }
 
         let next_direct_gesture = resolve_direct_gesture_state(
@@ -1390,6 +1394,7 @@ mod tests {
                 }],
                 animating: self.animating,
                 ime_active: self.ime_enabled,
+                a11y_changed: false,
             }
         }
 

@@ -4545,4 +4545,107 @@ mod tests {
         ));
         assert!(rx.try_recv().is_err());
     }
+
+    #[test]
+    fn compositor_settled_marks_a11y_dirty_for_drawer_slide() {
+        use ctk_runtime::ui::{AppEvent, CtkApp};
+        use layer_ui::{
+            CustomizationAction, Localizer, Panel, Platform, PreparedWorkspace, UiAction, UiChange,
+            UiLanguage, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+        };
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let (owner, _rx) = owner_channel(Arc::new(NoopWaker));
+        let mut app = crate::capy_app::CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner,
+            Arc::new(CapyChrome::default()),
+        );
+        app.set_accessibility_active(true);
+
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        let prepared = PreparedWorkspace::new(capture).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+
+        let layers_group = session
+            .state()
+            .workspace
+            .layout
+            .panel_group(Panel::Layers)
+            .expect("layers group");
+        session
+            .dispatch(UiAction::Customize {
+                action: CustomizationAction::SetColumnCollapsed {
+                    group: layers_group,
+                    collapsed: true,
+                },
+            })
+            .unwrap();
+        let col_id = session.state().workspace.layout.collapsed[0].root;
+        session
+            .dispatch(UiAction::Customize {
+                action: CustomizationAction::SetColumnDrawers {
+                    column: col_id,
+                    drawers: true,
+                },
+            })
+            .unwrap();
+        let make_snap = |session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq| {
+            let change = UiChange {
+                revision: session.state().revision,
+                regions: regions::ALL,
+                ..Default::default()
+            };
+            let snap = match prev {
+                Some(p) => p.publish_session(session, change, seq),
+                None => UiSnapshot::from_state(session.state(), change, 0)
+                    .publish_session(session, change, seq),
+            };
+            Arc::new(snap)
+        };
+
+        let snap0 = make_snap(&mut session, None, 1);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: snap0.clone(), now_ns: 0 });
+        let _ = app.build_scene([1600.0, 1000.0], 1.0, 0);
+
+        session
+            .dispatch(UiAction::Customize {
+                action: CustomizationAction::ToggleColumnDrawer {
+                    group: layers_group,
+                    panel: Panel::Layers,
+                },
+            })
+            .unwrap();
+        let snap1 = make_snap(&mut session, Some(&snap0), 2);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: snap1, now_ns: 10_000_000 });
+        let _ = app.build_scene([1600.0, 1000.0], 1.0, 10_000_000);
+
+        let settled = app.notify(AppEvent::CompositorSettled { now_ns: 400_000_000 });
+        assert!(settled.dirty.rebuild);
+        assert!(settled.dirty.a11y);
+
+        let _ = app.build_scene([1600.0, 1000.0], 1.0, 400_000_000);
+        let tree = app.build_a11y_tree();
+        let find_author = |id: &str| {
+            tree.nodes.iter().find(|(_, node)| node.author_id() == Some(id)).map(|(_, n)| n)
+        };
+        assert!(find_author("layer-list").and_then(|n| n.bounds()).is_some());
+        for aid in ["layer-new", "layer-delete", "layer-opacity", "layer-opacity-slider"] {
+            assert!(find_author(aid).is_some(), "missing {aid} after CompositorSettled");
+        }
+    }
 }

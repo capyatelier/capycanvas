@@ -436,6 +436,60 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
 }
 
 #[test]
+fn layers_column_drawer_settle_restores_all_actionable_a11y_nodes_and_bounds() {
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
+    let layers_group = collapse_layers_column_with_drawers(&mut session);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap0 = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer {
+                group: layers_group,
+                panel: Panel::Layers,
+            },
+        })
+        .unwrap();
+    let snap1 = snap_from(&mut session, Some(&snap0), 2);
+    let layer_ids: Vec<u64> = snap1.document.layers.iter().map(|l| l.id).collect();
+    assert!(layer_ids.len() >= 2);
+    host.update_snapshot(snap1.clone(), 10_000_000);
+    let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
+    assert!(host.has_animating_drawers());
+    assert!(!mid.a11y_changed);
+
+    let done = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
+    assert!(!host.has_animating_drawers());
+    assert!(done.a11y_changed);
+
+    let tree = host.build_accessibility_tree();
+    let find_author = |id: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(id))
+            .map(|(_, node)| node)
+    };
+    let list_node = find_author("layer-list").expect("layer-list node");
+    assert!(list_node.bounds().is_some(), "layer-list must have bounds after settle");
+    for &lid in &layer_ids[..2] {
+        let row_id = format!("layer-row-{lid}");
+        let row = find_author(&row_id).unwrap_or_else(|| panic!("missing {row_id}"));
+        assert!(row.bounds().is_some(), "{row_id} must have bounds after settle");
+        for suffix in ["name", "selection", "visibility"] {
+            let aid = format!("layer-{lid}-{suffix}");
+            assert!(find_author(&aid).is_some(), "missing {aid} after settle");
+        }
+    }
+    for aid in ["layer-new", "layer-delete", "layer-opacity", "layer-opacity-slider"] {
+        assert!(find_author(aid).is_some(), "missing {aid} after settle");
+    }
+}
+
+#[test]
 fn measure_column_drawers_action_enables_column_drawer_drag() {
     let mut session = test_session();
     let layers_group = collapse_layers_column_with_drawers(&mut session);
