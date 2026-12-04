@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use ctk::{KeyModifiers, MouseButton, PointerPhase, TiledEdges, WindowCapabilities};
+use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady,
@@ -47,22 +48,24 @@ use windows::Win32::UI::Input::Pointer::{
     POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, IDC_ARROW, IsZoomed, LoadCursorW, MINMAXINFO, MSG,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
+    DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
+    HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
-    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PostMessageW, PostQuitMessage, PT_PEN,
-    PT_TOUCH, RegisterClassExW, SC_KEYMENU, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
-    SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -75,9 +78,9 @@ use crate::clock::{
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
 use crate::protocol::{
-    SingleInstance, decode_open_paths_payload, encode_open_paths_payload,
-    normalize_pen_pressure, place_popup_logical, rotation_deg_to_rad,
-    tilt_deg_to_rad,
+    SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
+    encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
+    rotation_deg_to_rad, tilt_deg_to_rad,
 };
 
 type SpawnedShell = (ShellReady<Win32EmbeddedSurface>, mpsc::Sender<Arc<dyn ContentEventSink>>, JoinHandle<()>);
@@ -575,6 +578,114 @@ impl CompositorPlatform for Win32CompositorPlatform {
     }
 }
 
+fn load_cur_bytes(data: &[u8], target_px: u32) -> Option<HCURSOR> {
+    let res = extract_cur_resource(data, target_px)?;
+    let icon = unsafe {
+        CreateIconFromResourceEx(
+            &res.bytes,
+            false,
+            0x0003_0000,
+            res.width,
+            res.height,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    Some(HCURSOR(icon.0))
+}
+
+struct Win32CursorCache {
+    arrow: HCURSOR,
+    hand: HCURSOR,
+    ibeam: HCURSOR,
+    cross: HCURSOR,
+    size_all: HCURSOR,
+    size_we: HCURSOR,
+    size_ns: HCURSOR,
+    size_nwse: HCURSOR,
+    size_nesw: HCURSOR,
+    no: HCURSOR,
+    zoom_in: Option<HCURSOR>,
+    zoom_out: Option<HCURSOR>,
+    cursor_px: u32,
+}
+
+impl Win32CursorCache {
+    fn new(arrow: HCURSOR, dpi: u32) -> Self {
+        let load = |id| unsafe { LoadCursorW(None, id) }.unwrap_or(arrow);
+        let cursor_px = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) }.max(16) as u32;
+        Self {
+            arrow,
+            hand: load(IDC_HAND),
+            ibeam: load(IDC_IBEAM),
+            cross: load(IDC_CROSS),
+            size_all: load(IDC_SIZEALL),
+            size_we: load(IDC_SIZEWE),
+            size_ns: load(IDC_SIZENS),
+            size_nwse: load(IDC_SIZENWSE),
+            size_nesw: load(IDC_SIZENESW),
+            no: load(IDC_NO),
+            zoom_in: load_cur_bytes(ZOOM_IN_CUR, cursor_px),
+            zoom_out: load_cur_bytes(ZOOM_OUT_CUR, cursor_px),
+            cursor_px,
+        }
+    }
+
+    fn reload_for_dpi(&mut self, dpi: u32) {
+        let next_px = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) }.max(16) as u32;
+        if next_px == self.cursor_px {
+            return;
+        }
+        self.destroy_custom();
+        self.cursor_px = next_px;
+        self.zoom_in = load_cur_bytes(ZOOM_IN_CUR, next_px);
+        self.zoom_out = load_cur_bytes(ZOOM_OUT_CUR, next_px);
+    }
+
+    fn handle(&self, icon: CursorIcon) -> Option<HCURSOR> {
+        match icon {
+            CursorIcon::Hidden => None,
+            CursorIcon::Default => Some(self.arrow),
+            CursorIcon::Pointer | CursorIcon::Grab => Some(self.hand),
+            CursorIcon::Text => Some(self.ibeam),
+            CursorIcon::Crosshair => Some(self.cross),
+            CursorIcon::Grabbing | CursorIcon::Move => Some(self.size_all),
+            CursorIcon::ZoomIn => Some(self.zoom_in.unwrap_or(self.cross)),
+            CursorIcon::ZoomOut => Some(self.zoom_out.unwrap_or(self.cross)),
+            CursorIcon::ColResize
+            | CursorIcon::EwResize
+            | CursorIcon::EResize
+            | CursorIcon::WResize => Some(self.size_we),
+            CursorIcon::RowResize
+            | CursorIcon::NsResize
+            | CursorIcon::NResize
+            | CursorIcon::SResize => Some(self.size_ns),
+            CursorIcon::NwseResize | CursorIcon::NwResize | CursorIcon::SeResize => {
+                Some(self.size_nwse)
+            }
+            CursorIcon::NeswResize | CursorIcon::NeResize | CursorIcon::SwResize => {
+                Some(self.size_nesw)
+            }
+            CursorIcon::NotAllowed => Some(self.no),
+        }
+    }
+
+    fn destroy_custom(&mut self) {
+        if let Some(h) = self.zoom_in.take() {
+            let _ = unsafe { DestroyCursor(h) };
+        }
+        if let Some(h) = self.zoom_out.take() {
+            let _ = unsafe { DestroyCursor(h) };
+        }
+    }
+}
+
+impl Drop for Win32CursorCache {
+    fn drop(&mut self) {
+        self.destroy_custom();
+    }
+}
+
 struct ActivePopupRect {
     generation: u64,
     rect_logical: [f32; 4],
@@ -589,8 +700,11 @@ struct ShellState {
     maximized: bool,
     resizing: bool,
     tracking_mouse_leave: bool,
+    pointer_in_client: bool,
     mouse_buttons_down: u8,
     configure_serial: u32,
+    cursors: Win32CursorCache,
+    desired_cursor: CursorIcon,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -610,6 +724,12 @@ struct ShellState {
 }
 
 impl ShellState {
+    fn apply_cursor(&self) {
+        unsafe {
+            SetCursor(self.cursors.handle(self.desired_cursor));
+        }
+    }
+
     fn sync_content_sink(&mut self) {
         while let Ok(sink) = self.content_bind_rx.try_recv() {
             sink.on_content_event(RoutedContentEvent::ContentGeometry {
@@ -896,6 +1016,12 @@ impl ShellState {
                     let wide = to_wide_null(&title);
                     let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
                 }
+                ShellCmd::SetCursor(icon) => {
+                    self.desired_cursor = icon;
+                    if self.pointer_in_client {
+                        self.apply_cursor();
+                    }
+                }
                 ShellCmd::OpenPopup(spec) => {
                     self.open_popup(spec);
                 }
@@ -972,6 +1098,7 @@ impl ShellState {
         let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
         let scale = self.scale.max(0.5) as f32;
+        let modifiers = current_modifiers();
         let device = self.pen_device_for(base.sourceDevice);
         let device_id = device.device_id;
         let mut actions = Vec::new();
@@ -1019,9 +1146,15 @@ impl ShellState {
                 PenContactPhase::Hover
             };
 
-            let deliver_to_content =
-                self.router
-                    .route_pen(device_id, phase, pos_logical, ts, |act| actions.push(act));
+            let deliver_to_content = self.router.route_pen(
+                device_id,
+                phase,
+                pos_logical,
+                modifiers,
+                None,
+                ts,
+                |act| actions.push(act),
+            );
             for action in actions.drain(..) {
                 self.dispatch_router_action(action);
             }
@@ -1139,6 +1272,8 @@ impl ShellState {
         let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
+        let modifiers = current_modifiers();
+        self.pointer_in_client = true;
         if let Some((slot, local)) = self.popup_hit(pos_logical) {
             self.route_input(RouterInput::PopupPointerMotion {
                 slot,
@@ -1149,6 +1284,7 @@ impl ShellState {
         self.route_input(RouterInput::PointerMove {
             position_logical: pos_logical,
             scale,
+            modifiers,
             time: InputTimestamp::same(now),
         });
     }
@@ -1157,6 +1293,7 @@ impl ShellState {
         let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
+        let modifiers = current_modifiers();
         if pressed {
             if self.mouse_buttons_down == 0 {
                 unsafe { SetCapture(self.hwnd) };
@@ -1179,12 +1316,15 @@ impl ShellState {
         self.route_input(RouterInput::PointerMove {
             position_logical: pos_logical,
             scale,
+            modifiers,
             time: InputTimestamp::same(now),
         });
         self.route_input(RouterInput::PointerButton {
             button,
             pressed,
             scale,
+            modifiers,
+            press_serial: None,
             time: InputTimestamp::same(now),
         });
     }
@@ -1203,9 +1343,11 @@ impl ShellState {
         } else {
             [0.0, -delta]
         };
+        let modifiers = current_modifiers();
         self.route_input(RouterInput::Scroll {
             position_logical: Some(pos_logical),
             delta_logical,
+            modifiers,
             time_ns: qpc_now_ns(),
         });
     }
@@ -1395,6 +1537,10 @@ unsafe extern "system" fn wnd_proc(
             let events = {
                 if let Ok(mut state) = cell.try_borrow_mut() {
                     state.scale = new_scale;
+                    state.cursors.reload_for_dpi(new_dpi.round() as u32);
+                    if state.pointer_in_client {
+                        state.apply_cursor();
+                    }
                     let mut client = RECT::default();
                     if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
                         let w = (client.right - client.left).max(1) as f64;
@@ -1477,6 +1623,17 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
         }
+        WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xFFFF) as u32;
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if hit == HTCLIENT {
+                    state.pointer_in_client = true;
+                    state.apply_cursor();
+                    return LRESULT(1);
+                }
+                state.pointer_in_client = false;
+            }
+        }
         WM_MOUSEMOVE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.handle_mouse_move(lparam);
@@ -1486,6 +1643,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.tracking_mouse_leave = false;
+                state.pointer_in_client = false;
                 state.route_input(RouterInput::PointerLeave {
                     time_ns: qpc_now_ns(),
                 });
@@ -1723,6 +1881,7 @@ fn spawn_win32_shell_thread(
                 };
 
                 let router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
+                let cursors = Win32CursorCache::new(cursor, dpi.round() as u32);
                 let state = Rc::new(RefCell::new(ShellState {
                     hwnd,
                     hwnd_atomic: Arc::clone(&hwnd_for_shell),
@@ -1732,8 +1891,11 @@ fn spawn_win32_shell_thread(
                     maximized: false,
                     resizing: false,
                     tracking_mouse_leave: false,
+                    pointer_in_client: false,
                     mouse_buttons_down: 0,
                     configure_serial: 0,
+                    cursors,
+                    desired_cursor: CursorIcon::Default,
                     shared,
                     comp_tx,
                     ui_tx,

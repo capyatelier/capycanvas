@@ -39,6 +39,7 @@ pub(crate) enum PipelineKind {
     Glass,
     GlassHollow,
     GlassInterior,
+    GlassArc,
     Fill,
     Stroke,
     Concave,
@@ -324,6 +325,15 @@ fn pnl_radii(bounds: vec4<f32>, radii: vec4<f32>) -> vec4<f32> {
     return max(radii, vec4<f32>(0.0)) * min(1.0, min(min(factors.x, factors.y), min(factors.z, factors.w)));
 }
 
+fn pnl_radii_signed(bounds: vec4<f32>, radii: vec4<f32>) -> vec4<f32> {
+    let ar = abs(radii);
+    let size = vec4<f32>(bounds.z, bounds.z, bounds.w, bounds.w);
+    let sums = vec4<f32>(ar.x + ar.y, ar.z + ar.w, ar.x + ar.w, ar.y + ar.z);
+    let factors = size / max(sums, vec4<f32>(0.0001));
+    let scale = min(1.0, min(min(factors.x, factors.y), min(factors.z, factors.w)));
+    return radii * scale;
+}
+
 fn pack_half_u16(v: vec2<f32>) -> u32 {
     let a = u32(round(clamp(v.x, 0.0, 8191.0) * 8.0)) & 0xffffu;
     let b = u32(round(clamp(v.y, 0.0, 8191.0) * 8.0)) & 0xffffu;
@@ -356,6 +366,50 @@ fn shape_local(pixel: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
 
 fn packed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, is_circle: bool) -> f32 {
     return local_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), is_circle);
+}
+
+fn concave_corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) -> f32 {
+    let dist = r - shape_norm(max(corner_p, vec2<f32>(0.0)), is_circle);
+    return select(d_arc, max(d_arc, dist), r > 0.0);
+}
+
+fn signed_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
+    let d_convex = local_shape_sdf(q, half, max(radii, vec4<f32>(0.0)), is_circle);
+    let size = half * 2.0;
+    let p = q + half;
+    var d_arc = concave_corner_arc(-1e9, -radii.x, p, is_circle);
+    d_arc = concave_corner_arc(d_arc, -radii.y, vec2<f32>(size.x - p.x, p.y), is_circle);
+    d_arc = concave_corner_arc(d_arc, -radii.z, size - p, is_circle);
+    d_arc = concave_corner_arc(d_arc, -radii.w, vec2<f32>(p.x, size.y - p.y), is_circle);
+    return max(d_convex, d_arc);
+}
+
+fn packed_signed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, is_circle: bool) -> f32 {
+    return signed_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), is_circle);
+}
+
+fn ring_arc_sdf(local_p: vec2<f32>, shape_a: vec4<f32>, shape_b: vec4<f32>) -> f32 {
+    let r_mid = shape_a.x;
+    let half_w = shape_a.y;
+    var d = abs(length(local_p) - r_mid) - half_w;
+    if shape_a.z <= 0.5 {
+        let sc = shape_b.zw;
+        let q = vec2<f32>(
+            local_p.x * shape_b.x + local_p.y * shape_b.y,
+            abs(-local_p.x * shape_b.y + local_p.y * shape_b.x),
+        );
+        let cross_val = sc.x * q.y - sc.y * q.x;
+        if shape_a.w > 0.5 {
+            let cap_d = length(q - sc * r_mid) - half_w;
+            d = select(cap_d, abs(length(q) - r_mid) - half_w, cross_val < 0.0);
+        } else if cross_val <= 0.0 {
+            d = max(abs(length(q) - r_mid) - half_w, cross_val);
+        } else {
+            let radial = clamp(dot(q, sc), max(r_mid - half_w, 0.0), r_mid + half_w);
+            d = length(q - sc * radial);
+        }
+    }
+    return d;
 }
 
 fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool) -> f32 {
@@ -734,18 +788,31 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         * globals.viewport_and_blur.zw;
     let tint_out = ui_to_output(inst.tint);
     let border_out = ui_to_output(inst.border_color);
+    let r_signed = pnl_radii_signed(inst.bounds, inst.radii);
+    let has_concave = min(min(r_signed.x, r_signed.y), min(r_signed.z, r_signed.w)) < 0.0;
     let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
     let border_q = u32(round(clamp(inst.params.x, 0.0, 255.0) * 16.0)) & 0xfffu;
     let flags = select(0u, 1u, inst.params.y > 0.5 && globals.reproj_offset.z > 0.5)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
         | select(0u, 8u, inst.params.w > 0.5)
+        | select(0u, 16u, has_concave)
         | (opacity_q << 8u) | (border_q << 16u);
+    let shape_p = vec3<u32>(
+        pack_half_u16(max(inst.bounds.zw, vec2<f32>(0.0)) * 0.5),
+        pack2x16float(r_signed.xy),
+        pack2x16float(r_signed.zw),
+    );
     return VertexOut(
         pixel_to_ndc(pixel),
         shape_local(pixel, inst.bounds),
-        vec4<u32>(pack_shape(inst.bounds, inst.radii), flags),
-        vec4<u32>(pack2x16float(tint_out.rg), pack2x16float(tint_out.ba), pack2x16float(border_out.rg), pack2x16float(border_out.ba)),
+        vec4<u32>(shape_p, flags),
+        vec4<u32>(
+            pack2x16float(tint_out.rg),
+            pack2x16float(tint_out.ba),
+            pack2x16float(border_out.rg),
+            pack2x16float(border_out.ba),
+        ),
         uv,
         shape_local(pixel, inst.clip_rect),
         pack_shape(inst.clip_rect, inst.clip_radii),
@@ -755,7 +822,13 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.shape_packed.w;
-    let d = packed_shape_sdf(in.local_p, in.shape_packed.xyz, (flags & 8u) != 0u);
+    let is_circle = (flags & 8u) != 0u;
+    var d = 0.0;
+    if (flags & 16u) != 0u {
+        d = packed_signed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle);
+    } else {
+        d = packed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle);
+    }
     let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u);
     let tint_out = unpack_vec4_f16(in.colors_packed.xy);
     var body = tint_out;
@@ -1089,25 +1162,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.clip_packed.w;
     var cov = 0.0;
     if (flags & 1u) != 0u {
-        let r_mid = in.shape_a.x;
-        let half_w = in.shape_a.y;
-        var d = abs(length(in.local_p) - r_mid) - half_w;
-        if in.shape_a.z <= 0.5 {
-            let sc = in.shape_b.zw;
-            let q = vec2<f32>(
-                in.local_p.x * in.shape_b.x + in.local_p.y * in.shape_b.y,
-                abs(-in.local_p.x * in.shape_b.y + in.local_p.y * in.shape_b.x),
-            );
-            let cross_val = sc.x * q.y - sc.y * q.x;
-            if in.shape_a.w > 0.5 {
-                d = select(length(q - sc * r_mid) - half_w, abs(length(q) - r_mid) - half_w, cross_val < 0.0);
-            } else if cross_val <= 0.0 {
-                d = max(abs(length(q) - r_mid) - half_w, cross_val);
-            } else {
-                d = length(q - sc * clamp(dot(q, sc), max(r_mid - half_w, 0.0), r_mid + half_w));
-            }
-        }
-        cov = aa_cov(d, half_w);
+        cov = aa_cov(ring_arc_sdf(in.local_p, in.shape_a, in.shape_b), in.shape_a.y);
     } else {
         let d = local_shape_sdf(in.local_p, in.shape_a.xy, in.shape_b, (flags & 2u) != 0u);
         cov = max(clamp(0.5 - (d - in.shape_a.w), 0.0, 1.0) - clamp(0.5 - (d - in.shape_a.z), 0.0, 1.0), 0.0);
@@ -1140,20 +1195,30 @@ struct VertexOut {
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
-    let pixel = mix(inst.bounds.xy - vec2<f32>(1.0), inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0), quad_corner(vertex));
+    let min_p = inst.bounds.xy - vec2<f32>(1.0);
+    let max_p = inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0);
+    let pixel = mix(min_p, max_p, quad_corner(vertex));
     let border_out = ui_to_output(inst.border_color);
+    let signed_mode = inst.params.z > 0.5;
     let flags = select(0u, 1u, inst.params.y > 0.5)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
-        | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0);
-    return VertexOut(
-        pixel_to_ndc(pixel), shape_local(pixel, inst.bounds), shape_local(pixel, inst.clip_rect),
-        vec4<f32>(inst.bounds.zw * 0.5, inst.params.x, 0.0), pnl_radii(inst.bounds, inst.radii),
-        ui_to_output(inst.fill), border_out, vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), flags),
+        | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
+        | select(0u, 8u, signed_mode);
+    let radii = select(
+        pnl_radii(inst.bounds, inst.radii),
+        pnl_radii_signed(inst.bounds, inst.radii),
+        signed_mode,
     );
-}
-
-fn corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) -> f32 {
-    return select(d_arc, max(d_arc, r - shape_norm(max(corner_p, vec2<f32>(0.0)), is_circle)), r > 0.0);
+    return VertexOut(
+        pixel_to_ndc(pixel),
+        shape_local(pixel, inst.bounds),
+        shape_local(pixel, inst.clip_rect),
+        vec4<f32>(inst.bounds.zw * 0.5, inst.params.x, 0.0),
+        radii,
+        ui_to_output(inst.fill),
+        border_out,
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), flags),
+    );
 }
 
 @fragment
@@ -1161,22 +1226,98 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.clip_packed.w;
     let is_circle = (flags & 1u) != 0u;
     let half = in.size_and_bw.xy;
-    let size = half * 2.0;
-    let p = in.local_p + half;
-    let q_box = abs(in.local_p) - half;
-    let d_box = length(max(q_box, vec2<f32>(0.0))) + min(max(q_box.x, q_box.y), 0.0);
-    var d_arc = corner_arc(-1e9, in.radii.x, p, is_circle);
-    d_arc = corner_arc(d_arc, in.radii.y, vec2<f32>(size.x - p.x, p.y), is_circle);
-    d_arc = corner_arc(d_arc, in.radii.z, size - p, is_circle);
-    d_arc = corner_arc(d_arc, in.radii.w, vec2<f32>(p.x, size.y - p.y), is_circle);
-    let outer = clamp(0.5 - max(d_box, d_arc), 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u);
+    var d_outer = 0.0;
+    var d_border = 0.0;
+    if (flags & 8u) != 0u {
+        d_outer = signed_shape_sdf(in.local_p, half, in.radii, is_circle);
+        d_border = d_outer;
+    } else {
+        let size = half * 2.0;
+        let p = in.local_p + half;
+        let q_box = abs(in.local_p) - half;
+        let d_box = length(max(q_box, vec2<f32>(0.0))) + min(max(q_box.x, q_box.y), 0.0);
+        var d_arc = concave_corner_arc(-1e9, in.radii.x, p, is_circle);
+        d_arc = concave_corner_arc(d_arc, in.radii.y, vec2<f32>(size.x - p.x, p.y), is_circle);
+        d_arc = concave_corner_arc(d_arc, in.radii.z, size - p, is_circle);
+        d_arc = concave_corner_arc(d_arc, in.radii.w, vec2<f32>(p.x, size.y - p.y), is_circle);
+        d_outer = max(d_box, d_arc);
+        d_border = d_arc;
+    }
+    let clip = clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u);
+    let outer = clamp(0.5 - d_outer, 0.0, 1.0) * clip;
     if outer <= 0.0 { discard; }
     var out_color = in.fill_out;
     if (flags & 4u) != 0u {
-        let border_c = in.border_out * (1.0 - clamp(0.5 - (d_arc + in.size_and_bw.z), 0.0, 1.0));
+        let border_cov = 1.0 - clamp(0.5 - (d_border + in.size_and_bw.z), 0.0, 1.0);
+        let border_c = in.border_out * border_cov;
         out_color = border_c + in.fill_out * (1.0 - border_c.a);
     }
     return out_color * outer;
+}
+"#;
+
+const GLASS_ARC_WGSL: &str = r#"
+struct StrokeInstance {
+    bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<StrokeInstance>;
+@group(2) @binding(0) var backdrop_tex: texture_2d<f32>;
+@group(2) @binding(1) var backdrop_sampler: sampler;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p: vec2<f32>,
+    @location(1) clip_p: vec2<f32>,
+    @location(2) backdrop_uv: vec2<f32>,
+    @location(3) @interpolate(flat) shape_a: vec4<f32>,
+    @location(4) @interpolate(flat) shape_b: vec4<f32>,
+    @location(5) @interpolate(flat) tint_out: vec4<f32>,
+    @location(6) @interpolate(flat) clip_packed: vec4<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let r_outer = inst.bounds.z + inst.bounds.w + 1.5;
+    let pixel = mix(inst.bounds.xy - vec2<f32>(r_outer), inst.bounds.xy + vec2<f32>(r_outer), c);
+    let tf = globals.reproj_linear;
+    let mapped = vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y);
+    let uv = (mapped + globals.reproj_offset.xy) * globals.viewport_and_blur.zw;
+    let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
+    let flags = select(0u, 1u, globals.reproj_offset.z > 0.5)
+        | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | (opacity_q << 8u);
+    return VertexOut(
+        pixel_to_ndc(pixel),
+        pixel - inst.bounds.xy,
+        shape_local(pixel, inst.clip_rect),
+        uv,
+        vec4<f32>(inst.bounds.z, inst.bounds.w, inst.params.x, inst.params.y),
+        inst.radii,
+        ui_to_output(inst.color),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), flags),
+    );
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let flags = in.clip_packed.w;
+    let d = ring_arc_sdf(in.local_p, in.shape_a, in.shape_b);
+    let clip = clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u);
+    let cov = aa_cov(d, in.shape_a.y) * clip;
+    if cov <= 0.0 { discard; }
+    var body = in.tint_out;
+    if (flags & 1u) != 0u {
+        let uv = clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+        let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
+        let blur_rgb = blurred.rgb / max(blurred.a, 0.0001);
+        body = vec4<f32>(in.tint_out.rgb + blur_rgb * (1.0 - in.tint_out.a), 1.0);
+    }
+    let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
+    return body * (cov * opacity);
 }
 "#;
 
@@ -1259,10 +1400,18 @@ pub(crate) enum LazyKind {
     Stroke = 2,
     Concave = 3,
     Polyline = 4,
+    GlassArc = 5,
 }
 
 impl LazyKind {
-    const ALL: [Self; 5] = [Self::ShadowSdf, Self::Fill, Self::Stroke, Self::Concave, Self::Polyline];
+    const ALL: [Self; 6] = [
+        Self::ShadowSdf,
+        Self::Fill,
+        Self::Stroke,
+        Self::Concave,
+        Self::Polyline,
+        Self::GlassArc,
+    ];
 }
 
 struct LazyPipelineSpec<'a> {
@@ -1315,6 +1464,7 @@ pub(crate) struct UiPipelines {
     pub(crate) saved_cache: Option<wgpu::PipelineCache>,
     layout_storage_only: wgpu::PipelineLayout,
     layout_fill: wgpu::PipelineLayout,
+    layout_textured: wgpu::PipelineLayout,
     pub(crate) globals_layout: wgpu::BindGroupLayout,
     pub(crate) storage_layout: wgpu::BindGroupLayout,
     pub(crate) vertex_frag_storage_layout: wgpu::BindGroupLayout,
@@ -1327,7 +1477,7 @@ pub(crate) struct UiPipelines {
     pub(crate) punch_hole: wgpu::RenderPipeline,
     pub(crate) scissor_clear: wgpu::RenderPipeline,
     pub(crate) window_corner_mask: wgpu::RenderPipeline,
-    lazy: [LazyPipeline; 5],
+    lazy: [LazyPipeline; 6],
     pub(crate) shadow_mask: wgpu::RenderPipeline,
     pub(crate) glass: wgpu::RenderPipeline,
     pub(crate) glass_interior: wgpu::RenderPipeline,
@@ -1513,6 +1663,7 @@ impl UiPipelines {
             saved_cache: cache.cloned(),
             layout_storage_only,
             layout_fill,
+            layout_textured,
             globals_layout,
             storage_layout,
             vertex_frag_storage_layout,
@@ -1541,6 +1692,7 @@ impl UiPipelines {
             LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
             LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
             LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
+            LazyKind::GlassArc => (&self.layout_textured, "ui glass_arc", GLASS_ARC_WGSL),
         };
         LazyPipelineSpec {
             layout,
@@ -1560,6 +1712,7 @@ impl UiPipelines {
                 LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
                 LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
                 LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
+                LazyKind::GlassArc => (&self.layout_textured, "ui glass_arc", GLASS_ARC_WGSL),
             };
             let spec = LazyPipelineSpec {
                 layout,

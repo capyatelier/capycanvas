@@ -2,8 +2,8 @@ use crate::state::{
     CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, RuntimeCore, ShellUiMsg,
     ShellUiSender,
 };
-use ctk::{ImeEvent, KeyPress, MouseButton, PointerPhase};
-use std::collections::{HashMap, HashSet};
+use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -131,6 +131,7 @@ pub enum RouterInput {
     PointerMove {
         position_logical: [f32; 2],
         scale: f32,
+        modifiers: KeyModifiers,
         time: InputTimestamp,
     },
     PointerLeave {
@@ -140,6 +141,8 @@ pub enum RouterInput {
         button: MouseButton,
         pressed: bool,
         scale: f32,
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         time: InputTimestamp,
     },
     PopupPointerMotion {
@@ -154,6 +157,7 @@ pub enum RouterInput {
     Scroll {
         position_logical: Option<[f32; 2]>,
         delta_logical: [f32; 2],
+        modifiers: KeyModifiers,
         time_ns: u64,
     },
     Touch {
@@ -218,11 +222,11 @@ pub struct InputRouter {
     ui_tx: ShellUiSender,
     pointer_surface: Option<PopupSlot>,
     pointer_logical: [f32; 2],
-    pointer_capture: Option<CaptureTarget>,
+    pointer_capture: Option<(CaptureTarget, MouseButton)>,
     pointer_over_chrome: bool,
     touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
     next_touch_id: u64,
-    pen_captured_by_ui: HashSet<u64>,
+    pen_captured_by_ui: HashMap<u64, [f32; 2]>,
     pen_over_chrome: bool,
     pinch_scale: f32,
     menu_open: bool,
@@ -245,7 +249,7 @@ impl InputRouter {
             pointer_over_chrome: false,
             touch_contacts: HashMap::new(),
             next_touch_id: 1,
-            pen_captured_by_ui: HashSet::new(),
+            pen_captured_by_ui: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: 1.0,
             menu_open: false,
@@ -266,7 +270,7 @@ impl InputRouter {
     }
 
     pub fn pointer_captured_by_ui(&self) -> bool {
-        self.pointer_capture == Some(CaptureTarget::Ui)
+        matches!(self.pointer_capture, Some((CaptureTarget::Ui, _)))
     }
 
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
@@ -274,12 +278,13 @@ impl InputRouter {
     }
 
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
-        self.pen_captured_by_ui.insert(tool_id);
+        self.pen_captured_by_ui.insert(tool_id, self.pointer_logical);
     }
 
     pub fn try_secondary_click(
         &mut self,
         position_logical: Option<[f32; 2]>,
+        modifiers: KeyModifiers,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> bool {
@@ -293,18 +298,21 @@ impl InputRouter {
         self.note_ui_input(input_ns);
         self.ui_tx.send(ShellUiMsg::PointerSecondary {
             position_logical: pos,
+            modifiers,
             input_ns,
         });
         true
     }
 
     pub fn cancel_ui_captures(&mut self, input_ns: u64) -> (Vec<i32>, Vec<u64>) {
-        if self.pointer_capture == Some(CaptureTarget::Ui) {
+        if let Some((CaptureTarget::Ui, button)) = self.pointer_capture {
             self.pointer_capture = None;
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,
-                MouseButton::Primary,
+                PointerSource::Mouse { button },
                 self.pointer_logical,
+                KeyModifiers::default(),
+                None,
                 input_ns,
             );
         }
@@ -326,12 +334,16 @@ impl InputRouter {
                 });
             }
         }
-        let pen_tools: Vec<u64> = self.pen_captured_by_ui.drain().collect();
-        for _ in &pen_tools {
+        let pen_entries: Vec<(u64, [f32; 2])> = self.pen_captured_by_ui.drain().collect();
+        let mut pen_tools = Vec::with_capacity(pen_entries.len());
+        for (tool_id, pos) in pen_entries {
+            pen_tools.push(tool_id);
             self.deliver_ui_pointer(
                 PointerPhase::Cancel,
-                MouseButton::Primary,
-                self.pointer_logical,
+                PointerSource::Pen { tool_id },
+                pos,
+                KeyModifiers::default(),
+                None,
                 input_ns,
             );
         }
@@ -399,30 +411,34 @@ impl InputRouter {
     fn deliver_ui_pointer(
         &self,
         phase: PointerPhase,
-        button: MouseButton,
+        source: PointerSource,
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         input_ns: u64,
     ) {
         self.note_ui_input(input_ns);
         let input_seq = self.shared.shell.alloc_input_seq();
+        let contact = match source {
+            PointerSource::Mouse { .. } => DirectContact::Pointer,
+            PointerSource::Touch { id } => DirectContact::Touch(id),
+            PointerSource::Pen { tool_id } => DirectContact::Pen(tool_id),
+        };
         match phase {
             PointerPhase::Move => {
-                self.forward_direct_gesture(
-                    DirectContact::Pointer,
-                    position_logical,
-                    input_ns,
-                    input_seq,
-                );
+                self.forward_direct_gesture(contact, position_logical, input_ns, input_seq);
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                self.clear_direct_gesture(Some(DirectContact::Pointer));
+                self.clear_direct_gesture(Some(contact));
             }
             PointerPhase::Down => {}
         }
         self.ui_tx.send(ShellUiMsg::Pointer {
             phase,
-            button,
+            source,
             position_logical,
+            modifiers,
+            press_serial,
             input_ns,
             input_seq,
         });
@@ -493,6 +509,7 @@ impl InputRouter {
             RouterInput::PointerMove {
                 position_logical,
                 scale,
+                modifiers,
                 time,
             } => {
                 self.pointer_logical = position_logical;
@@ -505,18 +522,20 @@ impl InputRouter {
                 }
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 match self.pointer_capture {
-                    Some(CaptureTarget::Ui) => {
+                    Some((CaptureTarget::Ui, button)) => {
                         self.deliver_ui_pointer(
                             PointerPhase::Move,
-                            MouseButton::Primary,
+                            PointerSource::Mouse { button },
                             position_logical,
+                            modifiers,
+                            None,
                             time.ui_ns,
                         );
                     }
-                    Some(CaptureTarget::Content) => emit(RouterAction::ContentPointer {
+                    Some((CaptureTarget::Content, button)) => emit(RouterAction::ContentPointer {
                         id: 1,
                         phase: PointerPhase::Move,
-                        button: MouseButton::Primary,
+                        button,
                         position_physical: [
                             position_logical[0] * scale,
                             position_logical[1] * scale,
@@ -528,6 +547,10 @@ impl InputRouter {
                         self.note_ui_input(time.ui_ns);
                         self.ui_tx.send(ShellUiMsg::PointerHover {
                             position_logical: Some(position_logical),
+                            source: Some(PointerSource::Mouse {
+                                button: MouseButton::Primary,
+                            }),
+                            modifiers,
                             input_ns: time.ui_ns,
                         });
                     }
@@ -536,6 +559,8 @@ impl InputRouter {
                             self.pointer_over_chrome = false;
                             self.ui_tx.send(ShellUiMsg::PointerHover {
                                 position_logical: None,
+                                source: None,
+                                modifiers,
                                 input_ns: time.ui_ns,
                             });
                         }
@@ -551,6 +576,8 @@ impl InputRouter {
                 if self.pointer_surface.take().is_none() {
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: None,
+                        source: None,
+                        modifiers: KeyModifiers::default(),
                         input_ns: time_ns,
                     });
                     emit(RouterAction::ContentPointerHover(None));
@@ -560,6 +587,8 @@ impl InputRouter {
                 button,
                 pressed,
                 scale,
+                modifiers,
+                press_serial,
                 time,
             } => {
                 if let Some(slot) = self.pointer_surface {
@@ -583,10 +612,10 @@ impl InputRouter {
                     } else {
                         CaptureTarget::Content
                     };
-                    self.pointer_capture = Some(target);
+                    self.pointer_capture = Some((target, button));
                     target
                 } else {
-                    let Some(target) = self.pointer_capture.take() else {
+                    let Some((target, _)) = self.pointer_capture.take() else {
                         return;
                     };
                     target
@@ -597,7 +626,14 @@ impl InputRouter {
                     PointerPhase::Up
                 };
                 match target {
-                    CaptureTarget::Ui => self.deliver_ui_pointer(phase, button, pos, time.ui_ns),
+                    CaptureTarget::Ui => self.deliver_ui_pointer(
+                        phase,
+                        PointerSource::Mouse { button },
+                        pos,
+                        modifiers,
+                        pressed.then_some(press_serial).flatten(),
+                        time.ui_ns,
+                    ),
                     CaptureTarget::Content => emit(RouterAction::ContentPointer {
                         id: 1,
                         phase,
@@ -631,6 +667,7 @@ impl InputRouter {
             RouterInput::Scroll {
                 position_logical,
                 delta_logical,
+                modifiers,
                 time_ns,
             } => {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
@@ -663,6 +700,7 @@ impl InputRouter {
                 self.ui_tx.send(ShellUiMsg::Scroll {
                     position_logical: pos,
                     delta_logical,
+                    modifiers,
                     input_ns: time_ns,
                     input_seq,
                 });
@@ -828,11 +866,14 @@ impl InputRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn route_pen(
         &mut self,
         tool_id: u64,
         phase: PenContactPhase,
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         input_ns: u64,
         mut emit: impl FnMut(RouterAction),
     ) -> bool {
@@ -844,24 +885,33 @@ impl InputRouter {
         let deliver_to_content = match phase {
             PenContactPhase::Down => {
                 if hits_ui {
-                    self.pen_captured_by_ui.insert(tool_id);
+                    self.pen_captured_by_ui.insert(tool_id, position_logical);
                     false
                 } else {
                     self.pen_captured_by_ui.remove(&tool_id);
                     true
                 }
             }
-            PenContactPhase::Move => !self.pen_captured_by_ui.contains(&tool_id),
-            PenContactPhase::Up | PenContactPhase::Cancel => {
-                !self.pen_captured_by_ui.remove(&tool_id)
+            PenContactPhase::Move => {
+                if let Some(pos) = self.pen_captured_by_ui.get_mut(&tool_id) {
+                    *pos = position_logical;
+                    false
+                } else {
+                    true
+                }
             }
-            PenContactPhase::Hover => !self.pen_captured_by_ui.contains(&tool_id) && !hits_ui,
+            PenContactPhase::Up | PenContactPhase::Cancel => {
+                self.pen_captured_by_ui.remove(&tool_id).is_none()
+            }
+            PenContactPhase::Hover => !self.pen_captured_by_ui.contains_key(&tool_id) && !hits_ui,
         };
         if deliver_to_content {
             if self.pen_over_chrome {
                 self.pen_over_chrome = false;
                 self.ui_tx.send(ShellUiMsg::PointerHover {
                     position_logical: None,
+                    source: None,
+                    modifiers,
                     input_ns,
                 });
             }
@@ -874,8 +924,12 @@ impl InputRouter {
                 }
                 self.deliver_ui_pointer(
                     contact_phase,
-                    MouseButton::Primary,
+                    PointerSource::Pen { tool_id },
                     position_logical,
+                    modifiers,
+                    (contact_phase == PointerPhase::Down)
+                        .then_some(press_serial)
+                        .flatten(),
                     input_ns,
                 );
             }
@@ -884,6 +938,8 @@ impl InputRouter {
                     self.pen_over_chrome = true;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: Some(position_logical),
+                        source: Some(PointerSource::Pen { tool_id }),
+                        modifiers,
                         input_ns,
                     });
                 }
@@ -894,13 +950,15 @@ impl InputRouter {
     }
 
     pub fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
-        if self.pen_captured_by_ui.remove(&tool_id) {
-            self.clear_direct_gesture(Some(DirectContact::Pointer));
+        if self.pen_captured_by_ui.remove(&tool_id).is_some() {
+            self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
         }
         if self.pen_over_chrome {
             self.pen_over_chrome = false;
             self.ui_tx.send(ShellUiMsg::PointerHover {
                 position_logical: None,
+                source: None,
+                modifiers: KeyModifiers::default(),
                 input_ns,
             });
         }
@@ -908,8 +966,8 @@ impl InputRouter {
     }
 
     pub fn pen_removed(&mut self, tool_id: u64) {
-        if self.pen_captured_by_ui.remove(&tool_id) {
-            self.clear_direct_gesture(Some(DirectContact::Pointer));
+        if self.pen_captured_by_ui.remove(&tool_id).is_some() {
+            self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
         }
     }
 }
@@ -971,7 +1029,7 @@ mod tests {
     use crate::platform::LoopWaker;
     use crate::state::DirectGestureState;
     use ctk::{DirectGestureBinding, DirectScrollTarget, KeyModifiers, ScrollAreaKey};
-    use ctk_scene::{HitRegionBuilder, Rect, TransformId, TransformTree};
+    use ctk_scene::{HitRegionBuilder, Radii, Rect, ShapeKind, TransformId, TransformTree};
     use std::sync::mpsc;
 
     struct NoopWaker;
@@ -1020,7 +1078,15 @@ mod tests {
             ns: u64,
         ) -> (bool, Vec<RouterAction>) {
             let mut actions = Vec::new();
-            let to_content = self.router.route_pen(tool, phase, pos, ns, |a| actions.push(a));
+            let to_content = self.router.route_pen(
+                tool,
+                phase,
+                pos,
+                KeyModifiers::default(),
+                None,
+                ns,
+                |a| actions.push(a),
+            );
             (to_content, actions)
         }
     }
@@ -1028,11 +1094,13 @@ mod tests {
     #[test]
     fn pointer_touch_and_pen_preserve_capture_across_boundaries_and_release() {
         let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
 
         assert!(
             f.send(RouterInput::PointerMove {
                 position_logical: [100.0, 100.0],
                 scale: 2.0,
+                modifiers: mods,
                 time: InputTimestamp::same(10),
             })
             .is_empty()
@@ -1049,7 +1117,11 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PointerHover {
                 position_logical: Some([100.0, 100.0]),
-                input_ns: 10
+                source: Some(PointerSource::Mouse {
+                    button: MouseButton::Primary
+                }),
+                input_ns: 10,
+                ..
             }
         ));
 
@@ -1058,6 +1130,8 @@ mod tests {
                 button: MouseButton::Primary,
                 pressed: true,
                 scale: 2.0,
+                modifiers: mods,
+                press_serial: Some(42),
                 time: InputTimestamp::same(20),
             })
             .is_empty()
@@ -1066,6 +1140,10 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
                 phase: PointerPhase::Down,
+                source: PointerSource::Mouse {
+                    button: MouseButton::Primary
+                },
+                press_serial: Some(42),
                 ..
             }
         ));
@@ -1074,6 +1152,7 @@ mod tests {
             f.send(RouterInput::PointerMove {
                 position_logical: [500.0, 400.0],
                 scale: 2.0,
+                modifiers: mods,
                 time: InputTimestamp::same(30),
             })
             .is_empty()
@@ -1082,7 +1161,11 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
                 phase: PointerPhase::Move,
+                source: PointerSource::Mouse {
+                    button: MouseButton::Primary
+                },
                 position_logical: [500.0, 400.0],
+                press_serial: None,
                 ..
             }
         ));
@@ -1092,6 +1175,8 @@ mod tests {
                 button: MouseButton::Primary,
                 pressed: false,
                 scale: 2.0,
+                modifiers: mods,
+                press_serial: None,
                 time: InputTimestamp::same(40),
             })
             .is_empty()
@@ -1100,6 +1185,9 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
                 phase: PointerPhase::Up,
+                source: PointerSource::Mouse {
+                    button: MouseButton::Primary
+                },
                 ..
             }
         ));
@@ -1108,6 +1196,8 @@ mod tests {
             button: MouseButton::Primary,
             pressed: true,
             scale: 2.0,
+            modifiers: mods,
+            press_serial: Some(43),
             time: InputTimestamp::new(50, 55),
         });
         assert_eq!(
@@ -1123,6 +1213,7 @@ mod tests {
         let actions = f.send(RouterInput::PointerMove {
             position_logical: [40.0, 40.0],
             scale: 2.0,
+            modifiers: mods,
             time: InputTimestamp::new(60, 65),
         });
         assert_eq!(
@@ -1140,6 +1231,8 @@ mod tests {
             button: MouseButton::Primary,
             pressed: false,
             scale: 2.0,
+            modifiers: mods,
+            press_serial: None,
             time: InputTimestamp::new(70, 75),
         });
         assert_eq!(
@@ -1159,7 +1252,9 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PointerHover {
                 position_logical: None,
-                input_ns: 80
+                source: None,
+                input_ns: 80,
+                ..
             }
         ));
 
@@ -1257,6 +1352,7 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
                 phase: PointerPhase::Down,
+                source: PointerSource::Pen { tool_id: 2 },
                 ..
             }
         ));
@@ -1269,6 +1365,7 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
                 phase: PointerPhase::Move,
+                source: PointerSource::Pen { tool_id: 2 },
                 position_logical: [500.0, 500.0],
                 ..
             }
@@ -1281,21 +1378,33 @@ mod tests {
             f.pen(2, PenContactPhase::Hover, [50.0, 50.0], 235),
             (false, vec![RouterAction::ContentPointerHover(None)])
         );
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PointerHover {
+                position_logical: Some([50.0, 50.0]),
+                source: Some(PointerSource::Pen { tool_id: 2 }),
+                ..
+            }
+        ));
     }
 
     #[test]
     fn direct_gesture_and_direct_scroll_emit_compositor_transforms_with_monotonic_seq() {
         let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
 
         f.send(RouterInput::PointerMove {
             position_logical: [100.0, 200.0],
             scale: 1.0,
+            modifiers: mods,
             time: InputTimestamp::same(10),
         });
         f.send(RouterInput::PointerButton {
             button: MouseButton::Primary,
             pressed: true,
             scale: 1.0,
+            modifiers: mods,
+            press_serial: None,
             time: InputTimestamp::same(20),
         });
         while f.ui_rx.try_recv().is_ok() {}
@@ -1321,6 +1430,7 @@ mod tests {
         f.send(RouterInput::PointerMove {
             position_logical: [140.0, 200.0],
             scale: 1.0,
+            modifiers: mods,
             time: InputTimestamp::same(30),
         });
         let seq1 = match f.comp_rx.try_recv().unwrap() {
@@ -1350,6 +1460,8 @@ mod tests {
             button: MouseButton::Primary,
             pressed: false,
             scale: 1.0,
+            modifiers: mods,
+            press_serial: None,
             time: InputTimestamp::same(40),
         });
         assert!(f.shared.ui.direct_gesture.load().is_none());
@@ -1368,6 +1480,10 @@ mod tests {
         f.send(RouterInput::Scroll {
             position_logical: Some([120.0, 200.0]),
             delta_logical: [0.0, 25.0],
+            modifiers: KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
             time_ns: 50,
         });
         assert!(matches!(
@@ -1389,7 +1505,14 @@ mod tests {
         };
         assert!(seq2 > seq1);
         let ui_seq2 = match f.ui_rx.try_recv().unwrap() {
-            ShellUiMsg::Scroll { input_seq, .. } => input_seq,
+            ShellUiMsg::Scroll {
+                input_seq,
+                modifiers,
+                ..
+            } => {
+                assert!(modifiers.ctrl);
+                input_seq
+            }
             _ => panic!("expected ShellUiMsg::Scroll"),
         };
         assert_eq!(seq2, ui_seq2);
@@ -1468,11 +1591,13 @@ mod tests {
     #[test]
     fn popup_dismiss_on_escape_and_outside_press_and_tooltip_hover_suppression() {
         let mut f = RouterFixture::new();
+        let mods = KeyModifiers::default();
 
         f.router.set_popup_open(PopupSlot::Tooltip, true);
         let actions = f.send(RouterInput::PointerMove {
             position_logical: [500.0, 300.0],
             scale: 1.0,
+            modifiers: mods,
             time: InputTimestamp::same(10),
         });
         assert_eq!(
@@ -1483,7 +1608,9 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PointerHover {
                 position_logical: None,
-                input_ns: 10
+                source: None,
+                input_ns: 10,
+                ..
             }
         ));
 
@@ -1536,6 +1663,8 @@ mod tests {
                 button: MouseButton::Primary,
                 pressed: true,
                 scale: 1.0,
+                modifiers: mods,
+                press_serial: None,
                 time: InputTimestamp::same(35),
             })
             .is_empty()
@@ -1557,6 +1686,8 @@ mod tests {
             button: MouseButton::Primary,
             pressed: true,
             scale: 1.0,
+            modifiers: mods,
+            press_serial: None,
             time: InputTimestamp::same(50),
         });
         assert_eq!(actions, vec![RouterAction::DismissPopup(PopupSlot::Menu)]);
@@ -1594,5 +1725,170 @@ mod tests {
         assert!(up_to_content && up_actions.is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.comp_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn pen_on_chrome_preserves_tool_id_modifiers_and_serial() {
+        let mut f = RouterFixture::new();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let to_content = f.router.route_pen(
+            99,
+            PenContactPhase::Down,
+            [120.0, 80.0],
+            shift,
+            Some(777),
+            10,
+            |a| actions.push(a),
+        );
+        assert!(!to_content && actions.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Pen { tool_id: 99 },
+                position_logical: [120.0, 80.0],
+                modifiers,
+                press_serial: Some(777),
+                input_ns: 10,
+                ..
+            } if modifiers == shift
+        ));
+
+        let to_content = f.router.route_pen(
+            99,
+            PenContactPhase::Move,
+            [420.0, 80.0],
+            shift,
+            None,
+            20,
+            |a| actions.push(a),
+        );
+        assert!(!to_content && actions.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Move,
+                source: PointerSource::Pen { tool_id: 99 },
+                position_logical: [420.0, 80.0],
+                modifiers,
+                press_serial: None,
+                input_ns: 20,
+                ..
+            } if modifiers == shift
+        ));
+
+        let (_, cancelled_pens) = f.router.cancel_ui_captures(30);
+        assert_eq!(cancelled_pens, vec![99]);
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Cancel,
+                source: PointerSource::Pen { tool_id: 99 },
+                position_logical: [420.0, 80.0],
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn circular_hit_region_corner_routes_to_content_and_center_routes_to_ui() {
+        let mut f = RouterFixture::new();
+        let mut builder = HitRegionBuilder::new();
+        builder.push_shaped(
+            Rect::new(400.0, 400.0, 60.0, 60.0),
+            ShapeKind::Circle,
+            Radii::ZERO,
+            true,
+            None,
+        );
+        f.shared.ui.hit_regions.store(Arc::new(builder.build()));
+
+        let corner = [403.0, 403.0];
+        let center = [430.0, 430.0];
+        let mods = KeyModifiers::default();
+
+        assert!(!f.router.hits_ui(corner));
+        assert!(f.router.hits_ui(center));
+
+        f.send(RouterInput::PointerMove {
+            position_logical: corner,
+            scale: 1.0,
+            modifiers: mods,
+            time: InputTimestamp::same(10),
+        });
+        let corner_down = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: true,
+            scale: 1.0,
+            modifiers: mods,
+            press_serial: Some(1),
+            time: InputTimestamp::same(20),
+        });
+        assert!(matches!(
+            corner_down.as_slice(),
+            [RouterAction::ContentPointer {
+                phase: PointerPhase::Down,
+                position_physical: [403.0, 403.0],
+                ..
+            }]
+        ));
+        assert!(f.ui_rx.try_recv().is_err());
+
+        f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: false,
+            scale: 1.0,
+            modifiers: mods,
+            press_serial: None,
+            time: InputTimestamp::same(25),
+        });
+
+        f.send(RouterInput::PointerMove {
+            position_logical: center,
+            scale: 1.0,
+            modifiers: mods,
+            time: InputTimestamp::same(30),
+        });
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::PointerHover {
+                position_logical: Some([430.0, 430.0]),
+                ..
+            }
+        ));
+        let center_down = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary,
+            pressed: true,
+            scale: 1.0,
+            modifiers: mods,
+            press_serial: Some(2),
+            time: InputTimestamp::same(40),
+        });
+        assert!(center_down.is_empty());
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                position_logical: [430.0, 430.0],
+                ..
+            }
+        ));
+
+        assert_eq!(f.pen(5, PenContactPhase::Down, corner, 50), (true, vec![]));
+        assert_eq!(f.pen(5, PenContactPhase::Up, corner, 55), (true, vec![]));
+        assert_eq!(f.pen(5, PenContactPhase::Down, center, 60), (false, vec![]));
+        assert!(matches!(
+            f.ui_rx.try_recv().unwrap(),
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Pen { tool_id: 5 },
+                position_logical: [430.0, 430.0],
+                ..
+            }
+        ));
     }
 }

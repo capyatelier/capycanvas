@@ -1386,7 +1386,7 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let light_header = mean_luma(ext, &bgra_light, header_rect);
     let light_left = mean_luma(ext, &bgra_light, left_panel_rect);
     let light_panel = mean_luma(ext, &bgra_light, panel_rect);
-    assert!(light_header > 100.0, "expected light header, got luma {light_header} (panel={light_panel})");
+    assert!(light_header < 90.0, "expected dark header ink in light theme, got luma {light_header} (panel={light_panel})");
     assert!(light_left > 140.0, "expected light left panel, got luma {light_left}");
     assert!(light_panel > 160.0, "expected light panel, got luma {light_panel} (header={light_header})");
 
@@ -1417,7 +1417,7 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let dark_header = mean_luma(ext, &bgra_dark, header_rect);
     let dark_left = mean_luma(ext, &bgra_dark, left_panel_rect);
     let dark_panel = mean_luma(ext, &bgra_dark, panel_rect);
-    assert!(dark_header < 80.0, "expected dark header after coalesced theme switch, got luma {dark_header} (panel={dark_panel})");
+    assert!(dark_header > 150.0, "expected light header ink in dark theme after coalesced switch, got luma {dark_header} (panel={dark_panel})");
     assert!(dark_left < 95.0, "expected dark left panel after coalesced theme switch, got luma {dark_left}");
     assert!(dark_panel < 90.0, "expected dark panel after coalesced theme switch, got luma {dark_panel} (header={dark_header})");
 
@@ -1437,7 +1437,7 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let back_header = mean_luma(ext, &bgra_back_light, header_rect);
     let back_left = mean_luma(ext, &bgra_back_light, left_panel_rect);
     let back_panel = mean_luma(ext, &bgra_back_light, panel_rect);
-    assert!(back_header > 100.0, "expected light header after coalesced return to light, got luma {back_header} (panel={back_panel})");
+    assert!(back_header < 90.0, "expected dark header ink after coalesced return to light, got luma {back_header} (panel={back_panel})");
     assert!(back_left > 140.0, "expected light left panel after coalesced return to light, got luma {back_left}");
     assert!(back_panel > 160.0, "expected light panel after coalesced return to light, got luma {back_panel} (header={back_header})");
 

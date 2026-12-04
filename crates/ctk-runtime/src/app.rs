@@ -9,6 +9,7 @@ use crate::state::{
     ShellUiSender, UiMsg, WindowFrameSample,
 };
 use crate::ui::{CtkApp, spawn_ui_thread};
+use ctk_scene::CursorIcon;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -191,6 +192,10 @@ impl<App: CtkApp> CtkAppHost<App> {
 
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
         self.shared.ui.hit_regions.load().opaque_at(pos)
+    }
+
+    pub fn cursor(&self) -> CursorIcon {
+        *self.shared.telemetry.current_cursor.lock().unwrap()
     }
 
     pub fn wait_configured(&self, timeout: Duration) -> Result<(), String> {

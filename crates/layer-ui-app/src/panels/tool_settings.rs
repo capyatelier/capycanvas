@@ -1,26 +1,27 @@
-use ctk::{EventResponse, Flex, Grid, Main, ScrollView, SliderGroup, Span, place};
+use ctk::{
+    Checkbox, Flex, Interaction, Main, ScrollView, SegmentedControl, SegmentedItem, SliderGroup,
+    Span, Update, place,
+};
 use ctk_scene::{Radii, Rect, Size, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{Panel, PanelScrollMeasurement, ToolOption, ToolSetting, UiAction};
-use layer_ui_kit::components::controls::{
-    SegmentChipSpec, TextRole, paint_check_row, paint_segment_chip,
-};
+use layer_ui_kit::components::controls::TextRole;
+use layer_ui_kit::metrics::tool_settings::*;
+use layer_ui_kit::{CapyCheckbox, CapyClass};
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
 };
-
-use layer_ui_kit::metrics::tool_settings::*;
 
 const POLICY_SCROLL_OVERSCAN: f32 = 80.0;
 
 pub struct ToolSettingsPanel {
     pub(crate) sliders: AppSliderGroup,
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl ToolSettingsPanel {
@@ -136,64 +137,52 @@ impl PanelModule for ToolSettingsPanel {
                             let seg_total_w = (count as f32 * btn_sz
                                 + count.saturating_sub(1) as f32 * btn_gap)
                                 .min(r.width * LABELED_SEG_MAX_RATIO);
-                            let segments = Grid::new(count, btn_sz)
-                                .gap(btn_gap, 0.0)
-                                .min_cell(LABELED_SEG_MIN_CELL);
                             let lh = m.typography.body.line_height;
                             let label_r = Rect::new(
                                 r.x,
                                 r.y + (r.height - lh) * 0.5,
-                                (r.width - seg_total_w - m.spacing.md).max(LABELED_SEG_LABEL_MIN_WIDTH),
+                                (r.width - seg_total_w - m.spacing.md)
+                                    .max(LABELED_SEG_LABEL_MIN_WIDTH),
                                 lh,
                             );
                             ctx.text(label_r, label, TextRole::Body, TextAlign::Start);
-                            let (seg_x, seg_y) = (r.max_x() - seg_total_w, r.y + (r.height - btn_sz) * 0.5);
-                            for (ci, item) in items.iter().enumerate() {
-                                let sr = segments.cell(seg_total_w, ci).translate(seg_x, seg_y);
-                                ctx.record(ElementKind::Toggle, sr, Some(item.label.as_ref()));
-                                let spec = SegmentChipSpec {
-                                    rect: sr, radius: m.radius.md,
-                                    icon: (!item.icon.is_empty()).then_some(item.icon),
-                                    label: item.label.as_ref(), selected: item.selected,
-                                    compact_font: true,
-                                };
-                                let (ir, tr) = paint_segment_chip(&mut ctx.paint, ctx.theme, spec);
-                                if let Some(ir) = ir {
-                                    ctx.record(ElementKind::Icon, ir, Some(item.icon));
-                                }
-                                if let Some(tr) = tr {
-                                    ctx.record(ElementKind::TextRun, tr, Some(item.label.as_ref()));
-                                }
-                                if item.enabled {
-                                    ctx.push_action_hit(sr, item.action.clone());
-                                }
-                            }
+                            let seg_r = Rect::new(
+                                r.max_x() - seg_total_w,
+                                r.y + (r.height - btn_sz) * 0.5,
+                                seg_total_w,
+                                btn_sz,
+                            );
+                            paint_segmented_choices(ctx, seg_r, items, true);
                         } else {
                             let sm_h = m.typography.sm.line_height;
                             let label_r = place(r, Span::FILL, Span::start(0.0, sm_h));
                             ctx.text(label_r, label, TextRole::CaptionSecondary, TextAlign::Start);
-                            let segments = Grid::new(count, CHOICE_SEG_HEIGHT).gap(m.spacing.sm, 0.0);
-                            let seg_y = r.y + m.typography.label.line_height;
-                            for (ci, item) in items.iter().enumerate() {
-                                let sr = segments.cell(r.width, ci).translate(r.x, seg_y);
-                                ctx.record(ElementKind::Toggle, sr, Some(item.label.as_ref()));
-                                let spec = SegmentChipSpec {
-                                    rect: sr, radius: m.radius.md, icon: None,
-                                    label: item.label.as_ref(), selected: item.selected,
-                                    compact_font: false,
-                                };
-                                paint_segment_chip(&mut ctx.paint, ctx.theme, spec);
-                                if item.enabled {
-                                    ctx.push_action_hit(sr, item.action.clone());
-                                }
-                            }
+                            let seg_r = Rect::new(
+                                r.x,
+                                r.y + m.typography.label.line_height,
+                                r.width,
+                                CHOICE_SEG_HEIGHT,
+                            );
+                            paint_segmented_choices(ctx, seg_r, items, false);
                         }
                     }
                     ToolSettingsRow::CheckItem(item) => {
                         let label = item.label.as_ref();
+                        let state = if item.enabled {
+                            ctx.interaction_for_action(&item.action, None)
+                        } else {
+                            Interaction::DISABLED
+                        };
+                        Checkbox {
+                            class: CapyCheckbox::Standard,
+                            rect: r,
+                            checked: item.selected,
+                            label: Some(label),
+                            state,
+                        }
+                        .paint(&mut ctx.paint, ctx.theme);
                         ctx.record(ElementKind::Toggle, r, Some(label));
                         ctx.record(ElementKind::TextRun, r, Some(label));
-                        paint_check_row(&mut ctx.paint, ctx.theme, r, label, item.selected, true);
                         if item.enabled {
                             ctx.push_action_hit(r, item.action.clone());
                         }
@@ -212,13 +201,31 @@ impl PanelModule for ToolSettingsPanel {
                         };
                         ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, None);
                     }
-                    ToolSettingsRow::Action(state) => {
+                    ToolSettingsRow::Action { state, checkable } => {
                         let label = state.label.as_ref();
-                        ctx.record(ElementKind::Button, r, Some(label));
-                        ctx.record(ElementKind::TextRun, r, Some(label));
-                        paint_check_row(&mut ctx.paint, ctx.theme, r, label, state.selected, state.enabled);
+                        let action = UiAction::Invoke { command: state.id };
+                        let live = if state.enabled {
+                            ctx.interaction_for_action(&action, None)
+                        } else {
+                            Interaction::DISABLED
+                        };
+                        if *checkable {
+                            Checkbox {
+                                class: CapyCheckbox::Standard,
+                                rect: r,
+                                checked: state.selected,
+                                label: Some(label),
+                                state: live,
+                            }
+                            .paint(&mut ctx.paint, ctx.theme);
+                            ctx.record(ElementKind::Toggle, r, Some(label));
+                            ctx.record(ElementKind::TextRun, r, Some(label));
+                        } else {
+                            let btn_state = live.with(Interaction::SELECTED, state.selected);
+                            ctx.control_button(r, label, r, true, btn_state);
+                        }
                         if state.enabled {
-                            ctx.push_action_hit(r, UiAction::Invoke { command: state.id });
+                            ctx.push_action_hit(r, action);
                         }
                     }
                 }
@@ -226,8 +233,52 @@ impl PanelModule for ToolSettingsPanel {
         });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), event)
+    }
+}
+
+fn paint_segmented_choices(
+    ctx: &mut PanelContentContext<'_>,
+    rect: Rect,
+    items: &[layer_ui::ToolSetItem],
+    use_icons: bool,
+) {
+    ctx.record(ElementKind::Segmented, rect, None);
+    let seg_items: Vec<SegmentedItem<'_>> = items
+        .iter()
+        .map(|item| {
+            let state = if item.enabled {
+                ctx.interaction_for_action(&item.action, None)
+            } else {
+                Interaction::DISABLED
+            };
+            let icon = (use_icons && !item.icon.is_empty()).then_some(item.icon);
+            SegmentedItem {
+                label: icon.is_none().then_some(item.label.as_ref()),
+                icon,
+                selected: item.selected,
+                state,
+            }
+        })
+        .collect();
+    let mut item_rects = Vec::with_capacity(items.len());
+    SegmentedControl { class: CapyClass, rect, items: &seg_items }.paint(
+        &mut ctx.paint,
+        ctx.theme,
+        |idx, sr, _| item_rects.push((idx, sr)),
+    );
+    for (idx, sr) in item_rects {
+        let item = &items[idx];
+        ctx.record(ElementKind::Toggle, sr, Some(item.label.as_ref()));
+        if use_icons && !item.icon.is_empty() {
+            ctx.record(ElementKind::Icon, sr, Some(item.icon));
+        } else {
+            ctx.record(ElementKind::TextRun, sr, Some(item.label.as_ref()));
+        }
+        if item.enabled {
+            ctx.push_action_hit(sr, item.action.clone());
+        }
     }
 }
 
@@ -237,7 +288,7 @@ enum ToolSettingsRow<'a> {
     Choice { label: &'a str, labeled: bool, segmented: bool, items: &'a [layer_ui::ToolSetItem] },
     CheckItem(&'a layer_ui::ToolSetItem),
     Gradient(&'a layer_ui::PropertyControl),
-    Action(&'a layer_ui::CommandState),
+    Action { state: &'a layer_ui::CommandState, checkable: bool },
 }
 
 impl ToolSettingsRow<'_> {
@@ -248,7 +299,7 @@ impl ToolSettingsRow<'_> {
             Self::Choice { labeled, segmented, .. } => {
                 if *labeled && *segmented { SEGMENTED_HEIGHT } else { CHOICE_HEIGHT }
             }
-            Self::CheckItem(_) | Self::Action(_) => CHECK_HEIGHT,
+            Self::CheckItem(_) | Self::Action { .. } => CHECK_HEIGHT,
             Self::Gradient(_) => GRADIENT_HEIGHT,
         }
     }
@@ -259,12 +310,17 @@ fn push_tool_option_rows<'a>(rows: &mut Vec<ToolSettingsRow<'a>>, opt: &'a ToolO
         ToolOption::Numeric(setting) => rows.push(ToolSettingsRow::Setting(setting)),
         ToolOption::Range { bounds, .. } => rows.extend(bounds.iter().map(ToolSettingsRow::Setting)),
         ToolOption::Choice { label, segmented, labeled, items, .. } => rows.push(ToolSettingsRow::Choice {
-            label: label.as_ref(), labeled: *labeled, segmented: *segmented, items: items.as_slice(),
+            label: label.as_ref(),
+            labeled: *labeled,
+            segmented: *segmented,
+            items: items.as_slice(),
         }),
         ToolOption::Checklist { items, .. } => {
             rows.extend(items.iter().take(4).map(ToolSettingsRow::CheckItem));
         }
         ToolOption::Gradient(control) => rows.push(ToolSettingsRow::Gradient(control)),
-        ToolOption::Action { state, .. } => rows.push(ToolSettingsRow::Action(state)),
+        ToolOption::Action { state, checkable } => {
+            rows.push(ToolSettingsRow::Action { state, checkable: *checkable });
+        }
     }
 }

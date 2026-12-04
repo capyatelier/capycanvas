@@ -7,16 +7,19 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    CaptureAction, DEFAULT_DRAG_SLOP, Effect, EventResponse, InputDispatcher, PointerEvent,
-    PointerPhase, ScrollInput,
+    DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase, ScrollInput,
 };
+use crate::focus::{FocusManager, FocusModality};
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::interaction::{Interaction, InteractionSnapshot};
 use crate::motion::{DirectGestureBinding, ScrollFlingAnim};
+use crate::mount::{MountId, MountRegistry};
 use crate::paint::PaintCtx;
+use crate::pointer::allows_drag_scroll;
 use crate::retained::{RetainedSubtree, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget};
 use crate::text_edit::{ImeEvent, KeyPress};
-use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
+use crate::update::Update;
+use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar};
 use crate::widget::slider::slider_thumb_offset;
 
 #[derive(Clone, Copy, Debug)]
@@ -47,13 +50,15 @@ pub trait Component {
         _hit: Option<&RoutedHit<Self::Target, Self::Key>>,
         _hit_rect: Rect,
         _input: ComponentInput<'_>,
-    ) -> EventResponse<Self::Msg> {
-        EventResponse::ignored()
+    ) -> Update<Self::Msg> {
+        Update::ignored()
     }
 
     fn accessibility_action(
-        &mut self, _ctx: &mut Self::EventCtx<'_>, _req: &ActionRequest,
-    ) -> Option<EventResponse<Self::Msg>> {
+        &mut self,
+        _ctx: &mut Self::EventCtx<'_>,
+        _req: &ActionRequest,
+    ) -> Option<Update<Self::Msg>> {
         None
     }
 }
@@ -64,17 +69,12 @@ type ComponentCache<C> = SubtreeCache<(u64, u64), <C as Component>::Target, <C a
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: Option<(K, T)>,
-    focused_node: Option<NodeId>,
-    focus_visible: bool,
     owner_revs: HashMap<K, u64>,
 }
 
 impl<K, T> Default for InteractionState<K, T> {
     fn default() -> Self {
-        Self {
-            hovered: None, pressed: None, focused_node: None,
-            focus_visible: false, owner_revs: HashMap::new(),
-        }
+        Self { hovered: None, pressed: None, owner_revs: HashMap::new() }
     }
 }
 
@@ -82,6 +82,23 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     fn bump_in(owner_revs: &mut HashMap<K, u64>, key: &K) {
         let rev = owner_revs.entry(key.clone()).or_insert(0);
         *rev = rev.wrapping_add(1);
+    }
+
+    fn bump(&mut self, key: &K) {
+        Self::bump_in(&mut self.owner_revs, key);
+    }
+
+    fn interaction_fp(&self, key: &K, subtree: &RetainedSubtree<T, K>) -> u64 {
+        if !subtree.used_interaction() {
+            return 0;
+        }
+        let mut h = self.owner_rev(key);
+        for hit_owner in subtree.distinct_hit_owners() {
+            if hit_owner != key {
+                h = h.wrapping_mul(0x1000_0000_01b3) ^ self.owner_rev(hit_owner);
+            }
+        }
+        h
     }
 
     fn owner_rev(&self, key: &K) -> u64 { self.owner_revs.get(key).copied().unwrap_or(0) }
@@ -141,33 +158,15 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         self.take_pressed().map(|(owner, target)| RoutedHit { owner, target })
     }
 
-    fn set_focus(
-        &mut self,
-        node: Option<NodeId>,
-        visible: Option<bool>,
-        prev_owner: Option<K>,
-        next_owner: Option<K>,
-    ) -> bool {
-        let next_visible = visible.unwrap_or(self.focus_visible);
-        if self.focused_node == node && self.focus_visible == next_visible { return false; }
-        if let Some(ref prev) = prev_owner { Self::bump_in(&mut self.owner_revs, prev); }
-        if let Some(ref next) = next_owner && prev_owner.as_ref() != Some(next) {
-            Self::bump_in(&mut self.owner_revs, next);
-        }
-        self.focused_node = node;
-        self.focus_visible = next_visible;
-        true
-    }
-
-    fn snapshot(&self) -> InteractionSnapshot<K, T>
+    fn snapshot(&self, focus: &FocusManager) -> InteractionSnapshot<K, T>
     where
         T: Clone,
     {
         InteractionSnapshot {
             hovered: self.hovered.clone(),
             pressed: self.pressed.clone(),
-            focused_node: self.focused_node,
-            focus_visible: self.focus_visible,
+            focused_node: focus.focused(),
+            focus_visible: focus.focus_visible(),
         }
     }
 }
@@ -176,6 +175,8 @@ pub struct Components<C: Component> {
     entries: Vec<C>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
+    mounts: MountRegistry<C::Key>,
+    focus: FocusManager,
     dispatcher: InputDispatcher<C::Key>,
     interaction: InteractionState<C::Key, C::Target>,
     a11y_owners: RefCell<NodeOwners<C::Key>>,
@@ -190,10 +191,16 @@ impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            mounts: MountRegistry::new(), focus: FocusManager::new(),
             dispatcher: InputDispatcher::new(), interaction: InteractionState::default(),
             a11y_owners: RefCell::new(NodeOwners::default()), declares_a11y: true,
         }
     }
+
+    pub fn mounts(&self) -> &MountRegistry<C::Key> { &self.mounts }
+    pub fn mount_id(&self, key: &C::Key) -> Option<MountId> { self.mounts.get(key) }
+    pub fn focus(&self) -> &FocusManager { &self.focus }
+    pub fn focus_mut(&mut self) -> &mut FocusManager { &mut self.focus }
 
     pub fn set_accessibility_active(&mut self, active: bool) -> bool {
         self.declares_a11y = active;
@@ -202,6 +209,7 @@ impl<C: Component> Components<C> {
 
     pub fn push(&mut self, component: C) {
         let key = component.key();
+        let _ = self.mounts.mount(&key);
         if let Some(&idx) = self.index.get(&key) {
             self.entries[idx] = component;
         } else {
@@ -221,6 +229,7 @@ impl<C: Component> Components<C> {
         if self.entries.len() == keys.len()
             && self.entries.iter().zip(keys.iter()).all(|(e, k)| e.key() == *k)
         {
+            self.mounts.sync_keys(keys);
             return;
         }
         let mut existing: HashMap<C::Key, C> =
@@ -233,14 +242,17 @@ impl<C: Component> Components<C> {
             self.entries.push(component);
             self.index.insert(key.clone(), idx);
         }
+        self.mounts.sync_keys(keys);
         self.caches.retain(|key, _| self.index.contains_key(key));
         self.interaction.owner_revs.retain(|key, _| self.index.contains_key(key));
+        self.dispatcher.clear_capture_if(|key| !self.index.contains_key(key));
         if self.interaction.hovered.as_ref().is_some_and(|(k, _)| !self.index.contains_key(k)) {
             self.interaction.clear_hovered();
         }
         if self.interaction.pressed.as_ref().is_some_and(|(k, _)| !self.index.contains_key(k)) {
             self.interaction.take_pressed();
         }
+        self.focus.reconcile_mounts(&self.mounts);
     }
 
     pub fn get(&self, key: &C::Key) -> Option<&C> { self.index.get(key).map(|&i| &self.entries[i]) }
@@ -255,36 +267,47 @@ impl<C: Component> Components<C> {
     }
     pub fn hovered(&self) -> Option<&(C::Key, C::Target)> { self.interaction.hovered.as_ref() }
     pub fn pressed(&self) -> Option<&(C::Key, C::Target)> { self.interaction.pressed.as_ref() }
-    pub fn focused_node(&self) -> Option<NodeId> { self.interaction.focused_node }
-    pub fn focus_visible(&self) -> bool { self.interaction.focus_visible }
+    pub fn focused_node(&self) -> Option<NodeId> { self.focus.focused() }
+    pub fn focus_visible(&self) -> bool { self.focus.focus_visible() }
 
     pub fn focused_owner(&self) -> Option<C::Key> {
-        self.interaction.focused_node.and_then(|id| self.a11y_owners.borrow().owner_of(id))
+        self.focus.focused().and_then(|id| self.a11y_owners.borrow().owner_of(id))
     }
 
-    fn update_focus(&mut self, node: Option<NodeId>, visible: Option<bool>) -> bool {
+    fn update_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
         let prev_owner = self.focused_owner();
         let next_owner = node.and_then(|id| self.a11y_owners.borrow().owner_of(id));
-        self.interaction.set_focus(node, visible, prev_owner, next_owner)
+        if !self.focus.set_focus(node, modality) {
+            return false;
+        }
+        if let Some(ref prev) = prev_owner { self.interaction.bump(prev); }
+        if let Some(ref next) = next_owner && prev_owner.as_ref() != Some(next) {
+            self.interaction.bump(next);
+        }
+        true
     }
 
-    pub fn set_focus(&mut self, node: Option<NodeId>) -> bool { self.update_focus(node, None) }
+    pub fn set_focus(&mut self, node: Option<NodeId>) -> bool {
+        let modality = self.focus.modality();
+        self.update_focus(node, modality)
+    }
 
     pub fn set_focus_with_modality(&mut self, node: Option<NodeId>, visible: bool) -> bool {
-        self.update_focus(node, Some(visible))
+        let modality = if visible { FocusModality::Keyboard } else { FocusModality::Pointer };
+        self.update_focus(node, modality)
     }
 
     pub fn set_focus_visible(&mut self, visible: bool) -> bool {
-        let owner = self.focused_owner();
-        let node = self.interaction.focused_node;
-        self.interaction.set_focus(node, Some(visible), owner.clone(), owner)
+        let node = self.focus.focused();
+        let modality = if visible { FocusModality::Keyboard } else { FocusModality::Pointer };
+        self.update_focus(node, modality)
     }
 
     pub fn interaction_snapshot(&self) -> InteractionSnapshot<C::Key, C::Target>
     where
         C::Target: Clone,
     {
-        self.interaction.snapshot()
+        self.interaction.snapshot(&self.focus)
     }
 
     fn hover_press_state(&self, pred: impl Fn(&(C::Key, C::Target)) -> bool) -> Interaction {
@@ -297,7 +320,7 @@ impl<C: Component> Components<C> {
         let mut state = self.hover_press_state(|(k, _)| k == key);
         if self.focused_owner().as_ref() == Some(key) {
             state |= Interaction::FOCUSED
-                .with(Interaction::FOCUS_VISIBLE, self.interaction.focus_visible);
+                .with(Interaction::FOCUS_VISIBLE, self.focus.focus_visible());
         }
         state
     }
@@ -373,44 +396,47 @@ impl<C: Component> Components<C> {
         C::Target: Clone,
     {
         for cache in self.caches.values_mut() { cache.last_visible = false; }
+        self.focus.begin_frame();
         let declares_a11y = self.declares_a11y;
         let interaction = &self.interaction;
+        let focus = &mut self.focus;
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
             let key = component.key();
             let fp = component.fingerprint(ctx);
             let translation = component.translation(ctx);
             let cache = self.caches.entry(key.clone()).or_default();
-            let interaction_fp = if cache.subtree.used_interaction() {
-                let mut h = interaction.owner_rev(&key);
-                for hit_owner in cache.subtree.distinct_hit_owners() {
-                    if hit_owner != &key {
-                        h = h.wrapping_mul(0x1000_0000_01b3) ^ interaction.owner_rev(hit_owner);
-                    }
-                }
-                h
-            } else {
-                0
-            };
+            let interaction_fp = interaction.interaction_fp(&key, &cache.subtree);
             cache.last_visible = true;
             cache.last_translation = translation;
             let missing_a11y = declares_a11y && !cache.subtree.declares_a11y();
-            let subtree = cache.ensure_built((fp, interaction_fp), missing_a11y, |next_rev| {
-                let mut builder =
-                    SubtreeBuilder::new(viewport, scale, declares_a11y, interaction.snapshot());
-                let mut paint = PaintCtx::from_builder(&mut builder);
-                component.build(ctx, &mut paint);
-                builder.finish_owned(next_rev, key.clone())
-            });
+            let subtree = cache.ensure_built(
+                (fp, interaction_fp),
+                missing_a11y,
+                |next_rev| {
+                    let mut builder = SubtreeBuilder::new(
+                        viewport,
+                        scale,
+                        declares_a11y,
+                        interaction.snapshot(focus),
+                    );
+                    let mut paint = PaintCtx::from_builder(&mut builder);
+                    component.build(ctx, &mut paint);
+                    builder.finish_owned(next_rev, key.clone())
+                },
+                |built| (fp, interaction.interaction_fp(&key, built)),
+            );
+            subtree.emit_focus_entries(focus);
             let _ = subtree.splice_into(translation, target, |_| key.clone());
             on_spliced(&*component, subtree, translation);
         }
+        self.focus.reconcile_mounts(&self.mounts);
     }
 
     pub fn build_accessibility<'p>(
         &self, ctx: &C::BuildCtx<'p>, mut tree: TreeBuilder<C::Key>, root_node: Node,
     ) -> TreeUpdate {
-        if let Some(focus) = self.interaction.focused_node {
+        if let Some(focus) = self.focus.focused() {
             tree = tree.with_requested_focus(Some(focus));
         }
         for component in &self.entries {
@@ -435,7 +461,7 @@ impl<C: Component> Components<C> {
     pub fn route_pointer<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, hits: &OwnedHits<C::Target, C::Key>,
         event: PointerEvent,
-    ) -> EventResponse<C::Msg>
+    ) -> Update<C::Msg>
     where
         C::Target: Clone + PartialEq,
     {
@@ -443,7 +469,7 @@ impl<C: Component> Components<C> {
             let next =
                 hits.hit_test_owned(event.pos).map(|(_, owner, target, _)| (owner, target.clone()));
             self.route_hover(next);
-            return EventResponse::ignored();
+            return Update::ignored();
         }
         let hit = matches!(event.phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
             .then(|| {
@@ -456,7 +482,7 @@ impl<C: Component> Components<C> {
 
     pub fn route_pointer_with_hit<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, event: PointerEvent, hit: Option<ComponentHit<C>>,
-    ) -> EventResponse<C::Msg>
+    ) -> Update<C::Msg>
     where
         C::Target: Clone + PartialEq,
     {
@@ -470,7 +496,7 @@ impl<C: Component> Components<C> {
             event,
             |_| hit_ref.map(|(routed, _)| routed.owner.clone()),
             |owner, ev| {
-                let Some(&idx) = index.get(&owner) else { return EventResponse::ignored() };
+                let Some(&idx) = index.get(&owner) else { return Update::ignored() };
                 let is_touch = ev.source.is_touch();
                 match ev.phase {
                     PointerPhase::Down => {
@@ -523,8 +549,8 @@ impl<C: Component> Components<C> {
     pub fn route_input<'p>(
         &mut self, key: &C::Key, ctx: &mut C::EventCtx<'p>,
         hit: Option<&RoutedHit<C::Target, C::Key>>, hit_rect: Rect, input: ComponentInput<'_>,
-    ) -> EventResponse<C::Msg> {
-        let Some(&idx) = self.index.get(key) else { return EventResponse::ignored() };
+    ) -> Update<C::Msg> {
+        let Some(&idx) = self.index.get(key) else { return Update::ignored() };
         let is_key = matches!(input, ComponentInput::Key(_));
         let resp = self.entries[idx].handle(ctx, hit, hit_rect, input);
         if let Some(node) = resp.focus { self.set_focus_with_modality(Some(node), is_key); }
@@ -533,13 +559,13 @@ impl<C: Component> Components<C> {
 
     pub fn cancel_capture<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, event: &PointerEvent,
-    ) -> EventResponse<C::Msg> {
+    ) -> Update<C::Msg> {
         if event.phase == PointerPhase::Leave { self.interaction.clear_hovered(); }
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
         let resp = self.dispatcher.cancel_active(|owner| {
-            let Some(&idx) = index.get(&owner) else { return EventResponse::ignored() };
+            let Some(&idx) = index.get(&owner) else { return Update::ignored() };
             let routed = interaction.take_pressed_routed();
             entries[idx].handle(
                 ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(event, Interaction::PRESSED),
@@ -552,17 +578,14 @@ impl<C: Component> Components<C> {
 
     pub fn route_accessibility_action<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest,
-    ) -> Option<EventResponse<C::Msg>> {
+    ) -> Option<Update<C::Msg>> {
         if req.action == accesskit::Action::Focus {
-            let prev_owner = self.focused_owner();
             let changed = self.set_focus_with_modality(Some(req.target_node), true);
-            let next_owner = self.focused_owner();
-            let mut resp = EventResponse::consumed();
-            resp.a11y_changed = changed;
-            resp.needs_rebuild = changed
-                && (prev_owner.as_ref().is_some_and(|k| self.owner_uses_interaction(k))
-                    || next_owner.as_ref().is_some_and(|k| self.owner_uses_interaction(k)));
-            return Some(resp);
+            return Some(if changed {
+                Update::consumed().with_focus(req.target_node)
+            } else {
+                Update::consumed()
+            });
         }
         let resp = if let Some(key) = self.a11y_owners.get_mut().owner_of(req.target_node) {
             let &idx = self.index.get(&key)?;
@@ -740,20 +763,20 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
 
     pub fn set_value<Msg>(
         &mut self, id: Id, value: f32, release_seq: Option<u64>, msg: Msg,
-    ) -> EventResponse<Msg> {
+    ) -> Update<Msg> {
         self.controller.set_value(id, value, release_seq);
-        EventResponse::action(msg)
+        Update::intent(msg)
     }
 
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
         self.controller.reconcile(acked_action_seq)
     }
 
-    pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, f32) -> Msg) -> EventResponse<Msg> {
+    pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, f32) -> Msg) -> Update<Msg> {
         let Some((id, initial_value, tx)) = self.controller.cancel_drag() else {
-            return EventResponse::default();
+            return Update::ignored();
         };
-        EventResponse::action(make_msg(&id, initial_value))
+        Update::intent(make_msg(&id, initial_value))
             .with_release()
             .with_effect(Effect::ClearOverride(tx))
     }
@@ -765,7 +788,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         alloc_seq: impl FnOnce() -> u64,
         mut resolve: impl FnMut(&Meta, f32, f32) -> (f32, f32),
         make_msg: impl FnOnce(&Id, PointerPhase, f32) -> Msg,
-    ) -> Option<EventResponse<Msg>>
+    ) -> Option<Update<Msg>>
     where
         Id: Clone,
         Meta: Clone,
@@ -779,7 +802,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     event.pos, |frac| resolve(hit.meta, hit.value, frac),
                 );
                 Some(
-                    EventResponse::action(make_msg(hit.id, PointerPhase::Down, next))
+                    Update::intent(make_msg(hit.id, PointerPhase::Down, next))
                         .with_capture()
                         .with_effect(Effect::OverrideTransform(hit.transform_id, thumb_offset)),
                 )
@@ -787,15 +810,14 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             PointerPhase::Move => {
                 if !self.controller.is_dragging() { return None; }
                 let metas = &self.metas;
-                let mut resp = EventResponse::consumed();
+                let mut resp = Update::consumed();
                 if let Some((id, next, tx, offset)) =
                     self.controller.move_drag(event.pos, |id, cur, frac| {
                         metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
                     })
                 {
-                    resp.messages.push(make_msg(&id, PointerPhase::Move, next));
+                    resp.intents.push(make_msg(&id, PointerPhase::Move, next));
                     resp.effects.push(Effect::OverrideTransform(tx, offset));
-                    resp.needs_rebuild = true;
                 }
                 Some(resp)
             }
@@ -807,7 +829,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                         metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
                     })?;
                 Some(
-                    EventResponse::action(make_msg(&id, PointerPhase::Up, next))
+                    Update::intent(make_msg(&id, PointerPhase::Up, next))
                         .with_release()
                         .with_effect(Effect::ClearOverride(tx)),
                 )
@@ -818,6 +840,16 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThumbDragState {
+    transform_id: Option<TransformId>,
+    viewport: Rect,
+    content_height: f32,
+    max_scroll_y: f32,
+    origin_y: f32,
+    start_offset_y: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -841,6 +873,7 @@ pub struct ScrollView<Msg> {
     built_offset_y: f32,
     rebuild_threshold: f32,
     drag: Option<ScrollDragState<Msg>>,
+    thumb_drag: Option<ThumbDragState>,
     revision: u64,
 }
 
@@ -850,7 +883,7 @@ impl<Msg> ScrollView<Msg> {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, built_offset_y: 0.0,
-            rebuild_threshold: 44.0, drag: None, revision: 0,
+            rebuild_threshold: 44.0, drag: None, thumb_drag: None, revision: 0,
         }
     }
 
@@ -858,7 +891,7 @@ impl<Msg> ScrollView<Msg> {
     pub fn offset_y(&self) -> f32 { self.offset_y }
     pub fn built_offset_y(&self) -> f32 { self.built_offset_y }
     pub fn revision(&self) -> u64 { self.revision }
-    pub fn has_active_drag(&self) -> bool { self.drag.is_some() }
+    pub fn has_active_drag(&self) -> bool { self.drag.is_some() || self.thumb_drag.is_some() }
 
     pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
         let drag = self.drag.as_ref()?;
@@ -882,21 +915,100 @@ impl<Msg> ScrollView<Msg> {
         self.on_built(binding.scroll_id, binding.transform_id, binding.max_scroll_y);
     }
 
+    pub fn handle_scrollbar_pointer(
+        &mut self,
+        event: &PointerEvent,
+        viewport: Rect,
+        content_height: f32,
+        transform_id: Option<TransformId>,
+    ) -> Option<Update<Msg>> {
+        let max_scroll_y = (content_height - viewport.height).max(0.0);
+        if max_scroll_y <= 0.5 && self.thumb_drag.is_none() {
+            return None;
+        }
+        let bar = Scrollbar {
+            class: (),
+            viewport,
+            content_height,
+            offset_y: self.offset_y,
+            state: Interaction::HOVER,
+        };
+        match event.phase {
+            PointerPhase::Down => {
+                let thumb = bar.thumb_rect(6.0, 2.0, 20.0)?;
+                let track_band = Rect::new(
+                    viewport.max_x() - 12.0,
+                    viewport.y,
+                    12.0,
+                    viewport.height,
+                );
+                if !track_band.contains(event.pos) {
+                    return None;
+                }
+                if thumb.expand(4.0).contains(event.pos) {
+                    self.thumb_drag = Some(ThumbDragState {
+                        transform_id,
+                        viewport,
+                        content_height,
+                        max_scroll_y,
+                        origin_y: event.pos[1],
+                        start_offset_y: self.offset_y,
+                    });
+                    return Some(
+                        Update::consumed()
+                            .with_capture()
+                            .with_effect(Effect::CancelFling(self.key)),
+                    );
+                }
+                let next = bar.track_click_offset(event.pos[1], 2.0, 20.0)?;
+                let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key));
+                self.apply_offset(next, max_scroll_y, transform_id, &mut u);
+                self.revision = self.revision.wrapping_add(1);
+                Some(u)
+            }
+            PointerPhase::Move => {
+                let td = self.thumb_drag?;
+                let drag_bar = Scrollbar {
+                    class: (),
+                    viewport: td.viewport,
+                    content_height: td.content_height,
+                    offset_y: self.offset_y,
+                    state: Interaction::PRESSED,
+                };
+                let next = drag_bar.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y, 2.0, 20.0);
+                let mut u = Update::consumed();
+                self.apply_offset(next, td.max_scroll_y, td.transform_id, &mut u);
+                Some(u)
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
+                let td = self.thumb_drag.take()?;
+                self.revision = self.revision.wrapping_add(1);
+                Some(
+                    Update::consumed()
+                        .with_release()
+                        .with_clear_override_opt(td.transform_id),
+                )
+            }
+        }
+    }
+
     pub fn handle_pointer(
-        &mut self, event: &PointerEvent, area: Option<(ScrollId, TransformId, f32)>,
+        &mut self,
+        event: &PointerEvent,
+        area: Option<(ScrollId, TransformId, f32)>,
         tap_msg: Option<Msg>,
-    ) -> EventResponse<Msg> {
+    ) -> Update<Msg> {
         match event.phase {
             PointerPhase::Down => match (area, tap_msg) {
                 (Some((scroll_id, transform_id, max_scroll_y)), msg)
-                    if msg.is_none() || max_scroll_y > 0.5 =>
+                    if allows_drag_scroll(event.source) && (msg.is_none() || max_scroll_y > 0.5) =>
                 {
                     self.begin_drag(
                         scroll_id, Some(transform_id), max_scroll_y, event.pos, event.now_ns, msg,
                     )
                 }
-                (_, Some(msg)) => EventResponse::action(msg),
-                _ => EventResponse::default(),
+                (_, Some(msg)) => Update::intent(msg),
+                _ => Update::ignored(),
             },
             PointerPhase::Move => self.move_drag(event.pos, event.now_ns),
             PointerPhase::Up => self.end_drag(event.now_ns),
@@ -915,56 +1027,82 @@ impl<Msg> ScrollView<Msg> {
     }
 
     pub fn apply_offset(
-        &mut self, offset_y: f32, max_scroll_y: f32,
-        transform_id: Option<TransformId>, resp: &mut EventResponse<Msg>,
+        &mut self,
+        offset_y: f32,
+        max_scroll_y: f32,
+        transform_id: Option<TransformId>,
+        resp: &mut Update<Msg>,
     ) {
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
-        let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
+        let _ = self.sync_offset(next, Some(max_scroll_y));
         resp.effects.push(Effect::ScrollTo(self.key, next));
         if let Some(tx) = transform_id {
             resp.effects.push(Effect::OverrideTransform(tx, [0.0, -next]));
         }
-        resp.needs_rebuild |= needs_rebuild;
     }
 
     pub fn maybe_start_fling(
-        &self, scroll_id: ScrollId, transform_id: Option<TransformId>, velocity_y: f32,
-        max_scroll_y: f32, now_ns: u64, resp: &mut EventResponse<Msg>,
+        &self,
+        scroll_id: ScrollId,
+        transform_id: Option<TransformId>,
+        velocity_y: f32,
+        max_scroll_y: f32,
+        now_ns: u64,
+        resp: &mut Update<Msg>,
     ) {
-        if velocity_y.abs() >= 30.0 && max_scroll_y > 0.0 && let Some(tx) = transform_id {
+        if velocity_y.abs() >= 30.0
+            && max_scroll_y > 0.0
+            && let Some(tx) = transform_id
+        {
             resp.effects.push(Effect::StartFling(ScrollFlingAnim {
-                key: self.key, scroll_id, transform: tx, offset_y: self.offset_y,
-                velocity_y: velocity_y.clamp(-4000.0, 4000.0), max_scroll_y, last_ns: now_ns,
+                key: self.key,
+                scroll_id,
+                transform: tx,
+                offset_y: self.offset_y,
+                velocity_y: velocity_y.clamp(-4000.0, 4000.0),
+                max_scroll_y,
+                last_ns: now_ns,
             }));
         }
     }
 
     pub fn handle_wheel(
-        &mut self, delta_y: f32, max_scroll_y: f32, transform_id: Option<TransformId>,
-    ) -> EventResponse<Msg> {
-        let mut resp = EventResponse::consumed().with_effect(Effect::CancelFling(self.key));
+        &mut self,
+        delta_y: f32,
+        max_scroll_y: f32,
+        transform_id: Option<TransformId>,
+    ) -> Update<Msg> {
+        let mut resp = Update::consumed().with_effect(Effect::CancelFling(self.key));
         self.apply_offset(self.offset_y + delta_y, max_scroll_y, transform_id, &mut resp);
         resp
     }
 
     pub(crate) fn begin_drag(
-        &mut self, scroll_id: ScrollId, transform_id: Option<TransformId>, max_scroll_y: f32,
-        pos: [f32; 2], now_ns: u64, pending_tap_msg: Option<Msg>,
-    ) -> EventResponse<Msg> {
+        &mut self,
+        scroll_id: ScrollId,
+        transform_id: Option<TransformId>,
+        max_scroll_y: f32,
+        pos: [f32; 2],
+        now_ns: u64,
+        pending_tap_msg: Option<Msg>,
+    ) -> Update<Msg> {
         self.drag = Some(ScrollDragState {
-            scroll_id, transform_id, max_scroll_y, origin_y: pos[1], start_offset_y: self.offset_y,
-            last_y: pos[1], last_ns: now_ns, velocity_y: 0.0, moved: false, pending_tap_msg,
+            scroll_id,
+            transform_id,
+            max_scroll_y,
+            origin_y: pos[1],
+            start_offset_y: self.offset_y,
+            last_y: pos[1],
+            last_ns: now_ns,
+            velocity_y: 0.0,
+            moved: false,
+            pending_tap_msg,
         });
-        EventResponse {
-            consumed: true,
-            capture: CaptureAction::Request,
-            effects: vec![Effect::CancelFling(self.key)],
-            ..Default::default()
-        }
+        Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key))
     }
 
-    pub(crate) fn move_drag(&mut self, pos: [f32; 2], now_ns: u64) -> EventResponse<Msg> {
-        let mut resp = EventResponse::default();
+    pub(crate) fn move_drag(&mut self, pos: [f32; 2], now_ns: u64) -> Update<Msg> {
+        let mut resp = Update::ignored();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
         let dy_total = drag.origin_y - pos[1];
@@ -981,35 +1119,45 @@ impl<Msg> ScrollView<Msg> {
         resp
     }
 
-    pub(crate) fn end_drag(&mut self, now_ns: u64) -> EventResponse<Msg> {
-        let mut resp = EventResponse::default();
-        let Some(drag) = self.drag.take() else { return resp };
-        resp.consumed = true;
-        resp.capture = CaptureAction::Release;
-        resp.effects.extend(drag.transform_id.map(Effect::ClearOverride));
+    pub(crate) fn end_drag(&mut self, now_ns: u64) -> Update<Msg> {
+        if let Some(td) = self.thumb_drag.take() {
+            self.revision = self.revision.wrapping_add(1);
+            return Update::consumed()
+                .with_release()
+                .with_clear_override_opt(td.transform_id);
+        }
+        let Some(drag) = self.drag.take() else { return Update::ignored() };
+        let mut resp = Update::consumed()
+            .with_release()
+            .with_clear_override_opt(drag.transform_id);
         if !drag.moved {
             if let Some(msg) = drag.pending_tap_msg {
-                resp.messages.push(msg);
-                resp.needs_rebuild = true;
+                resp.intents.push(msg);
             }
         } else {
             self.maybe_start_fling(
-                drag.scroll_id, drag.transform_id, drag.velocity_y, drag.max_scroll_y,
-                now_ns, &mut resp,
+                drag.scroll_id,
+                drag.transform_id,
+                drag.velocity_y,
+                drag.max_scroll_y,
+                now_ns,
+                &mut resp,
             );
             self.revision = self.revision.wrapping_add(1);
-            resp.needs_rebuild = true;
         }
         resp
     }
 
-    pub fn cancel_drag(&mut self) -> EventResponse<Msg> {
-        let mut resp = EventResponse::default();
-        let Some(drag) = self.drag.take() else { return resp };
-        resp.consumed = true;
-        resp.capture = CaptureAction::Release;
-        resp.effects.extend(drag.transform_id.map(Effect::ClearOverride));
-        resp
+    pub fn cancel_drag(&mut self) -> Update<Msg> {
+        if let Some(td) = self.thumb_drag.take() {
+            return Update::consumed()
+                .with_release()
+                .with_clear_override_opt(td.transform_id);
+        }
+        let Some(drag) = self.drag.take() else { return Update::ignored() };
+        Update::consumed()
+            .with_release()
+            .with_clear_override_opt(drag.transform_id)
     }
 }
 

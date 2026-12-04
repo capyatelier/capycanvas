@@ -475,6 +475,20 @@ pub enum DrawCmd {
         clip: Option<ClipId>,
         effect: EffectId,
     },
+    GlassArc {
+        center: [f32; 2],
+        radius: f32,
+        thickness: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        round_caps: bool,
+        align: StrokeAlign,
+        tint: [f32; 4],
+        mode: GlassMode,
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
     ConcaveFillet {
         rect: Rect,
         radii: Radii,
@@ -536,6 +550,7 @@ impl DrawCmd {
             | Self::GlassPanel { transform, clip, effect, .. }
             | Self::StrokeQuad { transform, clip, effect, .. }
             | Self::RingArc { transform, clip, effect, .. }
+            | Self::GlassArc { transform, clip, effect, .. }
             | Self::ConcaveFillet { transform, clip, effect, .. }
             | Self::Polyline { transform, clip, effect, .. }
             | Self::GlyphRun { transform, clip, effect, .. }
@@ -572,7 +587,8 @@ impl DrawCmd {
                 };
                 rect.expand(expand.max(0.0))
             }
-            Self::RingArc { center, radius, thickness, align, .. } => {
+            Self::RingArc { center, radius, thickness, align, .. }
+            | Self::GlassArc { center, radius, thickness, align, .. } => {
                 let (r, t) = (radius.max(0.0), thickness.max(0.0));
                 let outer = match align {
                     StrokeAlign::Inside => r,
@@ -617,12 +633,61 @@ impl DisplayList {
     pub fn clear(&mut self) { self.commands.clear(); }
 }
 
+pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f32; 2]) -> bool {
+    if !rect.contains(point) {
+        return false;
+    }
+    match shape {
+        ShapeKind::Circle => {
+            let rx = rect.width * 0.5;
+            let ry = rect.height * 0.5;
+            let dx = (point[0] - (rect.x + rx)) / rx;
+            let dy = (point[1] - (rect.y + ry)) / ry;
+            dx * dx + dy * dy <= 1.0
+        }
+        ShapeKind::Squircle => {
+            let [tl, tr, br, bl] = radii.clamped(rect.width, rect.height).0;
+            if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
+                return true;
+            }
+            let norm4 = |vx: f32, vy: f32| -> f32 {
+                let qx = vx * vx;
+                let qy = vy * vy;
+                (qx * qx + qy * qy).sqrt().sqrt()
+            };
+            let max_x = rect.max_x();
+            let max_y = rect.max_y();
+            if tl > 0.0 && point[0] < rect.x + tl && point[1] < rect.y + tl {
+                return norm4(point[0] - (rect.x + tl), point[1] - (rect.y + tl)) <= tl;
+            }
+            if tr > 0.0 && point[0] > max_x - tr && point[1] < rect.y + tr {
+                return norm4(point[0] - (max_x - tr), point[1] - (rect.y + tr)) <= tr;
+            }
+            if br > 0.0 && point[0] > max_x - br && point[1] > max_y - br {
+                return norm4(point[0] - (max_x - br), point[1] - (max_y - br)) <= br;
+            }
+            if bl > 0.0 && point[0] < rect.x + bl && point[1] > max_y - bl {
+                return norm4(point[0] - (rect.x + bl), point[1] - (max_y - bl)) <= bl;
+            }
+            true
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: NodeId,
     pub rect: Rect,
+    pub shape: ShapeKind,
+    pub radii: Radii,
     pub opaque: bool,
     pub scroll_id: Option<ScrollId>,
+}
+
+impl HitRegion {
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        rect_contains_shape(self.rect, self.shape, self.radii, point)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -634,8 +699,18 @@ impl HitRegionBuilder {
     pub fn new() -> Self { Self::default() }
     pub fn clear(&mut self) { self.regions.clear(); }
     pub fn push(&mut self, rect: Rect, opaque: bool, scroll_id: Option<ScrollId>) -> NodeId {
+        self.push_shaped(rect, ShapeKind::Squircle, Radii::ZERO, opaque, scroll_id)
+    }
+    pub fn push_shaped(
+        &mut self,
+        rect: Rect,
+        shape: ShapeKind,
+        radii: Radii,
+        opaque: bool,
+        scroll_id: Option<ScrollId>,
+    ) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, opaque, scroll_id });
+        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id });
         id
     }
     pub fn index_of(&self, id: NodeId) -> Option<usize> {
@@ -656,8 +731,12 @@ impl Default for HitTestRegions {
 
 impl HitTestRegions {
     pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions)) }
-    pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> { self.0.iter().rev().find(|r| r.rect.contains(point)) }
-    pub fn opaque_at(&self, point: [f32; 2]) -> bool { self.0.iter().rev().any(|r| r.opaque && r.rect.contains(point)) }
+    pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
+        self.0.iter().rev().find(|r| r.contains(point))
+    }
+    pub fn opaque_at(&self, point: [f32; 2]) -> bool {
+        self.0.iter().rev().any(|r| r.opaque && r.contains(point))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

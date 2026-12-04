@@ -1,5 +1,5 @@
-use ctk::{Border, PaintCtx, SurfaceCatalog};
-use ctk_scene::{Color, GlassMode, Radii, Rect, ShapeKind, TextAlign};
+use ctk::{Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, SurfaceCatalog};
+use ctk_scene::{Color, CursorIcon, GlassMode, Radii, Rect, ShapeKind, StrokeAlign, TextAlign};
 use layer_ui::{BubbleKind, BubblePresentation};
 
 use crate::theme::{CapySurface, CapyTheme};
@@ -31,6 +31,7 @@ pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Rad
     (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_bubble<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -38,6 +39,7 @@ pub fn paint_bubble<T, O>(
     stamp_texture: Option<u64>,
     lifted: bool,
     mode: GlassMode,
+    face_state: Interaction,
     mut hits: BubbleHitOut<T>,
 ) -> BubblePaintResult {
     let m = &theme.metrics;
@@ -45,16 +47,71 @@ pub fn paint_bubble<T, O>(
     let [fw, fh] = bubble.view.face;
     let (face_rect, radii) = bubble_face(bubble, theme);
     let mut bounds = face_rect;
+    let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
 
-    if let Some(halo_diam) = bubble.view.halo {
+    if bubble.view.rings.is_empty()
+        && let Some(halo_diam) = bubble.view.halo
+    {
         let halo_rect = Rect::new(-halo_diam * 0.5, -halo_diam * 0.5, halo_diam, halo_diam);
         bounds = bounds.union(halo_rect);
-        let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
         ctx.declare(halo_rect)
+            .shape(ShapeKind::Circle)
             .radii(Radii::uniform(halo_diam * 0.5))
             .glass(halo_style.tint, GlassMode::MovingOwnsBlur)
             .border(halo_style.border)
             .finish();
+    }
+
+    for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
+        let start_rad = ring.arc.start.to_radians();
+        let sweep_rad = ring.arc.sweep.to_radians();
+        let outer = ring.arc.radius + ring.arc.band * 0.5;
+        bounds = bounds.union(Rect::new(-outer, -outer, outer * 2.0, outer * 2.0));
+        ctx.glass_arc(GlassArcSpec {
+            center: [0.0, 0.0],
+            radius: ring.arc.radius,
+            start_angle: start_rad,
+            sweep_angle: sweep_rad,
+            thickness: ring.arc.band,
+            tint: halo_style.tint,
+            mode: GlassMode::MovingOwnsBlur,
+            round_caps: true,
+            align: StrokeAlign::Center,
+        });
+        let active_sweep = sweep_rad * ring.fill.clamp(0.0, 1.0);
+        if active_sweep.abs() > 1e-3 {
+            let arc_col = if ring.active { c.accent } else { c.text.with_alpha(0.35) };
+            ctx.ring_arc(RingArcSpec {
+                center: [0.0, 0.0],
+                radius: ring.arc.radius,
+                start_angle: start_rad,
+                sweep_angle: active_sweep,
+                thickness: (ring.arc.band * 0.45).max(3.0),
+                color: arc_col,
+                round_caps: true,
+                align: StrokeAlign::Center,
+            });
+        }
+        let icon_rect = square_at(geom.icon, m.icon.md);
+        let col = if ring.active { c.accent } else { c.text };
+        ctx.declare(icon_rect).icon(ring.icon, col, None).finish();
+        let thumb_r = m.bubble_ring_thumb_radius;
+        let thumb_rect = square_at(geom.thumb, thumb_r * 2.0);
+        ctx.declare(thumb_rect)
+            .shape(ShapeKind::Circle)
+            .radii(Radii::uniform(thumb_r))
+            .fill(col)
+            .border(theme.std_border(c.border))
+            .finish();
+        bounds = bounds.union(icon_rect).union(thumb_rect);
+        let hit_r = thumb_rect.expand(m.bubble_ring_hit_expand);
+        ctx.shaped_hit(
+            hit_r,
+            ShapeKind::Circle,
+            Radii::uniform(hit_r.width * 0.5),
+            CursorIcon::Grab,
+            (hits.ring)(ring_idx),
+        );
     }
 
     let shape = if matches!(bubble.view.kind, BubbleKind::Layers | BubbleKind::History) {
@@ -68,14 +125,16 @@ pub fn paint_bubble<T, O>(
         CapySurface::BubbleFace
     };
     let face_style = theme.surface_style(face_class, ctx.tone);
+    let face_tint = theme.state_tint(face_style.tint, face_state, 0.07, 0.14);
     ctx.declare(face_rect)
         .shape(shape)
         .radii(radii)
         .shadow(theme.shadow(lifted))
-        .glass(face_style.tint, mode)
+        .glass(face_tint, mode)
         .border(face_style.border)
         .finish();
-    ctx.hit_unconditional(face_rect, hits.face);
+    let face_cursor = if lifted { CursorIcon::Grabbing } else { CursorIcon::Grab };
+    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hits.face);
 
     if let Some(stamp) = bubble.view.stamp {
         let (sw, sh) = (stamp.size[0].min(fw - 12.0).max(8.0), stamp.size[1].min(fh - 12.0).max(8.0));
@@ -91,30 +150,21 @@ pub fn paint_bubble<T, O>(
         let (btn_sz, icon_sz) = (m.bubble_history_btn_size, m.icon.xl);
         for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
             let hc = bubble.history[idx];
-            let tint = if btn.enabled { c.text } else { c.secondary_text };
+            let tint = if btn.enabled { c.text } else { c.secondary_text.with_alpha(0.4) };
             ctx.declare(square_at(hc, icon_sz)).icon(btn.icon, tint, None).finish();
-            ctx.hit_unconditional(square_at(hc, btn_sz), (hits.history_half)(idx));
+            let hr = square_at(hc, btn_sz);
+            ctx.shaped_hit(
+                hr,
+                ShapeKind::Circle,
+                Radii::uniform(btn_sz * 0.5),
+                CursorIcon::Pointer,
+                (hits.history_half)(idx),
+            );
         }
     } else if !bubble.view.icon.is_empty() {
         let icon_sz = m.icon_bubble.min(fw - 12.0).max(m.icon.chevron);
-        let tint = if bubble.view.enabled { c.text } else { c.secondary_text };
+        let tint = if bubble.view.enabled { c.text } else { c.secondary_text.with_alpha(0.4) };
         ctx.declare(square_at([0.0, 0.0], icon_sz)).icon(bubble.view.icon, tint, None).finish();
-    }
-
-    for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
-        let icon_rect = square_at(geom.icon, m.icon.md);
-        let col = if ring.active { c.accent } else { c.text };
-        ctx.declare(icon_rect).icon(ring.icon, col, None).finish();
-        let thumb_r = m.bubble_ring_thumb_radius;
-        let thumb_rect = square_at(geom.thumb, thumb_r * 2.0);
-        ctx.declare(thumb_rect)
-            .shape(ShapeKind::Circle)
-            .radii(Radii::uniform(thumb_r))
-            .fill(col)
-            .border(theme.std_border(c.border))
-            .finish();
-        bounds = bounds.union(icon_rect).union(thumb_rect);
-        ctx.hit_unconditional(thumb_rect.expand(m.bubble_ring_hit_expand), (hits.ring)(ring_idx));
     }
 
     for (bead_idx, (bead, rgba)) in bubble.view.beads.iter().zip(bubble.bead_colors.iter()).enumerate() {
@@ -132,14 +182,15 @@ pub fn paint_bubble<T, O>(
         } else {
             theme.std_border(c.border)
         };
+        let bead_radii = Radii::uniform(p.size * 0.5);
         ctx.declare(r)
             .shape(ShapeKind::Circle)
-            .radii(Radii::uniform(p.size * 0.5))
+            .radii(bead_radii)
             .fill(fill)
             .border(border)
             .finish();
         bounds = bounds.union(r);
-        ctx.hit_unconditional(r, (hits.bead)(bead_idx));
+        ctx.shaped_hit(r, ShapeKind::Circle, bead_radii, CursorIcon::Pointer, (hits.bead)(bead_idx));
     }
 
     if let Some(readout) = &bubble.view.readout {
@@ -154,12 +205,13 @@ pub fn paint_bubble<T, O>(
             .finish();
         let text_rect = Rect::new(
             pill.x + m.spacing.md,
-            pill.y + m.spacing.sm,
+            pill.y + (pill.height - m.typography.body.line_height) * 0.5,
             pill.width - m.spacing.md * 2.0,
-            m.typography.label.line_height,
+            m.typography.body.line_height,
         );
         ctx.declare(text_rect)
             .text(readout.as_str(), m.typography.body, c.text, TextAlign::Center)
+            .text_tabular_nums(true)
             .max_lines(Some(1))
             .finish();
         bounds = bounds.union(pill);

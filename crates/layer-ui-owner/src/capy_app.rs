@@ -1,7 +1,7 @@
 use crate::owner::OwnerSender;
 use crate::owner_state::{OwnerMsg, dark_theme_override_from_env};
 use arc_swap::ArcSwap;
-use ctk::{ImeCursorState, KeyPress, MouseButton, PointerPhase, StillBackdropRect};
+use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
@@ -17,7 +17,7 @@ use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
     InputOutcome, NotifyOutcome, ResizeFallback,
 };
-use ctk_scene::{Rect, SceneTransaction};
+use ctk_scene::{CursorIcon, Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::render_thread::PublishedBackdrop;
 use layer_core::{Point, TiltAxes};
@@ -126,6 +126,7 @@ pub struct LaunchProbeInfo {
 pub enum CapyUiEvent {
     ChromePresented(u64),
     ContentMoving(bool),
+    CanvasCursorHint(CursorIcon),
     WorkspaceCloseRecovery(bool),
     FocusCanvas,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -700,8 +701,10 @@ pub struct CapyCtkApp {
 
 impl CapyCtkApp {
     pub fn new(non_canvas_focus: Arc<AtomicBool>, owner: OwnerSender, chrome: Arc<CapyChrome>) -> Self {
+        let mut host = WorkspaceHost::new();
+        host.set_canvas_cursor_hint(CursorIcon::Hidden);
         Self {
-            host: WorkspaceHost::new(),
+            host,
             non_canvas_focus,
             navigator_overviews: Vec::new(),
             chrome: ChromePublisher {
@@ -826,39 +829,51 @@ impl CtkApp for CapyCtkApp {
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<CapyAction> {
         match input {
-            AppInput::Pointer { phase, button, pos, viewport, input_ns, now_ns } => {
-                let out = self.host.pointer_event(
-                    to_contact_phase(phase),
-                    to_pointer_button(button),
+            AppInput::Pointer {
+                phase,
+                source,
+                pos,
+                viewport,
+                modifiers,
+                press_serial,
+                input_ns,
+                now_ns,
+            } => {
+                let ev = PointerEvent {
+                    source,
+                    phase,
                     pos,
                     viewport,
-                    input_ns,
-                );
+                    modifiers,
+                    press_serial,
+                    now_ns: input_ns,
+                };
+                let out = self.host.dispatch_pointer(ev);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PointerSecondary { pos, input_ns, now_ns } => {
-                let out = self.host.secondary_click(pos, input_ns);
+            AppInput::PointerSecondary { pos, modifiers: _, input_ns: _, now_ns } => {
+                let out = self.host.secondary_click(pos, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PointerHover { pos, input_ns, now_ns } => {
-                let out = self.host.pointer_hover(pos, input_ns);
+            AppInput::PointerHover { pos, source: _, modifiers: _, input_ns: _, now_ns } => {
+                let out = self.host.pointer_hover(pos, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Touch { id, phase, pos, viewport, input_ns, now_ns } => {
-                let out = self
-                    .host
-                    .touch_event(id, to_contact_phase(phase), pos, viewport, input_ns);
+                let ev = PointerEvent::touch(id, phase, pos, viewport, input_ns);
+                let out = self.host.dispatch_pointer(ev);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, input_ns, now_ns } => {
+            AppInput::Scroll { pos, delta, modifiers: _, input_ns, now_ns } => {
                 let out = self.host.scroll_event(pos, delta, input_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key, input_ns, now_ns } => {
+                let taken = self.host.control_takes_key(&key);
                 let out = self.host.key_event(&key, input_ns);
                 let consumed = out.consumed;
                 let mut outcome = self.convert_outcome(out, now_ns);
-                if !consumed {
+                if !consumed && !taken {
                     outcome.actions.push(CapyAction::Key { key, input_ns });
                 }
                 outcome
@@ -931,7 +946,6 @@ impl CtkApp for CapyCtkApp {
                 NotifyOutcome {
                     dirty: AppDirty { rebuild: changed, ..Default::default() },
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
-                    ..Default::default()
                 }
             }
             AppEvent::CompositorSettled { now_ns } => {
@@ -939,6 +953,16 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
             }
             AppEvent::AnimationTick => AppDirty::default().into(),
+            AppEvent::TimerTick { now_ns } => {
+                let out = self.host.tick_timers(now_ns);
+                AppDirty {
+                    rebuild: out.needs_rebuild,
+                    popup: out.popup_changed,
+                    ime: out.ime_changed,
+                    a11y: out.a11y_changed,
+                }
+                .into()
+            }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
@@ -951,6 +975,10 @@ impl CtkApp for CapyCtkApp {
                         if self.host.set_canvas_camera_moving(moving) {
                             self.chrome.hold(self.host.glass().need_embedded_sync(moving));
                         }
+                        AppDirty::default()
+                    }
+                    CapyUiEvent::CanvasCursorHint(cursor) => {
+                        self.host.set_canvas_cursor_hint(cursor);
                         AppDirty::default()
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
@@ -1076,6 +1104,14 @@ impl CtkApp for CapyCtkApp {
             Some(binding) => DragState::Bound(binding),
             None => DragState::Pending,
         }
+    }
+
+    fn desired_cursor(&self) -> CursorIcon {
+        self.host.desired_cursor()
+    }
+
+    fn next_timer_ns(&self) -> Option<u64> {
+        self.host.next_timer_ns()
     }
 }
 

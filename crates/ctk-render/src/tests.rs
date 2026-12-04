@@ -2671,3 +2671,167 @@ fn interned_dynamic_icon_id_rasterizes_and_renders() {
     assert!(center[1] > 200 && center[3] == 255, "dynamic icon center missing: {center:?}");
     assert_eq!(outside[3], 0, "dynamic icon leaked outside rect: {outside:?}");
 }
+
+#[test]
+fn glass_panel_negative_radii_renders_concave_corners() {
+    let (device, queue) = headless_device();
+    let extent = [160u32, 128];
+    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+
+    let render_panel = |mode: GlassMode, with_underlay: bool| -> Vec<u8> {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(160.0, 128.0), 1.0);
+        if with_underlay {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(20.0, 20.0, 16.0, 16.0),
+                radii: Radii::ZERO,
+                shape: ShapeKind::Squircle,
+                fill: [0.0, 1.0, 0.0, 1.0],
+                border_color: Color::TRANSPARENT.to_array(),
+                border_width: 0.0,
+                transform: TransformId::ROOT,
+                clip: None,
+                effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(20.0, 20.0, 96.0, 80.0),
+            radii: Radii::new(-16.0, 16.0, 16.0, -16.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.15, 0.25, 0.85, 0.55],
+            border_color: [1.0, 1.0, 1.0, 0.4],
+            border_width: 1.0,
+            mode,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let tx = empty_tx(list, ClipTree::new());
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        assert_eq!(prof2.alloc_count, 0);
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+
+    let still_px = render_panel(GlassMode::StillContentBlur, false);
+    let moving_px = render_panel(GlassMode::MovingOwnsBlur, false);
+
+    for (label, px, expect_opaque) in [
+        ("still", &still_px, false),
+        ("moving", &moving_px, true),
+    ] {
+        assert_eq!(px_at(px, extent[0], 24, 24)[3], 0, "{label}: TL concave cutout should be empty");
+        assert_eq!(px_at(px, extent[0], 24, 95)[3], 0, "{label}: BL concave cutout should be empty");
+        assert_eq!(px_at(px, extent[0], 114, 21)[3], 0, "{label}: TR convex cutout should be empty");
+        assert_eq!(px_at(px, extent[0], 114, 98)[3], 0, "{label}: BR convex cutout should be empty");
+
+        let near_tl = px_at(px, extent[0], 36, 36);
+        let near_bl = px_at(px, extent[0], 36, 83);
+        let top_edge = px_at(px, extent[0], 40, 23);
+        let interior = px_at(px, extent[0], 68, 60);
+        for (name, sample) in [
+            ("near_tl", near_tl),
+            ("near_bl", near_bl),
+            ("top_edge", top_edge),
+            ("interior", interior),
+        ] {
+            if expect_opaque {
+                assert_eq!(sample[3], 255, "{label} {name} should be opaque: {sample:?}");
+            } else {
+                assert!(
+                    sample[3] > 110 && sample[3] < 170,
+                    "{label} {name} alpha mismatch: {sample:?}"
+                );
+            }
+        }
+    }
+
+    assert_ne!(
+        px_at(&still_px, extent[0], 68, 60),
+        px_at(&moving_px, extent[0], 68, 60),
+        "moving concave glass should sample backdrop"
+    );
+
+    let underlay_px = render_panel(GlassMode::MovingOwnsBlur, true);
+    let exposed = px_at(&underlay_px, extent[0], 24, 24);
+    assert!(
+        exposed[1] > 220 && exposed[0] < 20 && exposed[2] < 20 && exposed[3] == 255,
+        "concave glass must not occlude underlay in cutout: {exposed:?}"
+    );
+}
+
+#[test]
+fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
+    let (device, queue) = headless_device();
+    let extent = [192u32, 128];
+    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+
+    let render_arc = |mode: GlassMode, tint: [f32; 4]| -> Vec<u8> {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(192.0, 128.0), 1.0);
+        list.push(DrawCmd::GlassArc {
+            center: [96.0, 64.0],
+            radius: 30.0,
+            thickness: 10.0,
+            start_angle: 0.0,
+            sweep_angle: std::f32::consts::FRAC_PI_2,
+            round_caps: true,
+            align: StrokeAlign::Center,
+            tint,
+            mode,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let tx = empty_tx(list, ClipTree::new());
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        assert_eq!(prof2.alloc_count, 0);
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+
+    let tint = [0.1, 0.2, 0.9, 0.4];
+    let moving_px = render_arc(GlassMode::MovingOwnsBlur, tint);
+    let still_px = render_arc(GlassMode::StillContentBlur, tint);
+    let clear_px = render_arc(GlassMode::MovingOwnsBlur, [0.0, 0.0, 0.0, 0.0]);
+
+    for (label, px) in [("moving", &moving_px), ("still", &still_px), ("clear", &clear_px)] {
+        assert_eq!(px_at(px, extent[0], 96, 64)[3], 0, "{label}: inner hole must be empty");
+        assert_eq!(px_at(px, extent[0], 96, 34)[3], 0, "{label}: outside sweep top must be empty");
+        assert_eq!(px_at(px, extent[0], 66, 64)[3], 0, "{label}: outside sweep left must be empty");
+        assert_eq!(px_at(px, extent[0], 136, 104)[3], 0, "{label}: beyond outer radius must be empty");
+    }
+
+    let moving_mid = px_at(&moving_px, extent[0], 117, 85);
+    let still_mid = px_at(&still_px, extent[0], 117, 85);
+    let clear_mid = px_at(&clear_px, extent[0], 117, 85);
+
+    assert_eq!(moving_mid[3], 255, "moving glass arc should be opaque: {moving_mid:?}");
+    assert!(moving_mid[0] > 50 && moving_mid[1] > 50, "moving arc missing backdrop: {moving_mid:?}");
+    assert!(still_mid[3] > 80 && still_mid[3] < 130, "still arc alpha mismatch: {still_mid:?}");
+    assert!(still_mid[2] > still_mid[0] && still_mid[2] > still_mid[1], "still arc tint: {still_mid:?}");
+    assert_ne!(moving_mid, still_mid, "moving arc should differ from still tint-only arc");
+    assert_eq!(clear_mid[3], 255, "clear glass arc should still render backdrop: {clear_mid:?}");
+    assert!(clear_mid[0] > 80 && clear_mid[1] > 80, "clear arc missing backdrop: {clear_mid:?}");
+
+    assert!(px_at(&moving_px, extent[0], 126, 61)[3] > 200, "moving round cap missing");
+    assert!(px_at(&still_px, extent[0], 126, 61)[3] > 80, "still round cap missing");
+}

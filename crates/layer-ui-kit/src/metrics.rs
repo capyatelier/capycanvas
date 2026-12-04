@@ -95,26 +95,28 @@ pub mod histogram {
 }
 
 pub mod layers {
+    use layer_ui::PANEL_CONTROL_METRICS;
+
     pub const HEADER_HEIGHT: f32 = 56.0;
     pub const FOOTER_HEIGHT: f32 = 28.0;
     pub const HEADER_ROW1_HEIGHT: f32 = 28.0;
-    pub const THUMB_SIZE: f32 = 32.0;
+    pub const THUMB_SIZE: f32 = 30.0;
     pub const MASK_WIDTH: f32 = 26.0;
     pub const PAPER_SIZE: f32 = 28.0;
-    pub const ACTION_BTN_SIZE: f32 = 24.0;
+    pub const ACTION_BTN_SIZE: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const INDENT_STEP: f32 = 12.0;
     pub const INDENT_MAX: f32 = 48.0;
     pub const DEPTH_STEP: f32 = 8.0;
     pub const DEPTH_MAX: f32 = 24.0;
-    pub const SWIPE_ACTION_WIDTH: f32 = 48.0;
-    pub const SWIPE_REVEAL_WIDTH: f32 = 144.0;
-    pub const RENAME_BOX_HEIGHT: f32 = 24.0;
-    pub const RENAME_BOX_MIN_HEIGHT: f32 = 16.0;
-    pub const RENAME_FONT_SIZE: f32 = 12.0;
+    pub const SWIPE_ACTION_WIDTH: f32 = PANEL_CONTROL_METRICS.layer_swipe_action_width;
+    pub const SWIPE_REVEAL_WIDTH: f32 = PANEL_CONTROL_METRICS.layer_swipe_action_width * 2.0;
+    pub const RENAME_BOX_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
+    pub const RENAME_BOX_MIN_HEIGHT: f32 = 18.0;
+    pub const RENAME_FONT_SIZE: f32 = crate::theme::UI_FONT_PX;
     pub const BLEND_MIN_WIDTH: f32 = 52.0;
     pub const BLEND_MAX_WIDTH: f32 = 140.0;
     pub const TOGGLE_MIN_SIZE: f32 = 20.0;
-    pub const TOGGLE_MAX_SIZE: f32 = 25.0;
+    pub const TOGGLE_MAX_SIZE: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const THUMB_TAP_ZONE_WIDTH: f32 = 44.0;
     pub const MEASURE_EXTRA_HEIGHT: f32 = 16.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
@@ -128,7 +130,7 @@ pub mod layers {
     pub const HEADER_ROW2_GAP: f32 = 3.0;
     pub const LABEL_MIN_WIDTH: f32 = 16.0;
     pub const PASS_THROUGH_BADGE_END: f32 = 13.0;
-    pub const SUBTITLE_TOP_OFFSET: f32 = 23.0;
+    pub const SUBTITLE_TOP_OFFSET: f32 = 21.0;
     pub const BODY_HIT_MIN_WIDTH: f32 = 12.0;
     pub const FOOTER_BTN_MIN_SIZE: f32 = 24.0;
     pub const FOOTER_BTN_MAX_SIZE: f32 = 28.0;

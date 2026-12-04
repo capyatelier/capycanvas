@@ -1,4 +1,4 @@
-use ctk::{EventResponse, ScrollView, Span, VirtualList, place};
+use ctk::{Interaction, ScrollView, Span, Update, VirtualList, place};
 use ctk_scene::Rect;
 use layer_ui::{MessageId, Panel, PanelScrollMeasurement};
 use layer_ui_kit::components::controls::paint_adjustment_row;
@@ -6,13 +6,14 @@ use layer_ui_kit::components::controls::paint_adjustment_row;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::adjustments::*;
 
 pub struct AdjustmentsPanel {
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl AdjustmentsPanel {
@@ -75,7 +76,7 @@ impl PanelModule for AdjustmentsPanel {
             m.radius.control,
             "system-search-symbolic",
             m.icon.sm,
-            false,
+            Interaction::NONE,
             false,
         );
 
@@ -93,12 +94,14 @@ impl PanelModule for AdjustmentsPanel {
             for idx in list.rows(-scope.offset_y, list_vp.height) {
                 let item = &adjustments[idx];
                 let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+                let state = ctx.interaction_for_action(&item.action, None);
                 let (prev_r, ir, tr) = paint_adjustment_row(
                     &mut ctx.paint,
                     ctx.theme,
                     r,
                     item.category_icon,
                     item.label.as_ref(),
+                    state,
                 );
                 ctx.record(ElementKind::ListRow, r, None);
                 ctx.record(ElementKind::CustomDrawing, prev_r, None);
@@ -109,7 +112,7 @@ impl PanelModule for AdjustmentsPanel {
         });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

@@ -3,10 +3,11 @@ use std::hash::{Hash, Hasher};
 use accesskit::{Action, ActionRequest, Node, NodeId};
 
 use crate::a11y::action_button;
-use crate::dispatch::{DoubleClickTracker, EventResponse, PointerEvent, PointerPhase};
+use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::WindowControlsCatalog;
+use crate::update::{PressGrant, Update};
 use ctk_scene::{Radii, Rect, ShapeKind};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
@@ -46,12 +47,12 @@ impl WindowControlButton {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum WindowCommand {
     Minimize,
     ToggleMaximize,
     Close,
-    StartMove,
+    StartMove(PressGrant),
     ShowWindowMenu { position: [f32; 2] },
 }
 
@@ -218,13 +219,13 @@ impl WindowControlA11yIds {
         req: &ActionRequest,
         has_button: impl FnOnce(WindowControlButton) -> bool,
         make_msg: impl FnOnce(WindowCommand) -> Msg,
-    ) -> Option<EventResponse<Msg>> {
+    ) -> Option<Update<Msg>> {
         if req.action != Action::Click { return None; }
         let button = self.button_for(req.target_node)?;
         Some(if has_button(button) {
-            EventResponse::consumed().with_msg(make_msg(button.command()))
+            Update::intent(make_msg(button.command()))
         } else {
-            EventResponse::default()
+            Update::ignored()
         })
     }
 }
@@ -297,22 +298,23 @@ impl<C: Copy> WindowControls<C> {
                 .radius(disc_d * 0.5)
                 .fill(style.disc_fill)
                 .border(style.disc_border)
+                .focus_ring(style.focus_ring)
                 .icon(icon_name, style.icon_color, Some(self.metrics.icon_size))
                 .finish();
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
             ctx.record_damage(rect);
             if self.emit_hits {
-                ctx.hit_unconditional(rect, make_hit(button));
+                ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button));
             }
         }
         bounds
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
-    pending_move_origin: Option<[f32; 2]>,
+    pending_move: Option<([f32; 2], PressGrant)>,
     drag_click: DoubleClickTracker,
 }
 
@@ -331,70 +333,84 @@ impl WindowChromeInteraction {
 
     pub fn clear_drag_click(&mut self) { self.drag_click.clear(); }
 
-    pub fn drag_region_down(&mut self, pos: [f32; 2], now_ns: u64) -> Option<WindowCommand> {
+    pub fn drag_region_down(
+        &mut self,
+        pos: [f32; 2],
+        now_ns: u64,
+        grant: PressGrant,
+    ) -> Option<WindowCommand> {
         if self.drag_click.record((), pos, now_ns) {
-            self.pending_move_origin = None;
+            self.pending_move = None;
             (!self.chrome.fullscreen && self.chrome.capabilities.maximize)
                 .then_some(WindowCommand::ToggleMaximize)
         } else {
-            self.pending_move_origin = Some(pos);
+            self.pending_move = Some((pos, grant));
             None
         }
     }
 
     pub fn drag_region_move(&mut self, pos: [f32; 2]) -> Option<Option<WindowCommand>> {
-        let origin = self.pending_move_origin?;
+        let (origin, _) = self.pending_move.as_ref()?;
         if (pos[0] - origin[0]).hypot(pos[1] - origin[1]) >= WINDOW_DRAG_SLOP {
-            self.pending_move_origin = None;
+            let (_, grant) = self.pending_move.take()?;
             self.drag_click.clear();
-            Some(Some(WindowCommand::StartMove))
+            Some(Some(WindowCommand::StartMove(grant)))
         } else {
             Some(None)
         }
     }
 
-    pub fn drag_region_up(&mut self) -> bool { self.pending_move_origin.take().is_some() }
+    pub fn drag_region_up(&mut self) -> bool { self.pending_move.take().is_some() }
 
     pub fn drag_region_secondary_click(&mut self, pos: [f32; 2]) -> Option<WindowCommand> {
-        self.pending_move_origin = None;
+        self.pending_move = None;
         self.chrome.capabilities.window_menu.then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
-    pub fn cancel(&mut self) -> bool { self.pending_move_origin.take().is_some() }
-    pub fn clear_pending_move(&mut self) { self.pending_move_origin = None; }
+    pub fn cancel(&mut self) -> bool { self.pending_move.take().is_some() }
+    pub fn clear_pending_move(&mut self) { self.pending_move = None; }
 
     pub fn handle_pointer<Msg>(
-        &mut self, is_drag_region: bool, control: Option<WindowControlButton>,
-        event: &PointerEvent, interaction: Interaction, make_msg: impl FnOnce(WindowCommand) -> Msg,
-    ) -> Option<EventResponse<Msg>> {
+        &mut self,
+        is_drag_region: bool,
+        control: Option<WindowControlButton>,
+        event: &PointerEvent,
+        interaction: Interaction,
+        make_msg: impl FnOnce(WindowCommand) -> Msg,
+    ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
-                Some(match self.drag_region_down(event.pos, event.now_ns) {
-                    Some(cmd) => EventResponse::consumed().with_msg(make_msg(cmd)),
-                    None => EventResponse::consumed().with_capture(),
+                let grant = PressGrant::issue(event.press_serial.unwrap_or(0));
+                Some(match self.drag_region_down(event.pos, event.now_ns, grant) {
+                    Some(cmd) => Update::intent(make_msg(cmd)),
+                    None => Update::consumed().with_capture(),
                 })
             }
             PointerPhase::Down if control.is_some() => {
                 self.clear_pending_move();
-                Some(EventResponse::consumed().with_capture().with_rebuild())
+                Some(Update::consumed().with_capture())
             }
-            PointerPhase::Move if control.is_some() => Some(EventResponse::consumed()),
+            PointerPhase::Move if control.is_some() => Some(Update::consumed()),
             PointerPhase::Move => self.drag_region_move(event.pos).map(|cmd| match cmd {
-                Some(cmd) => EventResponse::consumed().with_release().with_msg(make_msg(cmd)),
-                None => EventResponse::consumed(),
+                Some(cmd) => Update::intent(make_msg(cmd)).with_release(),
+                None => Update::consumed(),
             }),
-            PointerPhase::Up => if let Some(button) = control {
-                let mut r = EventResponse::consumed().with_release().with_rebuild();
-                if interaction.is_hovered() { r.messages.push(make_msg(button.command())); }
-                Some(r)
-            } else {
-                self.drag_region_up().then(|| EventResponse::consumed().with_release())
-            },
+            PointerPhase::Up => {
+                if let Some(button) = control {
+                    let mut u = Update::consumed().with_release();
+                    if interaction.is_hovered() {
+                        u.intents.push(make_msg(button.command()));
+                    }
+                    Some(u)
+                } else {
+                    self.drag_region_up().then(|| Update::consumed().with_release())
+                }
+            }
             PointerPhase::Cancel | PointerPhase::Leave if control.is_some() => {
-                Some(EventResponse::consumed().with_release().with_rebuild())
+                Some(Update::consumed().with_release())
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                self.cancel().then(|| EventResponse::consumed().with_release())
+                self.cancel().then(|| Update::consumed().with_release())
             }
             _ => None,
         }
@@ -601,18 +617,18 @@ mod tests {
     fn interaction_handles_drag_double_click_right_click_capabilities_and_button_cancel() {
         let mut chrome = WindowChromeInteraction::new();
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000, PressGrant::issue(7)), None);
         assert_eq!(chrome.drag_region_move([402.0, 20.0]), Some(None));
         assert_eq!(
             chrome.drag_region_move([406.0, 20.0]),
-            Some(Some(WindowCommand::StartMove))
+            Some(Some(WindowCommand::StartMove(PressGrant::issue(7))))
         );
         assert!(!chrome.drag_region_up());
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 10_000_000), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 10_000_000, PressGrant::issue(8)), None);
         assert!(chrome.drag_region_up());
         assert_eq!(
-            chrome.drag_region_down([401.0, 21.0], 120_000_000),
+            chrome.drag_region_down([401.0, 21.0], 120_000_000, PressGrant::issue(9)),
             Some(WindowCommand::ToggleMaximize)
         );
 
@@ -634,10 +650,10 @@ mod tests {
             },
         ));
         assert_eq!(chrome.drag_region_secondary_click([420.0, 18.0]), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000, PressGrant::issue(10)), None);
         assert!(chrome.drag_region_up());
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000, PressGrant::issue(11)), None);
+        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000, PressGrant::issue(12)), None);
         assert!(chrome.cancel());
         assert!(!chrome.cancel());
     }
@@ -663,7 +679,7 @@ mod tests {
 
     #[test]
     fn window_control_helpers_emit_a11y_states_and_pointer_commands() {
-        use crate::dispatch::{CaptureAction, MouseButton, PointerSource};
+        use crate::dispatch::{CaptureAction, MouseButton};
 
         let states = resolve_window_control_states(|b| match b {
             WindowControlButton::Minimize => Interaction::PRESSED,
@@ -704,20 +720,14 @@ mod tests {
 
         let req = ActionRequest { action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: NodeId(3), data: None };
         let resp = ids.accessibility_action(&req, |_| true, |c| c).expect("close click");
-        assert_eq!(resp.messages, vec![WindowCommand::Close]);
+        assert_eq!(resp.intents, vec![WindowCommand::Close]);
 
         let mut chrome = WindowChromeInteraction::new();
-        let ev = |phase, pos| PointerEvent {
-            source: PointerSource::Mouse { button: MouseButton::Primary },
-            phase,
-            pos,
-            viewport: [1200.0, 800.0],
-            now_ns: 1_000,
-        };
+        let ev = |phase, pos| PointerEvent::mouse(MouseButton::Primary, phase, pos, [1200.0, 800.0], 1_000);
         let down = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Down, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
         assert_eq!(down.capture, CaptureAction::Request);
         let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
-        assert_eq!(up.messages, vec![WindowCommand::Close]);
+        assert_eq!(up.intents, vec![WindowCommand::Close]);
     }
 }

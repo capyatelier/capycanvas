@@ -15,7 +15,10 @@ pub use defaults::{
     DefaultWindowControlClass,
 };
 pub use motion::{ActiveHoverOverlays, Lerp, StyleTweens};
-pub use text_measure::{BuildMeasureCtx, TextMeasureCache, estimate_text_width};
+pub use text_measure::{
+    BuildMeasureCtx, CachedTextMeasurer, ParleyTextMeasurer, TextMeasureCache, estimate_text_width,
+    with_shared_measurer,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SurfaceTone { #[default] Opaque, Glass }
@@ -326,7 +329,7 @@ pub trait MenuCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TooltipStyle {
     pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
-    pub text_color: Color, pub text: TypeStyle,
+    pub text_color: Color, pub text: TypeStyle, pub pad_x: f32, pub pad_y: f32, pub max_width: f32,
 }
 
 pub trait TooltipCatalog {
@@ -370,7 +373,8 @@ pub trait ActionBarCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowControlsStyle {
-    pub disc_fill: Color, pub disc_border: Border, pub icon_color: Color, pub icon_size: f32,
+    pub disc_fill: Color, pub disc_border: Border, pub focus_ring: Option<FocusRing>,
+    pub icon_color: Color, pub icon_size: f32,
     pub minimize_icon: &'static str, pub maximize_icon: &'static str,
     pub restore_icon: &'static str, pub close_icon: &'static str, pub transition: Option<Transition>,
 }

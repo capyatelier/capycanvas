@@ -11,8 +11,11 @@ use accesskit::{Action, Node, NodeId, Role};
 use crate::a11y::{ak_rect, text_run_node};
 
 pub const KEYSYM_BACKSPACE: u32 = 0xff08;
+pub const KEYSYM_TAB: u32 = 0xff09;
+pub const KEYSYM_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const KEYSYM_RETURN: u32 = 0xff0d;
 pub const KEYSYM_ESCAPE: u32 = 0xff1b;
+pub const KEYSYM_SPACE: u32 = 0x0020;
 pub const KEYSYM_HOME: u32 = 0xff50;
 pub const KEYSYM_LEFT: u32 = 0xff51;
 pub const KEYSYM_UP: u32 = 0xff52;

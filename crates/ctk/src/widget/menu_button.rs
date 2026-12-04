@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, TextAlign};
+use ctk_scene::{Radii, Rect, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -64,6 +64,7 @@ impl<C: Copy> MenuButton<'_, C> {
         }
         ctx.declare(layout.text_rect)
             .text(self.label, style.text, style.text_color, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
         ctx.declare(layout.chevron_rect)

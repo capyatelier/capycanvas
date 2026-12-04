@@ -15,7 +15,7 @@ use crate::style::{
 };
 
 const HOVER_TR: Transition =
-    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(120));
+    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DefaultClass;
@@ -392,11 +392,16 @@ impl TooltipCatalog for DefaultTheme {
     type Class = DefaultClass;
 
     fn tooltip_style(&self, _: Self::Class, _: SurfaceTone) -> TooltipStyle {
-        let (t, c) = (&self.tokens, &self.tokens.color);
+        let t = &self.tokens;
         TooltipStyle {
-            surface_fill: self.popup_surface(), surface_border: self.std_border(c.border),
-            radius: t.radius.md, text_color: c.text,
-            text: Self::regular_sized(t.typography.body.size, 15.0),
+            surface_fill: Color([0.11, 0.12, 0.14, 0.94]),
+            surface_border: Border::new(Color([1.0, 1.0, 1.0, 0.12]), t.border.thin),
+            radius: 9.0,
+            text_color: Color([0.96, 0.96, 0.98, 1.0]),
+            text: Self::regular_sized(t.typography.body.size, t.typography.body.line_height),
+            pad_x: 10.0,
+            pad_y: 6.0,
+            max_width: 280.0,
         }
     }
 }
@@ -404,20 +409,34 @@ impl TooltipCatalog for DefaultTheme {
 impl DialogCatalog for DefaultTheme {
     type Class = DefaultDialogClass;
 
-    fn dialog_style(&self, _: Self::Class, _: SurfaceTone, _: Interaction) -> DialogStyle {
+    fn dialog_style(&self, _: Self::Class, _: SurfaceTone, state: Interaction) -> DialogStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         let b_std = self.std_border(c.border);
+        let close_fill = if state.is_disabled() {
+            c.control_fill.with_alpha(c.control_fill.0[3] * 0.45)
+        } else if state.is_pressed() {
+            c.control_fill.alpha_over(c.text, 0.16)
+        } else if state.is_hovered() {
+            c.control_fill.alpha_over(c.text, 0.10)
+        } else {
+            c.control_fill
+        };
+        let input_border = if state.is_focused() || state.is_selected() {
+            Border::new(c.accent, t.border.emphasis)
+        } else {
+            b_std
+        };
         DialogStyle {
             scrim: c.scrim, surface_fill: c.surface, surface_border: b_std, radius: 16.0,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },
             body_color: c.secondary_text, body: Self::regular_sized(12.5, 16.0),
             button_text: TypeStyle { size: 13.0, line_height: 16.0, weight: 500.0 },
             close_icon: t.icons.name(IconRole::WindowClose),
-            close_fill: c.control_fill, close_border: b_std, close_icon_color: c.text,
+            close_fill, close_border: b_std, close_icon_color: self.fg(state.is_disabled()),
             row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
             row_text: Self::regular_sized(13.0, 18.0),
             row_text_color: c.text, row_disabled_color: c.secondary_text,
-            input_fill: c.control_fill, input_border: Border::new(c.accent, t.border.emphasis),
+            input_fill: c.control_fill, input_border,
             input_text: Self::regular_sized(13.0, 18.0),
         }
     }
@@ -446,11 +465,22 @@ impl ActionBarCatalog for DefaultTheme {
         let c = &self.tokens.color;
         let accent = class == DefaultActionBarClass::Accent || state.is_selected();
         let b_std = self.std_border(c.border);
+        let base_fill = if accent { c.accent } else { c.control_fill };
+        let button_fill = if state.is_disabled() {
+            base_fill.with_alpha(base_fill.0[3] * 0.45)
+        } else if state.is_pressed() {
+            base_fill.alpha_over(c.text, 0.16)
+        } else if state.is_hovered() {
+            base_fill.alpha_over(c.text, 0.08)
+        } else {
+            base_fill
+        };
         let button_text_color = if accent { c.accent_fg } else { self.fg(state.is_disabled()) };
         ActionBarStyle {
             fill: c.surface, border: b_std, radius: 14.0, text: Self::regular_sized(12.5, 16.0),
-            button_fill: if accent { c.accent } else { c.control_fill },
-            button_border: b_std, button_text_color,
+            button_fill,
+            button_border: if state.is_focus_visible() { self.std_border(c.accent) } else { b_std },
+            button_text_color,
         }
     }
 }
@@ -463,14 +493,14 @@ impl WindowControlsCatalog for DefaultTheme {
     ) -> WindowControlsStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         let disc_fill = if state.is_disabled() { c.surface_subtle }
-            else if state.is_pressed() { c.accent.with_alpha(0.32) }
+            else if state.is_pressed() { c.surface_subtle.alpha_over(c.text, 0.16) }
             else if state.is_hovered() && class == DefaultWindowControlClass::Close {
                 c.destructive_fill
             }
-            else if state.is_hovered() { c.control_hover }
+            else if state.is_hovered() { c.surface_subtle.alpha_over(c.text, 0.10) }
             else { c.surface_subtle };
         WindowControlsStyle {
-            disc_fill, disc_border: self.std_border(c.border),
+            disc_fill, disc_border: Border::NONE, focus_ring: self.focus_ring(state),
             icon_color: self.fg(state.is_disabled()), icon_size: t.icon.md,
             minimize_icon: t.icons.name(IconRole::WindowMinimize),
             maximize_icon: t.icons.name(IconRole::WindowMaximize),
@@ -487,7 +517,7 @@ impl SurfaceCatalog for DefaultTheme {
     fn surface_style(&self, class: Self::Class, _: SurfaceTone) -> GlassSurfaceStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         GlassSurfaceStyle {
-            tint: c.surface, border: self.std_border(c.border),
+            tint: c.surface, border: Border::NONE,
             shadow: t.shadow(class == DefaultSurfaceClass::Sheet), radius: t.radius.surface,
         }
     }

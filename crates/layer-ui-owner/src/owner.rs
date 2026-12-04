@@ -491,6 +491,7 @@ struct OwnerRuntime {
     action_seq: u64,
     last_chrome_presented: u64,
     last_camera_moving: bool,
+    last_canvas_cursor: ctk_scene::CursorIcon,
     deferred_ui_snapshot: bool,
     last_ui_notify_slot: u64,
     last_continuous_edit_ns: u64,
@@ -1515,10 +1516,15 @@ impl OwnerRuntime {
         self.prepare_startup()?;
         let geom = self.geometry();
         let dark = dark_theme_from_env(Some(&self.snapshot));
-        let surround = if dark {
-            [0.11, 0.11, 0.12, 1.0]
+        let surround = if dark == (self.snapshot.settings.theme == layer_ui::Theme::Dark) {
+            self.snapshot.settings.palette.surround_linear
         } else {
-            [0.88, 0.88, 0.90, 1.0]
+            let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+            self.snapshot
+                .settings
+                .settings
+                .palette(theme, self.snapshot.settings.platform, None)
+                .surround_linear
         };
         let backdrops = to_backdrop_regions(&self.chrome.still_backdrops.load());
         let overviews_spec = &self.navigator_overviews;
@@ -2104,6 +2110,20 @@ impl OwnerRuntime {
     }
 
     fn apply_pointer_reply(&mut self, reply: &layer_ui::InputReply, time_ns: u64) -> bool {
+        let next_cursor = match reply.navigation_cursor {
+            Some(layer_ui::NavigationMode::Pan) => ctk_scene::CursorIcon::Grab,
+            Some(layer_ui::NavigationMode::Zoom) => ctk_scene::CursorIcon::ZoomIn,
+            Some(layer_ui::NavigationMode::ZoomOut) => ctk_scene::CursorIcon::ZoomOut,
+            Some(layer_ui::NavigationMode::Rotate) => ctk_scene::CursorIcon::Crosshair,
+            None => ctk_scene::CursorIcon::Hidden,
+        };
+        if self.last_canvas_cursor != next_cursor {
+            self.last_canvas_cursor = next_cursor;
+            let _ = self.ui_tx.send(UiMsg::App(
+                CapyUiEvent::CanvasCursorHint(next_cursor),
+                ctk_runtime::state::Delivery::Inline,
+            ));
+        }
         self.pending_regions |= reply.change.regions;
         if reply.change.regions != 0 {
             self.batch_regions |= reply.change.regions;
@@ -2346,6 +2366,7 @@ impl OwnerRuntime {
             action_seq: 0,
             last_chrome_presented: 0,
             last_camera_moving: false,
+            last_canvas_cursor: ctk_scene::CursorIcon::Hidden,
             deferred_ui_snapshot: false,
             last_ui_notify_slot: 0,
             last_continuous_edit_ns: 0,

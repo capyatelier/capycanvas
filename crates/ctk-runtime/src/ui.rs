@@ -6,15 +6,16 @@ use crate::state::{
 };
 use ctk::{
     CompositorMotionState, DirectGestureBinding, DirectScrollTarget, Effect, ImeCursorState,
-    ImeEvent, KeyPress, MouseButton, PointerPhase, ScrollAreaKey, WindowChromeState,
-    WindowCommand,
+    ImeEvent, KeyModifiers, KeyPress, PointerPhase, PointerSource, ScrollAreaKey,
+    WindowChromeState, WindowCommand,
 };
 use ctk_render::UiRenderer;
-use ctk_scene::{Rect, SceneTransaction, Size};
+use ctk_scene::{CursorIcon, Rect, SceneTransaction, Size};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppDirty {
@@ -69,19 +70,24 @@ pub enum DragState {
 pub enum AppInput {
     Pointer {
         phase: PointerPhase,
-        button: MouseButton,
+        source: PointerSource,
         pos: [f32; 2],
         viewport: [f32; 2],
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         input_ns: u64,
         now_ns: u64,
     },
     PointerSecondary {
         pos: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
         now_ns: u64,
     },
     PointerHover {
         pos: Option<[f32; 2]>,
+        source: Option<PointerSource>,
+        modifiers: KeyModifiers,
         input_ns: u64,
         now_ns: u64,
     },
@@ -96,6 +102,7 @@ pub enum AppInput {
     Scroll {
         pos: [f32; 2],
         delta: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
         now_ns: u64,
     },
@@ -175,6 +182,9 @@ pub enum AppEvent<S = (), Q = ()> {
         now_ns: u64,
     },
     AnimationTick,
+    TimerTick {
+        now_ns: u64,
+    },
     Custom {
         query: Q,
         viewport: [f32; 2],
@@ -255,6 +265,14 @@ pub trait CtkApp: Send + 'static {
     fn drag_state(&self) -> DragState {
         DragState::Idle
     }
+
+    fn desired_cursor(&self) -> CursorIcon {
+        CursorIcon::Default
+    }
+
+    fn next_timer_ns(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -329,15 +347,22 @@ fn sync_accessibility_if_active(
     }
 }
 
+fn modifier_bits(m: KeyModifiers) -> u8 {
+    u8::from(m.ctrl)
+        | (u8::from(m.shift) << 1)
+        | (u8::from(m.alt) << 2)
+        | (u8::from(m.logo) << 3)
+}
+
 #[derive(PartialEq, Eq, Hash)]
 pub enum UiCoalesceKey {
     Snapshot,
     Viewport,
-    PointerMove(MouseButton),
+    PointerMove(PointerSource),
     PointerHover,
     PopupMotion(PopupSlot),
     TouchMove(u64),
-    Scroll,
+    Scroll(u8),
     ScrollSync(ScrollAreaKey),
 }
 
@@ -352,13 +377,13 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
         Coalesce::MergeAdjacent(match self {
             UiMsg::Snapshot(_) => UiCoalesceKey::Snapshot,
             UiMsg::Viewport { .. } => UiCoalesceKey::Viewport,
-            UiMsg::Pointer { phase: PointerPhase::Move, button, .. } => {
-                UiCoalesceKey::PointerMove(*button)
+            UiMsg::Pointer { phase: PointerPhase::Move, source, .. } => {
+                UiCoalesceKey::PointerMove(*source)
             }
             UiMsg::PointerHover { .. } => UiCoalesceKey::PointerHover,
             UiMsg::PopupPointerMotion { slot, .. } => UiCoalesceKey::PopupMotion(*slot),
             UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
-            UiMsg::Scroll { .. } => UiCoalesceKey::Scroll,
+            UiMsg::Scroll { modifiers, .. } => UiCoalesceKey::Scroll(modifier_bits(*modifiers)),
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
             _ => return Coalesce::Barrier,
         })
@@ -367,10 +392,21 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
     fn merge(&mut self, later: Self) {
         match (self, later) {
             (
-                UiMsg::Pointer { position_logical, input_ns, input_seq, .. },
-                UiMsg::Pointer { position_logical: pos, input_ns: ns, input_seq: seq, .. },
-            )
-            | (
+                UiMsg::Pointer { position_logical, modifiers, input_ns, input_seq, .. },
+                UiMsg::Pointer {
+                    position_logical: pos,
+                    modifiers: mods,
+                    input_ns: ns,
+                    input_seq: seq,
+                    ..
+                },
+            ) => {
+                *position_logical = pos;
+                *modifiers = mods;
+                *input_ns = (*input_ns).max(ns);
+                *input_seq = (*input_seq).max(seq);
+            }
+            (
                 UiMsg::Touch { position_logical, input_ns, input_seq, .. },
                 UiMsg::Touch { position_logical: pos, input_ns: ns, input_seq: seq, .. },
             ) => {
@@ -379,10 +415,11 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
                 *input_seq = (*input_seq).max(seq);
             }
             (
-                UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq },
+                UiMsg::Scroll { position_logical, delta_logical, modifiers, input_ns, input_seq },
                 UiMsg::Scroll {
                     position_logical: pos,
                     delta_logical: delta,
+                    modifiers: mods,
                     input_ns: ns,
                     input_seq: seq,
                 },
@@ -390,14 +427,22 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
                 *position_logical = pos;
                 delta_logical[0] += delta[0];
                 delta_logical[1] += delta[1];
+                *modifiers = mods;
                 *input_ns = (*input_ns).max(ns);
                 *input_seq = (*input_seq).max(seq);
             }
             (
-                UiMsg::PointerHover { position_logical, input_ns },
-                UiMsg::PointerHover { position_logical: pos, input_ns: ns },
+                UiMsg::PointerHover { position_logical, source, modifiers, input_ns },
+                UiMsg::PointerHover {
+                    position_logical: pos,
+                    source: src,
+                    modifiers: mods,
+                    input_ns: ns,
+                },
             ) => {
                 *position_logical = pos;
+                *source = src;
+                *modifiers = mods;
                 *input_ns = (*input_ns).max(ns);
             }
             (slot, later) => *slot = later,
@@ -479,6 +524,7 @@ pub(crate) fn spawn_ui_thread<App: CtkApp>(
                 last_menu_hover: None,
                 last_tooltip_id: None,
                 last_ime: ImeCursorState::default(),
+                applied_cursor: None,
                 dirty: AppDirty::default(),
                 a11y_activated: false,
                 latest_input_ns: 0,
@@ -509,6 +555,7 @@ struct UiLoop<App: CtkApp> {
     last_menu_hover: Option<usize>,
     last_tooltip_id: Option<u64>,
     last_ime: ImeCursorState,
+    applied_cursor: Option<CursorIcon>,
     dirty: AppDirty,
     a11y_activated: bool,
     latest_input_ns: u64,
@@ -573,21 +620,49 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::TextureReady { key, texture_id } => {
                 DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
             }
-            UiMsg::Pointer { phase, button, position_logical: pos, input_ns, input_seq } => {
+            UiMsg::Pointer {
+                phase,
+                source,
+                position_logical: pos,
+                modifiers,
+                press_serial,
+                input_ns,
+                input_seq,
+            } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                let contact = match source {
+                    PointerSource::Mouse { .. } => DirectContact::Pointer,
+                    PointerSource::Touch { id } => DirectContact::Touch(id),
+                    PointerSource::Pen { tool_id } => DirectContact::Pen(tool_id),
+                };
                 DispatchedMsg::Input {
-                    input: AppInput::Pointer { phase, button, pos, viewport: vp, input_ns, now_ns: now },
+                    input: AppInput::Pointer {
+                        phase,
+                        source,
+                        pos,
+                        viewport: vp,
+                        modifiers,
+                        press_serial,
+                        input_ns,
+                        now_ns: now,
+                    },
                     input_ns,
                     input_seq,
-                    contact: Some((DirectContact::Pointer, phase)),
+                    contact: Some((contact, phase)),
                 }
             }
-            UiMsg::PointerSecondary { position_logical: pos, input_ns } => {
+            UiMsg::PointerSecondary { position_logical: pos, modifiers, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::PointerSecondary { pos, input_ns, now_ns: now }, input_ns)
+                DispatchedMsg::input(
+                    AppInput::PointerSecondary { pos, modifiers, input_ns, now_ns: now },
+                    input_ns,
+                )
             }
-            UiMsg::PointerHover { position_logical: pos, input_ns } => {
-                DispatchedMsg::input(AppInput::PointerHover { pos, input_ns, now_ns: now }, input_ns)
+            UiMsg::PointerHover { position_logical: pos, source, modifiers, input_ns } => {
+                DispatchedMsg::input(
+                    AppInput::PointerHover { pos, source, modifiers, input_ns, now_ns: now },
+                    input_ns,
+                )
             }
             UiMsg::PopupPointerMotion { slot, position_logical: pos } => {
                 DispatchedMsg::input(AppInput::PopupMotion { slot, pos }, 0)
@@ -623,10 +698,16 @@ impl<App: CtkApp> UiLoop<App> {
                     contact: Some((DirectContact::Touch(id), phase)),
                 }
             }
-            UiMsg::Scroll { position_logical: pos, delta_logical: delta, input_ns, input_seq } => {
+            UiMsg::Scroll {
+                position_logical: pos,
+                delta_logical: delta,
+                modifiers,
+                input_ns,
+                input_seq,
+            } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
-                    input: AppInput::Scroll { pos, delta, input_ns, now_ns: now },
+                    input: AppInput::Scroll { pos, delta, modifiers, input_ns, now_ns: now },
                     input_ns,
                     input_seq,
                     contact: None,
@@ -688,7 +769,7 @@ impl<App: CtkApp> UiLoop<App> {
                 WindowCommand::Close => self.action_sink.on_request_close(),
                 WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
                 WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
-                WindowCommand::StartMove => self.shell.send(ShellCmd::StartMove),
+                WindowCommand::StartMove(_) => self.shell.send(ShellCmd::StartMove),
                 WindowCommand::ShowWindowMenu { position } => {
                     self.shell.send(ShellCmd::ShowWindowMenu(position));
                 }
@@ -742,6 +823,13 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             });
             self.apply_notify_outcome(out);
         }
+        let now_ns = self.shared.now_ns();
+        if let Some(deadline_ns) = self.app.next_timer_ns()
+            && now_ns >= deadline_ns
+        {
+            let out = self.app.notify(AppEvent::TimerTick { now_ns });
+            self.apply_notify_outcome(out);
+        }
     }
 
     fn now_ns(&self) -> u64 {
@@ -752,8 +840,17 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         0
     }
 
-    fn demand(&mut self, _: u64, _: u64) -> Demand {
-        Demand::Wait
+    fn demand(&mut self, now_ns: u64, _: u64) -> Demand {
+        let mut demand = Demand::Wait;
+        if let Some(deadline_ns) = self.app.next_timer_ns() {
+            let timer = if now_ns >= deadline_ns {
+                Demand::Work
+            } else {
+                Demand::WaitUntil(Instant::now() + Duration::from_nanos(deadline_ns - now_ns))
+            };
+            demand = demand.sooner(timer);
+        }
+        demand
     }
 
     fn render(&mut self, now_ns: u64, _: u64, _: Demand, _: &mut Inbox<Self::Msg>) {
@@ -888,6 +985,13 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             }
         }
 
+        let next_cursor = self.app.desired_cursor();
+        if self.applied_cursor != Some(next_cursor) {
+            self.applied_cursor = Some(next_cursor);
+            *self.shared.telemetry.current_cursor.lock().unwrap() = next_cursor;
+            self.shell.send(ShellCmd::SetCursor(next_cursor));
+        }
+
         if std::mem::take(&mut self.a11y_activated) {
             self.a11y_tracker.reset();
         }
@@ -910,7 +1014,16 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     }
 
     fn next_wake(&mut self, _: u64) -> NextWake {
-        NextWake::after(0)
+        let now_ns = self.shared.now_ns();
+        let mut next = NextWake::after(now_ns);
+        if let Some(deadline_ns) = self.app.next_timer_ns() {
+            next.at(deadline_ns.max(now_ns.saturating_add(1)));
+        }
+        next
+    }
+
+    fn on_wait_timeout(&mut self, deadline_ns: u64) {
+        self.shared.core.on_wait_timeout(deadline_ns);
     }
 
     fn shutdown(&mut self, _: &mut Inbox<Self::Msg>) {}
@@ -944,6 +1057,7 @@ fn resolve_direct_gesture_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk::MouseButton;
     use ctk_scene::TransformId;
 
     const TEST_ROOT_NODE_ID: accesskit::NodeId = accesskit::NodeId(1);
@@ -952,10 +1066,10 @@ mod tests {
         match msg {
             UiMsg::Snapshot(snapshot) => format!("snapshot {snapshot}"),
             UiMsg::Viewport { logical_size, scale } => format!("viewport {logical_size:?} {scale}"),
-            UiMsg::Pointer { phase, button, position_logical, input_ns, input_seq } => {
-                format!("pointer {phase:?} {button:?} {position_logical:?} {input_ns} {input_seq}")
+            UiMsg::Pointer { phase, source, position_logical, input_ns, input_seq, .. } => {
+                format!("pointer {phase:?} {source:?} {position_logical:?} {input_ns} {input_seq}")
             }
-            UiMsg::PointerHover { position_logical, input_ns } => {
+            UiMsg::PointerHover { position_logical, input_ns, .. } => {
                 format!("hover {position_logical:?} {input_ns}")
             }
             UiMsg::PopupPointerMotion { slot, position_logical } => {
@@ -964,7 +1078,7 @@ mod tests {
             UiMsg::Touch { id, phase, position_logical, input_ns, input_seq } => {
                 format!("touch {id} {phase:?} {position_logical:?} {input_ns} {input_seq}")
             }
-            UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq } => {
+            UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq, .. } => {
                 format!("scroll {position_logical:?} {delta_logical:?} {input_ns} {input_seq}")
             }
             UiMsg::ScrollSync { key, offset_y } => format!("sync {} {offset_y}", key.0),
@@ -975,10 +1089,12 @@ mod tests {
 
     #[test]
     fn ui_coalescing_merges_only_adjacent_messages_with_the_same_key() {
-        let pointer = |phase, button, x, ns| UiMsg::Pointer {
+        let pointer = |phase, source, x, ns| UiMsg::Pointer {
             phase,
-            button,
+            source,
             position_logical: [x, 0.0],
+            modifiers: KeyModifiers::default(),
+            press_serial: None,
             input_ns: ns,
             input_seq: ns,
         };
@@ -992,15 +1108,18 @@ mod tests {
         let scroll = |dy, ns| UiMsg::Scroll {
             position_logical: [5.0, 6.0],
             delta_logical: [0.0, dy],
+            modifiers: KeyModifiers::default(),
             input_ns: ns,
             input_seq: ns,
         };
+        let primary = PointerSource::Mouse { button: MouseButton::Primary };
+        let secondary = PointerSource::Mouse { button: MouseButton::Secondary };
         let out: Vec<String> = model::coalesce(vec![
-            pointer(PointerPhase::Down, MouseButton::Primary, 1.0, 1),
-            pointer(PointerPhase::Move, MouseButton::Primary, 2.0, 3),
-            pointer(PointerPhase::Move, MouseButton::Primary, 3.0, 2),
-            pointer(PointerPhase::Move, MouseButton::Secondary, 4.0, 4),
-            pointer(PointerPhase::Up, MouseButton::Primary, 4.0, 5),
+            pointer(PointerPhase::Down, primary, 1.0, 1),
+            pointer(PointerPhase::Move, primary, 2.0, 3),
+            pointer(PointerPhase::Move, primary, 3.0, 2),
+            pointer(PointerPhase::Move, secondary, 4.0, 4),
+            pointer(PointerPhase::Up, primary, 4.0, 5),
             scroll(12.0, 7),
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
@@ -1011,8 +1130,18 @@ mod tests {
             touch_move(2, 2.0, 11),
             touch_move(1, 3.0, 12),
             touch_move(1, 4.0, 9),
-            UiMsg::PointerHover { position_logical: Some([1.0, 1.0]), input_ns: 20 },
-            UiMsg::PointerHover { position_logical: None, input_ns: 19 },
+            UiMsg::PointerHover {
+                position_logical: Some([1.0, 1.0]),
+                source: Some(primary),
+                modifiers: KeyModifiers::default(),
+                input_ns: 20,
+            },
+            UiMsg::PointerHover {
+                position_logical: None,
+                source: None,
+                modifiers: KeyModifiers::default(),
+                input_ns: 19,
+            },
             UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, position_logical: [1.0, 1.0] },
             UiMsg::PopupPointerMotion { slot: PopupSlot::Tooltip, position_logical: [2.0, 2.0] },
             UiMsg::ScrollSync { key: ScrollAreaKey(1), offset_y: 1.0 },
@@ -1027,10 +1156,10 @@ mod tests {
         assert_eq!(
             out,
             [
-                "pointer Down Primary [1.0, 0.0] 1 1",
-                "pointer Move Primary [3.0, 0.0] 3 3",
-                "pointer Move Secondary [4.0, 0.0] 4 4",
-                "pointer Up Primary [4.0, 0.0] 5 5",
+                "pointer Down Mouse { button: Primary } [1.0, 0.0] 1 1",
+                "pointer Move Mouse { button: Primary } [3.0, 0.0] 3 3",
+                "pointer Move Mouse { button: Secondary } [4.0, 0.0] 4 4",
+                "pointer Up Mouse { button: Primary } [4.0, 0.0] 5 5",
                 "scroll [5.0, 6.0] [0.0, 30.0] 7 7",
                 "snapshot 2",
                 "viewport [10, 20] 2",
@@ -1201,6 +1330,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingShell {
         cmds: std::sync::Mutex<Vec<&'static str>>,
+        cursors: std::sync::Mutex<Vec<CursorIcon>>,
     }
 
     impl ShellHandle for RecordingShell {
@@ -1210,6 +1340,10 @@ mod tests {
                 ShellCmd::OpenPopup(s) if s.slot == PopupSlot::Menu => "open_menu",
                 ShellCmd::ClosePopup(PopupSlot::Menu) => "close_menu",
                 ShellCmd::SetImeState(_) => "ime",
+                ShellCmd::SetCursor(icon) => {
+                    self.cursors.lock().unwrap().push(icon);
+                    "cursor"
+                }
                 _ => "other",
             };
             self.cmds.lock().unwrap().push(tag);
@@ -1220,12 +1354,15 @@ mod tests {
     enum ToyQuery {
         Ping,
         Inline,
+        SetCursor(CursorIcon),
+        ArmTimer(Option<u64>),
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
     }
 
     struct ToyApp {
         inputs: Arc<std::sync::Mutex<Vec<&'static str>>>,
         events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        timer_ticks: Arc<std::sync::Mutex<Vec<u64>>>,
         scroll_tx: TransformId,
         drag: DragState,
         popup_open: bool,
@@ -1233,6 +1370,9 @@ mod tests {
         ime_enabled: bool,
         scroll_offset: f32,
         animating: bool,
+        cursor: CursorIcon,
+        timer_deadline_ns: Option<u64>,
+        timer_notify: Option<mpsc::Sender<u64>>,
     }
 
     impl ToyApp {
@@ -1240,6 +1380,7 @@ mod tests {
             Self {
                 inputs: Default::default(),
                 events: Default::default(),
+                timer_ticks: Default::default(),
                 scroll_tx,
                 drag: DragState::Idle,
                 popup_open: false,
@@ -1247,6 +1388,9 @@ mod tests {
                 ime_enabled: false,
                 scroll_offset: 0.0,
                 animating: false,
+                cursor: CursorIcon::Default,
+                timer_deadline_ns: None,
+                timer_notify: None,
             }
         }
     }
@@ -1365,11 +1509,27 @@ mod tests {
                 AppEvent::AnimationTick => {
                     ("animation_tick", NotifyOutcome::rebuild(self.animating))
                 }
+                AppEvent::TimerTick { now_ns } => {
+                    self.timer_deadline_ns = None;
+                    self.timer_ticks.lock().unwrap().push(now_ns);
+                    if let Some(tx) = &self.timer_notify {
+                        let _ = tx.send(now_ns);
+                    }
+                    ("timer_tick", NotifyOutcome::default())
+                }
                 AppEvent::Custom { query: ToyQuery::Ping, .. } => {
                     ("custom", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::Custom { query: ToyQuery::Inline, .. } => {
                     ("inline", NotifyOutcome::rebuild(true))
+                }
+                AppEvent::Custom { query: ToyQuery::SetCursor(icon), .. } => {
+                    self.cursor = icon;
+                    ("set_cursor", NotifyOutcome::default())
+                }
+                AppEvent::Custom { query: ToyQuery::ArmTimer(deadline), .. } => {
+                    self.timer_deadline_ns = deadline;
+                    ("arm_timer", NotifyOutcome::default())
                 }
                 AppEvent::Custom { query: ToyQuery::BoxRect(reply), .. } => {
                     let _ = reply.send(Some([1.0, 2.0, 3.0, 4.0]));
@@ -1425,6 +1585,14 @@ mod tests {
         fn drag_state(&self) -> DragState {
             self.drag.clone()
         }
+
+        fn desired_cursor(&self) -> CursorIcon {
+            self.cursor
+        }
+
+        fn next_timer_ns(&self) -> Option<u64> {
+            self.timer_deadline_ns
+        }
     }
 
     fn sync_ui_barrier(tx: &mpsc::Sender<UiMsg<u32, ToyQuery>>) -> Option<[f32; 4]> {
@@ -1462,8 +1630,10 @@ mod tests {
 
         ui_tx.send(UiMsg::Pointer {
             phase: PointerPhase::Down,
-            button: MouseButton::Primary,
+            source: PointerSource::Mouse { button: MouseButton::Primary },
             position_logical: [10.0, 20.0],
+            modifiers: KeyModifiers::default(),
+            press_serial: Some(1),
             input_ns: 100,
             input_seq: 1,
         }).unwrap();
@@ -1472,8 +1642,10 @@ mod tests {
 
         ui_tx.send(UiMsg::Pointer {
             phase: PointerPhase::Up,
-            button: MouseButton::Primary,
+            source: PointerSource::Mouse { button: MouseButton::Primary },
             position_logical: [10.0, 20.0],
+            modifiers: KeyModifiers::default(),
+            press_serial: None,
             input_ns: 110,
             input_seq: 2,
         }).unwrap();
@@ -1481,7 +1653,11 @@ mod tests {
         assert!(shared.ui.direct_gesture.load().is_none());
 
         for msg in [
-            UiMsg::PointerSecondary { position_logical: [12.0, 14.0], input_ns: 120 },
+            UiMsg::PointerSecondary {
+                position_logical: [12.0, 14.0],
+                modifiers: KeyModifiers::default(),
+                input_ns: 120,
+            },
             UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, position_logical: [20.0, 30.0] },
         ] {
             ui_tx.send(msg).unwrap();
@@ -1490,9 +1666,20 @@ mod tests {
         for msg in [
             UiMsg::PopupPointerClick { slot: PopupSlot::Menu, position_logical: [20.0, 30.0], input_ns: 130 },
             UiMsg::PopupDismissed { slot: PopupSlot::Menu },
-            UiMsg::PointerHover { position_logical: Some([5.0, 6.0]), input_ns: 140 },
+            UiMsg::PointerHover {
+                position_logical: Some([5.0, 6.0]),
+                source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
+                modifiers: KeyModifiers::default(),
+                input_ns: 140,
+            },
             UiMsg::Touch { id: 7, phase: PointerPhase::Down, position_logical: [15.0, 25.0], input_ns: 150, input_seq: 3 },
-            UiMsg::Scroll { position_logical: [15.0, 25.0], delta_logical: [0.0, 24.0], input_ns: 160, input_seq: 4 },
+            UiMsg::Scroll {
+                position_logical: [15.0, 25.0],
+                delta_logical: [0.0, 24.0],
+                modifiers: KeyModifiers::default(),
+                input_ns: 160,
+                input_seq: 4,
+            },
             UiMsg::Key { key: KeyPress { keysym: b'a' as u32, utf8: "a".into(), modifiers: ctk::KeyModifiers::default() }, input_ns: 170 },
             UiMsg::Ime { ime: ImeEvent { commit: Some("x".into()), ..Default::default() }, input_ns: 180 },
             UiMsg::WindowFocus(false),
@@ -1644,6 +1831,108 @@ mod tests {
             events.lock().unwrap().contains(&"compositor_settled"),
             "matching CompositorSettled must be delivered"
         );
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn cursor_reconciliation_sends_set_cursor_only_on_transitions() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let shell = Arc::new(RecordingShell::default());
+        let app = ToyApp::new(TransformId::ROOT);
+        let handle = spawn_ui_thread(
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            shell.clone(),
+        );
+
+        let _ = sync_ui_barrier(&ui_tx);
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.cursors.lock().unwrap(), vec![CursorIcon::Default]);
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
+
+        ui_tx
+            .send(UiMsg::App(ToyQuery::SetCursor(CursorIcon::Grab), Delivery::Inline))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx
+            .send(UiMsg::App(ToyQuery::SetCursor(CursorIcon::Grab), Delivery::Inline))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(
+            *shell.cursors.lock().unwrap(),
+            vec![CursorIcon::Default, CursorIcon::Grab]
+        );
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Grab);
+
+        ui_tx
+            .send(UiMsg::App(ToyQuery::SetCursor(CursorIcon::Hidden), Delivery::Inline))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(
+            *shell.cursors.lock().unwrap(),
+            vec![CursorIcon::Default, CursorIcon::Grab, CursorIcon::Hidden]
+        );
+        assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Hidden);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn next_timer_ns_wakes_ui_thread_on_deadline_without_messages_and_respects_cancel() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let (tick_tx, tick_rx) = mpsc::channel();
+        let mut app = ToyApp::new(TransformId::ROOT);
+        app.timer_notify = Some(tick_tx);
+        let timer_ticks = Arc::clone(&app.timer_ticks);
+        let handle = spawn_ui_thread(
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            Arc::new(RecordingShell::default()),
+        );
+
+        let now = shared.now_ns();
+        let deadline = now + 30_000_000;
+        ui_tx
+            .send(UiMsg::App(ToyQuery::ArmTimer(Some(deadline)), Delivery::Inline))
+            .unwrap();
+        let fired_ns = tick_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TimerTick must fire without incoming messages");
+        assert!(fired_ns >= deadline);
+        assert_eq!(timer_ticks.lock().unwrap().len(), 1);
+        assert!(tick_rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+        let cancelled_deadline = shared.now_ns() + 60_000_000;
+        ui_tx
+            .send(UiMsg::App(
+                ToyQuery::ArmTimer(Some(cancelled_deadline)),
+                Delivery::Inline,
+            ))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx
+            .send(UiMsg::App(ToyQuery::ArmTimer(None), Delivery::Inline))
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(tick_rx.recv_timeout(Duration::from_millis(90)).is_err());
+        assert_eq!(timer_ticks.lock().unwrap().len(), 1);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join().unwrap();

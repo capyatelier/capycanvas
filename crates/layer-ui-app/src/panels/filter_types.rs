@@ -1,4 +1,4 @@
-use ctk::{EventResponse, ScrollView, Span, VirtualList, place};
+use ctk::{Interaction, ScrollView, Span, Update, VirtualList, place};
 use ctk_scene::Rect;
 use layer_ui::{FilterPickerAction, MessageId, Panel, PanelScrollMeasurement, UiAction};
 use layer_ui_kit::components::controls::paint_filter_type_row;
@@ -6,13 +6,14 @@ use layer_ui_kit::components::controls::paint_filter_type_row;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::filter_types::*;
 
 pub struct FilterTypesPanel {
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl FilterTypesPanel {
@@ -57,19 +58,24 @@ impl PanelModule for FilterTypesPanel {
                 let cat = &categories[idx];
                 let selected = cat.id.as_deref() == active_cat;
                 let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+                let action = UiAction::FilterPicker {
+                    action: FilterPickerAction::Category { category: cat.id.clone() },
+                };
+                let state = ctx
+                    .interaction_for_action(&action, None)
+                    .with(Interaction::SELECTED, selected);
                 let (ir, tr) = paint_filter_type_row(
                     &mut ctx.paint,
                     ctx.theme,
                     r,
                     cat.icon,
                     cat.label.as_ref(),
-                    selected,
+                    state,
                 );
                 ctx.record(ElementKind::ListRow, r, None);
                 ctx.record(ElementKind::Icon, ir, Some(cat.icon));
                 ctx.record(ElementKind::TextRun, tr, Some(cat.label.as_ref()));
-                let action = FilterPickerAction::Category { category: cat.id.clone() };
-                ctx.push_action_hit(r, UiAction::FilterPicker { action });
+                ctx.push_action_hit(r, action);
             }
         });
         let cancel_label = snapshot.settings.localization.text(MessageId::COMMON_CANCEL);
@@ -81,10 +87,10 @@ impl PanelModule for FilterTypesPanel {
             Span::inset(m.spacing.md, CANCEL_LABEL_MIN_WIDTH),
             Span::start(m.spacing.md, m.typography.label.line_height),
         );
-        ctx.control_button(cancel_r, cancel_label.as_ref(), ctr, false, false);
+        ctx.control_button(cancel_r, cancel_label.as_ref(), ctr, false, Interaction::NONE);
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

@@ -9,6 +9,7 @@ use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
 pub trait RuntimeClock: Send + Sync + 'static {
     fn now_ns(&self) -> u64;
+    fn on_wait_timeout(&self, _deadline_ns: u64) {}
 }
 
 pub struct StdMonotonicClock;

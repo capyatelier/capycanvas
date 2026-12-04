@@ -1,7 +1,7 @@
 use accesskit::Role;
 use ctk::a11y::focusable_node;
-use ctk::{EventResponse, Grid, PointerPhase, Span, place};
-use ctk_scene::Rect;
+use ctk::{Grid, PointerPhase, Span, Update, place};
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     CommandId, ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel,
     PanelScrollMeasurement, UiAction,
@@ -10,11 +10,11 @@ use layer_ui_kit::components::charts::paint_navigator_frame;
 use layer_ui_kit::metrics::navigator::*;
 
 use crate::a11y::NAVIGATOR_OVERVIEW_NODE_ID;
-use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, handle_action_button_pointer,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    handle_action_button_pointer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,12 +39,12 @@ impl NavigatorPanel {
         self.overview_drag.is_some() || self.pending_release_seq.is_some()
     }
 
-    fn cancel_interaction(&mut self) -> EventResponse<AppMsg> {
+    fn cancel_interaction(&mut self) -> Update<AppIntent> {
         self.pending_release_seq = None;
         if self.overview_drag.take().is_none() {
-            return EventResponse::default();
+            return Update::ignored();
         }
-        EventResponse::action(AppMsg::Ui(UiAction::Navigator {
+        Update::intent(AppIntent::Ui(UiAction::Navigator {
             phase: ContactPhase::Cancel,
             position: [0.0, 0.0],
             viewport: [0.0, 0.0],
@@ -106,7 +106,8 @@ impl PanelModule for NavigatorPanel {
                 });
             }
         }
-        if ctx.push_hit(overview_r, HitTarget::NavigatorOverview).is_some() {
+        if ctx.push_part_cursor(overview_r, CursorIcon::Grab, PanelPart::NavigatorOverview).is_some()
+        {
             ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
                 let title = snapshot
                     .settings
@@ -125,16 +126,18 @@ impl PanelModule for NavigatorPanel {
             let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
             let icon = command_icon(*cmd);
             let isz = (br.width.min(ctrl_h) - m.spacing.xl).clamp(m.icon.xs, m.icon.md);
-            ctx.icon_button(ElementKind::Button, br, m.radius.control, icon, isz, false, false);
-            ctx.push_action_hit(br, UiAction::Invoke { command: *cmd });
+            let action = UiAction::Invoke { command: *cmd };
+            let state = ctx.interaction_for_action(&action, None);
+            ctx.icon_button(ElementKind::Button, br, m.radius.control, icon, isz, state, false);
+            ctx.push_action_hit(br, action);
         }
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
                 let nav_msg = |phase, rect: Rect, pos: [f32; 2]| {
-                    AppMsg::Ui(UiAction::Navigator {
+                    AppIntent::Ui(UiAction::Navigator {
                         phase,
                         position: [pos[0] - rect.x, pos[1] - rect.y],
                         viewport: [rect.width, rect.height],
@@ -142,23 +145,22 @@ impl PanelModule for NavigatorPanel {
                 };
                 match event.phase {
                     PointerPhase::Down => {
-                        if let Some(HitTarget::NavigatorOverview) = hit {
+                        if let Some(PanelPart::NavigatorOverview) = part {
                             self.overview_drag = Some(hit_rect);
                             self.pending_release_seq = None;
-                            return EventResponse::consumed()
-                                .with_msg(nav_msg(ContactPhase::Down, hit_rect, event.pos))
+                            return Update::intent(nav_msg(ContactPhase::Down, hit_rect, event.pos))
                                 .with_capture();
                         }
-                        handle_action_button_pointer(event, hit)
+                        handle_action_button_pointer(event, part)
                     }
-                    PointerPhase::Move => self.overview_drag.map_or_else(EventResponse::default, |r| {
-                        EventResponse::consumed().with_msg(nav_msg(ContactPhase::Move, r, event.pos))
+                    PointerPhase::Move => self.overview_drag.map_or_else(Update::ignored, |r| {
+                        Update::intent(nav_msg(ContactPhase::Move, r, event.pos))
                     }),
                     PointerPhase::Up => self.overview_drag.take().map_or_else(
-                        EventResponse::default,
+                        Update::ignored,
                         |rect| {
                             self.pending_release_seq = Some(ctx.alloc_action_seq());
-                            EventResponse::action(nav_msg(ContactPhase::Up, rect, event.pos))
+                            Update::intent(nav_msg(ContactPhase::Up, rect, event.pos))
                                 .with_release()
                         },
                     ),
@@ -170,12 +172,13 @@ impl PanelModule for NavigatorPanel {
                 if self.pending_release_seq.is_some_and(|seq| snapshot.acked_action_seq >= seq) {
                     self.pending_release_seq = None;
                 }
-                EventResponse::default()
+                Update::ignored()
             }
             PanelEvent::Scroll { .. }
             | PanelEvent::Key(_)
             | PanelEvent::Ime(_)
-            | PanelEvent::Host(_) => EventResponse::default(),
+            | PanelEvent::FocusLost
+            | PanelEvent::Host(_) => Update::ignored(),
         }
     }
 }

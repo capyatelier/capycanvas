@@ -1,7 +1,7 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
-use ctk::{EventResponse, Interaction, PointerPhase, ScrollView, SliderGroup, ToggleSwitch};
-use ctk_scene::{Radii, Rect, TextAlign};
+use ctk::{Interaction, PointerPhase, ScrollView, SliderGroup, ToggleSwitch, Update};
+use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
     ContactPhase, CurveEditorAction, CurveEditorTarget, EffectAction, LayerAction, MessageId,
@@ -10,19 +10,17 @@ use layer_ui::{
 use layer_ui_kit::CapyClass;
 use layer_ui_kit::components::charts::paint_curve_plot;
 use layer_ui_kit::components::controls::{TextRole, paint_property_color_swatch};
+use layer_ui_kit::metrics::properties::*;
 
 use crate::SliderId;
 use crate::a11y::CURVE_PLOT_BASE;
-use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    dispatch_standard_panel_event, handle_scroll_view_pointer, handle_slider_group_pointer,
-    srgb_from_rgb_color,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    dispatch_standard_panel_event, handle_scroll_view_pointer, handle_scrollbar_pointer,
+    handle_slider_group_pointer, srgb_from_rgb_color,
 };
-
-use layer_ui_kit::metrics::properties::*;
 
 struct CurveDrag {
     layer_id: u64,
@@ -32,11 +30,13 @@ struct CurveDrag {
 }
 
 impl CurveDrag {
-    fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppMsg {
-        AppMsg::Ui(UiAction::CurveEditor {
+    fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
+        AppIntent::Ui(UiAction::CurveEditor {
             target: CurveEditorTarget::Effect { layer: self.layer_id, key: self.key.clone() },
             action: CurveEditorAction::Contact {
-                epoch: self.epoch, phase, point,
+                epoch: self.epoch,
+                phase,
+                point,
                 extent: [self.rect.width.max(1.0), self.rect.height.max(1.0)],
             },
         })
@@ -49,7 +49,7 @@ impl CurveDrag {
 
 pub struct PropertiesPanel {
     pub(crate) sliders: AppSliderGroup,
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
     curve_drag: Option<CurveDrag>,
 }
 
@@ -66,9 +66,9 @@ impl PropertiesPanel {
 
     pub(crate) fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() }
 
-    fn cancel_curve_drag(&mut self) -> EventResponse<AppMsg> {
-        let Some(drag) = self.curve_drag.take() else { return EventResponse::default() };
-        EventResponse::action(drag.contact_msg(ContactPhase::Cancel, [0.0, 0.0])).with_release()
+    fn cancel_curve_drag(&mut self) -> Update<AppIntent> {
+        let Some(drag) = self.curve_drag.take() else { return Update::ignored() };
+        Update::intent(drag.contact_msg(ContactPhase::Cancel, [0.0, 0.0])).with_release()
     }
 }
 
@@ -158,13 +158,21 @@ impl PanelModule for PropertiesPanel {
                 if !props.layer_type.is_empty() {
                     let type_w = (inner_w - btn_w - m.spacing.md).max(LAYER_TYPE_MIN_WIDTH);
                     let type_r = Rect::new(
-                        viewport.x, y + m.spacing.pad_compact, type_w, m.typography.header.line_height,
+                        viewport.x,
+                        y + m.spacing.pad_compact,
+                        type_w,
+                        m.typography.header.line_height,
                     );
                     ctx.text(type_r, &props.layer_type, TextRole::CaptionSecondary, TextAlign::Start);
                 }
                 if let Some(menu) = &props.add_filter {
                     let btn_r = Rect::new(viewport.max_x() - btn_w, y, btn_w, row_h);
-                    ctx.menu_button(btn_r, Some("layer-add-filter-symbolic"), menu.title.as_str(), None);
+                    ctx.menu_button(
+                        btn_r,
+                        Some("layer-add-filter-symbolic"),
+                        menu.title.as_str(),
+                        None,
+                    );
                 }
                 y += row_h + m.spacing.md;
             }
@@ -197,8 +205,10 @@ impl PanelModule for PropertiesPanel {
                         (ar.width - m.spacing.md * 2.0).max(ACTION_BTN_TEXT_MIN_WIDTH),
                         label_h,
                     );
-                    ctx.control_button(ar, act.label.as_str(), tr, true, false);
-                    ctx.push_action_hit(ar, UiAction::Effect { action: act.action.clone() });
+                    let action = UiAction::Effect { action: act.action.clone() };
+                    let btn_state = ctx.interaction_for_action(&action, None);
+                    ctx.control_button(ar, act.label.as_str(), tr, true, btn_state);
+                    ctx.push_action_hit(ar, action);
                     x += aw + m.spacing.sm;
                 }
                 y += row_h + m.spacing.md;
@@ -240,15 +250,24 @@ impl PanelModule for PropertiesPanel {
                             m.prop_toggle_width,
                             m.prop_toggle_height,
                         );
-                        let state = Interaction::NONE.with(Interaction::DISABLED, control.disabled);
+                        let action = (!control.disabled && layer_id != 0).then(|| {
+                            UiAction::Effect {
+                                action: EffectAction::Set {
+                                    layer: layer_id,
+                                    key: control.key.clone(),
+                                    value: EffectValue::Toggle(!on),
+                                },
+                            }
+                        });
+                        let live = action
+                            .as_ref()
+                            .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, None));
+                        let state = live.with(Interaction::DISABLED, control.disabled);
                         ToggleSwitch { class: CapyClass, rect: sw_r, on, state }
                             .paint(&mut ctx.paint, ctx.theme);
                         ctx.record(ElementKind::Toggle, sw_r, None);
-                        if !control.disabled && layer_id != 0 {
-                            let action = EffectAction::Set {
-                                layer: layer_id, key: control.key.clone(), value: EffectValue::Toggle(!on),
-                            };
-                            ctx.push_action_hit(sw_r, UiAction::Effect { action });
+                        if let Some(action) = action {
+                            ctx.push_action_hit(sw_r, action);
                         }
                         y += row_h + m.spacing.md;
                     }
@@ -262,8 +281,10 @@ impl PanelModule for PropertiesPanel {
                         let lr = Rect::new(viewport.x, y + m.spacing.md, label_w, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
                         let dd_r = Rect::new(
-                            viewport.x + label_w + m.spacing.sm, y,
-                            (inner_w - label_w - m.spacing.sm).max(CHOICE_MENU_MIN_WIDTH), row_h,
+                            viewport.x + label_w + m.spacing.sm,
+                            y,
+                            (inner_w - label_w - m.spacing.sm).max(CHOICE_MENU_MIN_WIDTH),
+                            row_h,
                         );
                         let next_idx = if options.is_empty() { 0 } else { (idx + 1) % options.len() };
                         let action = (!control.disabled && layer_id != 0 && options.len() > 1).then(|| {
@@ -277,7 +298,8 @@ impl PanelModule for PropertiesPanel {
                             } else {
                                 UiAction::Effect {
                                     action: EffectAction::Set {
-                                        layer: layer_id, key: control.key.clone(),
+                                        layer: layer_id,
+                                        key: control.key.clone(),
                                         value: EffectValue::Choice(next_idx as u32),
                                     },
                                 }
@@ -292,8 +314,10 @@ impl PanelModule for PropertiesPanel {
                         let lr = Rect::new(viewport.x, y + m.spacing.md, lw, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
                         let sw_r = Rect::new(
-                            viewport.max_x() - SWATCH_WIDTH, y + m.spacing.xs,
-                            SWATCH_WIDTH, row_h - m.spacing.sm,
+                            viewport.max_x() - SWATCH_WIDTH,
+                            y + m.spacing.xs,
+                            SWATCH_WIDTH,
+                            row_h - m.spacing.sm,
                         );
                         let color = match control.value {
                             EffectValue::Color(c) => Some(srgb_from_rgb_color(c)),
@@ -309,14 +333,21 @@ impl PanelModule for PropertiesPanel {
                         ctx.record(ElementKind::CustomDrawing, plot_r, None);
                         if !control.disabled && layer_id != 0 {
                             let epoch = control.curve.as_ref().map_or(0, |c| c.epoch);
-                            let target = HitTarget::CurvePlot {
-                                layer_id, key: control.key.clone(), label: control.label.clone(), epoch,
+                            let part = PanelPart::CurvePlot {
+                                layer_id,
+                                key: control.key.clone(),
+                                label: control.label.clone(),
+                                epoch,
                             };
-                            if let Some(world_r) = ctx.push_hit(plot_r, target) {
+                            if let Some(world_r) =
+                                ctx.push_part_cursor(plot_r, CursorIcon::Crosshair, part)
+                            {
                                 ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || {
                                     focusable_node(
-                                        Role::Canvas, format!("property-{}-curve", control.key),
-                                        control.label.as_str(), world_r,
+                                        Role::Canvas,
+                                        format!("property-{}-curve", control.key),
+                                        control.label.as_str(),
+                                        world_r,
                                     )
                                 });
                                 curve_seq += 1;
@@ -346,28 +377,31 @@ impl PanelModule for PropertiesPanel {
         });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
                 if let Some(resp) =
-                    handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx)
+                    handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx)
                 {
                     return resp;
                 }
                 match event.phase {
                     PointerPhase::Down => {
-                        if let Some(HitTarget::CurvePlot { layer_id, key, epoch, .. }) = hit {
+                        if let Some(PanelPart::CurvePlot { layer_id, key, epoch, .. }) = part {
                             let drag = CurveDrag {
-                                layer_id: *layer_id, key: key.clone(), epoch: *epoch, rect: hit_rect,
+                                layer_id: *layer_id,
+                                key: key.clone(),
+                                epoch: *epoch,
+                                rect: hit_rect,
                             };
                             let msg = drag.contact_msg(ContactPhase::Down, drag.local_point(event.pos));
                             self.curve_drag = Some(drag);
-                            return EventResponse::action(msg).with_capture();
+                            return Update::intent(msg).with_capture();
                         }
                     }
                     PointerPhase::Move => {
                         if let Some(drag) = self.curve_drag.as_ref() {
-                            return EventResponse::action(
+                            return Update::intent(
                                 drag.contact_msg(ContactPhase::Move, drag.local_point(event.pos)),
                             );
                         }
@@ -380,16 +414,21 @@ impl PanelModule for PropertiesPanel {
                                 ContactPhase::Up
                             };
                             let msg = drag.contact_msg(phase, drag.local_point(event.pos));
-                            return EventResponse::action(msg).with_release();
+                            return Update::intent(msg).with_release();
                         }
                     }
                     PointerPhase::Leave => {}
                 }
-                handle_scroll_view_pointer(&mut self.scroll, event, hit, ctx)
+                if let Some(upd) = handle_scrollbar_pointer(&mut self.scroll, event, part) {
+                    return upd;
+                }
+                handle_scroll_view_pointer(&mut self.scroll, event, part, ctx)
             }
             PanelEvent::Cancel => {
                 let mut resp = dispatch_standard_panel_event(
-                    Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Cancel,
+                    Some(&mut self.scroll),
+                    Some(&mut self.sliders),
+                    PanelEvent::Cancel,
                 );
                 resp.merge(self.cancel_curve_drag());
                 resp

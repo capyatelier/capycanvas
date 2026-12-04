@@ -30,6 +30,7 @@ fn blend_menu_groups_every_mode_by_code_and_sets_it_in_one_step() {
     invoke(&mut s, CommandId::AddLayer);
     let id = occurrence_token(s.engine.document().working.occurrence.unwrap());
     let menu = s.layer_blend_menu(id).unwrap();
+    assert_eq!(s.state.layer_tools.blend_menu.as_ref(), Some(&menu));
     assert_eq!(menu.title, "Blend Mode");
     assert_eq!(blend_items(&layer_blend_submenu(&s)), blend_items(&menu.sections));
     let expected: Vec<Vec<_>> = layer_core::LayerBlend::MENU

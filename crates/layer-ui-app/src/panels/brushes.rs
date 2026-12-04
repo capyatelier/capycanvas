@@ -1,6 +1,8 @@
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled};
-use ctk::{EventResponse, Grid, ScrollView, Span, VirtualList, in_scroll_hit_range, place};
+use ctk::{
+    Grid, Interaction, ScrollView, Span, Update, VirtualList, in_scroll_hit_range, place,
+};
 use ctk_scene::Rect;
 use layer_ui::{
     Localizer, MessageId, Panel, PanelScrollMeasurement, ToolSetItem, ToolSetPresentation, UiAction,
@@ -12,13 +14,14 @@ use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::brushes::*;
 
 pub struct BrushesPanel {
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl BrushesPanel {
@@ -62,8 +65,13 @@ impl PanelModule for BrushesPanel {
                     continue;
                 }
                 let label = group.label.as_ref();
+                let a11y_node = (idx < 128).then_some(NodeId(TOOL_GROUP_BASE + idx as u64));
+                let state = ctx
+                    .interaction_for_action(&group.action, a11y_node)
+                    .with(Interaction::SELECTED, group.selected)
+                    .with(Interaction::DISABLED, !group.enabled);
                 let (icon_r, label_r) =
-                    paint_brush_group_chip(&mut ctx.paint, ctx.theme, r, group.icon, label, group.selected);
+                    paint_brush_group_chip(&mut ctx.paint, ctx.theme, r, group.icon, label, state);
                 ctx.record(ElementKind::Button, r, Some(label));
                 ctx.record(ElementKind::Icon, icon_r, Some(group.icon));
                 ctx.record(ElementKind::TextRun, label_r, Some(label));
@@ -88,9 +96,13 @@ impl PanelModule for BrushesPanel {
                 let item = &subtools[idx];
                 let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + groups_h);
                 let label = item.label.as_ref();
-                let (icon_r, name_r) = paint_brush_subtool_row(
-                    &mut ctx.paint, ctx.theme, row_r, item.icon, label, item.selected, item.enabled,
-                );
+                let a11y_node = (idx < 512).then_some(NodeId(BRUSH_ROW_BASE + idx as u64));
+                let state = ctx
+                    .interaction_for_action(&item.action, a11y_node)
+                    .with(Interaction::SELECTED, item.selected)
+                    .with(Interaction::DISABLED, !item.enabled);
+                let (icon_r, name_r) =
+                    paint_brush_subtool_row(&mut ctx.paint, ctx.theme, row_r, item.icon, label, state);
                 ctx.record(ElementKind::ListRow, row_r, Some(label));
                 ctx.record(ElementKind::Icon, icon_r, Some(item.icon));
                 ctx.record(ElementKind::TextRun, name_r, Some(label));
@@ -103,7 +115,7 @@ impl PanelModule for BrushesPanel {
         declare_tool_set(ctx, groups, subtools, &hits);
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

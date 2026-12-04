@@ -8,6 +8,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
+use crate::focus::{FocusEntry, FocusManager};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
@@ -55,6 +56,7 @@ pub struct RetainedSubtree<T, O> {
     still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
+    focus_entries: Vec<FocusEntry>,
     declares_a11y: bool,
     used_interaction: bool,
     pub base_rect: Rect,
@@ -70,6 +72,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             commands: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
+            focus_entries: Vec::new(),
             declares_a11y: false, used_interaction: false,
             base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false, dirty: false,
         }
@@ -95,12 +98,16 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
 
 impl<K: PartialEq, T, O> SubtreeCache<K, T, O> {
     pub(crate) fn ensure_built(
-        &mut self, key: K, force: bool, build: impl FnOnce(u64) -> RetainedSubtree<T, O>,
+        &mut self,
+        key: K,
+        force: bool,
+        build: impl FnOnce(u64) -> RetainedSubtree<T, O>,
+        post_key: impl FnOnce(&RetainedSubtree<T, O>) -> K,
     ) -> &RetainedSubtree<T, O> {
         if self.subtree.dirty || force || self.key.as_ref() != Some(&key) {
             let next_rev = self.subtree.revision.wrapping_add(1);
             self.subtree = build(next_rev);
-            self.key = Some(key);
+            self.key = Some(post_key(&self.subtree));
         }
         &self.subtree
     }
@@ -117,6 +124,7 @@ pub struct SubtreeBuilder<T, O> {
     pub still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
+    focus_entries: Vec<FocusEntry>,
     declares_a11y: bool,
     used_interaction: bool,
     pub content_damage_base: Vec<Rect>,
@@ -135,6 +143,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             clips: ClipTree::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
+            focus_entries: Vec::new(),
             declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
             root_transform: None, base_rect: Rect::ZERO, elevated: false,
         }
@@ -195,6 +204,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         if self.declares_a11y && self.a11y_focus.is_none_or(|(cur, _)| priority >= cur) {
             self.a11y_focus = Some((priority, id));
         }
+    }
+
+    pub fn push_focus_entry(&mut self, entry: FocusEntry) {
+        self.focus_entries.push(entry);
     }
 
     pub(crate) fn push_root_transform(&mut self, id: TransformId) {
@@ -267,6 +280,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             hit_owners: self.hit_owners, distinct_hit_owners,
             still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
+            focus_entries: self.focus_entries,
             declares_a11y: self.declares_a11y, used_interaction: self.used_interaction,
             base_rect, content_damage_base: self.content_damage_base, elevated, dirty: false,
         }
@@ -391,6 +405,12 @@ impl<T, O> RetainedSubtree<T, O> {
     pub(crate) fn distinct_hit_owners(&self) -> &[O] { &self.distinct_hit_owners }
     pub(crate) fn used_interaction(&self) -> bool { self.used_interaction }
 
+    pub fn emit_focus_entries(&self, focus: &mut FocusManager) {
+        for &entry in &self.focus_entries {
+            focus.register(entry);
+        }
+    }
+
     pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>)
     where
         O: Clone,
@@ -454,6 +474,7 @@ fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
         | DrawCmd::GlassPanel { clip, .. }
         | DrawCmd::StrokeQuad { clip, .. }
         | DrawCmd::RingArc { clip, .. }
+        | DrawCmd::GlassArc { clip, .. }
         | DrawCmd::ConcaveFillet { clip, .. }
         | DrawCmd::Polyline { clip, .. }
         | DrawCmd::GlyphRun { clip, .. }

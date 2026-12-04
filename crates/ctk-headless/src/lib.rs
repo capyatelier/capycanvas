@@ -8,6 +8,7 @@ pub mod window;
 pub use a11y::HeadlessAccessibilityHandle;
 pub(crate) use a11y::HeadlessAccessibility;
 pub use clock::SyntheticClock;
+pub use ctk_scene::CursorIcon;
 pub use input::{
     HeadlessEvent, ImeEvent, ImeState, InputPhase, KEYSYM_ESCAPE, KEYSYM_RETURN, KeyEvent,
     KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,
@@ -218,5 +219,90 @@ mod tests {
         assert_eq!(ids, vec![root, child_a]);
         assert_eq!(tree.focus, child_a);
         assert_eq!(tree.tree.unwrap().root, root);
+    }
+
+    struct NoopContentSink;
+    impl ctk_runtime::router::ContentEventSink for NoopContentSink {
+        fn on_content_event(&self, _event: ctk_runtime::router::RoutedContentEvent) {}
+    }
+
+    #[test]
+    fn headless_shell_tracks_cursor_and_preserves_pen_identity_and_modifiers() {
+        use ctk::{PointerPhase, PointerSource};
+        use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellCmd, ShellUiMsg, ShellUiSender};
+        use ctk_scene::{HitRegionBuilder, Rect};
+
+        let (platform, controller_rx) =
+            HeadlessRuntimePlatform::new(HeadlessWindowConfig::default());
+        let shared = Arc::new(RuntimeCore::default());
+        let mut hits = HitRegionBuilder::new();
+        hits.push(Rect::new(0.0, 0.0, 300.0, 300.0), true, None);
+        shared.ui.set_hit_regions(hits.build());
+
+        let waker = platform.create_loop_waker().unwrap();
+        let (comp_tx_raw, _comp_rx) = mpsc::channel();
+        let comp_tx = CompSender::new(comp_tx_raw, waker);
+        let (ui_tx_raw, ui_rx) = mpsc::channel();
+        let ui_tx = ShellUiSender::from_channel(ui_tx_raw);
+
+        let (ready, content_bind_tx, thread) = platform
+            .spawn_shell(
+                ShellLaunchConfig {
+                    app_id: "test.headless".into(),
+                    title: "Test".into(),
+                    initial_size: [800, 600],
+                    min_size: [280, 280],
+                },
+                shared,
+                comp_tx,
+                ui_tx,
+            )
+            .unwrap();
+        content_bind_tx.send(Arc::new(NoopContentSink)).unwrap();
+        let controller = controller_rx.recv().unwrap();
+        controller.sync_shell();
+
+        assert_eq!(controller.cursor(), CursorIcon::Default);
+        ready.shell.send(ShellCmd::SetCursor(CursorIcon::ZoomIn));
+        controller.sync_shell();
+        assert_eq!(controller.cursor(), CursorIcon::ZoomIn);
+        ready.shell.send(ShellCmd::SetCursor(CursorIcon::Hidden));
+        controller.sync_shell();
+        assert_eq!(controller.cursor(), CursorIcon::Hidden);
+
+        while ui_rx.try_recv().is_ok() {}
+        controller.set_modifiers(KeyModifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            logo: false,
+        });
+        controller.inject(HeadlessEvent::Pen {
+            phase: PenPhase::Down,
+            position_logical: [50.0, 50.0],
+            pressure: 0.75,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+            tool: PenTool::Pen,
+        });
+        controller.sync_shell();
+
+        let msg = ui_rx.try_recv().expect("pen down on chrome");
+        assert!(matches!(
+            msg,
+            ShellUiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Pen { tool_id: 2 },
+                position_logical: [50.0, 50.0],
+                modifiers,
+                press_serial: Some(_),
+                ..
+            } if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.logo
+        ));
+
+        ready.shell.stop();
+        thread.join().unwrap();
     }
 }

@@ -43,10 +43,10 @@ pub enum PinchPhase {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyModifiers {
-    pub(crate) ctrl: bool,
-    pub(crate) shift: bool,
-    pub(crate) alt: bool,
-    pub(crate) logo: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub logo: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +128,7 @@ pub enum HeadlessEvent {
     Key {
         key: KeyEvent,
     },
+    Modifiers(KeyModifiers),
     Ime {
         ime: ImeEvent,
     },

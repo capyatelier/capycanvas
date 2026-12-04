@@ -1,30 +1,32 @@
 use ctk::a11y::labeled_button;
-use ctk::{EventResponse, Interaction, PointerPhase, SliderCatalog, SliderGroup};
-use ctk_scene::Rect;
+use ctk::{
+    Interaction, LocalHit, PointerPhase, SegmentedControl, SegmentedItem, SliderCatalog,
+    SliderGroup, Update,
+};
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     Axis, Panel, PanelScrollMeasurement, ToolOption, ToolOptionsStyle, ToolbarControl, UiAction,
     UiSnapshot, tool_options_layout,
 };
 use layer_ui_kit::components::controls::{
-    SegmentChipSpec, ToolbarTileSpec, paint_segment_chip, paint_toolbar_color_tile,
-    paint_toolbar_divider, paint_toolbar_option_slider, paint_toolbar_tile,
+    ToolbarTileSpec, paint_toolbar_color_tile, paint_toolbar_divider, paint_toolbar_option_slider,
+    paint_toolbar_tile,
 };
 use layer_ui_kit::components::surface::grip_dots;
-use layer_ui_kit::{CapySlider, bounds_to_rect};
+use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
+use layer_ui_kit::metrics::toolbar::*;
+use layer_ui_kit::{CapyClass, CapySlider, bounds_to_rect};
 
 use crate::SliderId;
 use crate::a11y::toolbars::toolbar_tile_label;
-use crate::a11y::{panel_slug, toolbar_tile_node_id};
-use crate::hit::HitTarget;
+use crate::a11y::{panel_slug, slider_node_id, toolbar_tile_node_id};
+use crate::hit::ComponentKey;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer, rebuild_if,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer,
 };
-
-use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
-use layer_ui_kit::metrics::toolbar::*;
 
 pub const TOOLBAR_DEPS: PanelDeps = PanelDeps::COMMANDS
     .union(PanelDeps::BRUSH_STATE)
@@ -86,16 +88,27 @@ impl PanelModule for ToolbarPanel {
                 continue;
             }
             let selected = is_toolbar_control_selected(ctx.snapshot, tile.control);
+            let disabled = is_toolbar_control_disabled(ctx.snapshot, tile.control);
+            let part = PanelPart::ToolbarTile { tile_id: tile.id, control: tile.control };
+            let node_id = toolbar_tile_node_id(group.active, tile.id);
+            let state = ctx
+                .interaction_for(&part, Some(node_id))
+                .with(Interaction::SELECTED, selected)
+                .with(Interaction::DISABLED, disabled);
             if tile.control == ToolbarControl::Color {
                 let color = ctx.snapshot.brush.brush.color;
                 let sw_r =
-                    paint_toolbar_color_tile(&mut ctx.paint, ctx.theme, r, radius, selected, color);
+                    paint_toolbar_color_tile(&mut ctx.paint, ctx.theme, r, radius, state, color);
                 ctx.record(ElementKind::Button, r, Some("color"));
                 ctx.record(ElementKind::CustomDrawing, sw_r, None);
             } else {
                 let icon_name = tile.control.icon();
                 let spec = ToolbarTileSpec {
-                    rect: r, radius, icon: icon_name, icon_size: icon_sz, selected,
+                    rect: r,
+                    radius,
+                    icon: icon_name,
+                    icon_size: icon_sz,
+                    state,
                     has_variants: tile.control.has_variants(),
                 };
                 let (icon_r, badge_r) = paint_toolbar_tile(&mut ctx.paint, ctx.theme, spec);
@@ -106,10 +119,8 @@ impl PanelModule for ToolbarPanel {
                 }
             }
             if ctx.interactive() {
-                let target = HitTarget::ToolbarTile {
-                    panel: group.active, tile_id: tile.id, control: tile.control,
-                };
-                ctx.push_hit(r, target);
+                let cursor = if disabled { CursorIcon::Default } else { CursorIcon::Pointer };
+                ctx.push_part_cursor(r, cursor, part);
                 tiles.push((r, tile.id, tile.control));
             }
         }
@@ -126,46 +137,51 @@ impl PanelModule for ToolbarPanel {
             if !gr.is_empty() {
                 grip_dots(&mut ctx.paint, ctx.theme, gr, group.axis == Axis::Vertical);
                 let tx = ctx.paint.transform;
-                let target = HitTarget::GroupGrip {
-                    group: group.id, panel: group.active, transform_id: tx,
-                };
-                ctx.push_hit(gr, target);
+                let part = PanelPart::TileGrip { group: group.id, panel: group.active, tx };
+                ctx.push_part_cursor(gr, CursorIcon::Grab, part);
             }
         }
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
                 if let Some(resp) =
-                    handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx)
+                    handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx)
                 {
                     return resp;
                 }
                 if event.phase == PointerPhase::Down
-                    && let Some(HitTarget::ToolbarTile { panel, tile_id, .. }) = hit
+                    && let Some(PanelPart::ToolbarTile { tile_id, .. }) = part
                 {
-                    return EventResponse::action(AppMsg::Ui(UiAction::ActivateTile {
-                        panel: *panel, tile: *tile_id,
+                    return Update::intent(AppIntent::Ui(UiAction::ActivateTile {
+                        panel: self.panel,
+                        tile: *tile_id,
                     }));
                 }
-                handle_action_button_pointer(event, hit)
+                handle_action_button_pointer(event, part)
             }
             PanelEvent::Cancel => cancel_slider_group(&mut self.sliders),
             PanelEvent::Reconcile { snapshot, .. } => {
-                rebuild_if(self.sliders.reconcile(snapshot.acked_action_seq))
+                let _ = self.sliders.reconcile(snapshot.acked_action_seq);
+                Update::ignored()
             }
             PanelEvent::Scroll { .. }
             | PanelEvent::Key(_)
             | PanelEvent::Ime(_)
-            | PanelEvent::Host(_) => EventResponse::default(),
+            | PanelEvent::FocusLost
+            | PanelEvent::Host(_) => Update::ignored(),
         }
     }
 }
 
 fn paint_toolbar_tool_options(
-    ctx: &mut PanelContentContext<'_>, panel: Panel, tile_id: u32,
-    style: ToolOptionsStyle, axis: Axis, rect: Rect,
+    ctx: &mut PanelContentContext<'_>,
+    panel: Panel,
+    tile_id: u32,
+    style: ToolOptionsStyle,
+    axis: Axis,
+    rect: Rect,
 ) -> Option<Rect> {
     let options = &ctx.snapshot.brush.tool_options;
     let m = ctx.theme.metrics;
@@ -220,8 +236,14 @@ fn paint_toolbar_tool_options(
                 } else {
                     0.0
                 };
+                let probe_key = ctk::hash_key((3u8, &slider_id));
+                let slider_state = ctx.paint.interaction_for_owned(
+                    &ComponentKey::Panel(ctx.panel),
+                    &LocalHit::probe(ctx.panel_mount, probe_key),
+                    Some(slider_node_id(ctx.panel, &slider_id)),
+                );
                 let slider_style =
-                    ctx.theme.slider_style(CapySlider::ToolbarOption, ctx.paint.tone, Interaction::NONE);
+                    ctx.theme.slider_style(CapySlider::ToolbarOption, ctx.paint.tone, slider_state);
                 let track_h = slider_style.track_height;
                 let track_r = Rect::new(
                     r.x + lw + m.spacing.sm,
@@ -232,7 +254,14 @@ fn paint_toolbar_tool_options(
                 let thumb_tx = ctx.slider_thumb(&slider_id, track_r, false, fill);
                 let label_opt = style.text.then_some(setting.label.as_ref());
                 let layout = paint_toolbar_option_slider(
-                    &mut ctx.paint, ctx.theme, r, label_opt, lw, text.as_str(), thumb_tx,
+                    &mut ctx.paint,
+                    ctx.theme,
+                    r,
+                    label_opt,
+                    lw,
+                    text.as_str(),
+                    thumb_tx,
+                    slider_state,
                 );
                 if let Some(lr) = layout.label_rect {
                     ctx.record(ElementKind::TextRun, lr, Some(setting.label.as_ref()));
@@ -241,31 +270,46 @@ fn paint_toolbar_tool_options(
                 ctx.record(ElementKind::TextRun, layout.value_rect, Some(text.as_str()));
                 let hit = Rect::new(layout.track_rect.x, r.y, layout.track_rect.width, r.height);
                 ctx.bind_slider(
-                    slider_id, thumb_tx, layout.track_rect, false, Some(hit), &setting.numeric, value,
+                    slider_id,
+                    thumb_tx,
+                    layout.track_rect,
+                    false,
+                    Some(hit),
+                    &setting.numeric,
+                    value,
                 );
             }
             ToolOption::Choice { segmented, items, .. } => {
                 if *segmented {
-                    let count = items.len().max(1);
-                    let bw = ((r.width - (count - 1) as f32 * m.spacing.xs) / count as f32)
-                        .max(OPTION_SEG_MIN_SIZE);
-                    ctx.record(ElementKind::Segmented, r, None);
-                    for (idx, item) in items.iter().enumerate() {
-                        let br = Rect::new(
-                            r.x + idx as f32 * (bw + m.spacing.xs),
-                            r.y + m.spacing.sm,
-                            bw,
-                            (r.height - m.spacing.lg).max(OPTION_SEG_MIN_SIZE),
-                        );
-                        let spec = SegmentChipSpec {
-                            rect: br, radius: m.radius.control, icon: Some(item.icon),
-                            label: "", selected: item.selected, compact_font: false,
-                        };
-                        let (ir, _) = paint_segment_chip(&mut ctx.paint, ctx.theme, spec);
+                    let seg_h = (r.height - m.spacing.lg).max(OPTION_SEG_MIN_SIZE);
+                    let seg_r = Rect::new(r.x, r.y + m.spacing.sm, r.width, seg_h);
+                    ctx.record(ElementKind::Segmented, seg_r, None);
+                    let seg_items: Vec<SegmentedItem<'_>> = items
+                        .iter()
+                        .map(|item| {
+                            let state = if item.enabled {
+                                ctx.interaction_for_action(&item.action, None)
+                            } else {
+                                Interaction::DISABLED
+                            };
+                            SegmentedItem {
+                                label: None,
+                                icon: Some(item.icon),
+                                selected: item.selected,
+                                state,
+                            }
+                        })
+                        .collect();
+                    let mut item_rects = Vec::with_capacity(items.len());
+                    SegmentedControl { class: CapyClass, rect: seg_r, items: &seg_items }.paint(
+                        &mut ctx.paint,
+                        ctx.theme,
+                        |idx, br, _| item_rects.push((idx, br)),
+                    );
+                    for (idx, br) in item_rects {
+                        let item = &items[idx];
                         ctx.record(ElementKind::Toggle, br, None);
-                        if let Some(ir) = ir {
-                            ctx.record(ElementKind::Icon, ir, Some(item.icon));
-                        }
+                        ctx.record(ElementKind::Icon, br, Some(item.icon));
                         if item.enabled {
                             ctx.push_action_hit(br, item.action.clone());
                         }
@@ -288,9 +332,16 @@ fn paint_toolbar_tool_options(
                     (br.width - m.spacing.md * 2.0).max(OPTION_BTN_TEXT_MIN_WIDTH),
                     lh,
                 );
-                ctx.control_button(br, state.label.as_ref(), tr, true, state.selected);
+                let action = UiAction::Invoke { command: state.id };
+                let live = if state.enabled {
+                    ctx.interaction_for_action(&action, None)
+                } else {
+                    Interaction::DISABLED
+                };
+                let btn_state = live.with(Interaction::SELECTED, state.selected);
+                ctx.control_button(br, state.label.as_ref(), tr, true, btn_state);
                 if state.enabled {
-                    ctx.push_action_hit(br, UiAction::Invoke { command: state.id });
+                    ctx.push_action_hit(br, action);
                 }
             }
             _ => {}
@@ -301,11 +352,19 @@ fn paint_toolbar_tool_options(
     if more_r.is_empty() {
         return None;
     }
+    let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
+    let node_id = toolbar_tile_node_id(panel, tile_id);
+    let more_state = ctx.interaction_for(&part, Some(node_id));
     ctx.icon_button(
-        ElementKind::Button, more_r, m.radius.control, "layer-more-symbolic", m.icon.md, false, false,
+        ElementKind::Button,
+        more_r,
+        m.radius.control,
+        "layer-more-symbolic",
+        m.icon.md,
+        more_state,
+        false,
     );
-    let target = HitTarget::ToolbarTile { panel, tile_id, control: ToolbarControl::ToolOptions { style } };
-    ctx.push_hit(more_r, target)
+    ctx.push_part_cursor(more_r, CursorIcon::Pointer, part)
 }
 
 fn is_toolbar_control_selected(snapshot: &UiSnapshot, control: ToolbarControl) -> bool {
@@ -314,6 +373,15 @@ fn is_toolbar_control_selected(snapshot: &UiSnapshot, control: ToolbarControl) -
             snapshot.commands.iter().find(|c| c.id == command).is_some_and(|c| c.selected)
         }
         ToolbarControl::Brush { id } => snapshot.brush.brush.preset == id,
+        _ => false,
+    }
+}
+
+fn is_toolbar_control_disabled(snapshot: &UiSnapshot, control: ToolbarControl) -> bool {
+    match control {
+        ToolbarControl::Command { command } => {
+            snapshot.commands.iter().find(|c| c.id == command).is_some_and(|c| !c.enabled)
+        }
         _ => false,
     }
 }

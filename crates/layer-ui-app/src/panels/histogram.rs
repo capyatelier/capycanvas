@@ -1,4 +1,4 @@
-use ctk::{Checkbox, EventResponse, Grid, Interaction, Span, place};
+use ctk::{Checkbox, Grid, Interaction, Span, Update, place};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{HistogramAction, MessageId, Panel, PanelScrollMeasurement, UiAction};
 use layer_ui_kit::CapyCheckbox;
@@ -8,7 +8,8 @@ use layer_ui_kit::components::controls::TextRole;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::histogram::*;
@@ -108,12 +109,20 @@ impl PanelModule for HistogramPanel {
         let fallback_log = loc.text(MessageId::NATIVE_COLOR_LOG_COUNTS);
         let log_label = view.labels.first().map_or(&*fallback_log, |s| s.as_ref());
         let log_r = Rect::new(content.x, y, inner_w, m.typography.title.line_height);
+        let log_action = UiAction::Histogram {
+            action: if waveform {
+                HistogramAction::WaveformLogarithmic { enabled: !view.logarithmic }
+            } else {
+                HistogramAction::Logarithmic { enabled: !view.logarithmic }
+            },
+        };
+        let log_state = ctx.interaction_for_action(&log_action, None);
         let box_r = Checkbox {
             class: CapyCheckbox::Compact,
             rect: log_r,
             checked: view.logarithmic,
             label: Some(log_label),
-            state: Interaction::NONE,
+            state: log_state,
         }
         .paint(&mut ctx.paint, ctx.theme);
         let log_tr = Rect::new(
@@ -124,12 +133,7 @@ impl PanelModule for HistogramPanel {
         );
         ctx.record(ElementKind::Toggle, log_r, None);
         ctx.record(ElementKind::TextRun, log_tr, Some(log_label));
-        let log_action = if waveform {
-            HistogramAction::WaveformLogarithmic { enabled: !view.logarithmic }
-        } else {
-            HistogramAction::Logarithmic { enabled: !view.logarithmic }
-        };
-        ctx.push_action_hit(log_r, UiAction::Histogram { action: log_action });
+        ctx.push_action_hit(log_r, log_action);
         y += LOG_ROW_STEP;
 
         let foot_h = m.control_height;
@@ -163,12 +167,16 @@ impl PanelModule for HistogramPanel {
             let gap = if idx == 0 { m.spacing.xs } else { 0.0 };
             let x = body.max_x() - pad - tog_w * (2 - idx) as f32 - gap;
             let br = Rect::new(x, y, tog_w, foot_h);
-            ctx.icon_button(ElementKind::Toggle, br, m.radius.control, icon, m.icon.sm, active, false);
-            ctx.push_action_hit(br, UiAction::Histogram { action });
+            let ui_action = UiAction::Histogram { action };
+            let state = ctx
+                .interaction_for_action(&ui_action, None)
+                .with(Interaction::SELECTED, active);
+            ctx.icon_button(ElementKind::Toggle, br, m.radius.control, icon, m.icon.sm, state, false);
+            ctx.push_action_hit(br, ui_action);
         }
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(None, None, event)
     }
 }

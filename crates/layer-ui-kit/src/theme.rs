@@ -20,12 +20,15 @@ use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     Bounds, PANEL_CONTENT_INSET, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
     SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, Theme, ThemePalette,
+    UI_TEXT_PT,
 };
 
 pub const DRAWER_ANIM_DURATION_NS: u64 = (PANEL_EXPANSION_MS as u64) * 1_000_000;
 pub const BUBBLE_SPRING: Curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
+pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
+const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 const HOVER_TR: Transition =
-    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(120));
+    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
 
 pub const CAPY_ICONS: IconNames = IconNames {
     check: "object-select-symbolic",
@@ -104,12 +107,18 @@ fn alpha_over(dst: Color, src: Color, alpha: f32) -> Color {
         return Color::TRANSPARENT;
     }
     let mix = |s: f32, d: f32| (s * a + d * dst.0[3] * (1.0 - a)) / out_a;
-    Color([mix(src.0[0], dst.0[0]), mix(src.0[1], dst.0[1]), mix(src.0[2], dst.0[2]), out_a])
+    Color::rgba(mix(src.0[0], dst.0[0]), mix(src.0[1], dst.0[1]), mix(src.0[2], dst.0[2]), out_a)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyPalette {
     pub dark: bool,
+    pub surround: Color,
+    pub panel_opaque: Color,
+    pub tabbar_opaque: Color,
+    pub view: Color,
+    pub card: Color,
+    pub thumb: Color,
     pub surface: Color,
     pub surface_strip: Color,
     pub surface_subtle: Color,
@@ -117,24 +126,32 @@ pub struct CapyPalette {
     pub switcher_glass: Color,
     pub document_tab_glass: Color,
     pub selection: Color,
+    pub header_selection: Color,
+    pub header_selection_hover: Color,
     pub text: Color,
     pub secondary_text: Color,
     pub accent: Color,
     pub accent_fg: Color,
+    pub relationship: Color,
     pub scrim: Color,
     pub destructive: Color,
     pub destructive_fill: Color,
     pub error: Color,
     pub control_fill: Color,
     pub control_hover: Color,
+    pub control_active: Color,
+    pub switch_track: Color,
     pub border: Color,
     pub divider: Color,
+    pub popover_border: Color,
     pub shadow: Color,
     pub expanded_shadow: Color,
     pub drop_hint_body: Color,
     pub drop_hint_border: Color,
     pub popup_surface: Color,
     pub text_input_fill: Color,
+    pub checker_light: Color,
+    pub checker_dark: Color,
     pub layer_thumb_backdrop: Color,
     pub layer_mask_backdrop: Color,
     pub paper_tile_fill: Color,
@@ -151,14 +168,23 @@ impl CapyPalette {
         let dlin = oklab::from_lab(palette.dialogs.destructive_oklab);
         let [r, g, b] = [0, 1, 2].map(|i| RgbSpace::Srgb.encode(dlin[i].clamp(0.0, 1.0)) as f32);
         let destructive = Color::rgba(r, g, b, 1.0);
-        let (ink, m) = (if dark { 1.0 } else { 0.0 }, PANEL_CONTROL_METRICS);
-        let (popup_surface, text_input_fill) = if dark {
-            (Color([0.14, 0.15, 0.17, 0.96]), Color([0.09, 0.10, 0.12, 0.96]))
-        } else {
-            (Color([0.97, 0.97, 0.98, 0.97]), Color([1.0, 1.0, 1.0, 0.98]))
-        };
+        let m = PANEL_CONTROL_METRICS;
+        let panel_opaque = color_from_hex(palette.panel, 1.0);
+        let view = color_from_hex(palette.view, 1.0);
+        let card = color_from_hex(palette.card, 1.0);
+        let checker_light = color_from_hex(palette.checker_light, 1.0);
+        let checker_dark = color_from_hex(palette.checker_dark, 1.0);
+        let relationship = color_from_hex(palette.relationship, 1.0);
+        let error = color_from_hex(palette.error, 1.0);
+        let secondary_text = color_from_hex(palette.settings_secondary, 1.0);
         Self {
             dark,
+            surround: color_from_hex(palette.bg, 1.0),
+            panel_opaque,
+            tabbar_opaque: color_from_hex(palette.tabbar, 1.0),
+            view,
+            card,
+            thumb: color_from_hex(palette.thumb, 1.0),
             surface: color_from_glass(palette.glass.panel),
             surface_strip: color_from_glass(palette.glass.strip),
             surface_subtle: color_from_glass(palette.glass.chip),
@@ -166,32 +192,40 @@ impl CapyPalette {
             switcher_glass: color_from_glass(palette.glass.switcher),
             document_tab_glass: color_from_glass(palette.glass.document_tab),
             selection: color_from_glass(palette.glass.selection),
+            header_selection: color_from_glass(palette.glass.header_selection),
+            header_selection_hover: color_from_hex(palette.header_selection_hover, 1.0),
             text: color_from_hex(palette.text, 1.0),
-            secondary_text: color_from_hex(palette.settings_secondary, 1.0),
+            secondary_text,
             accent,
             accent_fg: color_from_hex(palette.accent_foreground, 1.0),
+            relationship,
             scrim: color_from_glass(palette.dialogs.scrim),
             destructive,
             destructive_fill: destructive.with_alpha(0.15),
-            error: color_from_hex(palette.error, 1.0),
+            error,
             control_fill: color_from_glass(palette.control_fill),
             control_hover: color_from_glass(palette.controls.hover),
-            border: Color::rgba(ink, ink, ink, 0.10),
-            divider: Color::rgba(ink, ink, ink, 0.14),
+            control_active: color_from_glass(palette.controls.active),
+            switch_track: color_from_glass(palette.controls.switch_track),
+            border: color_from_glass(palette.lines.panel.border),
+            divider: color_from_glass(palette.lines.panel.card_shade),
+            popover_border: color_from_glass(palette.lines.popover_border),
             shadow: Color::rgba(0.0, 0.0, 0.0, m.panel_shadow_opacity),
             expanded_shadow: Color::rgba(0.0, 0.0, 0.0, m.expanded_shadow_opacity),
             drop_hint_body: accent.with_alpha(m.drop_hint_body_alpha),
             drop_hint_border: accent.with_alpha(m.drop_hint_alpha),
-            popup_surface,
-            text_input_fill,
-            layer_thumb_backdrop: Color([0.82, 0.84, 0.88, 0.22]),
-            layer_mask_backdrop: Color([0.92, 0.92, 0.92, 0.35]),
-            paper_tile_fill: Color([0.88, 0.87, 0.84, 0.42]),
-            proof_secondary_arc: Color([0.92, 0.58, 0.22, 0.95]),
-            swipe_destructive_fill: Color([0.82, 0.22, 0.22, 0.92]),
-            marker_outer_ring: Color([0.0, 0.0, 0.0, 0.5]),
-            marker_inner_ring: Color([1.0, 1.0, 1.0, 1.0]),
-            default_swatch_fallback: Color([0.5, 0.5, 0.5, 1.0]),
+            popup_surface: panel_opaque,
+            text_input_fill: color_from_hex(palette.input, 1.0),
+            checker_light,
+            checker_dark,
+            layer_thumb_backdrop: checker_light,
+            layer_mask_backdrop: view,
+            paper_tile_fill: card,
+            proof_secondary_arc: relationship,
+            swipe_destructive_fill: error,
+            marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
+            marker_inner_ring: Color::WHITE,
+            default_swatch_fallback: secondary_text,
         }
     }
 
@@ -199,6 +233,12 @@ impl CapyPalette {
         let (c, m) = (theme.tokens.color, PANEL_CONTROL_METRICS);
         Self {
             dark: c.dark,
+            surround: c.surface_strip,
+            panel_opaque: c.surface,
+            tabbar_opaque: c.surface_strip,
+            view: c.surface_strip,
+            card: c.surface,
+            thumb: c.text,
             surface: c.surface,
             surface_strip: c.surface_strip,
             surface_subtle: c.surface_subtle,
@@ -206,29 +246,37 @@ impl CapyPalette {
             switcher_glass: c.surface_subtle,
             document_tab_glass: c.surface_strip,
             selection: c.selection,
+            header_selection: c.selection,
+            header_selection_hover: c.selection,
             text: c.text,
             secondary_text: c.secondary_text,
             accent: c.accent,
             accent_fg: c.accent_fg,
+            relationship: c.accent,
             scrim: c.scrim,
             destructive: c.destructive,
             destructive_fill: c.destructive_fill,
             error: c.error,
             control_fill: c.control_fill,
             control_hover: c.control_hover,
+            control_active: c.control_hover,
+            switch_track: c.control_fill,
             border: c.border,
             divider: c.divider,
+            popover_border: c.border,
             shadow: c.shadow,
             expanded_shadow: c.expanded_shadow,
             drop_hint_body: c.accent.with_alpha(m.drop_hint_body_alpha),
             drop_hint_border: c.accent.with_alpha(m.drop_hint_alpha),
             popup_surface: c.surface,
             text_input_fill: c.surface_strip,
-            layer_thumb_backdrop: c.surface_subtle.with_alpha(0.22),
-            layer_mask_backdrop: c.surface_subtle.with_alpha(0.35),
-            paper_tile_fill: c.surface_subtle.with_alpha(0.42),
-            proof_secondary_arc: c.destructive.with_alpha(0.95),
-            swipe_destructive_fill: c.destructive.with_alpha(0.92),
+            checker_light: c.surface_subtle,
+            checker_dark: c.surface_strip,
+            layer_thumb_backdrop: c.surface_subtle,
+            layer_mask_backdrop: c.surface_strip,
+            paper_tile_fill: c.surface,
+            proof_secondary_arc: c.destructive,
+            swipe_destructive_fill: c.error,
             marker_outer_ring: c.shadow.with_alpha(0.5),
             marker_inner_ring: c.accent_fg,
             default_swatch_fallback: c.secondary_text,
@@ -238,26 +286,38 @@ impl CapyPalette {
     const fn to_color_tokens(self) -> ColorTokens {
         ColorTokens {
             dark: self.dark,
-            surface: self.surface, surface_strip: self.surface_strip, surface_subtle: self.surface_subtle,
-            selection: self.selection, text: self.text, secondary_text: self.secondary_text,
-            accent: self.accent, accent_fg: self.accent_fg, scrim: self.scrim,
-            destructive: self.destructive, destructive_fill: self.destructive_fill, error: self.error,
-            control_fill: self.control_fill, control_hover: self.control_hover,
-            border: self.border, divider: self.divider,
-            shadow: self.shadow, expanded_shadow: self.expanded_shadow,
+            surface: self.surface,
+            surface_strip: self.surface_strip,
+            surface_subtle: self.surface_subtle,
+            selection: self.selection,
+            text: self.text,
+            secondary_text: self.secondary_text,
+            accent: self.accent,
+            accent_fg: self.accent_fg,
+            scrim: self.scrim,
+            destructive: self.destructive,
+            destructive_fill: self.destructive_fill,
+            error: self.error,
+            control_fill: self.control_fill,
+            control_hover: self.control_hover,
+            border: self.border,
+            divider: self.divider,
+            shadow: self.shadow,
+            expanded_shadow: self.expanded_shadow,
         }
     }
 
     pub fn fingerprint(&self) -> u64 {
         let colors = [
-            self.surface, self.surface_strip, self.source_glass, self.surface_subtle,
-            self.switcher_glass, self.selection, self.document_tab_glass, self.text,
-            self.secondary_text, self.accent, self.accent_fg, self.scrim, self.destructive,
-            self.destructive_fill, self.error, self.control_fill, self.control_hover,
-            self.border, self.divider, self.shadow, self.expanded_shadow, self.drop_hint_body,
+            self.surround, self.panel_opaque, self.tabbar_opaque, self.view, self.card,
+            self.thumb, self.surface, self.surface_strip, self.source_glass, self.surface_subtle,
+            self.switcher_glass, self.selection, self.header_selection, self.document_tab_glass,
+            self.text, self.secondary_text, self.accent, self.accent_fg, self.relationship,
+            self.scrim, self.destructive, self.destructive_fill, self.error, self.control_fill,
+            self.control_hover, self.control_active, self.switch_track, self.border, self.divider,
+            self.popover_border, self.shadow, self.expanded_shadow, self.drop_hint_body,
             self.drop_hint_border, self.popup_surface, self.text_input_fill,
-            self.layer_thumb_backdrop, self.layer_mask_backdrop, self.paper_tile_fill,
-            self.proof_secondary_arc, self.swipe_destructive_fill,
+            self.checker_light, self.checker_dark, self.swipe_destructive_fill,
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
     }
@@ -338,12 +398,31 @@ impl CapyMetrics {
     pub const DEFAULT: Self = {
         let base = Tokens::dark();
         let m = PANEL_CONTROL_METRICS;
+        let typography = TypographyTokens {
+            xs: TypeStyle { size: 11.0, line_height: 14.0, weight: 400.0 },
+            sm: TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 },
+            caption: TypeStyle { size: 13.2, line_height: 16.0, weight: 400.0 },
+            body: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 400.0 },
+            label: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 500.0 },
+            header: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 700.0 },
+            title: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 700.0 },
+        };
+        let spacing = SpacingTokens {
+            xs: m.compound_spacing,
+            sm: m.control_spacing,
+            md: m.group_spacing,
+            lg: m.inset,
+            xl: 10.0,
+            panel_inset: PANEL_CONTENT_INSET,
+            pad_compact: 5.0,
+            separator: 1.0,
+        };
         Self {
-            typography: base.typography,
-            spacing: SpacingTokens { panel_inset: PANEL_CONTENT_INSET, ..base.spacing },
+            typography,
+            spacing,
             radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, ..base.radius },
             border: base.border,
-            icon: base.icon,
+            icon: IconTokens { md: m.icon_size, ..base.icon },
             icons: CAPY_ICONS,
             elevation: ElevationTokens {
                 panel_offset: m.panel_shadow_offset,
@@ -354,39 +433,74 @@ impl CapyMetrics {
                 expanded_opacity: m.expanded_shadow_opacity,
             },
             motion: MotionTokens {
-                transition: Duration::from_millis(200),
+                transition: Duration::from_millis(PANEL_EXPANSION_MS as u64),
                 ease_out: Curve::EASE_OUT_CUBIC,
             },
-            tab_bar_height: TAB_BAR_HEIGHT, tile_size: TILE_SIZE, tile_gap: TILE_GAP,
-            control_height: m.control_height, tab_grip_width: m.tab_grip_width,
-            drop_hint_radius: m.drop_hint_radius, drop_hint_border: m.drop_hint_border,
-            drop_hint_body_alpha: m.drop_hint_body_alpha, drop_hint_alpha: m.drop_hint_alpha,
-            tab_min_width: 28.0, tab_icon_only_width: 36.0, tab_min_text_width: 56.0,
-            tab_natural_min_width: 64.0, tab_natural_max_width: 148.0, tab_char_width: 7.2,
-            tab_padding_x: 8.0, tab_icon_gap: 6.0,
-            grip_dot_radius: 1.5, grip_dot_spacing: 5.0, grip_dot_alpha: 0.45,
-            divider_hit_thickness: 10.0, divider_hit_min_length: 12.0, dirty_expand_pad: 4.0,
-            pad_drawer: 8.0, icon_bubble: 22.0, icon_variant_badge: 8.0,
-            header_workspaces_width: 144.0, header_clock_width: 56.0, header_battery_width: 44.0,
-            header_title_min_width: 140.0, header_title_max_width: 280.0,
-            header_title_char_width: 8.4, header_title_pad: 36.0,
-            header_menu_char_width: 7.4, header_menu_item_pad: 16.0,
-            header_menu_item_min_width: 32.0, header_menu_bar_min_width: 168.0,
-            header_menu_bar_pad: 5.0, header_menu_bar_gap: 2.0,
+            tab_bar_height: TAB_BAR_HEIGHT,
+            tile_size: TILE_SIZE,
+            tile_gap: TILE_GAP,
+            control_height: m.control_height,
+            tab_grip_width: m.tab_grip_width,
+            drop_hint_radius: m.drop_hint_radius,
+            drop_hint_border: m.drop_hint_border,
+            drop_hint_body_alpha: m.drop_hint_body_alpha,
+            drop_hint_alpha: m.drop_hint_alpha,
+            tab_min_width: 28.0,
+            tab_icon_only_width: 36.0,
+            tab_min_text_width: 56.0,
+            tab_natural_min_width: 64.0,
+            tab_natural_max_width: 148.0,
+            tab_char_width: 8.2,
+            tab_padding_x: m.inset,
+            tab_icon_gap: m.group_spacing,
+            grip_dot_radius: 1.5,
+            grip_dot_spacing: 5.0,
+            grip_dot_alpha: 0.45,
+            divider_hit_thickness: 10.0,
+            divider_hit_min_length: 12.0,
+            dirty_expand_pad: 4.0,
+            pad_drawer: m.inset,
+            icon_bubble: 22.0,
+            icon_variant_badge: 8.0,
+            header_workspaces_width: 144.0,
+            header_clock_width: 56.0,
+            header_battery_width: 44.0,
+            header_title_min_width: 140.0,
+            header_title_max_width: 280.0,
+            header_title_char_width: 8.4,
+            header_title_pad: 36.0,
+            header_menu_char_width: 8.2,
+            header_menu_item_pad: 16.0,
+            header_menu_item_min_width: 32.0,
+            header_menu_bar_min_width: 168.0,
+            header_menu_bar_pad: 5.0,
+            header_menu_bar_gap: 2.0,
             header_compact_menu_threshold: 120.0,
-            header_fallback_inset: 8.0, header_fallback_height: 36.0,
-            drawer_title_gap: 22.0, drawer_min_body_height: 260.0,
-            layer_row_height: 44.0, layer_row_gap: 4.0,
-            brush_row_height: 68.0, brush_stroke_bar_height: 6.0,
-            prop_toggle_width: 40.0, prop_toggle_height: 20.0, prop_toggle_knob_diameter: 16.0,
+            header_fallback_inset: m.inset,
+            header_fallback_height: TILE_SIZE,
+            drawer_title_gap: 22.0,
+            drawer_min_body_height: 260.0,
+            layer_row_height: m.layer_unit_height,
+            layer_row_gap: m.control_spacing,
+            brush_row_height: 54.0,
+            brush_stroke_bar_height: 6.0,
+            prop_toggle_width: 40.0,
+            prop_toggle_height: 20.0,
+            prop_toggle_knob_diameter: 16.0,
             adjustment_preview_height: 30.0,
-            histogram_bars: 32, histogram_checkbox_size: 14.0,
-            bubble_history_btn_size: 48.0, bubble_ring_thumb_radius: 9.0,
-            bubble_ring_hit_expand: 8.0, bubble_readout_width: 84.0, bubble_readout_height: 24.0,
+            histogram_bars: 32,
+            histogram_checkbox_size: 16.0,
+            bubble_history_btn_size: 48.0,
+            bubble_ring_thumb_radius: 9.0,
+            bubble_ring_hit_expand: 8.0,
+            bubble_readout_width: 84.0,
+            bubble_readout_height: 24.0,
         }
     };
 
-    pub const fn layer_row_stride(&self) -> f32 { self.layer_row_height + self.layer_row_gap }
+    pub const fn layer_row_stride(&self) -> f32 {
+        self.layer_row_height + self.layer_row_gap
+    }
 }
 
 pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
@@ -397,42 +511,106 @@ pub struct CapyClass;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyButton {
     #[default]
-    Standard, Accent, Destructive, Pill, Ghost, Tile, CircleIcon,
-    ToggleChip, AccentToggle, ListRow, SwipeAction, SwipeDestructive, CompactAction,
+    Standard,
+    Header,
+    Accent,
+    Destructive,
+    Pill,
+    Ghost,
+    Tile,
+    CircleIcon,
+    ToggleChip,
+    AccentToggle,
+    ListRow,
+    SwipeAction,
+    SwipeDestructive,
+    CompactAction,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapySlider { #[default] Labeled, Compact, AxisVertical, AxisHorizontal, ToolbarOption }
+pub enum CapySlider {
+    #[default]
+    Labeled,
+    Compact,
+    AxisVertical,
+    AxisHorizontal,
+    ToolbarOption,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyCheckbox { #[default] Standard, Compact }
+pub enum CapyCheckbox {
+    #[default]
+    Standard,
+    Compact,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyMenuButton { #[default] Standard, LayerBlend, PaletteSelector }
+pub enum CapyMenuButton {
+    #[default]
+    Standard,
+    LayerBlend,
+    PaletteSelector,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyTabBar { #[default] Dock, Equal, Document }
+pub enum CapyTabBar {
+    #[default]
+    Dock,
+    Equal,
+    Document,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapySeparator { #[default] Border, Divider }
+pub enum CapySeparator {
+    #[default]
+    Border,
+    Divider,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyDialog { #[default] Modal, Search }
+pub enum CapyDialog {
+    #[default]
+    Modal,
+    Search,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyToast { #[default] Info, Error }
+pub enum CapyToast {
+    #[default]
+    Info,
+    Error,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyActionBar { #[default] Standard, Accent }
+pub enum CapyActionBar {
+    #[default]
+    Standard,
+    Accent,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyWindowControl { #[default] Standard, Close }
+pub enum CapyWindowControl {
+    #[default]
+    Standard,
+    Close,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapySurface {
     #[default]
-    Panel, PanelElevated, HeaderBar, HeaderDocumentTab, HeaderWorkspaces, CollapsedColumn,
-    ZenButton, ZenButtonActive, Sheet, Bridge, BubbleFace, BubbleFaceSelected, BubbleHalo,
+    Panel,
+    PanelElevated,
+    HeaderBar,
+    HeaderDocumentTab,
+    HeaderWorkspaces,
+    CollapsedColumn,
+    ZenButton,
+    ZenButtonActive,
+    Sheet,
+    Bridge,
+    BubbleFace,
+    BubbleFaceSelected,
+    BubbleHalo,
     BubbleReadout,
 }
 
@@ -440,13 +618,31 @@ pub enum CapySurface {
 pub struct CapyTheme {
     pub palette: CapyPalette,
     pub metrics: CapyMetrics,
+    pub high_contrast: bool,
+    tokens: Tokens,
 }
 
 impl Default for CapyTheme {
-    fn default() -> Self { Self::dark_default() }
+    fn default() -> Self {
+        Self::dark_default()
+    }
 }
 
 impl CapyTheme {
+    const fn build_tokens(palette: CapyPalette, m: CapyMetrics) -> Tokens {
+        Tokens {
+            color: palette.to_color_tokens(),
+            typography: m.typography,
+            spacing: m.spacing,
+            radius: m.radius,
+            border: m.border,
+            icon: m.icon,
+            icons: m.icons,
+            elevation: m.elevation,
+            motion: m.motion,
+        }
+    }
+
     pub fn dark_default() -> Self {
         Self::for_theme(&Settings::default(), Theme::Dark, default_platform())
     }
@@ -456,7 +652,14 @@ impl CapyTheme {
     }
 
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {
-        Self { palette: CapyPalette::from_palette(palette, dark), metrics: CAPY_METRICS }
+        let capy = CapyPalette::from_palette(palette, dark);
+        let metrics = CAPY_METRICS;
+        Self {
+            tokens: Self::build_tokens(capy, metrics),
+            palette: capy,
+            metrics,
+            high_contrast: false,
+        }
     }
 
     pub fn for_theme(settings: &Settings, theme: Theme, platform: Platform) -> Self {
@@ -464,10 +667,24 @@ impl CapyTheme {
     }
 
     pub const fn from_ctk_default(theme: &DefaultTheme) -> Self {
-        Self { palette: CapyPalette::from_ctk_default(theme), metrics: CAPY_METRICS }
+        let capy = CapyPalette::from_ctk_default(theme);
+        let metrics = CAPY_METRICS;
+        Self {
+            tokens: Self::build_tokens(capy, metrics),
+            palette: capy,
+            metrics,
+            high_contrast: false,
+        }
     }
 
-    pub fn colors_fingerprint(&self) -> u64 { self.palette.fingerprint() }
+    pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
+        self.high_contrast = high_contrast;
+        self
+    }
+
+    pub fn colors_fingerprint(&self) -> u64 {
+        hash_key((self.palette.fingerprint(), self.high_contrast))
+    }
 
     pub fn shadow_bounds(&self, rect: Rect, elevated: bool) -> Rect {
         self.metrics.elevation.shadow_bounds(rect, elevated)
@@ -487,86 +704,120 @@ impl CapyTheme {
         Border::new(color, self.metrics.border.standard)
     }
 
+    pub(crate) const fn high_contrast_border(&self) -> Border {
+        if self.high_contrast {
+            self.std_border(self.palette.border)
+        } else {
+            Border::NONE
+        }
+    }
+
     pub(crate) const fn body_type(&self, size: f32, line_height: f32) -> TypeStyle {
         TypeStyle { size, line_height, weight: self.metrics.typography.body.weight }
     }
 
     const fn ctk_base(&self) -> DefaultTheme {
-        let m = &self.metrics;
-        DefaultTheme::from_tokens(Tokens {
-            color: self.palette.to_color_tokens(),
-            typography: m.typography, spacing: m.spacing, radius: m.radius, border: m.border,
-            icon: m.icon, icons: m.icons, elevation: m.elevation, motion: m.motion,
-        })
+        DefaultTheme::from_tokens(self.tokens)
     }
 
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
-            color: self.palette.accent, width: self.metrics.border.thumb, offset: 2.0,
+            color: self.palette.accent,
+            width: self.metrics.border.thumb,
+            offset: 2.0,
         })
+    }
+
+    pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
+        if state.contains(Interaction::DISABLED) {
+            return base;
+        }
+        if state.contains(Interaction::PRESSED) {
+            alpha_over(base, self.palette.text, press_alpha)
+        } else if state.contains(Interaction::HOVER) {
+            alpha_over(base, self.palette.text, hover_alpha)
+        } else {
+            base
+        }
     }
 }
 
 impl ButtonCatalog for CapyTheme {
     type Class = CapyButton;
 
-    fn button_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ButtonStyle {
+    fn button_style(&self, class: Self::Class, _tone: SurfaceTone, state: Interaction) -> ButtonStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
         let dis = state.contains(Interaction::DISABLED);
         let sel = state.contains(Interaction::SELECTED);
         let pre = state.contains(Interaction::PRESSED);
         let hov = state.contains(Interaction::HOVER);
-        let boost = if tone == SurfaceTone::Glass { 0.04 } else { 0.0 };
-        let boosted = |col: Color| col.with_alpha((col.0[3] + boost).min(1.0));
-        let set_fg = |s: &mut ButtonStyle, fg: Color| { s.text_color = fg; s.icon_color = fg; };
+        let set_fg = |s: &mut ButtonStyle, fg: Color| {
+            s.text_color = fg;
+            s.icon_color = fg;
+        };
         let mut s = ButtonStyle {
-            fill: c.control_fill,
-            border: Border::NONE,
+            fill: Color::TRANSPARENT,
+            border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
             radius: m.radius.control,
             shape: ShapeKind::Squircle,
             text_color: c.text,
             icon_color: c.text,
-            text: self.body_type(t.body.size, t.label.line_height),
+            text: t.body,
             icon_size: m.icon.md,
-            pad_x: m.spacing.lg,
+            pad_x: m.spacing.md,
             gap: m.spacing.md,
-            hover_overlay: if hov && !dis { c.control_hover } else { Color::TRANSPARENT },
+            hover_overlay: Color::TRANSPARENT,
             transition: Some(HOVER_TR),
+        };
+        let (hover_a, press_a) = match class {
+            CapyButton::Header | CapyButton::Pill => (0.10, 0.16),
+            _ => (0.08, 0.16),
         };
         match class {
             CapyButton::Accent => {
                 s.fill = c.accent;
-                s.border = self.std_border(c.accent);
+                s.border = if self.high_contrast { self.std_border(c.accent_fg) } else { Border::NONE };
                 set_fg(&mut s, c.accent_fg);
-                s.text = t.label;
+                s.text = t.header;
             }
             CapyButton::Destructive => {
                 s.fill = c.destructive_fill;
                 s.border = self.std_border(c.destructive);
                 set_fg(&mut s, c.destructive);
+                s.text = t.header;
+            }
+            CapyButton::Header => {
+                s.fill = if sel { c.header_selection } else { Color::TRANSPARENT };
                 s.text = t.label;
+                s.pad_x = m.spacing.lg;
             }
             CapyButton::Pill => {
-                s.fill = if sel { c.accent.with_alpha(0.22) } else { Color::TRANSPARENT };
-                s.text = self.body_type(t.caption.size, t.label.line_height);
-                s.pad_x = m.spacing.sm;
+                s.fill = if sel { c.header_selection } else { Color::TRANSPARENT };
+                s.text = t.label;
+                s.pad_x = m.spacing.md;
             }
             CapyButton::Ghost => {
                 s.fill = Color::TRANSPARENT;
                 if sel {
                     set_fg(&mut s, c.accent);
                 }
-                s.text = self.body_type(t.label.size, t.label.line_height);
+                s.text = t.label;
             }
-            CapyButton::Tile | CapyButton::AccentToggle => {
+            CapyButton::Tile => {
+                if sel {
+                    s.fill = c.selection;
+                }
+                s.text = t.caption;
+                s.pad_x = m.spacing.md;
+            }
+            CapyButton::AccentToggle => {
                 if sel {
                     s.fill = c.accent;
                     set_fg(&mut s, c.accent_fg);
                 }
-                let sz = if class == CapyButton::Tile { t.caption.size } else { t.body.size };
-                s.text = self.body_type(sz, t.label.line_height);
+                s.text = t.body;
                 s.pad_x = m.spacing.md;
             }
             CapyButton::CircleIcon => {
@@ -576,53 +827,53 @@ impl ButtonCatalog for CapyTheme {
                 s.pad_x = m.spacing.sm;
             }
             CapyButton::ToggleChip => {
-                s.radius = m.radius.md;
+                s.radius = m.radius.control;
                 if sel {
                     s.fill = c.selection;
-                    s.border = self.std_border(c.accent);
                     set_fg(&mut s, c.accent);
                 }
             }
             CapyButton::ListRow => {
                 if sel {
                     s.fill = c.selection;
-                    s.border = Border::new(c.accent, m.border.emphasis);
-                    s.icon_color = c.accent;
                 }
-                let weight = if sel { t.title.weight } else { t.body.weight };
-                s.text = TypeStyle { weight, ..t.label };
+                s.text = t.header;
                 s.icon_size = m.icon.lg;
             }
             CapyButton::SwipeAction | CapyButton::SwipeDestructive => {
                 if class == CapyButton::SwipeDestructive {
                     s.fill = c.swipe_destructive_fill;
                     set_fg(&mut s, c.accent_fg);
+                } else {
+                    s.fill = c.control_fill;
                 }
-                s.text = self.body_type(t.xs.size, t.sm.line_height);
+                s.text = t.caption;
                 s.icon_size = m.icon.sm;
                 s.pad_x = m.spacing.xs;
             }
             CapyButton::CompactAction => {
-                s.pad_x = m.spacing.md;
+                s.pad_x = m.spacing.sm;
             }
             CapyButton::Standard => {
                 if sel {
                     s.fill = c.selection;
-                    s.border = self.std_border(c.accent);
-                    s.icon_color = c.accent;
-                } else {
-                    s.fill = boosted(c.control_fill);
                 }
             }
         }
         if dis {
-            s.text_color = c.secondary_text;
+            s.text_color = c.secondary_text.with_alpha(0.4);
             s.icon_color = c.secondary_text.with_alpha(0.4);
+            s.fill = s.fill.with_alpha(s.fill.0[3] * 0.5);
+        } else if matches!(class, CapyButton::Accent | CapyButton::SwipeDestructive) {
+            if pre {
+                s.fill = alpha_over(s.fill, c.accent_fg, 0.16);
+            } else if hov {
+                s.fill = alpha_over(s.fill, c.accent_fg, 0.08);
+            }
         } else if pre {
-            s.fill = c.accent.with_alpha(0.32);
-            s.border = self.std_border(c.accent);
-        } else if hov && !matches!(class, CapyButton::Accent | CapyButton::SwipeDestructive) {
-            s.fill = boosted(c.control_hover);
+            s.fill = alpha_over(s.fill, c.text, press_a);
+        } else if hov {
+            s.fill = alpha_over(s.fill, c.text, hover_a);
         }
         s
     }
@@ -632,6 +883,8 @@ impl SliderCatalog for CapyTheme {
     type Class = CapySlider;
 
     fn slider_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> SliderStyle {
+        let (m, c) = (&self.metrics, &self.palette);
+        let t = &m.typography;
         let base_class = match class {
             CapySlider::Labeled | CapySlider::ToolbarOption => DefaultSliderClass::Labeled,
             CapySlider::Compact => DefaultSliderClass::Compact,
@@ -639,16 +892,49 @@ impl SliderCatalog for CapyTheme {
             CapySlider::AxisHorizontal => DefaultSliderClass::AxisHorizontal,
         };
         let mut s = self.ctk_base().slider_style(base_class, tone, state);
-        if state.contains(Interaction::PRESSED)
-            && !state.intersects(Interaction::DISABLED | Interaction::HOVER)
-        {
-            s.bg_fill = self.palette.control_fill;
-        }
-        if class == CapySlider::ToolbarOption {
-            let t = &self.metrics.typography;
-            s.track_border = Border::new(self.palette.border, 0.0);
-            s.label_text = self.body_type(t.caption.size, t.body.line_height);
-            s.readout_text = self.body_type(t.sm.size, t.body.line_height);
+        let neutral_fill = alpha_over(c.panel_opaque, c.text, 0.5);
+        s.focus_ring = self.focus_ring(state);
+        s.bg_fill = Color::TRANSPARENT;
+        s.bg_border = Border::NONE;
+        match class {
+            CapySlider::Labeled | CapySlider::Compact => {
+                if matches!(class, CapySlider::Compact) {
+                    s.bg_fill = self.state_tint(c.control_fill, state, 0.08, 0.16);
+                }
+                s.track_height = 4.0;
+                s.track_fill = self.state_tint(c.text_input_fill, state, 0.08, 0.16);
+                s.track_filled = if state.contains(Interaction::DISABLED) {
+                    neutral_fill.with_alpha(0.35)
+                } else {
+                    neutral_fill
+                };
+                s.track_border = self.high_contrast_border();
+                s.thumb_diameter = 0.0;
+                s.thumb_border = Border::NONE;
+                s.label_text = t.body;
+                s.readout_text = t.body;
+            }
+            CapySlider::AxisVertical | CapySlider::AxisHorizontal => {
+                s.track_height = 4.0;
+                s.track_fill = self.state_tint(c.text_input_fill, state, 0.08, 0.16);
+                s.track_filled = if state.contains(Interaction::DISABLED) {
+                    neutral_fill.with_alpha(0.35)
+                } else {
+                    neutral_fill
+                };
+                s.track_border = self.high_contrast_border();
+                s.thumb_fill = c.thumb;
+                s.thumb_border = self.std_border(c.border);
+            }
+            CapySlider::ToolbarOption => {
+                s.track_height = 4.0;
+                s.track_fill = self.state_tint(c.text_input_fill, state, 0.08, 0.16);
+                s.track_filled = neutral_fill;
+                s.track_border = Border::NONE;
+                s.thumb_diameter = 0.0;
+                s.label_text = t.caption;
+                s.readout_text = t.sm;
+            }
         }
         s
     }
@@ -659,6 +945,11 @@ impl ToggleCatalog for CapyTheme {
 
     fn toggle_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle {
         let mut s = self.ctk_base().toggle_style(DefaultClass, tone, state);
+        let c = &self.palette;
+        if !state.contains(Interaction::SELECTED) {
+            s.track_fill = self.state_tint(c.switch_track, state, 0.08, 0.16);
+        }
+        s.focus_ring = self.focus_ring(state);
         s.knob_diameter = self.metrics.prop_toggle_knob_diameter;
         s.width = self.metrics.prop_toggle_width;
         s.height = self.metrics.prop_toggle_height;
@@ -671,11 +962,15 @@ impl CheckboxCatalog for CapyTheme {
 
     fn checkbox_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> CheckboxStyle {
         let mut s = self.ctk_base().checkbox_style(DefaultClass, tone, state);
+        let m = &self.metrics;
+        s.box_size = 16.0;
+        s.box_radius = 4.0;
+        s.check_size = m.icon.sm;
+        s.focus_ring = self.focus_ring(state);
         if class == CapyCheckbox::Compact {
-            let m = &self.metrics;
             s.box_size = m.histogram_checkbox_size;
-            s.check_size = m.icon.xs;
-            s.label_text = self.body_type(m.typography.caption.size, m.typography.label.line_height);
+            s.check_size = m.icon.sm;
+            s.label_text = m.typography.caption;
         }
         s
     }
@@ -690,13 +985,19 @@ impl SegmentedCatalog for CapyTheme {
         s.container_fill = Color::TRANSPARENT;
         s.container_border = Border::NONE;
         s.pad = 0.0;
-        s.gap = m.spacing.sm;
+        s.gap = m.spacing.xs;
+        s.item_radius = m.radius.control;
+        s.focus_ring = self.focus_ring(state);
         if state.contains(Interaction::DISABLED) {
             s.item_fill = c.control_fill.with_alpha(0.25);
-        } else if !state.intersects(Interaction::SELECTED | Interaction::PRESSED | Interaction::HOVER) {
-            s.item_fill = c.control_fill;
+        } else if state.contains(Interaction::SELECTED) {
+            s.item_fill = self.state_tint(c.selection, state, 0.08, 0.16);
+            s.text_color = c.text;
+        } else {
+            s.item_fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
+            s.text_color = c.text;
         }
-        s.text = TypeStyle { weight: m.typography.body.weight, ..m.typography.sm };
+        s.text = m.typography.body;
         s
     }
 }
@@ -705,30 +1006,46 @@ impl MenuButtonCatalog for CapyTheme {
     type Class = CapyMenuButton;
 
     fn menu_button_style(
-        &self, class: Self::Class, tone: SurfaceTone, state: Interaction,
+        &self,
+        class: Self::Class,
+        tone: SurfaceTone,
+        state: Interaction,
     ) -> MenuButtonStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().menu_button_style(DefaultClass, tone, state);
-        s.pad_x = m.spacing.lg;
+        let dis = state.contains(Interaction::DISABLED);
+        let sel = state.contains(Interaction::SELECTED);
+        let base_fill = if sel { c.selection } else { c.text_input_fill };
+        s.fill = if dis {
+            base_fill.with_alpha(0.45)
+        } else {
+            self.state_tint(base_fill, state, 0.08, 0.16)
+        };
+        s.border = self.high_contrast_border();
+        s.focus_ring = self.focus_ring(state);
+        s.radius = m.radius.control;
+        s.pad_x = m.spacing.md;
         s.icon_pad_x = m.spacing.md;
+        if dis {
+            s.text_color = c.secondary_text.with_alpha(0.4);
+            s.chevron_color = c.secondary_text.with_alpha(0.4);
+        }
         match class {
-            CapyMenuButton::Standard => {}
+            CapyMenuButton::Standard => {
+                s.text = m.typography.header;
+            }
             CapyMenuButton::LayerBlend => {
-                let active = state.intersects(Interaction::PRESSED | Interaction::SELECTED);
-                s.border = self.std_border(if active { c.accent } else { c.border });
-                if state.contains(Interaction::DISABLED) {
-                    s.chevron_color = c.secondary_text.with_alpha(0.4);
-                }
-                s.text = m.typography.body;
+                s.text = m.typography.header;
                 s.dropdown_icon = "layer-chevron-down-symbolic";
-                s.text_gap = 8.0;
+                s.text_gap = m.spacing.md;
             }
             CapyMenuButton::PaletteSelector => {
+                s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
                 s.border = Border::NONE;
-                s.text = self.body_type(m.typography.caption.size, m.typography.label.line_height);
+                s.text = m.typography.caption;
                 s.chevron_size = m.icon.sm;
                 s.dropdown_icon = "pan-up-symbolic";
-                s.text_gap = 8.0;
+                s.text_gap = m.spacing.md;
             }
         }
         s
@@ -745,10 +1062,12 @@ impl TextInputCatalog for CapyTheme {
         s.fill = if state.contains(Interaction::DISABLED) {
             bg.with_alpha(0.35)
         } else if state.contains(Interaction::HOVER) && !focused {
-            self.palette.control_hover
+            alpha_over(bg, self.palette.text, 0.08)
         } else {
             bg
         };
+        s.focus_ring = self.focus_ring(state);
+        s.text = self.metrics.typography.body;
         s
     }
 }
@@ -763,15 +1082,41 @@ impl TabBarCatalog for CapyTheme {
             CapyTabBar::Document => DefaultTabBarClass::Document,
         };
         let mut s = self.ctk_base().tab_bar_style(base_class, tone, state);
-        let m = &self.metrics;
+        let (m, c) = (&self.metrics, &self.palette);
+        let sel = state.contains(Interaction::SELECTED);
         s.pad_x = m.tab_padding_x;
         s.icon_gap = m.tab_icon_gap;
-        s.grip_dot_color = self.palette.secondary_text.with_alpha(m.grip_dot_alpha);
+        s.grip_dot_color = c.secondary_text.with_alpha(m.grip_dot_alpha);
         s.grip_dot_radius = m.grip_dot_radius;
         s.grip_dot_spacing = m.grip_dot_spacing;
         s.grip_min_width = m.tab_grip_width.max(24.0);
         s.min_tab_width = m.tab_min_width;
         s.min_text_width = m.tab_min_text_width;
+        s.focus_ring = self.focus_ring(state);
+        match class {
+            CapyTabBar::Dock => {
+                s.tab_fill = if sel {
+                    c.surface
+                } else {
+                    self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)
+                };
+                s.text = if sel { m.typography.header } else { m.typography.body };
+            }
+            CapyTabBar::Document => {
+                let (hov_a, pre_a) = if sel { (0.07, 0.16) } else { (0.03, 0.09) };
+                let base = if sel { c.document_tab_glass } else { Color::TRANSPARENT };
+                s.tab_fill = self.state_tint(base, state, hov_a, pre_a);
+                s.text = if sel { m.typography.header } else { m.typography.body };
+            }
+            CapyTabBar::Equal => {
+                s.tab_fill = if sel {
+                    c.selection
+                } else {
+                    self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)
+                };
+                s.text = if sel { m.typography.header } else { m.typography.body };
+            }
+        }
         s
     }
 }
@@ -788,7 +1133,11 @@ impl SeparatorCatalog for CapyTheme {
     type Class = CapySeparator;
 
     fn separator_style(&self, class: Self::Class, _: SurfaceTone) -> SeparatorStyle {
-        let color = if class == CapySeparator::Border { self.palette.border } else { self.palette.divider };
+        let color = if class == CapySeparator::Border {
+            self.palette.border
+        } else {
+            self.palette.divider
+        };
         SeparatorStyle { color, thickness: self.metrics.spacing.separator, radius: 0.0 }
     }
 }
@@ -797,8 +1146,20 @@ impl MenuCatalog for CapyTheme {
     type Class = CapyClass;
 
     fn menu_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuStyle {
+        let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().menu_style(DefaultClass, tone, state);
-        s.surface_fill = self.palette.popup_surface;
+        s.surface_fill = c.popup_surface;
+        s.surface_border = self.std_border(c.popover_border);
+        s.row_height = 32.0;
+        s.text = m.typography.body;
+        s.shortcut_text = m.typography.caption;
+        if state.contains(Interaction::PRESSED) {
+            s.item_fill = c.text.with_alpha(0.16);
+        } else if state.contains(Interaction::HOVER) {
+            s.item_fill = c.text.with_alpha(0.08);
+        } else if state.contains(Interaction::SELECTED) {
+            s.item_fill = c.selection;
+        }
         s
     }
 }
@@ -807,8 +1168,18 @@ impl TooltipCatalog for CapyTheme {
     type Class = CapyClass;
 
     fn tooltip_style(&self, _: Self::Class, tone: SurfaceTone) -> TooltipStyle {
+        let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().tooltip_style(DefaultClass, tone);
-        s.surface_fill = self.palette.popup_surface;
+        let pill_bg = if c.dark { c.view } else { c.text };
+        let pill_fg = if c.dark { c.text } else { c.panel_opaque };
+        s.surface_fill = pill_bg.with_alpha(0.94);
+        s.surface_border = self.high_contrast_border();
+        s.text_color = pill_fg;
+        s.text = m.typography.caption;
+        s.radius = m.radius.tab;
+        s.pad_x = 11.0;
+        s.pad_y = 7.0;
+        s.max_width = 280.0;
         s
     }
 }
@@ -819,7 +1190,11 @@ impl DialogCatalog for CapyTheme {
     fn dialog_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> DialogStyle {
         use DefaultDialogClass::{Modal, Search};
         let dc = if class == CapyDialog::Search { Search } else { Modal };
-        self.ctk_base().dialog_style(dc, tone, state)
+        let mut s = self.ctk_base().dialog_style(dc, tone, state);
+        s.surface_fill = self.palette.popup_surface;
+        s.surface_border = self.std_border(self.palette.popover_border);
+        s.input_fill = self.palette.text_input_fill;
+        s
     }
 }
 
@@ -829,7 +1204,12 @@ impl ToastCatalog for CapyTheme {
     fn toast_style(&self, class: Self::Class, tone: SurfaceTone) -> ToastStyle {
         use DefaultToastClass::{Error, Info};
         let tc = if class == CapyToast::Error { Error } else { Info };
-        self.ctk_base().toast_style(tc, tone)
+        let mut s = self.ctk_base().toast_style(tc, tone);
+        if class == CapyToast::Info {
+            s.fill = self.palette.popup_surface;
+            s.border = self.std_border(self.palette.popover_border);
+        }
+        s
     }
 }
 
@@ -837,11 +1217,16 @@ impl ActionBarCatalog for CapyTheme {
     type Class = CapyActionBar;
 
     fn action_bar_style(
-        &self, class: Self::Class, tone: SurfaceTone, state: Interaction,
+        &self,
+        class: Self::Class,
+        tone: SurfaceTone,
+        state: Interaction,
     ) -> ActionBarStyle {
         use DefaultActionBarClass::{Accent, Standard};
         let ac = if class == CapyActionBar::Accent { Accent } else { Standard };
-        self.ctk_base().action_bar_style(ac, tone, state)
+        let mut s = self.ctk_base().action_bar_style(ac, tone, state);
+        s.border = self.high_contrast_border();
+        s
     }
 }
 
@@ -849,23 +1234,27 @@ impl WindowControlsCatalog for CapyTheme {
     type Class = CapyWindowControl;
 
     fn window_controls_style(
-        &self, _: Self::Class, _: SurfaceTone, state: Interaction,
+        &self,
+        _: Self::Class,
+        _: SurfaceTone,
+        state: Interaction,
     ) -> WindowControlsStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
         let alpha = if dis {
             0.0
         } else if state.contains(Interaction::PRESSED) {
-            0.16
+            0.22
         } else if state.contains(Interaction::HOVER) {
-            0.10
+            0.14
         } else {
-            0.0
+            0.08
         };
         WindowControlsStyle {
-            disc_fill: alpha_over(c.surface_subtle, c.text, alpha),
-            disc_border: self.std_border(c.border),
-            icon_color: if dis { c.secondary_text } else { c.text },
+            disc_fill: if alpha > 0.0 { c.text.with_alpha(alpha) } else { Color::TRANSPARENT },
+            disc_border: self.high_contrast_border(),
+            focus_ring: self.focus_ring(state),
+            icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
             icon_size: m.icon.md,
             minimize_icon: m.icons.name(IconRole::WindowMinimize),
             maximize_icon: m.icons.name(IconRole::WindowMaximize),
@@ -881,38 +1270,53 @@ impl SurfaceCatalog for CapyTheme {
 
     fn surface_style(&self, class: Self::Class, _: SurfaceTone) -> GlassSurfaceStyle {
         let (m, c) = (&self.metrics, &self.palette);
+        let hc_border = self.high_contrast_border();
         let mut s = GlassSurfaceStyle {
             tint: c.surface,
-            border: self.std_border(c.border),
+            border: hc_border,
             shadow: self.shadow(false),
             radius: m.radius.surface,
         };
         match class {
             CapySurface::Panel | CapySurface::BubbleFace => {}
             CapySurface::PanelElevated | CapySurface::Sheet => s.shadow = self.shadow(true),
-            CapySurface::HeaderBar | CapySurface::ZenButton => s.tint = c.surface_subtle,
-            CapySurface::HeaderDocumentTab => s.tint = c.document_tab_glass,
-            CapySurface::HeaderWorkspaces => s.tint = c.switcher_glass,
+            CapySurface::HeaderBar | CapySurface::ZenButton => {
+                s.tint = Color::TRANSPARENT;
+                s.shadow = NO_SHADOW;
+            }
+            CapySurface::HeaderDocumentTab => {
+                s.tint = c.document_tab_glass;
+                s.shadow = NO_SHADOW;
+            }
+            CapySurface::HeaderWorkspaces => {
+                s.tint = c.switcher_glass;
+                s.shadow = NO_SHADOW;
+            }
             CapySurface::CollapsedColumn => s.tint = c.source_glass,
             CapySurface::ZenButtonActive => {
-                s.tint = c.accent.with_alpha(0.85);
-                s.border = self.std_border(c.accent);
+                s.tint = c.accent;
+                s.shadow = NO_SHADOW;
             }
             CapySurface::Bridge => {
-                s.border = Border::NONE;
-                s.shadow = Shadow::default();
+                s.shadow = NO_SHADOW;
                 s.radius = 0.0;
             }
             CapySurface::BubbleFaceSelected => {
                 s.tint = c.selection;
-                s.border = Border::new(c.accent, m.border.emphasis);
+                s.border = if self.high_contrast {
+                    Border::new(c.accent, m.border.thumb)
+                } else {
+                    Border::NONE
+                };
             }
-            CapySurface::BubbleHalo | CapySurface::BubbleReadout => {
-                s.tint = c.surface_subtle;
-                s.shadow = Shadow::default();
-                if class == CapySurface::BubbleReadout {
-                    s.radius = m.bubble_readout_height * 0.5;
-                }
+            CapySurface::BubbleHalo => {
+                s.tint = c.surface_strip;
+                s.shadow = NO_SHADOW;
+            }
+            CapySurface::BubbleReadout => {
+                s.tint = c.popup_surface;
+                s.border = hc_border;
+                s.shadow = NO_SHADOW;
             }
         }
         s

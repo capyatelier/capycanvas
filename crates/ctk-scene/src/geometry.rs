@@ -158,6 +158,7 @@ impl Radii {
     pub const fn uniform(r: f32) -> Self { Self([r; 4]) }
     pub const fn new(tl: f32, tr: f32, br: f32, bl: f32) -> Self { Self([tl, tr, br, bl]) }
     pub fn scale(self, factor: f32) -> Self { Self(self.0.map(|r| r * factor)) }
+    pub fn has_negative(self) -> bool { self.0.iter().any(|&r| r < 0.0) }
 
     pub fn clamped(self, width: f32, height: f32) -> Self {
         let [tl, tr, br, bl] = self.0.map(|r| r.max(0.0));
@@ -166,6 +167,15 @@ impl Radii {
             .filter(|f| f.is_finite())
             .fold(1.0_f32, f32::min);
         Self([tl * factor, tr * factor, br * factor, bl * factor])
+    }
+
+    pub fn clamped_signed(self, width: f32, height: f32) -> Self {
+        let [tl, tr, br, bl] = self.0.map(f32::abs);
+        let factor = [width / (tl + tr), width / (bl + br), height / (tl + bl), height / (tr + br)]
+            .into_iter()
+            .filter(|f| f.is_finite())
+            .fold(1.0_f32, f32::min);
+        Self(self.0.map(|r| r * factor))
     }
 }
 

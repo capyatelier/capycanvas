@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, TextAlign};
+use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -71,7 +71,7 @@ impl<C: Copy> EqualTabStrip<C> {
             let tr = Rect::new(self.rect.x + idx as f32 * tab_w, self.rect.y, tab_w, self.rect.height);
             let state = Interaction::NONE.with(Interaction::SELECTED, self.active_idx == Some(idx));
             let style = theme.tab_bar_style(self.class, ctx.tone, state);
-            if style.tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 {
+            if style.tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 || style.focus_ring.is_some() {
                 ctx.declare(tr)
                     .radii(self.top_radii)
                     .fill(style.tab_fill)
@@ -88,6 +88,7 @@ impl<C: Copy> EqualTabStrip<C> {
             );
             ctx.declare(text_r)
                 .text(label(idx).as_ref(), style.text, style.text_color, TextAlign::Start)
+                .text_truncate(TextTruncate::Ellipsis)
                 .max_lines(Some(1))
                 .finish();
         }
@@ -155,7 +156,7 @@ pub struct DockTabBar<'a, C, S> {
 }
 
 impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
-    pub fn paint<T, O, Th: TabBarCatalog<Class = C>>(
+    pub fn paint<T: PartialEq, O, Th: TabBarCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -180,10 +181,13 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                 || base_r.translate(item.preview_dx, 0.0),
                 |(dx, dw)| Rect::new(dx, self.rect.y, dw, self.rect.height),
             );
-            let state = Interaction::NONE.with(Interaction::SELECTED, item.active);
+            let hit = make_tab_hit(idx);
+            let state = ctx
+                .interaction_for(&hit, None)
+                .with(Interaction::SELECTED, item.active);
             let style = theme.tab_bar_style(self.class, ctx.tone, state);
             let show_name = item.show_name && draw_r.width >= style.min_text_width;
-            if style.tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 {
+            if style.tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 || style.focus_ring.is_some() {
                 let tl = if idx == 0 { self.radii.0[0] } else { style.tab_radius };
                 ctx.declare(draw_r)
                     .radii(Radii::new(tl, style.tab_radius, 0.0, 0.0))
@@ -210,10 +214,11 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                 );
                 ctx.declare(tr)
                     .text(item.label.as_ref(), style.text, style.text_color, TextAlign::Start)
+                    .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
             }
-            ctx.hit(base_r, make_tab_hit(idx));
+            ctx.hit_cursor(base_r, CursorIcon::Pointer, hit);
             x += w;
         }
         let grip_x = x.min(self.rect.max_x() - base.grip_min_width);
@@ -226,7 +231,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         let dots_r = Rect::new(grip_r.max_x() - 22.0, grip_r.y, 18.0, grip_r.height);
         GripDots::new(dots_r, false, base.grip_dot_color, base.grip_dot_radius, base.grip_dot_spacing)
             .paint(ctx);
-        ctx.hit(grip_r, make_grip_hit());
+        ctx.hit_cursor(grip_r, CursorIcon::Grab, make_grip_hit());
         (grip_r, tab_rects)
     }
 }

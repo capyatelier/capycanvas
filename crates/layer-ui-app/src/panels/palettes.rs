@@ -1,4 +1,4 @@
-use ctk::{EventResponse, ScrollView};
+use ctk::{Interaction, ScrollView, Update};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{
     ColorAction, ColorLibraryAction, MessageId, PaletteGridLayout, Panel, PanelScrollMeasurement,
@@ -12,7 +12,7 @@ use layer_ui_kit::components::controls::{
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event, rgb_hex, srgb_from_rgb_color,
 };
 
@@ -20,7 +20,7 @@ use layer_ui_kit::metrics::palettes::*;
 use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 
 pub struct PalettesPanel {
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl PalettesPanel {
@@ -62,17 +62,26 @@ impl PanelModule for PalettesPanel {
             let cell = grid.cell(idx);
             let r = Rect::new(body.x + pad + cell.x, y + cell.y, cell.width, cell.height);
             if let Some(&color) = library.history.get(idx) {
-                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, Some(srgb_from_rgb_color(color)), false);
+                let action = UiAction::Color { action: ColorAction::Definition { color } };
+                let state = ctx.interaction_for_action(&action, None);
+                let srgb = Some(srgb_from_rgb_color(color));
+                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, srgb, state);
                 ctx.record(ElementKind::Button, r, None);
-                ctx.push_action_hit(r, UiAction::Color { action: ColorAction::Definition { color } });
+                ctx.push_action_hit(r, action);
             } else {
-                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, None, false);
+                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, None, Interaction::NONE);
             }
         }
         let exp_cell = grid.cell(hist_slots);
         let exp_r = Rect::new(body.x + pad + exp_cell.x, y + exp_cell.y, exp_cell.width, exp_cell.height);
         ctx.icon_button(
-            ElementKind::Button, exp_r, m.radius.md, "pan-down-symbolic", m.icon.sm, false, true,
+            ElementKind::Button,
+            exp_r,
+            m.radius.md,
+            "pan-down-symbolic",
+            m.icon.sm,
+            Interaction::NONE,
+            true,
         );
         y += cell_h + m.spacing.md;
 
@@ -104,11 +113,16 @@ impl PanelModule for PalettesPanel {
                     continue;
                 }
                 let selected = library.selected == Some(swatch.id);
+                let action = UiAction::Color {
+                    action: ColorAction::Library { action: ColorLibraryAction::Use { id: swatch.id } },
+                };
+                let state = ctx
+                    .interaction_for_action(&action, None)
+                    .with(Interaction::SELECTED, selected);
                 let srgb = Some(srgb_from_rgb_color(swatch.color));
-                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, srgb, selected);
+                paint_swatch_tile(&mut ctx.paint, ctx.theme, r, srgb, state);
                 ctx.record(ElementKind::Button, r, None);
-                let action = ColorAction::Library { action: ColorLibraryAction::Use { id: swatch.id } };
-                ctx.push_action_hit(r, UiAction::Color { action });
+                ctx.push_action_hit(r, action);
             }
             let add_cell = grid.cell(swatches.len());
             let add_r = Rect::new(
@@ -119,19 +133,28 @@ impl PanelModule for PalettesPanel {
             );
             let add_sy = add_r.y - scroll_y;
             if add_sy + add_r.height >= scroll_vp.y - pitch && add_sy <= scroll_vp.max_y() + pitch {
+                let add_action = active_palette.map(|pal| {
+                    let fg = snapshot.brush.colors.foreground;
+                    let store = ColorLibraryAction::Store {
+                        palette: pal.id,
+                        name: rgb_hex(fg),
+                        color: fg,
+                    };
+                    UiAction::Color { action: ColorAction::Library { action: store } }
+                });
+                let add_state = add_action
+                    .as_ref()
+                    .map_or(Interaction::NONE, |a| ctx.interaction_for_action(a, None));
                 ctx.icon_button(
                     ElementKind::Button,
                     add_r,
                     m.radius.md,
                     "list-add-symbolic",
                     m.icon.sm,
-                    false,
+                    add_state,
                     false,
                 );
-                if let Some(pal) = active_palette {
-                    let fg = snapshot.brush.colors.foreground;
-                    let store = ColorLibraryAction::Store { palette: pal.id, name: rgb_hex(fg), color: fg };
-                    let action = UiAction::Color { action: ColorAction::Library { action: store } };
+                if let Some(action) = add_action {
                     ctx.push_action_hit(add_r, action);
                 }
             }
@@ -150,7 +173,13 @@ impl PanelModule for PalettesPanel {
         };
         let sel_w = (inner_w * SELECTOR_WIDTH_RATIO).max(SELECTOR_MIN_WIDTH);
         let sel_r = Rect::new(body.x + pad, foot_y, sel_w, m.control_height);
-        let sel_layout = paint_palette_selector_button(&mut ctx.paint, ctx.theme, sel_r, pal_name);
+        let sel_layout = paint_palette_selector_button(
+            &mut ctx.paint,
+            ctx.theme,
+            sel_r,
+            pal_name,
+            Interaction::NONE,
+        );
         ctx.record(ElementKind::Button, sel_r, None);
         ctx.record(ElementKind::TextRun, sel_layout.text_rect, Some(pal_name));
         ctx.record(ElementKind::Icon, sel_layout.chevron_rect, Some("pan-up-symbolic"));
@@ -177,7 +206,7 @@ impl PanelModule for PalettesPanel {
         ctx.text(detail_r, detail.as_str(), TextRole::TinySecondary, TextAlign::Start);
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

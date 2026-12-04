@@ -1,9 +1,10 @@
 use crate::{
     HeadlessAccessibility, HeadlessAccessibilityHandle, HeadlessEvent, HeadlessPresentationDriver,
     HeadlessWindowConfig, HeadlessWindowState, ImeEvent as HeadlessImeEvent,
-    ImeState as HeadlessImeState, InputPhase, KeyEvent, MouseButton as HeadlessMouseButton,
-    OffscreenFrameSnapshot, PenPhase as HeadlessPenPhase, PenTool, PinchPhase,
-    PopupSlot as HeadlessPopupSlot, PresentationCompletion, PresentationMode, SyntheticClock,
+    ImeState as HeadlessImeState, InputPhase, KeyEvent, KeyModifiers as HeadlessKeyModifiers,
+    MouseButton as HeadlessMouseButton, OffscreenFrameSnapshot, PenPhase as HeadlessPenPhase,
+    PenTool, PinchPhase, PopupSlot as HeadlessPopupSlot, PresentationCompletion, PresentationMode,
+    SyntheticClock,
 };
 use accesskit::{ActionRequest, TreeUpdate};
 use ctk::{
@@ -11,6 +12,7 @@ use ctk::{
     KeyPress as WidgetKeyPress, MouseButton as CtkMouseButton, PointerPhase, TiledEdges,
     WindowCapabilities,
 };
+use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck,
     RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady,
@@ -28,11 +30,17 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-struct RuntimeClockAdapter(Arc<SyntheticClock>);
+struct RuntimeClockAdapter(Arc<SyntheticClock>, HeadlessPresentationDriver);
 
 impl RuntimeClock for RuntimeClockAdapter {
     fn now_ns(&self) -> u64 {
         self.0.now_ns()
+    }
+
+    fn on_wait_timeout(&self, deadline_ns: u64) {
+        if self.1.mode() == PresentationMode::Auto {
+            self.0.advance_to(deadline_ns);
+        }
     }
 }
 
@@ -168,16 +176,20 @@ fn to_gesture_phase(phase: PinchPhase) -> GesturePhase {
     }
 }
 
+fn to_widget_modifiers(modifiers: HeadlessKeyModifiers) -> WidgetKeyModifiers {
+    WidgetKeyModifiers {
+        ctrl: modifiers.ctrl,
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        logo: modifiers.logo,
+    }
+}
+
 fn to_widget_key(key: KeyEvent) -> WidgetKeyPress {
     WidgetKeyPress {
         keysym: key.keysym,
         utf8: key.utf8,
-        modifiers: WidgetKeyModifiers {
-            ctrl: key.modifiers.ctrl,
-            shift: key.modifiers.shift,
-            alt: key.modifiers.alt,
-            logo: key.modifiers.logo,
-        },
+        modifiers: to_widget_modifiers(key.modifiers),
     }
 }
 
@@ -382,6 +394,7 @@ pub struct HeadlessShellController {
     wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
+    cursor: Arc<Mutex<CursorIcon>>,
 }
 
 impl HeadlessShellController {
@@ -399,6 +412,14 @@ impl HeadlessShellController {
 
     pub fn ime_state(&self) -> HeadlessImeState {
         self.ime_state.lock().unwrap().clone()
+    }
+
+    pub fn cursor(&self) -> CursorIcon {
+        *self.cursor.lock().unwrap()
+    }
+
+    pub fn set_modifiers(&self, modifiers: HeadlessKeyModifiers) -> u64 {
+        self.inject(HeadlessEvent::Modifiers(modifiers))
     }
 
     pub fn inject(&self, event: HeadlessEvent) -> u64 {
@@ -438,6 +459,7 @@ pub struct HeadlessRuntimePlatform {
     wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
+    cursor: Arc<Mutex<CursorIcon>>,
     controller_tx: Mutex<Option<mpsc::Sender<HeadlessShellController>>>,
 }
 
@@ -457,6 +479,7 @@ impl HeadlessRuntimePlatform {
         let wakers = Arc::new(Mutex::new(Vec::new()));
         let a11y = HeadlessAccessibilityHandle::default();
         let ime_state = Arc::new(Mutex::new(HeadlessImeState::default()));
+        let cursor = Arc::new(Mutex::new(CursorIcon::Default));
         let (controller_tx, controller_rx) = mpsc::channel();
         (
             Box::new(Self {
@@ -466,6 +489,7 @@ impl HeadlessRuntimePlatform {
                 wakers,
                 a11y,
                 ime_state,
+                cursor,
                 controller_tx: Mutex::new(Some(controller_tx)),
             }),
             controller_rx,
@@ -475,7 +499,7 @@ impl HeadlessRuntimePlatform {
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(RuntimeClockAdapter(self.clock.clone()))
+        Arc::new(RuntimeClockAdapter(self.clock.clone(), self.driver.clone()))
     }
 
     fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
@@ -530,6 +554,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
             wakers: self.wakers.clone(),
             a11y: self.a11y.clone(),
             ime_state: self.ime_state.clone(),
+            cursor: self.cursor.clone(),
         };
         if let Some(sender) = self.controller_tx.lock().unwrap().take() {
             let _ = sender.send(controller);
@@ -543,6 +568,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
         let clock = self.clock;
         let driver = self.driver;
         let ime_state = self.ime_state;
+        let cursor = self.cursor;
 
         let thread = std::thread::Builder::new()
             .name("ctk-headless-shell".into())
@@ -555,6 +581,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
                     comp_tx,
                     ui_tx,
                     ime_state,
+                    cursor,
                     content_bind_rx,
                     rx,
                 );
@@ -585,11 +612,19 @@ struct ShellBridge {
     content_sink: Option<Arc<dyn ContentEventSink>>,
     pending_close_request: bool,
     ime_state: Arc<Mutex<HeadlessImeState>>,
+    cursor: Arc<Mutex<CursorIcon>>,
+    modifiers: WidgetKeyModifiers,
+    next_press_serial: u32,
     pen_sequence: u64,
     pen_device: Arc<PenDeviceDescriptor>,
 }
 
 impl ShellBridge {
+    fn alloc_press_serial(&mut self) -> u32 {
+        self.next_press_serial = self.next_press_serial.wrapping_add(1).max(1);
+        self.next_press_serial
+    }
+
     fn route_input(&mut self, input: RouterInput) {
         let mut dismiss = None;
         let sink = self.content_sink.as_ref();
@@ -710,7 +745,14 @@ impl ShellBridge {
 
     fn handle_cmd(&mut self, cmd: ShellCmd) {
         match cmd {
-            ShellCmd::Minimize | ShellCmd::StartMove | ShellCmd::ShowWindowMenu(_) | ShellCmd::SetTitle(_) => {}
+            ShellCmd::Minimize
+            | ShellCmd::StartMove
+            | ShellCmd::ShowWindowMenu(_)
+            | ShellCmd::SetTitle(_) => {}
+            ShellCmd::SetCursor(icon) => {
+                self.window.cursor = icon;
+                *self.cursor.lock().unwrap() = icon;
+            }
             ShellCmd::Maximize => {
                 let serial = self.window.maximize();
                 let now = self.clock.now_ns();
@@ -796,6 +838,7 @@ impl ShellBridge {
                 self.route_input(RouterInput::PointerMove {
                     position_logical,
                     scale,
+                    modifiers: self.modifiers,
                     time,
                 });
             }
@@ -806,7 +849,7 @@ impl ShellBridge {
                 {
                     let mut dismiss = None;
                     let sink = self.content_sink.as_ref();
-                    if self.router.try_secondary_click(None, now, |action| {
+                    if self.router.try_secondary_click(None, self.modifiers, now, |action| {
                         if let Some(slot) = dispatch_content_action(sink, action) {
                             dismiss = Some(slot);
                         }
@@ -817,10 +860,13 @@ impl ShellBridge {
                         return;
                     }
                 }
+                let press_serial = pressed.then(|| self.alloc_press_serial());
                 self.route_input(RouterInput::PointerButton {
                     button: to_ctk_button(button),
                     pressed,
                     scale,
+                    modifiers: self.modifiers,
+                    press_serial,
                     time,
                 });
             }
@@ -894,12 +940,16 @@ impl ShellBridge {
                 tool,
             } => {
                 let pen_phase = to_pen_contact_phase(phase);
+                let press_serial = (pen_phase == PenContactPhase::Down)
+                    .then(|| self.alloc_press_serial());
                 let mut dismiss = None;
                 let sink = self.content_sink.as_ref();
                 let deliver_to_content = self.router.route_pen(
                     self.pen_device.device_id,
                     pen_phase,
                     position_logical,
+                    self.modifiers,
+                    press_serial,
                     now,
                     |action| {
                         if let Some(slot) = dispatch_content_action(sink, action) {
@@ -946,6 +996,7 @@ impl ShellBridge {
                 self.route_input(RouterInput::Scroll {
                     position_logical: Some(position_logical),
                     delta_logical,
+                    modifiers: self.modifiers,
                     time_ns: now,
                 });
             }
@@ -970,6 +1021,9 @@ impl ShellBridge {
                     key: to_widget_key(key),
                     time_ns: now,
                 });
+            }
+            HeadlessEvent::Modifiers(modifiers) => {
+                self.modifiers = to_widget_modifiers(modifiers);
             }
             HeadlessEvent::Ime { ime } => {
                 self.route_input(RouterInput::Ime {
@@ -1013,6 +1067,7 @@ fn run_headless_shell(
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
     ime_state: Arc<Mutex<HeadlessImeState>>,
+    cursor: Arc<Mutex<CursorIcon>>,
     content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
     rx: mpsc::Receiver<ShellMessage>,
 ) {
@@ -1040,6 +1095,9 @@ fn run_headless_shell(
         content_sink: Some(sink),
         pending_close_request: false,
         ime_state,
+        cursor,
+        modifiers: WidgetKeyModifiers::default(),
+        next_press_serial: 0,
         pen_sequence: 0,
         pen_device,
     };

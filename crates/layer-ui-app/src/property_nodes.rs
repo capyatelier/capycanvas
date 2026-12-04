@@ -2,6 +2,8 @@ use ctk::ScrollAreaKey;
 pub use ctk::{SliderTransformBinding, TransformRegistry};
 use layer_ui::Panel;
 
+use crate::hit::DrawerId;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SliderId {
     ToolbarSize(u32),
@@ -16,7 +18,7 @@ pub enum SliderId {
 pub enum PropertyTarget {
     Group(u32),
     CollapsedColumn(u32),
-    Drawer(u32),
+    Drawer(DrawerId),
     Bubble(u32),
     Scroll(ScrollAreaKey),
     SliderThumb(Panel, SliderId),

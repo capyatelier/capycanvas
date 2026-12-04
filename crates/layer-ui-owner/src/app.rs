@@ -311,6 +311,10 @@ impl GpuApp {
         self.host.hits_ui(pos)
     }
 
+    pub fn applied_cursor(&self) -> ctk_scene::CursorIcon {
+        self.host.cursor()
+    }
+
     pub fn wait_configured(&self, timeout: Duration) -> Result<(), String> {
         self.host.wait_configured(timeout)
     }

@@ -1,4 +1,4 @@
-use ctk::{EventResponse, ScrollView, Span, place};
+use ctk::{Interaction, ScrollView, Span, Update, place};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{MessageId, Panel, PanelScrollMeasurement};
 use layer_ui_kit::CapySeparator;
@@ -8,14 +8,15 @@ use layer_ui_kit::components::controls::TextRole;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 use layer_ui_kit::metrics::stats::*;
 
 pub struct StatsPanel {
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl StatsPanel {
@@ -115,11 +116,11 @@ impl PanelModule for StatsPanel {
                 Span::inset(m.spacing.lg, REC_LABEL_MIN_WIDTH),
                 Span::start(m.spacing.md, m.typography.label.line_height),
             );
-            ctx.control_button(rec_r, rec_label.as_ref(), rtr, false, false);
+            ctx.control_button(rec_r, rec_label.as_ref(), rtr, false, Interaction::NONE);
         });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

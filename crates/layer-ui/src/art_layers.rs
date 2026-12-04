@@ -161,6 +161,7 @@ pub struct LayersView {
     pub controls: LayerControls,
     pub attachment: LayerAttachmentControl,
     pub add_filter: Option<ContextMenu>,
+    pub blend_menu: Option<ContextMenu>,
     pub add_paper: Option<PropertyActionView>,
     pub connections: Vec<LayerConnection>,
     /// Footer buttons in display order; a footer narrower than a button's

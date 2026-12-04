@@ -1,0 +1,61 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CursorIcon {
+    #[default]
+    Default,
+    Hidden,
+    Pointer,
+    Text,
+    Crosshair,
+    Grab,
+    Grabbing,
+    Move,
+    ZoomIn,
+    ZoomOut,
+    ColResize,
+    RowResize,
+    EwResize,
+    NsResize,
+    NwseResize,
+    NeswResize,
+    NResize,
+    SResize,
+    EResize,
+    WResize,
+    NeResize,
+    NwResize,
+    SeResize,
+    SwResize,
+    NotAllowed,
+}
+
+impl CursorIcon {
+    pub const fn css_name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Hidden => "none",
+            Self::Pointer => "pointer",
+            Self::Text => "text",
+            Self::Crosshair => "crosshair",
+            Self::Grab => "grab",
+            Self::Grabbing => "grabbing",
+            Self::Move => "move",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::ColResize => "col-resize",
+            Self::RowResize => "row-resize",
+            Self::EwResize => "ew-resize",
+            Self::NsResize => "ns-resize",
+            Self::NwseResize => "nwse-resize",
+            Self::NeswResize => "nesw-resize",
+            Self::NResize => "n-resize",
+            Self::SResize => "s-resize",
+            Self::EResize => "e-resize",
+            Self::WResize => "w-resize",
+            Self::NeResize => "ne-resize",
+            Self::NwResize => "nw-resize",
+            Self::SeResize => "se-resize",
+            Self::SwResize => "sw-resize",
+            Self::NotAllowed => "not-allowed",
+        }
+    }
+}

@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, ShapeKind, TextAlign, TransformId};
+use ctk_scene::{Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -85,10 +85,12 @@ impl<C: Copy> LabeledSlider<'_, C> {
         let layout = Self::layout(self.rect, &style);
         ctx.declare(layout.label_rect)
             .text(self.label, style.label_text, style.label_color, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
         ctx.declare(layout.readout_rect)
             .text(self.readout, style.readout_text, style.readout_color, TextAlign::End)
+            .text_tabular_nums(true)
             .max_lines(Some(1))
             .finish();
         let track = layout.track_rect;
@@ -99,16 +101,22 @@ impl<C: Copy> LabeledSlider<'_, C> {
             .border(style.track_border)
             .focus_ring(style.focus_ring)
             .finish();
-        let filled_w = (track.width * self.fill.clamp(0.0, 1.0)).clamp(0.0, track.width);
-        if filled_w >= MIN_FILL_PX {
-            ctx.declare(Rect::new(track.x, track.y, filled_w, track.height))
-                .radii(track_radii)
-                .fill(style.track_filled)
-                .finish();
-        }
+        let fill_clamped = self.fill.clamp(0.0, 1.0);
+        ctx.with_clip(track, track_radii, |ctx| {
+            if track.width * fill_clamped >= MIN_FILL_PX || !self.state.contains(Interaction::DISABLED) {
+                ctx.with_transform(self.thumb_transform, |ctx| {
+                    ctx.declare(Rect::new(track.x - track.width, track.y, track.width, track.height))
+                        .radii(track_radii)
+                        .fill(style.track_filled)
+                        .finish();
+                });
+            }
+        });
         let d = style.thumb_diameter;
-        let thumb = Rect::new(track.x - d * 0.5, track.y + track.height * 0.5 - d * 0.5, d, d);
-        paint_thumb(ctx, self.thumb_transform, thumb, &style);
+        if d > 0.0 {
+            let thumb = Rect::new(track.x - d * 0.5, track.y + track.height * 0.5 - d * 0.5, d, d);
+            paint_thumb(ctx, self.thumb_transform, thumb, &style);
+        }
         layout
     }
 }
@@ -164,6 +172,7 @@ impl<C: Copy> CompactSlider<'_, C> {
         let text_r = Self::text_rect(rect, &style);
         ctx.declare(text_r)
             .text(self.readout, style.readout_text, style.readout_color, TextAlign::Center)
+            .text_tabular_nums(true)
             .max_lines(Some(1))
             .finish();
         text_r
@@ -241,6 +250,7 @@ impl<C: Copy> AxisSlider<'_, C> {
         let align = if self.vertical { TextAlign::Center } else { TextAlign::Start };
         ctx.declare(self.readout_rect(&style))
             .text(self.readout, style.readout_text, style.readout_color, align)
+            .text_tabular_nums(true)
             .max_lines(Some(1))
             .finish();
         let tr = Self::layout_track(r, self.vertical, &style);

@@ -24,8 +24,8 @@ fn last_override(out: &crate::UiEventOutcome) -> Option<(TransformId, [f32; 2])>
 }
 use crate::inventory::ElementKind;
 use crate::{
-    BRUSH_STAMP_TEXTURE_BASE, HitTarget, PROOF_DIAL_TEXTURE_ID, TargetQuery, WindowControlButton,
-    WorkspaceHost, measure_header_action, measure_panel_batch,
+    BRUSH_STAMP_TEXTURE_BASE, DrawerId, PROOF_DIAL_TEXTURE_ID, PanelPart, TargetQuery,
+    WindowControlButton, WorkspaceHost, measure_header_action, measure_panel_batch,
 };
 
 impl WorkspaceHost {
@@ -243,12 +243,22 @@ fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
 
     let zen = host.target_arr(TargetQuery::Zen).unwrap();
-    let click = host.pointer_event(
+    let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
+    let down = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
-        [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5],
+        zc,
         [1600.0, 1000.0],
         1_000_000,
+    );
+    assert!(down.consumed);
+    assert!(down.actions.is_empty());
+    let click = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        zc,
+        [1600.0, 1000.0],
+        2_000_000,
     );
     assert!(click.actions.iter().any(|a| matches!(
         a,
@@ -555,7 +565,7 @@ fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
     let measure = crate::measure_column_drawers_action(&snap1, [1600.0, 1000.0]);
     session.dispatch(measure).unwrap();
-    let drawer_k = crate::drawers::drawer_key(snap1.customization.column_drawers[0].anchor);
+    let drawer_k = DrawerId::from_anchor(snap1.customization.column_drawers[0].anchor);
     host.update_snapshot(snap1, 10_000_000);
 
     let mid0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
@@ -1322,10 +1332,14 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
 
     let zen = host.target_arr(TargetQuery::Zen).expect("zen");
     let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
-    let tip_open = host.pointer_hover(Some(zc), 4_000_000);
+    let tip_arm = host.pointer_hover(Some(zc), 4_000_000);
+    assert!(!tip_arm.popup_changed);
+    assert!(host.active_tooltip_popup().is_none());
+    let due = host.next_timer_ns().expect("tooltip timer armed");
+    let tip_open = host.tick_timers(due);
     assert!(tip_open.popup_changed);
     assert!(host.active_tooltip_popup().is_some());
-    let tip_close = host.pointer_hover(None, 5_000_000);
+    let tip_close = host.pointer_hover(None, due + 1_000_000);
     assert!(tip_close.popup_changed);
     assert!(host.active_tooltip_popup().is_none());
 
@@ -1628,10 +1642,16 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
         let (slider, vertical) = host
             .hits()
             .iter()
-            .find_map(|(rect, target)| match target {
-                HitTarget::Slider { id: crate::SliderId::ToolbarSize(_) | crate::SliderId::ToolSetting("size"), track_offset, vertical, .. } => {
-                    Some((track_offset.translate(rect.x, rect.y), *vertical))
-                }
+            .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+                Some((
+                    _,
+                    PanelPart::Slider {
+                        id: crate::SliderId::ToolbarSize(_) | crate::SliderId::ToolSetting("size"),
+                        track_offset,
+                        vertical,
+                        ..
+                    },
+                )) => Some((track_offset.translate(rect.x, rect.y), vertical)),
                 _ => None,
             })
             .expect("slider:size");
@@ -2041,6 +2061,9 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         3_000_000,
     );
+    let _ = host.pointer_hover(None, 4_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 5_000_000);
+    let revs1 = host.group_revisions();
 
     let size_slider = host.target_arr(TargetQuery::SizeSlider).expect("slider:size");
     let s0 = [
@@ -2253,11 +2276,14 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
         slider_rect[0] + slider_rect[2] * 0.5,
         slider_rect[1] + slider_rect[3] * 0.5,
     ];
-    let slider_hit = crate::hit::hit_test_slider(host.hits(), slider_pt).expect("hit_test_slider");
-    let (_, slider_owner, _, _) = host
+    let (_, slider_owner, slider_raw_hit, _) = host
         .hits()
         .hit_test_owned(slider_pt)
         .expect("hit_test_owned slider");
+    let slider_tx = match host.parts().resolve_panel(*slider_raw_hit) {
+        Some((_, PanelPart::Slider { tx, .. })) => tx,
+        other => panic!("expected slider part, got {other:?}"),
+    };
     let crate::ComponentKey::Panel(slider_panel) = slider_owner else {
         panic!("expected panel owner for slider, got {slider_owner:?}");
     };
@@ -2269,16 +2295,21 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     assert_eq!(host.property_nodes().slider(&slider_key), Some(slider_binding));
     assert_eq!(host.property_nodes().slider_transform(&slider_key), Some(slider_binding.transform_id));
     assert_ne!(slider_binding.transform_id, TransformId::ROOT);
-    assert_eq!(slider_hit.1, slider_binding.transform_id);
+    assert_eq!(slider_tx, slider_binding.transform_id);
 
     let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
-    let panel_hit = crate::hit::hit_test_movable_panel(
-        host.hits(),
-        [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5],
-    )
-    .expect("hit_test_movable_panel");
-    assert_eq!(panel_hit.0, layers_group);
-    assert_eq!(panel_hit.1, group_tx);
+    let (_, grip_hit, _) = host
+        .hits()
+        .hit_test([grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5])
+        .expect("group grip hit");
+    let (hit_group, hit_tx) = match host.parts().resolve_workspace(*grip_hit) {
+        Some(crate::workspace::WorkspacePart::GroupGrip { group, transform_id, .. }) => {
+            (group, transform_id)
+        }
+        other => panic!("expected group grip part, got {other:?}"),
+    };
+    assert_eq!(hit_group, layers_group);
+    assert_eq!(hit_tx, group_tx);
 
     let c1 = session
         .dispatch(UiAction::SetLayerOpacity {
@@ -2389,8 +2420,8 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     let layer_rows: Vec<(u64, ctk_scene::Rect)> = host
         .hits()
         .iter()
-        .filter_map(|(rect, target)| match target {
-            HitTarget::LayerRow { id, .. } => Some((*id, *rect)),
+        .filter_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, .. })) => Some((id, *rect)),
             _ => None,
         })
         .collect();
@@ -2457,65 +2488,45 @@ fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
     let row_rect = host
         .hits()
         .iter()
-        .find_map(|(rect, target)| match target {
-            HitTarget::LayerRow {
-                can_swipe_left: true,
-                ..
-            } => Some(*rect),
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::LayerRow { can_swipe_left: true, .. })) => Some(*rect),
             _ => None,
         })
         .expect("swipeable layer row");
     let start = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
 
-    let down = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        start,
-        viewport,
-        1_000_000,
-    );
+    let down = host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000);
     assert!(down.consumed);
     assert!(host.has_active_drag());
     assert!(host.active_direct_gesture().is_none());
 
-    let _ = host.pointer_event(
-        ContactPhase::Move,
-        PointerButton::Primary,
-        [start[0], start[1] - 24.0],
-        viewport,
-        2_000_000,
-    );
+    let _ = host.touch_event(1, ContactPhase::Move, [start[0], start[1] - 24.0], viewport, 2_000_000);
     assert!(matches!(
         host.active_direct_gesture(),
         Some(crate::DirectGestureBinding::Scroll { key, .. })
             if key == crate::scroll_keys::LAYERS
     ));
-    let _ = host.pointer_event(
-        ContactPhase::Up,
-        PointerButton::Primary,
-        [start[0], start[1] - 24.0],
-        viewport,
-        3_000_000,
-    );
+    let _ = host.touch_event(1, ContactPhase::Up, [start[0], start[1] - 24.0], viewport, 3_000_000);
     assert!(!host.has_active_drag());
 
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
     let layers_vp = host
         .hits()
         .iter()
-        .find_map(|(rect, target)| match target {
-            HitTarget::ScrollArea { key, .. } if *key == crate::scroll_keys::LAYERS => Some(*rect),
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::ScrollArea { key, .. })) if key == crate::scroll_keys::LAYERS => {
+                Some(*rect)
+            }
             _ => None,
         })
         .expect("layers scroll viewport");
     let swipe_row = host
         .hits()
         .iter()
-        .find_map(|(rect, target)| match target {
-            HitTarget::LayerRow {
-                can_swipe_left: true,
-                ..
-            } if layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) => {
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::LayerRow { can_swipe_left: true, .. }))
+                if layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
+            {
                 Some(*rect)
             }
             _ => None,
@@ -2566,48 +2577,41 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     let s2 = push_scroll(tx2);
     let s3 = push_scroll(tx3);
 
+    let keys = [
+        crate::ComponentKey::Panel(Panel::Brushes),
+        crate::ComponentKey::Panel(Panel::Layers),
+        crate::ComponentKey::Panel(Panel::ToolSettings),
+    ];
+    let mut reg = ctk::MountRegistry::new();
+    reg.sync_keys(&keys);
+    let mut parts = crate::targets::ScenePartTables::new();
+    parts.sync_mounts(&reg, &keys);
+
+    let reg_scroll = |panel: Panel, key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32| {
+        let mount = parts.mount_for(crate::ComponentKey::Panel(panel));
+        let part = PanelPart::ScrollArea { key, tx, max_scroll_y };
+        let mut tables = parts.panels.borrow_mut();
+        tables.entry(panel).or_default().register_hit(mount, part.part_key(), part)
+    };
+    let h1 = reg_scroll(Panel::Brushes, crate::scroll_keys::BRUSHES, tx1, 120.0);
+    let h2 = reg_scroll(Panel::Layers, crate::scroll_keys::LAYERS, tx2, 80.0);
+    let h3 = reg_scroll(Panel::ToolSettings, crate::scroll_keys::TOOL_SETTINGS, tx3, 0.0);
+
     let mut hits = crate::SceneHits::new();
     let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
-    hits.push_scroll_viewport(
-        shared_rect,
-        s1,
-        crate::ComponentKey::Panel(Panel::Brushes),
-        HitTarget::ScrollArea {
-            key: crate::scroll_keys::BRUSHES,
-            transform_id: tx1,
-            max_scroll_y: 120.0,
-        },
-    );
-    hits.push_scroll_viewport(
-        shared_rect,
-        s2,
-        crate::ComponentKey::Panel(Panel::Layers),
-        HitTarget::ScrollArea {
-            key: crate::scroll_keys::LAYERS,
-            transform_id: tx2,
-            max_scroll_y: 80.0,
-        },
-    );
-    hits.push_scroll_viewport(
-        shared_rect,
-        s3,
-        crate::ComponentKey::Panel(Panel::ToolSettings),
-        HitTarget::ScrollArea {
-            key: crate::scroll_keys::TOOL_SETTINGS,
-            transform_id: tx3,
-            max_scroll_y: 0.0,
-        },
-    );
+    hits.push_scroll_viewport(shared_rect, s1, keys[0], h1);
+    hits.push_scroll_viewport(shared_rect, s2, keys[1], h2);
+    hits.push_scroll_viewport(shared_rect, s3, keys[2], h3);
     let point = [150.0, 200.0];
-    let picked = crate::hit::hit_test_scroll(&hits, point).expect("topmost scrollable");
+    let picked = crate::targets::hit_test_scroll(&hits, &parts, point).expect("topmost scrollable");
     assert_eq!(picked.1, crate::scroll_keys::LAYERS);
 
     let targets: Vec<(ScrollAreaKey, ctk_scene::Rect, f32)> = hits
         .iter()
-        .filter_map(|(rect, t)| match t {
-            HitTarget::ScrollArea {
-                key, max_scroll_y, ..
-            } => Some((*key, *rect, *max_scroll_y)),
+        .filter_map(|(rect, hit)| match parts.resolve_panel(*hit) {
+            Some((_, PanelPart::ScrollArea { key, max_scroll_y, .. })) => {
+                Some((key, *rect, max_scroll_y))
+            }
             _ => None,
         })
         .collect();
@@ -2808,10 +2812,9 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         .step_by(10)
         .map(|x| [x as f32, 22.0])
         .find(|&pt| {
-            matches!(
-                host.hits().hit_test(pt),
-                Some((_, crate::HitTarget::HeaderDragRegion, _))
-            )
+            host.hits().hit_test(pt).is_some_and(|(_, hit, _)| {
+                matches!(host.parts().resolve_header(*hit), Some(crate::header::HeaderPart::DragRegion))
+            })
         })
         .expect("empty header drag point");
     let d1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 10_000_000);
@@ -2824,7 +2827,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         15_000_000,
     );
-    assert_eq!(m1.window_command, Some(ctk::WindowCommand::StartMove));
+    assert!(matches!(m1.window_command, Some(ctk::WindowCommand::StartMove(_))));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 20_000_000);
 
     let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 100_000_000);
@@ -2862,7 +2865,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         410_000_000,
     );
-    assert_eq!(tm.window_command, Some(ctk::WindowCommand::StartMove));
+    assert!(matches!(tm.window_command, Some(ctk::WindowCommand::StartMove(_))));
     let next_down = host.touch_event(11, ContactPhase::Down, close_c, viewport, 420_000_000);
     assert!(next_down.consumed);
     let next_up = host.touch_event(11, ContactPhase::Up, close_c, viewport, 430_000_000);
@@ -3944,13 +3947,21 @@ fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
         "@fragment",
         "@vertex",
         "fn fs_main",
+        "HitTarget",
+        "EventResponse",
+        "AppMsg",
+        "SetInlineRename",
+        "CommitInlineRename",
+        "drawer_key(",
     ];
     let mut violations = Vec::new();
-    for path in files {
+    for path in &files {
         let rel = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
         let mut in_cfg_test_mod = false;
         let mut brace_depth = 0usize;
+        let mut in_merge_outcome = false;
+        let mut merge_depth = 0usize;
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed == "#[cfg(test)]" {
@@ -3968,6 +3979,24 @@ fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
                     in_cfg_test_mod = false;
                 }
                 continue;
+            }
+            if trimmed.starts_with("fn merge_outcome") {
+                in_merge_outcome = true;
+                merge_depth = 0;
+            }
+            if in_merge_outcome {
+                merge_depth += line.bytes().filter(|&b| b == b'{').count();
+                merge_depth = merge_depth.saturating_sub(line.bytes().filter(|&b| b == b'}').count());
+                if trimmed.starts_with("_ =>") {
+                    violations.push(format!(
+                        "{}:{}: wildcard `_ =>` forbidden in app intent handler",
+                        rel.display(),
+                        idx + 1,
+                    ));
+                }
+                if merge_depth == 0 && line.contains('}') {
+                    in_merge_outcome = false;
+                }
             }
             for pat in forbidden {
                 if trimmed.contains(pat) {
@@ -4202,4 +4231,332 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     h.time_ns += 40_000_000;
     let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     assert!(!closed.need_full_cache);
+}
+
+#[test]
+fn drawer_id_column_never_collides_at_4096_boundary() {
+    use layer_ui::DrawerAnchor;
+    let a = DrawerId::from_anchor(DrawerAnchor::Column {
+        column: 1,
+        group: 1,
+        origin: Panel::Layers,
+    });
+    let b = DrawerId::from_anchor(DrawerAnchor::Column {
+        column: 4097,
+        group: 1,
+        origin: Panel::Layers,
+    });
+    assert_ne!(a, b);
+}
+
+#[test]
+fn zen_button_activates_on_release_inside_and_cancels_outside_and_respects_circle_mask() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let zen = host.target_rect(TargetQuery::Zen).expect("zen rect");
+    let center = [zen.x + zen.width * 0.5, zen.y + zen.height * 0.5];
+    let corner = [zen.x + 1.0, zen.y + 1.0];
+
+    let corner_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, corner, viewport, 1_000_000);
+    let corner_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, corner, viewport, 2_000_000);
+    assert!(!corner_down.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(!corner_up.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 3_000_000);
+    assert!(down.consumed);
+    assert!(down.actions.is_empty());
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 500.0], viewport, 4_000_000);
+    let up_out = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 500.0], viewport, 5_000_000);
+    assert!(up_out.actions.is_empty());
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 6_000_000);
+    let up_in = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 7_000_000);
+    assert!(up_in.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+}
+
+#[test]
+fn tooltip_waits_500ms_and_toolbar_tile_shows_localized_title_not_debug_format() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let tile_rect = host
+        .hits()
+        .iter()
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::ToolbarTile { .. })) => Some(*rect),
+            _ => None,
+        })
+        .expect("toolbar tile hit");
+    let pt = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+    let arm = host.pointer_hover(Some(pt), 10_000_000);
+    assert!(!arm.popup_changed);
+    assert!(host.active_tooltip_popup().is_none());
+    let due = host.next_timer_ns().expect("tooltip timer due");
+    assert_eq!(due, 10_000_000 + ctk::TOOLTIP_DELAY_NS);
+
+    let early = host.tick_timers(due - 1);
+    assert!(!early.popup_changed);
+    assert!(host.active_tooltip_popup().is_none());
+
+    let ready = host.tick_timers(due);
+    assert!(ready.popup_changed);
+    let tip = host.active_tooltip_popup().expect("tooltip visible at 500ms");
+    let ctk::PopupKind::Tooltip { text } = &tip.kind else { panic!("expected tooltip kind") };
+    assert!(!text.is_empty());
+    assert!(!text.contains("Command {"), "tooltip leaked debug format: {text}");
+    assert!(!text.contains("ToolSlot {"), "tooltip leaked debug format: {text}");
+}
+
+#[test]
+fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    for _ in 0..24 {
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let row_rect = host
+        .hits()
+        .iter()
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::LayerRow { .. })) => Some(*rect),
+            _ => None,
+        })
+        .expect("layer row");
+    let start = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 2_000_000);
+    assert!(!matches!(
+        host.active_direct_gesture(),
+        Some(crate::DirectGestureBinding::Scroll { .. })
+    ));
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 3_000_000);
+    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
+
+    let _ = host.pen_event_with_tool(42, ContactPhase::Down, start, viewport, 500_000_000);
+    let _ = host.pen_event_with_tool(42, ContactPhase::Move, [start[0], start[1] - 30.0], viewport, 501_000_000);
+    assert!(matches!(
+        host.active_direct_gesture(),
+        Some(crate::DirectGestureBinding::Scroll { key, .. }) if key == crate::scroll_keys::LAYERS
+    ));
+    let _ = host.pen_event_with_tool(42, ContactPhase::Up, [start[0], start[1] - 30.0], viewport, 502_000_000);
+    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+
+    let _ = host.sync_scroll_offset(crate::scroll_keys::LAYERS, 0.0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 520_000_000);
+    let bar_rect = host
+        .hits()
+        .iter()
+        .find_map(|(rect, hit)| match host.parts().resolve_panel(*hit) {
+            Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::scroll_keys::LAYERS => Some(*rect),
+            _ => None,
+        })
+        .expect("mouse scrollbar hit on layers list");
+    let bar_start = [bar_rect.x + bar_rect.width * 0.5, bar_rect.y + 8.0];
+    let sb_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bar_start, viewport, 21_000_000);
+    assert!(sb_down.consumed);
+    let _ = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [bar_start[0], bar_start[1] + 80.0],
+        viewport,
+        22_000_000,
+    );
+    let _ = host.pointer_event(
+        ContactPhase::Up,
+        PointerButton::Primary,
+        [bar_start[0], bar_start[1] + 80.0],
+        viewport,
+        23_000_000,
+    );
+    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+}
+
+#[test]
+fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_layer() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap0), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend target");
+    let bc = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+
+    let tree = host.build_accessibility_tree();
+    let blend_node = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("layer-blend"))
+        .map(|(id, n)| (*id, n.clone()))
+        .expect("layer-blend a11y node");
+    assert_eq!(blend_node.0, crate::a11y::LAYER_BLEND_NODE_ID);
+    assert_eq!(blend_node.1.has_popup(), Some(accesskit::HasPopup::Menu));
+
+    let pen_open = host.pen_event_with_tool(7, ContactPhase::Down, bc, viewport, 1_000_000);
+    assert!(pen_open.consumed && pen_open.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+
+    let down_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_DOWN,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let moved = host.key_event(&down_key, 2_000_000);
+    assert!(moved.consumed);
+    let esc_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_ESCAPE,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let esc = host.key_event(&esc_key, 3_000_000);
+    assert!(esc.consumed && esc.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    assert!(!esc.actions.is_empty(), "Escape on blend menu should restore original blend action");
+
+    let space_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_SPACE,
+        utf8: " ".to_owned(),
+        modifiers: KeyModifiers::default(),
+    };
+    assert!(host.control_takes_key(&space_key), "focused blend button must own Space");
+    let kb_open = host.key_event(&space_key, 4_000_000);
+    assert!(kb_open.consumed && kb_open.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+    let _ = host.key_event(&down_key, 5_000_000);
+    let enter_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_RETURN,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let commit = host.key_event(&enter_key, 6_000_000);
+    assert!(commit.consumed && commit.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert!(!commit.actions.is_empty());
+
+    let a11y_open = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: crate::a11y::LAYER_BLEND_NODE_ID,
+            data: None,
+        },
+        7_000_000,
+    );
+    assert!(a11y_open.popup_changed);
+    assert!(host.active_menu_popup().is_some());
+
+    let _ = session.dispatch(UiAction::Layer { action: LayerAction::DeleteSelected }).unwrap();
+    let snap_deleted = snap_from(&mut session, Some(&snap0), 2);
+    host.update_snapshot(snap_deleted, 8_000_000);
+    assert!(host.active_menu_popup().is_none(), "deleted layer must close open blend menu");
+}
+
+#[test]
+fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_focus_lost() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let layer_id = session.state().layers[0].id;
+    let row = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
+    let pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 10_000_000);
+    assert!(host.is_renaming_layer());
+
+    let _ = host.ime_event(
+        &ImeEvent {
+            delete_before: 0,
+            delete_after: 0,
+            commit: None,
+            preedit: Some("か".into()),
+            preedit_cursor: Some((0, 3)),
+        },
+        11_000_000,
+    );
+    let esc = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_ESCAPE,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let esc1 = host.key_event(&esc, 12_000_000);
+    assert!(esc1.consumed);
+    assert!(host.is_renaming_layer(), "first Escape must clear IME preedit without closing rename");
+
+    let esc2 = host.key_event(&esc, 13_000_000);
+    assert!(esc2.consumed);
+    assert!(!host.is_renaming_layer(), "second Escape must cancel inline rename");
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 500_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 501_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 510_000_000);
+    assert!(host.is_renaming_layer());
+    host.set_inline_rename_text("Sketch");
+
+    let outside = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [500.0, 500.0],
+        viewport,
+        520_000_000,
+    );
+    assert!(!host.is_renaming_layer());
+    assert!(outside.actions.iter().any(|a| matches!(
+        a,
+        UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Sketch"
+    )));
+}
+
+#[test]
+fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
+    use ctk_scene::CursorIcon;
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.set_canvas_cursor_hint(CursorIcon::Hidden);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let _ = host.pointer_hover(Some([600.0, 500.0]), 1_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::Hidden);
+
+    let blend = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let _ = host.pointer_hover(Some([blend.x + blend.width * 0.5, blend.y + blend.height * 0.5]), 2_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::Pointer);
+
+    let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
+    let _ = host.pointer_hover(Some([slider.x + slider.width * 0.5, slider.y + slider.height * 0.5]), 3_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::EwResize);
+
+    let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column divider");
+    let _ = host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 4_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::ColResize);
+
+    let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Layers)).expect("layers grip");
+    let _ = host.pointer_hover(Some([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]), 5_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::Grab);
 }

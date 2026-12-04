@@ -1743,7 +1743,10 @@ impl UiRenderer {
                     ..
                 } => {
                     let opacity = tx.effects.effective_opacity(*effect);
-                    if !matches!(mode, GlassMode::MovingOwnsBlur) || !has_backdrop || opacity < 0.999
+                    if !matches!(mode, GlassMode::MovingOwnsBlur)
+                        || !has_backdrop
+                        || opacity < 0.999
+                        || radii.has_negative()
                     {
                         continue;
                     }
@@ -1991,27 +1994,53 @@ impl UiRenderer {
                     let r_px = radii.scale(r_scale).0;
                     let bw_px = *border_width * r_scale;
                     let is_circle = *shape == ShapeKind::Circle;
+                    let has_neg = radii.has_negative();
                     let sample_backdrop = matches!(mode, GlassMode::MovingOwnsBlur) && has_backdrop;
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
-                        let fill_rgba = [tint[0], tint[1], tint[2], tint[3] * opacity];
-                        let border_rgba = [
-                            border_color[0],
-                            border_color[1],
-                            border_color[2],
-                            border_color[3] * opacity,
-                        ];
-                        self.emit_quad_cmd(
-                            cmd_idx,
-                            px_bounds,
-                            r_px,
-                            bw_px,
-                            *shape,
-                            fill_rgba,
-                            border_rgba,
-                            resolved_clip,
-                            target_extent,
-                            damage_cull,
-                        );
+                        let fill_rgba = scale_alpha(*tint, opacity);
+                        let border_rgba = scale_alpha(*border_color, opacity);
+                        if has_neg {
+                            let bw = bw_px.max(0.0);
+                            if (fill_rgba[3] <= 0.0 && (bw <= 0.0 || border_rgba[3] <= 0.0))
+                                || px_bounds.is_empty()
+                            {
+                                continue;
+                            }
+                            let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(
+                                cmd_idx,
+                                *clip,
+                                px_bounds,
+                                px_bounds.expand(1.5),
+                                target_extent,
+                                damage_cull,
+                            ) else {
+                                continue;
+                            };
+                            let _ = self.pipelines.ensure_lazy(device, LazyKind::Concave);
+                            let start = self.concaves.push_one(ConcaveInstance {
+                                bounds: px_bounds.to_array(),
+                                radii: r_px,
+                                fill: fill_rgba,
+                                border_color: border_rgba,
+                                clip_rect,
+                                clip_radii,
+                                params: [bw, f32::from(is_circle), 1.0, 0.0],
+                            });
+                            self.push_batch(PipelineKind::Concave, 0, start, 1, px_rect);
+                        } else {
+                            self.emit_quad_cmd(
+                                cmd_idx,
+                                px_bounds,
+                                r_px,
+                                bw_px,
+                                *shape,
+                                fill_rgba,
+                                border_rgba,
+                                resolved_clip,
+                                target_extent,
+                                damage_cull,
+                            );
+                        }
                         continue;
                     }
                     let px_rect = px_bounds.expand(1.5).to_pixel_rect(1.0, target_extent);
@@ -2027,7 +2056,7 @@ impl UiRenderer {
                     else {
                         continue;
                     };
-                    let hollow = if clip_rect[2] < 0.0 {
+                    let hollow = if !has_neg && clip_rect[2] < 0.0 {
                         hollow_interior_rect(px_bounds, r_px, bw_px, is_circle, 12.0, 512.0)
                     } else {
                         None
@@ -2177,11 +2206,58 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
                 }
 
-                DrawCmd::RingArc { center, radius, thickness, start_angle, sweep_angle, round_caps, align, color, transform, clip, effect } => {
-                    let color_rgba = scale_alpha(*color, tx.effects.effective_opacity(*effect));
-                    if color_rgba[3] <= 0.0 || *thickness <= 0.0 || sweep_angle.abs() <= 1e-6 { continue; }
-                    let (off, wscale) = (tx.transforms.world_offset(*transform), tx.transforms.world_scale(*transform));
-                    let (cx, cy) = ((center[0] * wscale[0] + off[0]) * scale, (center[1] * wscale[1] + off[1]) * scale);
+                DrawCmd::RingArc {
+                    center,
+                    radius,
+                    thickness,
+                    start_angle,
+                    sweep_angle,
+                    round_caps,
+                    align,
+                    color,
+                    transform,
+                    clip,
+                    effect,
+                }
+                | DrawCmd::GlassArc {
+                    center,
+                    radius,
+                    thickness,
+                    start_angle,
+                    sweep_angle,
+                    round_caps,
+                    align,
+                    tint: color,
+                    transform,
+                    clip,
+                    effect,
+                    ..
+                } => {
+                    let sample_backdrop = matches!(
+                        cmd,
+                        DrawCmd::GlassArc { mode: GlassMode::MovingOwnsBlur, .. }
+                    ) && has_backdrop;
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    let color_rgba = if sample_backdrop {
+                        *color
+                    } else {
+                        scale_alpha(*color, opacity)
+                    };
+                    if opacity <= 0.0
+                        || (!sample_backdrop && color_rgba[3] <= 0.0)
+                        || *thickness <= 0.0
+                        || sweep_angle.abs() <= 1e-6
+                    {
+                        continue;
+                    }
+                    let (off, wscale) = (
+                        tx.transforms.world_offset(*transform),
+                        tx.transforms.world_scale(*transform),
+                    );
+                    let (cx, cy) = (
+                        (center[0] * wscale[0] + off[0]) * scale,
+                        (center[1] * wscale[1] + off[1]) * scale,
+                    );
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let (r_px, t_px) = (radius.max(0.0) * r_scale, thickness.max(0.0) * r_scale);
                     let (r_inner, r_outer) = match align {
@@ -2189,24 +2265,43 @@ impl UiRenderer {
                         StrokeAlign::Center => ((r_px - t_px * 0.5).max(0.0), r_px + t_px * 0.5),
                         StrokeAlign::Outside => (r_px, r_px + t_px),
                     };
-                    if r_outer <= r_inner { continue; }
+                    if r_outer <= r_inner {
+                        continue;
+                    }
                     let span = r_outer + 1.5;
                     let outer_rect = Rect::new(cx - span, cy - span, span * 2.0, span * 2.0);
-                    let Some((clip_rect, clip_radii, px_rect)) =
-                        self.prepare_item_clip(cmd_idx, *clip, outer_rect, outer_rect, target_extent, damage_cull)
-                    else { continue };
+                    let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(
+                        cmd_idx,
+                        *clip,
+                        outer_rect,
+                        outer_rect,
+                        target_extent,
+                        damage_cull,
+                    ) else {
+                        continue;
+                    };
                     let mid_angle = *start_angle + *sweep_angle * 0.5;
                     let half_sweep = (sweep_angle.abs() * 0.5).min(std::f32::consts::PI);
-                    let _ = self.pipelines.ensure_lazy(device, LazyKind::Stroke);
+                    let (lazy_kind, pipe_kind, param_z) = if sample_backdrop {
+                        (LazyKind::GlassArc, PipelineKind::GlassArc, opacity)
+                    } else {
+                        (LazyKind::Stroke, PipelineKind::Stroke, 0.0)
+                    };
+                    let _ = self.pipelines.ensure_lazy(device, lazy_kind);
                     let start = self.strokes.push_one(StrokeInstance {
                         bounds: [cx, cy, (r_inner + r_outer) * 0.5, (r_outer - r_inner) * 0.5],
                         radii: [mid_angle.cos(), mid_angle.sin(), half_sweep.cos(), half_sweep.sin()],
                         color: color_rgba,
                         clip_rect,
                         clip_radii,
-                        params: [f32::from(sweep_angle.abs() >= std::f32::consts::TAU - 1e-4), f32::from(*round_caps), 0.0, 1.0],
+                        params: [
+                            f32::from(sweep_angle.abs() >= std::f32::consts::TAU - 1e-4),
+                            f32::from(*round_caps),
+                            param_z,
+                            1.0,
+                        ],
                     });
-                    self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
+                    self.push_batch(pipe_kind, 0, start, 1, px_rect);
                 }
 
                 DrawCmd::ConcaveFillet { rect, radii, shape, fill, border_color, border_width, transform, clip, effect } => {
@@ -2702,7 +2797,7 @@ impl UiRenderer {
                 PipelineKind::ShadowSdf => self.shadows.compact(&batch.slices),
                 PipelineKind::Glass | PipelineKind::GlassHollow | PipelineKind::GlassInterior => self.glasses.compact(&batch.slices),
                 PipelineKind::Fill => self.fills.compact(&batch.slices),
-                PipelineKind::Stroke => self.strokes.compact(&batch.slices),
+                PipelineKind::Stroke | PipelineKind::GlassArc => self.strokes.compact(&batch.slices),
                 PipelineKind::Concave => self.concaves.compact(&batch.slices),
                 PipelineKind::Polyline => self.capsules.compact(&batch.slices),
                 PipelineKind::Glyph | PipelineKind::ShadowBlit => self.glyphs.compact(&batch.slices),
@@ -2866,6 +2961,7 @@ impl UiRenderer {
                     PipelineKind::Stroke => 11,
                     PipelineKind::Concave => 12,
                     PipelineKind::Polyline => 13,
+                    PipelineKind::GlassArc => 14,
                     PipelineKind::CustomDirect(_) => unreachable!(),
                 };
                 if active_pipeline != Some(pipe_id) {
@@ -2883,7 +2979,13 @@ impl UiRenderer {
                         10 => self.pipelines.lazy(LazyKind::Fill).map(|p| (p, self.fills.bind_group(), None)),
                         11 => self.pipelines.lazy(LazyKind::Stroke).map(|p| (p, self.strokes.bind_group(), None)),
                         12 => self.pipelines.lazy(LazyKind::Concave).map(|p| (p, self.concaves.bind_group(), None)),
-                        _ => self.pipelines.lazy(LazyKind::Polyline).map(|p| (p, self.capsules.bind_group(), None)),
+                        13 => self
+                            .pipelines
+                            .lazy(LazyKind::Polyline)
+                            .map(|p| (p, self.capsules.bind_group(), None)),
+                        _ => self.pipelines.lazy(LazyKind::GlassArc).map(|p| {
+                            (p, self.strokes.bind_group(), Some(glass_tex_group))
+                        }),
                     }) else {
                         continue;
                     };

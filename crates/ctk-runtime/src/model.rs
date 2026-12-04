@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Demand {
@@ -148,9 +148,28 @@ impl<M> Inbox<M> {
 }
 
 impl<M: ModelMsg> Inbox<M> {
-    fn next_batch(&mut self) -> Option<Batch<M>> {
+    fn next_batch(&mut self, wait: Option<Duration>) -> Option<(Batch<M>, bool)> {
+        let mut timed_out = false;
         let first = match self.waker {
-            None if self.carried.is_empty() => Some(self.rx.recv().ok()?),
+            None if self.carried.is_empty() => match wait {
+                None => Some(self.rx.recv().ok()?),
+                Some(timeout) if timeout.is_zero() => match self.rx.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        timed_out = true;
+                        None
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                },
+                Some(timeout) => match self.rx.recv_timeout(timeout) {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        timed_out = true;
+                        None
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                },
+            },
             _ => None,
         };
         let mut input = Vec::new();
@@ -168,9 +187,14 @@ impl<M: ModelMsg> Inbox<M> {
                 Route::Shutdown => shutdown = true,
             }
         }
-        (!shutdown).then(|| Batch {
-            input,
-            queued: coalesce(queued),
+        (!shutdown).then(|| {
+            (
+                Batch {
+                    input,
+                    queued: coalesce(queued),
+                },
+                timed_out,
+            )
         })
     }
 }
@@ -209,11 +233,17 @@ pub trait ModelApp {
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand;
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<Self::Msg>);
     fn next_wake(&mut self, period_ns: u64) -> NextWake;
+    fn on_wait_timeout(&mut self, _deadline_ns: u64) {}
     fn shutdown(&mut self, inbox: &mut Inbox<Self::Msg>);
 }
 
 pub fn run<A: ModelApp>(app: &mut A, mut inbox: Inbox<A::Msg>) {
-    while let Some(batch) = inbox.next_batch() {
+    let mut wait: Option<(u64, Duration)> = None;
+    while let Some((batch, timed_out)) = inbox.next_batch(wait.map(|(_, d)| d)) {
+        let prev_deadline = wait.take().map(|(deadline, _)| deadline);
+        if timed_out && let Some(deadline_ns) = prev_deadline {
+            app.on_wait_timeout(deadline_ns);
+        }
         if app.handle(batch, &mut inbox).is_break() {
             break;
         }
@@ -225,6 +255,10 @@ pub fn run<A: ModelApp>(app: &mut A, mut inbox: Inbox<A::Msg>) {
         let next = app.next_wake(period_ns);
         if let Some(waker) = &inbox.waker {
             waker.wait_until(next.deadline_ns());
+        } else {
+            wait = next.deadline_ns().map(|deadline_ns| {
+                (deadline_ns, Duration::from_nanos(deadline_ns.saturating_sub(app.now_ns())))
+            });
         }
     }
     app.shutdown(&mut inbox);

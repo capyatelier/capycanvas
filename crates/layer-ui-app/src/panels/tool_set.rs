@@ -1,13 +1,16 @@
-use ctk::{EventResponse, ScrollView, Span, VirtualList, place};
+use accesskit::NodeId;
+use ctk::{Interaction, ScrollView, Span, Update, VirtualList, place};
 use ctk_scene::Rect;
 use layer_ui::{Panel, PanelScrollMeasurement, ToolSetItem, ToolSetView};
 use layer_ui_kit::components::controls::paint_tool_set_row;
 
+use crate::a11y::{BRUSH_ROW_BASE, TOOL_GROUP_BASE};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::brushes::{declare_tool_set, measure_tool_set};
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event,
 };
 
 use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
@@ -15,7 +18,7 @@ use layer_ui_kit::metrics::tool_set::*;
 
 pub struct ToolSetPanel {
     panel: Panel,
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl ToolSetPanel {
@@ -72,13 +75,24 @@ impl PanelModule for ToolSetPanel {
                 for idx in list.rows(-scope.offset_y, list_vp.height) {
                     let item = &items[idx];
                     let r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+                    let a11y_node = if panel != Panel::Tools {
+                        None
+                    } else if pres.groups_are_rows {
+                        (idx < 128).then_some(NodeId(TOOL_GROUP_BASE + idx as u64))
+                    } else {
+                        (idx < 512).then_some(NodeId(BRUSH_ROW_BASE + idx as u64))
+                    };
+                    let state = ctx
+                        .interaction_for_action(&item.action, a11y_node)
+                        .with(Interaction::SELECTED, item.selected)
+                        .with(Interaction::DISABLED, !item.enabled);
                     let (ir, tr) = paint_tool_set_row(
                         &mut ctx.paint,
                         ctx.theme,
                         r,
                         item.icon,
                         item.label.as_ref(),
-                        item.selected,
+                        state,
                         max_lines,
                     );
                     ctx.record(ElementKind::ListRow, r, None);
@@ -97,7 +111,7 @@ impl PanelModule for ToolSetPanel {
         }
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }

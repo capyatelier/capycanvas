@@ -16,7 +16,10 @@ pub use dialog::{
     SearchDialogIds, SearchDialogState, SearchKeyAction, apply_search_key, classify_modal_key,
 };
 pub use menu::MenuPopup;
-pub use stack::{PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
+pub use stack::{
+    MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
+    PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,
+};
 pub use toast::{ToastBanner, toast_banner_rect};
 pub use tooltip::TooltipPopup;
 

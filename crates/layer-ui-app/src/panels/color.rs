@@ -1,7 +1,7 @@
 use accesskit::{Action, Node, Role};
 use ctk::a11y::ak_rect;
-use ctk::{DoubleClickTracker, EventResponse, PointerPhase, TypeStyle};
-use ctk_scene::{Color, Rect, TextAlign};
+use ctk::{DoubleClickTracker, PointerPhase, TypeStyle, Update};
+use ctk_scene::{Color, CursorIcon, Rect, TextAlign};
 use layer_core::color::RgbSpace;
 use layer_ui::{
     ColorAction, ColorPanelLayout, ColorShape, ColorSlot, ColorWheelGeometry, ColorWheelPart,
@@ -15,12 +15,11 @@ use layer_ui_kit::components::charts::{
 use layer_ui_kit::components::controls::{TextRole, paint_circle_icon_button, paint_text_styled};
 
 use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
-use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, handle_action_button_pointer,
-    linear_srgb_from_rgb_color,
+    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    handle_action_button_pointer, linear_srgb_from_rgb_color,
 };
 
 use layer_ui_kit::metrics::color::*;
@@ -42,12 +41,12 @@ pub struct ColorPanel {
     pending_release_seq: Option<u64>,
 }
 
-fn color_contact(phase: ContactPhase) -> AppMsg {
-    AppMsg::Ui(UiAction::ColorContact { phase })
+fn color_contact(phase: ContactPhase) -> AppIntent {
+    AppIntent::Ui(UiAction::ColorContact { phase })
 }
 
-fn color_msg(action: ColorAction) -> AppMsg {
-    AppMsg::Ui(UiAction::Color { action })
+fn color_msg(action: ColorAction) -> AppIntent {
+    AppIntent::Ui(UiAction::Color { action })
 }
 
 impl ColorPanel {
@@ -59,12 +58,12 @@ impl ColorPanel {
         self.drag.is_some() || self.pending_release_seq.is_some()
     }
 
-    fn cancel_interaction(&mut self) -> EventResponse<AppMsg> {
+    fn cancel_interaction(&mut self) -> Update<AppIntent> {
         self.pending_release_seq = None;
         if self.drag.take().is_none() {
-            return EventResponse::default();
+            return Update::ignored();
         }
-        EventResponse::action(color_contact(ContactPhase::Cancel)).with_release()
+        Update::intent(color_contact(ContactPhase::Cancel)).with_release()
     }
 }
 
@@ -134,7 +133,7 @@ impl PanelModule for ColorPanel {
         let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
         let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors_state.hdr_depth()));
 
-        let stage_hit = HitTarget::ColorWheelStage {
+        let stage_part = PanelPart::ColorWheelStage {
             stage_size: size,
             wheel_offset: [wheel_r.x - stage_r.x, wheel_r.y - stage_r.y],
             wheel_size: wheel_r.width,
@@ -142,7 +141,7 @@ impl PanelModule for ColorPanel {
             hdr_range,
             hdr_sensitive: colors_state.slot != ColorSlot::Transparent,
         };
-        ctx.push_hit(stage_r, stage_hit);
+        ctx.push_part_cursor(stage_r, CursorIcon::Crosshair, stage_part);
         if ctx.interactive() {
             let loc = &snapshot.settings.localization;
             ctx.declare(None, COLOR_WHEEL_NODE_ID, || {
@@ -277,13 +276,13 @@ impl PanelModule for ColorPanel {
         ctx.push_action_hit(text_r, UiAction::Color { action: ColorAction::ToggleReadout });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, hit, hit_rect, ctx } => match event.phase {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => match event.phase {
                 PointerPhase::Down => {
-                    if let Some(HitTarget::ColorWheelStage {
+                    if let Some(PanelPart::ColorWheelStage {
                         stage_size, wheel_offset, wheel_size, shape, hdr_range, hdr_sensitive,
-                    }) = hit
+                    }) = part
                     {
                         let stage_rect = hit_rect;
                         let wheel_rect = Rect::new(
@@ -291,14 +290,22 @@ impl PanelModule for ColorPanel {
                             *wheel_size, *wheel_size,
                         );
                         let wheel_pt = [event.pos[0] - wheel_rect.x, event.pos[1] - wheel_rect.y];
-                        if let Some(part) = ColorWheelGeometry::new(*wheel_size)
+                        if let Some(wheel_part) = ColorWheelGeometry::new(*wheel_size)
                             .and_then(|g| g.hit_shape(wheel_pt, *shape))
                         {
-                            self.drag = Some(ColorDrag::Wheel { wheel_rect, size: *wheel_size, part });
+                            self.drag = Some(ColorDrag::Wheel {
+                                wheel_rect,
+                                size: *wheel_size,
+                                part: wheel_part,
+                            });
                             self.pending_release_seq = None;
-                            let pick = ColorAction::PickWheel { part, point: wheel_pt, size: *wheel_size };
-                            return EventResponse::action(color_contact(ContactPhase::Down))
-                                .with_msg(color_msg(pick))
+                            let pick = ColorAction::PickWheel {
+                                part: wheel_part,
+                                point: wheel_pt,
+                                size: *wheel_size,
+                            };
+                            return Update::intent(color_contact(ContactPhase::Down))
+                                .with_intent(color_msg(pick))
                                 .with_capture();
                         }
                         if let Some(range) = *hdr_range
@@ -309,45 +316,46 @@ impl PanelModule for ColorPanel {
                                 HdrIntensityArc::new(*stage_size).filter(|a| a.contains(stage_pt))
                             {
                                 if self.last_arc_click.record((), event.pos, event.now_ns) {
-                                    return EventResponse::action(color_contact(ContactPhase::Down))
-                                        .with_msg(color_msg(ColorAction::HdrIntensity { stops: 0.0 }))
-                                        .with_msg(color_contact(ContactPhase::Up));
+                                    let reset = ColorAction::HdrIntensity { stops: 0.0 };
+                                    return Update::intent(color_contact(ContactPhase::Down))
+                                        .with_intent(color_msg(reset))
+                                        .with_intent(color_contact(ContactPhase::Up));
                                 }
                                 let drag = ColorDrag::HdrArc { stage_rect, size: *stage_size, range };
                                 self.drag = Some(drag);
                                 self.pending_release_seq = None;
                                 let stops = arc.value(stage_pt, range);
-                                return EventResponse::action(color_contact(ContactPhase::Down))
-                                    .with_msg(color_msg(ColorAction::HdrIntensity { stops }))
+                                return Update::intent(color_contact(ContactPhase::Down))
+                                    .with_intent(color_msg(ColorAction::HdrIntensity { stops }))
                                     .with_capture();
                             }
                         }
-                        return EventResponse::consumed();
+                        return Update::consumed();
                     }
-                    handle_action_button_pointer(event, hit)
+                    handle_action_button_pointer(event, part)
                 }
                 PointerPhase::Move => match self.drag {
                     Some(ColorDrag::Wheel { wheel_rect, size, part }) => {
                         let point = [event.pos[0] - wheel_rect.x, event.pos[1] - wheel_rect.y];
-                        EventResponse::action(color_msg(ColorAction::PickWheel { part, point, size }))
+                        Update::intent(color_msg(ColorAction::PickWheel { part, point, size }))
                     }
                     Some(ColorDrag::HdrArc { stage_rect, size, range }) => {
                         if let Some(arc) = HdrIntensityArc::new(size) {
                             let pt = [event.pos[0] - stage_rect.x, event.pos[1] - stage_rect.y];
                             let stops = arc.value(pt, range);
-                            EventResponse::action(color_msg(ColorAction::HdrIntensity { stops }))
+                            Update::intent(color_msg(ColorAction::HdrIntensity { stops }))
                         } else {
-                            EventResponse::consumed()
+                            Update::consumed()
                         }
                     }
-                    None => EventResponse::default(),
+                    None => Update::ignored(),
                 },
                 PointerPhase::Up => {
                     if self.drag.take().is_none() {
-                        return EventResponse::default();
+                        return Update::ignored();
                     }
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
-                    EventResponse::action(color_contact(ContactPhase::Up)).with_release()
+                    Update::intent(color_contact(ContactPhase::Up)).with_release()
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
             },
@@ -356,12 +364,13 @@ impl PanelModule for ColorPanel {
                 if self.pending_release_seq.is_some_and(|seq| snapshot.acked_action_seq >= seq) {
                     self.pending_release_seq = None;
                 }
-                EventResponse::default()
+                Update::ignored()
             }
             PanelEvent::Scroll { .. }
             | PanelEvent::Key(_)
             | PanelEvent::Ime(_)
-            | PanelEvent::Host(_) => EventResponse::default(),
+            | PanelEvent::FocusLost
+            | PanelEvent::Host(_) => Update::ignored(),
         }
     }
 }
@@ -380,7 +389,8 @@ fn paint_color_icon_button(
     if r.width < MIN_BODY_EXTENT || r.height < MIN_BODY_EXTENT {
         return;
     }
-    let ir = paint_circle_icon_button(&mut ctx.paint, ctx.theme, r, icon);
+    let state = ctx.interaction_for(&PanelPart::CircleAction(action.clone()), None);
+    let ir = paint_circle_icon_button(&mut ctx.paint, ctx.theme, r, icon, state);
     ctx.record(ElementKind::Button, r, None);
     ctx.record(ElementKind::Icon, ir, Some(icon));
     ctx.push_circle_action_hit(r, action);

@@ -97,6 +97,68 @@ pub(crate) fn apply_dpi_scale_to_tree_update(
     root_id
 }
 
+pub(crate) const ZOOM_IN_CUR: &[u8] =
+    include_bytes!("../../../apps/layer-windows/cursors/zoom-in.cur");
+pub(crate) const ZOOM_OUT_CUR: &[u8] =
+    include_bytes!("../../../apps/layer-windows/cursors/zoom-out.cur");
+
+pub(crate) struct ParsedCursorResource {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) fn extract_cur_resource(data: &[u8], target_px: u32) -> Option<ParsedCursorResource> {
+    if data.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([data[0], data[1]]);
+    let kind = u16::from_le_bytes([data[2], data[3]]);
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    if reserved != 0 || kind != 2 || count == 0 || data.len() < 6 + count * 16 {
+        return None;
+    }
+    let target = target_px.max(1) as i32;
+    let mut best: Option<(i32, i32, i32, u16, u16, usize, usize)> = None;
+    for idx in 0..count {
+        let base = 6 + idx * 16;
+        let width = if data[base] == 0 { 256 } else { i32::from(data[base]) };
+        let height = if data[base + 1] == 0 { 256 } else { i32::from(data[base + 1]) };
+        let hotspot_x = u16::from_le_bytes([data[base + 4], data[base + 5]]);
+        let hotspot_y = u16::from_le_bytes([data[base + 6], data[base + 7]]);
+        let size = u32::from_le_bytes([
+            data[base + 8],
+            data[base + 9],
+            data[base + 10],
+            data[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            data[base + 12],
+            data[base + 13],
+            data[base + 14],
+            data[base + 15],
+        ]) as usize;
+        let end = offset.checked_add(size)?;
+        if size == 0 || end > data.len() {
+            continue;
+        }
+        let diff = (width - target).abs();
+        if best.is_none_or(|(best_diff, ..)| diff < best_diff) {
+            best = Some((diff, width, height, hotspot_x, hotspot_y, offset, end));
+        }
+    }
+    let (_, width, height, hotspot_x, hotspot_y, offset, end) = best?;
+    let mut bytes = Vec::with_capacity(4 + (end - offset));
+    bytes.extend_from_slice(&hotspot_x.to_le_bytes());
+    bytes.extend_from_slice(&hotspot_y.to_le_bytes());
+    bytes.extend_from_slice(&data[offset..end]);
+    Some(ParsedCursorResource {
+        width,
+        height,
+        bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +212,24 @@ mod tests {
         assert_eq!(resolved_focus, Some(root));
         assert_eq!(focus_only.focus, NodeId(8));
         assert!(focus_only.nodes.is_empty());
+    }
+
+    #[test]
+    fn extracts_embedded_zoom_cursors_for_each_dpi_size() {
+        for (target, expected_size, expected_hot) in [
+            (32, 32, 11u16),
+            (48, 48, 16u16),
+            (64, 64, 22u16),
+            (96, 96, 33u16),
+        ] {
+            let zoom_in = extract_cur_resource(ZOOM_IN_CUR, target).expect("zoom-in");
+            let zoom_out = extract_cur_resource(ZOOM_OUT_CUR, target).expect("zoom-out");
+            assert_eq!((zoom_in.width, zoom_in.height), (expected_size, expected_size));
+            assert_eq!((zoom_out.width, zoom_out.height), (expected_size, expected_size));
+            assert_eq!(u16::from_le_bytes([zoom_in.bytes[0], zoom_in.bytes[1]]), expected_hot);
+            assert_eq!(u16::from_le_bytes([zoom_in.bytes[2], zoom_in.bytes[3]]), expected_hot);
+            assert_ne!(zoom_in.bytes, zoom_out.bytes);
+        }
+        assert!(extract_cur_resource(&[], 32).is_none());
     }
 }

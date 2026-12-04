@@ -8,6 +8,7 @@ use ctk::{
     ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, TiledEdges,
     WindowCapabilities,
 };
+use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady,
@@ -28,6 +29,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -215,43 +217,74 @@ pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Opt
     }
 }
 
-pub(crate) fn cursor_shape_for_edge(edge: Option<ResizeEdge>) -> CursorShape {
-    match edge {
-        Some(ResizeEdge::Top) => CursorShape::NResize,
-        Some(ResizeEdge::Bottom) => CursorShape::SResize,
-        Some(ResizeEdge::Left) => CursorShape::WResize,
-        Some(ResizeEdge::Right) => CursorShape::EResize,
-        Some(ResizeEdge::TopLeft) => CursorShape::NwResize,
-        Some(ResizeEdge::TopRight) => CursorShape::NeResize,
-        Some(ResizeEdge::BottomLeft) => CursorShape::SwResize,
-        Some(ResizeEdge::BottomRight) => CursorShape::SeResize,
-        _ => CursorShape::Default,
+pub(crate) fn cursor_shape_for_icon(icon: CursorIcon) -> Option<CursorShape> {
+    match icon {
+        CursorIcon::Default => Some(CursorShape::Default),
+        CursorIcon::Hidden => None,
+        CursorIcon::Pointer => Some(CursorShape::Pointer),
+        CursorIcon::Text => Some(CursorShape::Text),
+        CursorIcon::Crosshair => Some(CursorShape::Crosshair),
+        CursorIcon::Grab => Some(CursorShape::Grab),
+        CursorIcon::Grabbing => Some(CursorShape::Grabbing),
+        CursorIcon::Move => Some(CursorShape::Move),
+        CursorIcon::ZoomIn => Some(CursorShape::ZoomIn),
+        CursorIcon::ZoomOut => Some(CursorShape::ZoomOut),
+        CursorIcon::ColResize => Some(CursorShape::ColResize),
+        CursorIcon::RowResize => Some(CursorShape::RowResize),
+        CursorIcon::EwResize => Some(CursorShape::EwResize),
+        CursorIcon::NsResize => Some(CursorShape::NsResize),
+        CursorIcon::NwseResize => Some(CursorShape::NwseResize),
+        CursorIcon::NeswResize => Some(CursorShape::NeswResize),
+        CursorIcon::NResize => Some(CursorShape::NResize),
+        CursorIcon::SResize => Some(CursorShape::SResize),
+        CursorIcon::EResize => Some(CursorShape::EResize),
+        CursorIcon::WResize => Some(CursorShape::WResize),
+        CursorIcon::NeResize => Some(CursorShape::NeResize),
+        CursorIcon::NwResize => Some(CursorShape::NwResize),
+        CursorIcon::SeResize => Some(CursorShape::SeResize),
+        CursorIcon::SwResize => Some(CursorShape::SwResize),
+        CursorIcon::NotAllowed => Some(CursorShape::NotAllowed),
     }
 }
 
-pub(crate) fn resolve_chrome_cursor_update(
-    current: Option<CursorShape>,
+pub(crate) fn cursor_icon_for_edge(edge: ResizeEdge) -> CursorIcon {
+    match edge {
+        ResizeEdge::Top => CursorIcon::NResize,
+        ResizeEdge::Bottom => CursorIcon::SResize,
+        ResizeEdge::Left => CursorIcon::WResize,
+        ResizeEdge::Right => CursorIcon::EResize,
+        ResizeEdge::TopLeft => CursorIcon::NwResize,
+        ResizeEdge::TopRight => CursorIcon::NeResize,
+        ResizeEdge::BottomLeft => CursorIcon::SwResize,
+        ResizeEdge::BottomRight => CursorIcon::SeResize,
+        _ => CursorIcon::Default,
+    }
+}
+
+pub(crate) fn resolve_effective_cursor(
     on_popup: bool,
     resize_edge: Option<ResizeEdge>,
-    over_chrome: bool,
-) -> (Option<CursorShape>, Option<CursorShape>) {
-    let desired = if on_popup {
-        Some(CursorShape::Default)
+    desired: CursorIcon,
+) -> CursorIcon {
+    if on_popup {
+        if desired == CursorIcon::Hidden {
+            CursorIcon::Default
+        } else {
+            desired
+        }
     } else if let Some(edge) = resize_edge {
-        Some(cursor_shape_for_edge(Some(edge)))
-    } else if over_chrome {
-        Some(CursorShape::Default)
+        cursor_icon_for_edge(edge)
     } else {
-        None
-    };
-    match desired {
-        Some(shape) if current != Some(shape) => (Some(shape), Some(shape)),
-        Some(_) => (current, None),
-        None => match current {
-            Some(shape) if shape != CursorShape::Default => (None, Some(CursorShape::Default)),
-            _ => (None, None),
-        },
+        desired
     }
+}
+
+struct TabletToolCursor {
+    proxy: ZwpTabletToolV2,
+    shape_device: Option<WpCursorShapeDeviceV1>,
+    proximity_serial: Option<u32>,
+    on_toplevel: bool,
+    applied: Option<CursorIcon>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -674,7 +707,9 @@ struct ShellState {
     pending_ime: PendingImeBuffer,
     serials: InputSerials,
     pointer_enter_serial: Option<u32>,
-    current_cursor_shape: Option<CursorShape>,
+    desired_cursor: CursorIcon,
+    applied_pointer_cursor: Option<CursorIcon>,
+    tablet_cursors: HashMap<ObjectId, TabletToolCursor>,
     logical_size: [u32; 2],
     floating_logical_size: [u32; 2],
     configure_bounds: Option<[u32; 2]>,
@@ -700,28 +735,95 @@ impl ShellState {
         resize_edge_for_layout(&self.shared.shell.layout.load(), pos)
     }
 
-    fn update_cursor_shape(&mut self, conn: &Connection) {
-        let (Some(device), Some(serial)) = (&self.cursor_shape_device, self.pointer_enter_serial)
-        else {
+    fn current_modifiers(&self) -> KeyModifiers {
+        let Some(kb) = self.xkb_state.as_ref() else {
+            return KeyModifiers::default();
+        };
+        KeyModifiers {
+            ctrl: kb.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+            shift: kb.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
+            alt: kb.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
+            logo: kb.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+        }
+    }
+
+    fn apply_pointer_cursor(&mut self, conn: &Connection) {
+        let Some(serial) = self.pointer_enter_serial else {
             return;
         };
         let on_popup = self.router.pointer_surface().is_some();
-        let pos = self.router.pointer_logical();
-        let resize_edge = if on_popup {
+        let resize_edge = if on_popup || self.router.has_pointer_capture() {
             None
         } else {
-            self.resize_edge_at(pos)
+            self.resize_edge_at(self.router.pointer_logical())
         };
-        let over_chrome = !on_popup && self.router.hits_ui(pos);
-        let (next, emit) = resolve_chrome_cursor_update(
-            self.current_cursor_shape,
-            on_popup,
-            resize_edge,
-            over_chrome,
-        );
-        self.current_cursor_shape = next;
-        if let Some(shape) = emit {
-            device.set_shape(serial, shape);
+        let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
+        if self.applied_pointer_cursor == Some(next) {
+            return;
+        }
+        let applied = match cursor_shape_for_icon(next) {
+            None => {
+                if let Some(pointer) = &self.pointer {
+                    pointer.set_cursor(serial, None, 0, 0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(shape) => {
+                if let Some(device) = &self.cursor_shape_device {
+                    device.set_shape(serial, shape);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if applied {
+            self.applied_pointer_cursor = Some(next);
+            let _ = conn.flush();
+        }
+    }
+
+    fn apply_tablet_cursors(&mut self, conn: &Connection) {
+        let layout = self.shared.shell.layout.load();
+        let mut changed = false;
+        for (id, tc) in &mut self.tablet_cursors {
+            let Some(serial) = tc.proximity_serial else {
+                continue;
+            };
+            if !tc.on_toplevel {
+                continue;
+            }
+            let resize_edge = self
+                .tablet
+                .tools
+                .get(id)
+                .and_then(|tool| resize_edge_for_layout(&layout, tool.logical_position));
+            let next = resolve_effective_cursor(false, resize_edge, self.desired_cursor);
+            if tc.applied == Some(next) {
+                continue;
+            }
+            let applied = match cursor_shape_for_icon(next) {
+                None => {
+                    tc.proxy.set_cursor(serial, None, 0, 0);
+                    true
+                }
+                Some(shape) => {
+                    if let Some(dev) = &tc.shape_device {
+                        dev.set_shape(serial, shape);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if applied {
+                tc.applied = Some(next);
+                changed = true;
+            }
+        }
+        if changed {
             let _ = conn.flush();
         }
     }
@@ -803,6 +905,7 @@ impl ShellState {
     fn try_secondary_click(
         &mut self,
         position_logical: Option<[f32; 2]>,
+        modifiers: KeyModifiers,
         input_ns: u64,
         conn: &Connection,
     ) -> bool {
@@ -810,7 +913,7 @@ impl ShellState {
         let sink = self.content_sink.as_ref();
         let handled = self
             .router
-            .try_secondary_click(position_logical, input_ns, |action| {
+            .try_secondary_click(position_logical, modifiers, input_ns, |action| {
                 if let Some(slot) = dispatch_content_action(sink, action) {
                     dismiss = Some(slot);
                 }
@@ -1069,6 +1172,11 @@ impl ShellState {
                 self.xdg_toplevel.set_title(title);
                 let _ = conn.flush();
             }
+            ShellCmd::SetCursor(icon) => {
+                self.desired_cursor = icon;
+                self.apply_pointer_cursor(conn);
+                self.apply_tablet_cursors(conn);
+            }
             ShellCmd::OpenPopup(spec) => {
                 self.open_popup(spec, conn);
             }
@@ -1271,7 +1379,9 @@ fn run_shell(
         pending_ime: PendingImeBuffer::default(),
         serials: InputSerials::default(),
         pointer_enter_serial: None,
-        current_cursor_shape: None,
+        desired_cursor: CursorIcon::Default,
+        applied_pointer_cursor: None,
+        tablet_cursors: HashMap::new(),
         logical_size: initial_size,
         floating_logical_size: [initial_size[0].max(280), initial_size[1].max(280)],
         configure_bounds: None,
@@ -1338,6 +1448,11 @@ fn run_shell(
     }
 
     state.close_all_popups(&conn, false);
+    for (_, tc) in state.tablet_cursors.drain() {
+        if let Some(dev) = tc.shape_device {
+            dev.destroy();
+        }
+    }
     if let Some(dev) = state.cursor_shape_device.take() {
         dev.destroy();
     }
@@ -1595,7 +1710,8 @@ impl Dispatch<XdgSurface, ()> for ShellState {
             );
             state.update_layout(true);
             let chrome = state.shared.shell.layout.load().window_chrome();
-            state.update_cursor_shape(conn);
+            state.apply_pointer_cursor(conn);
+            state.apply_tablet_cursors(conn);
             let input_ns = state
                 .shared
                 .telemetry
@@ -1890,7 +2006,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 surface_y,
             } => {
                 state.pointer_enter_serial = Some(serial);
-                state.current_cursor_shape = None;
+                state.applied_pointer_cursor = None;
                 let surface = if surface == state.menu_surface {
                     Some(PopupSlot::Menu)
                 } else if surface == state.tooltip_surface {
@@ -1905,7 +2021,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                     },
                     conn,
                 );
-                state.update_cursor_shape(conn);
+                state.apply_pointer_cursor(conn);
             }
             wl_pointer::Event::Motion {
                 time,
@@ -1921,21 +2037,23 @@ impl Dispatch<WlPointer, ()> for ShellState {
                     state.router.note_ui_input(event_ns);
                 }
                 let scale = state.scale as f32;
+                let modifiers = state.current_modifiers();
                 state.route_input(
                     RouterInput::PointerMove {
                         position_logical,
                         scale,
+                        modifiers,
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
                 );
                 if !state.router.has_pointer_capture() {
-                    state.update_cursor_shape(conn);
+                    state.apply_pointer_cursor(conn);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_enter_serial = None;
-                state.current_cursor_shape = None;
+                state.applied_pointer_cursor = None;
                 if !state.router.pointer_captured_by_ui() {
                     state.serials.clear_pointer_primary();
                 }
@@ -1955,6 +2073,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 let now = monotonic_ns();
                 let event_ns = wayland_event_bucket_ns(now, time);
                 let pressed = btn_state == wl_pointer::ButtonState::Pressed;
+                let modifiers = state.current_modifiers();
                 if pressed {
                     state.serials.record_pointer_popup_grab(serial);
                 } else if button == 272 {
@@ -1974,7 +2093,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                             state.serials.record_pointer_primary(serial);
                         }
                     } else if button == 273
-                        && state.try_secondary_click(None, event_ns, conn)
+                        && state.try_secondary_click(None, modifiers, event_ns, conn)
                     {
                         state.serials.record_pointer_secondary(serial);
                         return;
@@ -1992,10 +2111,15 @@ impl Dispatch<WlPointer, ()> for ShellState {
                         button: mapped_button,
                         pressed,
                         scale,
+                        modifiers,
+                        press_serial: pressed.then_some(serial),
                         time: InputTimestamp::new(event_ns, now),
                     },
                     conn,
                 );
+                if !pressed && !state.router.has_pointer_capture() {
+                    state.apply_pointer_cursor(conn);
+                }
             }
             wl_pointer::Event::Axis {
                 time,
@@ -2009,10 +2133,12 @@ impl Dispatch<WlPointer, ()> for ShellState {
                     wl_pointer::Axis::HorizontalScroll => [value as f32, 0.0],
                     _ => [0.0, 0.0],
                 };
+                let modifiers = state.current_modifiers();
                 state.route_input(
                     RouterInput::Scroll {
                         position_logical: None,
                         delta_logical,
+                        modifiers,
                         time_ns: event_ns,
                     },
                     conn,
@@ -2156,25 +2282,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                     let kc = xkb::Keycode::new(key + 8);
                     let sym: u32 = kb.key_get_one_sym(kc).into();
                     let text = kb.key_get_utf8(kc);
-                    let mods = KeyModifiers {
-                        ctrl: kb.mod_name_is_active(
-                            xkb::MOD_NAME_CTRL,
-                            xkb::STATE_MODS_EFFECTIVE,
-                        ),
-                        shift: kb.mod_name_is_active(
-                            xkb::MOD_NAME_SHIFT,
-                            xkb::STATE_MODS_EFFECTIVE,
-                        ),
-                        alt: kb.mod_name_is_active(
-                            xkb::MOD_NAME_ALT,
-                            xkb::STATE_MODS_EFFECTIVE,
-                        ),
-                        logo: kb.mod_name_is_active(
-                            xkb::MOD_NAME_LOGO,
-                            xkb::STATE_MODS_EFFECTIVE,
-                        ),
-                    };
-                    (sym, text, mods)
+                    (sym, text, state.current_modifiers())
                 } else {
                     let sym = match key {
                         1 => ctk::text_edit::KEYSYM_ESCAPE,
@@ -2314,14 +2422,29 @@ impl Dispatch<ZwpTabletSeatV2, ()> for ShellState {
         event: zwp_tablet_seat_v2::Event,
         _data: &(),
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwp_tablet_seat_v2::Event::TabletAdded { id } => {
                 state.tablet.register_tablet(id.id());
             }
             zwp_tablet_seat_v2::Event::ToolAdded { id } => {
-                state.tablet.register_tool(id.id());
+                let oid = id.id();
+                let shape_device = state
+                    .cursor_shape_manager
+                    .as_ref()
+                    .map(|mgr| mgr.get_tablet_tool_v2(&id, qh, ()));
+                state.tablet.register_tool(oid.clone());
+                state.tablet_cursors.insert(
+                    oid,
+                    TabletToolCursor {
+                        proxy: id,
+                        shape_device,
+                        proximity_serial: None,
+                        on_toplevel: false,
+                        applied: None,
+                    },
+                );
             }
             _ => {}
         }
@@ -2453,17 +2576,33 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::ProximityIn {
-                tablet, surface, ..
+                serial,
+                tablet,
+                surface,
             } => {
+                let on_toplevel = surface == state.surface;
                 if let Some(t) = state.tablet.tools.get_mut(&tid) {
                     t.active_tablet = Some(tablet.id());
-                    t.on_toplevel = surface == state.surface;
+                    t.on_toplevel = on_toplevel;
+                }
+                if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
+                    tc.proximity_serial = Some(serial);
+                    tc.on_toplevel = on_toplevel;
+                    tc.applied = None;
+                }
+                if on_toplevel {
+                    state.apply_tablet_cursors(conn);
                 }
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
                 if let Some(t) = state.tablet.tools.get_mut(&tid) {
                     t.on_toplevel = false;
                     t.pending_leave = true;
+                }
+                if let Some(tc) = state.tablet_cursors.get_mut(&tid) {
+                    tc.proximity_serial = None;
+                    tc.on_toplevel = false;
+                    tc.applied = None;
                 }
             }
             zwp_tablet_tool_v2::Event::Down { serial } => {
@@ -2547,11 +2686,14 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             }
                         }
                         let mut dismiss = None;
+                        let modifiers = state.current_modifiers();
                         let sink = state.content_sink.as_ref();
                         let deliver_to_content = state.router.route_pen(
                             tool_id,
                             phase,
                             committed.logical_position,
+                            modifiers,
+                            committed.down_serial,
                             now,
                             |action| {
                                 if let Some(slot) = dispatch_content_action(sink, action) {
@@ -2562,19 +2704,23 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         if let Some(slot) = dismiss {
                             state.close_popup(slot, conn, false);
                         }
+                        if phase == PenContactPhase::Hover {
+                            state.apply_tablet_cursors(conn);
+                        }
                         if deliver_to_content {
                             if let Some(sink) = &state.content_sink {
                                 sink.on_content_event(RoutedContentEvent::Pen(sample));
                             }
                         } else {
-                            if let Some(serial) = pen_secondary_serial {
-                                if state.try_secondary_click(
+                            if let Some(serial) = pen_secondary_serial
+                                && state.try_secondary_click(
                                     Some(committed.logical_position),
+                                    modifiers,
                                     now,
                                     conn,
-                                ) {
-                                    state.serials.record_pen_secondary(tool_id, serial);
-                                }
+                                )
+                            {
+                                state.serials.record_pen_secondary(tool_id, serial);
                             }
                             match phase {
                                 PenContactPhase::Down => {
@@ -2595,8 +2741,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             let _ = dispatch_content_action(sink, action);
                         });
                     } else if let Some(serial) = pen_secondary_serial {
+                        let modifiers = state.current_modifiers();
                         if state.try_secondary_click(
                             Some(committed.logical_position),
+                            modifiers,
                             now,
                             conn,
                         ) {
@@ -2606,6 +2754,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::Removed => {
+                if let Some(tc) = state.tablet_cursors.remove(&tid)
+                    && let Some(dev) = tc.shape_device
+                {
+                    dev.destroy();
+                }
                 if let Some(removed) = state.tablet.tools.remove(&tid) {
                     state.serials.clear_pen_down(removed.device_id);
                     state.router.pen_removed(removed.device_id);
@@ -2865,60 +3018,73 @@ mod tests {
     }
 
     #[test]
-    fn chrome_cursor_updates_do_not_override_content_cursor() {
+    fn effective_cursor_prioritizes_resize_edges_and_keeps_popup_visible() {
         assert_eq!(
-            resolve_chrome_cursor_update(None, false, None, false),
-            (None, None)
+            resolve_effective_cursor(false, None, CursorIcon::Hidden),
+            CursorIcon::Hidden
         );
         assert_eq!(
-            resolve_chrome_cursor_update(None, false, Some(ResizeEdge::Right), false),
-            (Some(CursorShape::EResize), Some(CursorShape::EResize))
+            resolve_effective_cursor(false, None, CursorIcon::Grab),
+            CursorIcon::Grab
         );
         assert_eq!(
-            resolve_chrome_cursor_update(
-                Some(CursorShape::EResize),
-                false,
-                Some(ResizeEdge::Right),
-                false,
-            ),
-            (Some(CursorShape::EResize), None)
+            resolve_effective_cursor(false, Some(ResizeEdge::Right), CursorIcon::Hidden),
+            CursorIcon::EResize
         );
         assert_eq!(
-            resolve_chrome_cursor_update(Some(CursorShape::EResize), false, None, false),
-            (None, Some(CursorShape::Default))
+            resolve_effective_cursor(false, Some(ResizeEdge::TopLeft), CursorIcon::Grabbing),
+            CursorIcon::NwResize
         );
         assert_eq!(
-            resolve_chrome_cursor_update(None, false, None, false),
-            (None, None)
+            resolve_effective_cursor(true, Some(ResizeEdge::Right), CursorIcon::Hidden),
+            CursorIcon::Default
         );
         assert_eq!(
-            resolve_chrome_cursor_update(None, false, None, true),
-            (Some(CursorShape::Default), Some(CursorShape::Default))
-        );
-        assert_eq!(
-            resolve_chrome_cursor_update(Some(CursorShape::Default), false, None, false),
-            (None, None)
-        );
-        assert_eq!(
-            resolve_chrome_cursor_update(Some(CursorShape::NResize), false, None, true),
-            (Some(CursorShape::Default), Some(CursorShape::Default))
-        );
-        assert_eq!(
-            resolve_chrome_cursor_update(None, true, None, false),
-            (Some(CursorShape::Default), Some(CursorShape::Default))
+            resolve_effective_cursor(true, None, CursorIcon::Pointer),
+            CursorIcon::Pointer
         );
     }
 
     #[test]
-    fn cursor_shape_maps_all_resize_edges_and_default_interior() {
-        assert_eq!(cursor_shape_for_edge(None), CursorShape::Default);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Top)), CursorShape::NResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Bottom)), CursorShape::SResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Left)), CursorShape::WResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::Right)), CursorShape::EResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::TopLeft)), CursorShape::NwResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::TopRight)), CursorShape::NeResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::BottomLeft)), CursorShape::SwResize);
-        assert_eq!(cursor_shape_for_edge(Some(ResizeEdge::BottomRight)), CursorShape::SeResize);
+    fn cursor_shape_maps_every_cursor_icon_and_all_resize_edges() {
+        assert_eq!(cursor_shape_for_icon(CursorIcon::Hidden), None);
+        let mapped = [
+            (CursorIcon::Default, CursorShape::Default),
+            (CursorIcon::Pointer, CursorShape::Pointer),
+            (CursorIcon::Text, CursorShape::Text),
+            (CursorIcon::Crosshair, CursorShape::Crosshair),
+            (CursorIcon::Grab, CursorShape::Grab),
+            (CursorIcon::Grabbing, CursorShape::Grabbing),
+            (CursorIcon::Move, CursorShape::Move),
+            (CursorIcon::ZoomIn, CursorShape::ZoomIn),
+            (CursorIcon::ZoomOut, CursorShape::ZoomOut),
+            (CursorIcon::ColResize, CursorShape::ColResize),
+            (CursorIcon::RowResize, CursorShape::RowResize),
+            (CursorIcon::EwResize, CursorShape::EwResize),
+            (CursorIcon::NsResize, CursorShape::NsResize),
+            (CursorIcon::NwseResize, CursorShape::NwseResize),
+            (CursorIcon::NeswResize, CursorShape::NeswResize),
+            (CursorIcon::NResize, CursorShape::NResize),
+            (CursorIcon::SResize, CursorShape::SResize),
+            (CursorIcon::EResize, CursorShape::EResize),
+            (CursorIcon::WResize, CursorShape::WResize),
+            (CursorIcon::NeResize, CursorShape::NeResize),
+            (CursorIcon::NwResize, CursorShape::NwResize),
+            (CursorIcon::SeResize, CursorShape::SeResize),
+            (CursorIcon::SwResize, CursorShape::SwResize),
+            (CursorIcon::NotAllowed, CursorShape::NotAllowed),
+        ];
+        for (icon, expected) in mapped {
+            assert_eq!(cursor_shape_for_icon(icon), Some(expected));
+        }
+
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::Top), CursorIcon::NResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::Bottom), CursorIcon::SResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::Left), CursorIcon::WResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::Right), CursorIcon::EResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::TopLeft), CursorIcon::NwResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::TopRight), CursorIcon::NeResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::BottomLeft), CursorIcon::SwResize);
+        assert_eq!(cursor_icon_for_edge(ResizeEdge::BottomRight), CursorIcon::SeResize);
     }
 }

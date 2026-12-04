@@ -1,5 +1,5 @@
 use accesskit::{Node, NodeId};
-use ctk_scene::{Color, Radii, Rect, ShapeKind, TextAlign};
+use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::layout::fit_strip;
@@ -73,6 +73,7 @@ impl<'a, C: Copy> Button<'a, C> {
                 );
                 ctx.declare(tr)
                     .text(label, style.text, style.text_color, self.text_align)
+                    .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
             }
@@ -94,6 +95,7 @@ impl<'a, C: Copy> Button<'a, C> {
                 );
                 ctx.declare(tr)
                     .text(label, style.text, style.text_color, TextAlign::Start)
+                    .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
             }
@@ -135,7 +137,7 @@ impl<C: Copy> IconButton<C> {
         theme: &Th,
     ) -> Rect {
         let style = theme.button_style(self.class, ctx.tone, self.state);
-        if style.fill.0[3] > 0.0 || style.border.width > 0.0 {
+        if style.fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
             let max_r = self.rect.width.min(self.rect.height) * 0.5;
             let radius = if style.shape == ShapeKind::Circle {
                 max_r
@@ -233,15 +235,17 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
             .collect()
     }
 
-    pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(
+    pub fn paint<T: PartialEq, O, Th: ButtonCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         mut make_compact_hit: impl FnMut() -> T,
         mut make_item_hit: impl FnMut(usize) -> T,
     ) {
-        let style = theme.button_style(self.class, ctx.tone, Interaction::NONE);
+        let _style = theme.button_style(self.class, ctx.tone, Interaction::NONE);
         if self.compact {
+            let hit = make_compact_hit();
+            let state = ctx.interaction_for(&hit, None);
             IconButton {
                 class: self.class,
                 rect: self.rect,
@@ -249,11 +253,11 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
                 preferred_size: self.compact_icon_size,
                 inset: self.compact_inset,
                 min_size: self.compact_min_size,
-                state: Interaction::NONE,
+                state,
             }
             .paint(ctx, theme);
             if self.emit_hits {
-                ctx.hit_unconditional(self.rect, make_compact_hit());
+                ctx.hit_unconditional_cursor(self.rect, CursorIcon::Pointer, hit);
             }
             return;
         }
@@ -264,18 +268,38 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
             self.min_item_width,
             self.raw_widths.iter().copied(),
             |idx, item_r| {
+                let hit = make_item_hit(idx);
+                let item_state = ctx.interaction_for(&hit, None);
+                let item_style = theme.button_style(self.class, ctx.tone, item_state);
+                if item_style.fill.0[3] > 0.0
+                    || item_style.border.width > 0.0
+                    || item_style.focus_ring.is_some()
+                {
+                    ctx.declare(item_r)
+                        .radius(item_style.radius.min(item_r.height * 0.5))
+                        .fill(item_style.fill)
+                        .border(item_style.border)
+                        .focus_ring(item_style.focus_ring)
+                        .finish();
+                }
                 let tr = Rect::new(
                     item_r.x,
-                    item_r.y + (item_r.height - style.text.line_height) * 0.5,
+                    item_r.y + (item_r.height - item_style.text.line_height) * 0.5,
                     item_r.width,
-                    style.text.line_height,
+                    item_style.text.line_height,
                 );
                 ctx.declare(tr)
-                    .text(self.labels[idx].as_ref(), style.text, style.text_color, TextAlign::Center)
+                    .text(
+                        self.labels[idx].as_ref(),
+                        item_style.text,
+                        item_style.text_color,
+                        TextAlign::Center,
+                    )
+                    .text_truncate(TextTruncate::Ellipsis)
                     .max_lines(Some(1))
                     .finish();
                 if self.emit_hits {
-                    ctx.hit_unconditional(item_r, make_item_hit(idx));
+                    ctx.hit_unconditional_cursor(item_r, CursorIcon::Pointer, hit);
                 }
             },
         );
@@ -299,7 +323,7 @@ pub struct PillStrip<C> {
 }
 
 impl<C: Copy> PillStrip<C> {
-    pub fn paint<T, O, S: AsRef<str>, Th: ButtonCatalog<Class = C>>(
+    pub fn paint<T: PartialEq, O, S: AsRef<str>, Th: ButtonCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -319,9 +343,12 @@ impl<C: Copy> PillStrip<C> {
         for idx in 0..self.count {
             let w = (item_width(idx) * scale).max(self.min_item_width);
             let item_r = Rect::new(x, pill_y, w, pill_h);
-            let state = Interaction::NONE.with(Interaction::SELECTED, self.active_idx == Some(idx));
+            let hit = make_hit(idx);
+            let state = ctx
+                .interaction_for(&hit, None)
+                .with(Interaction::SELECTED, self.active_idx == Some(idx));
             let style = theme.button_style(self.class, ctx.tone, state);
-            if style.fill.0[3] > 0.0 || style.border.width > 0.0 {
+            if style.fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
                 ctx.declare(item_r)
                     .radii(Radii::uniform(pill_h * 0.5))
                     .fill(style.fill)
@@ -337,10 +364,11 @@ impl<C: Copy> PillStrip<C> {
             );
             ctx.declare(text_r)
                 .text(item_label(idx).as_ref(), style.text, style.text_color, TextAlign::Center)
+                .text_truncate(TextTruncate::Ellipsis)
                 .max_lines(Some(1))
                 .finish();
             if self.emit_hits {
-                ctx.hit_unconditional(item_r, make_hit(idx));
+                ctx.hit_unconditional_cursor(item_r, CursorIcon::Pointer, hit);
             }
             x += w + self.gap;
         }

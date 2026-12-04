@@ -1,4 +1,4 @@
-use ctk::{EventResponse, Grid, ScrollView, SliderGroup, Span, place};
+use ctk::{Grid, Interaction, ScrollView, SliderGroup, Span, Update, place};
 use ctk_scene::Rect;
 use layer_ui::{
     MessageId, NumericControl, Panel, PanelScrollMeasurement, TileStyle, UiAction,
@@ -10,7 +10,7 @@ use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
     dispatch_standard_panel_event,
 };
 
@@ -20,7 +20,7 @@ const POLICY_PRESET_MATCH_EPSILON: f32 = 0.05;
 
 pub struct SizesPanel {
     pub(crate) sliders: AppSliderGroup,
-    pub(crate) scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppIntent>,
 }
 
 impl SizesPanel {
@@ -82,23 +82,27 @@ impl PanelModule for SizesPanel {
                     continue;
                 }
                 let selected = (current - preset.value).abs() < POLICY_PRESET_MATCH_EPSILON;
+                let action = UiAction::SetBrushSize { value: preset.value };
+                let state = ctx
+                    .interaction_for_action(&action, None)
+                    .with(Interaction::SELECTED, selected);
                 let (dot_r, label_r) = paint_size_preset_tile(
                     &mut ctx.paint,
                     ctx.theme,
                     r,
                     preset.preview_diameter,
                     preset.label.as_str(),
-                    selected,
+                    state,
                 );
                 ctx.record(ElementKind::Button, r, None);
                 ctx.record(ElementKind::CustomDrawing, dot_r, None);
                 ctx.record(ElementKind::TextRun, label_r, Some(preset.label.as_str()));
-                ctx.push_action_hit(r, UiAction::SetBrushSize { value: preset.value });
+                ctx.push_action_hit(r, action);
             }
         });
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), event)
     }
 }

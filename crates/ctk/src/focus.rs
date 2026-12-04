@@ -1,0 +1,367 @@
+use std::hash::Hash;
+
+use accesskit::NodeId;
+
+use crate::mount::{MountId, MountRegistry};
+use crate::text_edit::{KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_SPACE, KeyPress};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FocusScopeId(pub u64);
+
+impl FocusScopeId {
+    pub const ROOT: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusScopeKind {
+    Root,
+    Drawer,
+    Popover,
+    MenuCascade,
+    ModalDialog,
+    InlineEditor,
+}
+
+impl FocusScopeKind {
+    pub const fn traps_traversal(self) -> bool {
+        matches!(self, Self::ModalDialog | Self::MenuCascade | Self::InlineEditor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FocusModality {
+    #[default]
+    Programmatic,
+    Pointer,
+    Keyboard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusEntry {
+    pub node: NodeId,
+    pub mount: MountId,
+    pub part_key: u64,
+    pub scope: FocusScopeId,
+    pub takes_text: bool,
+    pub takes_space: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeAction {
+    ImePreedit,
+    InlineEditor,
+    MenuCascade,
+    ModalDialog,
+    Popover,
+    ClearFocus,
+    Unhandled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusScope {
+    id: FocusScopeId,
+    kind: FocusScopeKind,
+    opener: Option<(MountId, NodeId)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FocusManager {
+    scopes: Vec<FocusScope>,
+    entries: Vec<FocusEntry>,
+    focused: Option<NodeId>,
+    focused_mount: Option<MountId>,
+    modality: FocusModality,
+    ime_composing: bool,
+    next_scope_id: u64,
+}
+
+impl Default for FocusManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FocusManager {
+    pub fn new() -> Self {
+        Self {
+            scopes: vec![FocusScope {
+                id: FocusScopeId::ROOT,
+                kind: FocusScopeKind::Root,
+                opener: None,
+            }],
+            entries: Vec::new(),
+            focused: None,
+            focused_mount: None,
+            modality: FocusModality::Programmatic,
+            ime_composing: false,
+            next_scope_id: 1,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn register(&mut self, entry: FocusEntry) {
+        if self.focused == Some(entry.node) {
+            self.focused_mount = Some(entry.mount);
+        }
+        if !self.entries.iter().any(|existing| existing.node == entry.node) {
+            self.entries.push(entry);
+        }
+    }
+
+    pub fn entries(&self) -> &[FocusEntry] {
+        &self.entries
+    }
+
+    pub fn focused(&self) -> Option<NodeId> {
+        self.focused
+    }
+
+    pub fn focused_entry(&self) -> Option<&FocusEntry> {
+        let node = self.focused?;
+        self.entries.iter().find(|entry| entry.node == node)
+    }
+
+    pub fn focus_visible(&self) -> bool {
+        self.focused.is_some() && self.modality == FocusModality::Keyboard
+    }
+
+    pub fn modality(&self) -> FocusModality {
+        self.modality
+    }
+
+    pub fn active_scope(&self) -> FocusScopeId {
+        self.scopes.last().map_or(FocusScopeId::ROOT, |scope| scope.id)
+    }
+
+    pub fn active_scope_kind(&self) -> FocusScopeKind {
+        self.scopes.last().map_or(FocusScopeKind::Root, |scope| scope.kind)
+    }
+
+    pub fn set_ime_composing(&mut self, composing: bool) {
+        self.ime_composing = composing;
+    }
+
+    pub fn is_ime_composing(&self) -> bool {
+        self.ime_composing
+    }
+
+    pub fn set_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
+        let next_modality = if node.is_some() { modality } else { FocusModality::Programmatic };
+        if self.focused == node && self.modality == next_modality {
+            return false;
+        }
+        self.focused = node;
+        self.focused_mount = node
+            .and_then(|id| self.entries.iter().find(|entry| entry.node == id))
+            .map(|entry| entry.mount);
+        self.modality = next_modality;
+        true
+    }
+
+    pub fn push_scope(
+        &mut self,
+        kind: FocusScopeKind,
+        opener: Option<(MountId, NodeId)>,
+    ) -> FocusScopeId {
+        let id = FocusScopeId(self.next_scope_id);
+        self.next_scope_id += 1;
+        self.scopes.push(FocusScope { id, kind, opener });
+        id
+    }
+
+    pub fn pop_scope<K: Eq + Hash + Clone>(
+        &mut self,
+        kind: FocusScopeKind,
+        mounts: &MountRegistry<K>,
+    ) -> Option<NodeId> {
+        let pos = self.scopes.iter().rposition(|scope| scope.kind == kind && scope.id != FocusScopeId::ROOT)?;
+        let popped = self.scopes.remove(pos);
+        if let Some((mount, node)) = popped.opener
+            && mounts.is_live(mount)
+        {
+            self.focused = Some(node);
+            self.focused_mount = Some(mount);
+            return Some(node);
+        }
+        if self.focused_entry().is_some_and(|e| e.scope == popped.id) {
+            self.focused = None;
+            self.focused_mount = None;
+        }
+        self.focused
+    }
+
+    pub fn reconcile_mounts<K: Eq + Hash + Clone>(&mut self, mounts: &MountRegistry<K>) -> bool {
+        let prev = self.focused;
+        if let Some(focused) = self.focused {
+            if let Some(entry) = self.entries.iter().find(|entry| entry.node == focused) {
+                self.focused_mount = Some(entry.mount);
+                if !mounts.is_live(entry.mount) {
+                    self.focused = None;
+                    self.focused_mount = None;
+                }
+            } else if let Some(mount) = self.focused_mount
+                && !mounts.is_live(mount)
+            {
+                self.focused = None;
+                self.focused_mount = None;
+            }
+        }
+        for scope in &mut self.scopes {
+            if let Some((mount, _)) = scope.opener
+                && !mounts.is_live(mount)
+            {
+                scope.opener = None;
+            }
+        }
+        self.focused != prev
+    }
+
+    pub fn traverse(&mut self, backwards: bool) -> Option<NodeId> {
+        let trap_scope = self
+            .scopes
+            .iter()
+            .rev()
+            .find(|scope| scope.kind.traps_traversal())
+            .map(|scope| scope.id);
+        let candidates: Vec<(NodeId, MountId)> = self
+            .entries
+            .iter()
+            .filter(|entry| trap_scope.is_none_or(|scope_id| entry.scope == scope_id))
+            .map(|entry| (entry.node, entry.mount))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let (next, mount) = match self.focused.and_then(|cur| candidates.iter().position(|&(id, _)| id == cur)) {
+            Some(idx) if backwards => candidates[(idx + candidates.len() - 1) % candidates.len()],
+            Some(idx) => candidates[(idx + 1) % candidates.len()],
+            None if backwards => *candidates.last().unwrap(),
+            None => candidates[0],
+        };
+        self.focused = Some(next);
+        self.focused_mount = Some(mount);
+        self.modality = FocusModality::Keyboard;
+        Some(next)
+    }
+
+    pub fn control_takes_key(&self, key: &KeyPress) -> bool {
+        if self.ime_composing {
+            return true;
+        }
+        let active = self.active_scope_kind();
+        if matches!(active, FocusScopeKind::InlineEditor | FocusScopeKind::MenuCascade | FocusScopeKind::ModalDialog) {
+            return true;
+        }
+        let Some(entry) = self.focused_entry() else {
+            return false;
+        };
+        if entry.takes_text {
+            return true;
+        }
+        let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+        entry.takes_space
+            && plain
+            && matches!(key.keysym, KEYSYM_SPACE | KEYSYM_RETURN | KEYSYM_KP_ENTER)
+    }
+
+    pub fn unwind_escape(&mut self) -> EscapeAction {
+        if self.ime_composing {
+            return EscapeAction::ImePreedit;
+        }
+        match self.active_scope_kind() {
+            FocusScopeKind::InlineEditor => EscapeAction::InlineEditor,
+            FocusScopeKind::MenuCascade => EscapeAction::MenuCascade,
+            FocusScopeKind::ModalDialog => EscapeAction::ModalDialog,
+            FocusScopeKind::Popover => EscapeAction::Popover,
+            FocusScopeKind::Root | FocusScopeKind::Drawer => {
+                if self.focused.take().is_some() {
+                    self.modality = FocusModality::Programmatic;
+                    EscapeAction::ClearFocus
+                } else {
+                    EscapeAction::Unhandled
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text_edit::KeyModifiers;
+
+    #[test]
+    fn focus_traversal_traps_modal_and_restores_opener_on_pop() {
+        let mut mounts = MountRegistry::new();
+        let opener_mount = mounts.mount(&"layers");
+        let menu_mount = mounts.mount(&"menu");
+
+        let mut fm = FocusManager::new();
+        let opener_node = NodeId(10);
+        let item_a = NodeId(20);
+        let item_b = NodeId(21);
+
+        fm.register(FocusEntry {
+            node: opener_node,
+            mount: opener_mount,
+            part_key: 1,
+            scope: FocusScopeId::ROOT,
+            takes_text: false,
+            takes_space: true,
+        });
+        fm.set_focus(Some(opener_node), FocusModality::Keyboard);
+        assert!(fm.focus_visible());
+        assert!(fm.control_takes_key(&KeyPress {
+            keysym: KEYSYM_SPACE,
+            utf8: " ".into(),
+            modifiers: KeyModifiers::default(),
+        }));
+
+        let menu_scope = fm.push_scope(FocusScopeKind::MenuCascade, Some((opener_mount, opener_node)));
+        fm.register(FocusEntry {
+            node: item_a,
+            mount: menu_mount,
+            part_key: 2,
+            scope: menu_scope,
+            takes_text: false,
+            takes_space: true,
+        });
+        fm.register(FocusEntry {
+            node: item_b,
+            mount: menu_mount,
+            part_key: 3,
+            scope: menu_scope,
+            takes_text: false,
+            takes_space: true,
+        });
+
+        assert_eq!(fm.traverse(false), Some(item_a));
+        assert_eq!(fm.traverse(false), Some(item_b));
+        assert_eq!(fm.traverse(false), Some(item_a));
+        assert_eq!(fm.unwind_escape(), EscapeAction::MenuCascade);
+
+        let restored = fm.pop_scope(FocusScopeKind::MenuCascade, &mounts);
+        assert_eq!(restored, Some(opener_node));
+        assert_eq!(fm.focused(), Some(opener_node));
+    }
+
+    #[test]
+    fn ime_preedit_owns_escape_and_stale_opener_is_ignored() {
+        let mut mounts = MountRegistry::new();
+        let opener_mount = mounts.mount(&"row-1");
+        let mut fm = FocusManager::new();
+        let _ = fm.push_scope(FocusScopeKind::InlineEditor, Some((opener_mount, NodeId(50))));
+        fm.set_ime_composing(true);
+        assert_eq!(fm.unwind_escape(), EscapeAction::ImePreedit);
+
+        fm.set_ime_composing(false);
+        assert_eq!(fm.unwind_escape(), EscapeAction::InlineEditor);
+
+        mounts.unmount(&"row-1");
+        let restored = fm.pop_scope(FocusScopeKind::InlineEditor, &mounts);
+        assert_eq!(restored, None);
+    }
+}

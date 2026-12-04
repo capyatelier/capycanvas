@@ -16,32 +16,34 @@ pub mod toolbar;
 
 use std::collections::HashMap;
 
+use accesskit::NodeId;
 use ctk::{
-    EventResponse, ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, PointerEvent,
-    PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SliderGroup,
-    SliderHit, WindowCommand, controls_revision,
+    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, MountId, PointerEvent, PointerPhase,
+    ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SliderGroup, SliderHit, Update,
+    WindowCommand, controls_revision, hash_key, with_shared_measurer,
 };
-use ctk_scene::Rect;
+use ctk_scene::{Rect, TextMeasureRequest, TextStyle, TransformId};
 use layer_core::color::hdr::SdrRendition;
 use layer_core::color::{RgbColor, RgbSpace};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    ApplicationMenu, CloseDecision, ContactPhase, DockLayout, EffectAction, GroupPlacement,
-    HeaderItemBounds, NumericControl, NumericOperation, Panel, PanelBodyMeasurement,
-    PanelMeasurementBatch, PanelMeasurementReport, PanelMetricContext, PanelScrollMeasurement,
-    UiAction, UiSnapshot,
+    ApplicationMenu, CloseDecision, ColorShape, ContactPhase, DockLayout, EffectAction,
+    GroupPlacement, HeaderItemBounds, LayerAction, NumericControl, NumericOperation, Panel,
+    PanelBodyMeasurement, PanelMeasurementBatch, PanelMeasurementReport, PanelMetricContext,
+    PanelScrollMeasurement, ToolbarControl, UiAction, UiSnapshot,
 };
 use layer_ui_kit::metrics::{panel, tabs};
 use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag};
 
 use crate::SliderId;
 use crate::header::resolve_header_geometry;
-use crate::hit::{HitTarget, SceneHits, hit_test_scroll};
+use crate::hit::SceneHits;
 use crate::host::DirectGestureBinding;
 use crate::panel_ctx::{
     PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position,
 };
 use crate::property_nodes::ScenePropertyNodes;
+use crate::targets::{ScenePartTables, hit_test_scroll};
 
 use histogram::HistogramPanel;
 use tool_set::ToolSetPanel;
@@ -49,23 +51,121 @@ use toolbar::ToolbarPanel;
 
 pub type AppSliderGroup = SliderGroup<SliderId, NumericControl>;
 
-#[derive(Clone, Debug)]
-pub enum AppMsg {
+#[derive(Debug)]
+pub enum AppIntent {
     Ui(UiAction),
     Proof(ProofAction),
     Window(WindowCommand),
     SelectDrawingTab(String),
     CloseConfirm(u32, CloseDecision),
     WorkspaceCloseRecovery(bool),
-    OpenMenu(ApplicationMenu, Rect),
+    OpenAppMenu {
+        menu: ApplicationMenu,
+        anchor: Rect,
+        opener: Option<(MountId, Option<NodeId>)>,
+    },
+    OpenLayerBlendMenu {
+        layer_id: u64,
+        anchor: Rect,
+        opener: Option<(MountId, Option<NodeId>)>,
+    },
+    CloseActivePopup {
+        restore: bool,
+    },
 }
 
-pub enum PanelHostEvent<'a> {
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelPart {
+    Action(UiAction),
+    CircleAction(UiAction),
+    Slider {
+        id: SliderId,
+        tx: TransformId,
+        track_offset: Rect,
+        vertical: bool,
+        numeric: NumericControl,
+        value: f32,
+    },
+    ScrollArea {
+        key: ScrollAreaKey,
+        tx: TransformId,
+        max_scroll_y: f32,
+    },
+    Scrollbar {
+        key: ScrollAreaKey,
+        track: Rect,
+        content_height: f32,
+        max_scroll_y: f32,
+        tx: TransformId,
+    },
+    ToolbarTile {
+        tile_id: u32,
+        control: ToolbarControl,
+    },
+    LayerBlendButton {
+        layer_id: u64,
+        container_mount: MountId,
+    },
+    LayerRow {
+        id: u64,
+        tx: TransformId,
+        row_offset_x: f32,
+        row_width: f32,
+        can_swipe_left: bool,
+        right_swipe: Option<LayerAction>,
+    },
+    LayerRenameInput {
+        id: u64,
+    },
+    ProofDial {
+        size: f32,
+    },
+    CurvePlot {
+        layer_id: u64,
+        key: String,
+        label: String,
+        epoch: u64,
+    },
+    ColorWheelStage {
+        stage_size: f32,
+        wheel_offset: [f32; 2],
+        wheel_size: f32,
+        shape: ColorShape,
+        hdr_range: Option<[f32; 2]>,
+        hdr_sensitive: bool,
+    },
+    NavigatorOverview,
+    TileGrip {
+        group: u32,
+        panel: Panel,
+        tx: TransformId,
+    },
+}
+
+impl PanelPart {
+    pub fn part_key(&self) -> u64 {
+        match self {
+            Self::Action(action) => hash_key((1u8, format!("{action:?}"))),
+            Self::CircleAction(action) => hash_key((2u8, format!("{action:?}"))),
+            Self::Slider { id, .. } => hash_key((3u8, id)),
+            Self::ScrollArea { key, .. } => hash_key((4u8, key)),
+            Self::Scrollbar { key, .. } => hash_key((5u8, key)),
+            Self::ToolbarTile { tile_id, .. } => hash_key((6u8, tile_id)),
+            Self::LayerBlendButton { .. } => hash_key(7u8),
+            Self::LayerRow { id, .. } => hash_key((8u8, id)),
+            Self::LayerRenameInput { id } => hash_key((9u8, id)),
+            Self::ProofDial { .. } => hash_key(10u8),
+            Self::CurvePlot { layer_id, key, .. } => hash_key((11u8, layer_id, key)),
+            Self::ColorWheelStage { .. } => hash_key(12u8),
+            Self::NavigatorOverview => hash_key(13u8),
+            Self::TileGrip { group, panel, .. } => hash_key((14u8, group, panel)),
+        }
+    }
+}
+
+pub enum PanelHostEvent {
     SetThumbnail { layer_id: u64, mask: bool, revision: u64, texture_id: u64 },
     SetProofTextureReady(bool),
-    SetInlineRenameText(&'a str),
-    SetInlineRenameRect { rect: Rect, scale: f32 },
-    CommitInlineRename,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -108,6 +208,7 @@ pub struct PanelMeasureContext<'a> {
 pub struct PanelEventCtx<'a> {
     pub snapshot: Option<&'a UiSnapshot>,
     pub hits: &'a SceneHits,
+    pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset],
     pub property_nodes: &'a ScenePropertyNodes,
     pub scale: f32,
@@ -125,16 +226,17 @@ impl PanelEventCtx<'_> {
 pub enum PanelEvent<'a, 'b> {
     Pointer {
         event: &'a PointerEvent,
-        hit: Option<&'a HitTarget>,
+        part: Option<&'a PanelPart>,
         hit_rect: Rect,
         ctx: &'a mut PanelEventCtx<'b>,
     },
-    Scroll { delta: [f32; 2], hit: &'a HitTarget },
+    Scroll { delta: [f32; 2], part: &'a PanelPart },
     Key(&'a KeyPress),
     Ime(&'a ImeEvent),
+    FocusLost,
     Cancel,
     Reconcile { snapshot: &'a UiSnapshot, scale: f32 },
-    Host(PanelHostEvent<'a>),
+    Host(PanelHostEvent),
 }
 
 pub trait PanelModule: Send {
@@ -142,48 +244,65 @@ pub trait PanelModule: Send {
     fn deps(&self) -> PanelDeps;
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>);
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg>;
-}
-
-pub(crate) fn rebuild_if(changed: bool) -> EventResponse<AppMsg> {
-    if changed { EventResponse::default().with_rebuild() } else { EventResponse::default() }
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent>;
 }
 
 pub fn dispatch_standard_panel_event(
-    scroll: Option<&mut ScrollView<AppMsg>>,
+    scroll: Option<&mut ScrollView<AppIntent>>,
     sliders: Option<&mut AppSliderGroup>,
     event: PanelEvent<'_, '_>,
-) -> EventResponse<AppMsg> {
+) -> Update<AppIntent> {
     match event {
-        PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+        PanelEvent::Pointer { event, part, hit_rect, ctx } => {
             if let Some(sg) = sliders
-                && let Some(resp) = handle_slider_group_pointer(sg, event, hit, hit_rect, ctx)
+                && let Some(upd) = handle_slider_group_pointer(sg, event, part, hit_rect, ctx)
             {
-                return resp;
+                return upd;
             }
             if let Some(sv) = scroll {
-                handle_scroll_view_pointer(sv, event, hit, ctx)
+                if let Some(upd) = handle_scrollbar_pointer(sv, event, part) {
+                    return upd;
+                }
+                handle_scroll_view_pointer(sv, event, part, ctx)
             } else {
-                handle_action_button_pointer(event, hit)
+                handle_action_button_pointer(event, part)
             }
         }
-        PanelEvent::Scroll { delta, hit } => match (scroll, hit) {
-            (Some(sv), HitTarget::ScrollArea { transform_id, max_scroll_y, .. }) => {
-                sv.handle_wheel(delta[1], *max_scroll_y, Some(*transform_id))
+        PanelEvent::Scroll { delta, part } => match (scroll, part) {
+            (Some(sv), PanelPart::ScrollArea { tx, max_scroll_y, .. }) => {
+                sv.handle_wheel(delta[1], *max_scroll_y, Some(*tx))
             }
-            _ => EventResponse::default(),
+            _ => Update::ignored(),
         },
         PanelEvent::Cancel => {
-            let mut resp = sliders.map_or_else(EventResponse::default, cancel_slider_group);
+            let mut upd = sliders.map_or_else(Update::ignored, cancel_slider_group);
             if let Some(sv) = scroll {
-                resp.merge(sv.cancel_drag());
+                upd.merge(sv.cancel_drag());
             }
-            resp
+            upd
         }
         PanelEvent::Reconcile { snapshot, .. } => {
-            rebuild_if(sliders.is_some_and(|sg| sg.reconcile(snapshot.acked_action_seq)))
+            if let Some(sg) = sliders {
+                let _ = sg.reconcile(snapshot.acked_action_seq);
+            }
+            Update::ignored()
         }
-        PanelEvent::Key(_) | PanelEvent::Ime(_) | PanelEvent::Host(_) => EventResponse::default(),
+        PanelEvent::Key(_) | PanelEvent::Ime(_) | PanelEvent::FocusLost | PanelEvent::Host(_) => {
+            Update::ignored()
+        }
+    }
+}
+
+pub fn handle_scrollbar_pointer(
+    scroll: &mut ScrollView<AppIntent>,
+    event: &PointerEvent,
+    part: Option<&PanelPart>,
+) -> Option<Update<AppIntent>> {
+    match part {
+        Some(PanelPart::Scrollbar { track, content_height, tx, .. }) => {
+            scroll.handle_scrollbar_pointer(event, *track, *content_height, Some(*tx))
+        }
+        _ => scroll.handle_scrollbar_pointer(event, Rect::ZERO, 0.0, None),
     }
 }
 
@@ -212,7 +331,7 @@ macro_rules! define_panel_registry {
         const BUILTIN_PANEL_ORDER: [Panel; 19] = [ $( Panel::$variant ),* ];
 
         pub struct PanelRegistry {
-            $( $field: $ty, )*
+            $( pub(crate) $field: $ty, )*
             custom_toolbars: HashMap<u32, ToolbarPanel>,
         }
 
@@ -253,7 +372,7 @@ macro_rules! define_panel_registry {
                 }
             }
 
-            fn scroll_view_of(&self, panel: Panel) -> Option<&ScrollView<AppMsg>> {
+            fn scroll_view_of(&self, panel: Panel) -> Option<&ScrollView<AppIntent>> {
                 match panel { $( Panel::$s_variant => Some(&self.$s_field.scroll), )* _ => None }
             }
 
@@ -265,11 +384,11 @@ macro_rules! define_panel_registry {
                 }
             }
 
-            fn all_scroll_views(&self) -> [&ScrollView<AppMsg>; 12] {
+            fn all_scroll_views(&self) -> [&ScrollView<AppIntent>; 12] {
                 [ $( &self.$s_field.scroll ),* ]
             }
 
-            fn all_scroll_views_mut(&mut self) -> [&mut ScrollView<AppMsg>; 12] {
+            fn all_scroll_views_mut(&mut self) -> [&mut ScrollView<AppIntent>; 12] {
                 [ $( &mut self.$s_field.scroll ),* ]
             }
 
@@ -330,7 +449,9 @@ impl PanelRegistry {
         } else {
             ctx.slider_overrides.clear();
         }
-        if panel == Panel::Proof && let Some(sdr) = self.proof.optimistic_sdr() {
+        if panel == Panel::Proof
+            && let Some(sdr) = self.proof.optimistic_sdr()
+        {
             ctx.optimistic_sdr = Some(sdr);
         }
     }
@@ -343,8 +464,11 @@ impl PanelRegistry {
     }
 
     pub fn paint_group_body<'a>(
-        &self, layout: &'a DockLayout, group: &'a GroupPlacement,
-        body: Rect, ctx: &mut PanelContentContext<'a>,
+        &self,
+        layout: &'a DockLayout,
+        group: &'a GroupPlacement,
+        body: Rect,
+        ctx: &mut PanelContentContext<'a>,
     ) {
         ctx.layout = Some(layout);
         ctx.group = Some(group);
@@ -376,7 +500,7 @@ impl PanelRegistry {
             || self.all_scroll_views().into_iter().any(ScrollView::has_active_drag)
     }
 
-    fn scroll_view_by_key(&self, key: ScrollAreaKey) -> Option<&ScrollView<AppMsg>> {
+    fn scroll_view_by_key(&self, key: ScrollAreaKey) -> Option<&ScrollView<AppIntent>> {
         self.all_scroll_views().into_iter().find(|sv| sv.key() == key)
     }
 
@@ -419,19 +543,28 @@ impl PanelRegistry {
     }
 
     pub fn set_slider_value(
-        &mut self, id: &SliderId, value: f32, phase: ContactPhase, release_seq: Option<u64>,
-    ) -> EventResponse<AppMsg> {
-        let mut combined = EventResponse::default();
+        &mut self,
+        id: &SliderId,
+        value: f32,
+        phase: ContactPhase,
+        release_seq: Option<u64>,
+    ) -> Update<AppIntent> {
+        let mut combined = Update::ignored();
         let mut emitted = false;
         for sg in self.all_slider_groups_mut() {
             if sg.accepts(id) {
-                let mut resp = sg.set_value(id.clone(), value, release_seq, slider_msg(id, phase, value));
-                if emitted { resp.messages.clear(); } else if !resp.messages.is_empty() { emitted = true; }
-                combined.merge(resp);
+                let mut upd = sg.set_value(id.clone(), value, release_seq, slider_msg(id, phase, value));
+                if emitted {
+                    upd.intents.clear();
+                } else if !upd.intents.is_empty() {
+                    emitted = true;
+                }
+                combined.merge(upd);
             }
         }
         if !emitted {
-            combined.messages.push(slider_msg(id, phase, value));
+            combined.intents.push(slider_msg(id, phase, value));
+            combined.consumed = true;
         }
         combined
     }
@@ -439,10 +572,15 @@ impl PanelRegistry {
     pub fn reconcile_all(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {
         let mut changed = false;
         for panel in BUILTIN_PANEL_ORDER {
-            changed |= self.get_mut(panel).event(PanelEvent::Reconcile { snapshot, scale }).needs_rebuild;
+            let before = self.state_revision(panel);
+            let _ = self.get_mut(panel).event(PanelEvent::Reconcile { snapshot, scale });
+            changed |= self.state_revision(panel) != before;
         }
-        for custom in self.custom_toolbars.values_mut() {
-            changed |= custom.event(PanelEvent::Reconcile { snapshot, scale }).needs_rebuild;
+        for (&id, custom) in &mut self.custom_toolbars {
+            let before = custom.sliders.revision();
+            let _ = custom.event(PanelEvent::Reconcile { snapshot, scale });
+            let _ = id;
+            changed |= custom.sliders.revision() != before;
         }
         changed
     }
@@ -454,21 +592,33 @@ impl PanelRegistry {
         self.layers.inline_rename_editor()
     }
 
-    pub fn send_host_event(&mut self, panel: Panel, event: PanelHostEvent<'_>) -> EventResponse<AppMsg> {
-        self.get_mut(panel).event(PanelEvent::Host(event))
+    pub fn has_ime_preedit(&self) -> bool {
+        self.layers.has_ime_preedit()
+    }
+
+    pub fn send_host_event(&mut self, panel: Panel, event: PanelHostEvent) -> bool {
+        let before = self.state_revision(panel);
+        let _ = self.get_mut(panel).event(PanelEvent::Host(event));
+        self.state_revision(panel) != before
     }
 }
 
 pub fn handle_slider_group_pointer(
-    sliders: &mut AppSliderGroup, event: &PointerEvent,
-    hit: Option<&HitTarget>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
-) -> Option<EventResponse<AppMsg>> {
-    let slider_hit = match hit {
-        Some(HitTarget::Slider { id, transform_id, track_offset, vertical, numeric, value, .. }) => {
+    sliders: &mut AppSliderGroup,
+    event: &PointerEvent,
+    part: Option<&PanelPart>,
+    hit_rect: Rect,
+    ctx: &mut PanelEventCtx<'_>,
+) -> Option<Update<AppIntent>> {
+    let slider_hit = match part {
+        Some(PanelPart::Slider { id, tx, track_offset, vertical, numeric, value }) => {
             Some(SliderHit {
-                id, transform_id: *transform_id,
+                id,
+                transform_id: *tx,
                 track: track_offset.translate(hit_rect.x, hit_rect.y),
-                vertical: *vertical, value: *value, meta: numeric,
+                vertical: *vertical,
+                value: *value,
+                meta: numeric,
             })
         }
         _ => None,
@@ -485,7 +635,7 @@ pub fn handle_slider_group_pointer(
     )
 }
 
-pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> EventResponse<AppMsg> {
+pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
     sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))
 }
 
@@ -498,63 +648,71 @@ fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
     }
 }
 
-pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppMsg {
+pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
     match id {
-        SliderId::ToolbarSize(_) => AppMsg::Ui(UiAction::SetToolSetting { id: "size".into(), value }),
-        SliderId::ToolbarStrength(_) => AppMsg::Ui(UiAction::SetBrushStrength { value }),
-        SliderId::ToolSetting(setting_id) => AppMsg::Ui(UiAction::ToolSettingContact {
-            id: (*setting_id).into(), phase, value: Some(value),
+        SliderId::ToolbarSize(_) => AppIntent::Ui(UiAction::SetToolSetting { id: "size".into(), value }),
+        SliderId::ToolbarStrength(_) => AppIntent::Ui(UiAction::SetBrushStrength { value }),
+        SliderId::ToolSetting(setting_id) => AppIntent::Ui(UiAction::ToolSettingContact {
+            id: (*setting_id).into(),
+            phase,
+            value: Some(value),
         }),
-        SliderId::LayerOpacity(layer) => AppMsg::Ui(UiAction::Effect {
+        SliderId::LayerOpacity(layer) => AppIntent::Ui(UiAction::Effect {
             action: EffectAction::Gesture {
                 phase,
                 action: Box::new(EffectAction::LayerOpacity { layer: *layer, opacity: value }),
             },
         }),
-        SliderId::LayerProperty { layer, key } => AppMsg::Ui(UiAction::Effect {
+        SliderId::LayerProperty { layer, key } => AppIntent::Ui(UiAction::Effect {
             action: EffectAction::Gesture {
                 phase,
                 action: Box::new(EffectAction::Number {
-                    layer: *layer, key: key.clone(),
+                    layer: *layer,
+                    key: key.clone(),
                     operation: NumericOperation::Value { value: f64::from(value) },
                 }),
             },
         }),
-        SliderId::ProofNumber(key) => AppMsg::Proof(ProofAction::Number {
-            key: (*key).into(), value: f64::from(value), phase: Some(phase),
+        SliderId::ProofNumber(key) => AppIntent::Proof(ProofAction::Number {
+            key: (*key).into(),
+            value: f64::from(value),
+            phase: Some(phase),
         }),
     }
 }
 
 pub fn handle_action_button_pointer(
-    event: &PointerEvent, hit: Option<&HitTarget>,
-) -> EventResponse<AppMsg> {
-    match (event.phase, hit) {
+    event: &PointerEvent,
+    part: Option<&PanelPart>,
+) -> Update<AppIntent> {
+    match (event.phase, part) {
         (
             PointerPhase::Down,
-            Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action }),
-        ) => EventResponse::action(AppMsg::Ui(action.clone())),
-        _ => EventResponse::default(),
+            Some(PanelPart::Action(action) | PanelPart::CircleAction(action)),
+        ) => Update::intent(AppIntent::Ui(action.clone())),
+        _ => Update::ignored(),
     }
 }
 
 pub fn handle_scroll_view_pointer(
-    scroll: &mut ScrollView<AppMsg>, event: &PointerEvent,
-    hit: Option<&HitTarget>, ctx: &PanelEventCtx<'_>,
-) -> EventResponse<AppMsg> {
-    let (area, tap_msg) = match (event.phase, hit) {
-        (PointerPhase::Down, Some(HitTarget::ScrollArea { key, transform_id, max_scroll_y })) => (
-            ctx.property_nodes.scroll(*key).map(|b| (b.scroll_id, *transform_id, *max_scroll_y)),
+    scroll: &mut ScrollView<AppIntent>,
+    event: &PointerEvent,
+    part: Option<&PanelPart>,
+    ctx: &PanelEventCtx<'_>,
+) -> Update<AppIntent> {
+    let (area, tap_msg) = match (event.phase, part) {
+        (PointerPhase::Down, Some(PanelPart::ScrollArea { key, tx, max_scroll_y })) => (
+            ctx.property_nodes.scroll(*key).map(|b| (b.scroll_id, *tx, *max_scroll_y)),
             None,
         ),
         (
             PointerPhase::Down,
-            Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action }),
+            Some(PanelPart::Action(action) | PanelPart::CircleAction(action)),
         ) => (
-            hit_test_scroll(ctx.hits, event.pos)
+            hit_test_scroll(ctx.hits, ctx.parts, event.pos)
                 .filter(|(_, key, ..)| *key == scroll.key())
                 .map(|(_, _, sid, tx, max_y, _)| (sid, tx, max_y)),
-            Some(AppMsg::Ui(action.clone())),
+            Some(AppIntent::Ui(action.clone())),
         ),
         _ => (None, None),
     };
@@ -586,13 +744,19 @@ pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAc
 const POLICY_MAX_METRIC_SCALE: f32 = 8.0;
 
 pub fn measure_panel_batch(
-    snapshot: &UiSnapshot, viewport: [f32; 2], scale: f32, dark: bool, generation: u64,
+    snapshot: &UiSnapshot,
+    viewport: [f32; 2],
+    scale: f32,
+    dark: bool,
+    generation: u64,
 ) -> PanelMeasurementBatch {
     let metrics = &CAPY_METRICS;
     let registry = PanelRegistry::new();
     let context = PanelMetricContext {
-        generation: generation.max(1), scale: scale.clamp(0.5, POLICY_MAX_METRIC_SCALE),
-        layout_grid: 1.0, text_scale: 1.0,
+        generation: generation.max(1),
+        scale: scale.clamp(0.5, POLICY_MAX_METRIC_SCALE),
+        layout_grid: 1.0,
+        text_scale: 1.0,
         style: metric_style_tag(snapshot.settings.platform, scale, dark),
     };
     let empty_batch = PanelMeasurementBatch { context: context.clone(), reports: Vec::new() };
@@ -609,6 +773,7 @@ pub fn measure_panel_batch(
         .find(|t| t.active)
         .or_else(|| snapshot.document.tabs.first())
         .map_or([2048, 1536], |t| [t.width, t.height]);
+    let tab_ts = TextStyle::new(metrics.typography.header.size).with_weight(metrics.typography.header.weight);
     let reports = requests
         .into_iter()
         .map(|request| {
@@ -624,8 +789,10 @@ pub fn measure_panel_batch(
                 .get(request.identity.panel)
                 .map_or((panel::DEFAULT_MEASURE_HEIGHT, None), |v| v.measure(&measure_ctx));
             let title = request.identity.panel.localized_label(&snapshot.settings.localization);
-            let tab_w = (title.len() as f32 * tabs::MEASURE_CHAR_WIDTH + tabs::MEASURE_PAD_WIDTH)
-                .max(tabs::MEASURE_MIN_WIDTH);
+            let measured_w = with_shared_measurer(|c| {
+                c.measure(TextMeasureRequest::new(title.as_ref(), tab_ts)).width
+            });
+            let tab_w = (measured_w + tabs::MEASURE_PAD_WIDTH).max(tabs::MEASURE_MIN_WIDTH);
             PanelMeasurementReport {
                 request,
                 context: context.clone(),

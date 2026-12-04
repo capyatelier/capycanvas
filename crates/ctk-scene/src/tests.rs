@@ -587,3 +587,57 @@ fn new_draw_cmd_world_bounds_and_gradient_helpers() {
     let sb = shadow.world_bounds(&transforms);
     assert_eq!(sb, Rect::new(22.0, 22.0, 86.0, 86.0));
 }
+
+#[test]
+fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
+    use crate::{CursorIcon, GlassMode};
+
+    let mut builder = HitRegionBuilder::new();
+    let circle_id = builder.push_shaped(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        ShapeKind::Circle,
+        Radii::ZERO,
+        true,
+        None,
+    );
+    let rounded_id = builder.push_shaped(
+        Rect::new(200.0, 0.0, 100.0, 100.0),
+        ShapeKind::Squircle,
+        Radii::uniform(40.0),
+        true,
+        None,
+    );
+    let regions = builder.build();
+
+    assert_eq!(regions.hit_test([50.0, 50.0]).map(|r| r.id), Some(circle_id));
+    assert!(regions.opaque_at([50.0, 50.0]));
+    assert_eq!(regions.hit_test([2.0, 2.0]), None);
+    assert!(!regions.opaque_at([2.0, 2.0]));
+
+    assert_eq!(regions.hit_test([250.0, 50.0]).map(|r| r.id), Some(rounded_id));
+    assert!(regions.opaque_at([250.0, 50.0]));
+    assert_eq!(regions.hit_test([201.0, 1.0]), None);
+    assert!(!regions.opaque_at([201.0, 1.0]));
+
+    let signed = Radii::new(-24.0, 24.0, 24.0, -24.0);
+    assert!(signed.has_negative());
+    assert_eq!(signed.clamped_signed(24.0, 24.0), Radii::new(-12.0, 12.0, 12.0, -12.0));
+
+    let glass_arc = DrawCmd::GlassArc {
+        center: [60.0, 60.0],
+        radius: 24.0,
+        thickness: 6.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::PI,
+        round_caps: true,
+        align: crate::StrokeAlign::Outside,
+        tint: [1.0; 4],
+        mode: GlassMode::MovingOwnsBlur,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert_eq!(glass_arc.world_bounds(&TransformTree::new()), Rect::new(30.0, 30.0, 60.0, 60.0));
+    assert_eq!(CursorIcon::Hidden.css_name(), "none");
+    assert_eq!(CursorIcon::ZoomIn.css_name(), "zoom-in");
+}

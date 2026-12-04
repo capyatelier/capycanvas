@@ -8,11 +8,13 @@ pub mod header;
 pub mod hit;
 pub mod host;
 pub mod inventory;
+pub mod overlays;
 pub mod panel_ctx;
 pub mod panels;
 pub mod popup;
 pub mod property_nodes;
 pub mod retained;
+pub mod targets;
 pub mod workspace;
 
 pub use a11y::{apply_accessibility_action, build_tree_update};
@@ -25,8 +27,7 @@ pub use header::{
     window_control_metrics,
 };
 pub use hit::{
-    ComponentKey, HitRegistry, HitTarget, SceneHits, TargetQuery, WindowCommand,
-    WindowControlButton,
+    ComponentKey, DrawerId, HitRegistry, SceneHits, TargetQuery, WindowCommand, WindowControlButton,
 };
 pub use host::{
     BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome, WorkspaceHost,
@@ -43,10 +44,10 @@ pub use panel_ctx::scroll_keys;
 pub use panels::layers::{LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE};
 pub use panels::proof::{PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID};
 pub use panels::{
-    AppMsg, PanelDeps, PanelEvent, PanelEventCtx, PanelMeasureContext, PanelModule, PanelRegistry,
-    measure_header_action, measure_panel_batch, registered_content_panels,
+    AppIntent, PanelDeps, PanelEvent, PanelEventCtx, PanelMeasureContext, PanelModule, PanelPart,
+    PanelRegistry, measure_header_action, measure_panel_batch, registered_content_panels,
 };
-pub use popup::{AppPopupItemLayout, AppPopupKind, AppPopupModel};
+pub use popup::{AppPopupItemLayout, AppPopupKey, AppPopupKind, AppPopupModel};
 pub use property_nodes::{PropertyTarget, ScenePropertyNodes, SliderId, SliderTransformBinding};
 
 #[cfg(test)]

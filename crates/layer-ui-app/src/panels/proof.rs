@@ -1,5 +1,5 @@
-use ctk::{EventResponse, PointerPhase, SliderGroup};
-use ctk_scene::Rect;
+use ctk::{PointerPhase, SliderGroup, Update};
+use ctk_scene::{CursorIcon, Rect};
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::parameter_pad::ParameterDialGeometry;
 use layer_ui::proof_panel::{
@@ -10,13 +10,12 @@ use layer_ui::{ContactPhase, Panel, PanelScrollMeasurement};
 use layer_ui_kit::components::charts::{ProofDialSpec, paint_proof_dial};
 
 use crate::SliderId;
-use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelHostEvent, PanelMeasureContext,
-    PanelModule, cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer,
-    rebuild_if,
+    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelHostEvent, PanelMeasureContext,
+    PanelModule, PanelPart, cancel_slider_group, handle_action_button_pointer,
+    handle_slider_group_pointer,
 };
 
 pub const PROOF_DIAL_TEXTURE_ID: u64 = 20_000;
@@ -42,8 +41,8 @@ impl ProofDialDrag {
         [pos[0] - self.rect.x, pos[1] - self.rect.y]
     }
 
-    fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppMsg {
-        AppMsg::Proof(ProofAction::Dial {
+    fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
+        AppIntent::Proof(ProofAction::Dial {
             phase,
             size: self.size,
             origin: self.local(self.origin),
@@ -81,15 +80,15 @@ impl ProofPanel {
         self.optimistic_sdr.map(|(r, _)| r)
     }
 
-    fn cancel_interaction(&mut self) -> EventResponse<AppMsg> {
-        let mut resp = cancel_slider_group(&mut self.sliders);
+    fn cancel_interaction(&mut self) -> Update<AppIntent> {
+        let mut upd = cancel_slider_group(&mut self.sliders);
         if let Some(drag) = self.dial_drag.take() {
             self.optimistic_sdr = None;
             self.revision = self.revision.wrapping_add(1);
             let origin = drag.local(drag.origin);
-            resp.merge(EventResponse::action(drag.dial_msg(ContactPhase::Cancel, origin)).with_release());
+            upd.merge(Update::intent(drag.dial_msg(ContactPhase::Cancel, origin)).with_release());
         }
-        resp
+        upd
     }
 }
 
@@ -153,7 +152,7 @@ impl PanelModule for ProofPanel {
             ctx.record(ElementKind::Icon, *icon_r, Some(SDR_READOUT_ICONS[idx]));
             ctx.record(ElementKind::TextRun, *text_r, Some(text.as_str()));
         }
-        ctx.push_hit(dial_rect, HitTarget::ProofDial { size: dial_size });
+        ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
 
         if has_sliders {
             let mut sy = dial_rect.max_y() + m.spacing.lg;
@@ -175,43 +174,43 @@ impl PanelModule for ProofPanel {
         }
     }
 
-    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
-            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
-                if let Some(resp) =
-                    handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx)
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
+                if let Some(upd) =
+                    handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx)
                 {
-                    return resp;
+                    return upd;
                 }
                 match event.phase {
                     PointerPhase::Down => {
-                        if let Some(HitTarget::ProofDial { size }) = hit {
+                        if let Some(PanelPart::ProofDial { size }) = part {
                             let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
-                            if let Some(part) = sdr_dial_hit(*size, local) {
+                            if let Some(dial_part) = sdr_dial_hit(*size, local) {
                                 let initial = ctx
                                     .snapshot
                                     .map_or_else(SdrRendition::default, |s| s.sdr_rendition);
-                                let next = apply_proof_dial_point(initial, *size, part, local);
+                                let next = apply_proof_dial_point(initial, *size, dial_part, local);
                                 self.optimistic_sdr = Some((next, None));
                                 let drag = ProofDialDrag {
                                     rect: hit_rect,
                                     size: *size,
-                                    part,
+                                    part: dial_part,
                                     origin: event.pos,
                                     optimistic_recipe: next,
                                 };
                                 self.dial_drag = Some(drag);
                                 self.revision = self.revision.wrapping_add(1);
-                                return EventResponse::action(drag.dial_msg(ContactPhase::Down, local))
-                                    .with_capture();
+                                let intent = drag.dial_msg(ContactPhase::Down, local);
+                                return Update::intent(intent).with_capture();
                             }
-                            return EventResponse::consumed();
+                            return Update::consumed();
                         }
-                        handle_action_button_pointer(event, hit)
+                        handle_action_button_pointer(event, part)
                     }
                     PointerPhase::Move => {
                         let Some(drag) = self.dial_drag.as_mut() else {
-                            return EventResponse::default();
+                            return Update::ignored();
                         };
                         let point = drag.local(event.pos);
                         let next =
@@ -220,46 +219,45 @@ impl PanelModule for ProofPanel {
                         let msg = drag.dial_msg(ContactPhase::Move, point);
                         self.optimistic_sdr = Some((next, None));
                         self.revision = self.revision.wrapping_add(1);
-                        EventResponse::action(msg)
+                        Update::intent(msg)
                     }
                     PointerPhase::Up => {
                         let Some(drag) = self.dial_drag.take() else {
-                            return EventResponse::default();
+                            return Update::ignored();
                         };
                         let point = drag.local(event.pos);
                         let next =
                             apply_proof_dial_point(drag.optimistic_recipe, drag.size, drag.part, point);
                         self.optimistic_sdr = Some((next, Some(ctx.alloc_action_seq())));
                         self.revision = self.revision.wrapping_add(1);
-                        EventResponse::action(drag.dial_msg(ContactPhase::Up, point)).with_release()
+                        Update::intent(drag.dial_msg(ContactPhase::Up, point)).with_release()
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
                 }
             }
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot, .. } => {
-                let mut changed = self.sliders.reconcile(snapshot.acked_action_seq);
+                let _ = self.sliders.reconcile(snapshot.acked_action_seq);
                 if let Some((_, Some(seq))) = self.optimistic_sdr
                     && snapshot.acked_action_seq >= seq
                 {
                     self.optimistic_sdr = None;
                     self.revision = self.revision.wrapping_add(1);
-                    changed = true;
                 }
-                rebuild_if(changed)
+                Update::ignored()
             }
             PanelEvent::Host(PanelHostEvent::SetProofTextureReady(ready)) => {
                 if self.texture_ready != ready {
                     self.texture_ready = ready;
                     self.revision = self.revision.wrapping_add(1);
-                    return EventResponse::default().with_rebuild();
                 }
-                EventResponse::default()
+                Update::ignored()
             }
             PanelEvent::Scroll { .. }
             | PanelEvent::Key(_)
             | PanelEvent::Ime(_)
-            | PanelEvent::Host(_) => EventResponse::default(),
+            | PanelEvent::FocusLost
+            | PanelEvent::Host(_) => Update::ignored(),
         }
     }
 }

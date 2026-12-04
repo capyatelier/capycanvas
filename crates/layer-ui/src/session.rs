@@ -7562,6 +7562,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let doc = self.engine.document();
         self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(doc, doc.working.occurrence, self.localization());
         self.state.layer_tools.add_filter = doc.working.occurrence.and_then(|id| self.layer_filter_menu(id));
+        self.state.layer_tools.blend_menu = self.state.layer_tools.editing_layer.as_ref().and_then(|layer| self.layer_blend_menu(layer.id).ok());
         if self.selection_masks.quick() {
             let row = LayerState {
                 id: 0, selection_layer: true, quick_mask: true, can_rename: false, has_thumbnail: true,
@@ -7580,6 +7581,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.layer_tools.editing_layer = Some(row.clone());
             self.state.layers.insert(0, row);
             self.state.layer_tools.controls = LayerControls::default();
+            self.state.layer_tools.blend_menu = None;
             self.state.layer_tools.attachment = crate::layer_relationships::attachment_control(doc, None, self.localization());
         }
         let doc = self.engine.document();

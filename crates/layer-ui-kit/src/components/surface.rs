@@ -1,8 +1,8 @@
 use ctk::{Border, ButtonCatalog, GripDots, IconButton, Interaction, PaintCtx, SurfaceCatalog};
-use ctk_scene::{ClipId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
+use ctk_scene::{ClipId, Color, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
 
 use crate::components::controls::paint_text_styled;
-use crate::theme::{CapyButton, CapySurface, CapyTheme, selected_if};
+use crate::theme::{CapyButton, CapySurface, CapyTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassState {
@@ -37,14 +37,31 @@ pub fn header_pill<T, O>(
     radius: f32,
     glass: GlassState,
 ) {
-    glass_surface(ctx, theme, class, rect, Radii::uniform(radius), ShapeKind::Squircle, glass);
+    let style = theme.surface_style(class, ctx.tone);
+    if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 && style.shadow.blur_radius <= 0.0 {
+        return;
+    }
+    ctx.glass_surface(
+        rect,
+        Radii::uniform(radius),
+        ShapeKind::Squircle,
+        style,
+        glass.mode,
+        glass.include_in_backdrops,
+    );
 }
 
 pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
     let style = theme.surface_style(CapySurface::HeaderBar, ctx.tone);
+    if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 {
+        return;
+    }
     let radii = Radii::uniform(style.radius);
     ctx.declare(rect)
-        .radii(radii).glass(style.tint, GlassMode::StillContentBlur).border(style.border).finish();
+        .radii(radii)
+        .glass(style.tint, GlassMode::StillContentBlur)
+        .border(style.border)
+        .finish();
     ctx.push_still_backdrop(rect, radii);
     ctx.record_damage(rect);
 }
@@ -82,6 +99,7 @@ pub fn sheet_surface_clipped<T, O>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn zen_button<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -89,14 +107,35 @@ pub fn zen_button<T, O>(
     icon: &'static str,
     preferred_icon_size: f32,
     zen_mode: bool,
+    state: Interaction,
     glass: GlassState,
 ) {
-    let surface_class = if zen_mode { CapySurface::ZenButtonActive } else { CapySurface::ZenButton };
-    header_pill(ctx, theme, surface_class, rect, rect.width.min(rect.height) * 0.5, glass);
-    let btn_class = if zen_mode { CapyButton::Accent } else { CapyButton::Ghost };
-    let icon_color = theme.button_style(btn_class, ctx.tone, selected_if(zen_mode)).icon_color;
-    let sz = preferred_icon_size.min(rect.width - theme.metrics.spacing.md).max(theme.metrics.icon.sm);
-    ctx.declare(rect).icon(icon, icon_color, Some(sz)).finish();
+    let radius = rect.width.min(rect.height) * 0.5;
+    if zen_mode {
+        header_pill(ctx, theme, CapySurface::ZenButtonActive, rect, radius, glass);
+    }
+    let btn_class = if zen_mode { CapyButton::Accent } else { CapyButton::Header };
+    let effective = state.with(Interaction::SELECTED, zen_mode);
+    let style = theme.button_style(btn_class, ctx.tone, effective);
+    if !zen_mode && (style.fill.0[3] > 0.0 || style.focus_ring.is_some()) {
+        ctx.declare(rect)
+            .shape(ShapeKind::Circle)
+            .radius(radius)
+            .fill(style.fill)
+            .border(style.border)
+            .focus_ring(style.focus_ring)
+            .finish();
+    } else if let Some(ring) = style.focus_ring {
+        ctx.declare(rect)
+            .shape(ShapeKind::Circle)
+            .radius(radius)
+            .focus_ring(Some(ring))
+            .finish();
+    }
+    let sz = preferred_icon_size
+        .min(rect.width - theme.metrics.spacing.md)
+        .max(theme.metrics.icon.sm);
+    ctx.declare(rect).icon(icon, style.icon_color, Some(sz)).finish();
 }
 
 pub fn header_icon<T, O>(
@@ -105,15 +144,16 @@ pub fn header_icon<T, O>(
     rect: Rect,
     icon: &'static str,
     preferred_icon_size: f32,
+    state: Interaction,
 ) {
     IconButton {
-        class: CapyButton::Ghost,
+        class: CapyButton::Header,
         rect,
         icon,
         preferred_size: preferred_icon_size,
         inset: theme.metrics.spacing.lg,
         min_size: theme.metrics.icon.chevron,
-        state: Interaction::NONE,
+        state,
     }
     .paint(ctx, theme);
 }
@@ -131,7 +171,10 @@ pub fn header_centered_text<T, O>(
     let style = theme.body_type(size, lh);
     let color = if secondary { theme.palette.secondary_text } else { theme.palette.text };
     let tr = Rect::new(
-        rect.x + pad_x, rect.y + (rect.height - lh) * 0.5, (rect.width - pad_x * 2.0).max(8.0), lh,
+        rect.x + pad_x,
+        rect.y + (rect.height - lh) * 0.5,
+        (rect.width - pad_x * 2.0).max(8.0),
+        lh,
     );
     paint_text_styled(ctx, tr, text, style, color, TextAlign::Center, Some(1));
 }
@@ -143,10 +186,22 @@ pub fn collapsed_column_icon<T, O>(
     radii: Radii,
     icon: &'static str,
     open: bool,
+    state: Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    if open {
-        ctx.declare(rect).radii(radii).fill(c.selection).border(theme.std_border(c.accent)).finish();
+    let base = if open { c.selection } else { Color::TRANSPARENT };
+    let fill = theme.state_tint(base, state, 0.08, 0.16);
+    if fill.0[3] > 0.0 || state.contains(Interaction::FOCUS_VISIBLE) {
+        ctx.declare(rect)
+            .radii(radii)
+            .fill(fill)
+            .border(theme.high_contrast_border())
+            .focus_ring(state.contains(Interaction::FOCUS_VISIBLE).then_some(ctk::FocusRing {
+                color: c.accent,
+                width: m.border.thumb,
+                offset: 2.0,
+            }))
+            .finish();
     }
     let sz = m.icon.md.min(rect.width - m.spacing.md).max(m.icon.xs);
     ctx.declare(rect).icon(icon, if open { c.accent } else { c.text }, Some(sz)).finish();

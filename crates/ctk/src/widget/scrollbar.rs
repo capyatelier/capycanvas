@@ -38,6 +38,32 @@ impl<C: Copy> Scrollbar<C> {
         Some(Rect::new(self.viewport.max_x() - thickness - inset, thumb_y, thickness, thumb_h))
     }
 
+    pub fn track_click_offset(&self, click_y: f32, inset: f32, min_len: f32) -> Option<f32> {
+        let thumb = self.thumb_rect(6.0, inset, min_len)?;
+        let max_scroll = (self.content_height - self.viewport.height).max(0.0);
+        let page = (self.viewport.height * 0.85).max(16.0);
+        let next = if click_y < thumb.y {
+            self.offset_y - page
+        } else if click_y > thumb.max_y() {
+            self.offset_y + page
+        } else {
+            return None;
+        };
+        Some(next.clamp(0.0, max_scroll))
+    }
+
+    pub fn drag_offset(&self, start_offset: f32, delta_y: f32, inset: f32, min_len: f32) -> f32 {
+        let max_scroll = (self.content_height - self.viewport.height).max(0.0);
+        if max_scroll <= 0.0 {
+            return 0.0;
+        }
+        let track_h = (self.viewport.height - inset * 2.0).max(1.0);
+        let ratio = (self.viewport.height / self.content_height).clamp(0.0, 1.0);
+        let thumb_h = (track_h * ratio).clamp(min_len.min(track_h), track_h);
+        let travel = (track_h - thumb_h).max(1.0);
+        (start_offset + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll)
+    }
+
     pub fn paint<T, O, Th: ScrollbarCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
@@ -45,11 +71,17 @@ impl<C: Copy> Scrollbar<C> {
     ) -> Option<Rect> {
         let style = theme.scrollbar_style(self.class, ctx.tone, self.state);
         let thumb = self.thumb_rect(style.thickness, 2.0, 20.0)?;
+        let r = Radii::uniform(style.thickness * 0.5);
         if style.track_fill.0[3] > 0.0 {
-            let track = Rect::new(thumb.x, self.viewport.y + 2.0, style.thickness, (self.viewport.height - 4.0).max(0.0));
-            ctx.declare(track).radii(Radii::uniform(3.0)).fill(style.track_fill).finish();
+            let track = Rect::new(
+                thumb.x,
+                self.viewport.y + 2.0,
+                style.thickness,
+                (self.viewport.height - 4.0).max(0.0),
+            );
+            ctx.declare(track).radii(r).fill(style.track_fill).finish();
         }
-        ctx.declare(thumb).radii(Radii::uniform(3.0)).fill(style.thumb_fill).finish();
+        ctx.declare(thumb).radii(r).fill(style.thumb_fill).finish();
         Some(thumb)
     }
 }

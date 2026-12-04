@@ -15,13 +15,16 @@ pub use icons::capy_icons;
 pub use theme::{
     BUBBLE_SPRING, CAPY_ICONS, CAPY_METRICS, CapyActionBar, CapyButton, CapyCheckbox, CapyClass,
     CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySeparator, CapySlider, CapySurface,
-    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, bounds_to_rect,
-    color_from_glass, color_from_hex, default_platform, metric_style_tag, platform_tag,
-    rect_to_bounds, selected_if,
+    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
+    bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
+    platform_tag, rect_to_bounds, selected_if,
 };
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use ctk::{
         ActionBarCatalog, ButtonCatalog, CheckboxCatalog, ColorTokens, DefaultTheme, DialogCatalog,
         Interaction, MenuButtonCatalog, MenuCatalog, ScrollbarCatalog, SegmentedCatalog,
@@ -61,6 +64,23 @@ mod tests {
     }
 
     #[test]
+    fn layer_ui_kit_single_source_and_state_boundary_scan() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let theme_src = fs::read_to_string(root.join("theme.rs")).expect("read theme.rs");
+        assert!(
+            !theme_src.contains("Color(["),
+            "theme.rs must derive every color from ThemePalette, never hardcoded Color([...]) arrays"
+        );
+        for file in ["surface.rs", "controls.rs", "layer_row.rs", "bubble.rs"] {
+            let src = fs::read_to_string(root.join("components").join(file)).expect("read component");
+            assert!(
+                !src.contains("Interaction::NONE"),
+                "components/{file} must accept live Interaction state instead of hardcoding Interaction::NONE"
+            );
+        }
+    }
+
+    #[test]
     fn capy_theme_preserves_metrics_and_palette_across_platforms() {
         let m = CAPY_METRICS;
         let expected = [
@@ -82,10 +102,17 @@ mod tests {
             (m.prop_toggle_height, 20.0),
             (m.prop_toggle_knob_diameter, 16.0),
             (m.dirty_expand_pad, 4.0),
+            (m.layer_row_height, 36.0),
+            (m.layer_row_stride(), 40.0),
+            (m.brush_row_height, 54.0),
+            (metrics::layers::SWIPE_ACTION_WIDTH, 72.0),
         ];
         for (i, &(actual, want)) in expected.iter().enumerate() {
             assert_eq!(actual.to_bits(), f32::to_bits(want), "metric {i}");
         }
+        assert!((m.typography.body.size - 14.666667).abs() < 1e-4);
+        assert_eq!(m.typography.label.weight, 500.0);
+        assert_eq!(m.typography.header.weight, 700.0);
 
         for platform in [
             Platform::Gtk,
@@ -101,6 +128,9 @@ mod tests {
                 let theme = CapyTheme::for_theme(&settings, mode, platform);
                 let c = theme.palette;
                 assert_eq!(c.dark, mode == Theme::Dark);
+                assert_eq!(c.surround, color_from_hex(p.bg, 1.0));
+                assert_eq!(c.popup_surface, color_from_hex(p.panel, 1.0));
+                assert_eq!(c.text_input_fill, color_from_hex(p.input, 1.0));
                 assert_eq!(c.surface, color_from_glass(p.glass.panel));
                 assert_eq!(c.surface_strip, color_from_glass(p.glass.strip));
                 assert_eq!(c.surface_subtle, color_from_glass(p.glass.chip));
@@ -110,8 +140,41 @@ mod tests {
                 assert_eq!(c.text, color_from_hex(p.text, 1.0));
                 assert_eq!(c.accent, color_from_hex(p.accent, 1.0));
                 assert_eq!(c.accent_fg, color_from_hex(p.accent_foreground, 1.0));
+                assert_eq!(c.checker_light, color_from_hex(p.checker_light, 1.0));
+                assert_eq!(c.checker_dark, color_from_hex(p.checker_dark, 1.0));
                 assert_eq!(c.destructive.0[3], 1.0);
             }
+        }
+    }
+
+    #[test]
+    fn capy_theme_surfaces_sliders_and_high_contrast_match_gtk_rules() {
+        let dark = CapyTheme::dark_default();
+        let light = CapyTheme::light_default();
+        for theme in [dark, light] {
+            let panel = theme.surface_style(CapySurface::Panel, SurfaceTone::Glass);
+            assert_eq!(panel.border.width, 0.0);
+            let hc_panel = theme.with_high_contrast(true).surface_style(CapySurface::Panel, SurfaceTone::Glass);
+            assert!(hc_panel.border.width > 0.0);
+
+            let header = theme.surface_style(CapySurface::HeaderBar, SurfaceTone::Glass);
+            assert_eq!(header.tint.0[3], 0.0);
+            assert_eq!(header.border.width, 0.0);
+
+            let slider = theme.slider_style(CapySlider::Labeled, SurfaceTone::Opaque, Interaction::NONE);
+            assert_eq!(slider.track_height, 4.0);
+            assert_eq!(slider.thumb_diameter, 0.0);
+
+            let wc_idle = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::NONE);
+            let wc_hov = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::HOVER);
+            let wc_pre = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::PRESSED);
+            let wc_foc = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
+            let wc_dis = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::DISABLED);
+            assert!((wc_idle.disc_fill.0[3] - 0.08).abs() < 1e-4);
+            assert!((wc_hov.disc_fill.0[3] - 0.14).abs() < 1e-4);
+            assert!((wc_pre.disc_fill.0[3] - 0.22).abs() < 1e-4);
+            assert_eq!(wc_dis.disc_fill.0[3], 0.0);
+            assert!(wc_foc.focus_ring.is_some());
         }
     }
 

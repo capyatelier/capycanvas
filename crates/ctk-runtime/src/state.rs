@@ -4,10 +4,10 @@ use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMono
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectGestureBinding, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyPress, MouseButton, PointerPhase, ScrollAreaKey, ScrollFlingAnim, TiledEdges,
-    WindowCapabilities, WindowChromeState, select_scrollable_index,
+    KeyModifiers, KeyPress, PointerPhase, PointerSource, ScrollAreaKey, ScrollFlingAnim,
+    TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
-use ctk_scene::{HitTestRegions, Rect, SceneTransaction, TransformId};
+use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, TransformId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -156,6 +156,7 @@ pub struct SharedTelemetry {
     pub popup_frames: Mutex<Vec<PopupFrameSample>>,
     pub action_to_snapshot_ns: Mutex<Vec<u64>>,
     pub newest_ui_input_ns: AtomicU64,
+    pub current_cursor: Mutex<CursorIcon>,
     pub(crate) observed_pointer: Mutex<Option<[f32; 2]>>,
     pub(crate) next_feedback_seq: AtomicU64,
     pub(crate) swapchain_reconfigures: AtomicU64,
@@ -174,6 +175,7 @@ impl Default for SharedTelemetry {
             popup_frames: Mutex::new(Vec::new()),
             action_to_snapshot_ns: Mutex::new(Vec::new()),
             newest_ui_input_ns: AtomicU64::new(0),
+            current_cursor: Mutex::new(CursorIcon::Default),
             observed_pointer: Mutex::new(None),
             next_feedback_seq: AtomicU64::new(1),
             swapchain_reconfigures: AtomicU64::new(0),
@@ -189,6 +191,7 @@ impl Default for SharedTelemetry {
 pub(crate) enum DirectContact {
     Pointer,
     Touch(u64),
+    Pen(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +301,12 @@ pub struct UiOwned {
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
 }
 
+impl UiOwned {
+    pub fn set_hit_regions(&self, regions: HitTestRegions) {
+        self.hit_regions.store(Arc::new(regions));
+    }
+}
+
 pub struct CompositorOwned {
     pub ui_clock: Arc<dyn PresentationClock>,
     pub ui_latch: Mutex<UiLatchPacer>,
@@ -363,6 +372,10 @@ impl RuntimeCore {
 
     pub fn now_ns(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    pub(crate) fn on_wait_timeout(&self, deadline_ns: u64) {
+        self.clock.on_wait_timeout(deadline_ns);
     }
 }
 
@@ -529,17 +542,22 @@ pub enum ShellUiMsg {
     WindowChrome(WindowChromeState),
     Pointer {
         phase: PointerPhase,
-        button: MouseButton,
+        source: PointerSource,
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         input_ns: u64,
         input_seq: u64,
     },
     PointerSecondary {
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
     },
     PointerHover {
         position_logical: Option<[f32; 2]>,
+        source: Option<PointerSource>,
+        modifiers: KeyModifiers,
         input_ns: u64,
     },
     PopupPointerMotion {
@@ -573,6 +591,7 @@ pub enum ShellUiMsg {
     Scroll {
         position_logical: [f32; 2],
         delta_logical: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
         input_seq: u64,
     },
@@ -617,29 +636,39 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
             ShellUiMsg::WindowChrome(c) => UiMsg::WindowChrome(c),
             ShellUiMsg::Pointer {
                 phase,
-                button,
+                source,
                 position_logical,
+                modifiers,
+                press_serial,
                 input_ns,
                 input_seq,
             } => UiMsg::Pointer {
                 phase,
-                button,
+                source,
                 position_logical,
+                modifiers,
+                press_serial,
                 input_ns,
                 input_seq,
             },
             ShellUiMsg::PointerSecondary {
                 position_logical,
+                modifiers,
                 input_ns,
             } => UiMsg::PointerSecondary {
                 position_logical,
+                modifiers,
                 input_ns,
             },
             ShellUiMsg::PointerHover {
                 position_logical,
+                source,
+                modifiers,
                 input_ns,
             } => UiMsg::PointerHover {
                 position_logical,
+                source,
+                modifiers,
                 input_ns,
             },
             ShellUiMsg::PopupPointerMotion {
@@ -678,11 +707,13 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
             ShellUiMsg::Scroll {
                 position_logical,
                 delta_logical,
+                modifiers,
                 input_ns,
                 input_seq,
             } => UiMsg::Scroll {
                 position_logical,
                 delta_logical,
+                modifiers,
                 input_ns,
                 input_seq,
             },
@@ -699,17 +730,22 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     WindowChrome(WindowChromeState),
     Pointer {
         phase: PointerPhase,
-        button: MouseButton,
+        source: PointerSource,
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
+        press_serial: Option<u32>,
         input_ns: u64,
         input_seq: u64,
     },
     PointerSecondary {
         position_logical: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
     },
     PointerHover {
         position_logical: Option<[f32; 2]>,
+        source: Option<PointerSource>,
+        modifiers: KeyModifiers,
         input_ns: u64,
     },
     PopupPointerMotion {
@@ -745,6 +781,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     Scroll {
         position_logical: [f32; 2],
         delta_logical: [f32; 2],
+        modifiers: KeyModifiers,
         input_ns: u64,
         input_seq: u64,
     },
@@ -780,6 +817,7 @@ pub enum ShellCmd {
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),
     SetTitle(String),
+    SetCursor(CursorIcon),
     OpenPopup(PopupOpenSpec),
     ClosePopup(PopupSlot),
     SetImeState(ImeCursorState),

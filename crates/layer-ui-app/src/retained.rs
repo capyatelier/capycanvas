@@ -1,11 +1,11 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ctk::{DepGenerations, DepMask};
+use ctk::{DepGenerations, DepMask, LocalHit};
 pub use ctk::rect_bits;
 use layer_ui::{CommandState, UiSnapshot};
 
-use crate::hit::{ComponentKey, HitTarget};
+use crate::hit::ComponentKey;
 use crate::panels::PanelDeps;
 
 const DEP_HEADER: u8 = 32;
@@ -50,6 +50,7 @@ impl StateGenerations {
     pub fn bump_deps(&mut self, mask: PanelDeps) { self.gens.bump(panel_deps_mask(mask)); }
     pub fn bump_all_deps(&mut self) { self.gens.bump(PANEL_DEPS_MASK); }
     pub fn bump_glass(&mut self) { self.gens.bump_bit(DEP_GLASS); }
+    pub fn glass(&self) -> u64 { self.gens.stamp(CHROME_DEP_GLASS) }
     pub fn bump_theme_and_header(&mut self) { self.gens.bump(CHROME_DEP_THEME | CHROME_DEP_HEADER); }
     pub fn stamp(&self, mask: DepMask) -> u64 { self.gens.stamp(mask) }
     pub fn stamp_with<T: Hash>(&self, mask: DepMask, extra: T) -> u64 { self.gens.stamp_with(mask, extra) }
@@ -235,6 +236,6 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
         || prev.iter().zip(next.iter()).any(|(a, b)| a.id != b.id || a.selected != b.selected)
 }
 
-pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey>;
-pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey>;
-pub type CapyPaintCtx<'a> = ctk::PaintCtx<'a, HitTarget, ComponentKey>;
+pub type RetainedSubtree = ctk::RetainedSubtree<LocalHit, ComponentKey>;
+pub type SubtreeBuilder = ctk::SubtreeBuilder<LocalHit, ComponentKey>;
+pub type CapyPaintCtx<'a> = ctk::PaintCtx<'a, LocalHit, ComponentKey>;

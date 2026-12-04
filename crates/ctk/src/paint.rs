@@ -1,21 +1,28 @@
+use std::cell::RefCell;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use accesskit::{Node, NodeId};
 use ctk_scene::{
-    ClipId, ClipNode, Color, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle, FontFamilyKind,
-    GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode, ShadowCutout, ShapeKind,
-    Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextRun, TextTruncate, TransformId,
+    ClipId, ClipNode, Color, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
+    FontFamilyKind, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
+    ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
+    TextRun, TextStyle, TextTruncate, TransformId,
 };
 
 use crate::a11y::FocusPriority;
+use crate::focus::FocusEntry;
 use crate::glass::StillBackdropRect;
 use crate::hit::in_scroll_hit_range;
 use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
 use crate::retained::{SubtreeBuilder, SubtreeTransform};
-use crate::style::{Border, FocusRing, GlassSurfaceStyle, Shadow, SurfaceTone, TypeStyle};
+use crate::style::{
+    Border, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
+    SurfaceTone, TypeStyle, with_shared_measurer,
+};
 use crate::tree::StableTransformPool;
+use crate::widget::scrollbar::Scrollbar;
 use crate::widget::slider::slider_thumb_offset;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +52,13 @@ pub struct RingArcSpec {
     pub round_caps: bool, pub align: StrokeAlign, pub color: Color,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassArcSpec {
+    pub center: [f32; 2], pub radius: f32, pub thickness: f32,
+    pub start_angle: f32, pub sweep_angle: f32,
+    pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub mode: GlassMode,
+}
+
 pub struct PaintCtx<'a, T = (), O = ()> {
     pub(crate) out: &'a mut SubtreeBuilder<T, O>,
     pub transform: TransformId,
@@ -52,21 +66,50 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     pub effect: EffectId,
     pub tone: SurfaceTone,
     pub interactive: bool,
+    pub show_scrollbars: bool,
     scroll: Option<ActiveScroll>,
+    measurer: Option<&'a RefCell<CachedTextMeasurer>>,
 }
 
 impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn from_builder(out: &'a mut SubtreeBuilder<T, O>) -> Self {
         Self {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            tone: SurfaceTone::Opaque, interactive: true, scroll: None,
+            tone: SurfaceTone::Opaque, interactive: true, show_scrollbars: true,
+            scroll: None, measurer: None,
         }
+    }
+
+    pub fn with_measurer(mut self, measurer: &'a RefCell<CachedTextMeasurer>) -> Self {
+        self.measurer = Some(measurer);
+        self
     }
 
     pub fn reborrow(&mut self) -> PaintCtx<'_, T, O> {
         PaintCtx {
             out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
-            tone: self.tone, interactive: self.interactive, scroll: self.scroll,
+            tone: self.tone, interactive: self.interactive, show_scrollbars: self.show_scrollbars,
+            scroll: self.scroll, measurer: self.measurer,
+        }
+    }
+
+    pub fn measure_text(&self, text: &str, style: TypeStyle, max_width: Option<f32>) -> Size {
+        let req = TextMeasureRequest::new(
+            text,
+            TextStyle::new(style.size)
+                .with_weight(style.weight)
+                .with_line_height(Some(style.line_height / style.size.max(1.0))),
+        )
+        .with_max_width(max_width);
+        match self.measurer {
+            Some(cell) => cell.borrow_mut().measure(req),
+            None => with_shared_measurer(|m| m.measure(req)),
+        }
+    }
+
+    pub fn register_focus(&mut self, entry: FocusEntry) {
+        if self.interactive {
+            self.out.push_focus_entry(entry);
         }
     }
 
@@ -222,6 +265,23 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.scroll = guard.prev_scroll;
     }
 
+    pub fn end_scroll_with_bar<C: Copy, Th: ScrollbarCatalog<Class = C>>(
+        &mut self,
+        guard: ScrollGuard,
+        viewport: Rect,
+        content_height: f32,
+        class: C,
+        state: Interaction,
+        theme: &Th,
+    ) -> Option<Rect> {
+        let offset_y = guard.scope.offset_y;
+        self.end_scroll(guard);
+        if !self.show_scrollbars || content_height <= viewport.height + 1.0 {
+            return None;
+        }
+        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme)
+    }
+
     pub fn with_scroll<R, K: Eq + Hash>(
         &mut self,
         pool: &StableTransformPool<K>,
@@ -253,18 +313,68 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         Some(world)
     }
 
+    pub fn hit_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) -> Option<Rect> {
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        self.out.hits.push_cursor(world, cursor, true, sid, target);
+        Some(world)
+    }
+
+    pub fn shaped_hit(
+        &mut self,
+        rect: Rect,
+        shape: ShapeKind,
+        radii: Radii,
+        cursor: CursorIcon,
+        target: T,
+    ) -> Option<Rect> {
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        self.out.hits.push_shaped(world, shape, radii, cursor, true, sid, target);
+        Some(world)
+    }
+
     pub fn circle_hit(&mut self, rect: Rect, target: T) -> Option<Rect> {
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_circle(world, true, sid, target);
         Some(world)
     }
 
+    pub fn circle_hit_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) -> Option<Rect> {
+        self.shaped_hit(rect, ShapeKind::Circle, Radii::ZERO, cursor, target)
+    }
+
     pub fn hit_unconditional(&mut self, rect: Rect, target: T) {
         self.out.hits.push(rect, true, None, target);
     }
 
+    pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
+        self.out.hits.push_cursor(rect, cursor, true, None, target);
+    }
+
+    pub fn hit_unconditional_shaped(
+        &mut self,
+        rect: Rect,
+        shape: ShapeKind,
+        radii: Radii,
+        cursor: CursorIcon,
+        target: T,
+    ) {
+        self.out.hits.push_shaped(rect, shape, radii, cursor, true, None, target);
+    }
+
     pub fn hit_raw(&mut self, rect: Rect, scroll_id: Option<ScrollId>, target: T) {
         if self.interactive { self.out.hits.push(rect, true, scroll_id, target); }
+    }
+
+    pub fn hit_raw_cursor(
+        &mut self,
+        rect: Rect,
+        scroll_id: Option<ScrollId>,
+        cursor: CursorIcon,
+        target: T,
+    ) {
+        if self.interactive {
+            self.out.hits.push_cursor(rect, cursor, true, scroll_id, target);
+        }
     }
 
     pub fn a11y(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
@@ -312,6 +422,19 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             .finish();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_surface_with_cutout(
+        &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
+        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+        cutout: ShadowCutout,
+    ) {
+        if include_in_backdrops { self.push_still_backdrop(rect, radii); }
+        self.declare(rect)
+            .shape(shape).radii(radii).shadow(style.shadow).shadow_cutout(cutout)
+            .glass(style.tint, mode).border(style.border)
+            .finish();
+    }
+
     pub fn sheet_surface(
         &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
@@ -321,8 +444,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             outer = outer.union(cr);
             self.declare(cr).glass(style.tint, mode).finish();
             if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO); }
+            let cutout = ShadowCutout { rect: cr, radii: Radii::ZERO, shape: ShapeKind::Squircle };
+            self.glass_surface_with_cutout(
+                rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, cutout,
+            );
+        } else {
+            self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops);
         }
-        self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops);
         self.set_base_rect(outer, true);
         self.push_clip(self.clip, rect, radii, self.transform)
     }
@@ -332,6 +460,15 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             center: s.center, radius: s.radius, thickness: s.thickness,
             start_angle: s.start_angle, sweep_angle: s.sweep_angle,
             round_caps: s.round_caps, align: s.align, color: s.color.0,
+            transform: self.transform, clip: self.clip, effect: self.effect,
+        });
+    }
+
+    pub fn glass_arc(&mut self, s: GlassArcSpec) {
+        self.out.list.push(DrawCmd::GlassArc {
+            center: s.center, radius: s.radius, thickness: s.thickness,
+            start_angle: s.start_angle, sweep_angle: s.sweep_angle,
+            round_caps: s.round_caps, align: s.align, tint: s.tint.0, mode: s.mode,
             transform: self.transform, clip: self.clip, effect: self.effect,
         });
     }
@@ -349,14 +486,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             fill: None, fill_style: None, concave_fillet: false,
             border: None, stroke: None, focus_ring: None,
             shadow: None, shadow_spread: 0.0, shadow_cutout: None,
-            glass: None, image: None, icon: None, hit: None,
+            glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
             text: None, text_family: FontFamilyKind::SansSerif,
             text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
         }
     }
 }
 
-enum ElementHit<T> { Rect(T), Circle(T) }
+enum ElementHit<T> { Rect(T), Circle(T), Shaped(T) }
 
 pub struct Element<'p, 'a, T = (), O = ()> {
     ctx: &'p mut PaintCtx<'a, T, O>,
@@ -381,6 +518,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     max_lines: Option<u32>,
     icon: Option<(IconId, Color, Option<f32>)>,
     hit: Option<ElementHit<T>>,
+    cursor: CursorIcon,
 }
 
 impl<T, O> Element<'_, '_, T, O> {
@@ -443,6 +581,14 @@ impl<T, O> Element<'_, '_, T, O> {
     pub fn hit(mut self, target: T) -> Self { self.hit = Some(ElementHit::Rect(target)); self }
     pub fn circle_hit(mut self, target: T) -> Self {
         self.hit = Some(ElementHit::Circle(target));
+        self
+    }
+    pub fn shaped_hit(mut self, target: T) -> Self {
+        self.hit = Some(ElementHit::Shaped(target));
+        self
+    }
+    pub fn cursor(mut self, cursor: CursorIcon) -> Self {
+        self.cursor = cursor;
         self
     }
     pub fn a11y(self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) -> Self {
@@ -509,11 +655,10 @@ impl<T, O> Element<'_, '_, T, O> {
             });
         }
         if let Some(ring) = self.focus_ring && ring.width > 0.0 && ring.color.0[3] > 0.0 {
-            let ring_radii =
-                Radii(self.radii.0.map(|r| if r > 0.0 { r + ring.offset } else { 0.0 }));
-            list.push(DrawCmd::QuadSdf {
-                rect: world.expand(ring.offset), radii: ring_radii, shape: self.shape,
-                fill: [0.0; 4], border_color: ring.color.0, border_width: ring.width,
+            list.push(DrawCmd::StrokeQuad {
+                rect: world, radii: self.radii, shape: self.shape,
+                color: ring.color.0, width: ring.width, offset: ring.offset,
+                align: StrokeAlign::Outside,
                 transform: tx, clip, effect,
             });
         }
@@ -540,8 +685,11 @@ impl<T, O> Element<'_, '_, T, O> {
             list.push(DrawCmd::TextRun(run));
         }
         match self.hit {
-            Some(ElementHit::Rect(t)) => self.ctx.hit(world, t),
-            Some(ElementHit::Circle(t)) => self.ctx.circle_hit(world, t),
+            Some(ElementHit::Rect(t)) => self.ctx.hit_cursor(world, self.cursor, t),
+            Some(ElementHit::Circle(t)) => self.ctx.circle_hit_cursor(world, self.cursor, t),
+            Some(ElementHit::Shaped(t)) => {
+                self.ctx.shaped_hit(world, self.shape, self.radii, self.cursor, t)
+            }
             None => None,
         }
     }
