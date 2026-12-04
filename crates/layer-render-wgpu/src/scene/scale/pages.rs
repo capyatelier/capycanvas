@@ -1370,7 +1370,7 @@ mod tests {
         frame
     }
     fn demanded_pages(rows:&[u32])->(layer_core::Document,WgpuRasterizer,Vec<Vec<Key>>,layer_core::MemoryOwner) {
-        let document=super::super::tests::document_at([1024,512]);let frame=full_view(&document);
+        let document=super::super::tests::document_at([1536,1024]);let frame=full_view(&document);
         let mut r=crate::memory::memory_tests::renderer(document.composition().color,layer_core::DeviceMemoryFacts {budget_bytes:Some(2<<30),..Default::default()}).unwrap();
         crate::test_support::submit_settled(&mut r,frame);crate::test_support::complete(&r);
         let rows=rows.iter().map(|&y|(0..256).map(|x|indexed_key([x,y],0)).collect::<Vec<_>>()).collect::<Vec<_>>();
@@ -1404,11 +1404,12 @@ mod tests {
     fn a_frame_waiting_on_a_refused_restore_releases_the_pages_its_last_frame_demanded() {
         let (document,mut r,rows,_pinned)=demanded_pages(&[200]);
         let target=document.active_target().unwrap();
-        let dabs=(0..8).map(|n|crate::tests::test_dab([(n%4*PAGE_SIZE+128) as f32,(n/4*PAGE_SIZE+128) as f32],[1.,0.,1.,1.],1.)).collect::<Vec<_>>();
+        let dabs=(0..24).map(|n|crate::tests::test_dab([(n%6*PAGE_SIZE+128) as f32,(n/6*PAGE_SIZE+128) as f32],[1.,0.,1.,1.],1.)).collect::<Vec<_>>();
         let damage=dabs.iter().copied().map(layer_render::Dab::bounds).fold(layer_core::Rect::EMPTY,layer_core::Rect::union);
         let batch=layer_render::DabBatch {dab_count:dabs.len() as u32,kind:layer_render::DabBatchKind::Preview,
-            ..crate::test_support::dab_batch(target,crate::tests::test_style(crate::BrushExecution::Dry),damage)};
+            ..crate::test_support::dab_batch(target,crate::tests::test_style(crate::BrushExecution::Wet),damage)};
         let frame=FramePacket {dabs:&dabs,dab_batches:std::slice::from_ref(&batch),..full_view(&document)};
+        let _retiring=r.raster_tiers.raster.heap().retire();
         let refused=Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency));
         let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
         while r.restore_preparation()!=refused {

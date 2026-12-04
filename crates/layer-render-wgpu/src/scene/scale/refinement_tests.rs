@@ -36,19 +36,25 @@ fn display_level_updates_and_dirty_regions_batch_compute_passes() {
     let frame = FramePacket { composite_all: false, ..frame };
     scene.scale_sources.prepare(&r, frame, &[]);
     assert_eq!(cache.plan.level, 2);
-    let before=cache.coverage_snapshot();
-    for coordinate in [[0,0],[7,7]] {assert!(before.matching.covers(page_rect(coordinate)));}
-    evict_composite_pages(&cache,&[[0,0],[7,7]].map(page_rect));
-    let stale=cache.coverage_snapshot();
+    let cells=[[0,0],[1,1]].map(|coordinate|pages::bounds(coordinate,2,[2048;2]));
+    let before=cache.window_coverage_snapshot();
+    for region in cells {assert!(before.matching.covers(region));}
+    evict_composite_pages(&cache,&cells);
+    for region in cells {cache.evict_window(region);}
+    let stale=cache.window_coverage_snapshot();
     assert!(cache.pixels.committed_root().is_some());
-    for coordinate in [[0,0],[7,7]] {assert!(!stale.matching.covers(page_rect(coordinate)));}
+    for region in cells {assert!(!stale.matching.covers(region));}
     r.metrics.frame_composited_pages.clear();
     let mut commands = RegionRecords::new(&r);
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let mut work = crate::test_support::work(false);
     let mut encoding = Encoding { encoder: &mut encoder, commands: &mut commands, retained:0, budget:&mut work };
     cache.render_graph(&mut scene, &mut r, frame, &mut encoding, Destination::View).unwrap();
-    assert_eq!(r.metrics.frame_composited_pages, vec![(2, [0, 0]), (2, [7, 7])]);
+    let mut expected_pages: Vec<_> = cells.into_iter().flat_map(page_coordinates).map(|coordinate| (2, coordinate)).collect();
+    expected_pages.sort_unstable();
+    let mut actual_pages = r.metrics.frame_composited_pages.clone();
+    actual_pages.sort_unstable();
+    assert_eq!(actual_pages, expected_pages);
     assert_eq!(encoder.pass_count(), 2, "distant dirty pages share composition and display reduction passes");
     r.uploads.finish(&encoder);
     encoder.submit(&r.queue);

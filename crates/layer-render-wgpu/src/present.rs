@@ -2412,7 +2412,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "demanded bake dependencies must finish");
                 std::thread::yield_now();
             }
-            renderer.submit(packet).unwrap();
+            crate::test_support::submit_settled(&mut renderer, packet);
             if let Some(batch) = &batch {
                 assert!(!document.target_raster(batch.target).unwrap().wait_data().unwrap().tiles.is_empty());
             }

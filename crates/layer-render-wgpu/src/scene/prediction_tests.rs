@@ -155,7 +155,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
             let dabs=[crate::tests::test_dab([128.;2],[0.2,0.4,0.6,1.],1.)];
             let mut batches = Vec::new();
             if case == "future masked Flow" {
-                let mut batch = crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Dry), layer_core::Rect::from_extent([256; 2]));
+                let mut batch = crate::test_support::dab_batch(target, crate::tests::test_style(BrushExecution::Wet), layer_core::Rect::from_extent([256; 2]));
                 batch.kind = DabBatchKind::Preview;
                 batches.push(batch);
             }
@@ -168,7 +168,7 @@ fn prediction_covers_normal_and_fallback_fragment_bindings() {
             }
             if matches!(case, "masked Flow" | "future masked Flow") {
                 let mut batch=frame.dab_batches.iter().find(|batch|batch.kind==DabBatchKind::Preview).cloned()
-                    .unwrap_or_else(||crate::test_support::dab_batch(target,crate::tests::test_style(BrushExecution::Dry),dabs[0].bounds()));
+                    .unwrap_or_else(||crate::test_support::dab_batch(target,crate::tests::test_style(BrushExecution::Wet),dabs[0].bounds()));
                 batch.kind=DabBatchKind::Preview;
                 let declaration=Arc::new(PreviewDeclaration::from_scene(FramePacket {dab_batches:std::slice::from_ref(&batch),..frame},
                     Default::default(),Default::default(),PreviewQuality::default(),None,None).unwrap().unwrap());
