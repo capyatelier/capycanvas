@@ -76,12 +76,12 @@ class AndroidDrawingTabsUiTest {
     private fun text(value: String) = hasLabel(value)
     private fun description(value: String): (SemanticsNode) -> Boolean = { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(value) == true }
     private fun openFileMenu() {
-        tap(description("Main Menu")); tap(text("File"))
+        tap(description("Main Menu"), label = "Main Menu"); tap(text("File"), label = "File")
     }
-    private fun tap(match: (SemanticsNode) -> Boolean, checkErrors: Boolean = true) {
+    private fun tap(match: (SemanticsNode) -> Boolean, checkErrors: Boolean = true, label: String = "visible, settled tap target") {
         var target: Offset? = null
         var stableSince = SystemClock.uptimeMillis()
-        waitFor("visible, settled tap target", checkErrors = checkErrors) {
+        waitFor(label, checkErrors = checkErrors) {
             val next = point(match)
             if (next == null || target == null || (next - target!!).getDistance() > 1f) stableSince = SystemClock.uptimeMillis()
             target = next
@@ -161,6 +161,7 @@ class AndroidDrawingTabsUiTest {
         scenario = ActivityScenario.launch(MainActivity::class.java)
         scenario.onActivity { activity = it; host = it.host; it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         waitFor("production startup", 120_000) { ui { host.snapshot?.optBoolean("brush_ready") == true && host.workspaceManager?.optBoolean("ready") == true && host.snapshot?.getJSONObject("state")?.array("commands")?.objects()?.any { c -> c.optString("id") == "new_document" && c.optBoolean("enabled") } == true } }
+        waitFor("launch revealed") { ui { !activity.launchSplash.nativeActive && findTag("launch-splash") == null } }
         ready()
         val workspace = ui { JSONObject(host.snapshot!!.getJSONObject("state").getJSONObject("workspace").toString()) }
         workspace.getJSONObject("layout").put("header", obj("size" to "small", "next_id" to 4,
@@ -169,7 +170,13 @@ class AndroidDrawingTabsUiTest {
                 JSONArray(listOf(obj("id" to 3, "item" to obj("kind" to "document_title")))), JSONArray()))))
         ui { host.dispatch(obj("type" to "restore_workspace", "workspace" to workspace)) }
         val selected = tabs().getLong("selected")
-        waitFor("fixture drawing controls") { point(tag("drawing-selector-button")) != null || point(tag("drawing-close-$selected")) != null }
+        waitFor("fixture drawing controls") {
+            ui {
+                val input = host.workspaceInteraction?.bubbles?.header
+                input?.geometry != null &&
+                    input.measurement?.getJSONObject("model")?.toString() == host.snapshot?.objectOrNull("header")?.getJSONObject("model")?.toString()
+            } && point(tag("header-control-2")) != null && (point(tag("drawing-selector-button")) != null || point(tag("drawing-close-$selected")) != null)
+        }
         androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("theme")?.let {theme ->
             require(theme in listOf("light","dark"))
             ui {host.dispatch(obj("type" to "set_theme","theme" to theme))}

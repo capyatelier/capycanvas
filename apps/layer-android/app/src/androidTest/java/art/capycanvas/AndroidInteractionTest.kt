@@ -58,7 +58,7 @@ class AndroidInteractionTest {
     private fun tagged(tag: String) = findTag(tag, owner)
     private fun bounds(tag: String): Rect {
         var result: Rect? = null
-        instrumentation.runOnMainSync {
+        onMain {
             tagged(tag)?.let { (root,node) ->
                 val origin = IntArray(2); val base = IntArray(2)
                 root.view.getLocationOnScreen(origin); owner.view.getLocationOnScreen(base)
@@ -4230,22 +4230,31 @@ class AndroidInteractionTest {
         tool = MotionEvent.TOOL_TYPE_MOUSE
         for (theme in listOf("light", "dark")) {
             action(obj("type" to "set_theme", "theme" to theme))
-            action(obj("type" to "open_settings", "page" to "input"))
-            waitFor("navigation preferences are visible") { shown("setting-choice-wheel_behavior") }
+            action(obj("type" to "preferences", "action" to obj("type" to "reveal", "id" to "wheel_behavior")))
+            waitFor("navigation preferences are visible") {
+                shown("setting-choice-wheel_behavior") && shown("settings-main-pane") &&
+                    bounds("settings-main-pane").contains(bounds("setting-choice-wheel_behavior").center)
+            }
             for (value in listOf(1, 0)) {
-                tap(bounds("setting-choice-wheel_behavior").center)
+                tap(settledBounds("setting-choice-wheel_behavior").center)
                 popupInput = true
-                try { tap(bounds("setting-choice-option-wheel_behavior-$value").center) } finally { popupInput = false }
+                try {
+                    waitFor("wheel preference option is visible") { shown("setting-choice-option-wheel_behavior-$value") }
+                    tap(settledBounds("setting-choice-option-wheel_behavior-$value").center)
+                } finally { popupInput = false }
                 waitFor("wheel preference changes") { state().getJSONObject("settings").getBoolean("wheel_zoom") == (value == 1) }
             }
             captureCanvasBar("navigation-pointer-preferences-$theme", "navigation-controls")
-            action(obj("type" to "open_settings", "page" to "touch"))
-            waitFor("touch navigation preferences are visible") { shown("preference-rotate_with_two_fingers") }
+            action(obj("type" to "preferences", "action" to obj("type" to "reveal", "id" to "rotate_with_two_fingers")))
+            waitFor("touch navigation preferences are visible") {
+                shown("preference-rotate_with_two_fingers") && shown("settings-main-pane") &&
+                    bounds("settings-main-pane").contains(bounds("preference-rotate_with_two_fingers").center)
+            }
             val rotates = state().getJSONObject("settings").getBoolean("rotate_with_two_fingers")
-            tap(bounds("preference-rotate_with_two_fingers").center)
+            tap(settledBounds("preference-rotate_with_two_fingers").center)
             waitFor("two finger rotation changes") { state().getJSONObject("settings").getBoolean("rotate_with_two_fingers") != rotates }
             captureCanvasBar("navigation-preferences-$theme", "navigation-controls")
-            tap(bounds("preference-rotate_with_two_fingers").center)
+            tap(settledBounds("preference-rotate_with_two_fingers").center)
             action(obj("type" to "close_settings")); command("reset_view")
             val before = camera(); wheel()
             assertEquals("ordinary wheel pans", before.getDouble("zoom"), zoom(), .00001)

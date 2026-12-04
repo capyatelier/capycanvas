@@ -5395,6 +5395,7 @@ class AndroidHostTest {
 
     @Test fun cameraNavigationPublishesOnlyReadoutUpdates() {
         compose.waitUntil(60_000) { host.snapshot?.optBoolean("shaders_ready") == true }
+        host.awaitMain("launch revealed", 60_000, { "${host.snapshot?.opt("launch")}" }, compose) { !compose.activity.launchSplash.nativeActive && findTag("launch-splash") == null }
         // Warm the camera path, including any initial fit/command changes.
         var aspect = 1f
         instrumentation.runOnMainSync {
@@ -5411,6 +5412,8 @@ class AndroidHostTest {
         canvasEvent(MotionEvent.ACTION_DOWN, points(0).take(1))
         canvasEvent(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), points(0))
         canvasEvent(MotionEvent.ACTION_MOVE, points(1))
+        settle()
+        host.drain()
         compose.waitForIdle()
         val reset = CountDownLatch(1)
         host.measurements(true) { reset.countDown() }
@@ -5448,9 +5451,16 @@ class AndroidHostTest {
             "full_snapshots" to data.getLong("snapshots_published"), "camera_updates" to data.getLong("camera_updates_published"),
             "interval_p50_ms" to intervals[intervals.size / 2], "interval_p99_ms" to intervals[((intervals.size - 1) * .99).toInt()],
             "callback_p50_ms" to callbacks[callbacks.size / 2], "callback_p99_ms" to callbacks[((callbacks.size - 1) * .99).toInt()]).toString())
+        val beforeEdit = CountDownLatch(1)
+        host.measurements(true) { beforeEdit.countDown() }
+        assertTrue(beforeEdit.await(10, TimeUnit.SECONDS))
         action(obj("type" to "set_brush_size", "value" to 42))
         assertEquals(42f, state().getJSONObject("brush").number("diameter"))
-        assertNotSame("Non-camera changes still publish the full state", structuralSnapshot, host.snapshot)
+        val afterEdit = CountDownLatch(1)
+        var editReport: JSONObject? = null
+        host.measurements { editReport = it; afterEdit.countDown() }
+        assertTrue(afterEdit.await(10, TimeUnit.SECONDS))
+        assertTrue("Non-camera changes still publish the full state", editReport!!.getLong("snapshots_published") > 0)
         assertFalse(state().array("commands").objects().first { it.getString("id") == "undo" }.getBoolean("enabled"))
         assertNull(host.failure)
     }
