@@ -341,6 +341,114 @@ pub fn spawn_owner_thread(
         .map_err(|e| e.to_string())
 }
 
+struct ThumbnailUploadQueue {
+    next_req: u64,
+    pending: HashMap<u64, (u64, bool, u64)>,
+    deferred: BTreeMap<(u64, bool), u64>,
+    uploaded: HashMap<(u64, bool), u64>,
+    deferred_uploads: Vec<CompMsg>,
+    last_submit_ns: u64,
+}
+
+impl ThumbnailUploadQueue {
+    fn new() -> Self {
+        Self {
+            next_req: 1,
+            pending: HashMap::new(),
+            deferred: BTreeMap::new(),
+            uploaded: HashMap::new(),
+            deferred_uploads: Vec::new(),
+            last_submit_ns: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.deferred.clear();
+        self.uploaded.clear();
+        self.deferred_uploads.clear();
+        self.last_submit_ns = 0;
+    }
+
+    fn enqueue(&mut self, reqs: Vec<(u64, u64, bool)>) {
+        for (layer_id, revision, mask) in reqs {
+            if self.uploaded.get(&(layer_id, mask)) == Some(&revision)
+                || self
+                    .pending
+                    .values()
+                    .any(|entry| *entry == (layer_id, mask, revision))
+            {
+                self.deferred.remove(&(layer_id, mask));
+                continue;
+            }
+            self.deferred.insert((layer_id, mask), revision);
+        }
+    }
+
+    fn pop_next_deferred(&mut self) -> Option<(u64, bool, u64)> {
+        while let Some(((layer_id, mask), revision)) = self.deferred.pop_first() {
+            if self.uploaded.get(&(layer_id, mask)) == Some(&revision)
+                || self
+                    .pending
+                    .values()
+                    .any(|entry| *entry == (layer_id, mask, revision))
+            {
+                continue;
+            }
+            return Some((layer_id, mask, revision));
+        }
+        None
+    }
+
+    fn alloc_req_id(&mut self) -> u64 {
+        let req_id = self.next_req;
+        self.next_req = self.next_req.wrapping_add(1).max(1);
+        req_id
+    }
+
+    fn mark_pending(&mut self, req_id: u64, layer_id: u64, mask: bool, revision: u64, now_ns: u64) {
+        self.pending.insert(req_id, (layer_id, mask, revision));
+        self.last_submit_ns = now_ns;
+    }
+
+    fn cancel_pending(&mut self, req_id: u64) {
+        self.pending.remove(&req_id);
+    }
+
+    fn complete_pending(&mut self, req_id: u64) -> Option<(u64, bool, u64)> {
+        let entry = self.pending.remove(&req_id)?;
+        self.uploaded.insert((entry.0, entry.1), entry.2);
+        Some(entry)
+    }
+
+    fn send_or_defer_upload(&mut self, comp_tx: &CompSender, msg: CompMsg, active_stroke: bool) {
+        if !active_stroke {
+            let _ = comp_tx.send(msg);
+            return;
+        }
+        if let CompMsg::UploadTexture { key, .. } = &msg {
+            let slot = (key.namespace, key.id, key.sub_id);
+            self.deferred_uploads.retain(|queued| {
+                !matches!(
+                    queued,
+                    CompMsg::UploadTexture { key: k, .. }
+                        if (k.namespace, k.id, k.sub_id) == slot
+                )
+            });
+        }
+        self.deferred_uploads.push(msg);
+    }
+
+    fn flush_deferred_uploads(&mut self, comp_tx: &CompSender, active_stroke: bool) {
+        if active_stroke || self.deferred_uploads.is_empty() {
+            return;
+        }
+        for msg in self.deferred_uploads.drain(..) {
+            let _ = comp_tx.send(msg);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowCloseState {
     Open,
@@ -390,10 +498,7 @@ struct OwnerRuntime {
     batch_regions: u32,
     batch_force_notify: bool,
     batch_accepted_ns: u64,
-    next_thumbnail_req: u64,
-    pending_thumbnails: HashMap<u64, (u64, bool, u64)>,
-    deferred_thumbnails: BTreeMap<(u64, bool), u64>,
-    last_thumbnail_submit_ns: u64,
+    thumbnails: ThumbnailUploadQueue,
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
@@ -754,6 +859,7 @@ impl OwnerRuntime {
     }
 
     fn poll_brush_stamps(&mut self) {
+        let active_stroke = self.session.engine().has_active_stroke();
         while let Some(result) = self.session.renderer_mut().take_brush_stamp() {
             if let Ok(img) = result {
                 let mut rgba = Vec::with_capacity((img.width * img.height * 4) as usize);
@@ -766,23 +872,24 @@ impl OwnerRuntime {
                 }
                 if rgba.len() == (img.width * img.height * 4) as usize {
                     let bubble_id = img.request_id as u32;
-                    let _ = self.comp_tx.send(CompMsg::UploadTexture {
-                        key: brush_stamp_key(bubble_id),
-                        pool: brush_stamp_pool(bubble_id),
-                        width: img.width,
-                        height: img.height,
-                        rgba,
-                    });
+                    self.thumbnails.send_or_defer_upload(
+                        &self.comp_tx,
+                        CompMsg::UploadTexture {
+                            key: brush_stamp_key(bubble_id),
+                            pool: brush_stamp_pool(bubble_id),
+                            width: img.width,
+                            height: img.height,
+                            rgba,
+                        },
+                        active_stroke,
+                    );
                 }
             }
         }
     }
 
     fn request_thumbnails(&mut self, reqs: Vec<(u64, u64, bool)>) {
-        for (layer_id, revision, mask) in reqs {
-            let entry = self.deferred_thumbnails.entry((layer_id, mask)).or_insert(0);
-            *entry = (*entry).max(revision);
-        }
+        self.thumbnails.enqueue(reqs);
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
     }
@@ -796,52 +903,46 @@ impl OwnerRuntime {
             .period()
             .max(1_000_000);
         if !thumbnail_pump_ready(
-            !self.deferred_thumbnails.is_empty(),
+            !self.thumbnails.deferred.is_empty(),
             self.session.engine().has_pending_document_edits(),
             self.session.engine().has_active_stroke(),
             self.in_continuous_document_edit(now_ns),
-            !self.pending_thumbnails.is_empty(),
-            self.last_thumbnail_submit_ns,
+            !self.thumbnails.pending.is_empty(),
+            self.thumbnails.last_submit_ns,
             now_ns,
             period,
         ) {
             return;
         }
-        while let Some(((layer_id, mask), revision)) = self.deferred_thumbnails.pop_first() {
-            if self
-                .pending_thumbnails
-                .values()
-                .any(|entry| *entry == (layer_id, mask, revision))
-            {
-                continue;
-            }
+        while let Some((layer_id, mask, revision)) = self.thumbnails.pop_next_deferred() {
             let Some(target) = layer_render::ThumbnailTarget::from_wire_id(layer_id) else {
                 continue;
             };
-            let req_id = self.next_thumbnail_req;
-            self.next_thumbnail_req = self.next_thumbnail_req.wrapping_add(1).max(1);
+            let req_id = self.thumbnails.alloc_req_id();
             if self
                 .session
                 .renderer_mut()
                 .request_thumbnail(req_id, target)
                 .is_ok()
             {
-                self.pending_thumbnails
-                    .insert(req_id, (layer_id, mask, revision));
-                self.last_thumbnail_submit_ns = now_ns;
+                self.thumbnails
+                    .mark_pending(req_id, layer_id, mask, revision, now_ns);
                 break;
             }
         }
     }
 
     fn poll_layer_thumbnails(&mut self) {
+        let active_stroke = self.session.engine().has_active_stroke();
+        self.thumbnails
+            .flush_deferred_uploads(&self.comp_tx, active_stroke);
         while let Some(cancelled) = self.session.renderer_mut().take_cancelled_thumbnail() {
-            self.pending_thumbnails.remove(&cancelled);
+            self.thumbnails.cancel_pending(cancelled);
         }
         while let Some(result) = self.session.renderer_mut().take_thumbnail() {
             if let Ok(img) = result {
                 if let Some((layer_id, mask, revision)) =
-                    self.pending_thumbnails.remove(&img.request_id)
+                    self.thumbnails.complete_pending(img.request_id)
                 {
                     let row_bytes = (img.width as usize) * 4;
                     let mut rgba = Vec::with_capacity(row_bytes * img.height as usize);
@@ -853,13 +954,17 @@ impl OwnerRuntime {
                         }
                     }
                     if rgba.len() == row_bytes * img.height as usize {
-                        let _ = self.comp_tx.send(CompMsg::UploadTexture {
-                            key: layer_thumb_key(layer_id, mask, revision),
-                            pool: layer_thumb_pool(),
-                            width: img.width,
-                            height: img.height,
-                            rgba,
-                        });
+                        self.thumbnails.send_or_defer_upload(
+                            &self.comp_tx,
+                            CompMsg::UploadTexture {
+                                key: layer_thumb_key(layer_id, mask, revision),
+                                pool: layer_thumb_pool(),
+                                width: img.width,
+                                height: img.height,
+                                rgba,
+                            },
+                            active_stroke,
+                        );
                     }
                 }
             }
@@ -1712,9 +1817,7 @@ impl OwnerRuntime {
             [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32],
             self.physical_extent(),
         );
-        self.pending_thumbnails.clear();
-        self.deferred_thumbnails.clear();
-        self.last_thumbnail_submit_ns = 0;
+        self.thumbnails.clear();
         self.last_panel_batch = None;
         self.deferred_ui_snapshot = false;
         self.last_ui_notify_slot = 0;
@@ -2250,10 +2353,7 @@ impl OwnerRuntime {
             batch_regions: 0,
             batch_force_notify: false,
             batch_accepted_ns: 0,
-            next_thumbnail_req: 1,
-            pending_thumbnails: HashMap::new(),
-            deferred_thumbnails: BTreeMap::new(),
-            last_thumbnail_submit_ns: 0,
+            thumbnails: ThumbnailUploadQueue::new(),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -2782,10 +2882,10 @@ impl ModelApp for OwnerLoopState {
             last_continuous_edit_ns: self.rt.last_continuous_edit_ns,
             last_ui_notify_slot: self.rt.last_ui_notify_slot,
             current_slot: self.rt.session.engine().backend().clock.presentation(now_wait),
-            has_deferred_thumbnails: !self.rt.deferred_thumbnails.is_empty(),
-            has_pending_thumbnails: !self.rt.pending_thumbnails.is_empty(),
+            has_deferred_thumbnails: !self.rt.thumbnails.deferred.is_empty(),
+            has_pending_thumbnails: !self.rt.thumbnails.pending.is_empty(),
             has_pending_document_edits: self.rt.session.engine().has_pending_document_edits(),
-            last_thumbnail_submit_ns: self.rt.last_thumbnail_submit_ns,
+            last_thumbnail_submit_ns: self.rt.thumbnails.last_submit_ns,
             awaiting_launch_probe: self.rt.configured_geometry
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
@@ -4375,5 +4475,74 @@ mod tests {
             &session.state().workspace.layout.collapsed
         ]);
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn thumbnail_queue_deduplicates_requests_and_defers_uploads_during_active_stroke() {
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let comp_tx = ChannelSender::new(tx, Arc::new(NoopWaker));
+        let mut queue = ThumbnailUploadQueue::new();
+
+        queue.enqueue(vec![(1, 500, false)]);
+        let (id, mask, rev) = queue.pop_next_deferred().expect("initial thumbnail");
+        assert_eq!((id, mask, rev), (1, false, 500));
+        let req1 = queue.alloc_req_id();
+        queue.mark_pending(req1, id, mask, rev, 100);
+
+        queue.enqueue(vec![(1, 500, false)]);
+        assert!(queue.deferred.is_empty());
+
+        assert_eq!(queue.complete_pending(req1), Some((1, false, 500)));
+        queue.send_or_defer_upload(
+            &comp_tx,
+            CompMsg::UploadTexture {
+                key: layer_thumb_key(1, false, 500),
+                pool: layer_thumb_pool(),
+                width: 2,
+                height: 2,
+                rgba: vec![0; 16],
+            },
+            true,
+        );
+        assert!(rx.try_recv().is_err());
+
+        queue.enqueue(vec![(1, 500, false)]);
+        assert!(queue.deferred.is_empty());
+
+        queue.enqueue(vec![(1, 200, false)]);
+        let (id2, mask2, rev2) = queue.pop_next_deferred().expect("undo revision");
+        assert_eq!((id2, mask2, rev2), (1, false, 200));
+        let req2 = queue.alloc_req_id();
+        queue.mark_pending(req2, id2, mask2, rev2, 200);
+        assert_eq!(queue.complete_pending(req2), Some((1, false, 200)));
+        queue.send_or_defer_upload(
+            &comp_tx,
+            CompMsg::UploadTexture {
+                key: layer_thumb_key(1, false, 200),
+                pool: layer_thumb_pool(),
+                width: 2,
+                height: 2,
+                rgba: vec![1; 16],
+            },
+            true,
+        );
+        assert!(rx.try_recv().is_err());
+
+        queue.flush_deferred_uploads(&comp_tx, true);
+        assert!(rx.try_recv().is_err());
+
+        queue.flush_deferred_uploads(&comp_tx, false);
+        let msg = rx.try_recv().expect("flushed latest upload");
+        assert!(matches!(
+            msg,
+            CompMsg::UploadTexture { key, .. } if key == layer_thumb_key(1, false, 200)
+        ));
+        assert!(rx.try_recv().is_err());
     }
 }

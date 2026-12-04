@@ -485,6 +485,10 @@ impl LruTexturePool {
     }
 }
 
+fn upload_requires_direct_redraw(pool: TexturePoolSpec, already_registered: bool) -> bool {
+    matches!(pool, TexturePoolSpec::Direct { .. }) && already_registered
+}
+
 #[derive(Default)]
 struct TexturePoolManager {
     direct: HashMap<u64, wgpu::Texture>,
@@ -503,17 +507,17 @@ impl TexturePoolManager {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
             return None;
         }
         let tex = upload_rgba_texture(device, queue, "ctk uploaded texture", width, height, rgba);
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let texture_id = match pool {
+        let (texture_id, redraw_direct) = match pool {
             TexturePoolSpec::Direct { texture_id } => {
                 renderer.register_texture(device, texture_id, &view);
-                self.direct.insert(texture_id, tex);
-                texture_id
+                let existed = self.direct.insert(texture_id, tex).is_some();
+                (texture_id, upload_requires_direct_redraw(pool, existed))
             }
             TexturePoolSpec::LruPool {
                 pool_id,
@@ -526,10 +530,10 @@ impl TexturePoolManager {
                     .or_insert_with(|| LruTexturePool::new(capacity));
                 let tid = lru.insert((key.namespace, key.id, key.sub_id), base_texture_id, tex);
                 renderer.register_texture(device, tid, &view);
-                tid
+                (tid, upload_requires_direct_redraw(pool, true))
             }
         };
-        Some(texture_id)
+        Some((texture_id, redraw_direct))
     }
 }
 
@@ -796,7 +800,7 @@ fn run_compositor<App: CtkApp>(
                 height,
                 rgba,
             } => {
-                if let Some(texture_id) = texture_pools.upload(
+                if let Some((texture_id, redraw_direct)) = texture_pools.upload(
                     &device,
                     &queue,
                     &mut driver.renderer,
@@ -807,7 +811,10 @@ fn run_compositor<App: CtkApp>(
                     &rgba,
                 ) {
                     let _ = ui_tx.send(UiMsg::TextureReady { key, texture_id });
-                    dirty = true;
+                    if redraw_direct {
+                        pending_damage.mark_full();
+                        dirty = true;
+                    }
                 }
             }
             CompMsg::StartScrollFling(fling) => {
@@ -1577,5 +1584,19 @@ mod tests {
         pending.apply_to(&mut partial_b);
         assert!(!partial_b.full_redraw);
         assert_eq!(partial_b.dirty_rects, vec![panel_b, panel_a]);
+    }
+
+    #[test]
+    fn texture_upload_redraw_triggers_only_on_direct_slot_replacement() {
+        let direct = TexturePoolSpec::Direct { texture_id: 42 };
+        let lru = TexturePoolSpec::LruPool {
+            pool_id: 2,
+            base_texture_id: 100,
+            capacity: 16,
+        };
+        assert!(!upload_requires_direct_redraw(direct, false));
+        assert!(upload_requires_direct_redraw(direct, true));
+        assert!(!upload_requires_direct_redraw(lru, false));
+        assert!(!upload_requires_direct_redraw(lru, true));
     }
 }
