@@ -254,9 +254,62 @@ async fn walk_atspi_tree(
     }
 }
 
+async fn wait_for_bus_name(
+    conn: &zbus::Connection,
+    name: &'static str,
+    child: &mut std::process::Child,
+    timeout: Duration,
+) {
+    let dbus = zbus::fdo::DBusProxy::new(conn)
+        .await
+        .expect("connect org.freedesktop.DBus");
+    let bus_name = zbus::names::BusName::from_static_str(name).expect("valid D-Bus name");
+    let start = Instant::now();
+    loop {
+        if dbus.name_has_owner(bus_name.clone()).await == Ok(true) {
+            return;
+        }
+        if let Some(status) = child.try_wait().expect("poll D-Bus service child") {
+            panic!("private {name} daemon exited early with {status}");
+        }
+        assert!(
+            start.elapsed() < timeout,
+            "timed out waiting for private {name} daemon"
+        );
+        async_io::Timer::after(Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
     if std::env::var("CAPY_PRIVATE_ATSPI_BUS").as_deref() != Ok("1") {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "capy-atspi-test-{}-{unique}",
+            std::process::id()
+        ));
+        let runtime_dir = root.join("runtime");
+        let config_dir = root.join("config");
+        let cache_dir = root.join("cache");
+        for dir in [&runtime_dir, &config_dir, &cache_dir] {
+            std::fs::create_dir_all(dir).expect("create private AT-SPI dir");
+        }
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod private XDG_RUNTIME_DIR");
+        let _temp_guard = TempDirGuard(root);
+
         let exe = std::env::current_exe().expect("current_exe");
         let output = std::process::Command::new("dbus-run-session")
             .arg("--")
@@ -265,7 +318,14 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
             .arg("a11y_tests::windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions")
             .arg("--nocapture")
             .env("CAPY_PRIVATE_ATSPI_BUS", "1")
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("XDG_CONFIG_HOME", &config_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("GSETTINGS_BACKEND", "memory")
+            .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon")
             .env_remove("AT_SPI_BUS_ADDRESS")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .output()
             .expect("spawn dbus-run-session");
         assert!(
@@ -280,9 +340,23 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
     struct ChildGuard(Vec<std::process::Child>);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
-            for child in &mut self.0 {
-                let _ = child.kill();
-                let _ = child.wait();
+            for child in self.0.iter_mut().rev() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
             }
         }
     }
@@ -290,7 +364,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
     let launcher = std::process::Command::new("/usr/libexec/at-spi-bus-launcher")
         .arg("--launch-immediately")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
         .spawn()
         .expect("spawn /usr/libexec/at-spi-bus-launcher");
     daemons.0.push(launcher);
@@ -299,22 +373,25 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         let session = zbus::Connection::session()
             .await
             .expect("connect to private session bus");
+        wait_for_bus_name(
+            &session,
+            "org.a11y.Bus",
+            &mut daemons.0[0],
+            Duration::from_secs(5),
+        )
+        .await;
+
         let status = StatusProxy::new(&session)
             .await
             .expect("connect org.a11y.Status");
-        let start = Instant::now();
-        loop {
-            if status.set_is_enabled(true).await.is_ok()
-                && status.set_screen_reader_enabled(true).await.is_ok()
-            {
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "timed out waiting for private at-spi-bus-launcher"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        status
+            .set_is_enabled(true)
+            .await
+            .expect("enable org.a11y.Status.IsEnabled");
+        status
+            .set_screen_reader_enabled(true)
+            .await
+            .expect("enable org.a11y.Status.ScreenReaderEnabled");
 
         let bus_proxy = atspi::proxy::bus::BusProxy::new(&session)
             .await
@@ -326,10 +403,24 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         let registryd = std::process::Command::new("/usr/libexec/at-spi2-registryd")
             .env("AT_SPI_BUS_ADDRESS", &a11y_addr)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
             .spawn()
             .expect("spawn /usr/libexec/at-spi2-registryd");
         daemons.0.push(registryd);
+
+        let a11y_probe = zbus::connection::Builder::address(a11y_addr.as_str())
+            .expect("parse private AT-SPI bus address")
+            .build()
+            .await
+            .expect("connect to private AT-SPI bus");
+        wait_for_bus_name(
+            &a11y_probe,
+            "org.a11y.atspi.Registry",
+            &mut daemons.0[1],
+            Duration::from_secs(5),
+        )
+        .await;
+        drop(a11y_probe);
 
         let a11y_conn = atspi::AccessibilityConnection::new()
             .await
