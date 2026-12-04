@@ -1129,7 +1129,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let context = bar.context;
         let placement = bar.placement;
         let mut hold = self.canvas_bar_hold();
-        if previous.is_some_and(|old| old.context == context && old.hold % 2 == 1) && hold % 2 == 0 {
+        if previous.is_some_and(|old| old.context == context && old.hold % 2 == 1) && hold.is_multiple_of(2) {
             self.canvas_bar.hides = self.canvas_bar.hides.wrapping_add(1);
             hold = self.canvas_bar_hold();
         }

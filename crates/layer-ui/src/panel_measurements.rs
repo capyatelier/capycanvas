@@ -309,7 +309,7 @@ mod tests {
     fn width_tolerance_keeps_independent_tabs_and_previous_valid_bodies() {
         let cache=cache();let mut measured=report(&cache,200.,600.);measured.context.scale=2.;
         let cache=cache.with_reports(vec![measured.clone()]).unwrap();
-        for (actual_width,expected) in [(0.,600.),(196.,600.),(200.5,620.),(200.515625,600.)] {
+        for (actual_width,expected) in [(0.,600.),(196.,600.),(200.5,620.),(200.515_63,600.)] {
             let mut next=measured.clone();next.tab_widths=Some([120.,36.]);
             next.body=Some(PanelBodyMeasurement {actual_width,content_height:620.,scroll:None});
             let updated=cache.with_reports(vec![next.clone()]).unwrap().with_reports(vec![next]).unwrap();

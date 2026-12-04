@@ -674,15 +674,15 @@ mod tests {
                             };
                             assert!((gap - 2. * (short / 320.).min(1.)).abs() < 0.01);
                             if viewport[0] > viewport[1] {
-                                for side in 0..2 {
-                                    for index in 0..native_counts[side] {
+                                for (side, &count) in native_counts.iter().enumerate() {
+                                    for index in 0..count {
                                         let slot = p.native_control(side, index).unwrap();
                                         assert_eq!((slot.width, slot.height), (p.tile, p.tile));
                                         assert!(slot.intersection(p.capy).is_none());
                                         assert!(slot.intersection(p.size).is_none());
                                         assert!(slot.intersection(p.strength).is_none());
                                     }
-                                    assert!(p.native_control(side, native_counts[side]).is_none());
+                                    assert!(p.native_control(side, count).is_none());
                                 }
                             } else {
                                 for side in 0..2 {

@@ -140,7 +140,7 @@ impl WebApp {
     pub fn finish_export_preset_write(&mut self,id:u32,candidate:WebExportPresetWrite,error:JsValue)->Result<JsValue,JsValue> {
         if candidate.id!=id {return Err(color_feature_rejection(layer_ui::ColorFeatureError::ExportCombination));}
         let result=if error.is_null()||error.is_undefined() {Ok(candidate.write)} else {Err(color_feature_reason(error))};
-        serialize(&self.session.export_dialog_action(id,layer_ui::ExportDialogAction::PresetResult {result}).map_err(js)?)
+        serialize(&self.session.export_dialog_action(id,layer_ui::ExportDialogAction::PresetResult {result:Box::new(result)}).map_err(js)?)
     }
     pub fn remember_export_dialog(&self,id:u32)->Result<js_sys::Promise,JsValue> {
         let (expected,next)=self.session.export_dialog_remember_write(id).map_err(color_feature_rejection)?;

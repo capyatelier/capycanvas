@@ -1106,7 +1106,7 @@ mod enclose_fill_checks {
                     let mut input=event(&s,sequence,phase,pressure);input.surface_position=Point {x:position[0],y:position[1]};s.pen(input);
                 }
                 s.frame(20_000_000,20_000_000).unwrap();
-                let overlay=s.renderer_mut().overlay.clone().unwrap();assert!(overlay.active);
+                let overlay=s.renderer_mut().overlay.unwrap();assert!(overlay.active);
                 let accent=s.state.palette.accent.0.map(|v|f32::from(v)/255.);
                 assert_eq!(overlay.color,[accent[0],accent[1],accent[2],0.35]);
                 assert!(!s.selection_tools.options.display.overlay);

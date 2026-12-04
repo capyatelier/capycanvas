@@ -119,8 +119,7 @@ fn collapsed_group_and_nested_live_tile_use_current_owner_and_measured_origin() 
     let anchor=TileAnchor {panel:Panel::Toolbar,tile};
     let child=ContentDrawer::for_tile(&layout,anchor).unwrap();
     let heights=vec![400.;child.columns.len()];
-    let mut live=CustomizationState::default();
-    live.column_drawers=vec![parent.clone()];
+    let mut live=CustomizationState {column_drawers:vec![parent.clone()],..Default::default()};
     let first=DrawerTileMeasurement {column,anchor,bounds:Bounds {x:80.,y:200.,width:36.,height:36.}};
     live.measure_drawer_tiles(&layout,vec![first]).unwrap();
     let expected=live.drawer_placement(&child,&LayoutResolveInput::new(&layout,None),VIEWPORT,&heights);

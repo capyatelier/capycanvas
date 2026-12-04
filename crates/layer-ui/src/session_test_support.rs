@@ -341,10 +341,11 @@ impl CanvasRenderer for Recorder {
             self.last_style = Some(batch.style.clone());
         }
         self.recorded_dabs.extend_from_slice(packet.dabs);
-        if packet.commit_rasters && self.hold_captures {
-            if let Some((target, revision)) = packet.stamp_publication {
-                self.held_publications.push((target, revision.clone()));
-            }
+        if packet.commit_rasters
+            && self.hold_captures
+            && let Some((target, revision)) = packet.stamp_publication
+        {
+            self.held_publications.push((target, revision.clone()));
         }
         let held = if packet.commit_rasters && !self.hold_captures {
             std::mem::take(&mut self.held_publications)

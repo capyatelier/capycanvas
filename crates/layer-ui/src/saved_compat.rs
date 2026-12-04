@@ -315,9 +315,12 @@ fn complete_colors()->ColorState {
     serde_json::from_value(value).unwrap()
 }
 fn complete_editing(english:&Localizer)->EditingState {
-    let mut editing=EditingState::default();
-    editing.region_gap_reach=Some(layer_render::RegionGapMasks::STOPS[1]);
-    editing.colors=complete_colors();editing.mask_colors=complete_colors();
+    let mut editing=EditingState {
+        region_gap_reach:Some(layer_render::RegionGapMasks::STOPS[1]),
+        colors:complete_colors(),
+        mask_colors:complete_colors(),
+        ..Default::default()
+    };
     let color=editing.colors.foreground;
     for id in brush_ids() {
         let defaults=layer_core::default_brush(preset(id).unwrap());

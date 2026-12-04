@@ -348,10 +348,11 @@ impl PreparedImages {
         self.sources = sources;
         Ok(self)
     }
-    pub(crate) fn into_parts(self) -> (Vec<(String, SourceImage)>, Option<layer_core::MemoryReservation>, layer_core::MemoryBudget,Option<AssetWriter>) {
+    pub(crate) fn into_parts(self) -> PreparedImportParts {
         (self.sources, self.reservation, self.budget,self.writer)
     }
 }
+pub(crate) type PreparedImportParts = (Vec<(String, SourceImage)>, Option<layer_core::MemoryReservation>, layer_core::MemoryBudget, Option<AssetWriter>);
 
 #[derive(Clone)]
 pub struct ImageImportBatch {

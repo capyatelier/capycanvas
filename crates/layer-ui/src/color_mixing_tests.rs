@@ -657,7 +657,7 @@ fn a_colour_candidate_prepared_before_its_handoff_is_prepared_again() {
     let ColorPreparation::Edit(change) = workflow.select(Some(layer_color::DocumentColorChange::Assign(layer_core::color::RgbSpace::DisplayP3)), false).unwrap() else { panic!("an edit") };
     workflow.candidate = Some(layer_color::prepare_document_color(&workflow.original, change, 1024 * 1024, || false).unwrap().document);
     workflow.comparison_completed().unwrap();
-    let stale = Some(&*s.localization().text(crate::MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE)).map(str::to_owned);
+    let stale = Some(s.localization().text(crate::MessageId::DOCUMENTS_ERROR_STALE_CANDIDATE).to_string());
     assert_eq!(workflow.prepare_commit(&s, false, true).err(), stale, "a candidate from a flowing wash is not adopted");
     s.engine.request_ending_capture(Some(&[target]), &[]).unwrap();
     for _ in 0..3 { frame(&mut s); }

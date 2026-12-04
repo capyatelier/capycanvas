@@ -29,6 +29,7 @@ impl Pressure {
     fn publish(&self,resident:usize) {assert!(self.owner.publish(Self::report(resident)));}
 }
 
+pub type TrimCandidates = Vec<(u64,u64,RetainedTiles)>;
 impl StoragePressure {
     pub(super) fn new(owner:MemoryOwner,memory:MemoryBudget)->Self {
         let pressure=Self(Arc::new(Pressure {owner:owner.clone(),memory,state:Mutex::new(PressureState {candidates:Vec::new(),resident:0,limit:usize::MAX,revision:0,generation:0,running:false,reclaim:0,wait:None,error:None,wake:None})}));
@@ -56,7 +57,7 @@ impl StoragePressure {
         if let Some(wait)=wait {wait.complete(Err("Drawing storage owner changed".into()));}generation
     }
     pub fn is_current(&self,generation:u64)->bool {self.0.state.lock().unwrap().generation==generation}
-    pub fn request(&self,generation:u64)->Option<(Vec<(u64,u64,RetainedTiles)>,usize)> {
+    pub fn request(&self,generation:u64)->Option<(TrimCandidates,usize)> {
         let mut state=self.0.state.lock().unwrap();
         let allowance=self.0.allowance(&state);
         if state.generation!=generation || state.running || state.error.is_some() || state.resident<=allowance {return None;}

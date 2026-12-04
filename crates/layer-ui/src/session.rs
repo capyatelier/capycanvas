@@ -10137,7 +10137,7 @@ mod tests {
             panic!("reference snapshot")
         };
         assert_eq!(
-            snapshot.view().with_scope(&scope).order().iter().copied().filter(|h| snapshot.view().with_scope(&scope).includes(*h) && snapshot.view().occurrence(*h).unwrap().visible).collect::<Vec<_>>(),
+            snapshot.view().with_scope(scope).order().iter().copied().filter(|h| snapshot.view().with_scope(scope).includes(*h) && snapshot.view().occurrence(*h).unwrap().visible).collect::<Vec<_>>(),
             [id]
         );
         s.renderer_mut().region_reply = Some(RegionResult { translucent_seed: false, colour_on_solid: false, gaps: None, underfill: None,
@@ -15740,38 +15740,37 @@ mod tests {
     #[test]
     fn adjacent_collapsed_columns_do_not_latch_the_expanding_neighbor() {
         for right in [false, true] {
-            for second in [right] {
-                let mut t = CollapsedResizeTest::new(right, Some(second));
-                let other = if second { 5 } else { 6 };
-                t.session
-                    .state
-                    .workspace
-                    .layout
-                    .set_column_collapsed(other, true, t.viewport)
-                    .unwrap();
-                let d = t.session.divider(t.id, t.viewport).unwrap();
-                t.start[0] = d.bounds.x + 1.;
-                t.center = d.bounds.x + d.bounds.width * 0.5;
-                let before = t.session.state.workspace.clone();
-                t.drag(ContactPhase::Down, 0.);
-                t.drag(ContactPhase::Move, 35.5);
-                assert_eq!(t.session.state.workspace, before);
-                t.drag(ContactPhase::Move, 36.);
-                assert!(!t.session.state.workspace.layout.is_collapsed(t.root));
-                assert!(t.session.state.workspace.layout.is_collapsed(other));
-                t.drag(ContactPhase::Move, t.edge_distance().max(36.));
-                let d = t.session.divider(t.id, t.viewport).unwrap();
-                let x = if second {
-                    d.parent.x + d.parent.width - TILE_SIZE * 0.5
-                } else {
-                    d.parent.x + TILE_SIZE * 0.5
-                };
-                t.drag(ContactPhase::Move, (x - t.center) * t.outward);
-                assert!(t.session.state.workspace.layout.is_collapsed(t.root));
-                assert!(t.session.state.workspace.layout.is_collapsed(other));
-                t.drag(ContactPhase::Cancel, 0.);
-                assert_eq!(t.session.state.workspace, before);
-            }
+            let second = right;
+            let mut t = CollapsedResizeTest::new(right, Some(second));
+            let other = if second { 5 } else { 6 };
+            t.session
+                .state
+                .workspace
+                .layout
+                .set_column_collapsed(other, true, t.viewport)
+                .unwrap();
+            let d = t.session.divider(t.id, t.viewport).unwrap();
+            t.start[0] = d.bounds.x + 1.;
+            t.center = d.bounds.x + d.bounds.width * 0.5;
+            let before = t.session.state.workspace.clone();
+            t.drag(ContactPhase::Down, 0.);
+            t.drag(ContactPhase::Move, 35.5);
+            assert_eq!(t.session.state.workspace, before);
+            t.drag(ContactPhase::Move, 36.);
+            assert!(!t.session.state.workspace.layout.is_collapsed(t.root));
+            assert!(t.session.state.workspace.layout.is_collapsed(other));
+            t.drag(ContactPhase::Move, t.edge_distance().max(36.));
+            let d = t.session.divider(t.id, t.viewport).unwrap();
+            let x = if second {
+                d.parent.x + d.parent.width - TILE_SIZE * 0.5
+            } else {
+                d.parent.x + TILE_SIZE * 0.5
+            };
+            t.drag(ContactPhase::Move, (x - t.center) * t.outward);
+            assert!(t.session.state.workspace.layout.is_collapsed(t.root));
+            assert!(t.session.state.workspace.layout.is_collapsed(other));
+            t.drag(ContactPhase::Cancel, 0.);
+            assert_eq!(t.session.state.workspace, before);
         }
     }
 

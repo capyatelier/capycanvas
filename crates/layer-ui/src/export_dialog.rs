@@ -84,7 +84,7 @@ pub enum ExportDialogAction {
     Name { value: String },
     BeginPreset { operation: ExportDialogPresetOperation },
     PresetCancel,
-    PresetResult { result: Result<ExportDialogPresetWrite, ColorFeatureError> },
+    PresetResult { result: Box<Result<ExportDialogPresetWrite, ColorFeatureError>> },
 }
 
 pub struct ExportDialogState {
@@ -238,8 +238,8 @@ impl ExportDialogState {
         self.recommend = false;
     }
     pub fn recipe(&self) -> Result<ExportRecipe, ColorFeatureError> {
-        if self.output == ExportDialogOutput::Sdr {
-            if let Some(error) = &self.profile_error { return Err(error.clone()); }
+        if self.output == ExportDialogOutput::Sdr && let Some(error) = &self.profile_error {
+            return Err(error.clone());
         }
         let profile = self.profile(self.fields.profile).ok_or(ColorFeatureError::ProfileMissing)?.clone();
         let mut recipe = self.fields.clone().with_profile(profile);
@@ -324,7 +324,7 @@ impl ExportDialogState {
             A::PresetResult { result }=>{
                 self.preset_busy=false;edited=false;preview=false;
                 if self.page==ExportDialogPage::SavePreset {self.page=ExportDialogPage::Presets;}
-                match result {
+                match *result {
                     Ok(write)=>{let recipe=write.next.recipe(write.selected,self.context.source.composition().color)?;self.library=write.next;self.load(recipe);self.preset=write.selected;self.destination=write.selected;self.preset_outcome=Some(Ok(write.operation));preview=true;}
                     Err(error)=>self.preset_outcome=Some(Err(error)),
                 }
@@ -524,9 +524,9 @@ mod tests {
         let write=state.preset_write(ExportDialogPresetOperation::Save).unwrap();
         assert_eq!(state.library.names().count(),0);assert_eq!(write.next.names().count(),1);
         state.apply(ExportDialogAction::BeginPreset {operation:ExportDialogPresetOperation::Save}).unwrap();assert!(view(&state).preset_busy);
-        state.apply(ExportDialogAction::PresetResult {result:Err(ColorFeatureError::PresetChanged)}).unwrap();
+        state.apply(ExportDialogAction::PresetResult {result:Box::new(Err(ColorFeatureError::PresetChanged))}).unwrap();
         assert_eq!(state.library.names().count(),0);assert!(!view(&state).preset_busy);
-        state.apply(ExportDialogAction::PresetResult {result:Ok(write)}).unwrap();
+        state.apply(ExportDialogAction::PresetResult {result:Box::new(Ok(write))}).unwrap();
         assert_eq!(state.library.names().count(),1);assert_eq!(view(&state).destination,4);
     }
     #[test]

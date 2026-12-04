@@ -106,35 +106,35 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | NewDodgeBurnLayer | BlendPerceptual | BlendLinear | LoadSelectionLayer | InvertSelectionLayer | InvertLayerMask
                 | LayerMaskEnabled | FrequencySeparation | CanvasSize | ImageSize)).then_some(Writes),
         UiAction::Layer { action } => match action {
-            LayerAction::DuplicateSelected { .. } | LayerAction::Duplicate { .. } => Some(Reads),
-            LayerAction::Flatten { .. } | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
-                | LayerAction::ApplyMask { .. } | LayerAction::FillSelection { .. } | LayerAction::RepairSourceProfile { .. }
-                | LayerAction::DeleteSelected { .. } | LayerAction::Delete { .. } => Some(Writes),
-            LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector { .. } | LayerAction::NewBelow { .. }
+            LayerAction::DuplicateSelected | LayerAction::Duplicate { .. } => Some(Reads),
+            LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
+                | LayerAction::ApplyMask { .. } | LayerAction::FillSelection | LayerAction::RepairSourceProfile { .. }
+                | LayerAction::DeleteSelected | LayerAction::Delete { .. } => Some(Writes),
+            LayerAction::CloseOpacity | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
-                | LayerAction::BeginRename { .. } | LayerAction::CancelRename { .. } | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected { .. }
+                | LayerAction::BeginRename { .. } | LayerAction::CancelRename | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected
                 | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }
-                | LayerAction::ShowAll { .. } | LayerAction::SoloSelected { .. } | LayerAction::CopyMask { .. }
-                | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection { .. } | LayerAction::Rename { .. }
+                | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::CopyMask { .. }
+                | LayerAction::PasteMask { .. } | LayerAction::MaskSelection { .. } | LayerAction::ReferenceSelection | LayerAction::Rename { .. }
                 | LayerAction::ToggleAlphaLock { .. } | LayerAction::AlphaLock { .. } | LayerAction::Lock { .. }
                 | LayerAction::Clip { .. } | LayerAction::AttachEffect { .. } | LayerAction::TogglePassThrough { .. } | LayerAction::Blend { .. }
                 | LayerAction::Reference { .. } | LayerAction::AddMask { .. } | LayerAction::DeleteMask { .. } | LayerAction::EnableMask { .. }
                 | LayerAction::LinkMask { .. } | LayerAction::ShowMask { .. } | LayerAction::InvertMask { .. } | LayerAction::ClearMask { .. }
-                | LayerAction::Tool { .. } | LayerAction::MoveLayer { .. } | LayerAction::Deselect { .. } | LayerAction::InvertSelection { .. }
+                | LayerAction::Tool { .. } | LayerAction::MoveLayer { .. } | LayerAction::Deselect | LayerAction::InvertSelection
                 | LayerAction::Collapse { .. } | LayerAction::Reparent { .. } | LayerAction::Drop { .. } => None,
         },
         UiAction::Effect { action } => match action {
             EffectAction::AutoLevels { .. } | EffectAction::TargetCurve { .. } | EffectAction::Calibrate { .. } => Some(Reads),
             EffectAction::ImportLookup { .. } | EffectAction::LookupPreset { .. } | EffectAction::SelectPage { .. } | EffectAction::CurveSelectPoint { .. }
                 | EffectAction::CurveRemoveAt { .. } | EffectAction::CurveContact { .. } | EffectAction::CurveKey { .. } | EffectAction::CurveNumber { .. }
-                | EffectAction::CancelFilter { .. } | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
+                | EffectAction::CancelFilter | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
                 | EffectAction::InsertAttached { .. } | EffectAction::LayerOpacity { .. } | EffectAction::Set { .. } | EffectAction::Reset { .. }
                 | EffectAction::Number { .. } | EffectAction::CurvePoint { .. } | EffectAction::Gradient { .. } | EffectAction::ImportPaper { .. }
                 | EffectAction::AddPaper { .. } | EffectAction::RenamePaper { .. } | EffectAction::DeletePaper { .. } => None,
         },
         UiAction::Selection { action } => match action {
             SelectionAction::BeginRefine { .. } | SelectionAction::LoadLayer { .. } | SelectionAction::LoadThumbnail { .. } => Some(Reads),
-            SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize { .. } | SelectionAction::CancelResize { .. } | SelectionAction::NewLayer { .. }
+            SelectionAction::ResizeRadius { .. } | SelectionAction::ApplyResize | SelectionAction::CancelResize | SelectionAction::NewLayer { .. }
                 | SelectionAction::LoadCoverage { .. } | SelectionAction::ReplaceLayer { .. } | SelectionAction::InvertLayer { .. }
                 | SelectionAction::ClearLayer { .. } | SelectionAction::FillLayer { .. } => None,
         },

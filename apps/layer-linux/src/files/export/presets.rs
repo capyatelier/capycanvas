@@ -120,7 +120,7 @@ impl super::dialog::Projection {
             }
             let write={let gpu=w.gpu.borrow();gpu.as_ref().ok_or(layer_ui::ColorFeatureError::ExportCombination).and_then(|gpu|gpu.session.export_dialog_preset_write(p.id,operation))};
             let result=match write {Ok(write)=>save(write.expected.clone(),write.next.clone()).await.map(|_|write),Err(error)=>Err(error)};
-            p.send(ExportDialogAction::PresetResult {result});
+            p.send(ExportDialogAction::PresetResult {result:Box::new(result)});
         });
     }
 }

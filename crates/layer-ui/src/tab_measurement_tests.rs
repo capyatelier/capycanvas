@@ -91,9 +91,10 @@ fn body_heights_never_change_widths_in_nested_toolbars_or_presets() {
         let mut layout=fixture(&[Panel::Brushes,Panel::Stats,Panel::Sizes]);
         if let DockNode::Split {first,fraction:f,..}=&mut layout.bands[0].root {
             *f=fraction;
-            *first=Box::new(DockNode::Split {id:102,axis:Axis::Horizontal,fraction:0.5,
+            let second = first.clone();
+            **first = DockNode::Split {id:102,axis:Axis::Horizontal,fraction:0.5,
                 first:Box::new(DockNode::Tabs {id:103,panels:vec![Panel::Toolbar],active:Panel::Toolbar,tab_style:TabStyle::Automatic}),
-                second:first.clone()});
+                second};
         }
         layouts.push(layout);
     }

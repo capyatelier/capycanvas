@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn native_caption_remainder_stays_draggable_at_every_header_size() {
         for (size,height) in [(HeaderSize::Small,16.),(HeaderSize::Medium,32.),(HeaderSize::Large,48.)] {
-            let mut model=HeaderLayout::default();model.size=size;
+            let model=HeaderLayout {size,..Default::default()};
             let mut request=serde_json::json!({"op":"geometry","model":model,"editing":false,"documents":1,
                 "width":960.,"insets":[42.,138.],"caption_insets":[0.,138.,32.],"metrics":[]});
             let resolve=|request:&serde_json::Value|header_frame(&request.to_string()).unwrap()["native_drag_regions"].clone();
