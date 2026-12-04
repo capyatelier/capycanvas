@@ -204,7 +204,7 @@ fn update_merge_keeps_every_effect_in_emission_order() {
             .with_clear_override_opt(None),
     );
     assert_eq!(
-        resp.effects,
+        resp.effects_vec(),
         vec![
             Effect::OverrideTransform(a, [1.0, 2.0]),
             Effect::OverrideTransform(b, [3.0, 4.0]),
@@ -230,23 +230,23 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let down = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000, Some("tap"));
     assert!(down.consumed);
     let small = scroll.move_drag([50.0, 98.0], 5_000_000);
-    assert!(small.effects.is_empty());
+    assert!(small.effects_vec().is_empty());
     let up = scroll.end_drag(10_000_000);
-    assert_eq!(up.intents, vec!["tap"]);
-    assert!(!up.effects.iter().any(|e| matches!(e, Effect::StartFling(_))));
+    assert_eq!(up.intents_vec(), vec!["tap"]);
+    assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
     let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000, Some("tap"));
     let mv = scroll.move_drag([50.0, 140.0], 36_000_000);
-    assert_eq!(mv.effects, vec![Effect::ScrollTo(area, 60.0), Effect::OverrideTransform(tx, [0.0, -60.0])]);
+    assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0), Effect::OverrideTransform(tx, [0.0, -60.0])]);
     let up_fling = scroll.end_drag(40_000_000);
-    assert!(up_fling.intents.is_empty());
-    let Some(Effect::StartFling(fling)) = up_fling.effects.last().copied() else { panic!("scroll fling") };
+    assert!(up_fling.intents_vec().is_empty());
+    let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().copied() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
     let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000, None);
     let cancel = scroll.cancel_drag();
-    assert_eq!(cancel.effects, vec![Effect::ClearOverride(tx)]);
+    assert_eq!(cancel.effects_vec(), vec![Effect::ClearOverride(tx)]);
     assert!(!scroll.has_active_drag());
 }
 
@@ -335,7 +335,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         )
         .expect("slider down");
     assert_eq!(resp.capture, CaptureAction::Request);
-    assert_eq!(resp.intents, vec![(1, PointerPhase::Down, 50.0)]);
+    assert_eq!(resp.intents_vec(), vec![(1, PointerPhase::Down, 50.0)]);
     assert!(group.is_dragging());
     assert!(matches!(
         group.direct_gesture(),
@@ -354,8 +354,8 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         )
         .expect("slider cancel");
     assert_eq!(cancel.capture, CaptureAction::Release);
-    assert_eq!(cancel.effects, vec![Effect::ClearOverride(tx)]);
-    assert_eq!(cancel.intents, vec![(1, PointerPhase::Cancel, 20.0)]);
+    assert_eq!(cancel.effects_vec(), vec![Effect::ClearOverride(tx)]);
+    assert_eq!(cancel.intents_vec(), vec![(1, PointerPhase::Cancel, 20.0)]);
     assert!(!group.has_active());
 
     let mut scroll: ScrollView<u32> = ScrollView::new(ScrollAreaKey(9));
@@ -370,7 +370,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     let mouse_bg = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), None);
     assert!(!mouse_bg.consumed && !scroll.has_active_drag());
     let mouse_tap = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), Some(42));
-    assert_eq!(mouse_tap.intents, vec![42]);
+    assert_eq!(mouse_tap.intents_vec(), vec![42]);
     assert!(!scroll.has_active_drag());
 
     let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
@@ -383,7 +383,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     ));
     let tap_up = scroll.handle_pointer(&pen_down.with_phase(PointerPhase::Up), None, None);
     assert_eq!(tap_up.capture, CaptureAction::Release);
-    assert_eq!(tap_up.intents, vec![42]);
+    assert_eq!(tap_up.intents_vec(), vec![42]);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1164,7 +1164,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
         &hits2,
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [70.0, 40.0], [400.0, 300.0], 1),
     );
-    assert_eq!(click_btn.intents, vec![ToyMsg::Pressed(7)]);
+    assert_eq!(click_btn.intents_vec(), vec![ToyMsg::Pressed(7)]);
 
     let miss = host.route_pointer(
         &mut ctx,
@@ -1178,7 +1178,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
         &hits2,
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 70.0], [400.0, 300.0], 3),
     );
-    assert_eq!(down_sl.intents, vec![ToyMsg::Dragged(40.0)]);
+    assert_eq!(down_sl.intents_vec(), vec![ToyMsg::Dragged(40.0)]);
     assert_eq!(host.captured_owner(), Some(ToyKey::Slider));
 
     let move_sl = host.route_pointer(
@@ -1186,7 +1186,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
         &hits2,
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [95.0, 70.0], [400.0, 300.0], 4),
     );
-    assert_eq!(move_sl.intents, vec![ToyMsg::Dragged(95.0)]);
+    assert_eq!(move_sl.intents_vec(), vec![ToyMsg::Dragged(95.0)]);
 
     let up_sl = host.route_pointer(
         &mut ctx,
@@ -1215,7 +1215,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     let a11y_sl = host
         .route_accessibility_action(&mut ctx, &req_slider)
         .expect("slider a11y handled");
-    assert_eq!(a11y_sl.intents, vec![ToyMsg::A11yClicked(ToyKey::Slider)]);
+    assert_eq!(a11y_sl.intents_vec(), vec![ToyMsg::A11yClicked(ToyKey::Slider)]);
     let a11y_counts = |h: &crate::Components<ToyComponent>| {
         let b = match h.get(&ToyKey::Button).unwrap() {
             ToyComponent::Button(x) => x.a11y_calls,
@@ -1236,7 +1236,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     let a11y_btn = host
         .route_accessibility_action(&mut ctx, &req_btn)
         .expect("button a11y handled");
-    assert_eq!(a11y_btn.intents, vec![ToyMsg::A11yClicked(ToyKey::Button)]);
+    assert_eq!(a11y_btn.intents_vec(), vec![ToyMsg::A11yClicked(ToyKey::Button)]);
     assert_eq!(a11y_counts(&host), (1, 1));
     assert_eq!(ctx.routed_events, 6);
 
@@ -1836,7 +1836,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
             },
         )
         .expect("focus action handled");
-    assert!(focus_resp.consumed && focus_resp.focus == Some(NodeId(10)));
+    assert!(focus_resp.consumed && focus_resp.last_focus() == Some(NodeId(10)));
     assert_eq!(
         host.interaction(&ToyKey::Button),
         crate::Interaction::FOCUSED | crate::Interaction::FOCUS_VISIBLE
@@ -2108,9 +2108,9 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     let down = crate::click_button_pointer(PointerPhase::Down, true, || 7u32);
     assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
     let up_in = crate::click_button_pointer(PointerPhase::Up, true, || 7u32);
-    assert_eq!(up_in.intents, vec![7]);
+    assert_eq!(up_in.intents_vec(), vec![7]);
     let up_out = crate::click_button_pointer(PointerPhase::Up, false, || 7u32);
-    assert!(up_out.intents.is_empty());
+    assert!(up_out.intents_vec().is_empty());
 
     let mut drag = Some(crate::OptimisticDrag::start(1u32, Some(TransformId::ROOT), [10.0, 20.0]));
     assert_eq!(drag.as_mut().unwrap().move_to([25.0, 40.0]), [15.0, 20.0]);
@@ -2198,7 +2198,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         |_, _, _, _, _| false,
         |_, _| ToyCtx { button_gen: 1, slider_gen: 1, slider_visible: false, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 },
     );
-    assert_eq!(down.intents, vec![ToyMsg::Pressed(7)]);
+    assert_eq!(down.intents_vec(), vec![ToyMsg::Pressed(7)]);
     assert!(shell.popups.tooltip().is_none());
 }
 
@@ -2313,24 +2313,24 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     };
 
     let r1 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r1.consumed && r1.focus == Some(NodeId(20)));
+    assert!(r1.consumed && r1.last_focus() == Some(NodeId(20)));
     assert_eq!(comps.focused_node(), Some(NodeId(20)));
 
     let r2 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r2.consumed && r2.focus.is_none());
+    assert!(r2.consumed && r2.last_focus().is_none());
 
     let r3 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
-    assert!(r3.consumed && r3.focus == Some(NodeId(30)));
+    assert!(r3.consumed && r3.last_focus() == Some(NodeId(30)));
     assert_eq!(comps.focused_node(), Some(NodeId(30)));
 
     let r4 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
-    assert!(r4.consumed && r4.focus.is_none());
+    assert!(r4.consumed && r4.last_focus().is_none());
 
     let r5 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r5.consumed && r5.focus == Some(NodeId(20)));
+    assert!(r5.consumed && r5.last_focus() == Some(NodeId(20)));
 
     let r6 = comps.route_accessibility_action(&mut (), &focus(NodeId(99))).unwrap();
-    assert!(r6.consumed && r6.focus == Some(NodeId(99)));
+    assert!(r6.consumed && r6.last_focus() == Some(NodeId(99)));
 }
 
 #[test]
@@ -2470,8 +2470,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert!(comps.has_capture());
 
     let lp_out = crate::dispatch_timers(&mut comps, &mut shell, 100 + LONG_PRESS_NS, &tip_style, |_| ());
-    assert_eq!(lp_out.intents, vec![Msg::Cancelled(pen), Msg::LongPressed(pen, 1)]);
-    assert_eq!(lp_out.effects, vec![Effect::ClearOverride(tx_a)]);
+    assert_eq!(lp_out.intents_vec(), vec![Msg::Cancelled(pen), Msg::LongPressed(pen, 1)]);
+    assert_eq!(lp_out.effects_vec(), vec![Effect::ClearOverride(tx_a)]);
     assert!(!comps.has_capture());
     assert_ne!(shell.desired_cursor(), CursorIcon::Grab);
 
@@ -2484,7 +2484,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _| (),
     );
     assert!(trailing_up.consumed);
-    assert!(trailing_up.intents.is_empty());
+    assert!(trailing_up.intents_vec().is_empty());
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,
@@ -2536,8 +2536,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         &mut modal_out,
         |_| (),
     );
-    assert_eq!(modal_out.intents, vec![Msg::Cancelled(PointerSource::Touch { id: 5 })]);
-    assert_eq!(modal_out.effects, vec![Effect::ClearOverride(tx_a)]);
+    assert_eq!(modal_out.intents_vec(), vec![Msg::Cancelled(PointerSource::Touch { id: 5 })]);
+    assert_eq!(modal_out.effects_vec(), vec![Effect::ClearOverride(tx_a)]);
     assert!(!comps.has_capture());
 
     let _ = crate::dispatch_pointer_event(
@@ -2557,8 +2557,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     let (unmount_upd, unmount_tr) = comps.sync_order_with_ctx(&[Key::B], &mut (), 3_500, |_| {
         unreachable!()
     });
-    assert_eq!(unmount_upd.intents, vec![Msg::Cancelled(PointerSource::Touch { id: 6 })]);
-    assert_eq!(unmount_upd.effects, vec![Effect::ClearOverride(tx_a)]);
+    assert_eq!(unmount_upd.intents_vec(), vec![Msg::Cancelled(PointerSource::Touch { id: 6 })]);
+    assert_eq!(unmount_upd.effects_vec(), vec![Effect::ClearOverride(tx_a)]);
     assert_eq!(unmount_tr, crate::CaptureTransition::Cancelled(PointerSource::Touch { id: 6 }));
     assert!(!comps.has_capture());
 
@@ -2577,7 +2577,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _| (),
     );
     assert_eq!(
-        sec_out.intents,
+        sec_out.intents_vec(),
         vec![Msg::Secondary(PointerSource::Pen { tool_id: 9 }, 1, true)]
     );
 }

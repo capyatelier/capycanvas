@@ -10,7 +10,7 @@ use crate::dispatch::{
     CaptureTransition, DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase,
     ScrollInput,
 };
-use crate::focus::{FocusManager, FocusModality};
+use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::interaction::{Interaction, InteractionSnapshot};
 use crate::motion::{DirectGestureBinding, ScrollFlingAnim};
@@ -31,6 +31,7 @@ pub enum ComponentInput<'a> {
     Scroll(&'a ScrollInput),
     Key(&'a KeyPress),
     Ime(&'a ImeEvent),
+    FocusLost(NodeId),
 }
 
 pub trait Component {
@@ -180,6 +181,9 @@ pub struct Components<C: Component> {
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
     focus: FocusManager,
+    focus_owners: HashMap<NodeId, (C::Key, C::Key)>,
+    fallback_focus: Option<NodeId>,
+    pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
     interaction: InteractionState<C::Key, C::Target>,
     a11y_owners: RefCell<NodeOwners<C::Key>>,
@@ -195,9 +199,14 @@ impl<C: Component> Components<C> {
         Self {
             entries: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
+            focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), interaction: InteractionState::default(),
             a11y_owners: RefCell::new(NodeOwners::default()), declares_a11y: true,
         }
+    }
+
+    pub fn set_fallback_focus(&mut self, node: Option<NodeId>) {
+        self.fallback_focus = node;
     }
 
     pub fn mounts(&self) -> &MountRegistry<C::Key> { &self.mounts }
@@ -239,7 +248,7 @@ impl<C: Component> Components<C> {
         now_ns: u64,
         create: impl FnMut(&C::Key) -> C,
     ) -> (Update<C::Msg>, CaptureTransition) {
-        let cancel = if self
+        let (mut cancel_upd, transition) = if self
             .dispatcher
             .captured_owner()
             .is_some_and(|owner| !keys.iter().any(|k| k == &owner))
@@ -248,8 +257,15 @@ impl<C: Component> Components<C> {
         } else {
             (Update::ignored(), CaptureTransition::Unchanged)
         };
+        if let Some(focused) = self.focus.focused()
+            && let Some(render_owner) = self.render_owner_of(focused)
+            && !keys.iter().any(|k| k == &render_owner)
+        {
+            let (_, lost) = self.transition_focus(ctx, self.fallback_focus, FocusModality::Programmatic);
+            cancel_upd.merge(lost);
+        }
         self.sync_order_inner(keys, create);
-        cancel
+        (cancel_upd, transition)
     }
 
     fn sync_order_inner(&mut self, keys: &[C::Key], mut create: impl FnMut(&C::Key) -> C) {
@@ -323,21 +339,115 @@ impl<C: Component> Components<C> {
     pub fn focused_node(&self) -> Option<NodeId> { self.focus.focused() }
     pub fn focus_visible(&self) -> bool { self.focus.focus_visible() }
 
+    pub fn render_owner_of(&self, node: NodeId) -> Option<C::Key> {
+        self.focus_owners
+            .get(&node)
+            .map(|(render, _)| render.clone())
+            .or_else(|| self.focus.mount_of(node).and_then(|m| self.mounts.key_of(m)).cloned())
+            .or_else(|| self.a11y_owners.borrow().owner_of(node))
+    }
+
+    pub fn event_owner_of(&self, node: NodeId) -> Option<C::Key> {
+        self.focus_owners
+            .get(&node)
+            .map(|(_, event)| event.clone())
+            .or_else(|| self.focus.mount_of(node).and_then(|m| self.mounts.key_of(m)).cloned())
+            .or_else(|| self.a11y_owners.borrow().owner_of(node))
+    }
+
     pub fn focused_owner(&self) -> Option<C::Key> {
-        self.focus.focused().and_then(|id| self.a11y_owners.borrow().owner_of(id))
+        self.focus.focused().and_then(|id| self.event_owner_of(id))
+    }
+
+    pub fn focused_render_owner(&self) -> Option<C::Key> {
+        self.focus.focused().and_then(|id| self.render_owner_of(id))
+    }
+
+    fn bump_focus_owners(&mut self, node: Option<NodeId>) {
+        let Some(id) = node else { return };
+        let render = self.render_owner_of(id);
+        let event = self.event_owner_of(id);
+        if let Some(ref r) = render { self.interaction.bump(r); }
+        if let Some(ref e) = event && render.as_ref() != Some(e) {
+            self.interaction.bump(e);
+        }
     }
 
     fn update_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
-        let prev_owner = self.focused_owner();
-        let next_owner = node.and_then(|id| self.a11y_owners.borrow().owner_of(id));
+        let prev = self.focus.focused();
         if !self.focus.set_focus(node, modality) {
             return false;
         }
-        if let Some(ref prev) = prev_owner { self.interaction.bump(prev); }
-        if let Some(ref next) = next_owner && prev_owner.as_ref() != Some(next) {
-            self.interaction.bump(next);
+        self.bump_focus_owners(prev);
+        if node != prev {
+            self.bump_focus_owners(node);
         }
         true
+    }
+
+    pub fn transition_focus<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        node: Option<NodeId>,
+        modality: FocusModality,
+    ) -> (bool, Update<C::Msg>) {
+        let prev = self.focus.focused();
+        let prev_event = prev.and_then(|id| self.event_owner_of(id));
+        if !self.update_focus(node, modality) {
+            return (false, Update::ignored());
+        }
+        let upd = if prev != node
+            && let Some(prev_node) = prev
+            && let Some(old_event) = prev_event
+            && let Some(&idx) = self.index.get(&old_event)
+        {
+            self.entries[idx].handle(ctx, None, Rect::ZERO, ComponentInput::FocusLost(prev_node))
+        } else {
+            Update::ignored()
+        };
+        (true, upd)
+    }
+
+    pub fn traverse_focus<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        backwards: bool,
+    ) -> (Option<NodeId>, Update<C::Msg>) {
+        let Some(next) = self.focus.peek_traverse(backwards) else {
+            return (None, Update::ignored());
+        };
+        let (_, upd) = self.transition_focus(ctx, Some(next), FocusModality::Keyboard);
+        (Some(next), upd)
+    }
+
+    pub fn push_focus_scope(&mut self, kind: FocusScopeKind, opener: Option<(MountId, NodeId)>) {
+        self.focus.push_scope(kind, opener);
+    }
+
+    pub fn pop_focus_scope<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        kind: FocusScopeKind,
+    ) -> (bool, Update<C::Msg>) {
+        let (target, popped) = self.focus.pop_scope_target(kind, &self.mounts);
+        if !popped {
+            return (false, Update::ignored());
+        }
+        let next = target.or(self.fallback_focus);
+        let modality = self.focus.modality();
+        let (changed, upd) = self.transition_focus(ctx, next, modality);
+        (changed || popped, upd)
+    }
+
+    pub fn drain_pruned_focus<'p>(&mut self, ctx: &mut C::EventCtx<'p>) -> Update<C::Msg> {
+        let Some((owner, node)) = self.pruned_focus_owner.take() else {
+            return Update::ignored();
+        };
+        if let Some(&idx) = self.index.get(&owner) {
+            self.entries[idx].handle(ctx, None, Rect::ZERO, ComponentInput::FocusLost(node))
+        } else {
+            Update::ignored()
+        }
     }
 
     pub fn set_focus(&mut self, node: Option<NodeId>) -> bool {
@@ -448,11 +558,16 @@ impl<C: Component> Components<C> {
     ) where
         C::Target: Clone,
     {
+        let prev_focused = self.focus.focused();
+        let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
+        let prev_render = prev_focused.and_then(|id| self.render_owner_of(id));
         for cache in self.caches.values_mut() { cache.last_visible = false; }
         self.focus.begin_frame();
+        self.focus_owners.clear();
         let declares_a11y = self.declares_a11y;
         let interaction = &self.interaction;
         let focus = &mut self.focus;
+        let focus_owners = &mut self.focus_owners;
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
             let key = component.key();
@@ -479,11 +594,24 @@ impl<C: Component> Components<C> {
                 },
                 |built| (fp, interaction.interaction_fp(&key, built)),
             );
-            subtree.emit_focus_entries(focus);
+            subtree.emit_focus_entries_with(|entry, hit_owner| {
+                focus.register(entry);
+                let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
+                focus_owners.insert(entry.node, (key.clone(), event_owner));
+            });
             let _ = subtree.splice_into(translation, target, |_| key.clone());
             on_spliced(&*component, subtree, translation);
         }
-        self.focus.reconcile_mounts(&self.mounts);
+        if self.focus.reconcile_mounts(&self.mounts) {
+            if let Some(ref r) = prev_render { self.interaction.bump(r); }
+            if let (Some(e), Some(prev_node)) = (prev_event.as_ref(), prev_focused) {
+                self.interaction.bump(e);
+                self.pruned_focus_owner = Some((e.clone(), prev_node));
+            }
+            if let Some(fallback) = self.fallback_focus {
+                let _ = self.focus.set_focus(Some(fallback), FocusModality::Programmatic);
+            }
+        }
     }
 
     pub fn build_accessibility<'p>(
@@ -548,8 +676,12 @@ impl<C: Component> Components<C> {
     where
         C::Target: Clone + PartialEq,
     {
+        let is_down = event.phase == PointerPhase::Down;
+        let prev_focused = self.focus.focused();
+        let prev_takes_text = self.focus.focused_takes_text();
+        let hit_is_none = hit.is_none();
+        let hit_owner = hit.as_ref().map(|(r, _)| r.owner.clone());
         if event.phase == PointerPhase::Leave { self.interaction.clear_hovered(); }
-        if event.phase == PointerPhase::Down { self.set_focus_visible(false); }
         let entries = &mut self.entries;
         let index = &self.index;
         let mounts = &self.mounts;
@@ -605,8 +737,34 @@ impl<C: Component> Components<C> {
             },
         );
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
-        if let Some(node) = resp.focus { self.set_focus_with_modality(Some(node), false); }
-        (resp, transition)
+        let mut combined = Update::ignored();
+        if let Some(node) = resp.last_focus() {
+            if let Some(owner) = hit_owner.or_else(|| self.dispatcher.captured_owner()) {
+                self.focus_owners
+                    .entry(node)
+                    .or_insert_with(|| (owner.clone(), owner));
+            }
+            let (_, lost) = self.transition_focus(ctx, Some(node), FocusModality::Pointer);
+            if resp.ime_changed {
+                self.focus.set_focused_takes_text(true);
+            }
+            combined.merge(lost);
+        } else if is_down {
+            if (hit_is_none && self.fallback_focus.is_some() && prev_focused != self.fallback_focus)
+                || prev_takes_text
+            {
+                let (changed, lost) =
+                    self.transition_focus(ctx, self.fallback_focus, FocusModality::Pointer);
+                combined.merge(lost);
+                if changed && let Some(fb) = self.fallback_focus {
+                    combined.push_focus(fb);
+                }
+            } else {
+                self.set_focus_visible(false);
+            }
+        }
+        combined.merge(resp);
+        (combined, transition)
     }
 
     pub fn tick_long_press<'p>(
@@ -647,8 +805,13 @@ impl<C: Component> Components<C> {
             ComponentInput::LongPress(lp_ev),
         );
         combined.merge(lp_upd);
-        if let Some(node) = combined.focus {
-            self.set_focus_with_modality(Some(node), false);
+        if let Some(node) = combined.last_focus() {
+            let (_, lost) = self.transition_focus(ctx, Some(node), FocusModality::Pointer);
+            if lost.consumed || !lost.ops.is_empty() {
+                let mut ordered = lost;
+                ordered.merge(combined);
+                combined = ordered;
+            }
         }
         (combined, CaptureTransition::Cancelled(cap.source))
     }
@@ -658,9 +821,23 @@ impl<C: Component> Components<C> {
         hit: Option<&RoutedHit<C::Target, C::Key>>, hit_rect: Rect, input: ComponentInput<'_>,
     ) -> Update<C::Msg> {
         let Some(&idx) = self.index.get(key) else { return Update::ignored() };
-        let is_key = matches!(input, ComponentInput::Key(_));
+        let modality = if matches!(input, ComponentInput::Key(_)) {
+            FocusModality::Keyboard
+        } else {
+            FocusModality::Pointer
+        };
         let resp = self.entries[idx].handle(ctx, hit, hit_rect, input);
-        if let Some(node) = resp.focus { self.set_focus_with_modality(Some(node), is_key); }
+        if let Some(node) = resp.last_focus() {
+            self.focus_owners
+                .entry(node)
+                .or_insert_with(|| (key.clone(), key.clone()));
+            let (_, mut lost) = self.transition_focus(ctx, Some(node), modality);
+            if resp.ime_changed {
+                self.focus.set_focused_takes_text(true);
+            }
+            lost.merge(resp);
+            return lost;
+        }
         resp
     }
 
@@ -692,7 +869,12 @@ impl<C: Component> Components<C> {
         if transition != CaptureTransition::Unchanged {
             self.interaction.take_pressed();
         }
-        if let Some(node) = resp.focus { self.set_focus(Some(node)); }
+        if let Some(node) = resp.last_focus() {
+            let modality = self.focus.modality();
+            let (_, mut lost) = self.transition_focus(ctx, Some(node), modality);
+            lost.merge(resp);
+            return (lost, transition);
+        }
         (resp, transition)
     }
 
@@ -700,23 +882,36 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest,
     ) -> Option<Update<C::Msg>> {
         if req.action == accesskit::Action::Focus {
-            let changed = self.set_focus_with_modality(Some(req.target_node), true);
-            return Some(if changed {
-                Update::consumed().with_focus(req.target_node)
-            } else {
-                Update::consumed()
-            });
+            let prev_render = self.focused_render_owner();
+            let (changed, mut lost) =
+                self.transition_focus(ctx, Some(req.target_node), FocusModality::Keyboard);
+            if changed {
+                let next_render = self.render_owner_of(req.target_node);
+                if prev_render.as_ref().is_some_and(|o| self.owner_uses_interaction(o))
+                    || next_render.as_ref().is_some_and(|o| self.owner_uses_interaction(o))
+                {
+                    lost.rebuild = true;
+                }
+                lost.push_focus(req.target_node);
+            }
+            lost.consumed = true;
+            return Some(lost);
         }
-        let resp = if let Some(key) = self.a11y_owners.get_mut().owner_of(req.target_node) {
+        let resp = if let Some(key) = self.event_owner_of(req.target_node) {
             let &idx = self.index.get(&key)?;
             self.entries[idx].accessibility_action(ctx, req)
         } else {
             self.entries.iter_mut().find_map(|c| c.accessibility_action(ctx, req))
         };
-        if let Some(ref r) = resp && let Some(node) = r.focus {
-            self.set_focus_with_modality(Some(node), true);
+        if let Some(r) = resp {
+            if let Some(node) = r.last_focus() {
+                let (_, mut lost) = self.transition_focus(ctx, Some(node), FocusModality::Keyboard);
+                lost.merge(r);
+                return Some(lost);
+            }
+            return Some(r);
         }
-        resp
+        None
     }
 }
 
@@ -936,8 +1131,8 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                         metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
                     })
                 {
-                    resp.intents.push(make_msg(&id, PointerPhase::Move, next));
-                    resp.effects.push(Effect::OverrideTransform(tx, offset));
+                    resp.push_intent(make_msg(&id, PointerPhase::Move, next));
+                    resp.push_effect(Effect::OverrideTransform(tx, offset));
                 }
                 Some(resp)
             }
@@ -1155,9 +1350,9 @@ impl<Msg> ScrollView<Msg> {
     ) {
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
         let _ = self.sync_offset(next, Some(max_scroll_y));
-        resp.effects.push(Effect::ScrollTo(self.key, next));
+        resp.push_effect(Effect::ScrollTo(self.key, next));
         if let Some(tx) = transform_id {
-            resp.effects.push(Effect::OverrideTransform(tx, [0.0, -next]));
+            resp.push_effect(Effect::OverrideTransform(tx, [0.0, -next]));
         }
     }
 
@@ -1174,7 +1369,7 @@ impl<Msg> ScrollView<Msg> {
             && max_scroll_y > 0.0
             && let Some(tx) = transform_id
         {
-            resp.effects.push(Effect::StartFling(ScrollFlingAnim {
+            resp.push_effect(Effect::StartFling(ScrollFlingAnim {
                 key: self.key,
                 scroll_id,
                 transform: tx,
@@ -1252,7 +1447,7 @@ impl<Msg> ScrollView<Msg> {
             .with_clear_override_opt(drag.transform_id);
         if !drag.moved {
             if let Some(msg) = drag.pending_tap_msg {
-                resp.intents.push(msg);
+                resp.push_intent(msg);
             }
         } else {
             self.maybe_start_fling(

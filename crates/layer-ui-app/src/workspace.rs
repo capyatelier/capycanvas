@@ -312,14 +312,14 @@ impl WorkspaceController {
                         if matches!(item, DockItem::Panel { .. }) && !*started_tab_drag
                             && dist >= POLICY_TAB_DRAG_THRESHOLD && let Some(clip) = *tab_clip
                         {
-                            upd.intents.push(AppIntent::Ui(
+                            upd.push_intent(AppIntent::Ui(
                                 UiAction::BeginTabDrag { tabs: frozen_tabs.clone(), clip },
                             ));
                             *started_tab_drag = true;
                         }
                         let tabs = all_tabs(&state.shell.hits, &state.parts);
-                        upd.intents.push(drag.kind.action(C::Move, ev, tabs));
-                        upd.effects.extend(tx.map(|t| Effect::OverrideTransform(t, delta)));
+                        upd.push_intent(drag.kind.action(C::Move, ev, tabs));
+                        if let Some(t) = tx { upd.push_effect(Effect::OverrideTransform(t, delta)); }
                         upd
                     } else {
                         if let D::Divider { id, optimistic_layout } = &mut drag.kind {

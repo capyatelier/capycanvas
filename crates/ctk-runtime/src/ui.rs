@@ -155,10 +155,15 @@ pub enum AppInput {
     },
 }
 
+#[derive(Debug)]
+pub enum OutcomeOp<A> {
+    Action(A),
+    Effect(Effect),
+    WindowCommand(WindowCommand),
+}
+
 pub struct InputOutcome<A = ()> {
-    pub actions: Vec<A>,
-    pub effects: Vec<Effect>,
-    pub window_command: Option<WindowCommand>,
+    pub ops: Vec<OutcomeOp<A>>,
     pub dirty: AppDirty,
     pub consumed: bool,
 }
@@ -166,12 +171,24 @@ pub struct InputOutcome<A = ()> {
 impl<A> Default for InputOutcome<A> {
     fn default() -> Self {
         Self {
-            actions: Vec::new(),
-            effects: Vec::new(),
-            window_command: None,
+            ops: Vec::new(),
             dirty: AppDirty::default(),
             consumed: false,
         }
+    }
+}
+
+impl<A> InputOutcome<A> {
+    pub fn push_action(&mut self, action: A) {
+        self.ops.push(OutcomeOp::Action(action));
+    }
+
+    pub fn push_effect(&mut self, effect: Effect) {
+        self.ops.push(OutcomeOp::Effect(effect));
+    }
+
+    pub fn push_window_command(&mut self, cmd: WindowCommand) {
+        self.ops.push(OutcomeOp::WindowCommand(cmd));
     }
 }
 
@@ -501,7 +518,7 @@ impl<S, Q> DispatchedMsg<S, Q> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_ui_thread<App: CtkApp>(
+pub fn spawn_ui_thread<App: CtkApp>(
     mut app: App,
     shared: Arc<SharedState<App::Snapshot>>,
     ui_self_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
@@ -802,25 +819,41 @@ impl<App: CtkApp> UiLoop<App> {
         }
     }
 
-    fn send_effects(&mut self, effects: Vec<Effect>, input_ns: u64, input_seq: u64) {
+    fn send_effect(&mut self, effect: Effect, input_ns: u64, input_seq: u64) {
         let scene_seq = self.scene_seq;
+        let _ = match effect {
+            Effect::ScrollTo(key, offset_y) => {
+                self.shared.ui.direct_scrolls.lock().unwrap().sync_offset(
+                    scene_seq, key, offset_y, input_seq,
+                );
+                Ok(())
+            }
+            Effect::OverrideTransform(id, offset) => self.comp_tx.send(
+                CompMsg::LocalTransform { scene_seq, id, offset, input_ns, input_seq },
+            ),
+            Effect::ClearOverride(id) => {
+                self.comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id })
+            }
+            Effect::CancelFling(key) => self.comp_tx.send(CompMsg::CancelScrollFling(key)),
+            Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
+        };
+    }
+
+    fn send_window_command(&mut self, cmd: WindowCommand) {
+        match cmd {
+            WindowCommand::Close => self.action_sink.on_request_close(),
+            WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
+            WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
+            WindowCommand::StartMove(grant) => self.shell.send(ShellCmd::StartMove(grant)),
+            WindowCommand::ShowWindowMenu { position } => {
+                self.shell.send(ShellCmd::ShowWindowMenu(position));
+            }
+        }
+    }
+
+    fn send_effects(&mut self, effects: Vec<Effect>, input_ns: u64, input_seq: u64) {
         for effect in effects {
-            let _ = match effect {
-                Effect::ScrollTo(key, offset_y) => {
-                    self.shared.ui.direct_scrolls.lock().unwrap().sync_offset(
-                        scene_seq, key, offset_y, input_seq,
-                    );
-                    Ok(())
-                }
-                Effect::OverrideTransform(id, offset) => self.comp_tx.send(
-                    CompMsg::LocalTransform { scene_seq, id, offset, input_ns, input_seq },
-                ),
-                Effect::ClearOverride(id) => {
-                    self.comp_tx.send(CompMsg::ClearLocalTransform { scene_seq, id })
-                }
-                Effect::CancelFling(key) => self.comp_tx.send(CompMsg::CancelScrollFling(key)),
-                Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
-            };
+            self.send_effect(effect, input_ns, input_seq);
         }
     }
 
@@ -830,20 +863,12 @@ impl<App: CtkApp> UiLoop<App> {
         input_ns: u64,
         input_seq: u64,
     ) {
-        if let Some(cmd) = out.window_command {
-            match cmd {
-                WindowCommand::Close => self.action_sink.on_request_close(),
-                WindowCommand::Minimize => self.shell.send(ShellCmd::Minimize),
-                WindowCommand::ToggleMaximize => self.shell.send(ShellCmd::ToggleMaximize),
-                WindowCommand::StartMove(grant) => self.shell.send(ShellCmd::StartMove(grant)),
-                WindowCommand::ShowWindowMenu { position } => {
-                    self.shell.send(ShellCmd::ShowWindowMenu(position));
-                }
+        for op in out.ops {
+            match op {
+                OutcomeOp::Action(action) => self.action_sink.send_action(action),
+                OutcomeOp::Effect(effect) => self.send_effect(effect, input_ns, input_seq),
+                OutcomeOp::WindowCommand(cmd) => self.send_window_command(cmd),
             }
-        }
-        self.send_effects(out.effects, input_ns, input_seq);
-        for action in out.actions {
-            self.action_sink.send_action(action);
         }
         self.dirty.merge(out.dirty);
     }
@@ -1472,9 +1497,14 @@ mod tests {
                     (
                         "pointer",
                         InputOutcome {
-                            actions: vec!["pointer_down"],
-                            effects: vec![Effect::OverrideTransform(self.scroll_tx, [3.0, 4.0])],
-                            window_command: Some(WindowCommand::Minimize),
+                            ops: vec![
+                                OutcomeOp::Effect(Effect::OverrideTransform(
+                                    self.scroll_tx,
+                                    [3.0, 4.0],
+                                )),
+                                OutcomeOp::Action("pointer_down"),
+                                OutcomeOp::WindowCommand(WindowCommand::Minimize),
+                            ],
                             consumed: true,
                             ..Default::default()
                         },
@@ -1485,7 +1515,7 @@ mod tests {
                     (
                         "pointer",
                         InputOutcome {
-                            effects: vec![Effect::ClearOverride(self.scroll_tx)],
+                            ops: vec![OutcomeOp::Effect(Effect::ClearOverride(self.scroll_tx))],
                             ..Default::default()
                         },
                     )
@@ -1502,14 +1532,17 @@ mod tests {
                     (
                         "scroll",
                         InputOutcome {
-                            effects: vec![Effect::ScrollTo(ScrollAreaKey(5), self.scroll_offset)],
+                            ops: vec![OutcomeOp::Effect(Effect::ScrollTo(
+                                ScrollAreaKey(5),
+                                self.scroll_offset,
+                            ))],
                             ..Default::default()
                         },
                     )
                 }
                 AppInput::Key { .. } => (
                     "key",
-                    InputOutcome { actions: vec!["key"], ..Default::default() },
+                    InputOutcome { ops: vec![OutcomeOp::Action("key")], ..Default::default() },
                 ),
                 AppInput::Ime { .. } => {
                     self.ime_enabled = true;
@@ -1521,7 +1554,10 @@ mod tests {
                 }
                 AppInput::PopupClick { .. } => (
                     "popup_click",
-                    InputOutcome { actions: vec!["popup_click"], ..Default::default() },
+                    InputOutcome {
+                        ops: vec![OutcomeOp::Action("popup_click")],
+                        ..Default::default()
+                    },
                 ),
                 AppInput::PopupDismissed { .. } => {
                     self.popup_id = None;
@@ -1530,7 +1566,7 @@ mod tests {
                 AppInput::WindowFocus(_) => ("window_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (
                     "a11y_action",
-                    InputOutcome { actions: vec!["a11y"], ..Default::default() },
+                    InputOutcome { ops: vec![OutcomeOp::Action("a11y")], ..Default::default() },
                 ),
                 AppInput::TimerTick { now_ns } => {
                     self.timer_deadline_ns = None;
@@ -2092,6 +2128,88 @@ mod tests {
             m,
             CompMsg::PopupScene { slot: PopupSlot::Menu, generation: 11, .. }
         )));
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn runtime_sink_drains_cancel_effect_before_new_owner_command_in_emission_order() {
+        use std::sync::Mutex;
+
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct LogShell(Arc<Mutex<Vec<&'static str>>>);
+        impl ShellHandle for LogShell {
+            fn send(&self, cmd: ShellCmd) {
+                let tag = match cmd {
+                    ShellCmd::Minimize => "cmd:minimize",
+                    ShellCmd::ToggleMaximize => "cmd:maximize",
+                    ShellCmd::StartMove(_) => "cmd:start_move",
+                    _ => "cmd:other",
+                };
+                self.0.lock().unwrap().push(tag);
+            }
+            fn stop(&self) {}
+        }
+
+        struct LogActions(Arc<Mutex<Vec<&'static str>>>);
+        impl ActionSink<&'static str> for LogActions {
+            fn send_action(&self, action: &'static str) {
+                self.0.lock().unwrap().push(action);
+            }
+            fn on_request_close(&self) {
+                self.0.lock().unwrap().push("cmd:close");
+            }
+        }
+
+        struct LogWaker(Arc<Mutex<Vec<&'static str>>>);
+        impl crate::platform::LoopWaker for LogWaker {
+            fn wake(&self) {
+                self.0.lock().unwrap().push("effect:comp_send");
+            }
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new(TransformId::ROOT);
+        let tx_id = app.scroll_tx;
+        let handle = spawn_ui_thread(
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(LogWaker(Arc::clone(&log)))),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(LogActions(Arc::clone(&log))),
+            Arc::new(LogShell(Arc::clone(&log))),
+        );
+        let _ = sync_ui_barrier(&ui_tx);
+        log.lock().unwrap().clear();
+
+        ui_tx
+            .send(UiMsg::Pointer {
+                phase: PointerPhase::Down,
+                source: PointerSource::Mouse { button: MouseButton::Primary },
+                position_logical: [10.0, 10.0],
+                modifiers: KeyModifiers::default(),
+                press_grant: None,
+                input_ns: 100,
+                input_seq: 1,
+            })
+            .unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(comp_rx.try_iter().any(|m| matches!(
+            m,
+            CompMsg::LocalTransform { id, .. } if id == tx_id
+        )));
+        let events = log.lock().unwrap().clone();
+        let eff_idx = events.iter().position(|&e| e == "effect:comp_send").expect("effect");
+        let act_idx = events.iter().position(|&e| e == "pointer_down").expect("action");
+        let cmd_idx = events.iter().position(|&e| e == "cmd:minimize").expect("window command");
+        assert!(eff_idx < act_idx && act_idx < cmd_idx, "expected effect -> action -> cmd, got {events:?}");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join().unwrap();

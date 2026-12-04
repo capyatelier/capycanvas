@@ -42,7 +42,7 @@ pub enum AppIntent {
     SelectDrawingTab(String), CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
     OpenAppMenu { menu: ApplicationMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     OpenLayerBlendMenu { layer_id: u64, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
-    CloseActivePopup { restore: bool },
+    CloseActivePopup,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -139,7 +139,8 @@ pub enum PanelEvent<'a, 'b> {
         hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b>,
     },
     Scroll { delta: [f32; 2], part: &'a PanelPart },
-    Key(&'a KeyPress), Ime(&'a ImeEvent), FocusLost, Cancel,
+    Key { key: &'a KeyPress, focused: Option<NodeId>, ctx: &'a mut PanelEventCtx<'b> },
+    Ime(&'a ImeEvent), FocusLost(NodeId), Cancel,
     Reconcile { snapshot: &'a UiSnapshot, scale: f32 },
     Host(PanelHostEvent),
 }
@@ -348,10 +349,10 @@ impl PanelRegistry {
         let (mut combined, mut emitted) = (Update::ignored(), false);
         for sg in self.all_slider_groups_mut().filter(|sg| sg.accepts(id)) {
             let mut upd = sg.set_value(id.clone(), value, release_seq, slider_msg(id, phase, value));
-            if emitted { upd.intents.clear(); } else { emitted = !upd.intents.is_empty(); }
+            if emitted { upd.retain_intents(|_| false); } else { emitted = upd.has_intents(); }
             combined.merge(upd);
         }
-        if !emitted { combined.intents.push(slider_msg(id, phase, value)); combined.consumed = true; }
+        if !emitted { combined.push_intent(slider_msg(id, phase, value)); }
         combined
     }
     pub fn reconcile_all(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {

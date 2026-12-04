@@ -4481,7 +4481,7 @@ mod tests {
         {
             let t = (idx as u64 + 1) * 16_000_000;
             let out = host.touch_event(1, phase, pos, viewport, t);
-            for action in out.actions {
+            for action in out.actions() {
                 if let Ok(change) = session.dispatch(action) {
                     seq += 1;
                     snap = snap.publish_session(&mut session, change, seq);

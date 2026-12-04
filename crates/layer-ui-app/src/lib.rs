@@ -31,7 +31,8 @@ pub use hit::{
     ComponentKey, DrawerId, HitRegistry, SceneHits, TargetQuery, WindowCommand, WindowControlButton,
 };
 pub use host::{
-    BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome, WorkspaceHost,
+    AppOutputOp, BuiltScene, DirectGestureBinding, DirectScrollTarget, UiEventOutcome,
+    WorkspaceHost,
 };
 pub use inventory::{ElementKind, InventoryElement, PanelInventory, WorkspaceInventory};
 pub use layer_ui_kit::color_shaders::{

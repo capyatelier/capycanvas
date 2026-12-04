@@ -940,17 +940,6 @@ impl InputRouter {
                 });
             }
             RouterInput::Key { key, time_ns } => {
-                if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
-                    && (self.menu_generation.is_some() || self.tooltip_generation.is_some())
-                {
-                    let slot = if self.menu_generation.is_some() {
-                        PopupSlot::Menu
-                    } else {
-                        PopupSlot::Tooltip
-                    };
-                    self.dismiss_popup(slot, &mut emit);
-                    return;
-                }
                 self.note_ui_input(time_ns);
                 self.ui_tx.send(ShellUiMsg::Key {
                     key,
@@ -1852,19 +1841,13 @@ mod tests {
             key: esc.clone(),
             time_ns: 20,
         });
-        assert_eq!(
-            actions,
-            vec![RouterAction::DismissPopup {
-                slot: PopupSlot::Tooltip,
-                generation: 10
-            }]
-        );
+        assert!(actions.is_empty());
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::PopupDismissed {
-                slot: PopupSlot::Tooltip,
-                generation: 10
-            }
+            ShellUiMsg::Key {
+                key,
+                input_ns: 20,
+            } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
         ));
         assert!(f.ui_rx.try_recv().is_err());
 

@@ -8,6 +8,7 @@ use ctk_scene::{CursorIcon, Rect};
 use crate::component::{Component, ComponentInput, Components};
 use crate::dispatch::{CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::{PlatformReconciler, ShellEpochs};
+use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
 use crate::interaction::Interaction;
@@ -17,19 +18,15 @@ use crate::overlay::stack::{PopupItemSpec, PopupStack};
 use crate::pointer::{SecondaryClickEvent, allows_hover, resolve_cursor};
 use crate::style::{MenuStyle, TooltipStyle};
 use crate::text_edit::KeyModifiers;
-use crate::update::Update;
+use crate::update::{Update, UpdateOp};
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 use crate::window_chrome::{
-    WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlButton,
-    resolve_window_control_states,
+    WindowChromeInteraction, WindowChromeState, WindowControlButton, resolve_window_control_states,
 };
 
 #[derive(Debug)]
 pub struct WindowOutcome<Msg> {
-    pub intents: Vec<Msg>,
-    pub effects: Vec<Effect>,
-    pub window_command: Option<WindowCommand>,
-    pub focus: Option<NodeId>,
+    pub ops: Vec<UpdateOp<Msg>>,
     pub needs_rebuild: bool,
     pub glass_changed: bool,
     pub popup_changed: bool,
@@ -42,10 +39,7 @@ pub struct WindowOutcome<Msg> {
 impl<Msg> Default for WindowOutcome<Msg> {
     fn default() -> Self {
         Self {
-            intents: Vec::new(),
-            effects: Vec::new(),
-            window_command: None,
-            focus: None,
+            ops: Vec::new(),
             needs_rebuild: false,
             glass_changed: false,
             popup_changed: false,
@@ -54,6 +48,54 @@ impl<Msg> Default for WindowOutcome<Msg> {
             cursor_changed: false,
             consumed: false,
         }
+    }
+}
+
+impl<Msg> WindowOutcome<Msg> {
+    pub fn has_ops(&self) -> bool {
+        !self.ops.is_empty()
+    }
+
+    pub fn has_intents(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_)))
+    }
+
+    pub fn has_effects(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, UpdateOp::Effect(_)))
+    }
+
+    pub fn intents_iter(&self) -> impl Iterator<Item = &Msg> {
+        self.ops.iter().filter_map(|op| match op {
+            UpdateOp::Intent(i) => Some(i),
+            _ => None,
+        })
+    }
+
+    pub fn effects_iter(&self) -> impl Iterator<Item = &Effect> {
+        self.ops.iter().filter_map(|op| match op {
+            UpdateOp::Effect(e) => Some(e),
+            _ => None,
+        })
+    }
+
+    pub fn last_focus(&self) -> Option<NodeId> {
+        self.ops.iter().rev().find_map(|op| match op {
+            UpdateOp::Focus(n) => Some(*n),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intents_vec(&self) -> Vec<Msg>
+    where
+        Msg: Clone,
+    {
+        self.intents_iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effects_vec(&self) -> Vec<Effect> {
+        self.effects_iter().copied().collect()
     }
 }
 
@@ -339,21 +381,38 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         upd: Update<Msg>,
         out: &mut WindowOutcome<Msg>,
     ) {
-        out.intents.extend(upd.intents);
-        self.motion.apply_effects(&upd.effects);
-        if !upd.effects.is_empty() {
+        let mut had_effects = false;
+        let mut had_focus = false;
+        for op in upd.ops {
+            match &op {
+                UpdateOp::Effect(effect) => {
+                    self.motion.apply_effects(std::slice::from_ref(effect));
+                    had_effects = true;
+                }
+                UpdateOp::Focus(node) => {
+                    if components.focused_node() != Some(*node) {
+                        components.set_focus(Some(*node));
+                    }
+                    had_focus = true;
+                }
+                UpdateOp::Intent(_) | UpdateOp::WindowCommand(_) => {}
+            }
+            out.ops.push(op);
+        }
+        if had_effects {
             self.epochs.bump_motion();
         }
-        out.effects.extend(upd.effects);
-        if out.window_command.is_none() {
-            out.window_command = upd.window_command;
-        }
-        if let Some(node) = upd.focus {
-            out.focus = Some(node);
-            if components.focused_node() != Some(node) {
-                components.focus_mut().set_focus(Some(node), crate::focus::FocusModality::Programmatic);
-            }
+        if had_focus {
             self.epochs.bump_a11y();
+            out.a11y_changed = true;
+        }
+        if upd.rebuild {
+            out.needs_rebuild = true;
+        }
+        if upd.ime_changed {
+            out.ime_changed = true;
+            out.a11y_changed = true;
+            out.needs_rebuild = true;
         }
         out.consumed |= upd.consumed;
     }
@@ -551,8 +610,13 @@ where
 {
     cancel_active_capture(components, state, input_ns, out, make_ctx);
     let shell = state.as_mut();
+    let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
     shell.popups.set_opener(opener);
+    if !had_menu {
+        let scope_opener = opener.and_then(|(m, n)| n.map(|id| (m, id)));
+        components.push_focus_scope(FocusScopeKind::MenuCascade, scope_opener);
+    }
     components.clear_hover_for(&shell.popup_key);
     if shell.set_hovered_cursor(Some(CursorIcon::Default)) {
         out.cursor_changed = true;
@@ -568,7 +632,7 @@ pub fn close_menu_popup<C, S, PK, PM, G>(
     state: &mut S,
     now_ns: u64,
     out: &mut WindowOutcome<C::Msg>,
-    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+    mut make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
 ) -> bool
 where
     C: Component,
@@ -576,18 +640,32 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    cancel_active_capture(components, state, now_ns, out, make_ctx);
-    let shell = state.as_mut();
-    components.clear_hover_for(&shell.popup_key);
-    if shell.set_hovered_cursor(None) {
-        out.cursor_changed = true;
-    }
-    let closed = shell.popups.close_menu();
+    cancel_active_capture(components, state, now_ns, out, &mut make_ctx);
+    let closed = {
+        let shell = state.as_mut();
+        components.clear_hover_for(&shell.popup_key);
+        if shell.set_hovered_cursor(None) {
+            out.cursor_changed = true;
+        }
+        let closed = shell.popups.close_menu();
+        if closed {
+            shell.epochs.bump_popup();
+            out.popup_changed = true;
+            out.a11y_changed = true;
+            out.cursor_changed = true;
+        }
+        closed
+    };
     if closed {
-        shell.epochs.bump_popup();
-        out.popup_changed = true;
-        out.a11y_changed = true;
-        out.cursor_changed = true;
+        let (popped, focus_upd) = {
+            let mut ctx = make_ctx(state);
+            components.pop_focus_scope(&mut ctx, FocusScopeKind::MenuCascade)
+        };
+        if popped {
+            out.a11y_changed = true;
+            out.needs_rebuild = true;
+        }
+        state.as_mut().apply_update(components, focus_upd, out);
     }
     closed
 }
@@ -598,7 +676,7 @@ pub fn popup_pointer_click<C, S, PK, PM, G>(
     pos: [f32; 2],
     now_ns: u64,
     map_action: impl FnOnce(PM) -> C::Msg,
-    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+    mut make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
@@ -608,7 +686,19 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     if let Some(idx) = state.as_mut().popups.hit_menu_item(pos) {
-        return state.as_mut().activate_popup_item(components, idx, map_action);
+        let mut out = state.as_mut().activate_popup_item(components, idx, map_action);
+        if out.popup_changed && state.as_mut().popups.top_menu().is_none() {
+            let (popped, focus_upd) = {
+                let mut ctx = make_ctx(state);
+                components.pop_focus_scope(&mut ctx, FocusScopeKind::MenuCascade)
+            };
+            if popped {
+                out.needs_rebuild = true;
+                out.a11y_changed = true;
+            }
+            state.as_mut().apply_update(components, focus_upd, &mut out);
+        }
+        return out;
     }
     let mut out = WindowOutcome::default();
     if close_menu_popup(components, state, now_ns, &mut out, make_ctx) {
@@ -683,7 +773,9 @@ where
     };
     if is_drag_region(&*state, &routed.target) {
         out.consumed = true;
-        out.window_command = state.as_mut().window_chrome.drag_region_secondary_click(event.pos);
+        if let Some(cmd) = state.as_mut().window_chrome.drag_region_secondary_click(event.pos) {
+            out.ops.push(UpdateOp::WindowCommand(cmd));
+        }
         return out;
     }
     let upd = {

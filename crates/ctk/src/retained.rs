@@ -56,7 +56,7 @@ pub struct RetainedSubtree<T, O> {
     still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
-    focus_entries: Vec<FocusEntry>,
+    focus_entries: Vec<(FocusEntry, Option<O>)>,
     declares_a11y: bool,
     used_interaction: bool,
     pub base_rect: Rect,
@@ -124,7 +124,7 @@ pub struct SubtreeBuilder<T, O> {
     pub still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
-    focus_entries: Vec<FocusEntry>,
+    focus_entries: Vec<(FocusEntry, Option<O>)>,
     declares_a11y: bool,
     used_interaction: bool,
     pub content_damage_base: Vec<Rect>,
@@ -207,7 +207,11 @@ impl<T, O> SubtreeBuilder<T, O> {
     }
 
     pub fn push_focus_entry(&mut self, entry: FocusEntry) {
-        self.focus_entries.push(entry);
+        self.focus_entries.push((entry, None));
+    }
+
+    pub fn push_focus_entry_owned(&mut self, entry: FocusEntry, owner: O) {
+        self.focus_entries.push((entry, Some(owner)));
     }
 
     pub(crate) fn push_root_transform(&mut self, id: TransformId) {
@@ -406,8 +410,14 @@ impl<T, O> RetainedSubtree<T, O> {
     pub(crate) fn used_interaction(&self) -> bool { self.used_interaction }
 
     pub fn emit_focus_entries(&self, focus: &mut FocusManager) {
-        for &entry in &self.focus_entries {
+        for &(entry, _) in &self.focus_entries {
             focus.register(entry);
+        }
+    }
+
+    pub fn emit_focus_entries_with(&self, mut f: impl FnMut(FocusEntry, Option<&O>)) {
+        for (entry, owner) in &self.focus_entries {
+            f(*entry, owner.as_ref());
         }
     }
 

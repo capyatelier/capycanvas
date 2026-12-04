@@ -116,7 +116,7 @@ pub(crate) fn action_panel(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> O
             let (layer_id, mount, anchor) = find_blend_button(ctx.state())?;
             return Some(Update::intent(AppIntent::OpenLayerBlendMenu {
                 layer_id, anchor, opener: Some((mount, Some(LAYER_BLEND_NODE_ID))),
-            }));
+            }).with_focus(LAYER_BLEND_NODE_ID));
         }
         if t == LAYER_NEW_NODE_ID {
             let s = ctx.state();
@@ -243,14 +243,14 @@ fn apply_slider_a11y_value(s: &mut HostState, slider_id: &SliderId, value: f32) 
     let mut upd = s.panels.set_slider_value(slider_id, value, ContactPhase::Up, seq);
     match slider_id {
         SliderId::LayerOpacity(id) => {
-            upd.intents.retain(|m| !matches!(
+            upd.retain_intents(|m| !matches!(
                 m, AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } })
             ));
-            upd.intents.push(AppIntent::Ui(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
+            upd.push_intent(AppIntent::Ui(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
         }
         SliderId::ToolSetting(name) => {
-            upd.intents.retain(|m| !matches!(m, AppIntent::Ui(UiAction::ToolSettingContact { .. })));
-            upd.intents.push(AppIntent::Ui(UiAction::SetToolSetting { id: (*name).into(), value }));
+            upd.retain_intents(|m| !matches!(m, AppIntent::Ui(UiAction::ToolSettingContact { .. })));
+            upd.push_intent(AppIntent::Ui(UiAction::SetToolSetting { id: (*name).into(), value }));
         }
         _ => {}
     }

@@ -295,7 +295,7 @@ pub enum MenuKeyOutcome<A> {
     Moved(Option<usize>),
     OpenedSubmenu,
     ClosedSubmenu,
-    ClosedAll { restore: bool },
+    ClosedAll,
     Activated { action: Option<A>, keep_open: bool },
 }
 
@@ -655,7 +655,7 @@ impl<M, A> PopupStack<M, A> {
                     MenuKeyOutcome::ClosedSubmenu
                 } else {
                     self.close_menu();
-                    MenuKeyOutcome::ClosedAll { restore: true }
+                    MenuKeyOutcome::ClosedAll
                 }
             }
             KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE => {
@@ -702,7 +702,7 @@ impl<M, A> PopupStack<M, A> {
         }
         let mut out = Update::consumed();
         if let Some(action) = action {
-            out.intents.push(make_msg(action));
+            out.push_intent(make_msg(action));
         }
         out
     }

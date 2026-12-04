@@ -1,11 +1,11 @@
-use ctk::{PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
+use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
 use ctk_scene::IconId;
-use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, UiAction};
+use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, UiAction, UiSnapshot};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppPopupKey {
     Application(ApplicationMenu),
-    LayerBlend { layer_id: u64, original_action: Option<UiAction> },
+    LayerBlend { document_id: Option<String>, layer_id: u64, opener_mount: MountId },
     ContextMenu(u64),
 }
 
@@ -13,6 +13,15 @@ pub type AppPopupKind = PopupKind<AppPopupKey>;
 pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
 pub type AppPopupModel = PopupModel<AppPopupKey, UiAction>;
 pub type AppPopupStack = PopupStack<AppPopupKey, UiAction>;
+
+pub fn active_document_id(snap: &UiSnapshot) -> Option<String> {
+    snap.document
+        .tabs
+        .iter()
+        .find(|t| t.active)
+        .or_else(|| snap.document.tabs.first())
+        .map(|t| t.id.clone())
+}
 
 pub fn menu_sections(model: &ContextMenu) -> Vec<Vec<PopupItemSpec<UiAction>>> {
     convert_sections(&model.sections)
@@ -35,8 +44,4 @@ fn convert_sections(sections: &[Vec<ContextMenuItem>]) -> Vec<Vec<PopupItemSpec<
             action: item.action.clone(),
         }
     }).collect()).collect()
-}
-
-pub fn selected_menu_action(model: &ContextMenu) -> Option<UiAction> {
-    model.sections.iter().flatten().find(|i| i.selected == Some(true)).and_then(|i| i.action.clone())
 }

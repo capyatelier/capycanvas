@@ -24,12 +24,11 @@ use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
     build_canvas_overlay, build_popups_overlay, canvas_overlay_fingerprint, canvas_overlay_visible,
     close_menu_in, handle_canvas_pointer, handle_popups_key, handle_popups_pointer,
-    popups_overlay_fingerprint, popups_overlay_visible,
+    is_active_menu_valid, popups_overlay_fingerprint, popups_overlay_visible,
 };
 use crate::panel_ctx::PanelRenderInput;
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::panels::{AppIntent, PanelEvent, PanelRegistry};
-use crate::popup::AppPopupKey;
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
 use crate::targets::extract_scene_bindings;
 use crate::workspace::{self, GroupComponent, WorkspaceController};
@@ -213,10 +212,14 @@ impl Component for CapyComponent {
                     .event(PanelEvent::Scroll { delta: scroll.delta, part: &part })
             }
             (Self::Panel(panel), ComponentInput::Key(key)) => {
-                ctx.state_mut().panels.get_mut(*panel).event(PanelEvent::Key(key))
+                let focused = ctx.focused();
+                ctx.with_panel(*panel, |v, p| v.event(PanelEvent::Key { key, focused, ctx: p }))
             }
             (Self::Panel(panel), ComponentInput::Ime(ime)) => {
                 ctx.state_mut().panels.get_mut(*panel).event(PanelEvent::Ime(ime))
+            }
+            (Self::Panel(panel), ComponentInput::FocusLost(node)) => {
+                ctx.state_mut().panels.get_mut(*panel).event(PanelEvent::FocusLost(node))
             }
             _ => Update::ignored(),
         }
@@ -336,11 +339,7 @@ pub(crate) fn update_snapshot(
         _ => {}
     }
 
-    let stale = state.popups.is_opener_stale(components.mounts()) || matches!(
-        state.popups.open_menu_key(),
-        Some(AppPopupKey::LayerBlend { layer_id, .. })
-            if !next.document.layers.iter().any(|l| l.id == *layer_id)
-    );
+    let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
         let mut out = ctk::WindowOutcome::default();
         close_menu_in(components, state, now_ns, &mut out);
@@ -367,7 +366,8 @@ pub(crate) fn build_scene_inner(
 
     let snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
-    let zen_opacity = if snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode) { 0.0 } else { 1.0 };
+    let zen = snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode);
+    let zen_opacity = if zen { 0.0 } else { 1.0 };
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
     state.zen_effect_id = zen_effect;
     damage.begin_frame();
@@ -419,8 +419,9 @@ pub(crate) fn build_scene_inner(
     };
 
     let mut unmount_out = ctk::WindowOutcome::default();
+    let focused = components.focused_node();
     let (unmount_upd, unmount_tr) = {
-        let mut ev_ctx = CapyEventCtx::new(state, &[], now_ns);
+        let mut ev_ctx = CapyEventCtx::new(state, &[], focused, now_ns);
         components.sync_order_with_ctx(&scene_keys, &mut ev_ctx, now_ns, CapyComponent::from_key)
     };
     state.apply_capture_transition(unmount_tr, None, &mut unmount_out);
@@ -430,15 +431,6 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if unmount_out.glass_changed { state.generations.bump_glass(); }
-    let unmount_actions: Vec<layer_ui::UiAction> = unmount_out
-        .intents
-        .into_iter()
-        .filter_map(|intent| match intent {
-            AppIntent::Ui(action) => Some(action),
-            _ => None,
-        })
-        .collect();
-    let unmount_effects = unmount_out.effects;
 
     let effective_layout =
         snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&s.layout.workspace.layout));
@@ -512,6 +504,25 @@ pub(crate) fn build_scene_inner(
     );
     state.hits = hits;
     components.reconcile_long_press_target(&state.hits);
+    let pruned_upd = {
+        let focused = components.focused_node();
+        let mut ev_ctx = CapyEventCtx::new(state, &[], focused, now_ns);
+        components.drain_pruned_focus(&mut ev_ctx)
+    };
+    state.apply_update(components, pruned_upd, &mut unmount_out);
+    if let Some(snap) = snapshot.as_deref()
+        && !is_active_menu_valid(state, components.mounts(), snap, true)
+    {
+        close_menu_in(components, state, now_ns, &mut unmount_out);
+    }
+    let (mut unmount_actions, mut unmount_effects) = (Vec::new(), Vec::new());
+    for op in unmount_out.ops {
+        match op {
+            ctk::UpdateOp::Intent(AppIntent::Ui(action)) => unmount_actions.push(action),
+            ctk::UpdateOp::Effect(effect) => unmount_effects.push(effect),
+            _ => {}
+        }
+    }
     BuiltScene {
         scene, still_backdrops,
         need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),

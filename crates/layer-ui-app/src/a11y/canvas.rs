@@ -52,7 +52,9 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     let mut upd = Update::ignored();
     if let Some((context, action, enabled)) = hit {
         if enabled {
-            upd.intents.push(AppIntent::Ui(UiAction::CanvasBarEdit { context, action: Box::new(action) }));
+            upd.push_intent(AppIntent::Ui(UiAction::CanvasBarEdit {
+                context, action: Box::new(action),
+            }));
         }
         upd.consumed = true;
     }

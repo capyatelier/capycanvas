@@ -110,7 +110,9 @@ impl BubblesController {
                 if event.phase == PointerPhase::Move {
                     let next = shift(d.kind.start, d.move_to(pos));
                     let mut upd = Update::intent(drag_intent(d.kind.id, C::Move, event));
-                    upd.effects.extend(d.transform_id.map(|tx| Effect::OverrideTransform(tx, next)));
+                    if let Some(tx) = d.transform_id {
+                        upd.push_effect(Effect::OverrideTransform(tx, next));
+                    }
                     upd
                 } else {
                     let tx = d.release(pos, state.shell.next_action_seq());

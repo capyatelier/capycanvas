@@ -18,8 +18,8 @@ use layer_ui_kit::{CapyActionBar, CapyClass, CapyDialog, CapyTheme, CapyToast};
 use crate::a11y;
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx};
-use crate::panels::AppIntent;
-use crate::popup::{AppPopupKey, menu_sections, selected_menu_action};
+use crate::panels::{AppIntent, PanelPart};
+use crate::popup::{AppPopupKey, active_document_id, menu_sections};
 use crate::retained::{
     CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LAYOUT,
     CHROME_DEP_LOCALIZATION, CapyPaintCtx,
@@ -271,35 +271,21 @@ pub(crate) fn handle_popups_key(
         return Update::intent(AppIntent::CloseConfirm(id, dec));
     }
     if s.popups.top_menu().is_some() {
-        let (active_key, opener) = (s.popups.open_menu_key().cloned(), s.popups.opener());
         let style = CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE);
         let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
-        let restore_focus = |upd: Update<AppIntent>, s: &HostState| match opener {
-            Some((m, Some(n))) if s.parts.is_mount_live(m) => upd.with_focus(n),
-            _ => upd,
-        };
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
             MenuKeyOutcome::Moved(_)
             | MenuKeyOutcome::OpenedSubmenu
-            | MenuKeyOutcome::ClosedSubmenu => {
+            | MenuKeyOutcome::ClosedSubmenu
+            | MenuKeyOutcome::ClosedAll => {
                 s.epochs.bump_popup();
                 Update::consumed()
             }
-            MenuKeyOutcome::ClosedAll { restore } => {
+            MenuKeyOutcome::Activated { action, .. } => {
                 s.epochs.bump_popup();
                 let mut upd = Update::consumed();
-                if restore
-                    && let Some(AppPopupKey::LayerBlend { original_action: Some(orig), .. }) = active_key
-                {
-                    upd.intents.push(AppIntent::Ui(orig));
-                }
-                restore_focus(upd, s)
-            }
-            MenuKeyOutcome::Activated { action, keep_open } => {
-                s.epochs.bump_popup();
-                let mut upd = Update::consumed();
-                if let Some(a) = action { upd.intents.push(AppIntent::Ui(a)); }
-                if keep_open { upd } else { restore_focus(upd, s) }
+                if let Some(a) = action { upd.push_intent(AppIntent::Ui(a)); }
+                upd
             }
             MenuKeyOutcome::Ignored => Update::consumed(),
         };
@@ -317,12 +303,49 @@ pub(crate) fn handle_popups_key(
         SearchKeyAction::QueryEdited => {
             let mut u = Update::consumed();
             if !param {
-                u.intents.push(AppIntent::Ui(UiAction::CommandSearch {
+                u.push_intent(AppIntent::Ui(UiAction::CommandSearch {
                     action: CommandSearchAction::Query { text: s.command_search.query.clone() },
                 }));
             }
             u
         }
+    }
+}
+
+pub(crate) fn is_blend_opener_valid(
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>,
+    snap: &layer_ui::UiSnapshot, layer_id: u64, opener_mount: MountId,
+    document_id: Option<&str>, check_hits: bool,
+) -> bool {
+    if !mounts.is_live(opener_mount) { return false; }
+    if active_document_id(snap).as_deref() != document_id { return false; }
+    let tools = &snap.document.layer_tools;
+    if !tools.controls.blend || tools.blend_menu.is_none() { return false; }
+    if !tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id) { return false; }
+    if check_hits
+        && !state.hits.iter().any(|(_, h)| matches!(
+            state.parts.resolve_panel(*h),
+            Some((_, PanelPart::LayerBlendButton { layer_id: lid, container_mount }))
+                if lid == layer_id && container_mount == opener_mount
+        ))
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn is_active_menu_valid(
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>,
+    snap: &layer_ui::UiSnapshot, check_hits: bool,
+) -> bool {
+    match state.popups.open_menu_key() {
+        None => true,
+        Some(AppPopupKey::LayerBlend { document_id, layer_id, opener_mount }) => {
+            is_blend_opener_valid(
+                state, mounts, snap, *layer_id, *opener_mount, document_id.as_deref(), check_hits,
+            )
+        }
+        Some(_) => !state.popups.is_opener_stale(mounts),
     }
 }
 
@@ -362,8 +385,15 @@ pub(crate) fn open_blend_menu_in(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let Some(snap) = state.snapshot.clone() else { return false };
+    let Some((opener_mount, _)) = opener else { return false };
+    let document_id = active_document_id(&snap);
+    if !is_blend_opener_valid(
+        state, components.mounts(), &snap, layer_id, opener_mount, document_id.as_deref(), true,
+    ) {
+        return false;
+    }
     let Some(model) = snap.document.layer_tools.blend_menu.as_ref() else { return false };
-    let key = AppPopupKey::LayerBlend { layer_id, original_action: selected_menu_action(model) };
+    let key = AppPopupKey::LayerBlend { document_id, layer_id, opener_mount };
     open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
 

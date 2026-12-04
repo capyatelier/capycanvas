@@ -37,14 +37,32 @@ impl PressGrant {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum UpdateOp<I> {
+    Intent(I),
+    Effect(Effect),
+    Focus(NodeId),
+    WindowCommand(WindowCommand),
+}
+
+impl<I> UpdateOp<I> {
+    pub fn map_intent<J>(self, f: impl FnOnce(I) -> J) -> UpdateOp<J> {
+        match self {
+            Self::Intent(i) => UpdateOp::Intent(f(i)),
+            Self::Effect(e) => UpdateOp::Effect(e),
+            Self::Focus(n) => UpdateOp::Focus(n),
+            Self::WindowCommand(c) => UpdateOp::WindowCommand(c),
+        }
+    }
+}
+
 #[must_use]
 #[derive(Debug)]
 pub struct Update<I = ()> {
-    pub intents: Vec<I>,
-    pub effects: Vec<Effect>,
-    pub window_command: Option<WindowCommand>,
-    pub focus: Option<NodeId>,
+    pub ops: Vec<UpdateOp<I>>,
     pub consumed: bool,
+    pub rebuild: bool,
+    pub ime_changed: bool,
     pub(crate) capture: CaptureAction,
 }
 
@@ -57,44 +75,70 @@ impl<I> Default for Update<I> {
 impl<I> Update<I> {
     pub const fn ignored() -> Self {
         Self {
-            intents: Vec::new(),
-            effects: Vec::new(),
-            window_command: None,
-            focus: None,
+            ops: Vec::new(),
             consumed: false,
+            rebuild: false,
+            ime_changed: false,
             capture: CaptureAction::None,
         }
     }
 
     pub const fn consumed() -> Self {
         Self {
-            intents: Vec::new(),
-            effects: Vec::new(),
-            window_command: None,
-            focus: None,
+            ops: Vec::new(),
             consumed: true,
+            rebuild: false,
+            ime_changed: false,
             capture: CaptureAction::None,
         }
     }
 
     pub fn intent(intent: I) -> Self {
-        Self { intents: vec![intent], consumed: true, ..Self::ignored() }
+        Self { ops: vec![UpdateOp::Intent(intent)], consumed: true, ..Self::ignored() }
     }
 
     pub fn intents(intents: impl IntoIterator<Item = I>) -> Self {
-        let intents: Vec<I> = intents.into_iter().collect();
-        let consumed = !intents.is_empty();
-        Self { intents, consumed, ..Self::ignored() }
+        let ops: Vec<_> = intents.into_iter().map(UpdateOp::Intent).collect();
+        let consumed = !ops.is_empty();
+        Self { ops, consumed, ..Self::ignored() }
+    }
+
+    pub fn push_intent(&mut self, intent: I) {
+        self.ops.push(UpdateOp::Intent(intent));
+        self.consumed = true;
+    }
+
+    pub fn push_effect(&mut self, effect: Effect) {
+        self.ops.push(UpdateOp::Effect(effect));
+    }
+
+    pub fn push_focus(&mut self, node: NodeId) {
+        self.ops.push(UpdateOp::Focus(node));
+    }
+
+    pub fn push_window_command(&mut self, cmd: WindowCommand) {
+        self.ops.push(UpdateOp::WindowCommand(cmd));
+        self.consumed = true;
     }
 
     pub fn with_intent(mut self, intent: I) -> Self {
-        self.intents.push(intent);
-        self.consumed = true;
+        self.push_intent(intent);
         self
     }
 
     pub fn with_consumed(mut self, consumed: bool) -> Self {
         self.consumed |= consumed;
+        self
+    }
+
+    pub fn with_rebuild(mut self) -> Self {
+        self.rebuild = true;
+        self
+    }
+
+    pub fn with_ime_changed(mut self) -> Self {
+        self.ime_changed = true;
+        self.rebuild = true;
         self
     }
 
@@ -110,25 +154,24 @@ impl<I> Update<I> {
     }
 
     pub fn with_effect(mut self, effect: Effect) -> Self {
-        self.effects.push(effect);
+        self.push_effect(effect);
         self
     }
 
     pub fn with_clear_override_opt(mut self, tx: Option<TransformId>) -> Self {
         if let Some(tx) = tx {
-            self.effects.push(Effect::ClearOverride(tx));
+            self.push_effect(Effect::ClearOverride(tx));
         }
         self
     }
 
     pub fn with_window_command(mut self, cmd: WindowCommand) -> Self {
-        self.window_command = Some(cmd);
-        self.consumed = true;
+        self.push_window_command(cmd);
         self
     }
 
     pub fn with_focus(mut self, node: NodeId) -> Self {
-        self.focus = Some(node);
+        self.push_focus(node);
         self
     }
 
@@ -140,27 +183,77 @@ impl<I> Update<I> {
         self.capture == CaptureAction::Release
     }
 
-    pub fn map<J>(self, f: impl FnMut(I) -> J) -> Update<J> {
+    pub fn has_intents(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_)))
+    }
+
+    pub fn has_effects(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, UpdateOp::Effect(_)))
+    }
+
+    pub fn last_focus(&self) -> Option<NodeId> {
+        self.ops.iter().rev().find_map(|op| match op {
+            UpdateOp::Focus(node) => Some(*node),
+            _ => None,
+        })
+    }
+
+    pub fn first_window_command(&self) -> Option<&WindowCommand> {
+        self.ops.iter().find_map(|op| match op {
+            UpdateOp::WindowCommand(cmd) => Some(cmd),
+            _ => None,
+        })
+    }
+
+    pub fn intents_iter(&self) -> impl Iterator<Item = &I> {
+        self.ops.iter().filter_map(|op| match op {
+            UpdateOp::Intent(i) => Some(i),
+            _ => None,
+        })
+    }
+
+    pub fn effects_iter(&self) -> impl Iterator<Item = &Effect> {
+        self.ops.iter().filter_map(|op| match op {
+            UpdateOp::Effect(e) => Some(e),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intents_vec(&self) -> Vec<I>
+    where
+        I: Clone,
+    {
+        self.intents_iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effects_vec(&self) -> Vec<Effect> {
+        self.effects_iter().copied().collect()
+    }
+
+    pub fn retain_intents(&mut self, mut keep: impl FnMut(&I) -> bool) {
+        self.ops.retain(|op| match op {
+            UpdateOp::Intent(i) => keep(i),
+            _ => true,
+        });
+    }
+
+    pub fn map<J>(self, mut f: impl FnMut(I) -> J) -> Update<J> {
         Update {
-            intents: self.intents.into_iter().map(f).collect(),
-            effects: self.effects,
-            window_command: self.window_command,
-            focus: self.focus,
+            ops: self.ops.into_iter().map(|op| op.map_intent(&mut f)).collect(),
             consumed: self.consumed,
+            rebuild: self.rebuild,
+            ime_changed: self.ime_changed,
             capture: self.capture,
         }
     }
 
     pub fn merge(&mut self, other: Self) {
-        self.intents.extend(other.intents);
-        self.effects.extend(other.effects);
-        if self.window_command.is_none() {
-            self.window_command = other.window_command;
-        }
-        if other.focus.is_some() {
-            self.focus = other.focus;
-        }
+        self.ops.extend(other.ops);
         self.consumed |= other.consumed;
+        self.rebuild |= other.rebuild;
+        self.ime_changed |= other.ime_changed;
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }

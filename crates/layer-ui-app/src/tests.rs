@@ -17,7 +17,7 @@ use ctk::{
 use crate::host::ZEN_FADE_DURATION_NS;
 
 fn last_override(out: &crate::UiEventOutcome) -> Option<(TransformId, [f32; 2])> {
-    out.effects.iter().rev().find_map(|e| match *e {
+    out.effects().iter().rev().find_map(|e| match *e {
         Effect::OverrideTransform(tx, offset) => Some((tx, offset)),
         _ => None,
     })
@@ -135,7 +135,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
     assert!(down.consumed);
     assert!(host.has_active_drag());
     assert!(down
-        .actions
+        .actions()
         .iter()
         .any(|a| matches!(a, UiAction::DragDivider { phase: ContactPhase::Down, .. })));
 
@@ -166,7 +166,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
         17_000_000,
     );
     assert!(host.has_active_drag());
-    for action in down.actions.into_iter().chain(moved.actions).chain(up.actions) {
+    for action in down.actions().into_iter().chain(moved.actions()).chain(up.actions()) {
         let _ = session.dispatch(action);
     }
 
@@ -196,7 +196,7 @@ fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
         [1600.0, 1000.0],
         1_000_000,
     );
-    assert!(down.actions.iter().any(|a| matches!(
+    assert!(down.actions().iter().any(|a| matches!(
         a,
         UiAction::DragWorkspace {
             item: DockItem::Group { .. },
@@ -218,7 +218,7 @@ fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
     assert!((offset[0] - (target[0] - start[0])).abs() < 0.1);
     assert!((offset[1] - (target[1] - start[1])).abs() < 0.1);
 
-    for action in down.actions.into_iter().chain(mv.actions) {
+    for action in down.actions().into_iter().chain(mv.actions()) {
         let _ = session.dispatch(action);
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 1);
@@ -252,7 +252,7 @@ fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions.is_empty());
+    assert!(down.actions().is_empty());
     let click = host.pointer_event(
         ContactPhase::Up,
         PointerButton::Primary,
@@ -260,13 +260,13 @@ fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
         [1600.0, 1000.0],
         2_000_000,
     );
-    assert!(click.actions.iter().any(|a| matches!(
+    assert!(click.actions().iter().any(|a| matches!(
         a,
         UiAction::Invoke {
             command: CommandId::ZenMode
         }
     )));
-    for a in click.actions {
+    for a in click.actions() {
         session.dispatch(a).unwrap();
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 1);
@@ -421,13 +421,13 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
         [1600.0, 1000.0],
         1_000_000,
     );
-    assert!(click.actions.iter().any(|a| matches!(
+    assert!(click.actions().iter().any(|a| matches!(
         a,
         UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer { panel: Panel::Layers, .. }
         }
     )));
-    for a in click.actions {
+    for a in click.actions() {
         let _ = session.dispatch(a);
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
@@ -524,15 +524,15 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     let center = [800.0, 500.0];
     let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
     assert!(down.consumed);
-    for a in down.actions {
+    for a in down.actions() {
         session.dispatch(a).expect("drawer drag down must succeed");
     }
     let mv = host.touch_event(1, ContactPhase::Move, center, [1600.0, 1000.0], 426_000_000);
-    for a in mv.actions {
+    for a in mv.actions() {
         session.dispatch(a).expect("drawer drag move must succeed");
     }
     let up = host.touch_event(1, ContactPhase::Up, center, [1600.0, 1000.0], 442_000_000);
-    for a in up.actions {
+    for a in up.actions() {
         session.dispatch(a).expect("drawer drag up must succeed");
     }
 }
@@ -595,8 +595,8 @@ fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
     let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
     let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
     assert!(down.consumed);
-    assert!(down.actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { .. })));
-    assert!(!down.actions.iter().any(|a| matches!(
+    assert!(down.actions().iter().any(|a| matches!(a, UiAction::DragWorkspace { .. })));
+    assert!(!down.actions().iter().any(|a| matches!(
         a,
         UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer { .. }
@@ -622,7 +622,7 @@ fn float_and_return_panel_drag_restores_exact_dock_placement_in_light_and_dark()
 
         let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| -> bool {
             let out = host.touch_event(1, phase, pos, [1600.0, 1000.0], t);
-            for a in out.actions {
+            for a in out.actions() {
                 let _ = session.dispatch(a);
                 seq += 1;
             }
@@ -766,7 +766,7 @@ fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconc
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions.iter().any(|a| matches!(
+    assert!(down.actions().iter().any(|a| matches!(
         a,
         UiAction::Effect {
             action: layer_ui::EffectAction::Gesture {
@@ -797,7 +797,7 @@ fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconc
         17_000_000,
     );
     let mut seq = 0u64;
-    for a in down.actions.into_iter().chain(mv.actions).chain(up.actions) {
+    for a in down.actions().into_iter().chain(mv.actions()).chain(up.actions()) {
         session.dispatch(a).unwrap();
         seq += 1;
     }
@@ -833,7 +833,7 @@ fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
     assert!(mv.consumed);
     let up = host.touch_event(7, ContactPhase::Up, [x, y1], [1600.0, 1000.0], 35_000_000);
     let fling = up
-        .effects
+        .effects()
         .iter()
         .find_map(|e| match *e { Effect::StartFling(f) => Some(f), _ => None })
         .expect("brushes swipe must launch compositor scroll fling");
@@ -883,7 +883,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(!down.proof_actions.is_empty());
+    assert!(!down.proof_actions().is_empty());
     let mv = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
@@ -891,7 +891,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         [1600.0, 1000.0],
         9_000_000,
     );
-    assert!(!mv.proof_actions.is_empty());
+    assert!(!mv.proof_actions().is_empty());
     assert!(mv.needs_rebuild);
     let up = host.pointer_event(
         ContactPhase::Up,
@@ -900,7 +900,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         [1600.0, 1000.0],
         17_000_000,
     );
-    assert!(!up.proof_actions.is_empty());
+    assert!(!up.proof_actions().is_empty());
 }
 
 fn apply_host_measurements(
@@ -1160,7 +1160,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         2_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions.iter().any(|a| matches!(
+    assert!(down.actions().iter().any(|a| matches!(
         a,
         UiAction::Color {
             action: layer_ui::ColorAction::PickWheel {
@@ -1176,7 +1176,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         3_000_000,
     );
-    assert!(up.actions.iter().any(|a| matches!(
+    assert!(up.actions().iter().any(|a| matches!(
         a,
         UiAction::ColorContact {
             phase: ContactPhase::Up
@@ -1194,7 +1194,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         10_000_000,
     );
-    assert!(arc_down.actions.iter().any(|a| matches!(
+    assert!(arc_down.actions().iter().any(|a| matches!(
         a,
         UiAction::Color {
             action: layer_ui::ColorAction::HdrIntensity { stops }
@@ -1214,7 +1214,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         100_000_000,
     );
-    assert!(arc_dbl.actions.iter().any(|a| matches!(
+    assert!(arc_dbl.actions().iter().any(|a| matches!(
         a,
         UiAction::Color {
             action: layer_ui::ColorAction::HdrIntensity { stops }
@@ -1248,7 +1248,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         210_000_000,
     );
-    assert!(nav_down.actions.iter().any(|a| matches!(
+    assert!(nav_down.actions().iter().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Down,
@@ -1262,7 +1262,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         220_000_000,
     );
-    assert!(nav_mv.actions.iter().any(|a| matches!(
+    assert!(nav_mv.actions().iter().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Move,
@@ -1276,7 +1276,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         230_000_000,
     );
-    assert!(nav_up.actions.iter().any(|a| matches!(
+    assert!(nav_up.actions().iter().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Up,
@@ -1369,7 +1369,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         [1600.0, 1000.0],
         100_000_000,
     );
-    assert!(dbl.actions.iter().any(|a| matches!(
+    assert!(dbl.actions().iter().any(|a| matches!(
         a,
         UiAction::Layer {
             action: layer_ui::LayerAction::BeginRename { id }
@@ -1418,14 +1418,14 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         },
         140_000_000,
     );
-    assert!(enter.actions.iter().any(|a| matches!(
+    assert!(enter.actions().iter().any(|a| matches!(
         a,
         UiAction::Layer {
             action: layer_ui::LayerAction::Rename { id, name }
         } if *id == first_id && name == "日本"
     )));
     assert!(!host.is_renaming_layer());
-    let _ = session.dispatch(enter.actions[0].clone());
+    let _ = session.dispatch(enter.actions()[0].clone());
 }
 
 #[test]
@@ -1447,7 +1447,7 @@ fn tool_set_list_keeps_the_brushes_scroll_area_bounds_while_its_group_is_pressed
         viewport,
         1_000_000,
     );
-    for action in down.actions {
+    for action in down.actions() {
         let _ = session.dispatch(action);
     }
     host.update_snapshot(snap_from(&mut session, Some(&snap), 3), 2_000_000);
@@ -1547,7 +1547,7 @@ fn panel_drag_2x_returns_layers_in_place_without_offsetting_source_group() {
 
     let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
         let out = host.touch_event(1, phase, pos, viewport, t);
-        for action in out.actions {
+        for action in out.actions() {
             if let UiAction::DragWorkspace { phase: ContactPhase::Move, ref tabs, .. } = action
                 && let Some(tab16) = tabs.iter().find(|tab| tab.group == 16)
             {
@@ -1606,7 +1606,7 @@ fn panel_resize_after_panel_drag_returns_to_starting_width_at_1x_and_2x() {
         let mut seq = 10u64;
         let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
             let out = host.touch_event(1, phase, pos, viewport, t);
-            for action in out.actions {
+            for action in out.actions() {
                 seq += 1;
                 let _ = session.dispatch(action);
                 snap = snap_from(&mut session, Some(&snap), seq);
@@ -1667,12 +1667,12 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             let offset = span * (std::f32::consts::PI * p).sin();
             let point = if vertical { [cx, cy - offset] } else { [cx + offset, cy] };
             let mv = host.touch_event(1, ContactPhase::Move, point, viewport, 1_000_000 + i as u64 * 10_000_000);
-            if mv.actions.is_empty() && prev_val.is_some() {
+            if mv.actions().is_empty() && prev_val.is_some() {
                 clamped_steps += 1;
             }
-            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.actions.last() {
+            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.actions().last() {
                 prev_val = Some(format!("{action:?}"));
-            } else if let Some(a) = mv.actions.last() {
+            } else if let Some(a) = mv.actions().last() {
                 prev_val = Some(format!("{a:?}"));
             }
         }
@@ -1799,7 +1799,7 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(cancel.consumed);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(cancel.actions.iter().any(|a| matches!(
+    assert!(cancel.actions().iter().any(|a| matches!(
         a,
         UiAction::Effect {
             action: layer_ui::EffectAction::Gesture {
@@ -1823,15 +1823,15 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(host.has_pointer_capture());
     let other_mv = host.touch_event(2, ContactPhase::Move, s1, viewport, 28_000_000);
     assert!(other_mv.consumed);
-    assert!(!other_mv.actions.is_empty());
+    assert!(!other_mv.actions().is_empty());
     let other_up = host.touch_event(2, ContactPhase::Up, s1, viewport, 36_000_000);
     assert!(other_up.consumed);
     assert!(!host.has_pointer_capture());
     for action in other_down
-        .actions
+        .actions()
         .into_iter()
-        .chain(other_mv.actions)
-        .chain(other_up.actions)
+        .chain(other_mv.actions())
+        .chain(other_up.actions())
     {
         let _ = session.dispatch(action);
     }
@@ -1857,7 +1857,7 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(leave.consumed);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(leave.actions.iter().any(|a| matches!(
+    assert!(leave.actions().iter().any(|a| matches!(
         a,
         UiAction::ColorContact {
             phase: ContactPhase::Cancel,
@@ -2440,7 +2440,7 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     let scroll_out = host.scroll_event(click_pt, [0.0, delta_y], 10_000_000);
     assert!(scroll_out.consumed);
     assert!(!scroll_out.needs_rebuild);
-    assert!(scroll_out.effects.contains(&Effect::ScrollTo(crate::scroll_keys::LAYERS, delta_y)));
+    assert!(scroll_out.effects().contains(&Effect::ScrollTo(crate::scroll_keys::LAYERS, delta_y)));
 
     let down = host.pointer_event(
         ContactPhase::Down,
@@ -2458,14 +2458,14 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
         30_000_000,
     );
     assert!(
-        up.actions.iter().any(|a| matches!(
+        up.actions().iter().any(|a| matches!(
             a,
             UiAction::Layer {
                 action: LayerAction::Select { id, mask: false }
             } if *id == id1
         )),
         "expected click after 30px wheel scroll to select row {id1}, got {:?}",
-        up.actions
+        up.actions()
     );
 }
 
@@ -2797,16 +2797,16 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
     ] {
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
         assert!(down.consumed);
-        assert_eq!(down.window_command, None);
+        assert_eq!(down.window_command(), None);
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
         assert!(up.consumed);
-        assert_eq!(up.window_command, Some(expected));
+        assert_eq!(up.window_command(), Some(&expected));
     }
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_c, viewport, 3_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 200.0], viewport, 4_000_000);
     let canceled = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 200.0], viewport, 5_000_000);
-    assert_eq!(canceled.window_command, None);
+    assert_eq!(canceled.window_command(), None);
 
     let drag_pt = (100..1500)
         .step_by(10)
@@ -2834,7 +2834,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         6_000_000,
     );
-    assert_eq!(no_grant_move.window_command, None);
+    assert_eq!(no_grant_move.window_command(), None);
     let _ = host.pointer_event(
         ContactPhase::Up,
         PointerButton::Primary,
@@ -2854,7 +2854,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         .with_press_grant(Some(grant(11))),
     );
     assert!(d1.consumed);
-    assert_eq!(d1.window_command, None);
+    assert_eq!(d1.window_command(), None);
     let m1 = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
@@ -2862,33 +2862,33 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         515_000_000,
     );
-    assert!(matches!(m1.window_command, Some(ctk::WindowCommand::StartMove(ref g)) if g.serial() == Some(11)));
+    assert!(matches!(m1.window_command(), Some(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(11)));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 520_000_000);
 
     let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_000_000_000);
-    assert_eq!(c1.window_command, None);
+    assert_eq!(c1.window_command(), None);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_010_000_000);
     let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_100_000_000);
     assert_eq!(
-        c2.window_command,
-        Some(ctk::WindowCommand::ToggleMaximize)
+        c2.window_command(),
+        Some(&ctk::WindowCommand::ToggleMaximize)
     );
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_110_000_000);
 
     let menu_out = host.secondary_click(drag_pt, 1_300_000_000);
     assert!(menu_out.consumed);
     assert_eq!(
-        menu_out.window_command,
-        Some(ctk::WindowCommand::ShowWindowMenu { position: drag_pt })
+        menu_out.window_command(),
+        Some(&ctk::WindowCommand::ShowWindowMenu { position: drag_pt })
     );
 
     let on_button_secondary = host.secondary_click(close_c, 1_310_000_000);
-    assert_eq!(on_button_secondary.window_command, None);
+    assert_eq!(on_button_secondary.window_command(), None);
 
     let a11y_close = a11y_click(&mut host, crate::a11y::WINDOW_CLOSE_NODE_ID, 1_320_000_000);
     assert_eq!(
-        a11y_close.window_command,
-        Some(ctk::WindowCommand::Close)
+        a11y_close.window_command(),
+        Some(&ctk::WindowCommand::Close)
     );
 
     let td = host.dispatch_pointer(
@@ -2903,13 +2903,13 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         1_810_000_000,
     );
-    assert!(matches!(tm.window_command, Some(ctk::WindowCommand::StartMove(ref g)) if g.serial() == Some(12)));
+    assert!(matches!(tm.window_command(), Some(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(12)));
     let next_down = host.touch_event(11, ContactPhase::Down, close_c, viewport, 420_000_000);
     assert!(next_down.consumed);
     let next_up = host.touch_event(11, ContactPhase::Up, close_c, viewport, 430_000_000);
     assert_eq!(
-        next_up.window_command,
-        Some(ctk::WindowCommand::Close)
+        next_up.window_command(),
+        Some(&ctk::WindowCommand::Close)
     );
 }
 
@@ -2950,7 +2950,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         2_000_000,
     );
     assert_eq!(
-        cancel_out.close_confirm_response,
+        cancel_out.close_confirm_response(),
         Some((req_id, layer_ui::CloseDecision::Cancel))
     );
 
@@ -2962,7 +2962,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         3_000_000,
     );
     assert_eq!(
-        discard_out.close_confirm_response,
+        discard_out.close_confirm_response(),
         Some((req_id, layer_ui::CloseDecision::Discard))
     );
 
@@ -2974,7 +2974,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         3_500_000,
     );
     assert_eq!(
-        save_out.close_confirm_response,
+        save_out.close_confirm_response(),
         Some((req_id, layer_ui::CloseDecision::Save))
     );
 
@@ -2987,7 +2987,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         4_000_000,
     );
     assert_eq!(
-        esc_out.close_confirm_response,
+        esc_out.close_confirm_response(),
         Some((req_id, layer_ui::CloseDecision::Cancel))
     );
 
@@ -3000,7 +3000,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         4_500_000,
     );
     assert_eq!(
-        enter_out.close_confirm_response,
+        enter_out.close_confirm_response(),
         Some((req_id, layer_ui::CloseDecision::Save))
     );
 
@@ -3032,7 +3032,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         assert_eq!(nodes[&node_id].label(), Some(label));
         assert_invocable_button(&nodes[&node_id], label);
         let a11y_out = a11y_click(&mut host, node_id, 5_000_000);
-        assert_eq!(a11y_out.close_confirm_response, Some((req_id, expected)));
+        assert_eq!(a11y_out.close_confirm_response(), Some((req_id, expected)));
     }
 
     assert!(host.set_workspace_close_recovery(true));
@@ -3050,7 +3050,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         6_100_000,
     );
-    assert_eq!(keep_out.workspace_close_recovery, Some(false));
+    assert_eq!(keep_out.workspace_close_recovery(), Some(false));
     let discard_ws_out = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
@@ -3058,7 +3058,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         6_200_000,
     );
-    assert_eq!(discard_ws_out.workspace_close_recovery, Some(true));
+    assert_eq!(discard_ws_out.workspace_close_recovery(), Some(true));
 
     let recovery_tree = host.build_accessibility_tree();
     assert_eq!(
@@ -3077,7 +3077,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     ] {
         assert_eq!(recovery_nodes[&node_id].role(), accesskit::Role::Button);
         let a11y_out = a11y_click(&mut host, node_id, 6_300_000);
-        assert_eq!(a11y_out.workspace_close_recovery, Some(expected));
+        assert_eq!(a11y_out.workspace_close_recovery(), Some(expected));
     }
 }
 
@@ -3267,7 +3267,7 @@ impl A11yHarness {
 
     fn click_sync(&mut self, node: accesskit::NodeId) {
         let out = self.click(node);
-        self.sync(out.actions);
+        self.sync(out.actions());
     }
 
     fn focus(&mut self, node: accesskit::NodeId) -> crate::UiEventOutcome {
@@ -3280,7 +3280,7 @@ impl A11yHarness {
 
     fn set_val_sync(&mut self, node: accesskit::NodeId, data: accesskit::ActionData) {
         let out = self.set_val(node, data);
-        self.sync(out.actions);
+        self.sync(out.actions());
     }
 
     fn pointer(&mut self, phase: ContactPhase, pos: [f32; 2]) -> crate::UiEventOutcome {
@@ -3480,7 +3480,7 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
 
     let set_text = h.set_val(size_input_id, accesskit::ActionData::Value("42".into()));
     assert!(set_text.consumed);
-    h.sync(set_text.actions);
+    h.sync(set_text.actions());
     assert!((h.session.state().brush.diameter - 42.0).abs() < 0.01);
     assert_eq!(h.tree().req("tool-setting-size").1.value(), Some("42 px"));
 
@@ -3509,7 +3509,7 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
     assert!(h.snap.brush.tool_set.subtools.iter().any(|s| s.label.as_ref() == "Soft Blender" && s.selected));
 
     let tab_out = h.click(tree_blend.req("panel-tab-sizes").0);
-    assert!(tab_out.actions.iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
+    assert!(tab_out.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
 }
 
 #[test]
@@ -3519,7 +3519,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 
     let open_search = h.key(b'k' as u32, "", ctrl);
     assert!(open_search.consumed);
-    h.sync(open_search.actions);
+    h.sync(open_search.actions());
     assert!(h.snap.command_search.is_some());
 
     let search_tree = h.tree();
@@ -3547,7 +3547,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 
     let open_again = h.key(b'k' as u32, "", ctrl);
     assert!(open_again.consumed);
-    h.sync(open_again.actions);
+    h.sync(open_again.actions());
     assert!(h.snap.command_search.is_some());
     h.set_val_sync(
         crate::a11y::COMMAND_SEARCH_NODE_ID,
@@ -3559,7 +3559,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
     assert!(!tr_res0.is_disabled());
 
     let enter_out = h.key(crate::text_edit::KEYSYM_RETURN, "\r", KeyModifiers::default());
-    h.sync(enter_out.actions);
+    h.sync(enter_out.actions());
     assert!(h.snap.command_search.is_none());
     assert!(h.snap.canvas_bar.is_some());
 
@@ -3597,7 +3597,7 @@ fn curves_plot_exposes_a11y_node_and_dispatches_touch_drag() {
         (ContactPhase::Up, [cx, cy - 20.0]),
     ] {
         let out = h.touch(1, phase, pos);
-        assert!(out.actions.iter().any(|a| matches!(a, UiAction::CurveEditor { .. })));
+        assert!(out.actions().iter().any(|a| matches!(a, UiAction::CurveEditor { .. })));
     }
 }
 
@@ -3638,18 +3638,18 @@ fn multi_tab_header_click_selects_inactive_drawing_tab() {
     let pt = rect_center(non_empty_bounds(tree.req("drawing-tab-tab-2").1));
 
     let down = h.pointer(ContactPhase::Down, pt);
-    assert!(down.consumed && down.select_drawing_tab.is_none());
+    assert!(down.consumed && down.select_drawing_tab().is_none());
     let up = h.pointer(ContactPhase::Up, pt);
-    assert!(up.consumed && up.select_drawing_tab.as_deref() == Some("tab-2"));
+    assert!(up.consumed && up.select_drawing_tab() == Some("tab-2"));
 
     let _ = h.pointer(ContactPhase::Down, pt);
     let outside = h.pointer(ContactPhase::Up, [h.viewport[0] * 0.5, h.viewport[1] * 0.5]);
-    assert_eq!(outside.select_drawing_tab, None);
+    assert_eq!(outside.select_drawing_tab(), None);
 
     let touch_down = h.touch(1, ContactPhase::Down, pt);
-    assert!(touch_down.consumed && touch_down.select_drawing_tab.is_none());
+    assert!(touch_down.consumed && touch_down.select_drawing_tab().is_none());
     let touch_up = h.touch(1, ContactPhase::Up, pt);
-    assert!(touch_up.consumed && touch_up.select_drawing_tab.as_deref() == Some("tab-2"));
+    assert!(touch_up.consumed && touch_up.select_drawing_tab() == Some("tab-2"));
 }
 
 #[test]
@@ -3682,17 +3682,17 @@ fn workspace_switcher_header_buttons_expose_toggled_state_and_switch() {
     };
 
     let down = h.pointer(ContactPhase::Down, pt);
-    assert!(down.consumed && down.actions.is_empty());
-    assert!(is_paint_switch(&h.pointer(ContactPhase::Up, pt).actions));
+    assert!(down.consumed && down.actions().is_empty());
+    assert!(is_paint_switch(&h.pointer(ContactPhase::Up, pt).actions()));
 
     let _ = h.pointer(ContactPhase::Down, pt);
-    assert!(h.pointer(ContactPhase::Cancel, pt).actions.is_empty());
+    assert!(h.pointer(ContactPhase::Cancel, pt).actions().is_empty());
 
     let touch_down = h.touch(1, ContactPhase::Down, pt);
-    assert!(touch_down.consumed && touch_down.actions.is_empty());
-    assert!(is_paint_switch(&h.touch(1, ContactPhase::Up, pt).actions));
+    assert!(touch_down.consumed && touch_down.actions().is_empty());
+    assert!(is_paint_switch(&h.touch(1, ContactPhase::Up, pt).actions()));
 
-    assert!(is_paint_switch(&h.click(paint_id).actions));
+    assert!(is_paint_switch(&h.click(paint_id).actions()));
 }
 
 #[test]
@@ -4302,19 +4302,19 @@ fn zen_button_activates_on_release_inside_and_cancels_outside_and_respects_circl
 
     let corner_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, corner, viewport, 1_000_000);
     let corner_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, corner, viewport, 2_000_000);
-    assert!(!corner_down.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
-    assert!(!corner_up.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(!corner_down.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(!corner_up.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
 
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 3_000_000);
     assert!(down.consumed);
-    assert!(down.actions.is_empty());
+    assert!(down.actions().is_empty());
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 500.0], viewport, 4_000_000);
     let up_out = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 500.0], viewport, 5_000_000);
-    assert!(up_out.actions.is_empty());
+    assert!(up_out.actions().is_empty());
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 6_000_000);
     let up_in = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 7_000_000);
-    assert!(up_in.actions.iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(up_in.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
 }
 
 #[test]
@@ -4468,7 +4468,7 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
     assert!(esc.consumed && esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
-    assert!(!esc.actions.is_empty(), "Escape on blend menu should restore original blend action");
+    assert!(esc.actions().is_empty(), "Escape on blend menu must not emit a restore write");
 
     let space_key = KeyPress {
         keysym: ctk::text_edit::KEYSYM_SPACE,
@@ -4488,7 +4488,7 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
     let commit = host.key_event(&enter_key, 6_000_000);
     assert!(commit.consumed && commit.popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert!(!commit.actions.is_empty());
+    assert!(!commit.actions().is_empty());
 
     let a11y_open = host.apply_accessibility_action(
         accesskit::ActionRequest {
@@ -4562,7 +4562,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
         520_000_000,
     );
     assert!(!host.is_renaming_layer());
-    assert!(outside.actions.iter().any(|a| matches!(
+    assert!(outside.actions().iter().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Sketch"
     )));
@@ -4724,4 +4724,287 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
     });
     assert!(sec.popup_changed);
     assert!(host.active_menu_popup().is_some());
+}
+
+#[test]
+fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_disabled() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_a = snap0.document.layer_tools.editing_layer.as_ref().unwrap().id;
+    let layer_b = snap0.document.layers.iter().find(|l| l.id != layer_a).unwrap().id;
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap0), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let bc = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 1_000_000);
+    assert!(opened.popup_changed && host.active_menu_popup().is_some());
+
+    let multiply_val = snap0
+        .document
+        .layer_tools
+        .blend_menu
+        .as_ref()
+        .unwrap()
+        .sections
+        .iter()
+        .flatten()
+        .find_map(|item| match &item.action {
+            Some(UiAction::Layer { action: LayerAction::Blend { value, .. } })
+                if item.label.eq_ignore_ascii_case("Multiply") =>
+            {
+                Some(*value)
+            }
+            _ => None,
+        })
+        .expect("Multiply blend item");
+
+    let _ = session
+        .dispatch(UiAction::Layer {
+            action: LayerAction::Blend { id: layer_a, value: multiply_val },
+        })
+        .unwrap();
+    let snap_ext = snap_from(&mut session, Some(&snap0), 2);
+    assert_eq!(
+        snap_ext.document.layers.iter().find(|l| l.id == layer_a).unwrap().blend,
+        multiply_val
+    );
+    host.update_snapshot(Arc::clone(&snap_ext), 2_000_000);
+    assert!(host.active_menu_popup().is_some());
+
+    let esc = host.key_event(
+        &KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        },
+        3_000_000,
+    );
+    assert!(esc.consumed && esc.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert!(esc.actions().is_empty(), "Escape must never overwrite external blend edit");
+    assert_eq!(
+        session.state().layers.iter().find(|l| l.id == layer_a).unwrap().blend,
+        multiply_val
+    );
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 4_000_000);
+    assert!(host.active_menu_popup().is_some());
+
+    let _ = session
+        .dispatch(UiAction::Layer {
+            action: LayerAction::Select { id: layer_b, mask: false },
+        })
+        .unwrap();
+    let snap_b = snap_from(&mut session, Some(&snap_ext), 3);
+    assert!(snap_b.document.layers.iter().any(|l| l.id == layer_a));
+    assert_eq!(snap_b.document.layer_tools.editing_layer.as_ref().unwrap().id, layer_b);
+    host.update_snapshot(Arc::clone(&snap_b), 5_000_000);
+    assert!(host.active_menu_popup().is_none(), "switching editing layer A->B must close menu");
+
+    let enter = host.key_event(
+        &KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RETURN,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        },
+        6_000_000,
+    );
+    assert!(enter.actions().is_empty());
+
+    let mut disabled_snap = (*snap_b).clone();
+    let mut doc = (*disabled_snap.document).clone();
+    doc.layer_tools.controls.blend = false;
+    disabled_snap.document = Arc::new(doc);
+    host.set_focused_a11y_node_keyboard(Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    host.update_snapshot(Arc::new(disabled_snap), 7_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 7_000_000);
+    let kb_disabled = host.key_event(
+        &KeyPress {
+            keysym: ctk::text_edit::KEYSYM_SPACE,
+            utf8: " ".into(),
+            modifiers: KeyModifiers::default(),
+        },
+        8_000_000,
+    );
+    assert!(host.active_menu_popup().is_none() && kb_disabled.actions().is_empty());
+    let at_disabled = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: crate::a11y::LAYER_BLEND_NODE_ID,
+            data: None,
+        },
+        9_000_000,
+    );
+    assert!(host.active_menu_popup().is_none() && at_disabled.actions().is_empty());
+}
+
+#[test]
+fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_id = snap0.document.layers[0].id;
+    let layers_group = snap0
+        .layout
+        .workspace
+        .layout
+        .panel_group(Panel::Layers)
+        .expect("layers group");
+
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(false);
+    host.update_snapshot(Arc::clone(&snap0), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+
+    let tab_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_TAB,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let _ = host.key_event(&tab_key, 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let mut saw_layers_tab = false;
+    let mut prev_header_rev = host.header_revision();
+    let mut prev_group_rev = host.group_revision(layers_group).unwrap();
+    for step in 0..20 {
+        let out = host.key_event(&tab_key, 3_000_000 + step * 1_000_000);
+        assert!(out.consumed && out.needs_rebuild);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000 + step * 1_000_000);
+        if host.focused_a11y_node() == Some(crate::a11y::LAYER_BLEND_NODE_ID) {
+            saw_layers_tab = true;
+            assert!(
+                host.header_revision() > prev_header_rev,
+                "previous painted owner must invalidate on Tab with AT off"
+            );
+            assert!(
+                host.group_revision(layers_group).unwrap() > prev_group_rev,
+                "new painted owner must invalidate on Tab with AT off"
+            );
+            break;
+        }
+        prev_header_rev = host.header_revision();
+        prev_group_rev = host.group_revision(layers_group).unwrap();
+    }
+    assert!(saw_layers_tab, "Tab must reach LAYER_BLEND_NODE_ID with AT off");
+
+    let row_r = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
+    let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 50_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 55_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 60_000_000);
+    assert!(host.is_renaming_layer());
+    host.set_inline_rename_text("Ink");
+    let _ = host.build_scene(viewport, 1.0, Some(true), 61_000_000);
+
+    let at_focus = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: crate::a11y::LAYER_BLEND_NODE_ID,
+            data: None,
+        },
+        62_000_000,
+    );
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    assert!(!host.is_renaming_layer(), "AT Focus away must commit and end inline rename");
+    assert!(at_focus.actions().iter().any(|a| matches!(
+        a,
+        UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Ink"
+    )));
+
+    let post_key = host.key_event(
+        &KeyPress {
+            keysym: b'x' as u32,
+            utf8: "x".into(),
+            modifiers: KeyModifiers::default(),
+        },
+        63_000_000,
+    );
+    assert!(!post_key.consumed && post_key.actions().is_empty());
+    let post_ime = host.ime_event(
+        &ctk::ImeEvent { commit: Some("EXTRA".into()), ..Default::default() },
+        64_000_000,
+    );
+    assert!(!post_ime.consumed && post_ime.actions().is_empty());
+    let _ = host.build_scene(viewport, 1.0, Some(true), 65_000_000);
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 500_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 505_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 510_000_000);
+    assert!(host.is_renaming_layer());
+    let _ = host.ime_event(
+        &ctk::ImeEvent {
+            preedit: Some("ka".into()),
+            preedit_cursor: Some((2, 2)),
+            ..Default::default()
+        },
+        515_000_000,
+    );
+    assert!(host.open_menu_popup(
+        layer_ui::ApplicationMenu::File,
+        ctk_scene::Rect::new(10.0, 10.0, 60.0, 24.0),
+        520_000_000,
+    ));
+    let esc_key = KeyPress {
+        keysym: ctk::text_edit::KEYSYM_ESCAPE,
+        utf8: String::new(),
+        modifiers: KeyModifiers::default(),
+    };
+    let esc1 = host.key_event(&esc_key, 525_000_000);
+    assert!(esc1.consumed);
+    assert!(host.active_menu_popup().is_some(), "first Escape must cancel IME preedit before popup");
+    let esc2 = host.key_event(&esc_key, 530_000_000);
+    assert!(esc2.consumed && esc2.popup_changed);
+    assert!(host.active_menu_popup().is_none(), "second Escape must dismiss popup");
+
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let bc = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 600_000_000);
+    assert!(host.active_menu_popup().is_some());
+    let other_panel = snap0
+        .layout
+        .workspace
+        .layout
+        .group_panels(layers_group)
+        .ok()
+        .and_then(|panels| panels.iter().copied().find(|&p| p != Panel::Layers));
+    if let Some(other) = other_panel {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: other });
+        let snap_tab = snap_from(&mut session, Some(&snap0), 5);
+        host.update_snapshot(snap_tab, 605_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 605_000_000);
+        assert!(host.active_menu_popup().is_none(), "switching opener tab must close blend menu");
+        assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    }
+
+    let mut open_then_close = ctk::WindowOutcome::default();
+    open_then_close.ops.push(ctk::UpdateOp::Intent(crate::AppIntent::OpenAppMenu {
+        menu: layer_ui::ApplicationMenu::File,
+        anchor: ctk_scene::Rect::new(10.0, 10.0, 50.0, 24.0),
+        opener: None,
+    }));
+    open_then_close
+        .ops
+        .push(ctk::UpdateOp::Intent(crate::AppIntent::CloseActivePopup));
+    let _ = host.drain_window_outcome_for_test(open_then_close, 700_000_000);
+    assert!(host.active_menu_popup().is_none(), "open followed by close must finish closed");
+
+    let mut close_then_open = ctk::WindowOutcome::default();
+    close_then_open
+        .ops
+        .push(ctk::UpdateOp::Intent(crate::AppIntent::CloseActivePopup));
+    close_then_open.ops.push(ctk::UpdateOp::Intent(crate::AppIntent::OpenAppMenu {
+        menu: layer_ui::ApplicationMenu::File,
+        anchor: ctk_scene::Rect::new(10.0, 10.0, 50.0, 24.0),
+        opener: None,
+    }));
+    let _ = host.drain_window_outcome_for_test(close_then_open, 705_000_000);
+    assert!(host.active_menu_popup().is_some(), "close followed by open must finish open");
 }

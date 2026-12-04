@@ -401,7 +401,7 @@ impl WindowChromeInteraction {
                 if let Some(button) = control {
                     let mut u = Update::consumed().with_release();
                     if interaction.is_hovered() {
-                        u.intents.push(make_msg(button.command()));
+                        u.push_intent(make_msg(button.command()));
                     }
                     Some(u)
                 } else {
@@ -734,7 +734,7 @@ mod tests {
 
         let req = ActionRequest { action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: NodeId(3), data: None };
         let resp = ids.accessibility_action(&req, |_| true, |c| c).expect("close click");
-        assert_eq!(resp.intents, vec![WindowCommand::Close]);
+        assert_eq!(resp.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
 
         let mut chrome = WindowChromeInteraction::new();
         let ev = |phase, pos| PointerEvent::mouse(MouseButton::Primary, phase, pos, [1200.0, 800.0], 1_000);
@@ -742,6 +742,6 @@ mod tests {
         assert_eq!(down.capture, CaptureAction::Request);
         let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
-        assert_eq!(up.intents, vec![WindowCommand::Close]);
+        assert_eq!(up.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
     }
 }

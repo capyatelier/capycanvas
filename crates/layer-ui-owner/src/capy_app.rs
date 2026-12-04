@@ -15,7 +15,7 @@ use ctk_runtime::state::{
 };
 use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
-    InputOutcome, NotifyOutcome, ResizeFallback,
+    InputOutcome, NotifyOutcome, OutcomeOp, ResizeFallback,
 };
 use ctk_scene::{CursorIcon, Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -722,36 +722,33 @@ impl CapyCtkApp {
         out: UiEventOutcome,
         accepted_ns: u64,
     ) -> InputOutcome<CapyAction> {
-        let mut actions = Vec::with_capacity(out.actions.len() + out.proof_actions.len() + 2);
-        if let Some((id, decision)) = out.close_confirm_response {
-            actions.push(CapyAction::RespondDocumentClose { id, decision });
-        }
-        if let Some(discard) = out.workspace_close_recovery {
-            actions.push(CapyAction::RespondWorkspaceCloseRecovery { discard });
-        }
-        if let Some(tab_id) = out.select_drawing_tab {
-            actions.push(CapyAction::SelectDrawingTab(tab_id));
-        }
-        for action in out.actions {
-            let seq = self.host.next_action_seq();
-            actions.push(CapyAction::Ui {
-                action,
-                seq,
-                accepted_ns,
-            });
-        }
-        for action in out.proof_actions {
-            let seq = self.host.next_action_seq();
-            actions.push(CapyAction::Proof {
-                action,
-                seq,
-                accepted_ns,
-            });
+        let mut ops = Vec::new();
+        for op in out.ops {
+            let mapped = match op {
+                layer_ui_app::AppOutputOp::Ui(action) => {
+                    let seq = self.host.next_action_seq();
+                    OutcomeOp::Action(CapyAction::Ui { action, seq, accepted_ns })
+                }
+                layer_ui_app::AppOutputOp::Proof(action) => {
+                    let seq = self.host.next_action_seq();
+                    OutcomeOp::Action(CapyAction::Proof { action, seq, accepted_ns })
+                }
+                layer_ui_app::AppOutputOp::Effect(effect) => OutcomeOp::Effect(effect),
+                layer_ui_app::AppOutputOp::Window(cmd) => OutcomeOp::WindowCommand(cmd),
+                layer_ui_app::AppOutputOp::SelectDrawingTab(id) => {
+                    OutcomeOp::Action(CapyAction::SelectDrawingTab(id))
+                }
+                layer_ui_app::AppOutputOp::CloseConfirm(id, decision) => {
+                    OutcomeOp::Action(CapyAction::RespondDocumentClose { id, decision })
+                }
+                layer_ui_app::AppOutputOp::WorkspaceCloseRecovery(discard) => {
+                    OutcomeOp::Action(CapyAction::RespondWorkspaceCloseRecovery { discard })
+                }
+            };
+            ops.push(mapped);
         }
         InputOutcome {
-            actions,
-            effects: out.effects,
-            window_command: out.window_command,
+            ops,
             dirty: AppDirty {
                 rebuild: out.needs_rebuild || out.glass_changed,
                 a11y: out.a11y_changed,
@@ -882,7 +879,7 @@ impl CtkApp for CapyCtkApp {
                 let consumed = out.consumed;
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if !consumed && !taken {
-                    outcome.actions.push(CapyAction::Key { key, input_ns });
+                    outcome.push_action(CapyAction::Key { key, input_ns });
                 }
                 outcome
             }
@@ -1219,5 +1216,411 @@ mod tests {
             },
         };
         assert!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()).is_none());
+    }
+
+    #[test]
+    fn layers_blend_end_to_end_mouse_pen_keyboard_a11y_undo_and_outside_press() {
+        use ctk::{KeyModifiers, MouseButton};
+        use ctk_runtime::platform::{AccessibilityPlatform, LoopWaker, ShellHandle};
+        use ctk_runtime::router::{InputRouter, InputTimestamp, PenContactPhase, RouterAction, RouterInput};
+        use ctk_runtime::state::{
+            CompSender, Delivery, PopupOpenSpec, PopupSlot, PopupSurface, SharedState, ShellCmd,
+            ShellUiSender, UiMsg,
+        };
+        use ctk_runtime::ui::spawn_ui_thread;
+        use layer_ui::{
+            CommandId, LayerAction, Platform, PreparedWorkspace, UiAction, UiChange, UiSession,
+            UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+        };
+        use layer_ui_app::{
+            TargetQuery, measure_column_drawers_action, measure_header_action,
+            measure_panel_batch,
+        };
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct DummyRenderer;
+        impl layer_render::CanvasRenderer for DummyRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(
+                &mut self,
+                _: &layer_core::AssetId,
+                _: layer_render::HostImage<'_>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+        }
+
+        #[derive(Default)]
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        struct NoopA11y;
+        impl AccessibilityPlatform for NoopA11y {
+            fn is_active(&self) -> bool { false }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
+        }
+
+        #[derive(Default)]
+        struct TestShell {
+            opened: Mutex<Vec<PopupOpenSpec>>,
+            closed: Mutex<Vec<(PopupSlot, u64)>>,
+        }
+        impl ShellHandle for TestShell {
+            fn send(&self, cmd: ShellCmd) {
+                match cmd {
+                    ShellCmd::OpenPopup(spec) => self.opened.lock().unwrap().push(spec),
+                    ShellCmd::ClosePopup { slot, generation } => {
+                        self.closed.lock().unwrap().push((slot, generation));
+                    }
+                    _ => {}
+                }
+            }
+            fn stop(&self) {}
+        }
+
+        struct TestSink {
+            tx: mpsc::Sender<CapyAction>,
+        }
+        impl ctk_runtime::state::ActionSink<CapyAction> for TestSink {
+            fn send_action(&self, action: CapyAction) {
+                let _ = self.tx.send(action);
+            }
+            fn on_request_close(&self) {}
+        }
+
+        let viewport = [1600.0_f32, 1000.0_f32];
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        let prepared = PreparedWorkspace::new(capture).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let mut seq = 1u64;
+        let all_change = UiChange {
+            revision: session.state().revision,
+            regions: regions::ALL,
+            ..Default::default()
+        };
+        let mut snap = UiSnapshot::from_state(session.state(), all_change.clone(), 0)
+            .publish_session(&mut session, all_change, seq);
+        if let Ok(c) = session.dispatch(measure_header_action(&snap, 1.0)) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+        if let Ok(c) = session.dispatch(UiAction::MeasurePanels {
+            measurements: measure_panel_batch(&snap, viewport, 1.0, true, 1),
+        }) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+        if let Ok(c) = session.dispatch(measure_column_drawers_action(&snap, viewport)) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+
+        let target_layer = snap.document.layer_tools.editing_layer.as_ref().unwrap().id;
+        let initial_blend = snap.document.layers.iter().find(|l| l.id == target_layer).unwrap().blend;
+        let blend_choices: Vec<(usize, String, u32)> = snap
+            .document
+            .layer_tools
+            .blend_menu
+            .as_ref()
+            .unwrap()
+            .sections
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(idx, item)| match &item.action {
+                Some(UiAction::Layer { action: LayerAction::Blend { value, .. } })
+                    if *value != initial_blend && item.enabled =>
+                {
+                    Some((idx, item.label.to_string(), *value))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(blend_choices.len() >= 4, "need at least 4 non-initial blend modes");
+
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
+            logical_size: [viewport[0] as u32, viewport[1] as u32],
+            configured: true,
+            ..ctk_runtime::state::ShellLayout::default()
+        }));
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
+        let shell = Arc::new(TestShell::default());
+        let non_canvas = Arc::new(AtomicBool::new(false));
+        let chrome = Arc::new(CapyChrome::default());
+        let app = CapyCtkApp::new(non_canvas, owner, chrome);
+        let ui_handle = spawn_ui_thread(
+            app,
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(NoopA11y)),
+            Arc::new(TestSink { tx: action_tx }),
+            shell.clone(),
+        );
+        let mut router = InputRouter::new(
+            shared.runtime_core(),
+            CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)),
+            ShellUiSender::from_ui_tx(ui_tx.clone()),
+        );
+
+        let sync_ui = |tx: &mpsc::Sender<CapyUiMsg>| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
+            reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
+        };
+        let query_blend_rect = |tx: &mpsc::Sender<CapyUiMsg>| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            tx.send(UiMsg::App(
+                CapyUiEvent::QueryTarget(TargetQuery::LayerBlend, reply_tx),
+                Delivery::Inline,
+            ))
+            .unwrap();
+            reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("query blend rect")
+                .expect("blend rect present")
+        };
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_ui(&ui_tx);
+        let _ = action_rx.try_iter().count();
+        let blend_r = query_blend_rect(&ui_tx);
+        let bc = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
+
+        let apply_emitted_ui_actions = |session: &mut UiSession<DummyRenderer>,
+                                        snap: &mut UiSnapshot,
+                                        seq: &mut u64,
+                                        action_rx: &mpsc::Receiver<CapyAction>,
+                                        ui_tx: &mpsc::Sender<CapyUiMsg>|
+         -> Vec<UiAction> {
+            let mut ui_actions = Vec::new();
+            for act in action_rx.try_iter() {
+                if let CapyAction::Ui { action, .. } = act {
+                    if let Ok(change) = session.dispatch(action.clone()) {
+                        *seq += 1;
+                        *snap = snap.publish_session(session, change, *seq);
+                    }
+                    ui_actions.push(action);
+                }
+            }
+            ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+            sync_ui(ui_tx);
+            ui_actions
+        };
+
+        let blend_count = snap
+            .document
+            .layer_tools
+            .blend_menu
+            .as_ref()
+            .unwrap()
+            .sections
+            .iter()
+            .flatten()
+            .count()
+            .max(1);
+        let item_y = |spec: &PopupOpenSpec, item_idx: usize| {
+            let h = spec.logical_size[1] as f32;
+            let step = (h - 12.0) / blend_count as f32;
+            (6.0 + (item_idx as f32 + 0.5) * step).clamp(8.0, h - 8.0)
+        };
+
+        let mods = KeyModifiers::default();
+        let (idx_m, _, val_m) = &blend_choices[0];
+        router.handle(
+            RouterInput::PointerMove { position_logical: bc, scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) },
+            |_| {},
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(20),
+            },
+            |_| {},
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(25),
+            },
+            |_| {},
+        );
+        sync_ui(&ui_tx);
+        let spec_m = *shell.opened.lock().unwrap().last().expect("mouse opened blend menu");
+        router.set_popup_generation(PopupSlot::Menu, Some(spec_m.generation));
+        let pop_m = PopupSurface { slot: PopupSlot::Menu, generation: spec_m.generation };
+        let click_m = [spec_m.logical_size[0] as f32 * 0.5, item_y(&spec_m, *idx_m)];
+        router.handle(
+            RouterInput::PopupPointerClick {
+                slot: pop_m.slot, generation: pop_m.generation,
+                source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+                position_logical: click_m, time_ns: 30,
+            },
+            |_| {},
+        );
+        sync_ui(&ui_tx);
+        let acts_m = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
+        assert!(acts_m.iter().any(|a| matches!(
+            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            if *id == target_layer && *value != initial_blend
+        )));
+        let accepted_m = session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend;
+        assert_ne!(accepted_m, initial_blend);
+        let _ = val_m;
+        let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_undo, seq);
+        assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_ui(&ui_tx);
+        router.set_popup_generation(PopupSlot::Menu, None);
+
+        let (idx_p, _, _) = &blend_choices[1];
+        assert!(!router.route_pen(7, None, PenContactPhase::Down, bc, mods, None, 100, |_| {}));
+        assert!(!router.route_pen(7, None, PenContactPhase::Up, bc, mods, None, 110, |_| {}));
+        sync_ui(&ui_tx);
+        let spec_p = *shell.opened.lock().unwrap().last().expect("pen opened blend menu");
+        router.set_popup_generation(PopupSlot::Menu, Some(spec_p.generation));
+        let pop_p = PopupSurface { slot: PopupSlot::Menu, generation: spec_p.generation };
+        let click_p = [spec_p.logical_size[0] as f32 * 0.5, item_y(&spec_p, *idx_p)];
+        assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Down, click_p, mods, None, 120, |_| {}));
+        assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Up, click_p, mods, None, 130, |_| {}));
+        sync_ui(&ui_tx);
+        let acts_p = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
+        assert!(acts_p.iter().any(|a| matches!(
+            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            if *id == target_layer && *value != initial_blend
+        )));
+        let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_undo, seq);
+        assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_ui(&ui_tx);
+        router.set_popup_generation(PopupSlot::Menu, None);
+
+        ui_tx
+            .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: layer_ui_app::a11y::LAYER_BLEND_NODE_ID,
+                data: None,
+            }))
+            .unwrap();
+        sync_ui(&ui_tx);
+        router.handle(
+            RouterInput::Key {
+                key: KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: mods },
+                time_ns: 200,
+            },
+            |_| {},
+        );
+        sync_ui(&ui_tx);
+        let spec_k = *shell.opened.lock().unwrap().last().expect("keyboard opened blend menu");
+        router.set_popup_generation(PopupSlot::Menu, Some(spec_k.generation));
+        for step in 0..2 {
+            router.handle(
+                RouterInput::Key {
+                    key: KeyPress { keysym: ctk::text_edit::KEYSYM_DOWN, utf8: String::new(), modifiers: mods },
+                    time_ns: 210 + step * 5,
+                },
+                |_| {},
+            );
+        }
+        router.handle(
+            RouterInput::Key {
+                key: KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: mods },
+                time_ns: 230,
+            },
+            |_| {},
+        );
+        sync_ui(&ui_tx);
+        let acts_k = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
+        assert!(acts_k.iter().any(|a| matches!(
+            a, UiAction::Layer { action: LayerAction::Blend { id, value } }
+            if *id == target_layer && *value != initial_blend
+        )));
+        let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_undo, seq);
+        assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_ui(&ui_tx);
+        router.set_popup_generation(PopupSlot::Menu, None);
+
+        ui_tx
+            .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: layer_ui_app::a11y::LAYER_BLEND_NODE_ID,
+                data: None,
+            }))
+            .unwrap();
+        sync_ui(&ui_tx);
+        let spec_a = *shell.opened.lock().unwrap().last().expect("a11y opened blend menu");
+        router.set_popup_generation(PopupSlot::Menu, Some(spec_a.generation));
+        let _ = action_rx.try_iter().count();
+        let mut outside_actions = Vec::new();
+        router.handle(
+            RouterInput::PointerMove {
+                position_logical: [800.0, 500.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(300),
+            },
+            |_| {},
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(310),
+            },
+            |act| outside_actions.push(act),
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(320),
+            },
+            |act| outside_actions.push(act),
+        );
+        assert_eq!(
+            outside_actions,
+            vec![RouterAction::DismissPopup { slot: PopupSlot::Menu, generation: spec_a.generation }]
+        );
+        sync_ui(&ui_tx);
+        assert!(shell.closed.lock().unwrap().contains(&(PopupSlot::Menu, spec_a.generation)));
+        assert!(
+            !action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. } | CapyAction::Proof { .. })),
+            "outside press must emit zero UI or paint actions"
+        );
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        ui_handle.join().unwrap();
     }
 }

@@ -331,7 +331,7 @@ pub fn click_button_pointer<I>(
         PointerPhase::Up => {
             let mut u = Update::consumed().with_release();
             if hovered {
-                u.intents.push(on_click());
+                u.push_intent(on_click());
             }
             u
         }

@@ -2,9 +2,10 @@ use std::sync::Arc;
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
 use ctk::a11y::{TreeBuilder, ak_rect, container_node, index_in_range, labeled_button, toggle_button};
 use ctk::{
-    DocumentTabBar, Interaction, LocalHit, MenuBar, MountId, MountRegistry, PartTable, PillStrip,
-    PointerEvent, PointerPhase, TypeStyle, Update, WindowControlA11yIds, WindowControls,
-    click_button_pointer, fit_strip, hash_key, strip_natural_width, with_shared_measurer,
+    DocumentTabBar, FocusEntry, FocusScopeId, Interaction, LocalHit, MenuBar, MountId,
+    MountRegistry, PartTable, PillStrip, PointerEvent, PointerPhase, TypeStyle, Update,
+    WindowControlA11yIds, WindowControls, click_button_pointer, fit_strip, hash_key,
+    strip_natural_width, with_shared_measurer,
 };
 pub use ctk::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
@@ -69,6 +70,9 @@ impl HeaderPart {
 fn reg(parts: &mut PartTable<HeaderPart>, mount: MountId, part: HeaderPart) -> LocalHit {
     parts.register_hit(mount, part.part_key(), part)
 }
+pub(crate) fn menu_node_id(menu: ApplicationMenu) -> NodeId {
+    NodeId(HEADER_MENU_BASE + menu_idx(menu) as u64)
+}
 fn menu_idx(menu: ApplicationMenu) -> usize {
     ApplicationMenu::ALL.iter().position(|m| *m == menu).unwrap_or(8)
 }
@@ -76,10 +80,16 @@ fn push_a11y(out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>, id: NodeId, f: im
     if out.declares_a11y() && !ch.contains(&id) { out.a11y(None, id, f); ch.push(id); }
 }
 fn push_menu_a11y(
-    out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>, loc: &Localizer, menu: ApplicationMenu, rect: Rect,
+    out: &mut CapyPaintCtx<'_>, mount: MountId, ch: &mut Vec<NodeId>, loc: &Localizer,
+    menu: ApplicationMenu, rect: Rect,
 ) {
     let idx = menu_idx(menu);
-    push_a11y(out, ch, NodeId(HEADER_MENU_BASE + idx as u64), || {
+    let node = NodeId(HEADER_MENU_BASE + idx as u64);
+    out.register_focus(FocusEntry {
+        node, mount, part_key: HeaderPart::MenuButton(menu).part_key(),
+        scope: FocusScopeId::ROOT, takes_text: false, takes_space: true,
+    });
+    push_a11y(out, ch, node, || {
         let mut b = labeled_button(MENU_IDS[idx], menu.localized_label(loc).as_ref(), rect);
         b.set_has_popup(HasPopup::Menu);
         b
@@ -372,11 +382,11 @@ fn paint_header_into(
                     gap: m.header_menu_bar_gap, min_item_width: MENU_BAR_MIN_ITEM_WIDTH,
                     labels: &labels, raw_widths: &raw_w, emit_hits: !zen,
                 }.paint(out, theme, || c_hit, |i| reg(parts, mount, P::MenuButton(AM::ALL[i])));
-                if !zen && out.declares_a11y() {
-                    if compact { push_menu_a11y(out, ch, loc, AM::Primary, rect); } else {
+                if !zen {
+                    if compact { push_menu_a11y(out, mount, ch, loc, AM::Primary, rect); } else {
                         fit_strip(rect, m.header_menu_bar_pad, m.header_menu_bar_gap,
                             MENU_BAR_MIN_ITEM_WIDTH, raw_w.iter().copied(),
-                            |i, r| push_menu_a11y(out, ch, loc, AM::ALL[i], r));
+                            |i, r| push_menu_a11y(out, mount, ch, loc, AM::ALL[i], r));
                     }
                 }
             }
@@ -435,7 +445,7 @@ fn paint_header_into(
         if !zen && !skip_hit && item.title_bar_role(docs) != TitleBarRole::TitleBar {
             let hit = item_hit.unwrap_or_else(|| reg(parts, mount, P::Item { id, item }));
             out.hit_unconditional_cursor(rect, CursorIcon::Pointer, hit);
-            if item == I::Menu { push_menu_a11y(out, ch, loc, AM::Primary, rect); }
+            if item == I::Menu { push_menu_a11y(out, mount, ch, loc, AM::Primary, rect); }
         }
     }
     if geom.capy_item.is_none() {
@@ -502,7 +512,7 @@ pub(crate) fn accessibility_action(
     if let Some(idx) = index_in_range(node, DRAWING_TAB_BASE, 100) {
         let mut r = Update::consumed();
         if let Some(t) = s.snapshot.as_deref().and_then(|sn| sn.document.tabs.get(idx)) {
-            r.intents.push(AppIntent::SelectDrawingTab(t.id.clone()));
+            r.push_intent(AppIntent::SelectDrawingTab(t.id.clone()));
         }
         return Some(r);
     }

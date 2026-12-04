@@ -109,7 +109,7 @@ pub use tree::{
     DepGenerations, DepMask, KeyedGenerations, PodDamageTracker, StableTransformPool, WidgetId,
     hash_key,
 };
-pub use update::{PressAuthority, PressGrant, Update};
+pub use update::{PressAuthority, PressGrant, Update, UpdateOp};
 pub use widget::{
     AxisSlider, Button, Checkbox, CompactSlider, DockTabBar, DockTabItem, DocumentTabBar,
     EqualTabStrip, GripDots, IconButton, LabeledSlider, LabeledSliderLayout, MenuBar, MenuButton,

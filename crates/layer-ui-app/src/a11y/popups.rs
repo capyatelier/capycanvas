@@ -46,7 +46,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
             let param = s.snapshot.as_deref().and_then(|sn| sn.command_search.as_ref().as_ref())
                 .is_some_and(|cs| cs.parameter.is_some());
             if !param {
-                upd.intents.push(AppIntent::Ui(UiAction::CommandSearch {
+                upd.push_intent(AppIntent::Ui(UiAction::CommandSearch {
                     action: CommandSearchAction::Query { text },
                 }));
             }
@@ -69,7 +69,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         let mut upd = Update::ignored();
         if let Some((id, enabled, value)) = target {
             if enabled {
-                upd.intents.push(AppIntent::Ui(UiAction::CommandSearch {
+                upd.push_intent(AppIntent::Ui(UiAction::CommandSearch {
                     action: CommandSearchAction::Execute { id, value },
                 }));
             }

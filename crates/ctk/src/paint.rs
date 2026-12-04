@@ -113,6 +113,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         }
     }
 
+    pub fn register_focus_owned(&mut self, entry: FocusEntry, owner: O) {
+        if self.interactive {
+            self.out.push_focus_entry_owned(entry, owner);
+        }
+    }
+
     pub fn active_scroll(&self) -> Option<ActiveScroll> { self.scroll }
     pub fn scroll_y(&self) -> f32 { self.scroll.map_or(0.0, |s| s.offset_y) }
     pub fn declares_a11y(&self) -> bool { self.out.declares_a11y() }

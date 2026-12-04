@@ -147,7 +147,7 @@ impl LayersPanel {
             Some(trimmed) => LayerAction::Rename { id, name: trimmed.to_owned() },
             None => LayerAction::CancelRename,
         };
-        Update::intent(layer_msg(action))
+        Update::intent(layer_msg(action)).with_ime_changed()
     }
     fn commit_rename_on_focus_lost(&mut self) -> Update<AppIntent> {
         let Some((id, editor)) = self.inline_rename.take() else { return Update::ignored() };
@@ -178,12 +178,6 @@ impl LayersPanel {
         match event.phase {
             PointerPhase::Down => match part {
                 Some(PanelPart::LayerBlendButton { layer_id, container_mount }) => {
-                    let ok = ctx.snapshot.is_some_and(|s| {
-                        let t = &s.document.layer_tools;
-                        t.controls.blend && t.blend_menu.is_some()
-                            && t.editing_layer.as_ref().is_some_and(|l| l.id == *layer_id)
-                    });
-                    if !ok { return Update::consumed(); }
                     Update::intent(AppIntent::OpenLayerBlendMenu {
                         layer_id: *layer_id, anchor: hit_r,
                         opener: Some((*container_mount, Some(LAYER_BLEND_NODE_ID))),
@@ -199,7 +193,8 @@ impl LayersPanel {
                         self.start_rename(*id, ctx.snapshot, ctx.scale);
                         self.optimistic_rename_layer = Some(*id);
                         return Update::intent(layer_msg(LayerAction::BeginRename { id: *id }))
-                            .with_focus(LAYER_RENAME_NODE_ID);
+                            .with_focus(LAYER_RENAME_NODE_ID)
+                            .with_ime_changed();
                     }
                     let prev_swipes = self.swipe_offsets.len();
                     self.swipe_offsets.retain(|k, _| *k == *id);
@@ -241,7 +236,7 @@ impl LayersPanel {
                         } else { 0.0 };
                         self.swipe_offsets.insert(drag.id, clamped);
                         if let Some(tx) = drag.transform_id {
-                            resp.effects.push(Effect::OverrideTransform(tx, [clamped, 0.0]));
+                            resp.push_effect(Effect::OverrideTransform(tx, [clamped, 0.0]));
                         }
                         self.bump();
                     }
@@ -275,7 +270,7 @@ impl LayersPanel {
                 let mut resp = Update::consumed().with_release().with_clear_override_opt(scroll_clear);
                 match drag.arbiter.decision {
                     GestureDecision::Undecided =>
-                        resp.intents.push(layer_msg(LayerAction::Select { id: drag.id, mask: false })),
+                        resp.push_intent(layer_msg(LayerAction::Select { id: drag.id, mask: false })),
                     GestureDecision::HorizontalSwipe => {
                         let dx = event.pos[0] - drag.arbiter.origin[0];
                         if dx <= -(SWIPE_REVEAL_WIDTH * POLICY_SWIPE_SNAP_RATIO) {
@@ -283,7 +278,7 @@ impl LayersPanel {
                         } else {
                             self.swipe_offsets.remove(&drag.id);
                             if dx >= POLICY_SWIPE_RIGHT_THRESHOLD && let Some(a) = drag.right_swipe {
-                                resp.intents.push(layer_msg(a));
+                                resp.push_intent(layer_msg(a));
                             }
                         }
                     }
@@ -299,32 +294,63 @@ impl LayersPanel {
                             let drop = LayerAction::Drop {
                                 id: drag.id, target, fraction, surface: LayerDropSurface::Row,
                             };
-                            resp.intents.push(layer_msg(drop));
+                            resp.push_intent(layer_msg(drop));
                         }
                     }
                 }
-                if drag.arbiter.decision != GestureDecision::Undecided { self.bump(); }
+                if drag.arbiter.decision != GestureDecision::Undecided {
+                    self.bump();
+                    resp.rebuild = true;
+                }
                 resp
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
         }
     }
 
-    fn handle_key(&mut self, key: &KeyPress) -> Update<AppIntent> {
+    fn handle_key(
+        &mut self, key: &KeyPress, focused: Option<NodeId>, ctx: &mut PanelEventCtx<'_>,
+    ) -> Update<AppIntent> {
         self.sync_rename_box();
-        let Some((id, editor)) = self.inline_rename.as_mut() else { return Update::ignored() };
-        let (id, result) = (*id, editor.handle_key(key));
-        self.bump();
-        match result {
-            InlineEditResult::Continue => Update::consumed(),
-            InlineEditResult::Commit(name) => self.finish_rename(id, Some(name.as_str())),
-            InlineEditResult::Cancel => self.finish_rename(id, None),
+        if let Some((id, editor)) = self.inline_rename.as_mut() {
+            if focused.is_some_and(|f| f != LAYER_RENAME_NODE_ID) {
+                return Update::ignored();
+            }
+            let (id, result) = (*id, editor.handle_key(key));
+            self.bump();
+            return match result {
+                InlineEditResult::Continue => Update::consumed().with_ime_changed(),
+                InlineEditResult::Commit(name) => self.finish_rename(id, Some(name.as_str())),
+                InlineEditResult::Cancel => self.finish_rename(id, None),
+            };
         }
+        let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+        if plain
+            && matches!(
+                key.keysym,
+                ctk::text_edit::KEYSYM_RETURN
+                    | ctk::text_edit::KEYSYM_KP_ENTER
+                    | ctk::text_edit::KEYSYM_SPACE
+            )
+            && focused == Some(LAYER_BLEND_NODE_ID)
+            && let Some((layer_id, mount, anchor)) =
+                ctx.hits.iter().find_map(|(r, h)| match ctx.parts.resolve_panel(*h) {
+                    Some((_, PanelPart::LayerBlendButton { layer_id, container_mount })) => {
+                        Some((layer_id, container_mount, *r))
+                    }
+                    _ => None,
+                })
+        {
+            return Update::intent(AppIntent::OpenLayerBlendMenu {
+                layer_id, anchor, opener: Some((mount, Some(LAYER_BLEND_NODE_ID))),
+            });
+        }
+        Update::ignored()
     }
     fn handle_ime(&mut self, ime: &ImeEvent) -> Update<AppIntent> {
         self.sync_rename_box();
         let Some((_, e)) = self.inline_rename.as_mut() else { return Update::ignored() };
-        e.apply_ime(ime); self.bump(); Update::consumed()
+        e.apply_ime(ime); self.bump(); Update::consumed().with_ime_changed()
     }
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders);
@@ -402,8 +428,12 @@ impl PanelModule for LayersPanel {
             }
             PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } =>
                 self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
-            PanelEvent::Key(k) => self.handle_key(k), PanelEvent::Ime(i) => self.handle_ime(i),
-            PanelEvent::FocusLost => self.commit_rename_on_focus_lost(),
+            PanelEvent::Key { key, focused, ctx } => self.handle_key(key, focused, ctx),
+            PanelEvent::Ime(i) => self.handle_ime(i),
+            PanelEvent::FocusLost(node) if node == LAYER_RENAME_NODE_ID => {
+                self.commit_rename_on_focus_lost()
+            }
+            PanelEvent::FocusLost(_) => Update::ignored(),
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile(s, scale); Update::ignored() }
             PanelEvent::Host(h) => self.handle_host_event(h),
@@ -529,10 +559,14 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     ctx.record(ElementKind::TextRun, bl.text_rect, Some(blend_label));
     ctx.record(ElementKind::Icon, bl.chevron_rect, Some("layer-chevron-down-symbolic"));
     if blend_enabled {
-        ctx.paint.register_focus(FocusEntry {
-            node: LAYER_BLEND_NODE_ID, mount: ctx.container_mount, part_key: blend_part.part_key(),
-            scope: FocusScopeId::ROOT, takes_text: false, takes_space: true,
-        });
+        ctx.paint.register_focus_owned(
+            FocusEntry {
+                node: LAYER_BLEND_NODE_ID, mount: ctx.container_mount,
+                part_key: blend_part.part_key(), scope: FocusScopeId::ROOT,
+                takes_text: false, takes_space: true,
+            },
+            crate::hit::ComponentKey::Panel(Panel::Layers),
+        );
     }
     let blend_cursor = if blend_enabled { CursorIcon::Pointer } else { CursorIcon::Default };
     if let Some(world_r) = ctx.push_part_cursor(blend_r, blend_cursor, blend_part) {
@@ -738,10 +772,14 @@ fn paint_layer_row(
         let rename_state = ctx.interaction_for(&rename_part, Some(LAYER_RENAME_NODE_ID));
         ctx.record(ElementKind::TextRun, box_r, Some(geom.display_text.as_str()));
         paint_layer_inline_rename(&mut ctx.paint, ctx.theme, box_r, geom, rename_state);
-        ctx.paint.register_focus(FocusEntry {
-            node: LAYER_RENAME_NODE_ID, mount: ctx.container_mount, part_key: rename_part.part_key(),
-            scope: FocusScopeId::ROOT, takes_text: true, takes_space: true,
-        });
+        ctx.paint.register_focus_owned(
+            FocusEntry {
+                node: LAYER_RENAME_NODE_ID, mount: ctx.container_mount,
+                part_key: rename_part.part_key(), scope: FocusScopeId::ROOT,
+                takes_text: true, takes_space: true,
+            },
+            crate::hit::ComponentKey::Panel(Panel::Layers),
+        );
         rename_box = Some(box_r.translate(swipe_dx, -ctx.paint.scroll_y()));
         rename_hit = Some((box_r, rename_part));
     } else {

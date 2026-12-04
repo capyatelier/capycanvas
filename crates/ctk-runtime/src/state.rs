@@ -418,6 +418,10 @@ impl<S: Send + Sync + 'static> SharedState<S> {
     fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
         Self::with_clocks(clock, Arc::new(NullPresentationClock))
     }
+
+    pub fn runtime_core(&self) -> Arc<RuntimeCore> {
+        Arc::clone(&self.core)
+    }
 }
 
 impl<S: Send + Sync + 'static> Default for SharedState<S> {
@@ -615,7 +619,7 @@ pub struct ShellUiSender {
 }
 
 impl ShellUiSender {
-    pub(crate) fn from_ui_tx<S: Send + Sync + 'static, Q: Send + 'static>(
+    pub fn from_ui_tx<S: Send + Sync + 'static, Q: Send + 'static>(
         tx: mpsc::Sender<UiMsg<S, Q>>,
     ) -> Self {
         Self {

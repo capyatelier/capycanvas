@@ -70,6 +70,7 @@ pub struct FocusManager {
     entries: Vec<FocusEntry>,
     focused: Option<NodeId>,
     focused_mount: Option<MountId>,
+    focused_takes_text: bool,
     modality: FocusModality,
     ime_composing: bool,
     next_scope_id: u64,
@@ -92,6 +93,7 @@ impl FocusManager {
             entries: Vec::new(),
             focused: None,
             focused_mount: None,
+            focused_takes_text: false,
             modality: FocusModality::Programmatic,
             ime_composing: false,
             next_scope_id: 1,
@@ -124,6 +126,18 @@ impl FocusManager {
         self.entries.iter().find(|entry| entry.node == node)
     }
 
+    pub fn contains_entry(&self, node: NodeId) -> bool {
+        self.entries.iter().any(|entry| entry.node == node)
+    }
+
+    pub fn mount_of(&self, node: NodeId) -> Option<MountId> {
+        self.entries
+            .iter()
+            .find(|entry| entry.node == node)
+            .map(|entry| entry.mount)
+            .or_else(|| (self.focused == Some(node)).then_some(self.focused_mount).flatten())
+    }
+
     pub fn focus_visible(&self) -> bool {
         self.focused.is_some() && self.modality == FocusModality::Keyboard
     }
@@ -148,15 +162,23 @@ impl FocusManager {
         self.ime_composing
     }
 
+    pub fn focused_takes_text(&self) -> bool {
+        self.focused_entry().map_or(self.focused_takes_text, |e| e.takes_text)
+    }
+
+    pub fn set_focused_takes_text(&mut self, takes_text: bool) {
+        self.focused_takes_text = takes_text;
+    }
+
     pub fn set_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
         let next_modality = if node.is_some() { modality } else { FocusModality::Programmatic };
         if self.focused == node && self.modality == next_modality {
             return false;
         }
         self.focused = node;
-        self.focused_mount = node
-            .and_then(|id| self.entries.iter().find(|entry| entry.node == id))
-            .map(|entry| entry.mount);
+        let entry = node.and_then(|id| self.entries.iter().find(|entry| entry.node == id));
+        self.focused_mount = entry.map(|e| e.mount);
+        self.focused_takes_text = entry.is_some_and(|e| e.takes_text);
         self.modality = next_modality;
         true
     }
@@ -177,20 +199,39 @@ impl FocusManager {
         kind: FocusScopeKind,
         mounts: &MountRegistry<K>,
     ) -> Option<NodeId> {
-        let pos = self.scopes.iter().rposition(|scope| scope.kind == kind && scope.id != FocusScopeId::ROOT)?;
+        let (target, _) = self.pop_scope_target(kind, mounts);
+        if let Some(node) = target {
+            self.focused = Some(node);
+            self.focused_mount = self.mount_of(node);
+            return Some(node);
+        }
+        self.focused
+    }
+
+    pub fn pop_scope_target<K: Eq + Hash + Clone>(
+        &mut self,
+        kind: FocusScopeKind,
+        mounts: &MountRegistry<K>,
+    ) -> (Option<NodeId>, bool) {
+        let Some(pos) = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.kind == kind && scope.id != FocusScopeId::ROOT)
+        else {
+            return (None, false);
+        };
         let popped = self.scopes.remove(pos);
         if let Some((mount, node)) = popped.opener
             && mounts.is_live(mount)
+            && (self.entries.is_empty() || self.contains_entry(node))
         {
-            self.focused = Some(node);
-            self.focused_mount = Some(mount);
-            return Some(node);
+            return (Some(node), true);
         }
         if self.focused_entry().is_some_and(|e| e.scope == popped.id) {
             self.focused = None;
             self.focused_mount = None;
         }
-        self.focused
+        (None, true)
     }
 
     pub fn reconcile_mounts<K: Eq + Hash + Clone>(&mut self, mounts: &MountRegistry<K>) -> bool {
@@ -203,15 +244,17 @@ impl FocusManager {
                     self.focused_mount = None;
                 }
             } else if let Some(mount) = self.focused_mount
-                && !mounts.is_live(mount)
+                && (!mounts.is_live(mount) || !self.entries.is_empty())
             {
                 self.focused = None;
                 self.focused_mount = None;
             }
         }
+        let entries = &self.entries;
         for scope in &mut self.scopes {
-            if let Some((mount, _)) = scope.opener
-                && !mounts.is_live(mount)
+            if let Some((mount, node)) = scope.opener
+                && (!mounts.is_live(mount)
+                    || (!entries.is_empty() && !entries.iter().any(|e| e.node == node)))
             {
                 scope.opener = None;
             }
@@ -219,30 +262,36 @@ impl FocusManager {
         self.focused != prev
     }
 
-    pub fn traverse(&mut self, backwards: bool) -> Option<NodeId> {
+    pub fn peek_traverse(&self, backwards: bool) -> Option<NodeId> {
         let trap_scope = self
             .scopes
             .iter()
             .rev()
             .find(|scope| scope.kind.traps_traversal())
             .map(|scope| scope.id);
-        let candidates: Vec<(NodeId, MountId)> = self
+        let candidates: Vec<NodeId> = self
             .entries
             .iter()
             .filter(|entry| trap_scope.is_none_or(|scope_id| entry.scope == scope_id))
-            .map(|entry| (entry.node, entry.mount))
+            .map(|entry| entry.node)
             .collect();
         if candidates.is_empty() {
             return None;
         }
-        let (next, mount) = match self.focused.and_then(|cur| candidates.iter().position(|&(id, _)| id == cur)) {
+        let next = match self.focused.and_then(|cur| candidates.iter().position(|&id| id == cur)) {
             Some(idx) if backwards => candidates[(idx + candidates.len() - 1) % candidates.len()],
             Some(idx) => candidates[(idx + 1) % candidates.len()],
             None if backwards => *candidates.last().unwrap(),
             None => candidates[0],
         };
+        Some(next)
+    }
+
+    pub fn traverse(&mut self, backwards: bool) -> Option<NodeId> {
+        let next = self.peek_traverse(backwards)?;
+        let mount = self.mount_of(next);
         self.focused = Some(next);
-        self.focused_mount = Some(mount);
+        self.focused_mount = mount;
         self.modality = FocusModality::Keyboard;
         Some(next)
     }
@@ -252,7 +301,10 @@ impl FocusManager {
             return true;
         }
         let active = self.active_scope_kind();
-        if matches!(active, FocusScopeKind::InlineEditor | FocusScopeKind::MenuCascade | FocusScopeKind::ModalDialog) {
+        if matches!(
+            active,
+            FocusScopeKind::InlineEditor | FocusScopeKind::MenuCascade | FocusScopeKind::ModalDialog
+        ) {
             return true;
         }
         let Some(entry) = self.focused_entry() else {
