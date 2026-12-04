@@ -369,6 +369,7 @@ struct Drawer:std::enable_shared_from_this<Drawer>{
         auto placements=array(object(geometry,L"placement"),L"columns");
         if(columns.empty()||columns.size()!=placements.Size()||columns.size()!=array(model,L"columns").Size()||inspector)return false;
         double tabHeight=object(model,L"tabs").Size()?data->panelMetric(L"tab_bar_height"):0.;
+        double scale=workspace.XamlRoot()?workspace.XamlRoot().RasterizationScale():1.;
         std::vector<double> next;
         for(uint32_t i=0;i<columns.size();++i){
             auto width=std::max(0.f,pixelBounds(rectangle(placements.GetObjectAt(i)),workspace).Width);if(width<=0)return false;
@@ -379,10 +380,11 @@ struct Drawer:std::enable_shared_from_this<Drawer>{
                 if(natural<0)return false;
                 auto margin=body->Root().Margin();natural+=margin.Top+margin.Bottom;total+=natural;
             }
-            if(column.panels.size()>1)total+=(column.panels.size()-1)*column.stack.Spacing();column.naturalHeight=total;next.push_back(total+tabHeight);
+            if(column.panels.size()>1)total+=(column.panels.size()-1)*column.stack.Spacing();column.naturalHeight=total;
+            next.push_back(std::ceil((total+tabHeight)*scale-1e-4)/scale);
         }
         bool differs=next.size()!=heights.size();
-        if(!differs)for(size_t i=0;i<next.size();++i)if(std::abs(next[i]-heights[i])>.5){differs=true;break;}
+        if(!differs)for(size_t i=0;i<next.size();++i)if(next[i]>heights[i]+.01||heights[i]-next[i]>.5){differs=true;break;}
         if(differs)heights=std::move(next);
         return differs;
     }
