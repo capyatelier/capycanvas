@@ -522,6 +522,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 action: anchor.map_or_else(|| self.variant_action(variant), |anchor| UiAction::ChooseToolVariant { anchor, variant }),
                 selected: variant.is_active(&self.state),
                 preview: if let ToolVariant::BrushPreset { id } = variant { Some(id) } else { None },
+                changed: CommandId::EditBrush.available_on(self.state.platform)
+                    && matches!(variant, ToolVariant::BrushPreset { id } if self.tools.has_changes(id)),
             })}).collect()
     }
 
@@ -560,7 +562,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn group_tool_set(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> ToolSetView {
-        let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, self.localization()));
+        let show_changed = CommandId::EditBrush.available_on(self.state.platform);
+        let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, show_changed, self.localization()));
         if view.groups.len() == 1 { view.groups.clear(); }
         if matches!(group, ToolControlGroup::Drawing | ToolControlGroup::Sculpt) { return view; }
         let choices: Vec<_> = self.group_choices(group, anchor).into_iter().map(|(_, item)| item).collect();
@@ -592,8 +595,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn current_tool_set(&self) -> ToolSetView {
+        let show_changed = CommandId::EditBrush.available_on(self.state.platform);
         let Some((group, anchor)) = self.active_tool_group() else {
-            let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, self.localization()));
+            let mut view = self.mark_path_brushes(tools::view(&self.state.brush, self.layer_interaction.tool, &self.tools, show_changed, self.localization()));
             view.subtools.splice(0..0, self.vector_eraser_modes());
             return view;
         };

@@ -253,10 +253,10 @@ pub(crate) fn encode_dab_geom_shifted(
         };
         (-1.0_f32, e)
     } else if disk_clip {
-        (0.0, 1.0)
+        (0.0, -1.0)
     } else {
         let ratio = tip_side.max(1) as f32 / (min_r * 2.0).max(0.5);
-        (if ratio > 1.0 { ratio.log2() } else { 0.0 }, 0.0)
+        (if ratio > 1.0 { ratio.log2() } else { 0.0 }, dab.previous[3].max(0.0))
     };
     (ax, ay, lod, edge)
 }

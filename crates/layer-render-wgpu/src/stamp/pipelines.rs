@@ -544,7 +544,7 @@ impl StampPipelines {
             device,
             "stamp accum textures",
             &[
-                bindings::texture(0, wgpu::ShaderStages::COMPUTE, true),
+                bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
                 bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
                 bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
                 bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
@@ -580,7 +580,7 @@ impl StampPipelines {
             device,
             "stamp preview textures",
             &[
-                bindings::texture(0, wgpu::ShaderStages::COMPUTE, true),
+                bindings::texture_array(0, wgpu::ShaderStages::COMPUTE, true),
                 bindings::texture(1, wgpu::ShaderStages::COMPUTE, true),
                 bindings::sampler(2, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
                 bindings::sampler(3, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),

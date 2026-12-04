@@ -320,6 +320,7 @@ workspace-tool-description-fit-canvas = 사용 가능한 공간에 그림 전체
 workspace-tool-description-actual-pixels = 이미지의 한 픽셀을 화면의 한 픽셀로 표시합니다.
 workspace-tool-description-settings = 앱 환경 설정을 엽니다.
 workspace-tool-description-edit-brush = 선택한 브러시의 모든 설정을 바꿉니다
+workspace-tool-description-reset-brush = 선택한 브러시를 기본 설정으로 되돌립니다
 workspace-tool-description-toggle-theme = 밝은 테마와 어두운 테마를 전환합니다.
 workspace-tool-description-add-layer = 새 페인팅 레이어를 만듭니다.
 workspace-tool-description-delete-layer = 활성 레이어를 삭제합니다.

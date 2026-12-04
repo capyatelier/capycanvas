@@ -48,6 +48,7 @@ enum NoticeCopy {
     Vector { layer: OccurrenceHandle, name: std::sync::Arc<str>, reason: VectorRefusal },
     Rasterizing { command: CommandId, names: Vec<std::sync::Arc<str>> },
     DeletedBrush { name: std::sync::Arc<str> },
+    BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
 }
 
 #[derive(Clone)]
@@ -98,6 +99,12 @@ impl NoticeCopy {
             Self::DeletedBrush { name } => {
                 let mut args = FluentArgs::new(); args.set("name", name.as_ref());
                 return localization.format(MessageId::BRUSH_SETTINGS_DELETED, &args);
+            }
+            Self::BrushTypeDropped { brush_type, dropped } => {
+                let mut args = FluentArgs::new();
+                args.set("type", localization.text(brush_type.label()).to_string());
+                args.set("dropped", dropped.iter().map(|s| s.as_ref()).collect::<Vec<_>>().join(", "));
+                return localization.format(MessageId::BRUSH_SETTINGS_TYPE_DROPPED, &args);
             }
         }.to_string()
     }
@@ -365,6 +372,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         let copy = NoticeCopy::DeletedBrush { name };
         let undo = self.notice_choice(&copy, NoticeActionId::Undo, NoticeRun::RestoreBrush(id, Box::new(before), bookmarks), None);
         self.raise_notice(copy.text(self.localization(), &self.tools), vec![undo]);
+        self.notices.copy = Some(copy);
+    }
+
+    pub(super) fn notify_brush_type_dropped(&mut self, brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>>) {
+        let copy = NoticeCopy::BrushTypeDropped { brush_type, dropped };
+        self.raise_notice(copy.text(self.localization(), &self.tools), Vec::new());
         self.notices.copy = Some(copy);
     }
 

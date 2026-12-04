@@ -1920,11 +1920,11 @@ fn soft_or_light_pens_name_hardness_or_flow_in_the_refusal_and_other_settings_st
     let (mut s, handle) = vector_session();
     let paint = s.engine.document().scene().children(None).iter().copied().find(|h| s.engine.document().scene().paint_source(*h).is_some()).unwrap();
     layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
-    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "rotation_jitter".into(), value: 0.5 }).unwrap();
     layer(&mut s, LayerAction::Select { id: occurrence_token(handle), mask: false });
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1. }).unwrap();
     draw_line(&mut s, 1, 20);
-    assert_eq!((s.engine.document().scene().vector_layer(handle).unwrap().path_count(), s.state.notice.as_ref()), (1, None), "wider spacing and harder edges still draw paths");
+    assert_eq!((s.engine.document().scene().vector_layer(handle).unwrap().path_count(), s.state.notice.as_ref()), (1, None), "rotation variation and harder edges still draw paths");
 }
 
 #[test]
@@ -2120,7 +2120,7 @@ fn pen_and_eraser_settings_on_vector_layers_show_only_what_shapes_paths() {
     invoke(&mut s, CommandId::Pen);
     let paint = s.engine.document().scene().children(None).iter().copied().find(|h| s.engine.document().scene().paint_source(*h).is_some()).unwrap();
     layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
-    assert!(ids(&s).contains(&"spacing"), "paint layers keep every pen setting");
+    assert!(ids(&s).contains(&"rotation_jitter"), "paint layers keep every pen setting");
 }
 
 #[test]

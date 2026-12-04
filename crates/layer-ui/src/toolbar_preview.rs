@@ -1,7 +1,7 @@
 //! Brush-slider bookmarks and asynchronous contact previews.
 use crate::*;
 use layer_core::{BrushSnapshot, BrushTaper, Rect, Stroke, StrokeId, StrokePoint, StrokeTool, TaperMode, Point};
-use layer_render::{CanvasRenderer, BrushStampRequest, DabStyle, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_CONTACTS};
+use layer_render::{CanvasRenderer, BrushStampRequest, DabStyle, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_CONTACTS, MAX_BRUSH_STAMP_SIDE};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -252,11 +252,22 @@ impl StampPurpose {
     fn kept(self, owner: ToolbarContext, context: ToolbarContext) -> bool { owner == context || matches!(self, Self::Swatch(_)) }
 }
 pub(crate) type PadStroke = std::sync::Arc<[[f32; 3]]>;
-pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<PadStroke>);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PadGeometry { pub size: [f32; 2], pub scale: f32 }
+impl PadGeometry {
+    fn tip_scale(self, tip: f32) -> f32 { (PAD_TIP_HEIGHT * self.size[1] / tip.max(0.01)).min(1.) }
+    fn frame(self, scale: f32) -> (Rect, [u32; 2]) {
+        let [width, height] = self.size;
+        let columns = ((width * self.scale / 4.).round() as u32 * 4).clamp(4, MAX_BRUSH_STAMP_SIDE);
+        let rows = ((columns as f32 * height / width).round() as u32).clamp(1, MAX_BRUSH_STAMP_SIDE);
+        (Rect { min: Point { x: 0., y: 0. }, max: Point { x: width / scale, y: height / scale } }, [columns, rows])
+    }
+}
+pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<(PadStroke, PadGeometry)>);
 
-pub const BRUSH_PAD_ASPECT: f32 = 4.8;
-const PAD_HEIGHT_DIAMETERS: f32 = 3.5;
-const PAD_STAMP_WIDTH: u32 = 1024;
+const PAD_TIP_HEIGHT: f32 = 0.45;
+const PAD_FIT_ATTEMPTS: u32 = 4;
+const LIQUIFY_PAD_SPACING: f32 = 0.15;
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];
 pub const SWATCH_DIAMETER: f32 = 42.;
 
@@ -268,12 +279,11 @@ pub fn swatch_stroke() -> impl Iterator<Item = [f32; 3]> {
 }
 pub const MAX_PAD_POINTS: usize = 4096;
 
-pub(crate) fn sample_pad_stroke() -> PadStroke {
-    let samples = 160;
+pub(crate) fn sample_pad_stroke([width, height]: [f32; 2]) -> PadStroke {
+    let samples = 120;
     (0..=samples).map(|i| {
         let t = i as f32 / samples as f32;
-        let turn = std::f32::consts::TAU * t;
-        [0.1 + 0.8 * t + 0.16 * turn.sin(), 0.5 + 0.28 * turn.cos(), 0.15 + 0.85 * (std::f32::consts::PI * t).sin()]
+        [width * (0.08 + 0.84 * t), height * (0.5 + 0.16 * (std::f32::consts::TAU * t).sin()), 0.2 + 0.8 * (std::f32::consts::PI * t).sin().max(0.).powf(0.7)]
     }).collect()
 }
 
@@ -296,13 +306,10 @@ fn taper_preview_widths(taper: &BrushTaper) -> f32 {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn preview_key(&self) -> PreviewKey {
-        self.preview_key_for(if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab })
+        let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
+        self.preview_key_with(purpose, self.engine().configured_brush().clone(), None)
     }
-    fn preview_key_for(&self, purpose: StampPurpose) -> PreviewKey {
-        let pad = (purpose == StampPurpose::Pad).then(|| self.brush_pad_stroke());
-        self.preview_key_with(purpose, self.engine().configured_brush().clone(), pad)
-    }
-    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<PadStroke>) -> PreviewKey {
+    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<(PadStroke, PadGeometry)>) -> PreviewKey {
         let document = self.engine().document();
         let paper = brush.grain.is_some().then(|| std::sync::Arc::new(document.paper(document.working.target)));
         (purpose, brush, paper, pad)
@@ -318,8 +325,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else { std::f32::consts::FRAC_PI_4 };
         let point = |x: f32, elapsed_micros: u32| StrokePoint { position: Point {x,y:0.}, pressure: 1.,
             tilt: [tilt, 0.], twist: 0., elapsed_micros };
-        let pad_height = brush.diameter.max(1.) * PAD_HEIGHT_DIAMETERS;
-        let pad_width = pad_height * BRUSH_PAD_ASPECT;
         let target = self.engine().document().working.target.unwrap_or(layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID));
         let resolve = |brush: BrushSnapshot, points: &[StrokePoint]| -> Result<Vec<layer_render::Dab>, String> {
             if brush.execution == layer_core::BrushExecution::Liquify {
@@ -333,6 +338,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.engine().document().composition().color.space, &mut dabs);
             Ok(dabs)
         };
+        let liquify_path = |brush: &BrushSnapshot, points: &[StrokePoint]| -> Vec<layer_render::Dab> {
+            let mut generator = layer_engine::DabGenerator::new(self.engine().document().composition().color.space);
+            let mut last: Option<Point> = None;
+            points.iter().filter(|point| {
+                let spaced = last.is_none_or(|last| (point.position.x - last.x).hypot(point.position.y - last.y) >= brush.diameter * LIQUIFY_PAD_SPACING);
+                if spaced { last = Some(point.position); }
+                spaced
+            }).flat_map(|point| generator.cursor_contacts(*point, brush)).collect()
+        };
+        let trace = |samples: &[[f32; 3]], scale: f32, tilt: f32| -> Vec<StrokePoint> {
+            samples.iter().enumerate().map(|(i, &[x, y, pressure])| StrokePoint {
+                position: Point { x: x / scale, y: y / scale }, pressure, tilt: [tilt, 0.], twist: 0., elapsed_micros: i as u32 * 4000,
+            }).collect()
+        };
+        let mut pad_frame = (Rect::EMPTY, [0; 2]);
         let (points, dabs) = match purpose {
             StampPurpose::Dab => {
                 let points = vec![point(0., 0)];
@@ -352,25 +372,39 @@ impl<R: CanvasRenderer> UiSession<R> {
                     step = (step * dabs.len() as f32 / (MAX_BRUSH_STAMP_CONTACTS - 4) as f32).max(length / (MAX_BRUSH_STAMP_CONTACTS - 4) as f32);
                 }
             }
-            StampPurpose::Swatch(_) | StampPurpose::Pad => {
-                let (samples, scale, tilt) = if purpose == StampPurpose::Pad { (pad.as_deref().unwrap_or_default().to_vec(), [pad_width, pad_height], tilt) } else {
-                    brush.diameter = SWATCH_DIAMETER;
-                    (swatch_stroke().collect(), [1.; 2], if brush.contact.is_some_and(|c| c.dry.is_some()) { std::f32::consts::FRAC_PI_4 } else { 0. })
-                };
-                let points: Vec<_> = samples.into_iter().enumerate().map(|(i, [x, y, pressure])| StrokePoint {
-                    position: Point { x: x * scale[0], y: y * scale[1] }, pressure, tilt: [tilt, 0.], twist: 0., elapsed_micros: i as u32 * 4000,
-                }).collect();
+            StampPurpose::Swatch(_) => {
+                brush.diameter = SWATCH_DIAMETER;
+                let tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) { std::f32::consts::FRAC_PI_4 } else { 0. };
+                let points = trace(&swatch_stroke().collect::<Vec<_>>(), 1., tilt);
                 let mut dabs = resolve(brush.clone(), &points)?;
                 dabs.truncate(MAX_BRUSH_PAD_DABS);
                 (points, dabs)
             }
+            StampPurpose::Pad => {
+                let (stroke, pad) = pad.ok_or("The pad has no size")?;
+                let tip = resolve(brush.clone(), &[point(0., 0)])?.iter().fold(brush.diameter, |tip, dab| tip.max(2. * dab.radii[0].max(dab.radii[1])));
+                let (mut scale, mut attempts) = (pad.tip_scale(tip), 1);
+                loop {
+                    let points = trace(&stroke, scale, tilt);
+                    let mut dabs = if brush.execution == layer_core::BrushExecution::Liquify { liquify_path(&brush, &points) } else { resolve(brush.clone(), &points)? };
+                    if dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == PAD_FIT_ATTEMPTS {
+                        pad_frame = pad.frame(scale);
+                        dabs.truncate(MAX_BRUSH_PAD_DABS);
+                        break (points, dabs);
+                    }
+                    scale *= dabs.len() as f32 / (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
+                    attempts += 1;
+                }
+            }
         };
-        let mut geometry = brush.clone(); geometry.flow = 1.; geometry.opacity = 1.;
-        geometry.color_rgba_linear[3] = 1.;
-        let geometry = resolve(geometry, &points)?;
+        let geometry = || {
+            let mut geometry = brush.clone(); geometry.flow = 1.; geometry.opacity = 1.;
+            geometry.color_rgba_linear[3] = 1.;
+            resolve(geometry, &points)
+        };
         let bounds = match purpose {
             StampPurpose::Dab => {
-                let radius = geometry.iter().fold((brush.diameter*0.5).max(0.005), |radius, dab| {
+                let radius = geometry()?.iter().fold((brush.diameter*0.5).max(0.005), |radius, dab| {
                     let bounds = dab.bounds();
                     radius.max(bounds.min.x.abs()).max(bounds.min.y.abs())
                         .max(bounds.max.x.abs()).max(bounds.max.y.abs())
@@ -378,16 +412,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Rect { min: Point {x:-radius,y:-radius}, max: Point {x:radius,y:radius} }
             }
             StampPurpose::Swatch(_) => Rect { min: Point { x: 0., y: 0. }, max: Point { x: SWATCH_FRAME[0] as f32, y: SWATCH_FRAME[1] as f32 } },
-            StampPurpose::Pad => {
-                let drawn = if self.brush_pad_drawn() { Rect { min: Point { x: 0., y: 0. }, max: Point { x: pad_width, y: pad_height } } } else { Rect::EMPTY };
-                let swept = geometry.iter().fold(drawn, |bounds, dab| bounds.union(dab.bounds()));
-                let center = Point { x: (swept.min.x + swept.max.x) * 0.5, y: (swept.min.y + swept.max.y) * 0.5 };
-                let height = ((swept.max.x - swept.min.x) / BRUSH_PAD_ASPECT).max(swept.max.y - swept.min.y).max(1.) * 1.08;
-                let half = Point { x: height * BRUSH_PAD_ASPECT * 0.5, y: height * 0.5 };
-                Rect { min: Point { x: center.x - half.x, y: center.y - half.y }, max: Point { x: center.x + half.x, y: center.y + half.y } }
-            }
+            StampPurpose::Pad => pad_frame.0,
             StampPurpose::Taper => {
-                let swept = geometry.iter().fold(Rect::EMPTY, |bounds, dab| bounds.union(dab.bounds()));
+                let swept = geometry()?.iter().fold(Rect::EMPTY, |bounds, dab| bounds.union(dab.bounds()));
                 let aspect = TAPER_STAMP[0] / TAPER_STAMP[1];
                 let half_width = swept.min.x.abs().max(swept.max.x.abs()).max(swept.min.y.abs().max(swept.max.y.abs()) * aspect).max(0.005);
                 Rect { min: Point {x:-half_width,y:-half_width/aspect}, max: Point {x:half_width,y:half_width/aspect} }
@@ -400,7 +427,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (extent, size) = match purpose {
             StampPurpose::Dab => ((bounds.max.x - bounds.min.x)/brush.diameter.max(0.01), [STAMP_ROWS; 2]),
             StampPurpose::Taper => (1., [(STAMP_ROWS as f32 * TAPER_STAMP[0] / TAPER_STAMP[1] / 4.).round() as u32 * 4, STAMP_ROWS]),
-            StampPurpose::Pad => (1., [PAD_STAMP_WIDTH, (PAD_STAMP_WIDTH as f32 / BRUSH_PAD_ASPECT).round() as u32]),
+            StampPurpose::Pad => (1., pad_frame.1),
             StampPurpose::Swatch(_) => (1., SWATCH_FRAME),
         };
         Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size }, extent))
@@ -430,8 +457,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn brush_pad_stamp(&mut self, known_request: Option<u64>) -> Result<Option<BrushStamp>, String> {
         if self.state().brush_settings.is_none() { return Err("Brush Settings is closed".into()); }
+        let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
-        let key = self.preview_key_for(StampPurpose::Pad);
+        let key = self.preview_key_with(StampPurpose::Pad, self.engine().configured_brush().clone(), Some(pad));
         self.stamp_for(context, key, known_request, self.state().brush.tool)
     }
 

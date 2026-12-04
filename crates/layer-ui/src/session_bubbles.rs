@@ -852,7 +852,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let controls = tool_settings::controls(self.tools.base_id(brush), &snapshot, self.localization());
                 let mut shown = self.saved_ring(brush)
                     .unwrap_or_else(|| tool_settings::ring_defaults(brush, &snapshot, &controls).into_iter().map(str::to_owned).collect());
-                let applicable = tool_settings::applicable(brush, &snapshot, self.localization());
+                let applicable = tool_settings::applicable(self.tools.base_id(brush), &snapshot, self.localization());
                 let setting = tool_settings::shown(&applicable, &setting).ok_or("This setting is not used by the brush")?.id;
                 if let Some(index) = shown.iter().position(|id| *id == setting) {
                     shown.remove(index);

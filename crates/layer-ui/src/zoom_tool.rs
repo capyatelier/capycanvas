@@ -51,7 +51,7 @@ impl ZoomToolSettings {
             id, label: localizer.text(label), segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None,
             items: entries.iter().map(|&(label, action, selected, icon)| ToolSetItem {
                 enabled: true, disabled_reason: None, label: localizer.text(label), icon, selected,
-                action: UiAction::ZoomTool { action }, preview: None,
+                action: UiAction::ZoomTool { action }, preview: None, changed: false,
             }).collect(),
         };
         vec![

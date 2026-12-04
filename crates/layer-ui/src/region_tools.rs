@@ -146,6 +146,9 @@ impl RegionTools {
             group: group.map(|id| localizer.text(id)).unwrap_or_else(|| std::sync::Arc::from("")),
             numeric,
             value,
+            inputs: Vec::new(),
+            pen_tooltip: std::sync::Arc::from(""),
+            pen_range: None,
         })
         .collect()
     }
@@ -459,7 +462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let layer = scene.occurrence(*id)?;
             if !matches!(layer.kind(), LayerKind::Paint | LayerKind::Object | LayerKind::Group) { return None; }
             Some(ToolSetItem { label: layer.name.clone(), icon: "reference", enabled: true, disabled_reason: None,
-                action: UiAction::Layer { action: LayerAction::Reference { id: occurrence_token(*id) } }, selected: layer.reference, preview: None })
+                action: UiAction::Layer { action: LayerAction::Reference { id: occurrence_token(*id) } }, selected: layer.reference, preview: None, changed: false })
         }).collect();
         controls.push(ToolOption::Checklist { id: "reference-layers", label: self.localization().text(MessageId::COMMAND_SELECTION_REFERENCE), items });
         controls

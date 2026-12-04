@@ -210,7 +210,8 @@ impl CurveEditor {
         else { vertical.set_center_widget(Some(&RotatedLabel::new(&title))); }
         let y_axis = [minimum.clone(), title.clone(), maximum.clone()];
         graph.attach(&vertical, 0, 0, 1, 1);
-        if matches!(target,layer_ui::CurveEditorTarget::Pressure|layer_ui::CurveEditorTarget::Tilt) {
+        let square = matches!(target, layer_ui::CurveEditorTarget::Pressure | layer_ui::CurveEditorTarget::Tilt | layer_ui::CurveEditorTarget::BrushInput { .. });
+        if square {
             let plot=gtk::AspectFrame::builder().ratio(1.).obey_child(false).hexpand(true).child(&area).build();
             graph.attach(&plot,1,0,1,1);
             let gutter=gtk::Box::new(gtk::Orientation::Horizontal,0);gutter.set_can_target(false);
@@ -247,7 +248,7 @@ impl CurveEditor {
         });
         let footer = crate::histogram::Footer::new("curve");footer.root.append(&reset);root.append(&footer.root);
         let editor = Self { root, area, reset, view, presented: Cell::new(false), readouts, axes, histogram, histogram_colors, footer };
-        if matches!(target, layer_ui::CurveEditorTarget::Pressure | layer_ui::CurveEditorTarget::Tilt) { editor.footer.root.set_visible(false); }
+        if square { editor.footer.root.set_visible(false); }
         editor.update(control, &w.localization());editor
     }
     pub(crate) fn refresh_histogram(&self,w:&Rc<Workspace>,state:&UiState) {

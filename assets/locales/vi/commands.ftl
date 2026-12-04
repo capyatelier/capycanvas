@@ -112,6 +112,7 @@ command-flip-horizontal = Lật khung nhìn ngang
 command-flip-vertical = Lật khung nhìn dọc
 command-settings = Tùy chọn
 command-edit-brush = Chỉnh sửa cọ…
+command-reset-brush = Đặt lại cọ
 command-toggle-theme = Chế độ tối
 command-add-layer = Lớp mới
 command-delete-layer = Xóa lớp

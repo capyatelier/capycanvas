@@ -4,7 +4,7 @@ use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
 use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode};
-use layer_engine::can_taper;
+use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
 pub(crate) mod profiles;
@@ -28,6 +28,7 @@ struct ToolSettingActionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     row: Option<&'static str>,
     icon_only: bool,
+    hides_disabled: bool,
 }
 impl From<ToolSettingAction> for ToolSettingActionView {
     fn from(action: ToolSettingAction) -> Self {
@@ -37,6 +38,7 @@ impl From<ToolSettingAction> for ToolSettingActionView {
             segmented: action.group().is_some_and(ToolActionGroup::segmented),
             row: action.row().map(ToolActionRow::id),
             icon_only: action.row().is_some_and(ToolActionRow::icon_only),
+            hides_disabled: action.row().is_some_and(ToolActionRow::hides_disabled),
         }
     }
 }
@@ -89,11 +91,11 @@ impl ToolActionGroupView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolActionRow { Flip, Rotate, Completion }
+pub enum ToolActionRow { Flip, Rotate, Completion, Brush }
 impl ToolActionRow {
-    pub const ALL: &'static [Self] = &[Self::Flip, Self::Rotate, Self::Completion];
+    pub const ALL: &'static [Self] = &[Self::Flip, Self::Rotate, Self::Completion, Self::Brush];
     pub fn id(self) -> &'static str {
-        match self { Self::Flip => "transform-flip", Self::Rotate => "transform-rotate", Self::Completion => "completion" }
+        match self { Self::Flip => "transform-flip", Self::Rotate => "transform-rotate", Self::Completion => "completion", Self::Brush => "brush" }
     }
     pub fn commands(self) -> &'static [crate::CommandId] {
         use crate::CommandId::*;
@@ -101,9 +103,11 @@ impl ToolActionRow {
             Self::Flip => &[TransformFlipHorizontal, TransformFlipVertical],
             Self::Rotate => &[TransformRotateLeft, TransformRotateRight],
             Self::Completion => &[ApplyTransform, CancelTransform, CompleteSelection, CancelSelection],
+            Self::Brush => &[EditBrush, ResetBrush],
         }
     }
-    pub fn icon_only(self) -> bool { self != Self::Completion }
+    pub fn icon_only(self) -> bool { !matches!(self, Self::Completion | Self::Brush) }
+    pub fn hides_disabled(self) -> bool { self == Self::Brush }
 }
 impl ToolSettingAction {
     pub fn row(self) -> Option<ToolActionRow> {
@@ -115,10 +119,11 @@ pub struct ToolActionRowView {
     pub id: &'static str,
     pub commands: &'static [crate::CommandId],
     pub icon_only: bool,
+    pub hides_disabled: bool,
 }
 impl ToolActionRowView {
     pub fn catalog() -> Vec<Self> {
-        ToolActionRow::ALL.iter().map(|row| Self { id: row.id(), commands: row.commands(), icon_only: row.icon_only() }).collect()
+        ToolActionRow::ALL.iter().map(|row| Self { id: row.id(), commands: row.commands(), icon_only: row.icon_only(), hides_disabled: row.hides_disabled() }).collect()
     }
 }
 
@@ -156,12 +161,26 @@ pub struct ToolSetting {
     pub group: Arc<str>,
     pub numeric: NumericControl,
     pub value: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<crate::PenInput>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub pen_tooltip: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen_range: Option<[f32; 2]>,
 }
 
 impl ToolSetting {
     pub(crate) fn ungrouped(mut self) -> Self {
         self.group_id = "";
         self.group = "".into();
+        self
+    }
+    pub(crate) fn with_pen_dynamics(mut self, brush: &BrushSnapshot, localizer: &Localizer) -> Self {
+        let (inputs, pen_tooltip, pen_range) =
+            crate::brush_settings::pen_dynamics_for_setting(brush, self.id, &self.numeric, localizer);
+        self.inputs = inputs;
+        self.pen_tooltip = pen_tooltip;
+        self.pen_range = pen_range;
         self
     }
     pub fn tooltip_localized(&self, localizer: &Localizer) -> Arc<str> {
@@ -175,20 +194,84 @@ impl ToolSetting {
     pub fn tooltip(&self) -> Arc<str> { self.tooltip_localized(&Localizer::shared(UiLanguage::English)) }
 }
 
+enum Access {
+    Field(fn(&mut BrushSnapshot) -> Option<&mut f32>),
+    Custom {
+        get: fn(&BrushSnapshot) -> Option<f32>,
+        set: fn(&mut BrushSnapshot, f32) -> bool,
+    },
+}
+
 struct Definition {
     id: &'static str,
     label: MessageId,
     group: Option<MessageId>,
     numeric: fn() -> NumericControl,
-    field: fn(&mut BrushSnapshot) -> Option<&mut f32>,
+    access: Access,
+    editor_only: bool,
+    neutral: Option<f32>,
 }
 
 impl Definition {
-    fn field<'a>(&self, brush: &'a mut BrushSnapshot) -> Option<&'a mut f32> {
+    const fn field(
+        id: &'static str,
+        label: MessageId,
+        group: Option<MessageId>,
+        numeric: fn() -> NumericControl,
+        field: fn(&mut BrushSnapshot) -> Option<&mut f32>,
+    ) -> Self {
+        Self { id, label, group, numeric, access: Access::Field(field), editor_only: false, neutral: None }
+    }
+
+    const fn editor(mut self) -> Self {
+        self.editor_only = true;
+        self
+    }
+
+    const fn neutral(mut self, value: f32) -> Self {
+        self.neutral = Some(value);
+        self
+    }
+
+    const fn custom(
+        id: &'static str,
+        label: MessageId,
+        group: Option<MessageId>,
+        numeric: fn() -> NumericControl,
+        get: fn(&BrushSnapshot) -> Option<f32>,
+        set: fn(&mut BrushSnapshot, f32) -> bool,
+    ) -> Self {
+        Self { id, label, group, numeric, access: Access::Custom { get, set }, editor_only: true, neutral: None }
+    }
+
+    fn get(&self, brush: &BrushSnapshot) -> Option<f32> {
         if shapes_taper(self.id) && !can_taper(brush) {
             return None;
         }
-        (self.field)(brush)
+        match self.access {
+            Access::Field(field) => {
+                let mut copy = brush.clone();
+                field(&mut copy).copied()
+            }
+            Access::Custom { get, .. } => get(brush),
+        }
+    }
+
+    fn set(&self, brush: &mut BrushSnapshot, value: f32) -> bool {
+        if shapes_taper(self.id) && !can_taper(brush) {
+            return false;
+        }
+        match self.access {
+            Access::Field(field) => {
+                if let Some(slot) = field(brush) {
+                    *slot = value;
+                    true
+                } else {
+                    false
+                }
+            }
+            Access::Custom { set, .. } => set(brush, value),
+        }
     }
 
     fn applicable(&self, brush: &BrushSnapshot) -> bool {
@@ -197,6 +280,13 @@ impl Definition {
             "taper_start_widths" | "taper_end_widths" => taper(|mode| mode == TaperMode::Fixed),
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
             "taper_pointiness" => taper(|mode| matches!(mode, TaperMode::Fixed | TaperMode::Proportional)),
+            "hardness" => !brush.contact.is_some_and(|c| c.bristles.is_some()),
+            "spacing" => brush.contact.is_none(),
+            "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
+            | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
+            "timed_emission" => supports_timed_emission(brush),
+            "size_jitter" | "rotation_jitter" => supports_tip_variation(brush),
+            "grain_depth" => brush.contact.is_none_or(|c| c.paper > 0.0),
             "paint" | "dilution" => brush.execution_class() != BrushExecution::Smudge,
             "pull" => brush.execution_class() != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
@@ -255,35 +345,50 @@ fn blender_cell_size() -> NumericControl {
     }
 }
 
-const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = &[
-    ("size@pressure", "size", BrushTarget::Diameter, BrushSensor::Pressure),
-    ("size@tilt", "size", BrushTarget::Diameter, BrushSensor::TiltMagnitude),
-    ("size@speed", "size", BrushTarget::Diameter, BrushSensor::Speed),
-    ("size@random", "size", BrushTarget::Diameter, BrushSensor::Random),
-    ("flow@pressure", "flow", BrushTarget::Flow, BrushSensor::Pressure),
-    ("flow@tilt", "flow", BrushTarget::Flow, BrushSensor::TiltMagnitude),
-    ("flow@speed", "flow", BrushTarget::Flow, BrushSensor::Speed),
-    ("flow@random", "flow", BrushTarget::Flow, BrushSensor::Random),
-    ("opacity@pressure", "opacity", BrushTarget::Opacity, BrushSensor::Pressure),
-    ("opacity@tilt", "opacity", BrushTarget::Opacity, BrushSensor::TiltMagnitude),
-    ("opacity@speed", "opacity", BrushTarget::Opacity, BrushSensor::Speed),
-    ("opacity@random", "opacity", BrushTarget::Opacity, BrushSensor::Random),
-    ("hardness@pressure", "hardness", BrushTarget::Hardness, BrushSensor::Pressure),
-    ("hardness@tilt", "hardness", BrushTarget::Hardness, BrushSensor::TiltMagnitude),
-    ("hardness@speed", "hardness", BrushTarget::Hardness, BrushSensor::Speed),
-    ("hardness@random", "hardness", BrushTarget::Hardness, BrushSensor::Random),
-    ("spacing@pressure", "spacing", BrushTarget::Spacing, BrushSensor::Pressure),
-    ("spacing@tilt", "spacing", BrushTarget::Spacing, BrushSensor::TiltMagnitude),
-    ("spacing@speed", "spacing", BrushTarget::Spacing, BrushSensor::Speed),
-    ("spacing@random", "spacing", BrushTarget::Spacing, BrushSensor::Random),
-    ("grain_depth@pressure", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Pressure),
-    ("grain_depth@tilt", "grain_depth", BrushTarget::GrainDepth, BrushSensor::TiltMagnitude),
-    ("grain_depth@speed", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Speed),
-    ("grain_depth@random", "grain_depth", BrushTarget::GrainDepth, BrushSensor::Random),
+macro_rules! dynamics_table {
+    ($(($setting:literal, $target:ident)),+ $(,)?) => {
+        &[
+            $(
+                (concat!($setting, "@pressure"), $setting, BrushTarget::$target, BrushSensor::Pressure),
+                (concat!($setting, "@tilt"), $setting, BrushTarget::$target, BrushSensor::TiltMagnitude),
+                (concat!($setting, "@twist"), $setting, BrushTarget::$target, BrushSensor::Twist),
+                (concat!($setting, "@speed"), $setting, BrushTarget::$target, BrushSensor::Speed),
+                (concat!($setting, "@direction"), $setting, BrushTarget::$target, BrushSensor::Direction),
+                (concat!($setting, "@random"), $setting, BrushTarget::$target, BrushSensor::Random),
+                (concat!($setting, "@fade"), $setting, BrushTarget::$target, BrushSensor::FadeSteps),
+                (concat!($setting, "@stroke_random"), $setting, BrushTarget::$target, BrushSensor::StrokeRandom),
+            )+
+        ]
+    };
+}
+
+const DYNAMICS: &[(&str, &str, BrushTarget, BrushSensor)] = dynamics_table![
+    ("size", Diameter),
+    ("flow", Flow),
+    ("opacity", Opacity),
+    ("hardness", Hardness),
+    ("roundness", Aspect),
+    ("angle", Rotation),
+    ("spacing", Spacing),
+    ("count", Count),
+    ("scatter_along", ScatterAlong),
+    ("scatter_across", ScatterAcross),
+    ("stamp_hue_jitter", Hue),
+    ("stamp_saturation_jitter", Saturation),
+    ("stamp_lightness_jitter", Lightness),
+    ("stamp_secondary_jitter", SecondaryColor),
+    ("grain_depth", GrainDepth),
+    ("pull", Pull),
+    ("strength", DeformStrength),
 ];
 
 pub(crate) fn dynamic(id: &str) -> Option<(&'static str, &'static str, BrushTarget, BrushSensor)> {
     DYNAMICS.iter().find(|entry| entry.0 == id).copied()
+}
+
+pub(crate) fn dynamic_id_for(setting: &str, input: crate::PenInput) -> Option<&'static str> {
+    let sensor = input.sensor();
+    DYNAMICS.iter().find(|entry| entry.1 == setting && entry.3 == sensor).map(|entry| entry.0)
 }
 
 pub(crate) fn dynamics_of(setting: &str) -> impl Iterator<Item = (&'static str, BrushSensor)> + '_ {
@@ -294,23 +399,54 @@ pub(crate) fn base_setting(id: &str) -> &str {
     dynamic(id).map_or(id, |entry| entry.1)
 }
 
+fn additive_scale(target: BrushTarget) -> Option<f32> {
+    match target {
+        BrushTarget::Rotation => Some(std::f32::consts::TAU),
+        BrushTarget::ScatterAlong | BrushTarget::ScatterAcross => Some(2.0),
+        BrushTarget::Hue
+        | BrushTarget::Saturation
+        | BrushTarget::Lightness
+        | BrushTarget::SecondaryColor => Some(1.0),
+        _ => None,
+    }
+}
+
 fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
     brush.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0., |m| {
+        if let Some(scale) = additive_scale(target) && m.combine == BrushCombine::Add {
+            return (m.output_scale.abs() / scale).clamp(0., 1.);
+        }
         let peak = m.output_bias + m.output_scale;
-        if m.combine == BrushCombine::Multiply && peak > 0. { (m.output_scale / peak).clamp(0., 1.) } else { m.output_scale.abs().min(1.) }
+        if m.combine == BrushCombine::Multiply && peak > 0. {
+            (m.output_scale / peak).clamp(0., 1.)
+        } else {
+            m.output_scale.abs().min(1.)
+        }
     })
 }
 
 fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSensor, amount: f32) {
     let mut mappings = brush.mappings.to_vec();
-    let peak = mappings.iter().find(|m| m.target == target && m.sensor == sensor && m.combine == BrushCombine::Multiply)
-        .map_or(1., |m| m.output_bias + m.output_scale).max(f32::EPSILON);
+    let existing = mappings.iter().find(|m| m.target == target && m.sensor == sensor).copied();
+    let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
+    let peak = existing
+        .filter(|m| m.combine == BrushCombine::Multiply)
+        .map_or(1., |m| m.output_bias + m.output_scale)
+        .max(f32::EPSILON);
     mappings.retain(|m| !(m.target == target && m.sensor == sensor));
     if amount > 0. {
-        mappings.push(BrushMapping {
-            sensor, target, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.,
-            output_scale: peak * amount, output_bias: peak * (1. - amount), curve: BrushCurve::LINEAR,
-        });
+        let mapping = if let Some(scale) = additive_scale(target) {
+            BrushMapping {
+                sensor, target, combine: BrushCombine::Add, input_min: 0., input_max: 1.,
+                output_scale: scale * amount, output_bias: 0., curve,
+            }
+        } else {
+            BrushMapping {
+                sensor, target, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.,
+                output_scale: peak * amount, output_bias: peak * (1. - amount), curve,
+            }
+        };
+        mappings.push(mapping);
     }
     brush.mappings = mappings.into();
 }
@@ -365,6 +501,134 @@ fn grain<T>(brush: &mut BrushSnapshot, field: fn(&mut layer_core::BrushGrain) ->
     brush.grain.as_mut().map(field)
 }
 
+fn has_aspect(brush: &BrushSnapshot) -> bool {
+    !brush.contact.is_some_and(|c| c.bristles.is_some())
+}
+
+fn can_paint_color(brush: &BrushSnapshot) -> bool {
+    !matches!(brush.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
+        && !brush.execution.retouches()
+        && !(brush.execution_class() == BrushExecution::Watercolor
+            && (brush.wet_mix.amount_of_paint <= 0.0 || brush.wet_mix.dilution >= 1.0))
+}
+
+pub(crate) fn paints_color(brush: &BrushSnapshot) -> bool {
+    can_paint_color(brush) && !brush.moves_paint_only()
+}
+
+pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
+    let preset = crate::tools::preset(base_preset).ok();
+    if preset.is_some_and(|p| crate::tools::tool(p as u32) == crate::Tool::Eraser) {
+        return false;
+    }
+    if !can_paint_color(brush) {
+        return false;
+    }
+    if brush.execution_class() == BrushExecution::Wet
+        && preset.is_some_and(|p| !layer_core::default_brush(p).moves_paint_only())
+    {
+        return true;
+    }
+    !brush.moves_paint_only()
+}
+
+pub(crate) fn is_color_setting(id: &str) -> bool {
+    matches!(
+        id,
+        "secondary_color"
+            | "stamp_hue_jitter"
+            | "stamp_saturation_jitter"
+            | "stamp_lightness_jitter"
+            | "stamp_secondary_jitter"
+            | "stroke_hue_jitter"
+            | "stroke_saturation_jitter"
+            | "stroke_lightness_jitter"
+            | "stroke_secondary_jitter"
+    )
+}
+
+fn get_angle_follow(brush: &BrushSnapshot) -> u8 {
+    if brush.shape.follow_twist > 0.5 {
+        3
+    } else if brush.shape.follow_tilt > 0.5 {
+        2
+    } else if brush.shape.follow_direction > 0.5 {
+        1
+    } else {
+        0
+    }
+}
+
+fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
+    if value > 3 {
+        return false;
+    }
+    if value == get_angle_follow(brush) {
+        return true;
+    }
+    brush.shape.follow_direction = 0.0;
+    brush.shape.follow_tilt = 0.0;
+    brush.shape.follow_twist = 0.0;
+    match value {
+        0 => {}
+        1 => brush.shape.follow_direction = 1.0,
+        2 => brush.shape.follow_tilt = 1.0,
+        3 => brush.shape.follow_twist = 1.0,
+        _ => return false,
+    }
+    true
+}
+
+fn get_roundness(brush: &BrushSnapshot) -> Option<f32> {
+    has_aspect(brush).then(|| if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect })
+}
+
+fn set_roundness(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = get_roundness(brush) else { return false };
+    if (value - current).abs() <= f32::EPSILON {
+        return true;
+    }
+    let clamped = value.clamp(0.02, 1.0);
+    brush.aspect = if brush.aspect < 1.0 { clamped } else { (1.0 / clamped).clamp(1.0, 50.0) };
+    true
+}
+
+fn get_count(brush: &BrushSnapshot) -> Option<f32> {
+    brush.is_stamp().then(|| f32::from(brush.shape.count))
+}
+
+fn set_count(brush: &mut BrushSnapshot, value: f32) -> bool {
+    if !brush.is_stamp() || value.fract() != 0.0 || !(1.0..=f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)).contains(&value) {
+        return false;
+    }
+    brush.shape.count = value as u8;
+    true
+}
+
+fn get_fade_steps(brush: &BrushSnapshot) -> Option<f32> {
+    Some(brush.path.fade_steps as f32)
+}
+
+fn set_fade_steps(brush: &mut BrushSnapshot, value: f32) -> bool {
+    if value.fract() != 0.0 || !(0.0..=100_000.0).contains(&value) {
+        return false;
+    }
+    brush.path.fade_steps = value as u32;
+    true
+}
+
+const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
+    (0, MessageId::BRUSH_SETTINGS_SQUASH_ACROSS),
+    (1, MessageId::BRUSH_SETTINGS_SQUASH_ALONG),
+];
+
+const ANGLE_FOLLOWS: [(u8, MessageId); 4] = [
+    (0, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_FIXED),
+    (1, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_STROKE),
+    (2, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TILT),
+    (3, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TWIST),
+];
+
 pub(crate) const CHOICES: &[ChoiceSetting] = &[
     ChoiceSetting {
         id: "blend_mode",
@@ -397,6 +661,40 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         set: |b, v| { b.rendering.anti_aliasing = v == 1; true },
     },
     ChoiceSetting {
+        id: "squash_direction",
+        label: MessageId::BRUSH_SETTINGS_SQUASH_DIRECTION,
+        group: MessageId::TOOL_SETTING_GROUP_TIP,
+        toggle: false,
+        applicable: has_aspect,
+        options: || SQUASH_DIRECTIONS.to_vec(),
+        get: |b| u8::from(b.aspect < 1.0),
+        set: |b, v| match v {
+            0 => {
+                if b.aspect < 1.0 {
+                    b.aspect = (1.0 / b.aspect).clamp(0.02, 50.0);
+                }
+                true
+            }
+            1 => {
+                if b.aspect > 1.0 {
+                    b.aspect = (1.0 / b.aspect).clamp(0.02, 50.0);
+                }
+                true
+            }
+            _ => false,
+        },
+    },
+    ChoiceSetting {
+        id: "angle_follow",
+        label: MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW,
+        group: MessageId::TOOL_SETTING_GROUP_TIP,
+        toggle: false,
+        applicable: has_aspect,
+        options: || ANGLE_FOLLOWS.to_vec(),
+        get: get_angle_follow,
+        set: set_angle_follow,
+    },
+    ChoiceSetting {
         id: "initial_direction",
         label: MessageId::BRUSH_SETTINGS_INITIAL_DIRECTION,
         group: MessageId::TOOL_SETTING_GROUP_TIP,
@@ -405,6 +703,16 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         options: Vec::new,
         get: |b| u8::from(b.shape.initial_direction),
         set: |b, v| { b.shape.initial_direction = v == 1; true },
+    },
+    ChoiceSetting {
+        id: "scatter_radial",
+        label: MessageId::BRUSH_SETTINGS_SCATTER_RADIAL,
+        group: MessageId::BRUSH_SETTINGS_SECTION_STROKE,
+        toggle: true,
+        applicable: BrushSnapshot::is_stamp,
+        options: Vec::new,
+        get: |b| u8::from(b.path.scatter_radial),
+        set: |b, v| { b.path.scatter_radial = v == 1; true },
     },
     ChoiceSetting {
         id: "grain_placement",
@@ -458,6 +766,78 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
     },
 ];
 
+pub(crate) fn choice_basic(id: &str) -> bool {
+    matches!(id, "blend_mode" | "overlap" | "angle_follow" | "grain_placement" | "grain_mode" | TAPER | COLOR_MIXING)
+}
+
+pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
+    match id {
+        TAPER => brush.taper.mode != TaperMode::Off,
+        COLOR_MIXING => brush.wet_mix.mix_space != ColorMixSpace::LinearRgb,
+        "anti_aliasing" => !brush.rendering.anti_aliasing,
+        "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
+        _ => choice(id).is_some_and(|c| c.value(brush) != 0),
+    }
+}
+
+pub(crate) fn editor_only(id: &str) -> bool {
+    let row_id = row(id);
+    DEFINITIONS.iter().any(|d| (d.id == id || row(d.id) == row_id) && d.editor_only)
+}
+
+pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
+    if matches!(
+        id,
+        "size"
+            | "flow"
+            | "strength"
+            | "hardness"
+            | "roundness"
+            | "angle"
+            | "spacing"
+            | "count"
+            | "scatter_along"
+            | "scatter_across"
+            | "opacity"
+            | "grain_depth"
+            | "grain_scale"
+            | "smoothing_strength"
+            | "taper_start"
+            | "taper_end"
+            | "taper_pointiness"
+            | "stamp_hue_jitter"
+            | "stamp_secondary_jitter"
+            | "material_hardness"
+            | "bristle_load"
+            | "bristle_scale"
+            | "paint"
+            | "pull"
+            | "dilution"
+            | "water_load"
+            | "wet_edge"
+            | "wet_flow"
+            | "distance"
+            | "distortion"
+            | "momentum"
+    ) {
+        return true;
+    }
+    if default_primary(brush).contains(&id) {
+        return true;
+    }
+    crate::tools::control_profile_for(preset, brush).is_some_and(|p| p.primary().any(|primary| primary == id))
+}
+
+pub(crate) fn is_in_use(id: &str, brush: &BrushSnapshot) -> bool {
+    let stored = stored(id, brush);
+    let Some(definition) = DEFINITIONS.iter().find(|d| d.id == stored) else { return false };
+    let Some(current) = definition.get(brush) else { return false };
+    match definition.neutral {
+        Some(neutral) => (current - neutral).abs() > 1e-4,
+        None => true,
+    }
+}
+
 pub(crate) fn choice(id: &str) -> Option<&'static ChoiceSetting> {
     CHOICES.iter().find(|choice| choice.id == id)
 }
@@ -476,7 +856,7 @@ pub(crate) fn readable(id: &str) -> bool {
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     let shown = |id: &&str| controls.iter().any(|c| c.id == *id);
-    if let Some(profile) = crate::tools::control_profile(preset) {
+    if let Some(profile) = crate::tools::control_profile_for(preset, brush) {
         profile.primary().filter(shown).collect()
     } else if brush.execution == BrushExecution::Liquify {
         ["momentum", "distortion"].into_iter().find(shown).into_iter().collect()
@@ -497,6 +877,9 @@ const GROUP_ORDER: &[MessageId] = &[
     MessageId::TOOL_SETTING_GROUP_BLEED,
     MessageId::TOOL_SETTING_GROUP_LIQUIFY,
     MessageId::TOOL_SETTING_GROUP_BLENDING,
+    MessageId::BRUSH_SETTINGS_SECTION_STROKE,
+    MessageId::BRUSH_SETTINGS_SECTION_COLOR,
+    MessageId::BRUSH_SETTINGS_SECTION_SMOOTHING,
 ];
 
 pub(crate) fn group_order(id: &str) -> usize {
@@ -541,6 +924,41 @@ pub(crate) fn reads(brush: &BrushSnapshot, id: &str) -> bool {
     can_taper(brush) || id != TAPER && !shapes_taper(id)
 }
 
+pub(crate) fn supports_dynamic(brush: &BrushSnapshot, base: &str) -> bool {
+    if !supports(brush, base) {
+        return false;
+    }
+    match base {
+        "angle" => has_aspect(brush),
+        "grain_depth" => brush.contact.is_none(),
+        "opacity" => brush.execution_class() != BrushExecution::Smudge,
+        _ => true,
+    }
+}
+
+pub(crate) fn supports(brush: &BrushSnapshot, id: &str) -> bool {
+    if !reads(brush, id) {
+        return false;
+    }
+    if id == COLOR_MIXING {
+        return color_mixing_visible(brush);
+    }
+    if id == TAPER {
+        return can_taper(brush);
+    }
+    if let Some((_, base, _, _)) = dynamic(id) {
+        return supports_dynamic(brush, base);
+    }
+    if let Some(choice) = choice(id) {
+        return choice.applies(brush);
+    }
+    let stored_id = stored(id, brush);
+    DEFINITIONS
+        .iter()
+        .find(|d| d.id == stored_id)
+        .is_some_and(|d| d.applicable(brush) && !d.panel_hidden(brush) && d.get(brush).is_some())
+}
+
 const TAPER_START: &str = "taper_start";
 const TAPER_END: &str = "taper_end";
 
@@ -552,7 +970,7 @@ pub(crate) fn row(id: &str) -> &str {
     }
 }
 
-const ALWAYS_IN_PANEL: [&str; 3] = ["size", "flow", "strength"];
+const ALWAYS_IN_PANEL: [&str; 4] = ["size", "flow", "strength", "smoothing_strength"];
 
 pub(crate) fn always_in_panel(id: &str) -> bool {
     ALWAYS_IN_PANEL.contains(&id)
@@ -615,435 +1033,205 @@ pub(crate) fn value(brush: &BrushSnapshot, id: &str) -> Option<f32> {
         return choice.applies(brush).then(|| f32::from(choice.value(brush)));
     }
     let id = stored(id, brush);
-    let mut brush = brush.clone();
     let definition = DEFINITIONS.iter().find(|d| d.id == id)?;
-    definition.field(&mut brush).copied()
+    definition.get(brush)
 }
 
 const DEFINITIONS: &[Definition] = &[
-    Definition {
-        id: "size",
-        label: MessageId::TOOL_SETTING_SIZE,
-        group: None,
-        numeric: NumericControl::brush_size,
-        field: |b| Some(&mut b.diameter),
-    },
-    Definition {
-        id: "flow",
-        label: MessageId::TOOL_SETTING_STRENGTH,
-        group: None,
-        numeric: NumericControl::percent,
-        field: |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow),
-    },
-    Definition {
-        id: "strength",
-        label: MessageId::TOOL_SETTING_STRENGTH,
-        group: None,
-        numeric: NumericControl::percent,
-        field: |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength),
-    },
-    Definition {
-        id: "opacity",
-        label: MessageId::TOOL_SETTING_OPACITY,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDING),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity),
-    },
-    Definition {
-        id: "hardness",
-        label: MessageId::TOOL_SETTING_HARDNESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: NumericControl::percent,
-        field: |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c|c.dry.is_some())).then_some(&mut b.hardness),
-    },
-    Definition {
-        id: "spacing",
-        label: MessageId::TOOL_SETTING_SPACING,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: || NumericControl {
-            min: 0.005,
-            soft_min: 0.005,
-            max: 10.0,
-            soft_max: 1.0,
-            ..NumericControl::percent()
+    Definition::field("size", MessageId::TOOL_SETTING_SIZE, None, NumericControl::brush_size, |b| Some(&mut b.diameter)),
+    Definition::field("flow", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow)),
+    Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
+    Definition::field("opacity", MessageId::TOOL_SETTING_OPACITY, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity)),
+    Definition::field("hardness", MessageId::TOOL_SETTING_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.hardness)),
+    Definition::custom(
+        "roundness",
+        MessageId::BRUSH_SETTINGS_ROUNDNESS,
+        Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl { min: 0.02, soft_min: 0.05, max: 1.0, soft_max: 1.0, ..NumericControl::percent() },
+        get_roundness,
+        set_roundness,
+    ).neutral(1.0),
+    Definition::field(
+        "spacing",
+        MessageId::TOOL_SETTING_SPACING,
+        Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl { min: 0.005, soft_min: 0.005, max: 10.0, soft_max: 1.0, ..NumericControl::percent() },
+        |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.spacing),
+    ),
+    Definition::field(
+        "spacing_jitter",
+        MessageId::BRUSH_SETTINGS_SPACING_VARIATION,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        NumericControl::percent,
+        |b| b.is_stamp().then_some(&mut b.path.spacing_jitter),
+    ).editor().neutral(0.0),
+    Definition::custom(
+        "count",
+        MessageId::BRUSH_SETTINGS_COUNT,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl {
+            soft_max: 16.0,
+            resolution: 1.0,
+            slider_snap: crate::NumericSliderSnap::Resolution,
+            ..NumericControl::number(1.0, f64::from(layer_core::MAX_BRUSH_STAMP_COUNT), 1.0, 0)
         },
-        field: |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.spacing),
-    },
-    Definition {
-        id: "angle",
-        label: MessageId::TOOL_SETTING_ANGLE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: || NumericControl {
+        get_count,
+        set_count,
+    ).neutral(1.0),
+    Definition::field(
+        "count_jitter",
+        MessageId::BRUSH_SETTINGS_COUNT_VARIATION,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        NumericControl::percent,
+        |b| b.is_stamp().then_some(&mut b.shape.count_jitter),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "scatter_along",
+        MessageId::BRUSH_SETTINGS_SCATTER_ALONG,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        |b| b.is_stamp().then_some(&mut b.path.jitter_along),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "scatter_across",
+        MessageId::BRUSH_SETTINGS_SCATTER_ACROSS,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl { max: f64::from(layer_core::MAX_BRUSH_SCATTER_DIAMETERS), soft_max: 5.0, ..NumericControl::percent() },
+        |b| b.is_stamp().then_some(&mut b.path.jitter_across),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "scatter_bias",
+        MessageId::BRUSH_SETTINGS_SCATTER_BIAS,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl { min: -1.0, soft_min: -1.0, max: 1.0, soft_max: 1.0, ..NumericControl::percent() },
+        |b| b.is_stamp().then_some(&mut b.path.particle_bias),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "timed_emission",
+        MessageId::BRUSH_SETTINGS_TIMED_EMISSION,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_STROKE),
+        || NumericControl {
+            soft_max: 120.0,
+            resolution: 1.0,
+            slider_snap: crate::NumericSliderSnap::Resolution,
+            ..NumericControl::number(0.0, 240.0, 1.0, 0).unit("Hz")
+        },
+        |b| supports_timed_emission(b).then_some(&mut b.path.continuous_rate_hz),
+    ).editor().neutral(0.0),
+    Definition::field(
+        "angle",
+        MessageId::TOOL_SETTING_ANGLE,
+        Some(MessageId::TOOL_SETTING_GROUP_TIP),
+        || NumericControl {
             scale: 180.0 / std::f64::consts::PI,
             step: std::f64::consts::PI / 180.0,
             resolution: 0.0001,
             digits: 0,
             ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
         },
-        field: |b| Some(&mut b.angle_radians),
-    },
-    Definition {
-        id: "taper_start_widths",
-        label: MessageId::TOOL_SETTING_TAPER_START,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TAPER),
-        numeric: taper_widths,
-        field: |b| Some(&mut b.taper.fixed_widths[0]),
-    },
-    Definition {
-        id: "taper_end_widths",
-        label: MessageId::TOOL_SETTING_TAPER_END,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TAPER),
-        numeric: taper_widths,
-        field: |b| Some(&mut b.taper.fixed_widths[1]),
-    },
-    Definition {
-        id: "taper_start_share",
-        label: MessageId::TOOL_SETTING_TAPER_START,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TAPER),
-        numeric: taper_share,
-        field: |b| Some(&mut b.taper.proportional_shares[0]),
-    },
-    Definition {
-        id: "taper_end_share",
-        label: MessageId::TOOL_SETTING_TAPER_END,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TAPER),
-        numeric: taper_share,
-        field: |b| Some(&mut b.taper.proportional_shares[1]),
-    },
-    Definition {
-        id: "taper_pointiness",
-        label: MessageId::TOOL_SETTING_TAPER_POINTINESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TAPER),
-        numeric: NumericControl::percent,
-        field: |b| Some(&mut b.taper.pointiness),
-    },
-    Definition {
-        id: "size_jitter",
-        label: MessageId::TOOL_SETTING_SIZE_JITTER,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: NumericControl::percent,
-        field: |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.size_jitter),
-    },
-    Definition {
-        id: "rotation_jitter",
-        label: MessageId::TOOL_SETTING_ROTATION_JITTER,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: NumericControl::percent,
-        field: |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.rotation_jitter),
-    },
-    Definition {
-        id: "material_hardness",
-        label: MessageId::TOOL_SETTING_MATERIAL_HARDNESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MATERIAL),
-        numeric: NumericControl::percent,
-        field: |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading),
-    },
-    Definition {
-        id: "grain_depth",
-        label: MessageId::TOOL_SETTING_GRAIN_DEPTH,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: NumericControl::percent,
-        field: |b| b.grain.as_mut().map(|g| &mut g.depth),
-    },
-    Definition {
-        id: "grain_scale",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_SCALE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: || NumericControl { min: 0.05, soft_min: 0.05, max: 16., soft_max: 4., ..NumericControl::percent() },
-        field: |b| grain(b, |g| &mut g.scale),
-    },
-    Definition {
-        id: "grain_rotation",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_ROTATION,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: || NumericControl {
+        |b| Some(&mut b.angle_radians),
+    ).neutral(0.0),
+    Definition::field("taper_start_widths", MessageId::TOOL_SETTING_TAPER_START, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_widths, |b| Some(&mut b.taper.fixed_widths[0])).neutral(0.0),
+    Definition::field("taper_end_widths", MessageId::TOOL_SETTING_TAPER_END, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_widths, |b| Some(&mut b.taper.fixed_widths[1])).neutral(0.0),
+    Definition::field("taper_start_share", MessageId::TOOL_SETTING_TAPER_START, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_share, |b| Some(&mut b.taper.proportional_shares[0])).neutral(0.0),
+    Definition::field("taper_end_share", MessageId::TOOL_SETTING_TAPER_END, Some(MessageId::TOOL_SETTING_GROUP_TAPER), taper_share, |b| Some(&mut b.taper.proportional_shares[1])).neutral(0.0),
+    Definition::field("taper_pointiness", MessageId::TOOL_SETTING_TAPER_POINTINESS, Some(MessageId::TOOL_SETTING_GROUP_TAPER), NumericControl::percent, |b| Some(&mut b.taper.pointiness)),
+    Definition::field("size_jitter", MessageId::TOOL_SETTING_SIZE_JITTER, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.size_jitter)).neutral(0.0),
+    Definition::field("rotation_jitter", MessageId::TOOL_SETTING_ROTATION_JITTER, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (!b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.shape.rotation_jitter)).neutral(0.0),
+    Definition::field("flip_x", MessageId::BRUSH_SETTINGS_FLIP_HORIZONTAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_x_probability)).editor().neutral(0.0),
+    Definition::field("flip_y", MessageId::BRUSH_SETTINGS_FLIP_VERTICAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_y_probability)).editor().neutral(0.0),
+    Definition::field("material_hardness", MessageId::TOOL_SETTING_MATERIAL_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_MATERIAL), NumericControl::percent, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading)),
+    Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
+    Definition::field("grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.05, max: 16., soft_max: 4., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.scale)).neutral(1.0),
+    Definition::field(
+        "grain_rotation",
+        MessageId::BRUSH_SETTINGS_TEXTURE_ROTATION,
+        Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        || NumericControl {
             scale: 180.0 / std::f64::consts::PI,
             step: std::f64::consts::PI / 180.0,
             resolution: 0.0001,
             digits: 0,
             ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
         },
-        field: |b| grain(b, |g| &mut g.rotation_radians),
-    },
-    Definition {
-        id: "grain_brightness",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_BRIGHTNESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
-        field: |b| grain(b, |g| &mut g.brightness),
-    },
-    Definition {
-        id: "grain_contrast",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_CONTRAST,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
-        field: |b| grain(b, |g| &mut g.contrast),
-    },
-    Definition {
-        id: "grain_grows",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_GROWS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: NumericControl::percent,
-        field: |b| grain(b, |g| &mut g.scale_with_size),
-    },
-    Definition {
-        id: "grain_turns",
-        label: MessageId::BRUSH_SETTINGS_TEXTURE_TURNS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
-        numeric: || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() },
-        field: |b| grain(b, |g| &mut g.rotate_with_stroke),
-    },
-    Definition {
-        id: "tilt_gradation",
-        label: MessageId::BRUSH_SETTINGS_TILT_GRADATION,
-        group: Some(MessageId::TOOL_SETTING_GROUP_TIP),
-        numeric: NumericControl::percent,
-        field: |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation),
-    },
-    Definition {
-        id: "alpha_threshold",
-        label: MessageId::BRUSH_SETTINGS_THRESHOLD,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDING),
-        numeric: NumericControl::percent,
-        field: |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold),
-    },
-    Definition {
-        id: "bristle_scale",
-        label: MessageId::TOOL_SETTING_BRISTLE_SCALE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
-        numeric: || NumericControl {
-            min: 0.25,
-            soft_min: 0.25,
-            max: 4.,
-            soft_max: 2.,
-            ..NumericControl::percent()
-        },
-        field: |b| {
-            b.contact
-                .as_mut()?
-                .bristles
-                .as_mut()
-                .map(|b| &mut b.texture_scale)
-        },
-    },
-    Definition {
-        id: "bristle_load",
-        label: MessageId::TOOL_SETTING_BRISTLE_LOAD,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
-        numeric: NumericControl::percent,
-        field: |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.load),
-    },
-    Definition {
-        id: "paint",
-        label: MessageId::TOOL_SETTING_PAINT,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: NumericControl::percent,
-        field: |b| mixes_color(b).then_some(&mut b.wet_mix.amount_of_paint),
-    },
-    Definition {
-        id: "pull",
-        label: MessageId::TOOL_SETTING_PULL,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: NumericControl::percent,
-        field: |b| mixes_color(b).then_some(&mut b.wet_mix.pull),
-    },
-    Definition {
-        id: "dilution",
-        label: MessageId::TOOL_SETTING_DILUTION,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: NumericControl::percent,
-        field: |b| mixes_color(b).then_some(&mut b.wet_mix.dilution),
-    },
-    Definition {
-        id: "average_pickup",
-        label: MessageId::TOOL_SETTING_AVERAGE_PICKUP,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average),
-    },
-    Definition {
-        id: "persistence",
-        label: MessageId::TOOL_SETTING_PERSISTENCE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: four_times,
-        field: |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.stretch),
-    },
-    Definition {
-        id: "pressure_refill",
-        label: MessageId::TOOL_SETTING_PRESSURE_REFILL,
-        group: Some(MessageId::TOOL_SETTING_GROUP_MIXING),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.refill),
-    },
-    Definition {
-        id: "spread",
-        label: MessageId::TOOL_SETTING_SPREAD,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach),
-    },
-    Definition {
-        id: "streaks",
-        label: MessageId::TOOL_SETTING_STREAKS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| matches!(kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife)).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "sharpness",
-        label: MessageId::TOOL_SETTING_SHARPNESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: four_times,
-        field: |b| blender(b, |kind| kind == BlenderKind::Sharpen).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "texture_kept",
-        label: MessageId::TOOL_SETTING_TEXTURE_KEPT,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "blend_lightness",
-        label: MessageId::TOOL_SETTING_BLEND_LIGHTNESS,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::Hue).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "grit",
-        label: MessageId::TOOL_SETTING_GRIT,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "stretch",
-        label: MessageId::TOOL_SETTING_STRETCH,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: four_times,
-        field: |b| blender(b, |kind| matches!(kind, BlenderKind::Painterly | BlenderKind::Crystal)).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "swirl",
-        label: MessageId::TOOL_SETTING_SWIRL,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: four_times,
-        field: |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "edge_keeping",
-        label: MessageId::TOOL_SETTING_EDGE_KEEPING,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::Comb).then_some(&mut b.blender.character),
-    },
-    Definition {
-        id: "detail_size",
-        label: MessageId::TOOL_SETTING_DETAIL_SIZE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.scale),
-    },
-    Definition {
-        id: "cell_size",
-        label: MessageId::TOOL_SETTING_CELL_SIZE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::Crystal).then_some(&mut b.blender.scale),
-    },
-    Definition {
-        id: "dither_cell_size",
-        label: MessageId::TOOL_SETTING_CELL_SIZE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: blender_cell_size,
-        field: |b| blender(b, |kind| kind == BlenderKind::Dither).then_some(&mut b.blender.cell_size),
-    },
-    Definition {
-        id: "scatter_cell_size",
-        label: MessageId::TOOL_SETTING_CELL_SIZE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: blender_cell_size,
-        field: |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.cell_size),
-    },
-    Definition {
-        id: "swirl_size",
-        label: MessageId::TOOL_SETTING_SWIRL_SIZE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLENDER),
-        numeric: NumericControl::percent,
-        field: |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.scale),
-    },
-    Definition {
-        id: "wet_edge",
-        label: MessageId::TOOL_SETTING_WET_EDGE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.wet_edge),
-    },
-    Definition {
-        id: "edge_width",
-        label: MessageId::TOOL_SETTING_EDGE_WIDTH,
-        group: Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR),
-        numeric: || NumericControl::number(0.0, 32.0, 1.0, 1).unit("px"),
-        field: |b| {
-            (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.edge_width)
-        },
-    },
-    Definition {
-        id: "wet_flow",
-        label: MessageId::TOOL_SETTING_WET_FLOW,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLEED),
-        numeric: NumericControl::percent,
-        field: |b| b.transport.as_mut().map(|t| &mut t.wet_flow),
-    },
-    Definition {
-        id: "dry_flow",
-        label: MessageId::TOOL_SETTING_DRY_FLOW,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLEED),
-        numeric: NumericControl::percent,
-        field: |b| b.transport.as_mut().map(|t| &mut t.dry_flow),
-    },
-    Definition {
-        id: "distance",
-        label: MessageId::TOOL_SETTING_DISTANCE,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLEED),
-        numeric: || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"),
-        field: |b| b.transport.as_mut().map(|t| &mut t.distance),
-    },
-    Definition {
-        id: "water_load",
-        label: MessageId::TOOL_SETTING_WATER_LOAD,
-        group: Some(MessageId::TOOL_SETTING_GROUP_BLEED),
-        numeric: NumericControl::percent,
-        field: |b| b.transport.as_mut().map(|t| &mut t.water_load),
-    },
-    Definition {
-        id: "distortion",
-        label: MessageId::TOOL_SETTING_DISTORTION,
-        group: Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.distortion),
-    },
-    Definition {
-        id: "momentum",
-        label: MessageId::TOOL_SETTING_MOMENTUM,
-        group: Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY),
-        numeric: NumericControl::percent,
-        field: |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.momentum),
-    },
-    Definition {
-        id: "smoothing_strength",
-        label: MessageId::TOOL_SETTING_SMOOTHING,
-        group: None,
-        numeric: || NumericControl {
+        |b| grain(b, |g| &mut g.rotation_radians),
+    ).neutral(0.0),
+    Definition::field("grain_brightness", MessageId::BRUSH_SETTINGS_TEXTURE_BRIGHTNESS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.brightness)).neutral(0.0),
+    Definition::field("grain_contrast", MessageId::BRUSH_SETTINGS_TEXTURE_CONTRAST, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.contrast)).neutral(0.0),
+    Definition::field("grain_grows", MessageId::BRUSH_SETTINGS_TEXTURE_GROWS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| grain(b, |g| &mut g.scale_with_size)).neutral(0.0),
+    Definition::field("grain_turns", MessageId::BRUSH_SETTINGS_TEXTURE_TURNS, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.rotate_with_stroke)).neutral(0.0),
+    Definition::field("stamp_hue_jitter", MessageId::BRUSH_SETTINGS_STAMP_HUE_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_hue_jitter)).editor().neutral(0.0),
+    Definition::field("stamp_saturation_jitter", MessageId::BRUSH_SETTINGS_STAMP_SATURATION_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_saturation_jitter)).editor().neutral(0.0),
+    Definition::field("stamp_lightness_jitter", MessageId::BRUSH_SETTINGS_STAMP_LIGHTNESS_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_lightness_jitter)).editor().neutral(0.0),
+    Definition::field("stamp_secondary_jitter", MessageId::BRUSH_SETTINGS_STAMP_SECONDARY_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stamp_secondary_jitter)).editor().neutral(0.0),
+    Definition::field("stroke_hue_jitter", MessageId::BRUSH_SETTINGS_STROKE_HUE_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_hue_jitter)).editor().neutral(0.0),
+    Definition::field("stroke_saturation_jitter", MessageId::BRUSH_SETTINGS_STROKE_SATURATION_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_saturation_jitter)).editor().neutral(0.0),
+    Definition::field("stroke_lightness_jitter", MessageId::BRUSH_SETTINGS_STROKE_LIGHTNESS_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_lightness_jitter)).editor().neutral(0.0),
+    Definition::field("stroke_secondary_jitter", MessageId::BRUSH_SETTINGS_STROKE_SECONDARY_VARIATION, Some(MessageId::BRUSH_SETTINGS_SECTION_COLOR), NumericControl::percent, |b| can_paint_color(b).then_some(&mut b.color_dynamics.stroke_secondary_jitter)).editor().neutral(0.0),
+    Definition::field("tilt_gradation", MessageId::BRUSH_SETTINGS_TILT_GRADATION, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.tilt_gradation)).neutral(0.0),
+    Definition::field("alpha_threshold", MessageId::BRUSH_SETTINGS_THRESHOLD, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.rendering.alpha_threshold)).neutral(0.0),
+    Definition::field(
+        "bristle_scale",
+        MessageId::TOOL_SETTING_BRISTLE_SCALE,
+        Some(MessageId::TOOL_SETTING_GROUP_BRISTLES),
+        || NumericControl { min: 0.25, soft_min: 0.25, max: 4., soft_max: 2., ..NumericControl::percent() },
+        |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.texture_scale),
+    ),
+    Definition::field("bristle_load", MessageId::TOOL_SETTING_BRISTLE_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BRISTLES), NumericControl::percent, |b| b.contact.as_mut()?.bristles.as_mut().map(|b| &mut b.load)),
+    Definition::field("paint", MessageId::TOOL_SETTING_PAINT, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.amount_of_paint)),
+    Definition::field("pull", MessageId::TOOL_SETTING_PULL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.pull)),
+    Definition::field("dilution", MessageId::TOOL_SETTING_DILUTION, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| mixes_color(b).then_some(&mut b.wet_mix.dilution)),
+    Definition::field("average_pickup", MessageId::TOOL_SETTING_AVERAGE_PICKUP, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.average)).neutral(0.0),
+    Definition::field("persistence", MessageId::TOOL_SETTING_PERSISTENCE, Some(MessageId::TOOL_SETTING_GROUP_MIXING), four_times, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.stretch)).neutral(0.0),
+    Definition::field("pressure_refill", MessageId::TOOL_SETTING_PRESSURE_REFILL, Some(MessageId::TOOL_SETTING_GROUP_MIXING), NumericControl::percent, |b| (b.execution_class() == BrushExecution::Wet).then_some(&mut b.wet_mix.refill)).neutral(0.0),
+    Definition::field("spread", MessageId::TOOL_SETTING_SPREAD, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| !matches!(kind, BlenderKind::Knife | BlenderKind::Marbling)).then_some(&mut b.blender.reach)),
+    Definition::field("streaks", MessageId::TOOL_SETTING_STREAKS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| matches!(kind, BlenderKind::Soft | BlenderKind::Bristle | BlenderKind::Knife)).then_some(&mut b.blender.character)),
+    Definition::field("sharpness", MessageId::TOOL_SETTING_SHARPNESS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| kind == BlenderKind::Sharpen).then_some(&mut b.blender.character)),
+    Definition::field("texture_kept", MessageId::TOOL_SETTING_TEXTURE_KEPT, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.character)),
+    Definition::field("blend_lightness", MessageId::TOOL_SETTING_BLEND_LIGHTNESS, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Hue).then_some(&mut b.blender.character)),
+    Definition::field("grit", MessageId::TOOL_SETTING_GRIT, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.character)),
+    Definition::field("stretch", MessageId::TOOL_SETTING_STRETCH, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| matches!(kind, BlenderKind::Painterly | BlenderKind::Crystal)).then_some(&mut b.blender.character)),
+    Definition::field("swirl", MessageId::TOOL_SETTING_SWIRL, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), four_times, |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.character)),
+    Definition::field("edge_keeping", MessageId::TOOL_SETTING_EDGE_KEEPING, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Comb).then_some(&mut b.blender.character)),
+    Definition::field("detail_size", MessageId::TOOL_SETTING_DETAIL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::TextureKeeping).then_some(&mut b.blender.scale)),
+    Definition::field("cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Crystal).then_some(&mut b.blender.scale)),
+    Definition::field("dither_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Dither).then_some(&mut b.blender.cell_size)),
+    Definition::field("scatter_cell_size", MessageId::TOOL_SETTING_CELL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), blender_cell_size, |b| blender(b, |kind| kind == BlenderKind::Scatter).then_some(&mut b.blender.cell_size)),
+    Definition::field("swirl_size", MessageId::TOOL_SETTING_SWIRL_SIZE, Some(MessageId::TOOL_SETTING_GROUP_BLENDER), NumericControl::percent, |b| blender(b, |kind| kind == BlenderKind::Marbling).then_some(&mut b.blender.scale)),
+    Definition::field("wet_edge", MessageId::TOOL_SETTING_WET_EDGE, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.wet_edge)),
+    Definition::field("edge_width", MessageId::TOOL_SETTING_EDGE_WIDTH, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl::number(0.0, 32.0, 1.0, 1).unit("px"), |b| (b.execution == BrushExecution::Watercolor).then_some(&mut b.rendering.edge_width)).neutral(0.0),
+    Definition::field("wet_flow", MessageId::TOOL_SETTING_WET_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.wet_flow)),
+    Definition::field("dry_flow", MessageId::TOOL_SETTING_DRY_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.dry_flow)).neutral(0.0),
+    Definition::field("distance", MessageId::TOOL_SETTING_DISTANCE, Some(MessageId::TOOL_SETTING_GROUP_BLEED), || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"), |b| b.transport.as_mut().map(|t| &mut t.distance)),
+    Definition::field("water_load", MessageId::TOOL_SETTING_WATER_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.water_load)),
+    Definition::field("distortion", MessageId::TOOL_SETTING_DISTORTION, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.distortion)),
+    Definition::field("momentum", MessageId::TOOL_SETTING_MOMENTUM, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.momentum)),
+    Definition::field(
+        "smoothing_strength",
+        MessageId::TOOL_SETTING_SMOOTHING,
+        None,
+        || NumericControl {
             mapping: crate::NumericMapping::Log,
             log_offset: SMOOTHING_LOG_OFFSET,
             step: 0.01, resolution: 0.01, digits: 0,
             slider_snap: crate::NumericSliderSnap::Resolution,
             ..NumericControl::percent().unit("")
         },
-        field: |b| Some(&mut b.stabilization.strength),
-    },
+        |b| Some(&mut b.stabilization.strength),
+    ).neutral(0.0),
+    Definition::custom(
+        "fade_steps",
+        MessageId::BRUSH_SETTINGS_FADE_STEPS,
+        Some(MessageId::BRUSH_SETTINGS_SECTION_SMOOTHING),
+        || NumericControl {
+            soft_max: 200.0,
+            resolution: 1.0,
+            slider_snap: crate::NumericSliderSnap::Resolution,
+            ..NumericControl::number(0.0, 10_000.0, 1.0, 0)
+        },
+        get_fade_steps,
+        set_fade_steps,
+    ).neutral(0.0),
 ];
 
 fn blender(b: &BrushSnapshot, kind: fn(BlenderKind) -> bool) -> bool {
@@ -1073,7 +1261,7 @@ pub fn shapes_taper(id: &str) -> bool {
 }
 
 pub fn shapes_dab(id: &str) -> bool {
-    matches!(id, "size" | "flow" | "strength" | "opacity" | "hardness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
+    matches!(id, "size" | "flow" | "strength" | "opacity" | "hardness" | "roundness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -1085,14 +1273,15 @@ pub(crate) fn applicable(preset: u32, brush: &BrushSnapshot, localizer: &Localiz
 }
 
 fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bool) -> Vec<ToolSetting> {
-    let profile = crate::tools::control_profile(preset);
+    let profile = crate::tools::control_profile_for(preset, brush);
     let primary = default_primary(brush);
-    let mut brush = brush.clone();
     let mut controls = DEFINITIONS
         .iter()
         .enumerate()
         .filter_map(|(index, d)| {
-            if !d.applicable(&brush) || panel && d.panel_hidden(&brush) { return None; }
+            if !d.applicable(brush) || panel && d.panel_hidden(brush) { return None; }
+            if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
+            let value = d.get(brush)?;
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
                 "size" => Some(0),
@@ -1107,14 +1296,19 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             } };
             let order = rank.map_or((1, group_order(group.map_or("", MessageId::key)), placement.map_or(index, |(i, _)| i)),
                 |rank| (0, rank, 0));
+            let id = row(d.id);
+            let numeric = d.numeric(brush);
             Some((order, ToolSetting { preview: false,
-                id: row(d.id),
+                id,
                 label: localizer.text(d.label),
                 label_id: d.label,
                 group_id: group.map_or("", MessageId::key),
                 group: group.map(|id| localizer.text(id)).unwrap_or_else(|| Arc::from("")),
-                numeric: d.numeric(&brush),
-                value: *d.field(&mut brush)?,
+                numeric,
+                value,
+                inputs: Vec::new(),
+                pen_tooltip: Arc::from(""),
+                pen_range: None,
             }))
         })
         .collect::<Vec<_>>();
@@ -1177,7 +1371,9 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         .ok_or("Unknown tool setting")?;
     d.numeric(brush).validate(value, d.label)?;
     let mut next = brush.clone();
-    *d.field(&mut next).ok_or("This setting is not used by the selected tool")? = value;
+    if !d.set(&mut next, value) {
+        return Err("This setting is not used by the selected tool".into());
+    }
     next.validate().map_err(|e| e.to_string())?;
     Ok(next)
 }
@@ -1204,6 +1400,7 @@ mod tests {
                 let value=serde_json::to_value(ToolSettingAction { command, checkable:false }).unwrap();
                 assert_eq!(value["row"],row.id);
                 assert_eq!(value["icon_only"],row.icon_only);
+                assert_eq!(value["hides_disabled"],row.hides_disabled);
             }
         }
         let value=serde_json::to_value(ToolSettingAction { command:crate::CommandId::SelectionAntialias,checkable:true }).unwrap();

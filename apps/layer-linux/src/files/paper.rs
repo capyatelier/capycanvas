@@ -18,12 +18,50 @@ fn apply(w: &Rc<Workspace>, update: impl FnOnce(&mut layer_ui::UiSession<crate::
 pub(crate) fn load_library(w: &Rc<Workspace>) {
     let Some(directory) = crate::storage::papers().map(PathBuf::from) else { return };
     glib::MainContext::default().spawn_local(glib::clone!(#[weak] w, async move {
-        match gio::spawn_blocking(move || layer_host::papers::list(&directory)).await {
-            Ok(Ok(entries)) => { let _ = apply(&w, |session| session.set_paper_library(entries)); }
-            Ok(Err(error)) => eprintln!("Paper library: {error}"),
+        match gio::spawn_blocking(move || (layer_host::papers::list(&directory), layer_host::papers::list_tips(&directory))).await {
+            Ok((papers, tips)) => {
+                match papers {
+                    Ok(entries) => { let _ = apply(&w, |session| session.set_paper_library(entries)); }
+                    Err(error) => eprintln!("Paper library: {error}"),
+                }
+                match tips {
+                    Ok(entries) => { let _ = apply(&w, |session| session.set_tip_library(entries)); }
+                    Err(error) => eprintln!("Tip library: {error}"),
+                }
+            }
             Err(_) => eprintln!("Paper library reader failed"),
         }
     }));
+}
+
+async fn choose_tip_image(w: &Rc<Workspace>) -> Result<Option<PathBuf>, String> {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some(&layer_ui::DocumentDeliveryCopy::new(&w.localization()).images));
+    for suffix in ["png", "jpg", "jpeg"] { filter.add_suffix(suffix); }
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+    let dialog = gtk::FileDialog::builder()
+        .title(w.localization().text(layer_ui::MessageId::BRUSH_SETTINGS_TIP_IMPORT).as_ref())
+        .accept_label(w.localization().text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT).as_ref())
+        .filters(&filters)
+        .default_filter(&filter)
+        .build();
+    match super::chooser::open(&dialog, &w.window, super::chooser::Folder::Artwork).await {
+        Ok(file) => file.path().map(Some).ok_or_else(|| "Choose an image on this device".into()),
+        Err(e) if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn import_tip(directory: PathBuf, path: PathBuf) -> Result<(String, u32, u32, Vec<u8>, Vec<layer_ui::paper_library::PaperEntry>), PaperLibraryError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
+    let reader = cancellable_file(&path, cancelled.clone()).map_err(|e| e.to_string())?;
+    images.read_with_decoder(reader, &name, &cancelled, crate::photo_reader::read).map_err(|e| format!("{name}: {e}"))?;
+    let prepared = images.take_sources(false)?;
+    let (_, source) = prepared.first().ok_or_else(|| "No image to import".to_string())?;
+    layer_host::papers::import_tip(&directory, source, &name, &|| false)
 }
 
 async fn choose_image(w: &Rc<Workspace>) -> Result<Option<PathBuf>, String> {
@@ -90,6 +128,18 @@ pub(crate) async fn run(w: &Rc<Workspace>, request: PaperRequest) -> Result<(), 
         PaperRequest::Delete { id } => {
             let entries = gio::spawn_blocking(move || layer_host::papers::delete(&directory, &id)).await.map_err(|_| worker())??;
             apply(w, |session| session.set_paper_library(entries))
+        }
+        PaperRequest::ImportTip => {
+            let Some(path) = choose_tip_image(w).await? else { return Ok(()) };
+            let (id, width, height, pixels, entries) = gio::spawn_blocking(move || import_tip(directory, path))
+                .await.map_err(|_| worker())?.map_err(|e| failed(w, e))?;
+            apply(w, |session| session.tip_imported(entries, &id, width, height, pixels))
+        }
+        PaperRequest::LoadTip { id } => {
+            let read = id.clone();
+            let (width, height, pixels) = gio::spawn_blocking(move || layer_host::papers::load_tip(&directory, &read))
+                .await.map_err(|_| worker())??;
+            apply(w, |session| session.tip_loaded(&id, width, height, pixels))
         }
     }
 }

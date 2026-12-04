@@ -317,6 +317,8 @@ fn complete_colors()->ColorState {
 fn complete_editing(english:&Localizer)->EditingState {
     let mut editing=EditingState::default();
     editing.region_gap_reach=Some(layer_render::RegionGapMasks::STOPS[1]);
+    editing.colors=complete_colors();editing.mask_colors=complete_colors();
+    let color=editing.colors.foreground;
     for id in brush_ids() {
         let defaults=layer_core::default_brush(preset(id).unwrap());
         let controls=crate::tool_settings::controls(id,&defaults,english);
@@ -324,14 +326,26 @@ fn complete_editing(english:&Localizer)->EditingState {
             let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;
             editing.tools.set_override(id,control.id,value,english).unwrap();
         }
+        if crate::tool_settings::paints_color_for(id, &defaults) {
+            editing.tools.set_color(id,"secondary_color",color).unwrap();
+        }
+        if defaults.is_stamp() {
+            editing.tools.set_tip(id, crate::SavedBrushTip::Images {
+                assets: vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()],
+                order: layer_core::BrushTipOrder::Reverse,
+            }).unwrap();
+        }
+        editing.tools.set_curve(id,crate::PenInput::Pressure,vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());
         editing.tools.remember(id);
     }
     editing.preset=brush_ids().last().unwrap();
-    editing.tools.duplicate(editing.preset,english).unwrap();
+    let own = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
+    editing.tools.update_default(own).unwrap();
+    editing.tools.set_brush_type(own, crate::BrushType::DryMedia).unwrap();
+    editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
     for slot in ToolSlotId::ALL {editing.tool_slots.choices.insert(slot,*slot.variants().last().unwrap());}
-    editing.colors=complete_colors();editing.mask_colors=complete_colors();
-    let color=editing.colors.foreground;
     let mut value=serde_json::to_value(&editing).unwrap();
     value["color_library"]=json!({
         "palettes":[{"id":400,"name":"Coverage","swatches":[{"id":401,"name":"Ink","color":color}]}],

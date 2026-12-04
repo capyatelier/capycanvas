@@ -13,10 +13,12 @@ fn eval_tip(local: vec2<f32>, lod: f32, edge: f32, no_aa: bool) -> f32 {
     if abs(local.x) >= 1.0 || abs(local.y) >= 1.0 {
         return 0.0;
     }
-    if edge > 0.0 && dot(local, local) >= 1.0 {
+    if edge < 0.0 && dot(local, local) >= 1.0 {
         return 0.0;
     }
-    let cov = textureSampleLevel(tip_tex, tip_sampler, local * 0.5 + vec2<f32>(0.5), lod).r;
+    let layers = max(textureNumLayers(tip_tex), 1u);
+    let layer = min(u32(max(edge, 0.0) + 0.5), layers - 1u);
+    let cov = textureSampleLevel(tip_tex, tip_sampler, local * 0.5 + vec2<f32>(0.5), layer, lod).r;
     if no_aa {
         return select(0.0, 1.0, cov >= 0.5);
     }

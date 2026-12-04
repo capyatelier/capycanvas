@@ -320,6 +320,7 @@ workspace-tool-description-fit-canvas = Fit the whole drawing in the available s
 workspace-tool-description-actual-pixels = Show one image pixel per screen pixel
 workspace-tool-description-settings = Open application preferences
 workspace-tool-description-edit-brush = Change every setting of the selected brush
+workspace-tool-description-reset-brush = Return the selected brush to its default settings
 workspace-tool-description-toggle-theme = Switch between light and dark appearance
 workspace-tool-description-add-layer = Create a new paint layer
 workspace-tool-description-delete-layer = Delete the active layer

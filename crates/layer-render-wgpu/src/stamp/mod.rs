@@ -2065,25 +2065,37 @@ pub fn batch_touched_pages(style: &DabStyle, dabs: &[Dab], extent: [u32; 2]) -> 
     pages
 }
 
-fn resolve_tip_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<TipSource, GpuRasterError> {
-    match &style.tip {
-        BrushTip::AnalyticEllipse => Ok(TipSource {
-            view: r.empty_paper_view.clone(),
+fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSource, GpuRasterError> {
+    let assets = style.tip.assets();
+    match assets {
+        [] => Ok(TipSource {
+            view: r.empty_tip_array_view.clone(),
             side: 1,
             identity: 0,
             is_bitmap: false,
             l_tip_euc: f32::INFINITY,
             rim_max: 1.0,
         }),
-        BrushTip::Mask(id) => {
+        [id] => {
             let mask = r.mask(id)?;
             Ok(TipSource {
-                view: mask.view.clone(),
+                view: mask.array_view.clone(),
                 side: mask.extent[0].max(mask.extent[1]).max(1),
                 identity: mask.identity,
                 is_bitmap: true,
                 l_tip_euc: mask.l_tip_euc,
                 rim_max: mask.rim_max,
+            })
+        }
+        many => {
+            let (view, side, identity) = r.resolve_tip_array(many)?;
+            Ok(TipSource {
+                view,
+                side,
+                identity,
+                is_bitmap: true,
+                l_tip_euc: f32::INFINITY,
+                rim_max: 1.0,
             })
         }
     }
@@ -4015,7 +4027,10 @@ impl WgpuRasterizer {
         request: &BrushStampRequest,
     ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
         let pipeline = self.pipelines.stamp.preview.clone();
-        if !self.background_pipeline_ready(&pipeline) || !self.paper_ready(&request.style, crate::startup::OTHER)? {
+        if !self.background_pipeline_ready(&pipeline)
+            || !self.paper_ready(&request.style, crate::startup::OTHER)?
+            || self.missing_brush_texture(&request.style).is_some()
+        {
             return Ok(None);
         }
         let [width, height] = request.size;

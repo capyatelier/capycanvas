@@ -439,7 +439,7 @@ fn paint_blend_variations(d: &mut Driver, theme: Theme) {
             for preset in presets {
                 let row = find_named(&tools, &format!("brush-{preset}")).unwrap();
                 super::histogram::scroll_to(&row);
-                d.click(&row);
+                if state(&d.w).brush.preset != preset { d.click(&row); }
                 assert_eq!(state(&d.w).brush.preset, preset);
                 let DrawerAnchor::Tile { panel, tile } = anchor else { unreachable!() };
                 let view = ui_session(&d.w).panel_view(panel).unwrap();
@@ -492,7 +492,7 @@ fn paint_direct_presets(d: &mut Driver, theme: Theme) {
                 else { d.w.panel_widget(Panel::Brushes) };
             let row = find_named(&tools, &format!("brush-{}", preset as u32)).unwrap();
             super::histogram::scroll_to(&row);
-            d.click(&row);
+            if state(&d.w).brush.preset != preset as u32 { d.click(&row); }
             assert_eq!(state(&d.w).brush.preset, preset as u32);
             if drawer {
                 assert_eq!(state(&d.w).customization.drawer.as_ref().unwrap().anchor, anchor);
@@ -525,7 +525,7 @@ fn paint_retouch_variations(d: &mut Driver, theme: Theme) {
         for (preset, command) in presets.into_iter().zip([CommandId::Clone, CommandId::Heal, CommandId::SpotHeal]) {
             let row = find_named(&tools, &format!("brush-{}", preset as u32)).unwrap();
             super::histogram::scroll_to(&row);
-            d.click(&row);
+            if state(&d.w).brush.preset != preset as u32 { d.click(&row); }
             assert_eq!(state(&d.w).brush.preset, preset as u32);
             assert!(ui_session(&d.w).command(command).selected);
             let DrawerAnchor::Tile { panel, tile } = anchor else { unreachable!() };

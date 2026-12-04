@@ -112,6 +112,7 @@ command-flip-horizontal = Ansicht horizontal spiegeln
 command-flip-vertical = Ansicht vertikal spiegeln
 command-settings = Einstellungen
 command-edit-brush = Pinsel bearbeiten…
+command-reset-brush = Pinsel zurücksetzen
 command-toggle-theme = Dunkler Modus
 command-add-layer = Neue Ebene
 command-delete-layer = Ebene löschen

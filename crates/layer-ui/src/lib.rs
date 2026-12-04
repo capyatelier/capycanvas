@@ -95,7 +95,15 @@ pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCa
 mod color;
 mod tool_settings;
 mod brush_settings;
-pub use brush_settings::{BrushSettingRow, BrushSettingsAction, BrushSettingsChoice, BrushSettingsGroup, BrushSettingsSection, BrushSettingsView, BrushSettingDynamic, PenInput};
+pub use brush_settings::{
+    tool_action_label, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
+    BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
+    BrushSettingsAction, BrushSettingsButton, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup,
+    BrushSettingsSection, BrushSettingsView, BrushTipImportAction, BrushTipShape,
+    BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,
+    BrushTypeView, PenInput, SavedBrushTip,
+};
+pub use layer_core::BrushTipOrder;
 mod toolbar_components;
 pub use toolbar_components::*;
 mod toolbar_transport;
@@ -609,6 +617,7 @@ command_ids! {
     ToggleTheme,
     Settings,
     EditBrush,
+    ResetBrush,
     AddLayer,
     NewVectorLayer,
     DeleteLayer,
@@ -771,7 +780,7 @@ impl CommandId {
         match self {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
             Self::NewWindow => platform.native_windows(),
-            Self::EditBrush => platform == Platform::Gtk,
+            Self::EditBrush | Self::ResetBrush => platform == Platform::Gtk,
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,
         }
@@ -948,6 +957,7 @@ impl CommandId {
             Self::Fullscreen => "fullscreen-enter",
             Self::Settings => "settings",
             Self::EditBrush => "settings",
+            Self::ResetBrush => "reset",
             Self::ToggleTheme => "appearance",
             Self::AddLayer => "add-layer",
             Self::NewVectorLayer => "add-vector-layer",
@@ -1255,6 +1265,7 @@ impl CommandId {
             Self::FlipVertical => MessageId::COMMAND_FLIP_VERTICAL,
             Self::Settings => MessageId::COMMAND_SETTINGS,
             Self::EditBrush => MessageId::COMMAND_EDIT_BRUSH,
+            Self::ResetBrush => MessageId::COMMAND_RESET_BRUSH,
             Self::ToggleTheme => MessageId::COMMAND_TOGGLE_THEME,
             Self::AddLayer => MessageId::COMMAND_ADD_LAYER,
             Self::NewVectorLayer => MessageId::COMMAND_NEW_VECTOR_LAYER,

@@ -112,6 +112,7 @@ command-flip-horizontal = Отразить вид по горизонтали
 command-flip-vertical = Отразить вид по вертикали
 command-settings = Настройки
 command-edit-brush = Изменить кисть…
+command-reset-brush = Сбросить кисть
 command-toggle-theme = Тёмная тема
 command-add-layer = Новый слой
 command-delete-layer = Удалить слой

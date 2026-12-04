@@ -320,6 +320,7 @@ workspace-tool-description-fit-canvas = Ajustar todo el dibujo al espacio dispon
 workspace-tool-description-actual-pixels = Mostrar un píxel de imagen por píxel de pantalla
 workspace-tool-description-settings = Abrir preferencias de la aplicación
 workspace-tool-description-edit-brush = Cambia todos los ajustes del pincel seleccionado
+workspace-tool-description-reset-brush = Devuelve el pincel seleccionado a sus ajustes predeterminados
 workspace-tool-description-toggle-theme = Alternar entre apariencia clara y oscura
 workspace-tool-description-add-layer = Crear una capa de pintura nueva
 workspace-tool-description-delete-layer = Eliminar la capa activa

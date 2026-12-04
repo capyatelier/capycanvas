@@ -331,6 +331,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.next_request = self.next_request.max(previous.next_request);
         self.inherit_notice_ids(previous);
         self.papers.inherit(&previous.papers);
+        self.reupload_cached_tips();
         self.apply_settings(previous.state.settings.clone())?;
         // View orientation/zoom belongs to this drawing; display size and scale
         // belong to the window and may have changed while this editor slept.
@@ -525,6 +526,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.discard_render_requests();
         self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
         let previous = self.engine.replace_backend(renderer).map_err(error)?;
+        self.reupload_cached_tips();
         self.notices.filter_limits_reached(self.filter_limit_counts());
         self.paper_preview.invalidate();
         self.renderer_generation = self.renderer_generation.wrapping_add(1);

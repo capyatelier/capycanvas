@@ -138,6 +138,7 @@ impl Metadata {
                 button.add_css_class("suggested-action");
                 button.set_widget_name("dialog-end");
                 destination.pack_end(&button);
+                if let Some(row) = button.parent().and_downcast::<gtk::Box>() { row.reorder_child_after(&button, row.last_child().as_ref()); }
                 if let Action::Response(id) = action { responses.push((id.clone(), button.clone())); }
                 button.connect_map(glib::clone!(#[weak] w, move |button| w.window.set_default_widget(Some(button))));
                 projected.push((destination, button.clone().upcast()));

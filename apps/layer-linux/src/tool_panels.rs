@@ -22,8 +22,7 @@ pub struct ToolSet {
     list: gtk::Box,
     pub group_buttons: RefCell<Vec<gtk::Button>>,
     pub buttons: RefCell<Vec<(ToolSetItem, gtk::Button, Option<gtk::Picture>)>>,
-    view: RefCell<ToolSetView>,
-    edit: Rc<RefCell<Option<UiAction>>>,
+    view: Rc<RefCell<ToolSetView>>,
     theme: Cell<Option<Theme>>,
     swatch_tick: Rc<RefCell<Option<gtk::TickCallbackId>>>,
 }
@@ -88,8 +87,7 @@ impl ToolSet {
             list,
             group_buttons: RefCell::default(),
             buttons: RefCell::default(),
-            view: RefCell::default(),
-            edit: Rc::default(),
+            view: Rc::default(),
             theme: Cell::new(None),
             swatch_tick: Rc::default(),
         }
@@ -102,7 +100,6 @@ impl ToolSet {
         self.group_rows.set(presentation.groups_are_rows);
         self.list.set_visible(presentation.subtools_visible);
         let view = ToolSetView { edit: view.edit.clone(), groups: presentation.groups.to_vec(), subtools: presentation.subtools.to_vec() };
-        self.edit.replace(view.edit.clone());
         let same = |a: &[ToolSetItem], b: &[ToolSetItem]| {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(a, b)| {
@@ -152,7 +149,16 @@ impl ToolSet {
             let mut buttons = self.buttons.borrow_mut();
             buttons.clear();
             for item in &view.subtools {
-                let button = workspace.action_button(&item.label, item.action.clone());
+                let button = if matches!(item.action, UiAction::SelectBrush { .. }) {
+                    let button = gtk::Button::with_label(&item.label);
+                    workspace.bind_action_tooltip(&button, item.action.clone());
+                    let (shown, action) = (self.view.clone(), item.action.clone());
+                    button.connect_clicked(glib::clone!(#[weak] workspace, move |_| {
+                        let tap = shown.borrow().tap(&action);
+                        workspace.dispatch(tap);
+                    }));
+                    button
+                } else { workspace.action_button(&item.label, item.action.clone()) };
                 button.add_css_class("flat");
                 button.add_css_class("brush-choice");
                 let preview = item.preview.map(|id| {
@@ -165,6 +171,11 @@ impl ToolSet {
                         .build();
                     let content: PreviewRow = glib::Object::new();
                     preview.set_parent(&content);
+                    let changed = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    changed.set_widget_name("tool-set-changed");
+                    changed.add_css_class("brush-setting-dot");
+                    changed.set_can_target(false);
+                    changed.set_parent(&content);
                     preview_caption(item).set_parent(&content);
                     button.set_child(Some(&content));
                     preview
@@ -178,16 +189,6 @@ impl ToolSet {
                 }
                 if let Some(grab) = layer_ui::BubbleGrab::for_choice(&item.action) {
                     workspace.register_tear(&button, grab);
-                }
-                if matches!(item.action, UiAction::SelectBrush { .. }) {
-                    let edit = self.edit.clone();
-                    let twice = gtk::GestureClick::new();
-                    twice.set_button(0);
-                    twice.connect_released(glib::clone!(#[weak] workspace, move |_, presses, _, _| {
-                        let action = edit.borrow().clone();
-                        if presses == 2 && let Some(action) = action { workspace.dispatch(action); }
-                    }));
-                    button.add_controller(twice);
                 }
                 self.list.append(&button);
                 buttons.push((item.clone(), button, preview));
@@ -203,6 +204,9 @@ impl ToolSet {
         for ((_, button, preview), item) in self.buttons.borrow().iter().zip(&view.subtools) {
             selected(button, item.selected);
             show_availability(button, item);
+            if let Some(dot) = button.child().and_then(|row| row.first_child()).and_then(|preview| preview.next_sibling()) {
+                dot.set_opacity(if item.changed { 1. } else { 0. });
+            }
             match (item.preview, preview) {
                 (Some(id), Some(preview)) if id >= layer_ui::OWN_BRUSH_FIRST => own.push((id, preview.clone())),
                 (Some(id), Some(preview)) if rebuild || theme_changed => preview.set_paintable(Some(&crate::previews::texture(id, theme))),
@@ -311,16 +315,27 @@ mod preview_row {
             let preview = obj.first_child().unwrap();
             let bounds = layer_ui::TOOL_PREVIEW_METRICS.layout(width as f32, height as f32,
                 caption.measure(gtk::Orientation::Vertical, width).1 as f32);
-            for (widget, bounds) in [(preview, bounds[0]), (caption, bounds[1])] {
+            for (widget, bounds) in [(&preview, bounds[0]), (&caption, bounds[1])] {
                 widget.allocate(width, bounds.height as i32, -1, Some(gtk::gsk::Transform::new()
                     .translate(&gtk::graphene::Point::new(bounds.x, bounds.y.floor()))));
+            }
+            if let Some(mark) = mark(&obj) {
+                let [mark_width, mark_height] = [gtk::Orientation::Horizontal, gtk::Orientation::Vertical].map(|axis| mark.measure(axis, -1).0);
+                let name = caption.last_child().and_then(|name| name.compute_bounds(&caption)).map_or(width as f32, |name| name.x());
+                let x = name - layer_ui::PANEL_GROUP_SPACING / 2. - mark_width as f32;
+                let y = bounds[1].y.floor() + (bounds[1].height - mark_height as f32) / 2.;
+                mark.allocate(mark_width, mark_height, -1, Some(gtk::gsk::Transform::new().translate(&gtk::graphene::Point::new(x.round(), y.round()))));
             }
         }
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             obj.snapshot_child(&obj.first_child().unwrap(), snapshot);
             obj.snapshot_child(&obj.last_child().unwrap(), snapshot);
+            if let Some(mark) = mark(&obj) { obj.snapshot_child(&mark, snapshot); }
         }
+    }
+    fn mark(row: &super::PreviewRow) -> Option<gtk::Widget> {
+        row.first_child().and_then(|preview| preview.next_sibling()).filter(|mark| Some(mark) != row.last_child().as_ref())
     }
 }
 glib::wrapper! {
@@ -343,6 +358,7 @@ pub struct ToolSettings {
     extra_context: Cell<Option<layer_ui::ToolbarContext>>,
     picker: crate::color_picker::Settings,
     fields: RefCell<Vec<(ToolSetting, NumberControl)>>,
+    glyphs: RefCell<Vec<(&'static str, gtk::Box)>>,
     headings: RefCell<Vec<(&'static str, gtk::Label)>>,
     range: RefCell<Option<Rc<crate::range_control::RangeControl>>>,
     actions: RefCell<Vec<(ToolSettingAction, std::sync::Arc<str>, gtk::Widget)>>,
@@ -384,6 +400,7 @@ impl ToolSettings {
         Self {
             root, settings, form, picker, extra, modes, mode_container, extra_fields:RefCell::default(), extra_context:Cell::new(None),
             fields: RefCell::default(),
+            glyphs: RefCell::default(),
             headings: RefCell::default(),
             range: RefCell::default(),
             actions: RefCell::default(),
@@ -405,7 +422,7 @@ impl ToolSettings {
         let action_caption=|command: &layer_ui::CommandState| state.canvas_bar.as_ref().into_iter().flat_map(|bar| &bar.completion).find_map(|item| match &item.option {
             layer_ui::ToolOption::Action {state,..} if state.id==command.id => Some(item.label.clone()),
             _ => None,
-        }).unwrap_or_else(|| command.label.clone());
+        }).unwrap_or_else(|| layer_ui::tool_action_label(command, &workspace.localization()));
         self.settings.set_visible(!picking);
         self.extra.set_visible(!picking && state.tool_extra.iter().any(|option| option.anchor().is_none()));
         let mode_group=state.tool_actions.iter().find_map(|action| action.group().filter(|group| group.segmented()));
@@ -455,6 +472,7 @@ impl ToolSettings {
             && fields.iter().zip(controls).all(|((old, _), next)| {
                 old.id == next.id
                     && old.group_id == next.group_id
+                    && old.inputs.is_empty() == next.inputs.is_empty()
                     && if compact { old.numeric == next.numeric } else { old.numeric.kind == next.numeric.kind }
             })
             && actions.len() == state.tool_actions.len()
@@ -474,6 +492,7 @@ impl ToolSettings {
             }
             while let Some(child)=self.modes.first_child() {self.modes.remove(&child);}
             fields.clear();
+            self.glyphs.borrow_mut().clear();
             self.headings.borrow_mut().clear();
             self.range.borrow_mut().take();
             actions.clear();
@@ -544,6 +563,14 @@ impl ToolSettings {
                 input.fit_spin_width();
                 if grid_group { input.set_slider_visible(false); }
                 input.set_widget_name(&format!("tool-setting-{}", control.id));
+                if !control.inputs.is_empty() && !compact && !grid_group {
+                    let glyphs = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                    glyphs.set_widget_name(&format!("tool-setting-inputs-{}", control.id));
+                    glyphs.add_css_class("dim-label");
+                    glyphs.set_valign(gtk::Align::Center);
+                    input.caption_suffix(&glyphs);
+                    self.glyphs.borrow_mut().push((control.id, glyphs));
+                }
                 connect_setting(&input, control.id, control.preview, glib::clone!(#[weak] workspace, move |action| {
                     workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action) });
                 }));
@@ -632,6 +659,11 @@ impl ToolSettings {
                             let icon=crate::icons::image(&format!("layer-{}-symbolic",command.icon.unwrap()));
                             icon.set_pixel_size(16);button.set_child(Some(&icon));button.add_css_class("tool-icon-action");
                         }
+                        if pair == layer_ui::ToolActionRow::Brush && let Some(label)=widget.downcast_ref::<gtk::Button>()
+                            .and_then(|button| button.child()).and_then(|row| row.last_child()).and_downcast::<gtk::Label>() {
+                            label.set_max_width_chars(-1);
+                            widget.set_hexpand(false);
+                        }
                         if action_row.as_ref().is_none_or(|(old,_)| *old!=pair) {
                             let row=crate::panel_controls::action_row(crate::panel_controls::CONTROL_SPACING);self.form.append(&row);action_row=Some((pair,row));
                         }
@@ -651,6 +683,11 @@ impl ToolSettings {
         }
         for ((old, input), control) in fields.iter_mut().zip(controls) {
             if old.label != control.label { input.set_caption(&control.label, "", workspace.localization()); input.set_tooltip_text(Some(&control.tooltip_localized(&workspace.localization()))); }
+            if let Some((_, glyphs)) = self.glyphs.borrow().iter().find(|(id, _)| *id == control.id) {
+                if !same_schema || old.inputs != control.inputs { crate::brush_settings::pen_glyphs(glyphs, &control.inputs, 2); }
+                glyphs.set_tooltip_text(Some(&control.pen_tooltip));
+            }
+            input.set_band(control.pen_range.map(|range| range.map(f64::from)));
             if old.numeric != control.numeric {
                 input.set_spec(control.numeric.clone());
                 input.fit_spin_width();
@@ -689,6 +726,7 @@ impl ToolSettings {
                     *label = caption;
                 }
                 widget.set_sensitive(command.enabled);
+                if action.row().is_some_and(layer_ui::ToolActionRow::hides_disabled) { widget.set_visible(command.enabled); }
                 widget.set_tooltip_text(Some(&command.tooltip));
                 if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
                     check.set_active(command.selected);

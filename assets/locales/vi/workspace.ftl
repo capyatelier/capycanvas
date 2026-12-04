@@ -319,6 +319,7 @@ workspace-tool-description-fit-canvas = Hiện toàn bộ bản vẽ vừa trong
 workspace-tool-description-actual-pixels = Hiện mỗi pixel ảnh trên một pixel màn hình
 workspace-tool-description-settings = Mở tùy chọn ứng dụng
 workspace-tool-description-edit-brush = Thay đổi mọi cài đặt của cọ đang chọn
+workspace-tool-description-reset-brush = Đưa cọ đang chọn về cài đặt mặc định
 workspace-tool-description-toggle-theme = Chuyển giữa giao diện sáng và tối
 workspace-tool-description-add-layer = Tạo lớp vẽ mới
 workspace-tool-description-delete-layer = Xóa lớp hiện tại

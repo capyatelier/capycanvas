@@ -1377,6 +1377,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::ActualPixels => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ACTUAL_PIXELS).to_string(),
                 CommandId::Settings => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SETTINGS).to_string(),
                 CommandId::EditBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_EDIT_BRUSH).to_string(),
+                CommandId::ResetBrush => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_RESET_BRUSH).to_string(),
                 CommandId::ToggleTheme => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TOGGLE_THEME).to_string(),
                 CommandId::AddLayer => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_ADD_LAYER).to_string(),
                 CommandId::NewVectorLayer => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_NEW_VECTOR_LAYER).to_string(),

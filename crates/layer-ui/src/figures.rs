@@ -10,6 +10,7 @@ pub(crate) fn modes(shape: FigureShape, paint: FigurePaint, localizer: &crate::l
         icon,
         selected,
         preview: None,
+        changed: false,
         action: UiAction::Layer {
             action: LayerAction::Tool {
                 tool: LayerCanvasTool::Figure { shape, paint },
@@ -74,7 +75,7 @@ impl FigureOptions {
         };
         FIGURE_SETTINGS.iter().filter(|(id, _)| ids.contains(id)).map(|&(id, label)| ToolSetting { preview: false,
             id, label: localizer.text(label), label_id: label, group_id: "", group: Arc::from(""),
-            numeric: Self::numeric(id), value: self.value(id),
+            numeric: Self::numeric(id), value: self.value(id), inputs: Vec::new(), pen_tooltip: Arc::from(""), pen_range: None,
         }).collect()
     }
     pub(crate) fn edit(&mut self, id: &str, value: f32, localizer: &crate::localization::Localizer) -> Result<(), String> {

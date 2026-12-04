@@ -7,6 +7,12 @@ use crate::{
 use std::sync::Arc;
 
 pub const WATERCOLOR_TIP_TEXTURE_ASSET: &str = "builtin:brush-tip/watercolor-ragged-v1";
+pub const ROUGH_BLOB_TIP_ASSET: &str = "builtin:brush-tip/rough-blob-v1";
+pub const SPLATTER_TIP_ASSET: &str = "builtin:brush-tip/splatter-v1";
+pub const BRISTLE_LINES_TIP_ASSET: &str = "builtin:brush-tip/bristle-lines-v1";
+pub const NARROW_ELLIPSE_TIP_ASSET: &str = "builtin:brush-tip/narrow-ellipse-v1";
+pub const LEAF_TIP_ASSET: &str = "builtin:brush-tip/leaf-v1";
+pub const SCATTERED_DOTS_TIP_ASSET: &str = "builtin:brush-tip/scattered-dots-v1";
 pub const WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET: &str = "builtin:brush-transport/long-narrow-v1";
 pub const WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET: &str = "builtin:brush-transport/long-broad-v1";
 pub const WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET: &str = "builtin:brush-transport/short-narrow-v1";
@@ -154,10 +160,13 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 ..Default::default()
             },
             seed: 0x5041_494e,
+            shape: BrushShape {
+                follow_direction: 1.0,
+                ..BrushShape::default()
+            },
             mappings: Arc::from([
                 BrushMapping::pressure_size(),
                 pressure_flow(0.18, 0.82),
-                direction_rotation(),
             ]),
             ..BrushSnapshot::default()
         },
@@ -225,7 +234,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 contrast: 0.28,
                 ..paper_grain(0.78)
             }),
-            mappings: Arc::from([BrushMapping::pressure_size(), direction_rotation()]),
+            shape: BrushShape {
+                follow_direction: 1.0,
+                ..BrushShape::default()
+            },
+            mappings: Arc::from([BrushMapping::pressure_size()]),
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::Smudge => BrushSnapshot {
@@ -284,7 +297,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             BlenderSpec { reach: 0.18, rate: 4.0, pull: 0.4, character: 0.9, scale: 0.05, ..BlenderSpec::BASE }),
         DefaultBrushPreset::HueBlender => blender(BlenderKind::Hue, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.2, ..BlenderSpec::BASE }),
         DefaultBrushPreset::BlendingKnife => BrushSnapshot { aspect: 0.25, flow: 0.95,
-            mappings: Arc::from([direction_rotation()]),
+            shape: BrushShape { follow_direction: 1.0, ..BrushShape::default() },
             ..blender(BlenderKind::Knife, BlenderSpec { rate: 20.0, pull: 0.9, character: 0.5, scale: 0.15, hardness: 0.95,
                 paper: Some(1.0), tip: Tip::BLADE, ..BlenderSpec::BASE }) },
         DefaultBrushPreset::BlendingStump => BrushSnapshot { diameter: 40.0,
@@ -406,7 +419,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::WatercolorWash => BrushSnapshot {
             tip: BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET)),
-            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, ..BrushShape::default() },
+            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, follow_direction: 1.0, ..BrushShape::default() },
             transport: Some(BrushTransport {
                 conductance: AssetId::from(WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET),
                 scale: 0.25,
@@ -441,7 +454,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         },
         DefaultBrushPreset::WetWatercolor => BrushSnapshot {
             tip: BrushTip::Mask(AssetId::from(WATERCOLOR_TIP_TEXTURE_ASSET)),
-            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, ..BrushShape::default() },
+            shape: BrushShape { size_jitter: 0.035, rotation_jitter: 1.0, follow_direction: 1.0, ..BrushShape::default() },
             transport: Some(BrushTransport {
                 conductance: AssetId::from(WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET),
                 scale: 0.25,
@@ -683,10 +696,13 @@ fn painter_brush(spec: PainterBrushSpec) -> BrushSnapshot {
             stroke_saturation_jitter: 0.035,
             ..BrushColorDynamics::default()
         },
+        shape: BrushShape {
+            follow_direction: 1.0,
+            ..BrushShape::default()
+        },
         mappings: Arc::from([
             BrushMapping::pressure_size(),
             pressure_flow(0.22, 0.78),
-            direction_rotation(),
         ]),
         ..BrushSnapshot::default()
     }
@@ -731,19 +747,6 @@ const fn pressure_flow(bias: f32, scale: f32) -> BrushMapping {
         input_max: 1.0,
         output_scale: scale,
         output_bias: bias,
-        curve: BrushCurve::LINEAR,
-    }
-}
-
-const fn direction_rotation() -> BrushMapping {
-    BrushMapping {
-        sensor: BrushSensor::Direction,
-        target: BrushTarget::Rotation,
-        combine: BrushCombine::Replace,
-        input_min: 0.0,
-        input_max: 1.0,
-        output_scale: std::f32::consts::TAU,
-        output_bias: 0.0,
         curve: BrushCurve::LINEAR,
     }
 }

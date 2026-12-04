@@ -342,6 +342,7 @@ impl NumberControl {
             (high - low > 0.002).then_some([low.min(high), low.max(high)])
         });
         if self.imp().band.replace(positions) == positions { return; }
+        if positions.is_some() { self.add_css_class("number-banded"); } else { self.remove_css_class("number-banded"); }
         let area = self.imp().band_area.get_or_init(|| {
             let parent = slider.parent().and_downcast::<gtk::Box>().unwrap();
             let overlay = gtk::Overlay::new();
@@ -350,6 +351,7 @@ impl NumberControl {
             parent.remove(slider);
             let area = gtk::DrawingArea::new();
             area.set_can_target(false);
+            area.add_css_class("number-band");
             overlay.set_child(Some(&area));
             overlay.add_overlay(slider);
             overlay.set_measure_overlay(slider, true);
@@ -360,14 +362,28 @@ impl NumberControl {
                 let Some([low, high]) = control.imp().band.get() else { return };
                 let Some(trough) = scale.first_child() else { return };
                 let Some(bounds) = trough.compute_bounds(area) else { return };
-                let (x, width) = (f64::from(bounds.x()), f64::from(bounds.width()));
-                let center = f64::from(bounds.y()) + f64::from(bounds.height()) * 0.5;
+                let (x, width, top, height) = (f64::from(bounds.x()), f64::from(bounds.width()), f64::from(bounds.y()), f64::from(bounds.height()));
+                let adjustment = scale.adjustment();
+                let span = adjustment.upper() - adjustment.lower();
+                let value = if span > 0. { ((adjustment.value() - adjustment.lower()) / span).clamp(0., 1.) } else { 0. };
+                let radius = height * 0.5;
+                cr.new_sub_path();
+                cr.arc(x + radius, top + radius, radius, std::f64::consts::FRAC_PI_2, 3. * std::f64::consts::FRAC_PI_2);
+                cr.arc(x + width - radius, top + radius, radius, -std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+                cr.close_path();
+                cr.clip();
                 let color = area.color();
-                cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), 0.22);
-                let band = 6.;
-                cr.rectangle(x + low * width, center - band * 0.5, (high - low) * width, band);
-                cr.fill().ok();
+                let fill = |from: f64, to: f64, alpha: f32| {
+                    if to <= from { return; }
+                    cr.set_source_rgba(color.red().into(), color.green().into(), color.blue().into(), f64::from(color.alpha() * alpha));
+                    cr.rectangle(x + from * width, top, (to - from) * width, height);
+                    cr.fill().ok();
+                };
+                fill(0., low.min(value), 1.);
+                fill(high, value, 1.);
+                fill(low, high, 0.38);
             });
+            slider.connect_value_changed(glib::clone!(#[weak] area, move |_| area.queue_draw()));
             area
         });
         area.queue_draw();

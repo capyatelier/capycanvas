@@ -633,6 +633,7 @@ workspace-tool-description-actual-pixels = Tampilkan satu piksel gambar per piks
 
 workspace-tool-description-settings = Buka preferensi aplikasi
 workspace-tool-description-edit-brush = Ubah setiap pengaturan kuas yang dipilih
+workspace-tool-description-reset-brush = Kembalikan kuas yang dipilih ke pengaturan bawaannya
 
 workspace-tool-description-toggle-theme = Beralih antara tampilan terang dan gelap
 

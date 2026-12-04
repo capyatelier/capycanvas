@@ -317,6 +317,7 @@ workspace-tool-description-fit-canvas = ปรับทั้งภาพวา�
 workspace-tool-description-actual-pixels = แสดงหนึ่งพิกเซลภาพต่อหนึ่งพิกเซลจอ
 workspace-tool-description-settings = เปิดการตั้งค่าแอป
 workspace-tool-description-edit-brush = เปลี่ยนการตั้งค่าทั้งหมดของพู่กันที่เลือก
+workspace-tool-description-reset-brush = คืนพู่กันที่เลือกเป็นการตั้งค่าเริ่มต้น
 workspace-tool-description-toggle-theme = สลับรูปลักษณ์สว่างและมืด
 workspace-tool-description-add-layer = สร้างเลเยอร์ระบายสีใหม่
 workspace-tool-description-delete-layer = ลบเลเยอร์ปัจจุบัน

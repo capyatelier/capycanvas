@@ -112,6 +112,7 @@ command-flip-horizontal = Görünümü yatay çevir
 command-flip-vertical = Görünümü dikey çevir
 command-settings = Tercihler
 command-edit-brush = Fırçayı Düzenle…
+command-reset-brush = Fırçayı Sıfırla
 command-toggle-theme = Koyu mod
 command-add-layer = Yeni katman
 command-delete-layer = Katmanı sil

@@ -18,7 +18,7 @@ struct PreviewDab {
 @group(0) @binding(1) var<storage, read> dabs: array<PreviewDab>;
 @group(0) @binding(2) var<storage, read> extents: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> output: array<u32>;
-@group(1) @binding(0) var tip_tex: texture_2d<f32>;
+@group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var grain_tex: texture_2d<f32>;
 @group(1) @binding(2) var tip_sampler: sampler;
 @group(1) @binding(3) var grain_sampler: sampler;

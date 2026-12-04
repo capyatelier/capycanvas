@@ -424,7 +424,7 @@ impl ShaderBrushKey {
         let erase = BrushPassPlan::for_style(&style);
         Self {
             textures: WgpuRasterizer::texture_set_key(&style),
-            mask_tip: matches!(style.tip, BrushTip::Mask(_)),
+            mask_tip: style.tip.is_mask(),
             execution: style.execution,
             liquify: (style.execution == BrushExecution::Liquify).then_some(style.deform.mode),
             paint,

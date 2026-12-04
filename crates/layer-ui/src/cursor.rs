@@ -282,6 +282,18 @@ impl Cursor {
                         }
                     }
                 }
+                BrushTip::Masks { assets, .. } => {
+                    if let Some(id) = assets.first()
+                        && let Some(contours) = renderer.tip_outline(id)
+                    {
+                        for contour in contours {
+                            let points = contour
+                                .iter()
+                                .map(|&[x, y]| [a * x + c * y + tx, b * x + d * y + ty]);
+                            view.contour(points, false);
+                        }
+                    }
+                }
             }
         }
         view.segments.rotate_left(marker_count);

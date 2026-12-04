@@ -685,33 +685,155 @@ window.capy-workspace.glass .zen-capy.phone-capy.drawer-open { background: var(-
 
 .launch-splash { background-color: var(--capy-launch-surround, var(--capy-view)); color: var(--capy-text); }
 
-.brush-setting-changed {
-  color: @accent_color;
-  min-width: 0;
-  min-height: 0;
-  padding: 0 4px;
-  font-weight: bold;
+.brush-setting-changed, .brush-setting-changed:hover, .brush-setting-changed:active {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  margin: 0;
+  border-radius: 10px;
+  background: none;
+  box-shadow: none;
 }
 
-.brush-setting-eye:not(:checked) {
-  opacity: 0.4;
+.brush-setting-dot {
+  min-width: 6px;
+  min-height: 6px;
+  border-radius: 3px;
+  background: var(--accent-color);
+}
+
+.brush-setting-eye, .brush-setting-eye:hover, .brush-setting-eye:active, .brush-setting-eye:checked, .brush-setting-eye:disabled {
+  min-width: 28px;
+  min-height: var(--panel-control-height);
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  filter: none;
+}
+
+.brush-setting-eye:not(:checked) image, .brush-setting-eye:disabled image {
+  opacity: 0.35;
+}
+
+.brush-setting-eye:not(:checked):not(:disabled):hover image {
+  opacity: 0.7;
 }
 
 .brush-settings-pad {
-  border-radius: 0;
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 10px;
+  background-color: #faf9f6;
 }
 
-.brush-setting-pen {
-  min-width: 0;
+.brush-settings-pad-hint {
+  color: rgba(0, 0, 0, 0.5);
+  background-color: rgba(255, 255, 255, 0.8);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+
+.brush-settings-eyebrow {
+  font-size: 0.75em;
+  opacity: 0.6;
+}
+
+.brush-settings-header-rule {
+  margin: 10px 2px;
+}
+
+.brush-settings-rail {
+  padding: 8px 6px;
+}
+
+.brush-settings-rail.pane {
+  background-color: var(--sidebar-bg-color);
+}
+
+.brush-settings-chip-row {
+  padding: 0 10px 6px;
+}
+
+.brush-settings-chip {
+  min-height: 24px;
+  padding: 0 10px;
+  font-weight: normal;
+  border-radius: 999px;
+  background: alpha(currentColor, 0.08);
+  box-shadow: none;
+}
+
+.brush-settings-chip.selected {
+  background: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+}
+
+.brush-tip-tile {
+  min-width: 42px;
+  min-height: 42px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+.brush-tip-tile.selected {
+  box-shadow: inset 0 0 0 2px var(--accent-color);
+}
+
+.brush-tip-order {
+  margin: 2px 4px;
+  font-size: 0.7em;
+  font-weight: 600;
+  color: var(--accent-color);
+}
+
+.brush-settings-more-line {
+  padding: 2px 0;
   min-height: 0;
-  padding: 0 3px;
-  margin: -4px 0;
+  color: var(--accent-color);
+  font-weight: 600;
+  background: none;
+}
+
+.brush-setting-pen > button {
+  min-width: 16px;
+  min-height: 24px;
+  padding: 0 4px;
+}
+
+.brush-setting-suffix {
+  min-height: 24px;
 }
 
 .brush-setting-pen-add {
   opacity: 0.45;
 }
 
-.brush-setting-dynamics scale trough {
-  background-color: alpha(currentColor, 0.15);
+#brush-settings-form .number-panel .number-track {
+  margin-left: 0;
+}
+
+#brush-settings-form .number-control scale trough {
+  min-height: 4px;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  background: alpha(var(--window-fg-color), 0.12);
+}
+
+#brush-settings-form .number-control scale highlight {
+  min-height: 4px;
+  border: none;
+  box-shadow: none;
+  background: alpha(var(--window-fg-color), 0.45);
+}
+
+#brush-settings-form checkbutton {
+  padding-left: 0;
+}
+
+.number-band {
+  color: alpha(var(--window-fg-color), 0.45);
+}
+
+.number-banded scale highlight, #brush-settings-form .number-banded scale highlight {
+  background: none;
 }

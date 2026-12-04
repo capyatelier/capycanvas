@@ -14,6 +14,8 @@ const MAX_PAPER_BYTES: u64 = 64 << 20;
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     papers: Vec<Named>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tips: Vec<Named>,
 }
 #[derive(Serialize, Deserialize)]
 struct Named {
@@ -23,6 +25,8 @@ struct Named {
 
 fn image(directory: &Path, id: &str) -> PathBuf { directory.join(format!("{id}.png")) }
 fn preview(directory: &Path, id: &str) -> PathBuf { directory.join(format!("{id}.preview")) }
+fn tip_image(directory: &Path, id: &str) -> PathBuf { directory.join(format!("tip-{id}.png")) }
+fn tip_preview(directory: &Path, id: &str) -> PathBuf { directory.join(format!("tip-{id}.preview")) }
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -84,6 +88,52 @@ pub fn import(directory: &Path, source: &SourceImage, name: &str, cancelled: &dy
     let paper = layer_ui::paper_library::library_paper(source, cancelled)?;
     let (id, entries) = store(directory, &paper, name)?;
     Ok((id, paper, entries))
+}
+
+fn tip_entries(directory: &Path, index: &Index) -> Vec<PaperEntry> {
+    let size = (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize;
+    index.tips.iter().filter(|named| valid_paper_id(&named.id)).filter_map(|named| {
+        let bytes = std::fs::metadata(tip_image(directory, &named.id)).ok()?.len();
+        let preview = read_bounded(&tip_preview(directory, &named.id), size as u64).ok().filter(|p| p.len() == size)
+            .or_else(|| {
+                let (w, h, pixels) = layer_core::tip_masks::decode_tip_png(&read_bounded(&tip_image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
+                let preview = layer_core::tip_masks::tip_preview_pixels(w, h, &pixels);
+                let _ = std::fs::write(tip_preview(directory, &named.id), &preview);
+                Some(preview)
+            })?;
+        Some(PaperEntry { id: named.id.clone(), name: named.name.clone(), bytes, preview: preview.into() })
+    }).collect()
+}
+
+pub fn list_tips(directory: &Path) -> Result<Vec<PaperEntry>, String> {
+    let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable")?;
+    Ok(tip_entries(directory, &read_index(directory)?))
+}
+
+pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name: &str) -> Result<(String, Vec<PaperEntry>), PaperLibraryError> {
+    let id = layer_core::tip_masks::tip_identity(width, height, pixels);
+    let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?;
+    let mut index = read_index(directory)?;
+    if !index.tips.iter().any(|named| named.id == id) {
+        let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &tip_entries(directory, &index))?;
+        std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        atomic_publish(&tip_image(directory, &id), |file| std::io::Write::write_all(file, &prepared.png).map_err(|e| e.to_string()), || Ok(()))?;
+        std::fs::write(tip_preview(directory, &id), &prepared.preview).map_err(|e| e.to_string())?;
+        index.tips.push(Named { id: id.clone(), name: prepared.name });
+        write_index(directory, &index)?;
+    }
+    Ok((id, tip_entries(directory, &index)))
+}
+
+pub fn import_tip(directory: &Path, source: &SourceImage, name: &str, cancelled: &dyn Fn() -> bool) -> Result<(String, u32, u32, Vec<u8>, Vec<PaperEntry>), PaperLibraryError> {
+    let (width, height, pixels) = layer_ui::paper_library::library_tip(source, cancelled)?;
+    let (id, entries) = store_tip(directory, width, height, &pixels, name)?;
+    Ok((id, width, height, pixels, entries))
+}
+
+pub fn load_tip(directory: &Path, id: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
+    layer_ui::paper_library::stored_tip(id, &read_bounded(&tip_image(directory, id), MAX_PAPER_BYTES)?)
 }
 
 #[derive(Clone)]
@@ -154,7 +204,7 @@ impl PaperTask {
     pub fn library_import<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, directory: PathBuf) -> Self {
         Self { capture: session.capture_library_import(), directory, localization: session.localization().clone() }
     }
-    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. })) }
+    pub fn imports(&self) -> bool { matches!(self.capture.action, Some(PaperRequest::Import { .. } | PaperRequest::ImportTip)) }
     pub fn work(&self, file: Option<(impl std::io::Read + std::io::Seek, &str)>, cancelled: &std::sync::atomic::AtomicBool, decode: crate::photo_reader::Decoder) -> Result<PaperResult, String> {
         let failed = |error: PaperLibraryError| error.message(&self.localization);
         let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
@@ -178,6 +228,19 @@ impl PaperTask {
             }
             Some(PaperRequest::Rename { id, name }) => PaperResult::Entries(rename(&self.directory, id, name)?),
             Some(PaperRequest::Delete { id }) => PaperResult::Entries(delete(&self.directory, id)?),
+            Some(PaperRequest::ImportTip) => {
+                let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+                let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
+                images.read_with_decoder(layer_core::Cancellable { inner: file, cancelled: stopped }, name, cancelled, |mut input, limits, cancelled| decode(&mut input, limits, cancelled)).map_err(|e| e.to_string())?;
+                let prepared = images.take_sources(false)?;
+                let (_, source) = prepared.first().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
+                let (id, width, height, pixels, entries) = import_tip(&self.directory, source, name, &stopped).map_err(failed)?;
+                PaperResult::TipImported(id, width, height, pixels, entries)
+            }
+            Some(PaperRequest::LoadTip { id }) => {
+                let (width, height, pixels) = load_tip(&self.directory, id)?;
+                PaperResult::TipLoaded(id.clone(), width, height, pixels)
+            }
         })
     }
     pub fn apply(&self, host: &mut crate::NativeHost, result: Result<PaperResult, String>, cancelled: bool) -> Result<(), String> {
@@ -385,5 +448,116 @@ mod tests {
         let mut forged=id.clone();let byte=if &id[63..]=="0" {"1"}else{"0"};forged.replace_range(63..64,byte);
         assert_eq!(layer_ui::paper_library::paper_image_id(&forged),Some(parent));
         assert!(canonical_source(&forged,source(42),&[retained]).is_err(),"the whole256-bit Paper key is verified on the worker");
+    }
+
+    #[test]
+    fn tip_import_through_paper_task_shows_in_well_and_paints() {
+        use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+        use layer_ui::{BrushSettingsAction, HostRequestKind, UiAction};
+        let directory = std::env::temp_dir().join(format!("capy-tip-tasks-{}", layer_core::PortableId::random()));
+        let (_gpu_ref, mut stored) = crate::tests::gpu_host(layer_ui::Platform::Gtk, [256, 256]);
+        let host: &mut crate::NativeHost = &mut stored;
+        host.session.renderer_mut().0.as_mut().unwrap().finish_startup_catalog();
+        let clock = std::cell::Cell::new(0u64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !host.startup.complete || host.frame_demand() != layer_render::FrameDemand::Wait {
+            crate::tests::frame_step(host, &clock, deadline);
+        }
+        let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+        host.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        host.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        host.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+
+        let request = host.session.state().requests.iter()
+            .find_map(|item| matches!(item.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(item.id))
+            .expect("ImportTip host request");
+        let task = PaperTask::capture(&host.session, Some(request), directory.clone()).unwrap();
+        assert!(task.imports());
+
+        let mut tip_pixels = vec![255u8; 32 * 32];
+        for y in 6..26 {
+            for x in 6..26 {
+                tip_pixels[y * 32 + x] = 0;
+            }
+        }
+        let mut file = tempfile(&directory);
+        let tip_png = layer_core::tip_masks::encode_tip_png(32, 32, &tip_pixels).unwrap();
+        std::io::Write::write_all(&mut file, &tip_png).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+
+        let result = task.work(
+            Some((&file, "Square Stamp")),
+            &std::sync::atomic::AtomicBool::new(false),
+            crate::photo_reader::local,
+        );
+        task.apply(host, result, false).unwrap();
+
+        let tips = list_tips(&directory).unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].name, "Square Stamp");
+        let expected_asset = layer_core::tip_masks::tip_asset_id(&tips[0].id);
+        let well = host.session.state().brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
+        let tile = well.tiles.iter().find(|t| t.id.as_ref() == expected_asset).expect("imported tile in tip well");
+        assert!(tile.imported && tile.selected);
+        assert_eq!(host.session.tip_preview(&tile.id).unwrap().len(), 64 * 64);
+        assert_eq!(
+            host.session.engine().configured_brush().tip,
+            layer_core::BrushTip::Mask(layer_core::AssetId::from(expected_asset.as_str()))
+        );
+
+        let before_px = host.session.renderer_mut().0.as_mut().unwrap().readback_srgb_rgba8().unwrap();
+        let rev_before = host.session.engine().document().revision;
+        let view_revision = host.session.state().camera.revision;
+        let event = |sequence, timestamp_ns, x, y, pressure, phase| PenEvent {
+            device_id: 1,
+            sequence,
+            timestamp_ns,
+            view_revision,
+            surface_position: layer_core::Point { x, y },
+            pressure,
+            tilt_radians: [0.; 2],
+            twist_radians: 0.,
+            distance: 0.,
+            phase,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        };
+        let [wx, wy, ww, wh] = host.session.state().camera.work_area;
+        let t0 = clock.get() + 10_000_000;
+        host.session.pen(event(1, t0, wx + ww * 0.25, wy + wh * 0.5, 1.0, PenPhase::Down));
+        host.session.pen(event(2, t0 + 16_000_000, wx + ww * 0.75, wy + wh * 0.5, 1.0, PenPhase::Move));
+        host.session.pen(event(3, t0 + 32_000_000, wx + ww * 0.75, wy + wh * 0.5, 0.0, PenPhase::Up));
+        clock.set(t0 + 40_000_000);
+        loop {
+            crate::tests::frame_step(host, &clock, deadline);
+            if !host.session.engine().has_pending_input()
+                && !host.session.engine().has_active_stroke()
+                && !host.session.engine().has_pending_document_edits()
+                && !host.session.engine().raster_backing_pending()
+                && host.frame_demand() == layer_render::FrameDemand::Wait
+            {
+                break;
+            }
+        }
+        assert!(host.session.engine().can_undo() && host.session.engine().document().revision > rev_before, "painting with imported tip commits a stroke");
+        let after_px = host.session.renderer_mut().0.as_mut().unwrap().readback_srgb_rgba8().unwrap();
+        assert_ne!(before_px, after_px, "imported tip paints visible pixels on the canvas");
+
+        let saved = host.session.editing_state();
+        let mut reopened = crate::NativeHost::new(layer_ui::Platform::Gtk).unwrap();
+        reopened.session.set_tip_library(list_tips(&directory).unwrap()).unwrap();
+        reopened.session.restore_editing(saved).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        let load_req = reopened.session.state().requests.iter()
+            .find_map(|item| matches!(&item.kind, HostRequestKind::Paper { request: PaperRequest::LoadTip { id } } if id == &tips[0].id).then_some(item.id))
+            .expect("LoadTip request on restore");
+        let load_task = PaperTask::capture(&reopened.session, Some(load_req), directory.clone()).unwrap();
+        let load_res = load_task.work(None::<(&std::fs::File, &str)>, &std::sync::atomic::AtomicBool::new(false), crate::photo_reader::local);
+        load_task.apply(&mut reopened, load_res, false).unwrap();
+        assert_eq!(
+            reopened.session.engine().configured_brush().tip,
+            layer_core::BrushTip::Mask(layer_core::AssetId::from(expected_asset.as_str()))
+        );
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

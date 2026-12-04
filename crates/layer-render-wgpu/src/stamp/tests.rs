@@ -8857,3 +8857,132 @@ fn pen_down_drains_pending_stamp_merge_and_idle_uses_larger_chunks() {
     assert!(diff < 1e-4, "expedited merge differed from settled reference by {diff}");
 }
 
+#[test]
+fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
+    let extent = [256, 128];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let side = 64u32;
+    let tip_a = AssetId::from("test:multi-tip-left");
+    let tip_b = AssetId::from("test:multi-tip-right");
+    let mut left_bytes = vec![0u8; (side * side) as usize];
+    let mut right_bytes = vec![0u8; (side * side) as usize];
+    for y in 12..52 {
+        for x in 8..28 {
+            left_bytes[(y * side + x) as usize] = 255;
+        }
+        for x in 36..56 {
+            right_bytes[(y * side + x) as usize] = 255;
+        }
+    }
+    r.prepare_asset(
+        &tip_a,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &left_bytes },
+    ).unwrap();
+    r.prepare_asset(
+        &tip_b,
+        HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes: &right_bytes },
+    ).unwrap();
+
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.tip = BrushTip::Masks {
+        assets: Arc::from([tip_a.clone(), tip_b.clone()]),
+        order: layer_core::BrushTipOrder::Repeat,
+    };
+
+    let mut d0 = make_dab([64.0, 64.0], 32.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+    d0.previous[3] = 0.0;
+    let mut d1 = make_dab([192.0, 64.0], 32.0, [0.1, 0.2, 0.8, 1.0], 1.0, 1.0);
+    d1.previous[3] = 1.0;
+
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[d0, d1],
+            dab_batches: &[make_batch(tid, 101, DabBatchKind::Persistent, true, true, 0, 2, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+
+    assert!(pixel_at(&px, extent[0], 50, 64)[3] > 0.9, "dab 0 samples tip A left half");
+    assert!(pixel_at(&px, extent[0], 78, 64)[3] < 0.05, "dab 0 leaves tip A right half clear");
+    assert!(pixel_at(&px, extent[0], 178, 64)[3] < 0.05, "dab 1 leaves tip B left half clear");
+    assert!(pixel_at(&px, extent[0], 206, 64)[3] > 0.9, "dab 1 samples tip B right half");
+
+    let preview_req = BrushStampRequest {
+        style,
+        dabs: vec![d0, d1],
+        bounds: layer_core::Rect::around([Point { x: 0.0, y: 0.0 }, Point { x: 256.0, y: 128.0 }]),
+        shape_strength: None,
+        size: extent,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !r.request_brush_stamp(4242, &preview_req).unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let prev = loop {
+        if let Some(res) = r.take_brush_stamp() {
+            break res.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let mut max_diff = 0.0_f32;
+    for y in 0..extent[1] as usize {
+        for x in 0..extent[0] as usize {
+            let canvas_a = pixel_at(&px, extent[0], x as u32, y as u32)[3];
+            let prev_a = f32::from(prev.bytes[y * extent[0] as usize + x]) / 255.0;
+            max_diff = max_diff.max((canvas_a - prev_a).abs());
+        }
+    }
+    assert!(max_diff < 0.02, "multi-tip preview must match canvas output, max_diff={max_diff}");
+
+    let builtin_assets: Arc<[AssetId]> = Arc::from([
+        AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET),
+        AssetId::from(layer_core::SPLATTER_TIP_ASSET),
+        AssetId::from(layer_core::BRISTLE_LINES_TIP_ASSET),
+        AssetId::from(layer_core::NARROW_ELLIPSE_TIP_ASSET),
+        AssetId::from(layer_core::LEAF_TIP_ASSET),
+        AssetId::from(layer_core::SCATTERED_DOTS_TIP_ASSET),
+    ]);
+    let mut b_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    b_style.tip = BrushTip::Masks {
+        assets: builtin_assets,
+        order: layer_core::BrushTipOrder::Repeat,
+    };
+    let mut b_dabs = Vec::new();
+    for i in 0..6u32 {
+        let mut dab = make_dab([24.0 + i as f32 * 40.0, 64.0], 18.0, [0.2, 0.2, 0.2, 1.0], 1.0, 1.0);
+        dab.previous[3] = i as f32;
+        b_dabs.push(dab);
+    }
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &b_dabs,
+            dab_batches: &[make_batch(tid, 102, DabBatchKind::Persistent, true, true, 0, 6, b_style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let b_px = canonical_pixels(&mut r);
+    for i in 0..6u32 {
+        let cx = 24 + i * 40;
+        let mut covered = 0u32;
+        for y in 46..82 {
+            for x in (cx - 18)..(cx + 18) {
+                if pixel_at(&b_px, extent[0], x, y)[3] > 0.2 {
+                    covered += 1;
+                }
+            }
+        }
+        assert!(covered > 50, "built-in tip {i} must paint visible ink, got {covered}");
+    }
+}
+
+

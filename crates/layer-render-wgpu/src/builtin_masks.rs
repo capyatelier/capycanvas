@@ -33,7 +33,13 @@ impl Masks {
         priority: startup::Class,
     ) {
         let key = WgpuRasterizer::texture_set_key(style);
-        for id in [key.primary, key.grain, key.transport] {
+        for id in style
+            .tip
+            .assets()
+            .iter()
+            .cloned()
+            .chain([key.primary, key.grain, key.transport])
+        {
             if let Some(mask) = self.0.iter_mut().find(|m| m.id == id) {
                 mask.requested = true;
                 compiler.require([&mask.pixels], priority);
@@ -61,17 +67,21 @@ impl Masks {
 
 // Recipes are cheap to enumerate. Procedural textures are generated only when
 // selected by the startup dependency queue (or immediately by eager hosts).
-pub(super) fn builtin_masks() -> [(&'static str, Generate); 4] {
-    fn square(pixels: Vec<u8>) -> Result<Pixels, GpuRasterError> {
-        Ok((PROCEDURAL_GRAIN_SIZE, PROCEDURAL_GRAIN_SIZE, pixels))
+pub(super) fn builtin_masks() -> [(&'static str, Generate); 10] {
+    fn tip(asset: &'static str) -> Result<Pixels, GpuRasterError> {
+        Ok(layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip"))
     }
     [
         (WHITE_MASK_ASSET, || Ok((1, 1, vec![255]))),
         (bristle_table::HAIRS_ASSET, || Ok(bristle_table::hairs())),
         (bristle_table::FIELD_ASSET, || Ok(bristle_table::field())),
-        (WATERCOLOR_TIP_TEXTURE_ASSET, || {
-            square(procedural_watercolor_tip())
-        }),
+        (layer_core::ROUGH_BLOB_TIP_ASSET, || tip(layer_core::ROUGH_BLOB_TIP_ASSET)),
+        (layer_core::SPLATTER_TIP_ASSET, || tip(layer_core::SPLATTER_TIP_ASSET)),
+        (layer_core::BRISTLE_LINES_TIP_ASSET, || tip(layer_core::BRISTLE_LINES_TIP_ASSET)),
+        (layer_core::NARROW_ELLIPSE_TIP_ASSET, || tip(layer_core::NARROW_ELLIPSE_TIP_ASSET)),
+        (layer_core::LEAF_TIP_ASSET, || tip(layer_core::LEAF_TIP_ASSET)),
+        (layer_core::SCATTERED_DOTS_TIP_ASSET, || tip(layer_core::SCATTERED_DOTS_TIP_ASSET)),
+        (WATERCOLOR_TIP_TEXTURE_ASSET, || tip(WATERCOLOR_TIP_TEXTURE_ASSET)),
     ]
 }
 

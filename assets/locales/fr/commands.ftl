@@ -112,6 +112,7 @@ command-flip-horizontal = Retourner la vue horizontalement
 command-flip-vertical = Retourner la vue verticalement
 command-settings = Préférences
 command-edit-brush = Modifier le pinceau…
+command-reset-brush = Réinitialiser le pinceau
 command-toggle-theme = Mode sombre
 command-add-layer = Nouveau calque
 command-delete-layer = Supprimer le calque

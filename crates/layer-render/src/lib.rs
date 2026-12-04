@@ -512,6 +512,7 @@ pub struct ReadbackImage {
 
 pub const MAX_BRUSH_STAMP_CONTACTS: usize = 192;
 pub const MAX_BRUSH_PAD_DABS: usize = 2048;
+pub const MAX_BRUSH_STAMP_SIDE: u32 = 1024;
 
 #[derive(Clone, Debug)]
 pub struct BrushStampRequest {

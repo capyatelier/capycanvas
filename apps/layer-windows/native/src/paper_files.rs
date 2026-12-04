@@ -87,7 +87,7 @@ impl Service {
             }
             PaperRequest::Rename { id, name } => Outcome::Entries(layer_host::papers::rename(&directory, &id, &name)?),
             PaperRequest::Delete { id } => Outcome::Entries(layer_host::papers::delete(&directory, &id)?),
-            PaperRequest::Import { .. } => return Err(PaperLibraryError::Unsupported),
+            PaperRequest::Import { .. } | PaperRequest::ImportTip | PaperRequest::LoadTip { .. } => return Err(PaperLibraryError::Unsupported),
         }))?;
         host.invalidate_snapshot();
         Ok(())

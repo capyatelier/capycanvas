@@ -31,7 +31,7 @@ struct AccumUniform {
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(2) var<storage, read> compact_dabs: array<CompactDab>;
 @group(0) @binding(3) var<storage, read> dab_extras: array<DabExtra>;
-@group(1) @binding(0) var tip_tex: texture_2d<f32>;
+@group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var grain_tex: texture_2d<f32>;
 @group(1) @binding(2) var tip_sampler: sampler;
 @group(1) @binding(3) var grain_sampler: sampler;

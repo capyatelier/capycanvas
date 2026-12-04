@@ -1521,7 +1521,7 @@ mod tests {
     }
 
     #[repr(transparent)]
-    struct GpuReference(Option<layer_render_wgpu::WgpuRasterizer>);
+    pub(crate) struct GpuReference(Option<layer_render_wgpu::WgpuRasterizer>);
     impl GpuReference {
         fn new() -> Self {
             let mut reference = Self(None);
@@ -1540,7 +1540,7 @@ mod tests {
         }
     }
 
-    fn gpu_host(platform: layer_ui::Platform, size: [u32; 2]) -> (GpuReference, crate::test_storage::StoredHost) {
+    pub(crate) fn gpu_host(platform: layer_ui::Platform, size: [u32; 2]) -> (GpuReference, crate::test_storage::StoredHost) {
         gpu_document_host(platform, layer_ui::new_drawing(size[0], size[1], &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap())
     }
 
@@ -1554,7 +1554,7 @@ mod tests {
         (reference, crate::test_storage::StoredHost::new(host))
     }
 
-    fn frame_step(host: &mut NativeHost, clock: &std::cell::Cell<u64>, deadline: std::time::Instant) {
+    pub(crate) fn frame_step(host: &mut NativeHost, clock: &std::cell::Cell<u64>, deadline: std::time::Instant) {
         clock.set(clock.get() + 8_000_000);
         host.prepare_canvas_frame(clock.get(), clock.get(), true).unwrap();
         assert!(std::time::Instant::now() < deadline, "frame work timed out: {}; Scale/Rotate enabled: {:?}",

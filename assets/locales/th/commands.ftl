@@ -112,6 +112,7 @@ command-flip-horizontal = พลิกมุมมองตามแนวนอ
 command-flip-vertical = พลิกมุมมองตามแนวตั้ง
 command-settings = การตั้งค่า
 command-edit-brush = แก้ไขพู่กัน…
+command-reset-brush = รีเซ็ตพู่กัน
 command-toggle-theme = โหมดมืด
 command-add-layer = เลเยอร์ใหม่
 command-delete-layer = ลบเลเยอร์

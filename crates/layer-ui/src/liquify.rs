@@ -110,7 +110,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let label_id = MessageId::TOOL_CONTROL_LIQUIFY_AMOUNT;
             self.state.tool_settings.push(ToolSetting { preview: true, id: "liquify_amount", label_id,
                 label: self.state.localization.text(label_id), group_id: "", group: "".into(),
-                numeric: NumericControl::percent(), value: adjustment.amount });
+                numeric: NumericControl::percent(), value: adjustment.amount, inputs: Vec::new(), pen_tooltip: "".into(), pen_range: None });
         }
     }
 }

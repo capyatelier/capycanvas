@@ -373,6 +373,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             group: localizer.text(MessageId::TOOL_CONTROL_GROUP_SIZE),
             numeric: NumericControl::number(1., limit, 1., 0).unit("px"),
             value: 0.,
+            inputs: Vec::new(),
+            pen_tooltip: std::sync::Arc::from(""),
+            pen_range: None,
         };
         let degrees = NumericControl {
             scale: 180. / std::f64::consts::PI,
@@ -385,7 +388,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         vec![
             tool_settings::ToolSetting { id: "crop_width", value: w, ..pixels(MessageId::TOOL_CONTROL_CROP_WIDTH) },
             tool_settings::ToolSetting { id: "crop_height", value: h, ..pixels(MessageId::TOOL_CONTROL_CROP_HEIGHT) },
-            tool_settings::ToolSetting { preview: false, id: "crop_angle", label: localizer.text(MessageId::TOOL_CONTROL_CROP_STRAIGHTEN), label_id: MessageId::TOOL_CONTROL_CROP_STRAIGHTEN, group_id: "", group: std::sync::Arc::from(""), numeric: degrees, value: session.frame.angle },
+            tool_settings::ToolSetting { preview: false, id: "crop_angle", label: localizer.text(MessageId::TOOL_CONTROL_CROP_STRAIGHTEN), label_id: MessageId::TOOL_CONTROL_CROP_STRAIGHTEN, group_id: "", group: std::sync::Arc::from(""), numeric: degrees, value: session.frame.angle, inputs: Vec::new(), pen_tooltip: std::sync::Arc::from(""), pen_range: None },
         ]
     }
 

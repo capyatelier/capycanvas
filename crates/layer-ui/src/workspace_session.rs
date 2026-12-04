@@ -347,11 +347,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.workspace_preview.is_some() {
             return Err(self.localization().text(MessageId::WORKSPACE_REFUSAL_SESSION_FINISH_PREVIEWING_THE_WORKSPACE_FIRST).to_string());
         }
-        if self.tools.overrides.is_empty() {
+        if !self.tools.has_any_changes() {
             return Ok(UiChange::default());
         }
         let mut tools = self.tools.clone();
-        tools.overrides.clear();
+        tools.clear_all_changes();
         let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;

@@ -239,3 +239,37 @@ fn own_brush_swatches_render_each_configured_brush_once_until_it_changes() {
     assert_eq!(s.renderer_mut().requests.len(), requests + 1, "only the edited brush renders again");
     assert!(s.brush_swatch(DefaultBrushPreset::Spray as u32 + tools::OWN_BRUSH_FIRST, None).is_err());
 }
+
+#[test]
+fn update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them() {
+    use crate::BrushSettingsAction;
+    let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    let original = spacing(&s);
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: original * 2. }).unwrap();
+    assert!(brush_settings(&mut s, BrushSettingsAction::UpdateDefault).is_err(), "built-in brushes keep their default");
+    brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    let own = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().menu.sections[0].iter()
+        .map(|item| (item.label.clone(), item.enabled)).collect::<Vec<_>>();
+    assert_eq!(own(&s), [("Save Changes as New Brush".into(), false), ("Update Default".into(), false)]);
+    assert!(brush_settings(&mut s, BrushSettingsAction::UpdateDefault).is_err(), "a brush without changes has nothing to keep");
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: original * 3. }).unwrap();
+    assert!(own(&s)[1].1);
+    brush_settings(&mut s, BrushSettingsAction::UpdateDefault).unwrap();
+    assert_eq!((s.state.brush_settings.as_ref().unwrap().changes, spacing(&s)), (0, original * 3.));
+    assert!(!s.tools.overrides.contains_key(&copy));
+    brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
+    assert_eq!(spacing(&s), original * 3., "Reset returns to the updated default");
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
+    brush_settings(&mut restored, BrushSettingsAction::Open).unwrap();
+    assert_eq!((restored.state.brush.preset, restored.state.brush_settings.as_ref().unwrap().changes, spacing(&restored)), (copy, 0, original * 3.));
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!((s.state.brush_settings.as_ref().unwrap().changes, spacing(&s)), (1, original * 3.), "Undo returns the change and the earlier default");
+    brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
+    assert_eq!(spacing(&s), original);
+}

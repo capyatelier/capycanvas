@@ -1,4 +1,4 @@
-use super::{completion, connect_contact, dry_radii, has_completions, random_variant, size_jitter, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
+use super::{completion, connect_contact, dry_radii, has_completions, random_variant, size_jitter, supports_tip_variation, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
     BrushSnapshot, BrushTarget, Point, StrokePoint, TaperMode, MAX_BRUSH_MAPPINGS,
@@ -891,10 +891,13 @@ fn samples() -> impl Iterator<Item = f32> {
 }
 
 fn varies(brush: &BrushSnapshot) -> bool {
-    brush.shape.size_jitter != 0.
-        || brush.path.jitter_along != 0.
-        || brush.path.jitter_across != 0.
-        || brush.mappings.iter().any(|mapping| matches!(mapping.target, BrushTarget::ScatterAlong | BrushTarget::ScatterAcross))
+    (supports_tip_variation(brush) && brush.shape.size_jitter != 0.)
+        || (brush.is_stamp()
+            && (brush.path.jitter_along != 0.
+                || brush.path.jitter_across != 0.
+                || brush.mappings.iter().any(|mapping| {
+                    matches!(mapping.target, BrushTarget::ScatterAlong | BrushTarget::ScatterAcross)
+                })))
 }
 
 fn redundant(from: &Dab, to: &Dab, dab: &Dab, scale: f32, share: f32) -> bool {
@@ -1071,6 +1074,7 @@ impl DabGenerator {
                         evaluated.as_ref().map_or(original.previous_contact[2], |e| e.grain_direction_radians),
                         brush.diameter,
                     );
+                    dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy as u32, copy_seed) as f32;
                 }
                 if anchored {
                     dab.center = original.center;

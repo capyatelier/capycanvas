@@ -112,6 +112,7 @@ command-flip-horizontal = 水平翻转视图
 command-flip-vertical = 垂直翻转视图
 command-settings = 首选项
 command-edit-brush = 编辑画笔…
+command-reset-brush = 重置画笔
 command-toggle-theme = 深色模式
 command-add-layer = 新建图层
 command-delete-layer = 删除图层

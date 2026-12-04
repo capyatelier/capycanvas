@@ -395,12 +395,12 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
     ] {
         s.dispatch(UiAction::SelectBrush {id:preset as u32}).unwrap();
         let fields=&s.state().tool_settings;
-        let ids=fields.iter().map(|f|f.id).collect::<Vec<_>>();
+        let ids=fields.iter().map(|f|f.id).filter(|id| !crate::tool_settings::editor_only(id)).collect::<Vec<_>>();
         assert_eq!(ids,["size","flow","grain_depth","material_hardness","smoothing_strength","angle","opacity"],"{preset:?}");
         assert!(fields[..5].iter().all(|f|f.group_id.is_empty() && f.group.is_empty()));
         assert_eq!(fields[4].label.as_ref(),"Smoothing");
-        assert_eq!(fields[5].group_id,MessageId::TOOL_SETTING_GROUP_TIP.key());
-        assert_eq!(fields[6].group_id,MessageId::TOOL_SETTING_GROUP_BLENDING.key());
+        assert_eq!(fields.iter().find(|f|f.id=="angle").unwrap().group_id,MessageId::TOOL_SETTING_GROUP_TIP.key());
+        assert_eq!(fields.iter().find(|f|f.id=="opacity").unwrap().group_id,MessageId::TOOL_SETTING_GROUP_BLENDING.key());
         assert_eq!(fields.iter().find(|f|f.id=="angle").unwrap().label.as_ref(),"Tip angle");
         assert_eq!(fields.iter().find(|f|f.id=="grain_depth").unwrap().numeric.max,2.);
         let material=fields.iter().find(|f|f.id=="material_hardness").unwrap();
@@ -455,9 +455,10 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
         }
     }
     s.dispatch(UiAction::SelectBrush {id:P::GPen as u32}).unwrap();
-    for id in ["spacing","size_jitter","rotation_jitter","hardness"] {
+    for id in ["size_jitter","rotation_jitter","hardness"] {
         assert!(s.state().tool_settings.iter().any(|f|f.id==id),"legacy contact {id}");
     }
+    assert!(!s.state().tool_settings.iter().any(|f|f.id=="spacing"),"swept contact hides spacing");
 }
 
 #[test]
@@ -1835,4 +1836,179 @@ fn fixed_phone_sliders_use_the_whole_track_without_grips() {
         } else { (desktop.track.y, height - desktop.track.y - desktop.track.height) };
         assert_eq!((leading, trailing), (8., 8.));
     }
+}
+
+fn normalized_component_schema(component: &ToolbarComponentView) -> serde_json::Value {
+    fn strip_copy(node: &mut serde_json::Value) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("group_id") && map.contains_key("group") {
+                    map.remove("group");
+                }
+                for key in ["label", "title", "tooltip", "description", "disabled_reason", "hint"] {
+                    map.remove(key);
+                }
+                for value in map.values_mut() {
+                    strip_copy(value);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    strip_copy(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut key = serde_json::to_value(component).unwrap();
+    if let Some(root) = key.as_object_mut() {
+        root.remove("value_label");
+        root.remove("bookmarks");
+        if let Some(numeric) = root.get_mut("numeric").and_then(serde_json::Value::as_object_mut) {
+            numeric.insert("value".into(), serde_json::json!(0.0));
+        }
+        if let Some(options) = root.get_mut("options").and_then(serde_json::Value::as_array_mut) {
+            for option in options {
+                if let Some(numeric) = option.get_mut("Numeric").and_then(serde_json::Value::as_object_mut) {
+                    numeric.insert("value".into(), serde_json::json!(0.0));
+                }
+                if let Some(bounds) = option
+                    .get_mut("Range")
+                    .and_then(|r| r.get_mut("bounds"))
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for bound in bounds {
+                        if let Some(obj) = bound.as_object_mut() {
+                            obj.insert("value".into(), serde_json::json!(0.0));
+                        }
+                    }
+                }
+                for kind in ["Choice", "Checklist"] {
+                    if let Some(items) = option
+                        .get_mut(kind)
+                        .and_then(|c| c.get_mut("items"))
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for item in items {
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("selected".into(), serde_json::json!(false));
+                            }
+                        }
+                    }
+                }
+                if let Some(state) = option
+                    .get_mut("Action")
+                    .and_then(|a| a.get_mut("state"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    state.insert("selected".into(), serde_json::json!(false));
+                    state.insert("enabled".into(), serde_json::json!(true));
+                }
+            }
+        }
+    }
+    strip_copy(&mut key);
+    key
+}
+
+#[test]
+fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs() {
+    use layer_core::DefaultBrushPreset as P;
+
+    for platform in [Platform::Windows, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios] {
+        let mut s = session(platform);
+        s.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Photographer.layout(platform),
+                ..WorkspaceState::default()
+            }),
+        })
+        .unwrap();
+
+        for preset in [P::GPen, P::Paintbrush, P::Spray] {
+            s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+            assert!(s.state().key_settings.is_none(), "{platform:?} {preset:?}: key_settings belongs to Brush Settings hosts");
+            assert!(
+                s.state().tool_settings.iter().all(|setting| !tool_settings::editor_only(setting.id)),
+                "{platform:?} {preset:?}: editor-only controls stay hidden"
+            );
+
+            let options_before = s.state().toolbar_component(ToolbarControl::TOOL_OPTIONS).unwrap();
+            let slider_before = s.state().toolbar_component(ToolbarControl::BrushSizeSlider).unwrap();
+            let options_schema_before = normalized_component_schema(&options_before);
+            let slider_schema_before = normalized_component_schema(&slider_before);
+
+            for setting in &s.state().tool_settings {
+                assert!(setting.inputs.is_empty(), "{platform:?} {preset:?} {}: inputs leaked", setting.id);
+                assert!(setting.pen_tooltip.is_empty(), "{platform:?} {preset:?} {}: pen_tooltip leaked", setting.id);
+                assert!(setting.pen_range.is_none(), "{platform:?} {preset:?} {}: pen_range leaked", setting.id);
+            }
+            let options_json = serde_json::to_string(&options_before).unwrap();
+            for forbidden in ["\"pen_range\"", "\"pen_tooltip\"", "\"inputs\"", "\"changed\""] {
+                assert!(!options_json.contains(forbidden), "{platform:?} {preset:?}: {forbidden} leaked into toolbar JSON");
+            }
+
+            let context = s.state().toolbar_context();
+            let scrub = |s: &mut UiSession<Recorder>, value: f32| {
+                s.dispatch(UiAction::ToolbarEdit {
+                    context,
+                    action: Box::new(UiAction::ToolSettingContact {
+                        id: "size".into(),
+                        phase: ContactPhase::Down,
+                        value: Some(s.engine.configured_brush().diameter),
+                    }),
+                })
+                .unwrap();
+                s.dispatch(UiAction::ToolbarEdit {
+                    context,
+                    action: Box::new(UiAction::SetToolSetting { id: "size".into(), value }),
+                })
+                .unwrap();
+                let options_mid = s.state().toolbar_component(ToolbarControl::TOOL_OPTIONS).unwrap();
+                let slider_mid = s.state().toolbar_component(ToolbarControl::BrushSizeSlider).unwrap();
+                assert_eq!(
+                    normalized_component_schema(&options_mid),
+                    options_schema_before,
+                    "{platform:?} {preset:?}: ToolOptions schema changed on size={value}"
+                );
+                assert_eq!(
+                    normalized_component_schema(&slider_mid),
+                    slider_schema_before,
+                    "{platform:?} {preset:?}: BrushSizeSlider schema changed on size={value}"
+                );
+                s.dispatch(UiAction::ToolbarEdit {
+                    context,
+                    action: Box::new(UiAction::ToolSettingContact {
+                        id: "size".into(),
+                        phase: ContactPhase::Up,
+                        value: Some(value),
+                    }),
+                })
+                .unwrap();
+            };
+
+            let default_size = s.engine.configured_brush().diameter;
+            scrub(&mut s, 37.0);
+            scrub(&mut s, 85.0);
+            scrub(&mut s, default_size);
+        }
+    }
+
+    let mut gtk = session(Platform::Gtk);
+    gtk.dispatch(UiAction::SelectBrush { id: P::Paintbrush as u32 }).unwrap();
+    let size = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
+    assert_eq!(size.inputs, [crate::PenInput::Pressure]);
+    assert_eq!(size.pen_tooltip.as_ref(), "Pressure");
+    assert!(size.pen_range.is_some());
+    assert!(gtk.state().key_settings.as_ref().is_some_and(|keys| keys.contains(&"smoothing_strength")));
+    gtk.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 85.0 }).unwrap();
+    assert!(gtk.state().tool_set.subtools.iter().any(|item| item.selected && item.changed));
+    gtk.dispatch(UiAction::Layer {
+        action: LayerAction::Tool {
+            tool: LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline },
+        },
+    })
+    .unwrap();
+    let width = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
+    assert!(width.inputs.is_empty() && width.pen_range.is_none());
 }

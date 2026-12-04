@@ -719,7 +719,7 @@ impl Recipe {
     fn color(&mut self,color:layer_core::color::RgbColor) {self.add(&(color.space,color.rgba.map(f32::to_bits),color.linear_rgb.map(|rgb|rgb.map(f32::to_bits))));}
     fn watercolor(&mut self,style:Option<WatercolorLayerStyle>) {self.add(&style.is_some());if let Some(style)=style {self.floats([style.wet_edge,style.burnt_edge,style.edge_width]);}}
     fn style(&mut self,style:&layer_render::DabStyle) {
-        self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);if let BrushTip::Mask(mask)=&style.tip {self.add(mask);}
+        self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);for mask in style.tip.assets() {self.add(mask);}self.add(&style.tip.order());
         self.tag(&style.mode);self.tag(&style.execution);self.tag(&style.blend_space);self.add(&style.grain.as_ref().map(|grain|grain.depth.to_bits()));
         let r=style.rendering;self.tag(&r.blend_mode);self.tag(&r.accumulation);self.floats([r.alpha_threshold,r.wet_edge,r.burnt_edge,r.edge_width]);self.add(&r.edge_after_stroke);self.add(&r.anti_aliasing);
         let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.wetness,w.average,w.refill,w.stretch]);

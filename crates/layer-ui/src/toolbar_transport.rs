@@ -310,7 +310,7 @@ fn published_tool_set_metrics_match_typed_panel_presentations() {
     let localizer = Localizer::shared(UiLanguage::English);
     let item = |action: &UiAction| ToolSetItem {
         enabled: true, disabled_reason: None, label: "Select".into(), icon: "select",
-        action: action.clone(), selected: false, preview: None,
+        action: action.clone(), selected: false, preview: None, changed: false,
     };
     for panel in [Panel::Brushes, Panel::BrushSets, Panel::SculptSets, Panel::Tools] {
         for sets_column in [false, true] {

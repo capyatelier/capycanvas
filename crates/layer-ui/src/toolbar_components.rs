@@ -239,6 +239,7 @@ impl CommandState {
             action: UiAction::Invoke { command: self.id },
             selected: self.selected,
             preview: None,
+            changed: false,
         }
     }
 }
@@ -300,6 +301,7 @@ impl UiState {
                 self.layer_tools.tool == LayerCanvasTool::Paint && !self.toolbar_context().operation
             }
             UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(self).is_some(),
+            UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipOrder { .. } } => self.brush_settings.as_ref().and_then(|view| view.tip_well.as_ref()).is_some_and(|tip| tip.order.is_some()),
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
                 crate::tool_settings::shown(&self.tool_settings, id).is_some()
                     || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))
@@ -384,12 +386,12 @@ impl UiState {
                     .filter(|(_, layer)| !layer || self.color_picker.can_sample_layer)
                     .map(|(label, layer)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: if layer { "layers" } else { "eye" },
                         action: UiAction::ColorPicker { action: crate::ColorPickerAction::Source { layer } },
-                        selected: self.color_picker.layer == layer, preview: None }).collect();
+                        selected: self.color_picker.layer == layer, preview: None, changed: false }).collect();
                 if !self.color_picker.calibrating { options.extend(choice("variant", self.localization.text(MessageId::TOOLBAR_SOURCE), false, sources)); }
                 let sizes = [(MessageId::TOOLBAR_SINGLE_PIXEL,1),(MessageId::TOOLBAR_5_PX_CIRCLE,5),(MessageId::TOOLBAR_15_PX_CIRCLE,15),(MessageId::TOOLBAR_51_PX_CIRCLE,51),(MessageId::TOOLBAR_101_PX_CIRCLE,101)].into_iter()
                     .filter(|(_,width)|self.color_picker.sample_sizes.contains(width))
                     .map(|(label,width)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: "eyedropper", action: UiAction::SetColorSampleSize { width },
-                        selected: self.color_picker.sample_width == width, preview: None }).collect();
+                        selected: self.color_picker.sample_width == width, preview: None, changed: false }).collect();
                 options.extend(choice("sample-size", self.localization.text(MessageId::TOOLBAR_SAMPLE_SIZE), false, sizes));
             } else {
                 options.extend(choice("variant", label, false, variants));
@@ -692,8 +694,18 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "flow" => "flow",
         "smoothing_strength" => "edge-smooth",
         "hardness" => "hardness",
+        "roundness" => "ellipse",
         "material_hardness" => "material-hardness",
-        "spacing" => "brush-spacing",
+        "spacing" | "spacing_jitter" => "brush-spacing",
+        "count" | "count_jitter" => "spray",
+        "scatter_along" | "scatter_across" | "scatter_bias" => "scatter",
+        "timed_emission" => "airbrush",
+        "fade_steps" => "pen-fade",
+        "flip_x" => "flip-horizontal",
+        "flip_y" => "flip-vertical",
+        "stamp_hue_jitter" | "stroke_hue_jitter" | "stamp_saturation_jitter" | "stroke_saturation_jitter" => "hue_saturation",
+        "stamp_lightness_jitter" | "stroke_lightness_jitter" => "blend-lightness",
+        "stamp_secondary_jitter" | "stroke_secondary_jitter" => "color-swap",
         "distance" => "bleed-distance",
         "angle" | "transform_angle" => "angle",
         "rotation_jitter" => "rotation-variation",

@@ -195,7 +195,6 @@ const PAGE_SIZE: u32 = 256;
 const SOURCE_SLOTS: usize = 16;
 const SCALAR_PAGE_BYTES: u64 = PAGE_SIZE as u64 * PAGE_SIZE as u64;
 const RESERVOIR_SIZE: u32 = 64;
-const PROCEDURAL_GRAIN_SIZE: u32 = 256;
 
 pub(crate) fn initialized_buffer(device: &wgpu::Device, descriptor: &wgpu::util::BufferInitDescriptor<'_>) -> Result<wgpu::Buffer, GpuRasterError> {
     let size = descriptor.contents.len() as u64;
@@ -961,6 +960,15 @@ struct MaskAsset {
     outline: std::sync::OnceLock<layer_render::TipOutline>,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+    array_view: wgpu::TextureView,
+}
+
+struct TipArrayAsset {
+    key: Vec<(AssetId, u64)>,
+    side: u32,
+    identity: u64,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1169,6 +1177,7 @@ pub struct WgpuRasterizer {
     preview_contribution: bool,
     preview_level: u32,
     masks: Vec<MaskAsset>,
+    tip_arrays: Vec<TipArrayAsset>,
     next_mask_identity: u64,
     papers: paper::Papers,
     texture_sets: Vec<TextureSet>,
@@ -1219,6 +1228,7 @@ pub struct WgpuRasterizer {
     empty_texture: wgpu::Texture,
     empty_view: wgpu::TextureView,
     empty_paper_view: wgpu::TextureView,
+    empty_tip_array_view: wgpu::TextureView,
     empty_scalar_texture: wgpu::Texture,
     empty_scalar_view: wgpu::TextureView,
     reservoir: BrushReservoir,
@@ -1378,7 +1388,13 @@ impl WgpuRasterizer {
             create_target_bind_group(&device, &target_layout, &target_buffer, &unclipped);
         let (empty_texture, empty_view) =
             create_color_target(&device, [1, 1], "layer transparent missing page");
-        let empty_paper_view = create_target(&device, [1, 1], wgpu::TextureFormat::R8Unorm, "empty fill paper").1;
+        let (empty_paper_texture, empty_paper_view) = create_target(&device, [1, 1], wgpu::TextureFormat::R8Unorm, "empty fill paper");
+        let empty_tip_array_view = empty_paper_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         let (empty_scalar_texture, empty_scalar_view) = create_target(
             &device,
             [1, 1],
@@ -1613,6 +1629,7 @@ impl WgpuRasterizer {
             preview_contribution: false,
             preview_level: 0,
             masks: Vec::with_capacity(8),
+            tip_arrays: Vec::new(),
             next_mask_identity: 1,
             papers,
             texture_sets: Vec::with_capacity(16),
@@ -1663,6 +1680,7 @@ impl WgpuRasterizer {
             empty_texture,
             empty_view,
             empty_paper_view,
+            empty_tip_array_view,
             empty_scalar_texture,
             empty_scalar_view,
             reservoir,
@@ -1907,6 +1925,12 @@ impl WgpuRasterizer {
             }
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         let (l_tip_euc, rim_max) =
             stamp::qualify::compute_mask_gradient_and_rim(&source.bytes, width, height);
         let identity = self.next_mask_identity;
@@ -1921,13 +1945,116 @@ impl WgpuRasterizer {
             outline: std::sync::OnceLock::new(),
             _texture: texture,
             view,
+            array_view,
         };
         if let Some(existing) = self.masks.iter_mut().find(|asset| asset.id == *id) {
             *existing = asset;
         } else {
             self.masks.push(asset);
         }
+        self.tip_arrays.retain(|entry| !entry.key.iter().any(|(entry_id, _)| entry_id == id));
         self.texture_sets.clear();
+    }
+
+    fn resolve_tip_array(
+        &mut self,
+        assets: &[AssetId],
+    ) -> Result<(wgpu::TextureView, u32, u64), GpuRasterError> {
+        let mut key = Vec::with_capacity(assets.len());
+        let mut max_side = 1u32;
+        for id in assets {
+            let mask = self.mask(id)?;
+            key.push((id.clone(), mask.identity));
+            max_side = max_side.max(mask.extent[0].max(mask.extent[1]));
+        }
+        if let Some(pos) = self.tip_arrays.iter().position(|entry| entry.key == key) {
+            let entry = self.tip_arrays.remove(pos);
+            let out = (entry.view.clone(), entry.side, entry.identity);
+            self.tip_arrays.push(entry);
+            return Ok(out);
+        }
+        let side = max_side.clamp(1, layer_core::tip_masks::MAX_TIP_SIDE);
+        let levels = 32 - side.leading_zeros();
+        let layers = assets.len() as u32;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("layer R8 brush tip array"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (layer_idx, id) in assets.iter().enumerate() {
+            let mask = self.mask(id)?;
+            let mut cur = resample_r8_square(&mask.source, mask.extent[0], mask.extent[1], side);
+            let mut cur_side = side;
+            for mip in 0..levels {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer_idx as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cur,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cur_side),
+                        rows_per_image: Some(cur_side),
+                    },
+                    wgpu::Extent3d {
+                        width: cur_side,
+                        height: cur_side,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if mip + 1 < levels {
+                    let next_side = (cur_side / 2).max(1);
+                    let mut next = vec![0u8; (next_side * next_side) as usize];
+                    for y in 0..next_side {
+                        let sy0 = (y * 2).min(cur_side - 1);
+                        let sy1 = (sy0 + 1).min(cur_side - 1);
+                        for x in 0..next_side {
+                            let sx0 = (x * 2).min(cur_side - 1);
+                            let sx1 = (sx0 + 1).min(cur_side - 1);
+                            let sum = u32::from(cur[(sy0 * cur_side + sx0) as usize])
+                                + u32::from(cur[(sy0 * cur_side + sx1) as usize])
+                                + u32::from(cur[(sy1 * cur_side + sx0) as usize])
+                                + u32::from(cur[(sy1 * cur_side + sx1) as usize]);
+                            next[(y * next_side + x) as usize] = ((sum + 2) >> 2) as u8;
+                        }
+                    }
+                    cur = next;
+                    cur_side = next_side;
+                }
+            }
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(layers),
+            ..Default::default()
+        });
+        let identity = self.next_mask_identity;
+        self.next_mask_identity = self.next_mask_identity.wrapping_add(1).max(1);
+        let out = (view.clone(), side, identity);
+        if self.tip_arrays.len() >= 8 {
+            self.tip_arrays.remove(0);
+        }
+        self.tip_arrays.push(TipArrayAsset {
+            key,
+            side,
+            identity,
+            _texture: texture,
+            view,
+        });
+        Ok(out)
     }
 
     fn mask(&self, id: &AssetId) -> Result<&MaskAsset, GpuRasterError> {
@@ -1939,10 +2066,7 @@ impl WgpuRasterizer {
 
     fn texture_set_key(style: &layer_render::DabStyle) -> TextureSetKey {
         let white = AssetId::from(WHITE_MASK_ASSET);
-        let primary = match &style.tip {
-            BrushTip::AnalyticEllipse => white.clone(),
-            BrushTip::Mask(id) => id.clone(),
-        };
+        let primary = style.tip.primary_asset().cloned().unwrap_or_else(|| white.clone());
         let grain = style
             .grain
             .as_ref()
@@ -2113,17 +2237,33 @@ impl WgpuRasterizer {
 
     fn missing_brush_texture(&mut self, style: &layer_render::DabStyle) -> Option<AssetId> {
         let key = Self::texture_set_key(style);
-        if self.texture_sets.iter().any(|set| set.key == key) {
+        let missing_tip = style.tip.assets().iter().any(|id| self.texture_view(id).is_err());
+        if !missing_tip && self.texture_sets.iter().any(|set| set.key == key) {
             return None;
         }
-        if let Some(startup) = &mut self.startup {
+        let ready = if let Some(startup) = &mut self.startup {
             startup.masks.style(&startup.compiler, style, startup::BRUSH);
+            startup.masks.take_ready().ok().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for (id, (width, height, pixels)) in ready {
+            let _ = self.upload_mask(&id, width, height, width, &pixels);
         }
         if self.prepare_paper(style, startup::BRUSH).is_err() {
             return None;
         }
-        [key.primary, key.grain, key.transport].into_iter().find(|id| self.texture_view(id).is_err()
-            && (self.papers.requested(id) || self.startup.as_ref().is_some_and(|startup| startup.masks.generates(id))))
+        style
+            .tip
+            .assets()
+            .iter()
+            .cloned()
+            .chain([key.primary, key.grain, key.transport])
+            .find(|id| {
+                self.texture_view(id).is_err()
+                    && (self.papers.requested(id)
+                        || self.startup.as_ref().is_some_and(|startup| startup.masks.generates(id)))
+            })
     }
 
     pub(crate) fn texture_pending(&self, id: &AssetId) -> bool {
@@ -4108,6 +4248,7 @@ impl CanvasRenderer for WgpuRasterizer {
 
     fn release_asset(&mut self, asset: &AssetId) {
         self.masks.retain(|stored| stored.id != *asset);
+        self.tip_arrays.retain(|entry| !entry.key.iter().any(|(id, _)| id == asset));
         self.texture_sets.clear();
         self.clear_preview_stamps();
     }
@@ -6448,37 +6589,37 @@ fn dab_bytes(dabs: &[DabGpu]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(dabs.as_ptr().cast::<u8>(), mem::size_of_val(dabs)) }
 }
 
-fn procedural_watercolor_tip() -> Vec<u8> {
-    procedural_grain(|x, y| {
-        let centered_x = x * 2.0 - 1.0;
-        let centered_y = y * 2.0 - 1.0;
-        let radius = centered_x.hypot(centered_y);
-        let angle = centered_y.atan2(centered_x);
-        // Broad deterministic lobes make an artist-legible, roughly round
-        // silhouette. Low-frequency mottling varies pigment and water load
-        // without the repeated high-frequency lines that expose dab cadence.
-        let boundary = 0.91
-            + 0.032 * (angle * 5.0 + 0.7).sin()
-            + 0.021 * (angle * 9.0 - 1.2).sin()
-            + 0.013 * (angle * 17.0 + 2.1).sin();
-        let silhouette = ((boundary - radius) / 0.045 + 0.5).clamp(0.0, 1.0);
-        let coarse = periodic_value_noise(x, y, 5, 5, 0x63ab_7241);
-        let broad = periodic_value_noise(x, y, 11, 9, 0xa714_2fd3);
-        silhouette * (0.68 + 0.22 * coarse + 0.10 * broad)
-    })
-}
-
-fn procedural_grain(mut sample: impl FnMut(f32, f32) -> f32) -> Vec<u8> {
-    let size = PROCEDURAL_GRAIN_SIZE as usize;
-    let mut pixels = Vec::with_capacity(size * size);
-    for y in 0..size {
-        for x in 0..size {
-            let normalized_x = (x as f32 + 0.5) / PROCEDURAL_GRAIN_SIZE as f32;
-            let normalized_y = (y as f32 + 0.5) / PROCEDURAL_GRAIN_SIZE as f32;
-            pixels.push((sample(normalized_x, normalized_y) * 255.0).round() as u8);
+fn resample_r8_square(src: &[u8], src_w: u32, src_h: u32, side: u32) -> Vec<u8> {
+    if src_w == side && src_h == side && src.len() == (side as usize) * (side as usize) {
+        return src.to_vec();
+    }
+    let mut out = vec![0u8; (side as usize) * (side as usize)];
+    if src_w == 0 || src_h == 0 || src.len() < (src_w as usize) * (src_h as usize) {
+        return out;
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dst = side as usize;
+    for y in 0..dst {
+        let fy = ((y as f32 + 0.5) / dst as f32 * sh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = fy - y0 as f32;
+        for x in 0..dst {
+            let fx = ((x as f32 + 0.5) / dst as f32 * sw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = fx - x0 as f32;
+            let v00 = f32::from(src[y0 * sw + x0]);
+            let v10 = f32::from(src[y0 * sw + x1]);
+            let v01 = f32::from(src[y1 * sw + x0]);
+            let v11 = f32::from(src[y1 * sw + x1]);
+            let v = (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                + (v01 * (1.0 - wx) + v11 * wx) * wy;
+            out[y * dst + x] = v.round().clamp(0.0, 255.0) as u8;
         }
     }
-    pixels
+    out
 }
 
 fn periodic_value_noise(

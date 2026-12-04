@@ -220,6 +220,7 @@ command-flip-vertical = Balik tampilan secara vertikal
 
 command-settings = Preferensi
 command-edit-brush = Edit Kuas…
+command-reset-brush = Atur Ulang Kuas
 
 command-toggle-theme = Mode Gelap
 

@@ -1,0 +1,583 @@
+use crate::color::SampleDepth;
+use crate::color::source::{SourceChannels, SourceImage};
+use crate::{
+    BRISTLE_LINES_TIP_ASSET, LEAF_TIP_ASSET, NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET,
+    SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET, WATERCOLOR_TIP_TEXTURE_ASSET,
+};
+use sha2::{Digest, Sha256};
+
+pub const TIP_MASK_SIZE: u32 = 256;
+pub const TIP_PREVIEW_SIZE: u32 = 64;
+pub const MAX_TIP_SIDE: u32 = 512;
+pub const TIP_ASSET_PREFIX: &str = "tip://";
+
+pub const BUILTIN_TIPS: [&str; 7] = [
+    ROUGH_BLOB_TIP_ASSET,
+    SPLATTER_TIP_ASSET,
+    BRISTLE_LINES_TIP_ASSET,
+    NARROW_ELLIPSE_TIP_ASSET,
+    LEAF_TIP_ASSET,
+    SCATTERED_DOTS_TIP_ASSET,
+    WATERCOLOR_TIP_TEXTURE_ASSET,
+];
+
+pub fn is_builtin_tip(asset: &str) -> bool {
+    BUILTIN_TIPS.contains(&asset)
+}
+
+pub fn tip_asset_id(id: &str) -> String {
+    format!("{TIP_ASSET_PREFIX}{id}")
+}
+
+pub fn tip_id_from_asset(asset: &str) -> Option<&str> {
+    asset.strip_prefix(TIP_ASSET_PREFIX)
+}
+
+pub fn tip_identity(width: u32, height: u32, pixels: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"capy-tip-v1");
+    hash.update(width.to_le_bytes());
+    hash.update(height.to_le_bytes());
+    hash.update(pixels);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let pixels = match asset {
+        ROUGH_BLOB_TIP_ASSET => procedural_rough_blob(),
+        SPLATTER_TIP_ASSET => procedural_splatter(),
+        BRISTLE_LINES_TIP_ASSET => procedural_bristle_lines(),
+        NARROW_ELLIPSE_TIP_ASSET => procedural_narrow_ellipse(),
+        LEAF_TIP_ASSET => procedural_leaf(),
+        SCATTERED_DOTS_TIP_ASSET => procedural_scattered_dots(),
+        WATERCOLOR_TIP_TEXTURE_ASSET => procedural_watercolor_tip(),
+        _ => return None,
+    };
+    Some((TIP_MASK_SIZE, TIP_MASK_SIZE, pixels))
+}
+
+pub fn builtin_tip_preview(asset: &str) -> Option<Vec<u8>> {
+    let (w, h, pixels) = builtin_tip_pixels(asset)?;
+    Some(tip_preview_pixels(w, h, &pixels))
+}
+
+pub fn tip_preview_pixels(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    let out_size = TIP_PREVIEW_SIZE as usize;
+    if width == 0 || height == 0 || pixels.len() < (width as usize).saturating_mul(height as usize) {
+        return vec![0; out_size * out_size];
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; out_size * out_size];
+    for py in 0..out_size {
+        let y0 = (py * h) / out_size;
+        let y1 = (((py + 1) * h) / out_size).max(y0 + 1).min(h);
+        for px in 0..out_size {
+            let x0 = (px * w) / out_size;
+            let x1 = (((px + 1) * w) / out_size).max(x0 + 1).min(w);
+            let mut sum = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * w;
+                for sx in x0..x1 {
+                    sum += u32::from(pixels[row + sx]);
+                    count += 1;
+                }
+            }
+            out[py * out_size + px] = ((sum + count / 2) / count.max(1)).min(255) as u8;
+        }
+    }
+    out
+}
+
+pub fn tip_mask_from_source(
+    source: &SourceImage,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let interpretation = &source.interpretation;
+    if interpretation.channels == SourceChannels::Cmyk {
+        return Err(crate::paper::CMYK.into());
+    }
+    let src_w = source.extent[0];
+    let src_h = source.extent[1];
+    if src_w == 0 || src_h == 0 {
+        return Err("Tip image has no pixels".into());
+    }
+    let channels = interpretation.channels.count();
+    let has_alpha = matches!(interpretation.channels, SourceChannels::GrayAlpha | SourceChannels::Rgba);
+    let depth = interpretation.depth;
+    let max_dim = src_w.max(src_h);
+    let side = max_dim.clamp(1, MAX_TIP_SIDE);
+    let scale = f64::from(side) / f64::from(max_dim);
+    let scaled_w = (f64::from(src_w) * scale).round().clamp(1.0, f64::from(side)) as usize;
+    let scaled_h = (f64::from(src_h) * scale).round().clamp(1.0, f64::from(side)) as usize;
+    let offset_x = (side as usize - scaled_w) / 2;
+    let offset_y = (side as usize - scaled_h) / 2;
+
+    let mut alpha_accum = vec![0.0_f64; (side as usize) * (side as usize)];
+    let mut luma_accum = vec![0.0_f64; (side as usize) * (side as usize)];
+    let mut counts = vec![0u32; (side as usize) * (side as usize)];
+    let mut any_transparent = false;
+
+    let mut rows = source.rows();
+    let mut bytes = vec![0u8; source.row_bytes()];
+
+    let sample_at = |bytes: &[u8], index: usize| -> f32 {
+        match depth {
+            SampleDepth::U8 => f32::from(bytes[index]) / 255.0,
+            SampleDepth::U16 => {
+                f32::from(u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]])) / 65535.0
+            }
+            SampleDepth::F16 => crate::color::srgb_encode(
+                half::f16::from_bits(u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]))
+                    .to_f32()
+                    .clamp(0.0, 1.0),
+            ),
+            SampleDepth::F32 => crate::color::srgb_encode(
+                f32::from_le_bytes(bytes[4 * index..4 * index + 4].try_into().unwrap())
+                    .clamp(0.0, 1.0),
+            ),
+        }
+    };
+
+    if src_w >= scaled_w as u32 && src_h >= scaled_h as u32 {
+        for sy in 0..src_h {
+            if sy % 32 == 0 && cancelled() {
+                return Err("Tip import cancelled".into());
+            }
+            rows.read(sy, &mut bytes)?;
+            let dy = offset_y + ((u64::from(sy) * scaled_h as u64) / u64::from(src_h)) as usize;
+            let row_base = dy.min(side as usize - 1) * side as usize;
+            for sx in 0..src_w {
+                let at = sx as usize * channels;
+                let (luma, alpha) = match channels {
+                    1 => (sample_at(&bytes, at), 1.0),
+                    2 => (sample_at(&bytes, at), sample_at(&bytes, at + 1)),
+                    3 => (
+                        0.2126 * sample_at(&bytes, at)
+                            + 0.7152 * sample_at(&bytes, at + 1)
+                            + 0.0722 * sample_at(&bytes, at + 2),
+                        1.0,
+                    ),
+                    _ => (
+                        0.2126 * sample_at(&bytes, at)
+                            + 0.7152 * sample_at(&bytes, at + 1)
+                            + 0.0722 * sample_at(&bytes, at + 2),
+                        sample_at(&bytes, at + 3),
+                    ),
+                };
+                if has_alpha && alpha < 0.995 {
+                    any_transparent = true;
+                }
+                let dx = offset_x + ((u64::from(sx) * scaled_w as u64) / u64::from(src_w)) as usize;
+                let dst = row_base + dx.min(side as usize - 1);
+                alpha_accum[dst] += f64::from(alpha.clamp(0.0, 1.0));
+                luma_accum[dst] += f64::from((1.0 - luma).clamp(0.0, 1.0));
+                counts[dst] += 1;
+            }
+        }
+    } else {
+        let mut src_alpha = vec![1.0_f32; (src_w as usize) * (src_h as usize)];
+        let mut src_ink = vec![0.0_f32; (src_w as usize) * (src_h as usize)];
+        for sy in 0..src_h {
+            if sy % 32 == 0 && cancelled() {
+                return Err("Tip import cancelled".into());
+            }
+            rows.read(sy, &mut bytes)?;
+            let row_base = sy as usize * src_w as usize;
+            for sx in 0..src_w {
+                let at = sx as usize * channels;
+                let (luma, alpha) = match channels {
+                    1 => (sample_at(&bytes, at), 1.0),
+                    2 => (sample_at(&bytes, at), sample_at(&bytes, at + 1)),
+                    3 => (
+                        0.2126 * sample_at(&bytes, at)
+                            + 0.7152 * sample_at(&bytes, at + 1)
+                            + 0.0722 * sample_at(&bytes, at + 2),
+                        1.0,
+                    ),
+                    _ => (
+                        0.2126 * sample_at(&bytes, at)
+                            + 0.7152 * sample_at(&bytes, at + 1)
+                            + 0.0722 * sample_at(&bytes, at + 2),
+                        sample_at(&bytes, at + 3),
+                    ),
+                };
+                if has_alpha && alpha < 0.995 {
+                    any_transparent = true;
+                }
+                src_alpha[row_base + sx as usize] = alpha.clamp(0.0, 1.0);
+                src_ink[row_base + sx as usize] = (1.0 - luma).clamp(0.0, 1.0);
+            }
+        }
+        for dy in 0..scaled_h {
+            let fy = ((dy as f64 + 0.5) / scaled_h as f64 * f64::from(src_h) - 0.5)
+                .clamp(0.0, f64::from(src_h - 1));
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h as usize - 1);
+            let wy = fy - y0 as f64;
+            let dst_row = (offset_y + dy) * side as usize;
+            for dx in 0..scaled_w {
+                let fx = ((dx as f64 + 0.5) / scaled_w as f64 * f64::from(src_w) - 0.5)
+                    .clamp(0.0, f64::from(src_w - 1));
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w as usize - 1);
+                let wx = fx - x0 as f64;
+                let bilerp = |buf: &[f32]| -> f64 {
+                    let v00 = f64::from(buf[y0 * src_w as usize + x0]);
+                    let v10 = f64::from(buf[y0 * src_w as usize + x1]);
+                    let v01 = f64::from(buf[y1 * src_w as usize + x0]);
+                    let v11 = f64::from(buf[y1 * src_w as usize + x1]);
+                    (v00 * (1.0 - wx) + v10 * wx) * (1.0 - wy)
+                        + (v01 * (1.0 - wx) + v11 * wx) * wy
+                };
+                let dst = dst_row + offset_x + dx;
+                alpha_accum[dst] = bilerp(&src_alpha);
+                luma_accum[dst] = bilerp(&src_ink);
+                counts[dst] = 1;
+            }
+        }
+    }
+
+    let use_alpha = has_alpha && any_transparent;
+    let pixels = counts
+        .into_iter()
+        .enumerate()
+        .map(|(i, count)| {
+            if count == 0 {
+                0
+            } else {
+                let sum = if use_alpha { alpha_accum[i] } else { luma_accum[i] };
+                ((sum / f64::from(count)).clamp(0.0, 1.0) * 255.0).round() as u8
+            }
+        })
+        .collect();
+    Ok((side, side, pixels))
+}
+
+pub fn encode_tip_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > MAX_TIP_SIDE || height > MAX_TIP_SIDE {
+        return Err("Invalid tip mask dimensions".into());
+    }
+    if pixels.len() != (width as usize) * (height as usize) {
+        return Err("Tip mask size mismatch".into());
+    }
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(pixels).map_err(|e| e.to_string())?;
+    }
+    Ok(bytes)
+}
+
+pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let info = reader.info();
+    if info.color_type != png::ColorType::Grayscale
+        || info.bit_depth != png::BitDepth::Eight
+        || info.width == 0
+        || info.height == 0
+        || info.width > MAX_TIP_SIDE
+        || info.height > MAX_TIP_SIDE
+    {
+        return Err("Not a stored tip image".into());
+    }
+    let (width, height) = (info.width, info.height);
+    let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
+    while let Some(row) = reader.next_row().map_err(|e| e.to_string())? {
+        pixels.extend_from_slice(row.data());
+    }
+    if pixels.len() != (width as usize) * (height as usize) {
+        return Err("Stored tip image is truncated".into());
+    }
+    Ok((width, height, pixels))
+}
+
+fn procedural_mask(mut sample: impl FnMut(f32, f32) -> f32) -> Vec<u8> {
+    let size = TIP_MASK_SIZE as usize;
+    let mut pixels = Vec::with_capacity(size * size);
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / TIP_MASK_SIZE as f32;
+            let ny = (y as f32 + 0.5) / TIP_MASK_SIZE as f32;
+            pixels.push((sample(nx, ny).clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+    pixels
+}
+
+fn lattice_noise(x: u32, y: u32, seed: u32) -> f32 {
+    let mut value = x
+        .wrapping_mul(0x9e37_79b9)
+        .wrapping_add(y.wrapping_mul(0x85eb_ca6b))
+        ^ seed;
+    value ^= value >> 16;
+    value = value.wrapping_mul(0x7feb_352d);
+    value ^= value >> 15;
+    value = value.wrapping_mul(0x846c_a68b);
+    value ^= value >> 16;
+    (value & 0x00ff_ffff) as f32 / 0x00ff_ffff_u32 as f32
+}
+
+fn periodic_value_noise(nx: f32, ny: f32, cells_x: u32, cells_y: u32, seed: u32) -> f32 {
+    let grid_x = nx * cells_x as f32;
+    let grid_y = ny * cells_y as f32;
+    let x0 = grid_x.floor() as u32 % cells_x;
+    let y0 = grid_y.floor() as u32 % cells_y;
+    let x1 = (x0 + 1) % cells_x;
+    let y1 = (y0 + 1) % cells_y;
+    let fx = grid_x.fract();
+    let fy = grid_y.fract();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let top = lattice_noise(x0, y0, seed)
+        + (lattice_noise(x1, y0, seed) - lattice_noise(x0, y0, seed)) * sx;
+    let bottom = lattice_noise(x0, y1, seed)
+        + (lattice_noise(x1, y1, seed) - lattice_noise(x0, y1, seed)) * sx;
+    top + (bottom - top) * sy
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn procedural_watercolor_tip() -> Vec<u8> {
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let radius = cx.hypot(cy);
+        let angle = cy.atan2(cx);
+        let boundary = 0.91
+            + 0.032 * (angle * 5.0 + 0.7).sin()
+            + 0.021 * (angle * 9.0 - 1.2).sin()
+            + 0.013 * (angle * 17.0 + 2.1).sin();
+        let silhouette = ((boundary - radius) / 0.045 + 0.5).clamp(0.0, 1.0);
+        let coarse = periodic_value_noise(x, y, 5, 5, 0x63ab_7241);
+        let broad = periodic_value_noise(x, y, 11, 9, 0xa714_2fd3);
+        silhouette * (0.68 + 0.22 * coarse + 0.10 * broad)
+    })
+}
+
+fn procedural_rough_blob() -> Vec<u8> {
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let r = cx.hypot(cy);
+        let a = cy.atan2(cx);
+        let n1 = periodic_value_noise(x, y, 6, 6, 0x19a3_5b21);
+        let n2 = periodic_value_noise(x, y, 16, 16, 0x73c9_2e41);
+        let n3 = periodic_value_noise(x, y, 32, 32, 0xb14f_89a7);
+        let boundary = 0.80
+            + 0.075 * (a * 3.0 + 0.4).sin()
+            + 0.048 * (a * 7.0 - 1.1).cos()
+            + 0.028 * (a * 13.0 + 2.3).sin()
+            + (n1 - 0.5) * 0.14
+            + (n2 - 0.5) * 0.08;
+        let edge = smoothstep(boundary + 0.04, boundary - 0.06, r);
+        let interior = 0.72 + 0.20 * n2 + 0.08 * n3;
+        edge * interior
+    })
+}
+
+fn procedural_splatter() -> Vec<u8> {
+    const DROPS: [(f32, f32, f32, f32, f32); 19] = [
+        (0.00, 0.00, 0.34, 0.28, 0.30),
+        (-0.14, 0.12, 0.22, 0.18, -0.50),
+        (0.18, -0.10, 0.19, 0.15, 0.80),
+        (-0.34, -0.22, 0.14, 0.10, 0.45),
+        (0.42, 0.26, 0.13, 0.09, -0.60),
+        (0.32, -0.44, 0.11, 0.08, 1.10),
+        (-0.46, 0.34, 0.11, 0.08, -0.20),
+        (0.08, 0.54, 0.10, 0.08, 0.15),
+        (-0.18, -0.56, 0.09, 0.07, 0.90),
+        (0.60, -0.06, 0.09, 0.06, -0.40),
+        (-0.62, -0.04, 0.08, 0.06, 0.25),
+        (0.50, 0.52, 0.07, 0.06, -0.90),
+        (-0.54, -0.48, 0.07, 0.05, 0.70),
+        (0.24, 0.72, 0.06, 0.05, 0.10),
+        (-0.32, 0.68, 0.06, 0.04, -0.80),
+        (0.74, -0.34, 0.06, 0.04, 0.35),
+        (-0.72, 0.28, 0.05, 0.04, -0.55),
+        (0.02, -0.78, 0.05, 0.04, 0.00),
+        (0.76, 0.20, 0.05, 0.04, 0.60),
+    ];
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let grain = periodic_value_noise(x, y, 20, 20, 0x4e71_a3b5);
+        let mut cov = 0.0_f32;
+        for (dx, dy, rx, ry, rot) in DROPS {
+            let (s, c) = rot.sin_cos();
+            let px = cx - dx;
+            let py = cy - dy;
+            let lx = (px * c + py * s) / rx;
+            let ly = (-px * s + py * c) / ry;
+            let d = lx.hypot(ly) + (grain - 0.5) * 0.14;
+            cov = cov.max(smoothstep(1.06, 0.84, d));
+        }
+        cov * smoothstep(0.99, 0.92, cx.hypot(cy))
+    })
+}
+
+fn procedural_bristle_lines() -> Vec<u8> {
+    const TUFTS: [(f32, f32, f32, f32); 9] = [
+        (-0.66, 0.05, 0.58, 0.065),
+        (-0.50, -0.04, 0.76, 0.072),
+        (-0.34, 0.03, 0.86, 0.078),
+        (-0.17, -0.02, 0.92, 0.080),
+        (0.00, 0.01, 0.94, 0.082),
+        (0.17, -0.03, 0.91, 0.078),
+        (0.34, 0.02, 0.85, 0.076),
+        (0.51, -0.02, 0.74, 0.070),
+        (0.67, 0.04, 0.56, 0.062),
+    ];
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let wobble = (periodic_value_noise(x, y, 10, 14, 0x2c89_541d) - 0.5) * 0.05;
+        let fine = periodic_value_noise(x, y, 28, 28, 0x91f2_63c7);
+        let mut cov = 0.0_f32;
+        for (ty, ox, half_len, half_thick) in TUFTS {
+            let lx = (cx - ox) / half_len;
+            let ly = (cy - ty + wobble) / half_thick;
+            let d = (lx * lx + ly * ly).sqrt();
+            let tip_taper = smoothstep(1.02, 0.72, d);
+            cov = cov.max(tip_taper * (0.76 + 0.24 * fine));
+        }
+        cov * smoothstep(0.99, 0.91, cx.hypot(cy))
+    })
+}
+
+fn procedural_narrow_ellipse() -> Vec<u8> {
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let d = (cx / 0.94).hypot(cy / 0.28);
+        smoothstep(1.02, 0.90, d)
+    })
+}
+
+fn procedural_leaf() -> Vec<u8> {
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let u = cx / 0.92;
+        if u.abs() >= 1.02 {
+            return 0.0;
+        }
+        let bend = 0.05 * (1.0 - u * u);
+        let vy = cy - bend;
+        let profile = (1.0 - u * u).max(0.0).powf(0.85) * 0.50 * (1.0 - 0.18 * u);
+        let tooth = 1.0 + 0.045 * ((u * 14.0).sin());
+        let width = (profile * tooth).max(0.001);
+        let dist = vy.abs() / width;
+        let body = smoothstep(1.03, 0.88, dist) * smoothstep(1.01, 0.92, u.abs());
+        let vein = 1.0 - 0.14 * smoothstep(0.06, 0.0, vy.abs());
+        let grain = 0.90 + 0.10 * periodic_value_noise(x, y, 16, 16, 0x55a1_9c33);
+        body * vein * grain
+    })
+}
+
+fn procedural_scattered_dots() -> Vec<u8> {
+    const DOTS: [(f32, f32, f32, f32); 18] = [
+        (0.00, 0.04, 0.14, 1.00),
+        (-0.34, -0.20, 0.13, 0.95),
+        (0.32, -0.26, 0.12, 0.92),
+        (0.28, 0.30, 0.13, 0.96),
+        (-0.30, 0.34, 0.11, 0.90),
+        (0.02, -0.48, 0.11, 0.88),
+        (-0.58, 0.06, 0.11, 0.86),
+        (0.58, 0.02, 0.10, 0.88),
+        (-0.04, 0.58, 0.10, 0.85),
+        (-0.52, -0.46, 0.09, 0.80),
+        (0.52, -0.48, 0.09, 0.82),
+        (0.54, 0.48, 0.09, 0.80),
+        (-0.50, 0.52, 0.08, 0.78),
+        (0.16, -0.18, 0.08, 0.92),
+        (-0.18, 0.12, 0.08, 0.90),
+        (0.08, 0.34, 0.07, 0.84),
+        (-0.74, -0.18, 0.07, 0.74),
+        (0.74, 0.22, 0.07, 0.74),
+    ];
+    procedural_mask(|x, y| {
+        let cx = x * 2.0 - 1.0;
+        let cy = y * 2.0 - 1.0;
+        let mut cov = 0.0_f32;
+        for (dx, dy, r, weight) in DOTS {
+            let d = (cx - dx).hypot(cy - dy) / r;
+            cov = cov.max(smoothstep(1.06, 0.78, d) * weight);
+        }
+        cov * smoothstep(0.99, 0.92, cx.hypot(cy))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::source::{SourceBuilder, SourceInterpretation};
+
+    #[test]
+    fn builtin_tips_are_distinct_non_empty_and_previewable() {
+        let mut hashes = std::collections::BTreeSet::new();
+        for asset in BUILTIN_TIPS {
+            let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in tip pixels");
+            assert_eq!((w, h), (TIP_MASK_SIZE, TIP_MASK_SIZE));
+            assert_eq!(pixels.len(), (w * h) as usize);
+            assert!(pixels.iter().copied().max().unwrap_or(0) >= 200, "{asset} has strong coverage");
+            assert!(pixels.iter().copied().min().unwrap_or(255) == 0, "{asset} has transparent margin");
+            let preview = builtin_tip_preview(asset).expect("built-in preview");
+            assert_eq!(preview.len(), (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+            assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
+        }
+    }
+
+    #[test]
+    fn source_conversion_uses_alpha_when_transparent_and_inverted_luma_when_opaque() {
+        let rgba_interp = SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: SampleDepth::U8,
+            profile: Default::default(),
+            profile_assumed: false,
+        };
+        let mut rgba = SourceBuilder::new([16, 8], rgba_interp, 1 << 20).unwrap();
+        for y in 0..8 {
+            let row: Vec<u8> = (0..16)
+                .flat_map(|x| if x >= 4 && x < 12 && y >= 2 && y < 6 { [255, 255, 255, 255] } else { [0, 0, 0, 0] })
+                .collect();
+            rgba.push_row(&row).unwrap();
+        }
+        let rgba_img = rgba.finish().unwrap();
+        let (w, h, pixels) = tip_mask_from_source(&rgba_img, &|| false).unwrap();
+        assert_eq!((w, h), (16, 16));
+        assert_eq!(pixels[8 * 16 + 8], 255);
+        assert_eq!(pixels[0], 0);
+
+        let rgb_interp = SourceInterpretation {
+            channels: SourceChannels::Rgb,
+            depth: SampleDepth::U8,
+            profile: Default::default(),
+            profile_assumed: false,
+        };
+        let mut rgb = SourceBuilder::new([16, 16], rgb_interp, 1 << 20).unwrap();
+        for y in 0..16 {
+            let row: Vec<u8> = (0..16)
+                .flat_map(|x| if (4..12).contains(&x) && (4..12).contains(&y) { [0, 0, 0] } else { [255, 255, 255] })
+                .collect();
+            rgb.push_row(&row).unwrap();
+        }
+        let rgb_img = rgb.finish().unwrap();
+        let (w2, h2, pixels2) = tip_mask_from_source(&rgb_img, &|| false).unwrap();
+        assert_eq!((w2, h2), (16, 16));
+        assert_eq!(pixels2[8 * 16 + 8], 255);
+        assert_eq!(pixels2[0], 0);
+
+        let png = encode_tip_png(w2, h2, &pixels2).unwrap();
+        let (dw, dh, decoded) = decode_tip_png(&png).unwrap();
+        assert_eq!((dw, dh, decoded), (w2, h2, pixels2));
+    }
+}

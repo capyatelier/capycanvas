@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, sync::{Arc, Weak}};
 
 pub const PAPER_LIBRARY_ENTRIES: usize = 64;
 pub const PAPER_LIBRARY_BYTES: u64 = 256 * 1024 * 1024;
+pub const TIP_LIBRARY_ENTRIES: usize = 64;
+pub const TIP_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
 const LOADED_IMAGES: usize = 3;
 const MAX_NAME_CHARS: usize = 64;
 
@@ -26,6 +28,8 @@ pub enum PaperRequest {
     Load { id: String },
     Rename { id: String, name: String },
     Delete { id: String },
+    ImportTip,
+    LoadTip { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +123,37 @@ pub fn stored_paper(id: &str, png: &[u8]) -> Result<SourceImage, String> {
     Ok(paper)
 }
 
+pub struct StoredTip {
+    pub name: String,
+    pub png: Vec<u8>,
+    pub preview: Vec<u8>,
+}
+
+pub fn library_tip(source: &SourceImage, cancelled: &dyn Fn() -> bool) -> Result<(u32, u32, Vec<u8>), PaperLibraryError> {
+    layer_core::tip_masks::tip_mask_from_source(source, cancelled).map_err(|error|
+        if error == layer_core::paper::CMYK { PaperLibraryError::Unsupported } else { PaperLibraryError::Failed(error) })
+}
+
+pub fn prepare_tip(id: &str, width: u32, height: u32, pixels: &[u8], name: &str, stored: &[PaperEntry]) -> Result<StoredTip, PaperLibraryError> {
+    let png = layer_core::tip_masks::encode_tip_png(width, height, pixels)?;
+    let total = stored.iter().map(|entry| entry.bytes).sum::<u64>() + png.len() as u64;
+    if stored.len() >= TIP_LIBRARY_ENTRIES || total > TIP_LIBRARY_BYTES { return Err(PaperLibraryError::Full); }
+    Ok(StoredTip {
+        name: paper_name(name).unwrap_or_else(|| id[..8].into()),
+        preview: layer_core::tip_masks::tip_preview_pixels(width, height, pixels),
+        png,
+    })
+}
+
+pub fn stored_tip(id: &str, png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if !valid_paper_id(id) { return Err("Unknown tip image".into()); }
+    let (width, height, pixels) = layer_core::tip_masks::decode_tip_png(png)?;
+    if layer_core::tip_masks::tip_identity(width, height, &pixels) != id {
+        return Err("The stored tip image changed".into());
+    }
+    Ok((width, height, pixels))
+}
+
 pub fn canonical_source(id: &str, source: SourceImage, retained: &[Image]) -> Result<SourceImage, String> {
     let parent = paper_image_id(id).ok_or("Unknown paper")?;
     if let Some(image) = retained.iter().find(|image| image.id() == parent) {
@@ -133,6 +168,9 @@ pub enum PaperResult {
     Entries(Vec<PaperEntry>),
     Loaded(String, SourceImage),
     Imported(Option<u64>, String, SourceImage, Vec<PaperEntry>),
+    TipEntries(Vec<PaperEntry>),
+    TipLoaded(String, u32, u32, Vec<u8>),
+    TipImported(String, u32, u32, Vec<u8>, Vec<PaperEntry>),
 }
 
 /// A library request as captured on the session owner. A request of `None`
@@ -171,6 +209,11 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Ok(PaperResult::Loaded(..)) => Ok(None),
             Ok(PaperResult::Imported(layer, id, image, entries)) if current && !cancelled => self.paper_imported(layer, entries, &id, image).map(Some),
             Ok(PaperResult::Imported(_, _, _, entries)) => self.set_paper_library(entries).map(Some),
+            Ok(PaperResult::TipEntries(entries)) => self.set_tip_library(entries).map(Some),
+            Ok(PaperResult::TipLoaded(id, width, height, pixels)) if !cancelled => self.tip_loaded(&id, width, height, pixels).map(Some),
+            Ok(PaperResult::TipLoaded(..)) => Ok(None),
+            Ok(PaperResult::TipImported(id, width, height, pixels, entries)) if !cancelled => self.tip_imported(entries, &id, width, height, pixels).map(Some),
+            Ok(PaperResult::TipImported(_, _, _, _, entries)) => self.set_tip_library(entries).map(Some),
             Err(_) if cancelled => Ok(None),
             Err(error) => Err(error),
         };
@@ -191,6 +234,19 @@ pub(crate) struct PendingPaper {
     pub image: Option<Image>,
 }
 
+fn builtin_tip_previews() -> &'static [(&'static str, Arc<[u8]>)] {
+    static PREVIEWS: std::sync::OnceLock<Vec<(&'static str, Arc<[u8]>)>> = std::sync::OnceLock::new();
+    PREVIEWS.get_or_init(|| {
+        layer_core::tip_masks::BUILTIN_TIPS
+            .iter()
+            .filter_map(|&asset| {
+                let preview = layer_core::tip_masks::builtin_tip_preview(asset)?;
+                Some((asset, Arc::from(preview)))
+            })
+            .collect()
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct PaperLibrary {
     pub entries: Option<Vec<PaperEntry>>,
@@ -198,6 +254,10 @@ pub(crate) struct PaperLibrary {
     sources: BTreeMap<String, Weak<SourceImage>>,
     pub pending: Option<PendingPaper>,
     pub prepared_default: Option<String>,
+    pub tip_entries: Option<Vec<PaperEntry>>,
+    tips: BTreeMap<String, (u32, u32, Arc<[u8]>)>,
+    pub uploaded_tips: std::collections::BTreeSet<String>,
+    pub requested_tips: std::collections::BTreeSet<String>,
 }
 impl PaperLibrary {
     pub fn inherit(&mut self, previous: &Self) {
@@ -209,6 +269,44 @@ impl PaperLibrary {
             if let Some(source)=self.sources.get(id).and_then(Weak::upgrade) {*image=Image::with_id(image.id(),source);}
         }
         self.prepared_default.clone_from(&previous.prepared_default);
+        self.tip_entries.clone_from(&previous.tip_entries);
+        self.tips.clone_from(&previous.tips);
+        self.uploaded_tips.clear();
+        self.requested_tips.clear();
+    }
+    pub fn set_tip_entries(&mut self, entries: Vec<PaperEntry>) {
+        self.tip_entries = Some(entries);
+    }
+    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Vec<u8>) -> Option<(u32, u32, Arc<[u8]>)> {
+        if !valid_paper_id(id) || width == 0 || height == 0
+            || pixels.len() != (width as usize).saturating_mul(height as usize)
+        {
+            return None;
+        }
+        let shared: Arc<[u8]> = pixels.into();
+        self.tips.insert(id.to_string(), (width, height, shared.clone()));
+        self.requested_tips.remove(id);
+        Some((width, height, shared))
+    }
+    pub fn tip_pixels(&self, id: &str) -> Option<(u32, u32, Arc<[u8]>)> {
+        self.tips.get(id).cloned()
+    }
+    pub fn cached_tips(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+        self.tips
+            .iter()
+            .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
+            .collect()
+    }
+    pub fn tip_preview(&self, id: &str) -> Option<Arc<[u8]>> {
+        if let Some((_, preview)) = builtin_tip_previews().iter().find(|(asset, _)| *asset == id) {
+            return Some(preview.clone());
+        }
+        let raw = layer_core::tip_masks::tip_id_from_asset(id).unwrap_or(id);
+        self.tip_entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.id == raw)
+            .map(|entry| entry.preview.clone())
     }
     pub fn image(&self, id: &str) -> Option<&Image> {
         self.images.iter().find(|(entry, _)| entry == id).map(|(_, image)| image)

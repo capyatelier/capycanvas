@@ -200,6 +200,7 @@ async fn run(capture: &PaperCapture, file: JsValue, localization: &layer_ui::Loc
         }
         Some(PaperRequest::Rename { id, name }) => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "rename", "id": id, "name": name}), none(),None, localization).await?)?),
         Some(PaperRequest::Delete { id }) => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "delete", "id": id}), none(),None, localization).await?)?),
+        Some(PaperRequest::ImportTip | PaperRequest::LoadTip { .. }) => return Err(PaperLibraryError::Unsupported.message(localization)),
     })
 }
 

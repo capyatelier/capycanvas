@@ -337,6 +337,7 @@ pub struct UiSession<R: CanvasRenderer> {
     vector_points: vector_points::VectorPoints,
     figure_options: figures::FigureOptions,
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
+    brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     wet_waits: deferred_edits::WetWaits,
     switch_contacts: deferred_edits::SwitchContacts,
@@ -629,6 +630,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             vector_points: Default::default(),
             figure_options: Default::default(),
             brush_settings: None,
+            brush_pad: None,
             deferred_edits: Default::default(),
             wet_waits: Default::default(),
             switch_contacts: Default::default(),
@@ -2747,6 +2749,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || self.engine.liquify_context().is_some()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
             CommandId::EditBrush => self.brush_editable(),
+            CommandId::ResetBrush => self.brush_editable() && self.tools.has_changes(self.state.brush.preset),
             CommandId::SaveSelectionLayer => idle && self.has_selection(),
             CommandId::ReturnToArtwork | CommandId::ResetMaskColors | CommandId::SwapMaskColors => idle && self.selection_masks.target().is_some(),
             CommandId::MaskOverlayProtected | CommandId::FillSelectionMask | CommandId::ClearSelectionMask => idle && self.selection_masks.target().is_some_and(|t| match t {
@@ -3541,6 +3544,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action } => {
                 self.pressure_curve_action(action); (PRESSURE_CALIBRATION, false)
             }
+            UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { input }, action } => {
+                self.brush_input_curve_action(input, action)?; (BRUSH, false)
+            }
             UiAction::PressureCalibration { action } => {
                 save_settings = self.pressure_action(action); (PRESSURE_CALIBRATION | if save_settings { SETTINGS } else { 0 }, false)
             }
@@ -4232,6 +4238,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::ResetToolSetting { id } => {
                 if id == "liquify_amount" { return self.dispatch(UiAction::SetToolSetting { id, value: 1. }); }
+                if id == "tip_order" {
+                    return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
+                }
                 if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
                     return Err("This setting is not used by the selected tool".into());
                 }
@@ -6259,6 +6268,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let change = self.brush_settings_action(crate::BrushSettingsAction::Open)?;
                 Ok((change.regions, false))
             }
+            CommandId::ResetBrush => {
+                let change = self.brush_settings_action(crate::BrushSettingsAction::ResetAll)?;
+                Ok((change.regions, false))
+            }
             CommandId::Settings | CommandId::KeyboardShortcuts | CommandId::About => {
                 let canceled = self
                     .state
@@ -6459,7 +6472,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn select_brush(&mut self, id: u32) -> Result<(), String> {
-        let brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        self.prepare_brush_tips(&mut brush)?;
         self.cancel_layer_gesture()?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.layer_interaction.tool = LayerCanvasTool::Paint;
@@ -6496,13 +6510,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> Result<(), String> {
+        let preset = self.state.brush.preset;
+        let space = self.engine.document().composition().color.space;
         for (id, value) in edits {
-            let id = tool_settings::stored(id, self.engine.configured_brush());
-            let brush = tool_settings::edit(self.engine.configured_brush(), id, value, &self.state.localization)?;
+            let id = tool_settings::stored(id, self.engine.configured_brush()).to_owned();
+            tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
+            self.tools.set_override(preset, &id, value, &self.state.localization)?;
+            let mut brush = self.tools.brush_in(preset, space)?;
+            self.prepare_brush_tips(&mut brush)?;
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
             self.engine.set_brush(brush).map_err(error)?;
-            self.tools.set_override(self.state.brush.preset, id, value, &self.state.localization)?;
         }
         self.apply_brush()
     }
@@ -6531,7 +6549,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (MessageId::COMMAND_EYEDROPPER, "eyedropper", ColorPickerStyle::Eyedropper),
             ].into_iter().map(|(label, icon, style)| ToolSetItem { enabled: true, disabled_reason: None,
                 label: self.state.localization.text(label), icon, selected: self.state.color_picker.style == style,
-                action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, preview: None,
+                action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, preview: None, changed: false,
             }).collect();
         }
         view.edit = (self.command_flags(CommandId::EditBrush).0
@@ -6558,7 +6576,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn paint_setting_applies(&self, id: &str) -> bool {
-        (id != "smoothing_strength" || self.smoothing_available()) && self.applies_to_paths(id)
+        (id != "smoothing_strength" || self.smoothing_available())
+            && (self.state.brush.tool != Tool::Eraser || !tool_settings::is_color_setting(id))
+            && self.applies_to_paths(id)
     }
 
     fn refresh_tools(&mut self) {
@@ -6681,8 +6701,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
-            tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
-                .into_iter().filter(|control| self.paint_setting_applies(control.id)).collect()
+            let editor = CommandId::EditBrush.available_on(self.state.platform);
+            let brush = self.engine.configured_brush();
+            tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
+                .into_iter()
+                .filter(|control| (editor || !tool_settings::editor_only(control.id)) && self.paint_setting_applies(control.id))
+                .map(|control| if editor { control.with_pen_dynamics(brush, &self.state.localization) } else { control })
+                .collect()
         } else if let LayerCanvasTool::Figure { shape, paint } = self.layer_interaction.tool {
             tool_settings::controls(self.state.brush.base, self.engine.configured_brush(), &self.state.localization)
                 .into_iter()
@@ -6730,7 +6755,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.key_settings = (self.brush_editable() && CommandId::EditBrush.available_on(self.state.platform)).then(|| {
             tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
         });
-        self.state.tool_actions.extend(self.state.key_settings.is_some().then_some(ToolSettingAction { command: CommandId::EditBrush, checkable: false }));
+        if self.state.key_settings.is_some() {
+            self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction { command, checkable: false }));
+        }
         if self.layer_interaction.tool.selection_tool().is_some() && !self.selection_brush_active() {
             let mut edges=self.selection_tools.options.edge_controls(&self.state.localization)
                 .into_iter().map(ToolSetting::ungrouped).collect::<Vec<_>>();
@@ -11273,6 +11300,7 @@ mod tests {
     #[test]
     fn tool_edits_preserve_other_parameters_and_the_live_stroke() {
         let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
         let original = s.engine.configured_brush().clone();
         let mut active = original.clone();
         let [a, b, ..] = s.state.camera.document_to_surface();

@@ -322,6 +322,7 @@ workspace-tool-description-fit-canvas = Вписать весь рисунок �
 workspace-tool-description-actual-pixels = Показать один пиксель изображения на пиксель экрана
 workspace-tool-description-settings = Открыть настройки приложения
 workspace-tool-description-edit-brush = Изменить все настройки выбранной кисти
+workspace-tool-description-reset-brush = Вернуть выбранной кисти настройки по умолчанию
 workspace-tool-description-toggle-theme = Переключить светлую и тёмную тему
 workspace-tool-description-add-layer = Создать новый рисованный слой
 workspace-tool-description-delete-layer = Удалить активный слой

@@ -112,6 +112,7 @@ command-flip-horizontal = Rifletti vista orizzontalmente
 command-flip-vertical = Rifletti vista verticalmente
 command-settings = Preferenze
 command-edit-brush = Modifica pennello…
+command-reset-brush = Ripristina pennello
 command-toggle-theme = Modalità scura
 command-add-layer = Nuovo livello
 command-delete-layer = Elimina livello

@@ -30,6 +30,7 @@ pub use contact_presets::CONTACT_BRUSH_PRESETS;
 mod effect_catalog;
 mod effects;
 pub mod paper;
+pub mod tip_masks;
 mod gradient;
 pub mod lut3d;
 pub use lut3d::Lut3d;
@@ -102,7 +103,8 @@ pub use color_history::{ColorTransition, PreparedColorTransition};
 pub use project::{ProjectAsset, ProjectAssetFormat, ProjectLimits};
 
 pub use presets::{
-    DefaultBrushPreset,
+    BRISTLE_LINES_TIP_ASSET, DefaultBrushPreset, LEAF_TIP_ASSET, NARROW_ELLIPSE_TIP_ASSET,
+    ROUGH_BLOB_TIP_ASSET, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
     WATERCOLOR_TIP_TEXTURE_ASSET, WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
     WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET, WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET,
     WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET, default_brush,
@@ -305,6 +307,7 @@ pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
 pub const MAX_BRUSH_MAPPINGS: usize = 32;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
 pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
+pub const MAX_BRUSH_TIP_IMAGES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
@@ -427,12 +430,57 @@ impl BrushMapping {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum BrushTipOrder {
+    #[default]
+    Repeat = 0,
+    Reverse = 1,
+    Random = 2,
+    Once = 3,
+}
+
+impl BrushTipOrder {
+    pub const ALL: [Self; 4] = [Self::Repeat, Self::Reverse, Self::Random, Self::Once];
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BrushTip {
     AnalyticEllipse,
     /// Content-addressed single-channel mask. The render backend prepares it
     /// as an R8 texture before a frame references the brush.
     Mask(AssetId),
+    Masks {
+        assets: Arc<[AssetId]>,
+        #[serde(default)]
+        order: BrushTipOrder,
+    },
+}
+
+impl BrushTip {
+    pub fn is_mask(&self) -> bool {
+        !matches!(self, Self::AnalyticEllipse)
+    }
+
+    pub fn assets(&self) -> &[AssetId] {
+        match self {
+            Self::AnalyticEllipse => &[],
+            Self::Mask(id) => std::slice::from_ref(id),
+            Self::Masks { assets, .. } => assets,
+        }
+    }
+
+    pub fn primary_asset(&self) -> Option<&AssetId> {
+        self.assets().first()
+    }
+
+    pub fn order(&self) -> BrushTipOrder {
+        match self {
+            Self::Masks { order, .. } => *order,
+            Self::AnalyticEllipse | Self::Mask(_) => BrushTipOrder::Repeat,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1160,9 +1208,14 @@ impl BrushSnapshot {
             return Err(BrushError::InvalidBase);
         }
         self.validate_advanced()?;
+        if let BrushTip::Masks { assets, .. } = &self.tip
+            && (assets.is_empty() || assets.len() > MAX_BRUSH_TIP_IMAGES)
+        {
+            return Err(BrushError::InvalidAdvanced);
+        }
         if let Some(contact) = self.contact {
             contact.validate()?;
-            if (contact.paper > 0.0 && self.grain.is_none()) || matches!(self.tip, BrushTip::Mask(_)) {
+            if (contact.paper > 0.0 && self.grain.is_none()) || self.tip.is_mask() {
                 return Err(BrushError::InvalidAdvanced);
             }
         }

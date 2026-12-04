@@ -112,6 +112,7 @@ command-flip-horizontal = Inverter visualização horizontalmente
 command-flip-vertical = Inverter visualização verticalmente
 command-settings = Preferências
 command-edit-brush = Editar pincel…
+command-reset-brush = Redefinir pincel
 command-toggle-theme = Modo escuro
 command-add-layer = Nova camada
 command-delete-layer = Excluir camada

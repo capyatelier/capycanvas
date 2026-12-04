@@ -320,6 +320,7 @@ workspace-tool-description-fit-canvas = 在可用空间中显示整幅绘画
 workspace-tool-description-actual-pixels = 每个图像像素对应一个屏幕像素
 workspace-tool-description-settings = 打开应用首选项
 workspace-tool-description-edit-brush = 更改所选画笔的所有设置
+workspace-tool-description-reset-brush = 将所选画笔恢复为默认设置
 workspace-tool-description-toggle-theme = 在浅色和深色外观之间切换
 workspace-tool-description-add-layer = 创建新的绘画图层
 workspace-tool-description-delete-layer = 删除当前图层

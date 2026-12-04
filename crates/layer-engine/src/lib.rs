@@ -19,7 +19,7 @@ pub use vector_stroke::{VectorStroke, Sample as VectorSample, polyline, fit_poly
 pub mod prediction_bench;
 pub mod recording;
 
-pub use brush::{DabGenerator, can_taper};
+pub use brush::{DabGenerator, can_taper, supports_timed_emission, supports_tip_variation};
 pub use canvas::{written_paint, CanvasEngine, EngineError, EngineMetrics, ScenePreview, StrokeRefusal, WetCapture, WetCaptureError};
 pub use feedback::{FeedbackConfigError, InstantFeedbackConfig};
 pub use input::{

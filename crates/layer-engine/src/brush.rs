@@ -179,6 +179,19 @@ fn can_paint(brush: &BrushSnapshot) -> bool {
     if brush.execution == layer_core::BrushExecution::Liquify { brush.deform.strength > 0. } else { brush.flow > 0. && brush.opacity > 0. }
 }
 
+pub fn supports_timed_emission(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp()
+        || (brush.execution == layer_core::BrushExecution::Liquify
+            && brush.deform.mode != layer_core::LiquifyMode::Push)
+}
+
+pub fn supports_tip_variation(brush: &BrushSnapshot) -> bool {
+    matches!(
+        brush.execution_class(),
+        layer_core::BrushExecution::Dry | layer_core::BrushExecution::Watercolor
+    ) && brush.contact.is_none_or(|c| c.dry.is_none() && c.bristles.is_none())
+}
+
 fn liquify_skipped(dab: Dab, brush: &BrushSnapshot) -> bool {
     brush.execution == layer_core::BrushExecution::Liquify && (dab.material[3] <= 0. || match brush.deform.mode {
         layer_core::LiquifyMode::Push => dab.motion == [0.; 2],
@@ -522,12 +535,12 @@ impl DabGenerator {
     }
 
     pub(crate) fn append_rest(&mut self, silence_micros: u32, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Option<Rect> {
-        if !can_paint(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return None; }
+        if !can_paint(brush) || !supports_timed_emission(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return None; }
         self.spray_for(silence_micros, brush, output)
     }
 
     fn track_spray_rest(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
-        if brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return Rect::EMPTY; }
+        if !supports_timed_emission(brush) || brush.path.continuous_rate_hz <= 0.0 || self.taper.is_some() { return Rect::EMPTY; }
         let epsilon = 3. / brush.stabilization.input_scale;
         match &mut self.spray_rest {
             Some(rest) if (point.position.x - rest.anchor.x).hypot(point.position.y - rest.anchor.y) < epsilon => rest.latest = point,
@@ -1221,12 +1234,18 @@ impl DabGenerator {
         } else {
             point.direction_unwrapped * std::f32::consts::TAU
         };
-        let along = finite_or(values.scatter_along, 0.0)
-            .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
-            * diameter;
-        let across = finite_or(values.scatter_across, 0.0)
-            .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
-            * diameter;
+        let (along, across) = if brush.is_stamp() {
+            (
+                finite_or(values.scatter_along, 0.0)
+                    .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
+                    * diameter,
+                finite_or(values.scatter_across, 0.0)
+                    .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
+                    * diameter,
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let (sin, cos) = direction.sin_cos();
         let center = Point {
             x: point.position().x + cos.mul_add(along, -sin * across),
@@ -1331,9 +1350,15 @@ impl DabGenerator {
                         (dab_index & 0xffffff) as f32, evaluation.edge_normal[0], evaluation.edge_normal[1]]
                 } else { [0.; 4] },
             },
-            spacing: if brush.contact.is_some_and(|c| c.dry.is_some()) { 0. } else { (finite_or(values.spacing, brush.spacing)
-                * (1.0 + signed_unit(hash32(variant ^ 0x7f4a_7c15)) * brush.path.spacing_jitter))
-                .max(0.005) },
+            spacing: if brush.contact.is_some() {
+                0.
+            } else if brush.is_stamp() {
+                (finite_or(values.spacing, brush.spacing)
+                    * (1.0 + signed_unit(hash32(variant ^ 0x7f4a_7c15)) * brush.path.spacing_jitter))
+                    .max(0.005)
+            } else {
+                finite_or(values.spacing, brush.spacing).max(0.005)
+            },
             direction_radians: direction,
             grain_direction_radians,
             values,
@@ -1406,21 +1431,21 @@ impl DabGenerator {
     }
 
     fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
-        let maximum = (finite_or(evaluated.values.count, f32::from(brush.shape.count))
-            .round()
-            .clamp(1.0, f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)) as u8)
-            .max(1);
-        let minimum = ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
         let stamp = brush.is_stamp();
-        let count = if minimum == maximum {
-            maximum
-        } else {
-            let count_roll = if stamp {
-                stamp_dab_seed(self.stroke_seed, evaluated.index, u32::MAX)
+        let count = if stamp {
+            let maximum = (finite_or(evaluated.values.count, f32::from(brush.shape.count))
+                .round()
+                .clamp(1.0, f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)) as u8)
+                .max(1);
+            let minimum = ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
+            if minimum == maximum {
+                maximum
             } else {
-                self.next_random()
-            };
-            minimum + (count_roll % u32::from(maximum - minimum + 1)) as u8
+                let count_roll = stamp_dab_seed(self.stroke_seed, evaluated.index, u32::MAX);
+                minimum + (count_roll % u32::from(maximum - minimum + 1)) as u8
+            }
+        } else {
+            1
         };
         let copy_seed = self.rng;
         for particle in 0..count {
@@ -1437,6 +1462,7 @@ impl DabGenerator {
                     evaluated.grain_direction_radians,
                     brush.diameter,
                 );
+                dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
             } else if brush.contact.is_some() {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab);
             }
@@ -1468,16 +1494,17 @@ impl DabGenerator {
 
     fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> Dab {
         let mut dab = evaluated.dab;
+        let stamp = brush.is_stamp();
         let diameter = dab.radii[0] * 2.0;
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
             && !matches!(brush.deform.mode, layer_core::LiquifyMode::Crystals | layer_core::LiquifyMode::Reconstruct)
             { brush.deform.distortion * 0.1 } else { 0. };
-        let max_along =
-            (brush.path.jitter_along + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
-        let max_across =
-            (brush.path.jitter_across + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
-        let bias = brush.path.particle_bias.clamp(-1.0, 1.0);
-        let (along, across) = if brush.path.scatter_radial {
+        let jitter_along = if stamp { brush.path.jitter_along } else { 0.0 };
+        let jitter_across = if stamp { brush.path.jitter_across } else { 0.0 };
+        let max_along = (jitter_along + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
+        let max_across = (jitter_across + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
+        let bias = if stamp { brush.path.particle_bias.clamp(-1.0, 1.0) } else { 0.0 };
+        let (along, across) = if stamp && brush.path.scatter_radial {
             let rx = if max_along > 0.0 { max_along } else { max_across };
             let ry = if max_across > 0.0 { max_across } else { max_along };
             let angle = hash_to_unit(hash32(variant ^ 0x68bc_21eb)) * std::f32::consts::TAU;
@@ -1505,28 +1532,34 @@ impl DabGenerator {
         dab.center.x += cos.mul_add(along, -sin * across);
         dab.center.y += sin.mul_add(along, cos * across);
 
-        let size = size_jitter(brush, variant);
-        dab.radii[0] *= size;
-        dab.radii[1] *= size;
+        if supports_tip_variation(brush) {
+            let size = size_jitter(brush, variant);
+            dab.radii[0] *= size;
+            dab.radii[1] *= size;
 
-        let rotation = signed_unit(hash32(variant ^ 0x967a_889b))
-            * brush.shape.rotation_jitter
-            * std::f32::consts::TAU;
-        let current = dab.rotation[1].atan2(dab.rotation[0]) + rotation;
-        let (rotation_sin, rotation_cos) = current.sin_cos();
-        dab.rotation = [rotation_cos, rotation_sin];
-        dab.texture_sign = [
-            if hash_to_unit(hash32(variant ^ 0xa511_e9b3)) < brush.shape.flip_x_probability {
-                -1.0
-            } else {
-                1.0
-            },
-            if hash_to_unit(hash32(variant ^ 0x63d8_35d9)) < brush.shape.flip_y_probability {
-                -1.0
-            } else {
-                1.0
-            },
-        ];
+            let rotation = signed_unit(hash32(variant ^ 0x967a_889b))
+                * brush.shape.rotation_jitter
+                * std::f32::consts::TAU;
+            let current = dab.rotation[1].atan2(dab.rotation[0]) + rotation;
+            let (rotation_sin, rotation_cos) = current.sin_cos();
+            dab.rotation = [rotation_cos, rotation_sin];
+        }
+        dab.texture_sign = if stamp {
+            [
+                if hash_to_unit(hash32(variant ^ 0xa511_e9b3)) < brush.shape.flip_x_probability {
+                    -1.0
+                } else {
+                    1.0
+                },
+                if hash_to_unit(hash32(variant ^ 0x63d8_35d9)) < brush.shape.flip_y_probability {
+                    -1.0
+                } else {
+                    1.0
+                },
+            ]
+        } else {
+            [1.0, 1.0]
+        };
         dab.color_rgba_linear = resolve_color(
             self.space,
             brush.color_rgba_linear,
@@ -1797,7 +1830,11 @@ impl DabGenerator {
 }
 
 fn size_jitter(brush: &BrushSnapshot, variant: u32) -> f32 {
-    1.0 + signed_unit(hash32(variant ^ 0x31e7_9db5)) * brush.shape.size_jitter
+    if supports_tip_variation(brush) {
+        1.0 + signed_unit(hash32(variant ^ 0x31e7_9db5)) * brush.shape.size_jitter
+    } else {
+        1.0
+    }
 }
 
 fn random_variant(mut value: u32) -> u32 {
@@ -1970,6 +2007,25 @@ pub(super) fn pack_stamp_dab_metadata(
         grain_direction_radians,
         diameter.max(0.01),
     ]
+}
+
+pub(super) fn stamp_tip_index(tip: &layer_core::BrushTip, index: u32, particle: u32, variant: u32) -> u32 {
+    let layer_core::BrushTip::Masks { assets, order } = tip else { return 0 };
+    let count = assets.len() as u32;
+    if count <= 1 {
+        return 0;
+    }
+    let step = index.wrapping_add(particle);
+    match order {
+        layer_core::BrushTipOrder::Repeat => step % count,
+        layer_core::BrushTipOrder::Reverse => {
+            let period = 2 * count - 2;
+            let pos = step % period;
+            if pos < count { pos } else { period - pos }
+        }
+        layer_core::BrushTipOrder::Random => hash32(variant ^ 0x5f37_59df) % count,
+        layer_core::BrushTipOrder::Once => step.min(count - 1),
+    }
 }
 
 fn stamp_dab_seed(stroke_seed: u32, dab_index: u32, particle_index: u32) -> u32 {
@@ -3277,5 +3333,205 @@ mod tests {
                 last.rotation
             );
         }
+    }
+
+    #[test]
+    fn every_exposed_editor_control_changes_generated_dabs() {
+        let stroke = |brush: &BrushSnapshot, seed: u64| {
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(seed), brush);
+            let mut dabs = Vec::new();
+            for i in 0..10 {
+                let angle = i as f32 * 0.25;
+                let p = StrokePoint {
+                    position: Point { x: 40.0 + i as f32 * 22.0, y: 80.0 + angle.sin() * 35.0 },
+                    pressure: 0.75,
+                    tilt: [0.5 * angle.cos(), 0.5 * angle.sin()],
+                    twist: 0.3 + i as f32 * 0.2,
+                    elapsed_micros: i * 15_000,
+                };
+                generator.append(p, brush, &mut dabs);
+            }
+            dabs
+        };
+
+        let mut base = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        base.color_rgba_linear = [0.6, 0.25, 0.15, 1.0];
+        base.color_dynamics.secondary_color_rgba_linear = [0.1, 0.5, 0.85, 1.0];
+        base.diameter = 24.0;
+        base.spacing = 0.25;
+        base.aspect = 1.0;
+        base.angle_radians = 0.0;
+        base.stabilization.strength = 0.0;
+        base.mappings = Arc::from([]);
+        base.shape = Default::default();
+        base.path = Default::default();
+        let ref_dabs = stroke(&base, 1);
+        assert!(ref_dabs.len() > 15);
+
+        let mut squashed = base.clone();
+        squashed.aspect = 2.5;
+        let squashed_dabs = stroke(&squashed, 1);
+        assert_ne!(squashed_dabs[0].radii, ref_dabs[0].radii, "roundness");
+
+        let mut flipped_axis = squashed.clone();
+        flipped_axis.aspect = 1.0 / squashed.aspect;
+        assert_ne!(stroke(&flipped_axis, 1)[0].radii, squashed_dabs[0].radii, "squash_direction");
+
+        let mut follow_dir = base.clone();
+        follow_dir.shape.follow_direction = 1.0;
+        assert_ne!(stroke(&follow_dir, 1)[5].rotation, ref_dabs[5].rotation, "follow_direction");
+
+        let mut follow_tilt = base.clone();
+        follow_tilt.shape.follow_tilt = 1.0;
+        assert_ne!(stroke(&follow_tilt, 1)[5].rotation, ref_dabs[5].rotation, "follow_tilt");
+
+        let mut follow_twist = base.clone();
+        follow_twist.shape.follow_twist = 1.0;
+        assert_ne!(stroke(&follow_twist, 1)[5].rotation, ref_dabs[5].rotation, "follow_twist");
+
+        let mut flip_x = base.clone();
+        flip_x.shape.flip_x_probability = 1.0;
+        assert!(stroke(&flip_x, 1).iter().all(|d| d.texture_sign[0] < 0.0), "flip_x");
+
+        let mut flip_y = base.clone();
+        flip_y.shape.flip_y_probability = 1.0;
+        assert!(stroke(&flip_y, 1).iter().all(|d| d.texture_sign[1] < 0.0), "flip_y");
+
+        let mut multi = base.clone();
+        multi.shape.count = 4;
+        let multi_dabs = stroke(&multi, 1);
+        assert_eq!(multi_dabs.len(), ref_dabs.len() * 4, "count");
+
+        let mut count_jitter = multi.clone();
+        count_jitter.shape.count_jitter = 0.9;
+        assert!(stroke(&count_jitter, 1).len() < multi_dabs.len(), "count_jitter");
+
+        let mut scatter_along = base.clone();
+        scatter_along.path.jitter_along = 2.0;
+        let along_dabs = stroke(&scatter_along, 1);
+        assert_ne!(along_dabs[5].center, ref_dabs[5].center, "scatter_along");
+
+        let mut scatter_across = base.clone();
+        scatter_across.path.jitter_across = 2.0;
+        let across_dabs = stroke(&scatter_across, 1);
+        assert_ne!(across_dabs[5].center, ref_dabs[5].center, "scatter_across");
+
+        let mut radial = scatter_along.clone();
+        radial.path.jitter_across = 2.0;
+        let rect_dabs = stroke(&radial, 1);
+        radial.path.scatter_radial = true;
+        let radial_dabs = stroke(&radial, 1);
+        assert_ne!(radial_dabs[5].center, rect_dabs[5].center, "scatter_radial");
+
+        let mut biased = radial.clone();
+        biased.path.particle_bias = 0.85;
+        assert_ne!(stroke(&biased, 1)[5].center, radial_dabs[5].center, "scatter_bias");
+
+        let mut spacing_jitter = base.clone();
+        spacing_jitter.path.spacing_jitter = 0.8;
+        assert_ne!(stroke(&spacing_jitter, 1)[5].center, ref_dabs[5].center, "spacing_jitter");
+
+        let mut timed = base.clone();
+        timed.path.continuous_rate_hz = 60.0;
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(2), &timed);
+        let mut timed_dabs = Vec::new();
+        generator.append(crate::test_support::point(50.0, 50.0, 0.8, 0), &timed, &mut timed_dabs);
+        let before_rest = timed_dabs.len();
+        generator.append_rest(300_000, &timed, &mut timed_dabs);
+        assert!(timed_dabs.len() > before_rest, "timed_emission");
+
+        let mut fade = base.clone();
+        fade.path.fade_steps = 8;
+        fade.mappings = Arc::from([BrushMapping {
+            sensor: BrushSensor::FadeSteps,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 0.8,
+            output_bias: 0.2,
+            curve: BrushCurve::LINEAR,
+        }]);
+        let fade_dabs = stroke(&fade, 1);
+        assert!(fade_dabs.last().unwrap().radii[0] > fade_dabs[0].radii[0] * 2.0, "fade_steps");
+
+        for (name, edit) in [
+            ("stamp_hue_jitter", (|b: &mut BrushSnapshot| b.color_dynamics.stamp_hue_jitter = 0.5) as fn(&mut BrushSnapshot)),
+            ("stamp_saturation_jitter", |b| b.color_dynamics.stamp_saturation_jitter = 0.5),
+            ("stamp_lightness_jitter", |b| b.color_dynamics.stamp_lightness_jitter = 0.5),
+            ("stamp_secondary_jitter", |b| b.color_dynamics.stamp_secondary_jitter = 0.8),
+            ("stroke_hue_jitter", |b| b.color_dynamics.stroke_hue_jitter = 0.5),
+            ("stroke_saturation_jitter", |b| b.color_dynamics.stroke_saturation_jitter = 0.5),
+            ("stroke_lightness_jitter", |b| b.color_dynamics.stroke_lightness_jitter = 0.5),
+            ("stroke_secondary_jitter", |b| b.color_dynamics.stroke_secondary_jitter = 0.8),
+        ] {
+            let mut colored = base.clone();
+            edit(&mut colored);
+            let dabs = stroke(&colored, 1);
+            assert!(
+                dabs.iter().zip(&ref_dabs).any(|(a, b)| a.color_rgba_linear != b.color_rgba_linear),
+                "{name} must change dab colors"
+            );
+        }
+
+        let mut sec_a = base.clone();
+        sec_a.color_dynamics.stamp_secondary_jitter = 1.0;
+        let mut sec_b = sec_a.clone();
+        sec_b.color_dynamics.secondary_color_rgba_linear = [0.95, 0.9, 0.05, 1.0];
+        assert_ne!(stroke(&sec_a, 1)[3].color_rgba_linear, stroke(&sec_b, 1)[3].color_rgba_linear, "secondary_color");
+
+        let mut pencil = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        pencil.color_rgba_linear = [0.5, 0.2, 0.1, 1.0];
+        pencil.color_dynamics.secondary_color_rgba_linear = [0.1, 0.6, 0.8, 1.0];
+        let pencil_ref = stroke(&pencil, 5);
+        let mut pencil_flat = pencil.clone();
+        pencil_flat.aspect = 2.0;
+        assert_ne!(stroke(&pencil_flat, 5)[2].radii, pencil_ref[2].radii, "contact dry roundness");
+        let mut pencil_hue = pencil.clone();
+        pencil_hue.color_dynamics.stamp_hue_jitter = 0.6;
+        assert!(stroke(&pencil_hue, 5).iter().zip(&pencil_ref).any(|(a, b)| a.color_rgba_linear != b.color_rgba_linear), "contact dry color");
+    }
+
+    #[test]
+    fn multi_tip_stamp_brush_emits_expected_tip_indices_for_all_orders() {
+        let assets: Arc<[layer_core::AssetId]> = Arc::from([
+            layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET),
+            layer_core::AssetId::from(layer_core::SPLATTER_TIP_ASSET),
+            layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET),
+        ]);
+        let run = |order| {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+            brush.diameter = 20.0;
+            brush.spacing = 0.5;
+            brush.tip = layer_core::BrushTip::Masks { assets: assets.clone(), order };
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(9), &brush);
+            let mut dabs = Vec::new();
+            for i in 0..8 {
+                generator.append(
+                    crate::test_support::point(20.0 + i as f32 * 10.0, 40.0, 0.8, i * 16_000),
+                    &brush,
+                    &mut dabs,
+                );
+            }
+            dabs.into_iter().map(|d| d.previous[3] as u32).collect::<Vec<_>>()
+        };
+
+        let repeat = run(layer_core::BrushTipOrder::Repeat);
+        assert!(repeat.len() >= 7);
+        assert_eq!(&repeat[..7], &[0, 1, 2, 0, 1, 2, 0]);
+
+        let reverse = run(layer_core::BrushTipOrder::Reverse);
+        assert_eq!(&reverse[..7], &[0, 1, 2, 1, 0, 1, 2]);
+
+        let once = run(layer_core::BrushTipOrder::Once);
+        assert_eq!(&once[..7], &[0, 1, 2, 2, 2, 2, 2]);
+
+        let random = run(layer_core::BrushTipOrder::Random);
+        assert!(random.iter().all(|&i| i < 3));
+        assert!(random.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 2);
+        assert_eq!(random, run(layer_core::BrushTipOrder::Random));
     }
 }

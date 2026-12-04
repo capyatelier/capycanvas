@@ -107,6 +107,9 @@ impl MaterialHolders {
 pub(super) fn texture(binding: u32, visibility: wgpu::ShaderStages, filterable: bool) -> wgpu::BindGroupLayoutEntry {
     texture_of(binding, visibility, wgpu::TextureSampleType::Float { filterable }, wgpu::TextureViewDimension::D2)
 }
+pub(super) fn texture_array(binding: u32, visibility: wgpu::ShaderStages, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    texture_of(binding, visibility, wgpu::TextureSampleType::Float { filterable }, wgpu::TextureViewDimension::D2Array)
+}
 pub(super) fn float_texture(binding: u32, visibility: wgpu::ShaderStages, device: &super::PipelineDevice) -> wgpu::BindGroupLayoutEntry {
     texture(binding, visibility, device.float32_filterable())
 }
