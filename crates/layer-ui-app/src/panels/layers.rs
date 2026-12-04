@@ -198,7 +198,8 @@ impl LayersPanel {
                     }
                     let prev_swipes = self.swipe_offsets.len();
                     self.swipe_offsets.retain(|k, _| *k == *id);
-                    if self.swipe_offsets.len() != prev_swipes { self.bump(); }
+                    let cleared_swipe = self.swipe_offsets.len() != prev_swipes;
+                    if cleared_swipe { self.bump(); }
                     let scroll_binding = hit_test_scroll(ctx.hits, ctx.parts, event.pos)
                         .filter(|(_, key, ..)| *key == scroll_keys::LAYERS)
                         .map(|(_, _, sid, stx, max_y, _)| (sid, Some(stx), max_y, self.scroll.offset_y()));
@@ -208,7 +209,11 @@ impl LayersPanel {
                         arbiter: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP),
                         drop_target: None,
                     });
-                    Update::consumed().with_capture().with_effect(Effect::CancelFling(scroll_keys::LAYERS))
+                    let mut upd = Update::consumed()
+                        .with_capture()
+                        .with_effect(Effect::CancelFling(scroll_keys::LAYERS));
+                    upd.rebuild = cleared_swipe;
+                    upd
                 }
                 _ => handle_scroll_view_pointer(&mut self.scroll, event, part, ctx),
             },
@@ -239,6 +244,7 @@ impl LayersPanel {
                             resp.push_effect(Effect::OverrideTransform(tx, [clamped, 0.0]));
                         }
                         self.bump();
+                        resp.rebuild = true;
                     }
                     GestureDecision::VerticalScroll => {
                         drag.arbiter.update_velocity(event.pos, event.now_ns);
@@ -254,6 +260,7 @@ impl LayersPanel {
                             let frac = ((event.pos[1] - tr.y) / tr.height.max(1.0)).clamp(0.0, 1.0);
                             drag.drop_target = Some((tid, frac));
                             self.bump();
+                            resp.rebuild = true;
                         }
                     }
                 }
@@ -359,7 +366,7 @@ impl LayersPanel {
             self.swipe_offsets.remove(&drag.id);
             self.bump();
             let clear_tx = drag.scroll_binding.and_then(|(_, stx, _, _)| stx).or(drag.transform_id);
-            resp.merge(Update::consumed().with_release().with_clear_override_opt(clear_tx));
+            resp.merge(Update::consumed().with_release().with_clear_override_opt(clear_tx).with_rebuild());
         }
         resp
     }

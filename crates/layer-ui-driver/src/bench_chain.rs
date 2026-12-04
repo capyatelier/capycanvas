@@ -1840,7 +1840,7 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
         "stroke target {over_panel:?} must be over blocking panel"
     );
 
-    let ui_before = app.ui_presents();
+    app.clear_window_frames();
     let mut events = Vec::new();
     let sample_count = 250usize;
     for i in 0..=sample_count {
@@ -1873,7 +1873,11 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
         .copied()
         .unwrap_or(down_ns + (up_ns.saturating_sub(down_ns)) / 4);
     let after = wait_quiet(&app);
-    let ui_during = app.ui_presents().saturating_sub(ui_before);
+    let ui_during = app
+        .window_frames()
+        .iter()
+        .filter(|f| f.presented_ns >= down_ns && f.presented_ns <= up_ns)
+        .count();
     let stats = after.stats.lock().unwrap();
     let presented: Vec<u64> = stats
         .presented

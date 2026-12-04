@@ -4,7 +4,9 @@ use crate::capy_app::{
     key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key, layer_thumb_pool,
     to_backdrop_regions,
 };
-use crate::owner_state::{GesturePhase, OwnerMsg, OwnerQuery, dark_theme_from_env};
+use crate::owner_state::{
+    GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
+};
 use ctk_runtime::model::{
     self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
 };
@@ -492,6 +494,8 @@ struct OwnerRuntime {
     last_chrome_presented: u64,
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
+    env_dark_override: Option<bool>,
+    cached_surround: Option<(Arc<layer_ui::snapshot::SettingsSnapshot>, bool, [f32; 4])>,
     deferred_ui_snapshot: bool,
     last_ui_notify_slot: u64,
     last_continuous_edit_ns: u64,
@@ -995,6 +999,33 @@ impl OwnerRuntime {
         }
     }
 
+    fn resolved_dark(&self) -> bool {
+        self.env_dark_override
+            .unwrap_or_else(|| !matches!(self.snapshot.settings.theme, layer_ui::Theme::Light))
+    }
+
+    fn resolved_surround(&mut self) -> [f32; 4] {
+        let dark = self.resolved_dark();
+        if let Some((ref cached_settings, cached_dark, surround)) = self.cached_surround
+            && cached_dark == dark
+            && Arc::ptr_eq(cached_settings, &self.snapshot.settings)
+        {
+            return surround;
+        }
+        let surround = if dark == (self.snapshot.settings.theme == layer_ui::Theme::Dark) {
+            self.snapshot.settings.palette.surround_linear
+        } else {
+            let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+            self.snapshot
+                .settings
+                .settings
+                .palette(theme, self.snapshot.settings.platform, None)
+                .surround_linear
+        };
+        self.cached_surround = Some((Arc::clone(&self.snapshot.settings), dark, surround));
+        surround
+    }
+
     fn sync_host_measurements(&mut self) -> u32 {
         let viewport = [
             self.logical_size[0].max(1) as f32,
@@ -1002,7 +1033,7 @@ impl OwnerRuntime {
         ];
         let scale_f = self.scale.clamp(0.5, 8.0) as f32;
         let scale_i = self.scale.round().max(1.0) as i32;
-        let dark = dark_theme_from_env(Some(&self.snapshot));
+        let dark = self.resolved_dark();
         if self.last_measure_style != Some((scale_i, dark)) {
             self.last_measure_style = Some((scale_i, dark));
             self.measurement_generation = self.measurement_generation.saturating_add(1).max(1);
@@ -1515,17 +1546,7 @@ impl OwnerRuntime {
         let extent = self.physical_extent();
         self.prepare_startup()?;
         let geom = self.geometry();
-        let dark = dark_theme_from_env(Some(&self.snapshot));
-        let surround = if dark == (self.snapshot.settings.theme == layer_ui::Theme::Dark) {
-            self.snapshot.settings.palette.surround_linear
-        } else {
-            let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
-            self.snapshot
-                .settings
-                .settings
-                .palette(theme, self.snapshot.settings.platform, None)
-                .surround_linear
-        };
+        let surround = self.resolved_surround();
         let backdrops = to_backdrop_regions(&self.chrome.still_backdrops.load());
         let overviews_spec = &self.navigator_overviews;
         let overviews: Vec<layer_render_wgpu::OverviewPlacement> = if overviews_spec.is_empty() {
@@ -2367,6 +2388,8 @@ impl OwnerRuntime {
             last_chrome_presented: 0,
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Hidden,
+            env_dark_override: dark_theme_override_from_env(),
+            cached_surround: None,
             deferred_ui_snapshot: false,
             last_ui_notify_slot: 0,
             last_continuous_edit_ns: 0,

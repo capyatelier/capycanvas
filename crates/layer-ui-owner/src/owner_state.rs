@@ -117,11 +117,10 @@ pub struct OwnerQuery {
 
 pub fn dark_theme_override_from_env() -> Option<bool> {
     if let Ok(value) = std::env::var("CAPY_NATIVE_TEST_THEME") {
-        let lower = value.to_ascii_lowercase();
-        if lower == "light" {
+        if value.eq_ignore_ascii_case("light") {
             return Some(false);
         }
-        if lower == "dark" {
+        if value.eq_ignore_ascii_case("dark") {
             return Some(true);
         }
     }

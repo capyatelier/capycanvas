@@ -5008,3 +5008,96 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     let _ = host.drain_window_outcome_for_test(close_then_open, 705_000_000);
     assert!(host.active_menu_popup().is_some(), "close followed by open must finish open");
 }
+
+#[test]
+fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds() {
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true },
+    });
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes });
+    }
+    let viewport = [1100.0, 760.0];
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let list = host.target_rect(TargetQuery::BrushesList).expect("brushes list");
+    let lx = list.x + list.width * 0.5;
+    let start_y = list.y + list.height * 0.75;
+    let down = host.touch_event(1, ContactPhase::Down, [lx, start_y], viewport, 10_000_000);
+    assert!(down.consumed);
+    assert!(!down.needs_rebuild, "touch down on scrollable list must not rebuild scene");
+    assert!(matches!(host.active_direct_gesture(), Some(crate::DirectGestureBinding::Scroll { .. })));
+
+    let mut sub_threshold_moves = 0usize;
+    let mut rebuilds_during_drag = 0usize;
+    let steps = 30usize;
+    let total_dy = 96.0_f32;
+    for i in 1..=steps {
+        let dy = total_dy * (i as f32 / steps as f32);
+        let t = 10_000_000 + i as u64 * 4_000_000;
+        let out = host.touch_event(1, ContactPhase::Move, [lx, start_y - dy], viewport, t);
+        assert!(out.consumed);
+        assert!(matches!(host.active_direct_gesture(), Some(crate::DirectGestureBinding::Scroll { .. })));
+        if out.needs_rebuild {
+            rebuilds_during_drag += 1;
+            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+        } else if dy >= ctk::DEFAULT_DRAG_SLOP {
+            sub_threshold_moves += 1;
+        }
+    }
+    assert!(sub_threshold_moves >= 20, "expected mostly zero-rebuild direct moves, got {sub_threshold_moves}");
+    assert!(rebuilds_during_drag <= 3, "expected at most 3 threshold rebuilds, got {rebuilds_during_drag}");
+
+    let up_t = 10_000_000 + (steps as u64 + 1) * 4_000_000;
+    let up = host.touch_event(1, ContactPhase::Up, [lx, start_y - total_dy], viewport, up_t);
+    assert!(up.consumed);
+    let fling = up
+        .effects()
+        .into_iter()
+        .find_map(|e| match e { Effect::StartFling(f) => Some(f), _ => None })
+        .expect("touch swipe must start compositor fling");
+    let _ = host.build_scene(viewport, 1.0, Some(true), up_t);
+
+    let base_offset = fling.offset_y;
+    for tick in 1..=10 {
+        let next_y = (base_offset + tick as f32 * 3.0).min(fling.max_scroll_y);
+        assert!(
+            !host.sync_scroll_offset(fling.key, next_y),
+            "sub-threshold fling sync tick {tick} must not request UI rebuild"
+        );
+    }
+}
+
+#[test]
+fn slider_move_without_value_change_triggers_zero_rebuilds() {
+    let mut session = test_session();
+    let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
+    let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
+    let viewport = [1280.0, 860.0];
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
+    let mid = [slider.x + slider.width * 0.5, slider.y + slider.height * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, mid, viewport, 10_000_000);
+    assert!(down.consumed && down.needs_rebuild);
+
+    let noop_move =
+        host.pointer_event(ContactPhase::Move, PointerButton::Primary, mid, viewport, 14_000_000);
+    assert!(noop_move.consumed);
+    assert!(!noop_move.needs_rebuild, "duplicate slider move at same position must not rebuild");
+    assert!(noop_move.actions().is_empty());
+
+    let shifted = [slider.x + slider.width * 0.25, slider.y + slider.height * 0.5];
+    let moved = host.pointer_event(ContactPhase::Move, PointerButton::Primary, shifted, viewport, 18_000_000);
+    assert!(moved.consumed && moved.needs_rebuild && !moved.actions().is_empty());
+
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, shifted, viewport, 22_000_000);
+    assert!(up.consumed && up.needs_rebuild && !up.actions().is_empty());
+}

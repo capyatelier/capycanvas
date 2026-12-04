@@ -1080,7 +1080,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         &mut self, id: Id, value: f32, release_seq: Option<u64>, msg: Msg,
     ) -> Update<Msg> {
         self.controller.set_value(id, value, release_seq);
-        Update::intent(msg)
+        Update::intent(msg).with_rebuild()
     }
 
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
@@ -1094,6 +1094,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         Update::intent(make_msg(&id, initial_value))
             .with_release()
             .with_effect(Effect::ClearOverride(tx))
+            .with_rebuild()
     }
 
     pub fn handle_pointer<Msg>(
@@ -1119,7 +1120,8 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 Some(
                     Update::intent(make_msg(hit.id, PointerPhase::Down, next))
                         .with_capture()
-                        .with_effect(Effect::OverrideTransform(hit.transform_id, thumb_offset)),
+                        .with_effect(Effect::OverrideTransform(hit.transform_id, thumb_offset))
+                        .with_rebuild(),
                 )
             }
             PointerPhase::Move => {
@@ -1133,6 +1135,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 {
                     resp.push_intent(make_msg(&id, PointerPhase::Move, next));
                     resp.push_effect(Effect::OverrideTransform(tx, offset));
+                    resp.rebuild = true;
                 }
                 Some(resp)
             }
@@ -1146,7 +1149,8 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 Some(
                     Update::intent(make_msg(&id, PointerPhase::Up, next))
                         .with_release()
-                        .with_effect(Effect::ClearOverride(tx)),
+                        .with_effect(Effect::ClearOverride(tx))
+                        .with_rebuild(),
                 )
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
@@ -1276,7 +1280,7 @@ impl<Msg> ScrollView<Msg> {
                     );
                 }
                 let next = bar.track_click_offset(event.pos[1], 2.0, 20.0)?;
-                let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key));
+                let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key)).with_rebuild();
                 self.apply_offset(next, max_scroll_y, transform_id, &mut u);
                 self.revision = self.revision.wrapping_add(1);
                 Some(u)
@@ -1291,7 +1295,7 @@ impl<Msg> ScrollView<Msg> {
                     state: Interaction::PRESSED,
                 };
                 let next = drag_bar.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y, 2.0, 20.0);
-                let mut u = Update::consumed();
+                let mut u = Update::consumed().with_rebuild();
                 self.apply_offset(next, td.max_scroll_y, td.transform_id, &mut u);
                 Some(u)
             }
@@ -1301,7 +1305,8 @@ impl<Msg> ScrollView<Msg> {
                 Some(
                     Update::consumed()
                         .with_release()
-                        .with_clear_override_opt(td.transform_id),
+                        .with_clear_override_opt(td.transform_id)
+                        .with_rebuild(),
                 )
             }
         }
@@ -1349,11 +1354,12 @@ impl<Msg> ScrollView<Msg> {
         resp: &mut Update<Msg>,
     ) {
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
-        let _ = self.sync_offset(next, Some(max_scroll_y));
+        let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
         resp.push_effect(Effect::ScrollTo(self.key, next));
         if let Some(tx) = transform_id {
             resp.push_effect(Effect::OverrideTransform(tx, [0.0, -next]));
         }
+        resp.rebuild |= needs_rebuild;
     }
 
     pub fn maybe_start_fling(
@@ -1439,7 +1445,8 @@ impl<Msg> ScrollView<Msg> {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
                 .with_release()
-                .with_clear_override_opt(td.transform_id);
+                .with_clear_override_opt(td.transform_id)
+                .with_rebuild();
         }
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed()
@@ -1448,6 +1455,7 @@ impl<Msg> ScrollView<Msg> {
         if !drag.moved {
             if let Some(msg) = drag.pending_tap_msg {
                 resp.push_intent(msg);
+                resp.rebuild = true;
             }
         } else {
             self.maybe_start_fling(
@@ -1459,6 +1467,7 @@ impl<Msg> ScrollView<Msg> {
                 &mut resp,
             );
             self.revision = self.revision.wrapping_add(1);
+            resp.rebuild = true;
         }
         resp
     }
@@ -1467,7 +1476,8 @@ impl<Msg> ScrollView<Msg> {
         if let Some(td) = self.thumb_drag.take() {
             return Update::consumed()
                 .with_release()
-                .with_clear_override_opt(td.transform_id);
+                .with_clear_override_opt(td.transform_id)
+                .with_rebuild();
         }
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         Update::consumed()

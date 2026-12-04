@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -152,6 +153,8 @@ pub struct BuiltScene {
     pub effects: Vec<Effect>,
 }
 
+type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, CapyTheme);
+
 pub(crate) struct HostState {
     pub(crate) shell: CapyShell,
     pub(crate) parts: ScenePartTables,
@@ -174,6 +177,7 @@ pub(crate) struct HostState {
     pub(crate) canvas_camera_moving: bool,
     pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState,
+    cached_theme: RefCell<Option<CachedTheme>>,
 }
 
 impl Deref for HostState {
@@ -199,7 +203,7 @@ impl HostState {
             generations: StateGenerations::new(), group_gens: KeyedGenerations::new(),
             panel_config_gens: KeyedGenerations::new(), last_zen_mode: false, zen_effect_id: EffectId::ROOT,
             canvas_camera_moving: false, workspace_close_recovery_open: false,
-            command_search: SearchDialogState::default(),
+            command_search: SearchDialogState::default(), cached_theme: RefCell::new(None),
         }
     }
 
@@ -815,7 +819,7 @@ impl WorkspaceHost {
         let focus_rebuilds = win.last_focus().is_some_and(|n| {
             self.components.render_owner_of(n).is_some_and(|o| self.components.owner_uses_interaction(&o))
         });
-        if win.has_intents() || win.has_effects() || focus_rebuilds {
+        if win.has_intents() || focus_rebuilds {
             win.needs_rebuild = true;
         }
         self.finish_outcome(win, now_ns)
@@ -925,7 +929,7 @@ impl WorkspaceHost {
             |s, sc| CapyEventCtx::new(s, sc, focused, now_ns),
         );
         if self.state.generations.glass() != before_glass { win.glass_changed = true; }
-        if win.has_intents() || win.has_effects() { win.needs_rebuild = true; }
+        if win.has_intents() { win.needs_rebuild = true; }
         self.finish_outcome(win, now_ns)
     }
 
@@ -990,16 +994,39 @@ impl WorkspaceHost {
     }
 
     fn resolved_theme(&self, dark_override: Option<bool>) -> CapyTheme {
-        if let Some(snap) = &self.state.snapshot {
-            let snap_dark = snap.settings.theme == Theme::Dark;
-            let dark = dark_override.unwrap_or(snap_dark);
-            if dark == snap_dark { return CapyTheme::from_palette(&snap.settings.palette, dark); }
-            let t = if dark { Theme::Dark } else { Theme::Light };
-            CapyTheme::for_theme(&snap.settings.settings, t, snap.settings.platform)
-        } else {
-            let t = if dark_override.unwrap_or(true) { Theme::Dark } else { Theme::Light };
-            CapyTheme::for_theme(&layer_ui::Settings::default(), t, self.state.platform)
+        let (settings_arc, platform, dark) = match &self.state.snapshot {
+            Some(snap) => (
+                Some(&snap.settings),
+                snap.settings.platform,
+                dark_override.unwrap_or(snap.settings.theme == Theme::Dark),
+            ),
+            None => (None, self.state.platform, dark_override.unwrap_or(true)),
+        };
+        if let Some((cached_settings, cached_platform, cached_dark, theme)) =
+            self.state.cached_theme.borrow().as_ref()
+            && *cached_platform == platform
+            && *cached_dark == dark
+            && match (cached_settings, settings_arc) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return *theme;
         }
+        let computed = match settings_arc {
+            Some(s) if dark == (s.theme == Theme::Dark) => CapyTheme::from_palette(&s.palette, dark),
+            Some(s) => {
+                let t = if dark { Theme::Dark } else { Theme::Light };
+                CapyTheme::for_theme(&s.settings, t, platform)
+            }
+            None => {
+                let t = if dark { Theme::Dark } else { Theme::Light };
+                CapyTheme::for_theme(&layer_ui::Settings::default(), t, platform)
+            }
+        };
+        *self.state.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, computed));
+        computed
     }
 
     pub fn build_scene(&mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
